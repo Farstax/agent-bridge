@@ -65,7 +65,7 @@ describe("CI qualification ownership policy", () => {
 
     expect(ci).not.toContain("AGENT_BRIDGE_TEST_MAX_WORKERS");
     expect(releaseArtifact).not.toContain("AGENT_BRIDGE_TEST_MAX_WORKERS");
-    expect(qualifyLocal).toContain('--maxWorkers="${AGENT_BRIDGE_TEST_MAX_WORKERS}"');
+    expect(qualifyLocal).not.toContain("--maxWorkers");
     expect(vitest).toMatch(/maxWorkers:\s*2,/);
   });
 
