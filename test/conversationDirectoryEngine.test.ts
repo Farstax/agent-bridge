@@ -48,7 +48,7 @@ describe("messaging conversation execution directory (#1179)", () => {
     }
   });
 
-  it("allocates new messaging conversations outside the active immutable release and keeps their cwd across upgrades", () => {
+  it("allocates new messaging conversations outside the active immutable release and keeps their cwd across upgrades", async () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-installed-cwd-"));
     roots.push(root);
     const releases = join(root, "releases");
@@ -77,11 +77,25 @@ describe("messaging conversation execution directory (#1179)", () => {
       const workingDir = (instance: BridgeEngine, provider: "codex" | "claude", chatKey: string) =>
         (instance as unknown as { _workingDir(provider: string, chatKey: string): string })
           ._workingDir(provider, chatKey);
+      const promptFor = async (instance: BridgeEngine, provider: "codex" | "claude", chatKey: string) =>
+        (await (instance as unknown as {
+          _buildPromptForCli(chatKey: string, prompt: string, mode: "fresh", model: null, runId: null, provider: string): Promise<{ prompt: string }>;
+        })._buildPromptForCli(chatKey, "Create an application", "fresh", null, null, provider)).prompt;
       const surface = "telegram:interactive";
       const first = workingDir(engine(surface), "codex", "new-chat");
       expect(existsSync(first)).toBe(true);
       expect(first.startsWith(workspace + "/")).toBe(true);
       expect(workingDir(engine(surface), "claude", "new-chat")).toBe(first);
+      expect(await promptFor(engine(surface), "codex", "new-chat")).toContain(`The source checkout is ${codex}.`);
+      // The guarded installer supports no provider-specific project directory.
+      // Its release contains runtime assets, not a user Git checkout.
+      vi.stubEnv("CODEX_PROJECT_DIR", undefined);
+      const defaultPrompt = await promptFor(engine(surface), "codex", "new-chat");
+      expect(defaultPrompt).toContain(first);
+      expect(defaultPrompt).not.toContain("The source checkout is");
+      expect(defaultPrompt).not.toContain("create and manage a separate Git worktree");
+      expect(workingDir(engine(surface), "codex", "new-chat")).toBe(first);
+      vi.stubEnv("CODEX_PROJECT_DIR", codex);
       unlinkSync(current);
       symlinkSync(secondRelease, current);
       expect(workingDir(engine(surface), "codex", "new-chat")).toBe(first);
