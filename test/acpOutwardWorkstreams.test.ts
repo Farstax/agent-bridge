@@ -645,6 +645,49 @@ describe("outward ACP Workstreams (#1101)", () => {
     expect(attempts.map((attempt) => attempt.provider)).toEqual(["claude"]);
   });
 
+  it.each(["selected", "intermediate"] as const)("reconsiders a recovered %s provider on the next user Turn", async (scenario) => {
+    const f = fixture();
+    const session = f.repo.create({ sessionId: "retry", conversationId: "acp:retry", cwd: f.root });
+    const recovered = scenario === "selected" ? "codex" : "claude";
+    const available = new Set<BotKind>(scenario === "selected" ? ["codex", "grok"] : ["grok"]);
+    const attempted: BotKind[] = [];
+    let healthy = false;
+    const execution = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex", "claude", "grok"],
+      isProviderAvailable: (provider) => available.has(provider),
+      createEngine: (_session, provider) => ({
+        executeSurfaceNeutralTurn: async (turn) => {
+          attempted.push(provider);
+          turn.collect(eventType.runStarted({
+            runId: turn.runId, bot: provider, chatId: String(turn.chatId),
+            chatKey: turn.chatKey, command: "fake", cwd: f.root, model: null,
+          }));
+          if (!healthy || provider !== recovered) {
+            throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+          }
+          return { text: "recovered answer", sessionId: "recovered-native", stopReason: "end_turn" };
+        },
+      }),
+    });
+    try {
+      if (scenario === "selected") execution.selectProvider(session, "codex");
+      const app = agent(f, { promptExecutor: execution, workstreams: execution });
+      const prompt = (text: string) => call<acp.PromptResponse>(app, acp.methods.agent.session.prompt, {
+        sessionId: session.sessionId, prompt: [{ type: "text", text }],
+      });
+      await expect(prompt("first")).rejects.toThrow();
+      const initial = scenario === "selected" ? ["codex", "grok"] : ["grok"];
+      expect(attempted).toEqual(initial);
+      expect(execution.status(session).selectedProvider).toBe("codex");
+      available.add(recovered);
+      healthy = true;
+      expect(execution.status(session).nextProvider).toBe(recovered);
+      await expect(prompt("second")).resolves.toMatchObject({ stopReason: "end_turn" });
+      expect(attempted).toEqual([...initial, recovered]);
+      expect(execution.status(session)).toMatchObject({ selectedProvider: recovered, nextProvider: recovered });
+    } finally { await execution.shutdown(); }
+  });
+
   it("persists a successful capacity fallback for subsequent Runs and restarts (#1489)", async () => {
     const f = fixture();
     f.repo.create({ sessionId: "s1", conversationId: "acp:c1", cwd: f.root });
