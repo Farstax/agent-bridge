@@ -50,7 +50,8 @@ function runQualify(env: Record<string, string>) {
   chmodSync(join(bin, "npm"), 0o755);
   const result = spawnSync("bash", [qualifyLocal], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env },
+    // Hosted shard jobs export these variables; never inherit them here.
+    env: { ...process.env, AGENT_BRIDGE_QUALIFY_SCOPE: "", AGENT_BRIDGE_TEST_SHARD: "", PATH: `${bin}:${process.env.PATH}`, ...env },
   });
   let calls: string[] = [];
   try { calls = readFileSync(log, "utf8").trim().split("\n"); } catch { /* no npm calls */ }
