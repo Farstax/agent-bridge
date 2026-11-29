@@ -36,7 +36,7 @@ export interface AcpCommandEntry {
   route: AcpCommandRoute;
   /** Free-text argument the command takes, if any. */
   argument?: string;
-  /** Destructive: `run` requires `confirm: true`. */
+  /** Requires explicit `confirm: true` for the state change. */
   requiresConfirmation?: boolean;
   /** `run` returns `options`; pass one `token` back as `select`. */
   selectable?: boolean;
@@ -93,7 +93,7 @@ const DEFINITIONS: readonly Definition[] = [
   { name: "stop", description: "Abort running execution", route: "session/cancel" },
   {
     name: "reset",
-    description: "Reset session and clear conversation history",
+    description: "Reset provider session; retain conversation history",
     route: "run",
     requiresConfirmation: true,
   },
@@ -223,7 +223,7 @@ export class AcpCommands {
       }
       case "reset": {
         if (request.confirm !== true) {
-          throw acp.RequestError.invalidParams({ field: "confirm" }, "/reset clears history and pending work; resend with confirm: true");
+          throw acp.RequestError.invalidParams({ field: "confirm" }, "/reset restarts the provider session and clears pending work; resend with confirm: true");
         }
         // Same order as Telegram: abort the active Run, then reset under the lane.
         if (await control.cancel(session) !== "confirmed") {

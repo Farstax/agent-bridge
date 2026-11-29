@@ -1213,7 +1213,7 @@ export class BridgeDb {
       .all(surface) as Array<{ chatKey: string }>).map((row) => row.chatKey);
   }
 
-  // Historical summaries remain only for schema/data compatibility and /reset cleanup.
+  // Historical summaries remain only for schema/data compatibility.
   addConvSummary(chatKey: string, startTurnId: number, endTurnId: number, summaryMd: string): void {
     this.conversations.addConvSummary(chatKey, startTurnId, endTurnId, summaryMd);
   }
@@ -1232,10 +1232,6 @@ export class BridgeDb {
   /** Explicit mechanically authorized exact-turn search. */
   searchAuthorizedConvTurns(scope: AuthorizedConversationSearchScope, query: string, limit?: number) {
     return this.conversations.searchAuthorizedConvTurns(scope, query, limit);
-  }
-
-  clearConvHistory(chatKey: string, surfaceIdentity?: string): void {
-    this.conversations.clearConvHistory(chatKey, surfaceIdentity);
   }
 
   getConvStatus(chatKey: string, surface: string): {

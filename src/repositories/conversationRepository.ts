@@ -305,7 +305,7 @@ export class ConversationRepository {
   }
 
   // Historical summaries are retained only for non-destructive schema/data
-  // compatibility and scoped /reset cleanup. They are not prompt inputs.
+  // compatibility and audit. They are not prompt inputs.
   addConvSummary(chatKey: string, startTurnId: number, endTurnId: number, summaryMd: string): void {
     this.db
       .prepare(
@@ -424,26 +424,6 @@ export class ConversationRepository {
       ...row,
       text: searchSnippet(row.text, tokens, row.is_match === true),
     }));
-  }
-
-  clearConvHistory(chatKey: string, surfaceIdentity?: string): void {
-    const surface = surfaceIdentity?.trim();
-    // Remove display correlation for precisely the turns being reset.
-    // Keep other conversations' IDs and idempotency receipts untouched.
-    const scope = surface ? "chat_key = ? AND (surface_identity = ? OR surface_identity IS NULL)" : "chat_key = ?";
-    const args = surface ? [chatKey, surface] : [chatKey];
-    this.db.prepare(`DELETE FROM settings WHERE key IN (
-      SELECT ? || id FROM conversation_turns WHERE ${scope} AND role = 'user'
-    )`).run(OUTWARD_USER_TURN_OPERATION_PREFIX, ...args);
-    if (surface) {
-      this.db.prepare(`DELETE FROM conversation_turns WHERE chat_key = ? AND (surface_identity = ? OR surface_identity IS NULL)`).run(chatKey, surface);
-      // Historical summaries predate canonical surface provenance. A scoped reset
-      // cannot mechanically attribute them, so leave them intact instead of
-      // deleting another surface's compatibility data.
-      return;
-    }
-    this.db.prepare(`DELETE FROM conversation_turns WHERE chat_key = ?`).run(chatKey);
-    this.db.prepare(`DELETE FROM conversation_summaries WHERE chat_key = ?`).run(chatKey);
   }
 
   getTurnCount(chatKey: string, surfaceIdentity?: string): number {

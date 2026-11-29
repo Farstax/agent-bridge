@@ -163,7 +163,7 @@ describe("canonical conversation identity", () => {
 
       expect(db.getSession({ surfaceIdentity: surface, chatKey: nativeB }, "codex")).toBeNull();
       expect(db.getSession({ surfaceIdentity: surface, chatKey: nativeA }, "codex")).toBe("session-a");
-      expect(db.searchConvTurns(nativeB, "beta")).toEqual([]);
+      expect(db.searchConvTurns(nativeB, "beta").some((row) => row.text.includes("beta marker"))).toBe(true);
       expect(db.searchConvTurns(nativeA, "alpha").some((row) => row.text.includes("alpha marker"))).toBe(true);
       expect(db.pendingMsgCount(surface, nativeB)).toBe(0);
       expect(db.pendingMsgCount(surface, nativeA)).toBe(1);

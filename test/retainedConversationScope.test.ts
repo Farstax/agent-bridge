@@ -14,7 +14,7 @@ function tempPath(label: string): string {
 }
 
 describe("authorized retained conversation scope", () => {
-  it("keeps recent, automatic context, status, and clear inside the canonical surface", () => {
+  it("keeps recent, automatic context, status, and search inside the canonical surface", () => {
     const path = tempPath("canonical");
     const db = openDb(path);
     try {
@@ -34,8 +34,7 @@ describe("authorized retained conversation scope", () => {
       expect(context).not.toContain("discord-only");
       expect(db.getConvStatus("42", "telegram:interactive").turnCount).toBe(1);
 
-      db.clearConvHistory("42", "telegram:interactive");
-      expect(db.searchAuthorizedConvTurns({ scope: "conversation", surfaceIdentity: "telegram:interactive", chatKey: "42" }, "telegram-only")).toHaveLength(0);
+      expect(db.searchAuthorizedConvTurns({ scope: "conversation", surfaceIdentity: "telegram:interactive", chatKey: "42" }, "telegram-only")).toHaveLength(1);
       expect(db.searchAuthorizedConvTurns({ scope: "conversation", surfaceIdentity: "discord:interactive", chatKey: "42" }, "discord-only")).toHaveLength(1);
     } finally {
       db.close();
