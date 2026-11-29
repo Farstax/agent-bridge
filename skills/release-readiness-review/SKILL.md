@@ -9,13 +9,13 @@ This skill owns the `review it` command. The reviewer's job is to try to disprov
 
 ## Independence by review phase
 
-A qualifying `review it` is a **fresh, read-only, adversarial phase** against one pinned PR head. Independence means **separating implementation from judgement**, not requiring a second contributor, agent, provider, model, account, or chat. The same agent that implemented the code may perform the final review, including in the same session, after explicitly ending implementation and switching to this phase. Prefer a separate native subagent/reviewer (with a different available provider when practical) or an external GitHub-connected reviewer when readily available, but neither is mandatory.
+A qualifying `review it` is a **fresh, read-only, adversarial phase** against one pinned PR head. Independence means **separating implementation from judgement**, not requiring a second contributor, agent, provider, model, account, or chat. The same agent that implemented the code may perform the final review, including in the same session, after explicitly ending implementation and switching to this phase; required CI need not have completed. Prefer a separate native subagent/reviewer (with a different available provider when practical) or an external GitHub-connected reviewer when readily available, but neither is mandatory.
 
-For a same-agent final review, confirm that required exact-head CI has passed, pin that head, then **re-derive the expected outcome from the issue and acceptance criteria**, inspect the actual diff and relevant repository source/tests/checks using working repository read/search tools, and actively search for reasons to reject it. Never use the implementation narrative or green CI alone as a PASS. Review tools and actions are **read-only**: no edits, commits, PR updates, merges, releases, or deployments during the review, even if write-capable tools are available. No extra review infrastructure or permission system is required.
+For any qualifying review, finish implementation and focused validation, pin the candidate head, then **re-derive the expected outcome from the issue and acceptance criteria**, inspect the actual diff and relevant repository source/tests/checks using working repository read/search tools, and actively search for reasons to reject it. Never use the implementation narrative or green CI alone as a PASS. Review tools and actions are **read-only**: no edits, commits, PR updates, merges, releases, or deployments during the review, even if write-capable tools are available. No extra review infrastructure or permission system is required.
 
-Record a head-pinned PASS or actionable findings in the PR conversation or COMMENT review, with what was inspected, evidence, limits, and whether this was a **same-agent phase**, separate native reviewer, or separate external GitHub-connected reviewer. A comment from the sole maintainer is acceptable evidence of the recorded assessment, not a second human GitHub APPROVE. Never claim a separate reviewer identity when there was none.
+Record a head-pinned source-review PASS or actionable findings in the PR conversation or COMMENT review, with what was inspected, evidence, limits, and whether this was a **same-agent phase**, separate native reviewer, or separate external GitHub-connected reviewer. A comment from the sole maintainer is acceptable evidence of the recorded assessment, not a second human GitHub APPROVE. Never claim a separate reviewer identity when there was none.
 
-A finding that requires mutation **ends the review phase**. Record findings first, return to implementation, repair, rerun invalidated checks and perform a fresh review of the new exact head. If real source inspection or required CI evidence is unavailable, report the blocker rather than grant PASS. Do not bypass repository merge or deployment authority.
+A finding that requires mutation **ends the review phase**. Record findings first, return to implementation, repair, rerun invalidated checks and perform a fresh review of the new exact head. If real source inspection is unavailable, report the blocker rather than grant a source-review PASS. A source-review PASS with mandatory evidence pending is not a merge-readiness PASS; identify the pending evidence explicitly. Do not bypass repository merge or deployment authority.
 
 Before reading the implementation in detail, independently restate the intended observable outcome, actor/resource/authority, and important non-goals. If that contract is wrong or incomplete, report it rather than reviewing the wrong solution more carefully.
 
@@ -44,7 +44,7 @@ When the affected journey crosses owners or execution environments (such as host
 
 Treat tests/CI as evidence. Challenge a mock, synthetic request, source-shape assertion, or helper-only test when it does not reach the consequential production boundary.
 
-Before recording a readiness PASS, check that each mandatory acceptance criterion has a **finite, executable proof path** (automated test, bounded agent runtime check, or justified user validation) and that the supplied evidence actually proves the required boundary. Flag missing access, unsafe or indefinite scenarios, and mock-only claims as actionable evidence gaps; do not waive security or vendor integration requirements, or create another approval stage.
+Before recording a source-review PASS, check that each mandatory acceptance criterion has a **finite, executable proof path** (automated test, bounded agent runtime check, or justified user validation). Before declaring merge readiness, confirm that the supplied evidence actually proves each mandatory criterion at the required boundary. Flag missing access, unsafe or indefinite scenarios, and mock-only claims as actionable evidence gaps; do not waive security or vendor integration requirements, or create another approval stage.
 
 ## Simplification changes
 
@@ -52,7 +52,7 @@ When a change reduces instructions, context, skills, or verification, prove the 
 
 ## Findings
 
-Return either **PASS** or deterministic findings. Each finding should contain only what makes it actionable:
+Return either a head-pinned **source-review PASS** (explicitly identify any pending mandatory evidence) or deterministic findings. Each finding should contain only what makes it actionable:
 
 - severity;
 - violated invariant;
@@ -65,7 +65,7 @@ A finding that requires mutation ends that review of the pinned head. The implem
 
 ## Qualification placement
 
-Where practical, conduct an early read-only adversarial review before expensive final full-suite qualification to find defects cheaply. An early review does not establish final readiness when mandatory evidence is pending. For final readiness, the exact merge-candidate head must satisfy the required checks and the review contract above, including the same-agent final-review requirement to judge the candidate after required exact-head CI passes. Reuse still-valid head-pinned evidence rather than repeating checks or requiring another review solely because the workflow advanced; a subsequent head change or materially changed evidence invalidates the conclusions that depend on it.
+Conduct the qualifying read-only adversarial source review before expensive final full-suite qualification by default. Review and CI may overlap on the same pinned head when useful. Final merge readiness requires both a source-review PASS and passing required exact-head CI, all mandatory acceptance evidence, resolved/re-reviewed blocking findings, and mergeability against current main. Once CI finishes, verify the exact head, assess new evidence against the acceptance contract, and revisit affected conclusions if it materially changes them; do not repeat the source review just because CI finished. A head change requires a fresh review of the new candidate and invalidates head-dependent checks. Reuse evidence that remains valid. Never treat pending, skipped or failed required evidence as a readiness PASS.
 
 For release/deploy readiness, additionally inspect the merged delta, relevant migrations/rollback, release identity/artifact provenance, and post-release/deploy signals without reopening already-reviewed implementation work absent a concrete integration risk.
 
