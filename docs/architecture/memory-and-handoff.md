@@ -139,16 +139,15 @@ The human-facing `/context` command is diagnostics only. It reports retained-tur
 
 ## Reset Semantics
 
-`/reset` is the explicit user-controlled history deletion path for the current conversation scope.
+`/reset` restarts the selected provider's native session without deleting saved conversation history.
 
 It clears:
 
 - the scoped provider session;
 - pending work for that conversation;
-- retained conversation turns;
-- historical summaries for that conversation.
+- working notes (scratchpad).
 
-It does not delete unrelated conversations or perform global historical-memory cleanup.
+Retained conversation turns, display correlation metadata and historical summaries remain unchanged. The next fresh provider session uses the existing retained-context policy. Reset does not delete unrelated conversations or perform global historical-memory cleanup.
 
 ## Persistence and Data Safety
 

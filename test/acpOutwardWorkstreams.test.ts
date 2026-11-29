@@ -256,8 +256,6 @@ describe("outward ACP Workstreams (#1101)", () => {
     expect(users.map((row) => row.text)).toEqual(["identical prompt", "identical prompt"]);
     expect(f.db.getRecentConvTurns("acp:correlated", 10, undefined, OUTWARD_ACP_SURFACE)
       .filter((turn) => turn.role === "user").map((turn) => turn.text)).toEqual(["identical prompt", "identical prompt"]);
-    f.db.clearConvHistory("acp:correlated", OUTWARD_ACP_SURFACE);
-    expect(f.db.raw.prepare("SELECT key FROM settings WHERE key LIKE ?").all(`${OUTWARD_USER_TURN_OPERATION_PREFIX}%`)).toEqual([]);
   });
 
   it("uses the last retained assistant completion time for combined responses", async () => {

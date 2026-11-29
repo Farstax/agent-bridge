@@ -1919,7 +1919,7 @@ describe("BridgeEngine", () => {
   });
 
   describe("/reset command", () => {
-    it("clears surface-visible retained history without deleting ambiguous retired summaries", async () => {
+    it("restarts only the scoped session and preserves retained turns and retired summaries", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const client = makeMockClient();
 
@@ -1944,7 +1944,7 @@ describe("BridgeEngine", () => {
       );
 
       await engine.handleMessages([makeMessage("/reset")]);
-      expect(db.getConvStatus("100", "test").turnCount).toBe(0);
+      expect(db.getRecentConvTurns("100", 10, undefined, "test").map((turn) => turn.text)).toEqual(["important context"]);
       expect(db.getConvStatus("100", "test").latestSummaryAt).toBeNull();
       expect(db.getLatestConvSummary("100")?.summary_md).toContain("important work");
       expect(getGrokSession(db, "100")).toBeNull();
@@ -1953,16 +1953,18 @@ describe("BridgeEngine", () => {
       expect(getGrokSession(db, "200")).toBe("other-session");
     });
 
-    it("re-seeds baseline fresh-session context after reset without restoring deleted history", async () => {
+    it("resumes the old session before reset, then starts and resumes a fresh session with retained context", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const client = makeMockClient();
       db.addConvTurn("100", "user", "prior context");
       db.addConvSummary("100", 1, 1, "Current objective:\n- prior work");
+      setGrokSession(db, "100", "existing-session");
 
-      let capturedPrompt = "";
+      const invocations: string[][] = [];
       const runCli = vi.fn().mockImplementation(async (_cmd: string, args: string[]) => {
-        capturedPrompt = args[1];
-        return cursorResult("done");
+        invocations.push(args);
+        const resumeAt = args.indexOf("--resume");
+        return cursorResult("done", resumeAt >= 0 ? args[resumeAt + 1] : "new-session");
       });
       const engine = new BridgeEngine(
         {
@@ -1980,9 +1982,18 @@ describe("BridgeEngine", () => {
         acpEngineExec(runCli),
       );
 
+      await engine.handleMessages([makeMessage("hello before reset")]);
+      expect(invocations[0]).toContain("--resume");
+      expect(invocations[0][invocations[0].indexOf("--resume") + 1]).toBe("existing-session");
+      const before = db.getRecentConvTurns("100", 20, undefined, "test");
       await engine.handleMessages([makeMessage("/reset")]);
+      expect(getGrokSession(db, "100")).toBeNull();
+      expect(db.getRecentConvTurns("100", 20, undefined, "test")).toEqual(before);
       await engine.handleMessages([makeMessage("hello after reset")]);
-      expect(capturedPrompt).not.toContain("prior context");
+      expect(invocations[1]).not.toContain("--resume");
+      expect(getGrokSession(db, "100")).toBe("new-session");
+      const capturedPrompt = invocations[1][1];
+      expect(capturedPrompt).toContain("prior context");
       expect(capturedPrompt).not.toContain("Current objective:");
       expect(capturedPrompt).toContain("[Managed workspace context]");
       expect(capturedPrompt).toContain("Role: Farstax control-plane agent");
@@ -1990,6 +2001,10 @@ describe("BridgeEngine", () => {
       expect(capturedPrompt).toContain("Active model: claude-primary");
       expect(capturedPrompt).toContain("Response contract:");
       expect(capturedPrompt).toContain("hello after reset");
+      await engine.handleMessages([makeMessage("next ordinary turn")]);
+      expect(invocations[2]).toContain("--resume");
+      expect(invocations[2][invocations[2].indexOf("--resume") + 1]).toBe("new-session");
+      expect(db.getRecentConvTurns("100", 20, undefined, "test").slice(0, before.length)).toEqual(before);
     });
   });
 

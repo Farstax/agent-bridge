@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
 import { openDb, type BridgeDb } from "../src/db.js";
+import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { effortSettingKey } from "../src/effort.js";
 import { clearAcpSessionConfigSnapshot, replaceAcpSessionConfigSnapshot } from "../src/acp/sessionConfig.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
@@ -270,7 +271,7 @@ describe("outward ACP commands", () => {
     });
   }
 
-  it("requires confirmation for /reset and clears history but not persistent shared/Workstream context", async () => {
+  it("requires confirmation for /reset and restarts the provider session without deleting persisted history", async () => {
     const { run, app, db, root } = setup();
     const shared = join(root, ".agent-bridge/context/shared");
     const workstream = join(root, ".agent-bridge/context/workstreams/s1");
@@ -280,15 +281,32 @@ describe("outward ACP commands", () => {
     const workstreamFile = join(workstream, "README.md");
     writeFileSync(sharedFile, "company context persists");
     writeFileSync(workstreamFile, "workstream context persists");
-    await connectWithAcpInitialization(acp.client({ name: "t" }), app, (agent) =>
-      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "hello" }] }));
-    expect(db.getConvStatus("acp:c1", OUTWARD_ACP_SURFACE).turnCount).toBe(2);
+    const submit = (text: string, operationId: string) => connectWithAcpInitialization(acp.client({ name: "t" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text }], _meta: { "agent-bridge/request-id": operationId } }));
+    await submit("hello", "before-reset");
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    const before = db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity);
+    expect(before.turns.map((turn) => turn.role)).toEqual(["user", "assistant"]);
+    expect(before.turns[0]?.operationId).toBe("before-reset");
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
     await expect(run({ command: "reset" })).rejects.toMatchObject({ code: -32602 });
-    expect(db.getConvStatus("acp:c1", OUTWARD_ACP_SURFACE).turnCount).toBe(2);
+    expect(db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity)).toEqual(before);
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
     expect((await run({ command: "reset", confirm: true })).text).toContain("session reset");
-    expect(db.getConvStatus("acp:c1", OUTWARD_ACP_SURFACE).turnCount).toBe(0);
+    expect(db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity)).toEqual(before);
+    expect(lookupProviderSession(db, identity, "codex")).toBeNull();
     expect(readFileSync(sharedFile, "utf8")).toBe("company context persists");
     expect(readFileSync(workstreamFile, "utf8")).toBe("workstream context persists");
+    await submit("after reset", "after-reset");
+    const after = db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity);
+    expect(after.turnCount).toBe(before.turnCount + 1);
+    expect(after.turns.slice(0, before.turns.length)).toEqual(before.turns);
+    expect(after.turns[before.turns.length]).toMatchObject({ text: "after reset", operationId: "after-reset" });
+    db.close();
+    dbs.splice(dbs.indexOf(db), 1);
+    const reopened = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    dbs.push(reopened);
+    expect(reopened.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity)).toEqual(after);
   });
 
   it("switches provider through /cli options and rejects tokens that were not offered", async () => {

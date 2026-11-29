@@ -225,9 +225,8 @@ export function handleCommand(
   if (text === "/reset") {
     cancelPendingRunContinuationsForChat(db, surfaceIdentity, chatId, "session reset by user");
     persistProviderSession(db, { surfaceIdentity, chatKey: chatId }, kind, null);
-    db.clearConvHistory(chatId, surfaceIdentity);
     resetScratch(db.raw, { surfaceIdentity, chatKey: chatId });
-    return { kind: "message", text: `${kind} session reset. Pending work, working notes and conversation history cleared.` };
+    return { kind: "message", text: `${kind} session reset. Pending work and working notes cleared. Conversation history retained.` };
   }
 
   if (text === "/models") {
@@ -308,7 +307,7 @@ export function buildTelegramCommands(kind: ChainCliKind): Array<{ command: stri
     { command: "models",   description: "Switch model" },
     { command: "effort",   description: "Switch reasoning effort" },
     { command: "queue_mode", description: "Set busy-message handling" },
-    { command: "reset",    description: "Reset session and clear conversation history" },
+    { command: "reset",    description: "Reset provider session; retain conversation history" },
     { command: "stop",     description: "Abort running execution" },
     { command: "context",  description: "Show context status" },
     { command: "btw",      description: "Fresh read-only side question" },

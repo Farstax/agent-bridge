@@ -255,27 +255,3 @@ describe("pending messages", () => {
     expect(db.dequeueMsgs("telegram:claude", "chat:1").map((msg) => msg.prompt)).toEqual(["other work"]);
   });
 });
-
-describe("history reset storage", () => {
-  it("clears retained turns and historical summaries only for the selected chat", () => {
-    db.addConvTurn("chat:1", "user", "delete me");
-    db.addConvTurn("chat:2", "user", "keep me");
-    const first = db.getRecentConvTurns("chat:1", 1)[0];
-    const second = db.getRecentConvTurns("chat:2", 1)[0];
-    db.raw.prepare(
-      `INSERT INTO conversation_summaries (chat_key, range_start_turn_id, range_end_turn_id, summary_md)
-       VALUES (?, ?, ?, ?)`,
-    ).run("chat:1", first.id, first.id, "old one");
-    db.raw.prepare(
-      `INSERT INTO conversation_summaries (chat_key, range_start_turn_id, range_end_turn_id, summary_md)
-       VALUES (?, ?, ?, ?)`,
-    ).run("chat:2", second.id, second.id, "old two");
-
-    db.clearConvHistory("chat:1");
-
-    expect(db.getRecentConvTurns("chat:1", 10)).toEqual([]);
-    expect(db.getRecentConvTurns("chat:2", 10).map((turn) => turn.text)).toEqual(["keep me"]);
-    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM conversation_summaries WHERE chat_key = ?").get("chat:1")).toEqual({ n: 0 });
-    expect(db.raw.prepare("SELECT COUNT(*) AS n FROM conversation_summaries WHERE chat_key = ?").get("chat:2")).toEqual({ n: 1 });
-  });
-});

@@ -18,7 +18,7 @@ This is the operator policy for retained `conversation_turns` evidence.
 - Older exact turns remain available through `agent-bridge-context --recent` and `--search`. Search matches the full retained source text while rendering bounded, match-centred snippets for hits.
 - Supported runtime paths do not generate compact summaries, run manual/pre-seed/fallback compaction, or promote project memories.
 - Historical `conversation_summaries` and `project_memories` rows may remain in existing databases for compatibility and audit. They are not a supported continuity input and are not regenerated.
-- Normal operation does not automatically delete retained turns. `/reset` is the explicit user-controlled full-history deletion path for the current conversation scope; it clears that scope's provider session, pending work, retained turns, and historical summaries without affecting other conversations.
+- Normal operation, including `/reset`, does not delete retained turns. `/reset` restarts the selected provider's native session and clears pending work and working notes for the current conversation scope. Retained turns, history correlation metadata and historical summaries stay intact; normal fresh-session context seeding remains unchanged.
 - There is no age-based retention period. Storage capacity pressure is the trigger for operator intervention; this policy does not add automatic pruning or a retention daemon.
 - Cleanup, if ever required, is an explicit operator action. Before destructive cleanup, quiesce the affected service as appropriate, preserve a verified recoverable copy of the affected database and evidence, and record which database and rows are in scope.
 - After cleanup, verify SQLite integrity (`quick_check` and `foreign_key_check`) and service health. If a safe documented cleanup procedure cannot be established, do not improvise database mutation; raise a narrowly scoped follow-up issue.
@@ -40,7 +40,7 @@ Code rollback and data cleanup are separate actions. A code rollback must not be
 Current recovery evidence should cover:
 
 - reopening an existing database without losing retained conversation turns;
-- `/reset` clearing retained turns and historical summaries only for the originating conversation scope;
+- `/reset` preserving retained turns and historical summaries across database reopen while invalidating the selected provider session;
 - guarded rollout backup/integrity checks providing recoverable database copies, file/hash restoration, schema validation, and post-restore verification.
 
 The removal of legacy compaction/project-memory execution in #544 does not perform a destructive schema migration or delete historical summary/memory rows.
