@@ -57,13 +57,13 @@ describe("CI qualification ownership policy", () => {
     expect(releaseArtifact).not.toContain("pull_request:");
   });
 
-  it("runs hosted PR CI with the measured four-worker envelope while local runs keep the default (#1318)", () => {
+  it("keeps hosted PR CI at the two-worker default because four workers failed 2 of 5 exact-SHA runs (#1318)", () => {
     const ci = readFixtureFile(".github/workflows/ci.yml");
     const releaseArtifact = readFixtureFile(".github/workflows/release-artifact.yml");
     const qualifyLocal = readFixtureFile("scripts/qualify-local.sh");
     const vitest = readFixtureFile("vitest.config.ts");
 
-    expect(ci).toMatch(/AGENT_BRIDGE_TEST_MAX_WORKERS: "4"/);
+    expect(ci).not.toContain("AGENT_BRIDGE_TEST_MAX_WORKERS");
     expect(releaseArtifact).not.toContain("AGENT_BRIDGE_TEST_MAX_WORKERS");
     expect(qualifyLocal).toContain('--maxWorkers="${AGENT_BRIDGE_TEST_MAX_WORKERS}"');
     expect(vitest).toMatch(/maxWorkers:\s*2,/);
