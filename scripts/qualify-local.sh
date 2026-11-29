@@ -17,7 +17,13 @@ export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=3072}"
 
 echo "==> npm test (NODE_OPTIONS=${NODE_OPTIONS})"
 node scripts/normalize-grok-bin-symlink.mjs
-npm test
+# Hosted PR CI opts into its measured worker count (#1318); local runs keep
+# the conservative vitest.config.ts default.
+if [[ -n "${AGENT_BRIDGE_TEST_MAX_WORKERS:-}" ]]; then
+  npm test -- --maxWorkers="${AGENT_BRIDGE_TEST_MAX_WORKERS}"
+else
+  npm test
+fi
 
 echo "==> npm run typecheck"
 npm run typecheck
