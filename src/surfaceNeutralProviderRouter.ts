@@ -26,7 +26,7 @@ export interface SurfaceNeutralProviderRouterOptions {
 }
 
 export interface SurfaceNeutralProviderRouter extends Pick<BridgeEngine, "executeSurfaceNeutralTurn"> {
-  /** First routeable provider for the next Turn from this router's selection. */
+  /** Provider the next turn of this conversation starts with, after any fallback. */
   activeProvider(chatKey: string): BotKind | null;
 }
 
@@ -43,20 +43,29 @@ export function createSurfaceNeutralProviderRouter(
     ...options.providerChain.filter((provider) => provider !== options.initialProvider),
   ];
   const probe = options.isProviderAvailable ?? (() => true);
+  const fallback = new ProviderFallbackChain(
+    ordered,
+    options.db,
+    options.surfaceIdentity,
+    (provider) => probe(provider as BotKind),
+  );
+  const initialized = new Set<string>();
+
   return {
-    activeProvider(_chatKey: string): BotKind | null {
-      // A status peek predicts the next Turn, not the current Run's attempt.
-      return ordered.find(probe) ?? null;
+    activeProvider(chatKey: string): BotKind | null {
+      // Read-only peek: a status/list poll must never mutate shared per-chat
+      // routing state while a real attempt may be concurrently executing or
+      // about to advance (#1114 P0). This also covers the uninitialised-chat
+      // case correctly: chatActiveIdx defaults to the configured head either
+      // way, so an unavailable head is never advertised as nextProvider
+      // before the first turn.
+      return fallback.peekActiveCli(chatKey) as BotKind | null;
     },
     async executeSurfaceNeutralTurn(input: SurfaceNeutralTurnInput) {
-      // A failed fallback position belongs to this Run only. Each new Turn
-      // reconsiders the selected provider and currently routeable successors.
-      const fallback = new ProviderFallbackChain(
-        ordered,
-        options.db,
-        options.surfaceIdentity,
-        (provider) => probe(provider as BotKind),
-      );
+      if (!initialized.has(input.chatKey)) {
+        fallback.setActiveCli(input.chatKey, options.initialProvider);
+        initialized.add(input.chatKey);
+      }
 
       // A recovery stays inside the admitted Run and the existing finite fallback chain.
       // Each provider can receive at most one fresh, inspection-first recovery attempt.
@@ -178,7 +187,9 @@ export function createSurfaceNeutralProviderRouter(
             attemptMode = "recovery";
             continue;
           }
-          // Advance from the actual failed provider within this Run.
+          // Anchor to the provider that actually attempted and failed, not to
+          // whatever chatActiveIdx currently holds — a concurrent status peek
+          // must never be able to shift this (#1114 P0).
           const next = fallback.advance(input.chatKey, provider);
           input.onProviderRecoveryDecision?.(decision.reason, next === null, next && next !== provider
             ? { fromProvider: provider, toProvider: next as BotKind } : undefined);
