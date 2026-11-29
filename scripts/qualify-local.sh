@@ -15,14 +15,37 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # still override NODE_OPTIONS explicitly when diagnosing a different envelope.
 export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=3072}"
 
-echo "==> npm test (NODE_OPTIONS=${NODE_OPTIONS})"
-node scripts/normalize-grok-bin-symlink.mjs
-# Hosted PR CI opts into its measured worker count (#1318); local runs keep
-# the conservative vitest.config.ts default.
-if [[ -n "${AGENT_BRIDGE_TEST_MAX_WORKERS:-}" ]]; then
-  npm test -- --maxWorkers="${AGENT_BRIDGE_TEST_MAX_WORKERS}"
-else
-  npm test
+# Hosted PR CI splits the gate into two native Vitest test shards plus one
+# static job (#1318). Local and release qualification keep the default "all"
+# scope: the full unsharded suite with the vitest.config.ts worker default.
+scope="${AGENT_BRIDGE_QUALIFY_SCOPE:-all}"
+case "$scope" in
+  all|tests|static) ;;
+  *) echo "qualify:local: unknown AGENT_BRIDGE_QUALIFY_SCOPE=${scope}" >&2; exit 2 ;;
+esac
+
+if [[ "$scope" != static ]]; then
+  test_args=()
+  if [[ "$scope" == tests ]]; then
+    shard="${AGENT_BRIDGE_TEST_SHARD:-}"
+    if [[ ! "$shard" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+      echo "qualify:local: tests scope requires AGENT_BRIDGE_TEST_SHARD=<index>/<count>" >&2
+      exit 2
+    fi
+    test_args+=("--shard=${shard}")
+  fi
+  echo "==> npm test ${test_args[*]} (NODE_OPTIONS=${NODE_OPTIONS})"
+  node scripts/normalize-grok-bin-symlink.mjs
+  if (( ${#test_args[@]} )); then
+    npm test -- "${test_args[@]}"
+  else
+    npm test
+  fi
+fi
+
+if [[ "$scope" == tests ]]; then
+  echo "qualify:local: test shard ok"
+  exit 0
 fi
 
 echo "==> npm run typecheck"

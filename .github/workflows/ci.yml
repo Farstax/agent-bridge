@@ -13,10 +13,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test & Typecheck
+  # #1318: two native Vitest shards (default two workers each) on separate
+  # hosted runners. Vitest partitions test files, so each file runs exactly once.
+  test-shard:
+    name: Test shard ${{ matrix.shard }}/2
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - name: Checkout the exact event head
         uses: actions/checkout@v4
@@ -41,8 +47,61 @@ jobs:
           sudo apt-get install -y systemd-container
           systemd-nspawn --version
 
-      - name: Run repository qualification gate
+      - name: Run repository qualification gate (test shard)
         run: npm run qualify:local
         env:
           NODE_OPTIONS: "--max-old-space-size=3072"
           RUN_NSPAWN_QUALIFICATION: "1"
+          AGENT_BRIDGE_QUALIFY_SCOPE: tests
+          AGENT_BRIDGE_TEST_SHARD: "${{ matrix.shard }}/2"
+
+  static:
+    name: Typecheck & Architecture
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the exact event head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Verify the exact event head
+        run: test "$(git rev-parse HEAD)" = "${EXPECTED_SHA}"
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+
+      - run: npm ci
+
+      - name: Run repository qualification gate (static checks)
+        run: npm run qualify:local
+        env:
+          NODE_OPTIONS: "--max-old-space-size=3072"
+          AGENT_BRIDGE_QUALIFY_SCOPE: static
+
+  # Required check and release-reuse evidence. Runs even when a dependency
+  # failed, was cancelled or was skipped, and fails closed unless every
+  # expected qualification job succeeded.
+  test:
+    name: Test & Typecheck
+    needs: [test-shard, static]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every qualification job to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          node -e '
+            const needs = JSON.parse(process.env.NEEDS_JSON || "{}");
+            const bad = ["test-shard", "static"].filter((job) => needs[job]?.result !== "success");
+            if (bad.length) {
+              console.error("qualification incomplete: " + bad.map((job) => job + "=" + (needs[job]?.result ?? "missing")).join(", "));
+              process.exit(1);
+            }
+            console.log("all qualification jobs succeeded");
+          '
