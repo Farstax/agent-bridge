@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, mkdirSync, symlinkSync, readdirSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, symlinkSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { lookupProviderSession, persistProviderSession } from "../src/providers/
 import { getStoredCliPreference, setUserCliPreference } from "../src/interactiveBot.js";
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
-import { stageOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait } from "../src/acpServer/attachments.js";
+import { stageOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "../src/acpServer/attachments.js";
 import { outwardCapacityCompletionProven, resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE, type OutwardAcpPromptExecutor } from "../src/acpServer/execution.js";
 import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
@@ -591,6 +591,92 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       expect(outwardCapacityCompletionProven(reopened, claimed!)).toBe(true);
       expect(listRunContinuations(reopened, "acp:outward")[0].state).toBe("claimed");
     } finally { reopened.close(); }
+  });
+
+  it.each(["capacity", "auth"] as const)("retries the recovered selection on a later claimed capacity wake (%s)", async (failure) => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-capacity-reconsider-"));
+    roots.push(root);
+    const db = openDb(join(root, "state.sqlite"), { databaseRole: "interactive" });
+    const repo = new OutwardAcpSessionRepository(db.raw);
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:reconsider" };
+    const session = repo.create({ sessionId: "reconsider", conversationId: identity.chatKey, cwd: root });
+    setUserCliPreference(db, identity, "codex");
+    const attempted: string[] = [];
+    let recovered = false;
+    let count = 0;
+    const makeExecutor = () => new BridgeOutwardAcpPromptExecutor({
+      db, providerChain: ["codex", "claude"], isProviderAvailable: () => true,
+      enableDeferredCapacity: true, lookupSession: (id) => repo.get(id),
+      runId: () => "reconsider-" + ++count,
+      createEngine: (_session, provider) => ({
+        executeSurfaceNeutralTurn: async (turn) => {
+          attempted.push(provider);
+          expect(turn.attachments).toHaveLength(1);
+          expect(readFileSync(turn.attachments![0], "utf8")).toBe("retained input");
+          turn.collect(eventType.runStarted({
+            runId: turn.runId, bot: provider, chatId: String(turn.chatId),
+            chatKey: turn.chatKey, command: "fake", cwd: root, model: null,
+          }));
+          if (!recovered || provider !== "codex") {
+            throw attachProviderFailureEvidence(new Error(provider === "codex" && failure === "auth"
+              ? "Authentication required" : "MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+          }
+          return { text: "recovered result", sessionId: "codex-native", stopReason: "end_turn" };
+        },
+      }),
+    });
+    const desk = makeExecutor();
+    const worker = makeExecutor();
+    const input = { session, prompt: "accepted task", requestId: "retry", busyMessages: true,
+      deferCapacity: true, signal: new AbortController().signal, onUpdate: () => undefined };
+    try {
+      await stageOutwardAcpAttachments(root, [
+        { type: "resource", resource: { uri: "file:///report.txt", mimeType: "text/plain", text: "retained input" } },
+      ], async (files) => {
+        const response = await desk.execute({ ...input, attachments: files });
+        expect(response._meta).toMatchObject({ "agent-bridge": { outcome: "deferred" } });
+      });
+      expect(attempted).toEqual(["codex", "claude"]);
+      const original = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
+      expect(original).toMatchObject({ state: "pending", capacityWait: true, outward: { attachmentCount: 1 } });
+      const receiptKey = "outward-queue-receipt:acp-request:reconsider:retry";
+      const receipt = db.getSetting(receiptKey);
+      expect(JSON.parse(receipt!)).toMatchObject({ outcome: "deferred", continuationId: original.id });
+      const claims: string[] = [];
+      const dispatch: Parameters<typeof scanRunContinuations>[2] = async (wait) => {
+        claims.push(wait.claimToken!);
+        const completed = await resumeOutwardCapacityWait(db, (id) => repo.get(id), worker, wait);
+        if (completed) {
+          expect(outwardCapacityCompletionProven(db, wait)).toBe(true);
+          await releaseRetainedOutwardAcpAttachments(root, wait.id);
+        }
+        return completed;
+      };
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(original.dueAt) + 1);
+      expect(attempted).toEqual(["codex", "claude", "codex", "claude"]);
+      const pending = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
+      expect(pending).toMatchObject({ id: original.id, state: "pending" });
+      expect(pending.successorRunId).toBeUndefined();
+      expect(getStoredCliPreference(db, identity)).toBe("codex");
+      expect(readdirSync(root).some((name) => name.startsWith(".agent-bridge-attachments-wait-"))).toBe(true);
+
+      recovered = true;
+      const now = Date.parse(pending.dueAt) + 1;
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, now);
+      expect(attempted).toEqual(["codex", "claude", "codex", "claude", "codex"]);
+      const completed = listRunContinuations(db, OUTWARD_ACP_SURFACE);
+      expect(completed).toEqual([expect.objectContaining({ id: original.id, state: "completed", successorRunId: "reconsider-3" })]);
+      expect(db.getRun("reconsider-3")).toMatchObject({ status: "done", bot: "codex" });
+      expect(new Set(claims).size).toBe(2);
+      expect(readdirSync(root).some((name) => name.startsWith(".agent-bridge-attachments-wait-"))).toBe(false);
+      expect(getStoredCliPreference(db, identity)).toBe("codex");
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, now + 300_001);
+      await desk.execute(input); // The accepted request receipt must prevent a second Run.
+      expect(attempted).toHaveLength(5);
+      expect(db.getSetting(receiptKey)).toBe(receipt);
+      expect(db.getRecentConvTurns(identity.chatKey, 20, undefined, OUTWARD_ACP_SURFACE)
+        .filter((turn) => turn.role === "user").map((turn) => turn.text)).toEqual(["accepted task"]);
+    } finally { await desk.shutdown(); await worker.shutdown(); db.close(); }
   });
 
   it("Stop cancels a claimed capacity successor, updates its receipt and releases retained attachments", async () => {

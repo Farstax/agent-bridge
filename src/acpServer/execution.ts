@@ -128,10 +128,7 @@ export interface OutwardWorkstreamStatus {
   selectedProvider: BotKind;
   /** True once this Workstream has a durable provider choice. */
   hasProviderPreference: boolean;
-  /**
-   * Provider the next Run starts with. Differs from the selection after an
-   * in-process fallback; a restart returns to the selection.
-   */
+  /** Provider the next Run starts with from its current selection. */
   nextProvider: BotKind | null;
   /** Configured chain members, with current routeability. */
   providers: Array<{ id: BotKind; available: boolean }>;
@@ -295,13 +292,6 @@ function sweepDelay(done: Promise<void>): Promise<void> {
 
 export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor, OutwardWorkstreamControl {
   private readonly active = new Map<string, ActiveOutwardExecution>();
-  // One router per conversation, reused across turns so that a fallback
-  // chosen on an earlier turn stays the active provider on later turns
-  // (matches Telegram's per-chat ProviderFallbackChain lifetime) rather than
-  // silently retrying an already-exhausted head provider every turn.
-  // A router is rebuilt only when the Workstream's durable provider selection
-  // changes, which can only happen while no Run holds the conversation lane.
-  private readonly routers = new Map<string, { provider: BotKind; router: SurfaceNeutralProviderRouter }>();
   private pendingPrompts = 0;
   private pendingPromptsDone: (() => void) | null = null;
 
@@ -324,12 +314,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return stored && this.options.providerChain.includes(stored as BotKind) ? stored as BotKind : this.options.providerChain[0];
   }
 
-  private routerFor(session: OutwardAcpSessionRecord, initialProvider: BotKind, freshRouter = false): SurfaceNeutralProviderRouter {
-    const existing = this.routers.get(session.conversationId);
-    if (!freshRouter && existing?.provider === initialProvider) return existing.router;
+  private routerFor(session: OutwardAcpSessionRecord, initialProvider: BotKind): SurfaceNeutralProviderRouter {
     const { db, providerChain, createEngine, isProviderAvailable } = this.options;
     const durablySelected = getStoredCliPreference(db, this.identity(session)) === initialProvider;
-    const router = createSurfaceNeutralProviderRouter({
+    return createSurfaceNeutralProviderRouter({
       db,
       // A durably selected provider is attempted first. Local credential
       // observations cannot silently redirect a Connected Desk subscription;
@@ -340,8 +328,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       providerChain,
       engineForProvider: (attemptProvider) => createEngine(session, attemptProvider),
     });
-    if (!freshRouter) this.routers.set(session.conversationId, { provider: initialProvider, router });
-    return router;
   }
 
   status(session: OutwardAcpSessionRecord): OutwardWorkstreamStatus {
@@ -406,16 +392,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const storedProvider = getStoredCliPreference(db, this.identity(session));
     const selectedProvider = storedProvider && providerChain.includes(storedProvider as BotKind)
       ? storedProvider as BotKind : providerChain[0];
-    const cached = this.routers.get(session.conversationId);
     return {
       state,
       queued,
       selectedProvider,
       hasProviderPreference: storedProvider !== null,
-      nextProvider: cached?.provider === selectedProvider ? cached.router.activeProvider(session.conversationId)
-        : storedProvider ? selectedProvider
-          : [selectedProvider, ...providerChain.filter((provider) => provider !== selectedProvider)]
-            .find(providerIsAvailable) ?? null,
+      nextProvider: storedProvider === selectedProvider ? selectedProvider
+        : [selectedProvider, ...providerChain.filter((provider) => provider !== selectedProvider)]
+          .find(providerIsAvailable) ?? null,
       providers: providerChain.map((id) => ({ id, available: providerIsAvailable(id) })),
       lastRun: run ? {
         runId: run.run_id,
@@ -460,7 +444,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         const revision = outwardSelectionRevision(db, session.conversationId);
         if (revision >= Number.MAX_SAFE_INTEGER) throw new Error("outward selection revision exhausted");
         db.setSetting(outwardSelectionRevisionKey(session.conversationId), String(revision + 1));
-        this.routers.delete(session.conversationId);
       }
     });
     return this.status(session);
@@ -1066,7 +1049,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       };
 
       activeProvider = provider;
-      const result = await this.routerFor(input.session, provider, Boolean(input.ordinaryResume)).executeSurfaceNeutralTurn({
+      const result = await this.routerFor(input.session, provider).executeSurfaceNeutralTurn({
         prompt: continuationObjective === undefined ? input.prompt : input.prompt
           + "\nPreviously accepted objective (reference only; inspect prior effects and never blindly replay):\n"
           + continuationObjective.slice(0, 20_000),
@@ -1188,7 +1171,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           console.warn("[acp:outward] could not reclaim cancelled Desk artifacts");
         });
       }
-      if (!cancelled && result.text && actualProvider !== provider) this.routers.delete(input.session.conversationId);
       if (!cancelled && result.text && !previewEmitted) {
         await sendUpdate({
           sessionUpdate: "agent_message_chunk",
