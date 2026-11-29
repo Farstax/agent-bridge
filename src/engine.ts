@@ -11,9 +11,9 @@ import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition } from "./runOutcome.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
 import { randomUUID } from "node:crypto";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { readFileSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import {
   buildCliInvocation,
   buildExecutionOptions,
@@ -289,13 +289,10 @@ export class BridgeEngine {
     if (this.opts.workingDir || !this.opts.isolatedConversationDirectories || !chatKey) {
       return this.opts.workingDir ?? getCliWorkingDir(executionKind);
     }
-    const source = getCliWorkingDir();
     const identity = { surfaceIdentity: this.surfaceIdentity, chatKey };
     const key = conversationDirectorySettingKey(identity);
     const stored = this.db.getSetting(key);
     if (stored === "legacy") return getCliWorkingDir(executionKind);
-    const expected = conversationDirectoryPath(source, identity);
-    if (stored && stored !== expected) throw new Error("conversation directory owner changed");
     if (!stored) {
       // Preserve established conversations in their existing checkout.
       // An initial admitted user turn has no earlier assistant reply.
@@ -306,6 +303,21 @@ export class BridgeEngine {
         return getCliWorkingDir(executionKind);
       }
     }
+    // The standalone services point BRIDGE_PROJECT_DIR at the immutable active
+    // release for runtime assets. Conversation ownership must outlive that release.
+    let source = getCliWorkingDir();
+    const release = process.env.BRIDGE_CURRENT_RELEASE_DIR;
+    if (release && (source === release || (existsSync(release) && realpathSync(source) === realpathSync(release)))) {
+      const workspace = process.env.BRIDGE_ROOT_DIR;
+      if (!workspace) throw new Error("BRIDGE_ROOT_DIR is required for release-managed conversation directories");
+      source = realpathSync(workspace);
+      const releases = dirname(realpathSync(release));
+      if (source === releases || source.startsWith(releases + sep)) {
+        throw new Error("conversation workspace must be outside the release tree");
+      }
+    }
+    const expected = conversationDirectoryPath(source, identity);
+    if (stored && stored !== expected) throw new Error("conversation directory owner changed");
     const cwd = ensureConversationDirectory(source, identity);
     if (!stored) this.db.setSetting(key, cwd);
     return cwd;

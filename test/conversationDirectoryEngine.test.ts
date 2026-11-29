@@ -90,6 +90,24 @@ describe("messaging conversation execution directory (#1179)", () => {
       expect(workingDir(engine("slack:interactive"), "codex", "new-chat")).not.toBe(first);
       db.addConvTurn("legacy-chat", "assistant", "previous reply", undefined, { surfaceIdentity: surface });
       expect(workingDir(engine(surface), "claude", "legacy-chat")).toBe(claude);
+      // Canonical aliases and rollback of the active release pointer must not
+      // change the persistent directory selected by this runtime.
+      vi.stubEnv("BRIDGE_PROJECT_DIR", secondRelease);
+      expect(workingDir(engine(surface), "claude", "new-chat")).toBe(first);
+      vi.stubEnv("BRIDGE_PROJECT_DIR", current);
+      unlinkSync(current);
+      symlinkSync(firstRelease, current);
+      expect(workingDir(engine(surface), "codex", "new-chat")).toBe(first);
+      expect(existsSync(join(firstRelease, ".agent-bridge-conversations"))).toBe(false);
+      expect(existsSync(join(secondRelease, ".agent-bridge-conversations"))).toBe(false);
+      // Never silently relocate existing work or fall back to the release tree.
+      vi.stubEnv("BRIDGE_ROOT_DIR", secondRelease);
+      expect(() => workingDir(engine(surface), "codex", "new-chat")).toThrow(/outside the release tree/);
+      vi.stubEnv("BRIDGE_ROOT_DIR", undefined);
+      expect(() => workingDir(engine(surface), "codex", "new-chat")).toThrow(/BRIDGE_ROOT_DIR is required/);
+      expect(workingDir(engine(surface), "claude", "legacy-chat")).toBe(claude);
+      vi.stubEnv("BRIDGE_ROOT_DIR", workspace);
+      expect(workingDir(engine(surface), "codex", "new-chat")).toBe(first);
     } finally {
       db.close();
       chmodSync(firstRelease, 0o755);
