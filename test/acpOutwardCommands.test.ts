@@ -270,7 +270,7 @@ describe("outward ACP commands", () => {
     });
   }
 
-  it("requires confirmation for /reset and clears history but not persistent shared/Workstream context", async () => {
+  it("requires confirmation for /reset and restarts the provider session without deleting persisted history", async () => {
     const { run, app, db, root } = setup();
     const shared = join(root, ".agent-bridge/context/shared");
     const workstream = join(root, ".agent-bridge/context/workstreams/s1");
@@ -282,11 +282,19 @@ describe("outward ACP commands", () => {
     writeFileSync(workstreamFile, "workstream context persists");
     await connectWithAcpInitialization(acp.client({ name: "t" }), app, (agent) =>
       agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "hello" }] }));
-    expect(db.getConvStatus("acp:c1", OUTWARD_ACP_SURFACE).turnCount).toBe(2);
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    const before = db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity);
+    expect(before.turns.map((turn) => turn.role)).toEqual(["user", "assistant"]);
     await expect(run({ command: "reset" })).rejects.toMatchObject({ code: -32602 });
     expect(db.getConvStatus("acp:c1", OUTWARD_ACP_SURFACE).turnCount).toBe(2);
     expect((await run({ command: "reset", confirm: true })).text).toContain("session reset");
-    expect(db.getConvStatus("acp:c1", OUTWARD_ACP_SURFACE).turnCount).toBe(0);
+    expect(db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity)).toEqual(before);
+    const reopened = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      expect(reopened.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity)).toEqual(before);
+    } finally {
+      reopened.close();
+    }
     expect(readFileSync(sharedFile, "utf8")).toBe("company context persists");
     expect(readFileSync(workstreamFile, "utf8")).toBe("workstream context persists");
   });
