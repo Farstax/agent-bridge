@@ -57,6 +57,18 @@ describe("CI qualification ownership policy", () => {
     expect(releaseArtifact).not.toContain("pull_request:");
   });
 
+  it("runs hosted PR CI with the measured four-worker envelope while local runs keep the default (#1318)", () => {
+    const ci = readFixtureFile(".github/workflows/ci.yml");
+    const releaseArtifact = readFixtureFile(".github/workflows/release-artifact.yml");
+    const qualifyLocal = readFixtureFile("scripts/qualify-local.sh");
+    const vitest = readFixtureFile("vitest.config.ts");
+
+    expect(ci).toMatch(/AGENT_BRIDGE_TEST_MAX_WORKERS: "4"/);
+    expect(releaseArtifact).not.toContain("AGENT_BRIDGE_TEST_MAX_WORKERS");
+    expect(qualifyLocal).toContain('--maxWorkers="${AGENT_BRIDGE_TEST_MAX_WORKERS}"');
+    expect(vitest).toMatch(/maxWorkers:\s*2,/);
+  });
+
   it("qualifies test-runtime changes with bounded resource stress only when the PR is ready", () => {
     const ci = readFixtureFile(".github/workflows/ci.yml");
     const stress = readFixtureFile(".github/workflows/resource-stress.yml");

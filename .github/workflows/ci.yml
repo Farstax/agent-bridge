@@ -46,3 +46,4 @@ jobs:
         env:
           NODE_OPTIONS: "--max-old-space-size=3072"
           RUN_NSPAWN_QUALIFICATION: "1"
+          AGENT_BRIDGE_TEST_MAX_WORKERS: "4"
