@@ -11,9 +11,9 @@ import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition } from "./runOutcome.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
 import { randomUUID } from "node:crypto";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { readFileSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import {
   buildCliInvocation,
   buildExecutionOptions,
@@ -236,6 +236,11 @@ function hookContext(chatId: number | string, chatKey: string, threadId?: number
   return { chatId, chatKey, threadId };
 }
 
+function isActiveReleaseDirectory(path: string, release = process.env.BRIDGE_CURRENT_RELEASE_DIR): boolean {
+  return Boolean(release && (path === release
+    || (existsSync(path) && existsSync(release) && realpathSync(path) === realpathSync(release))));
+}
+
 export class BridgeEngine {
   readonly kind: string;
   readonly client: MessagingPlatform;
@@ -289,13 +294,10 @@ export class BridgeEngine {
     if (this.opts.workingDir || !this.opts.isolatedConversationDirectories || !chatKey) {
       return this.opts.workingDir ?? getCliWorkingDir(executionKind);
     }
-    const source = getCliWorkingDir();
     const identity = { surfaceIdentity: this.surfaceIdentity, chatKey };
     const key = conversationDirectorySettingKey(identity);
     const stored = this.db.getSetting(key);
     if (stored === "legacy") return getCliWorkingDir(executionKind);
-    const expected = conversationDirectoryPath(source, identity);
-    if (stored && stored !== expected) throw new Error("conversation directory owner changed");
     if (!stored) {
       // Preserve established conversations in their existing checkout.
       // An initial admitted user turn has no earlier assistant reply.
@@ -306,6 +308,21 @@ export class BridgeEngine {
         return getCliWorkingDir(executionKind);
       }
     }
+    // The standalone services point BRIDGE_PROJECT_DIR at the immutable active
+    // release for runtime assets. Conversation ownership must outlive that release.
+    let source = getCliWorkingDir();
+    const release = process.env.BRIDGE_CURRENT_RELEASE_DIR;
+    if (release && isActiveReleaseDirectory(source, release)) {
+      const workspace = process.env.BRIDGE_ROOT_DIR;
+      if (!workspace) throw new Error("BRIDGE_ROOT_DIR is required for release-managed conversation directories");
+      source = realpathSync(workspace);
+      const releases = dirname(realpathSync(release));
+      if (source === releases || source.startsWith(releases + sep)) {
+        throw new Error("conversation workspace must be outside the release tree");
+      }
+    }
+    const expected = conversationDirectoryPath(source, identity);
+    if (stored && stored !== expected) throw new Error("conversation directory owner changed");
     const cwd = ensureConversationDirectory(source, identity);
     if (!stored) this.db.setSetting(key, cwd);
     return cwd;
@@ -2059,9 +2076,13 @@ export class BridgeEngine {
     const sourceDir = this.opts.sourceWorkspaceDir
       ?? (this.opts.isolatedConversationDirectories ? getCliWorkingDir(executionKind) : null);
     const isolatedDir = sourceDir && includeFreshContext ? this._workingDir(executionKind, chatKey) : null;
-    const workspacePrompt = isolatedDir && isolatedDir !== sourceDir
-      ? `[Conversation working directory]\nYou are executing in ${isolatedDir}. The source checkout is ${sourceDir}. For coding tasks, create and manage a separate Git worktree within this conversation directory; do not edit the shared checkout.\n\n${managedWorkspacePrompt}`
-      : managedWorkspacePrompt;
+    let workspacePrompt = managedWorkspacePrompt;
+    if (sourceDir && isolatedDir && isolatedDir !== sourceDir) {
+      const sourceGuidance = this.opts.isolatedConversationDirectories && isActiveReleaseDirectory(sourceDir)
+        ? "Use this conversation directory for your work."
+        : `The source checkout is ${sourceDir}. For coding tasks, create and manage a separate Git worktree within this conversation directory; do not edit the shared checkout.`;
+      workspacePrompt = `[Conversation working directory]\nYou are executing in ${isolatedDir}. ${sourceGuidance}\n\n${managedWorkspacePrompt}`;
+    }
     const fallbackPrompt = nativeSessionMode === "fresh" && isRouteableKind(this.kind) && isProviderFallbackHandoffRequired(this.db, this.surfaceIdentity, chatKey, this.kind)
       ? prependProviderFallbackContinuation(workspacePrompt)
       : workspacePrompt;
