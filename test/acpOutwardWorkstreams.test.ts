@@ -8,7 +8,7 @@ import { connectWithAcpInitialization } from "./support/initializedAcpClient.js"
 import { openDb, type BridgeDb } from "../src/db.js";
 import { type as eventType } from "../src/events/types.js";
 import { getHandoffReason } from "../src/handoffState.js";
-import { listRunContinuations, requestRunContinuation, settleRunContinuation } from "../src/runContinuation.js";
+import { claimDueRunContinuation, linkRunContinuationRun, listRunContinuations, requestRunContinuation, settleRunContinuation } from "../src/runContinuation.js";
 import { createScheduledRoutine, listScheduledRoutines, outwardRoutineOwnerKey, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../src/repositories/conversationRepository.js";
@@ -125,6 +125,9 @@ describe("outward ACP Workstreams (#1101)", () => {
       createEngine: () => { throw new Error("schedule management must not execute a provider"); },
     });
     const app = agent(f, { workstreams: control, promptExecutor: control });
+    const init = await connectWithAcpInitialization(acp.client({ name: "desk" }), app, (peer) =>
+      peer.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
+    expect(init.agentCapabilities?._meta).toMatchObject({ "agent-bridge": { schedules: 1 } });
     for (const s of [a, b, c]) {
       f.db.insertRun("origin-" + s.sessionId, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: s.conversationId }, "codex");
       requestRunContinuation(f.db, { originRunId: "origin-" + s.sessionId,
@@ -163,6 +166,38 @@ describe("outward ACP Workstreams (#1101)", () => {
     expect(triggered).toEqual(["routine-s1"]);
     await manage("s1", "routine", "routine-s1", "delete");
     expect(listScheduledRoutines(f.db, OUTWARD_ACP_SURFACE).map((x) => x.id).sort()).toEqual(["routine-s2", "routine-s3"]);
+    f.repo.update(b.sessionId, { archived: true });
+    expect((await list()).routines[0]).toMatchObject({ id: "routine-s2", archived: true, nextAt: null, resumable: false });
+    await expect(manage("s2", "routine", "routine-s2", "run")).rejects.toMatchObject({ code: -32002 });
+    await manage("s2", "routine", "routine-s2", "pause");
+    await expect(manage("s2", "routine", "routine-s2", "resume")).rejects.toMatchObject({ code: -32002 });
+    f.repo.update(b.sessionId, { archived: false });
+    await manage("s2", "routine", "routine-s2", "resume");
+
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: b.conversationId };
+    expect(f.db.updateRunCompleted("origin-s2", "partial", "native")).toBe(true);
+    const wake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find((w) => w.id === "origin-s2")!;
+    const claim = claimDueRunContinuation(f.db, wake.id, Date.parse(wake.dueAt) + 1, {
+      runId: "schedule-test-worker", claimToken: "schedule-test-token",
+    })!;
+    expect(claim).toBeTruthy();
+    const lane = f.db.acquireLock(OUTWARD_ACP_SURFACE, b.conversationId)!;
+    try {
+      f.db.insertRun("successor-s2", identity, "codex");
+      expect(linkRunContinuationRun(f.db, wake.id, "successor-s2", claim.claimToken, "codex", lane)).toBe(true);
+      expect((await list()).continuations[0]).toMatchObject({ id: wake.id, cancellable: false });
+      await expect(manage("s2", "continuation", wake.id, "cancel")).rejects.toMatchObject({ code: -32002 });
+      expect(f.db.getRun("successor-s2")?.status).toBe("running");
+    } finally { f.db.unlock(lane); }
+
+    createScheduledRoutine(f.db, { id: "spent", name: "One-shot", instruction: "Report.",
+      kind: "companion", surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: a.conversationId,
+      ownerKey: outwardRoutineOwnerKey(a.sessionId), timezone: "UTC", enabled: false,
+      createdAt: "2000-01-01T00:00:00.000Z", schedule: { type: "once", localDateTime: "2000-01-02T08:00" },
+      delivery: { chatId: a.sessionId, chatType: "acp" } });
+    expect((await list()).routines.find((x) => x.id === "spent")).toMatchObject({ enabled: false, resumable: false, nextAt: null });
+    await expect(manage("s1", "routine", "spent", "resume")).rejects.toMatchObject({ code: -32002 });
+    await manage("s1", "routine", "spent", "run");
   });
 
   it("preserves optional context across Workstream archive/restore and passes stable identity to the Run", async () => {
@@ -384,6 +419,7 @@ describe("outward ACP Workstreams (#1101)", () => {
     const init = await connectWithAcpInitialization(acp.client({ name: "t" }), wired, (agent) =>
       agent.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
     expect(init.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1 } });
+    await expect(call(wired, WORKSTREAM_METHODS.listSchedules, { cwd: f.root })).rejects.toMatchObject({ code: -32601 });
 
     const plain = agent(f);
     const plainInit = await connectWithAcpInitialization(acp.client({ name: "t" }), plain, (agent) =>

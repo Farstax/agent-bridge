@@ -163,7 +163,7 @@ export interface OutwardWorkstreamControl {
 
 export interface OutwardScheduleList {
   continuations: Array<{ id: string; sessionId: string; title: string | null; reason: string; dueAt: string; expiresAt: string; state: "pending" | "claimed"; capacityWait: boolean; cancellable: boolean }>;
-  routines: Array<{ id: string; sessionId: string; title: string | null; name: string; schedule: ScheduledRoutine["schedule"]; timezone: string; enabled: boolean; nextAt: string | null; archived: boolean }>;
+  routines: Array<{ id: string; sessionId: string; title: string | null; name: string; schedule: ScheduledRoutine["schedule"]; timezone: string; enabled: boolean; nextAt: string | null; archived: boolean; resumable: boolean }>;
 }
 
 export type OutwardAcpExecutionEngine = Pick<BridgeEngine, "executeSurfaceNeutralTurn" | "recoverPendingQueue">;
@@ -507,6 +507,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return this.status(session);
   }
 
+  /** A spent one-shot cannot be re-enabled: its occurrence is already claimed
+   * or its agreed wall time has passed. Run now remains an explicit action. */
+  private routineResumable(routine: ScheduledRoutine, now: number): boolean {
+    if (routine.schedule.type !== "once") return true;
+    const at = nextScheduledRoutineAt({ ...routine, enabled: true }, now);
+    return at !== null && !this.options.db.getSetting(scheduledOccurrenceKey(routine.id, at));
+  }
+
   listSchedules(sessions: readonly OutwardAcpSessionRecord[]): OutwardScheduleList {
     const { db } = this.options;
     const byId = new Map(sessions.map((session) => [session.sessionId, session]));
@@ -526,7 +534,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const dueAt = due && !due.stale && !db.getSetting(scheduledOccurrenceKey(routine.id, due.intendedAt)) ? due.intendedAt : null;
       result.routines.push({ id: routine.id, sessionId: session.sessionId, title: session.title ?? null, name: routine.name,
         schedule: routine.schedule, timezone: routine.timezone, enabled: routine.enabled,
-        archived: Boolean(session.archivedAt), nextAt: session.archivedAt ? null : dueAt ?? nextScheduledRoutineAt(routine, now) });
+        archived: Boolean(session.archivedAt), resumable: !session.archivedAt && !routine.enabled && this.routineResumable(routine, now),
+        nextAt: session.archivedAt ? null : dueAt ?? nextScheduledRoutineAt(routine, now) });
     }
     result.continuations.sort((a, b) => a.dueAt.localeCompare(b.dueAt));
     return result;
@@ -562,6 +571,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       switch (action) {
         case "pause": case "resume":
+          if (action === "resume" && !routine.enabled && !this.routineResumable(routine, Date.now())) {
+            throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "one-shot schedule has elapsed; agree a new time or use run now");
+          }
           updateScheduledRoutine(db, id, OUTWARD_ACP_SURFACE, current.conversationId, owner, { enabled: action === "resume" });
           break;
         case "delete": deleteScheduledRoutine(db, id, OUTWARD_ACP_SURFACE, current.conversationId, owner); break;

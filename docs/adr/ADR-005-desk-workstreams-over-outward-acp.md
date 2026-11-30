@@ -63,7 +63,7 @@ and is not treated as an attachment.
 When `agentCapabilities._meta["agent-bridge"].schedules = 1`, clients can list schedules for the exact authorised workspace cwd, including archived Workstreams. The server selects records by persisted Workstream identity, not client-provided owner or conversation IDs.
 
 - `continuations`: id, sessionId, title, reason, dueAt, expiresAt, pending/claimed state, capacityWait and cancellable. Only live pending/claimed records appear; cancellation refuses a successor that has already been admitted.
-- `routines`: id, sessionId, title, name, schedule (once/weekly), timezone, enabled, archived, nextAt (UTC ISO timestamp or null). nextAt is the scheduled time, not a promise of provider availability. Archived Workstreams cannot run/resume routines.
+- `routines`: id, sessionId, title, name, schedule (once/weekly), timezone, enabled, archived, resumable, nextAt (UTC ISO timestamp or null). nextAt is the scheduled time, not a promise of provider availability. Archived Workstreams cannot run/resume routines. An elapsed or already claimed one-shot cannot be resumed; an explicit run-now request is still available.
 - Manage accepts kind `continuation` + action `cancel` or kind `routine` + action `run`, `pause`, `resume`, `delete`. A run request triggers the existing scanner; acceptance does not prove execution. Pause/delete affect future admission, not already accepted Runs. Cancellation never stops an unrelated active Run. A cancelled claimed ordinary continuation cannot subsequently create a Run. Re-list after management.
 - Creating or editing stored instructions stays conversational and uses the existing confirmation Skill.
 
