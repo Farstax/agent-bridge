@@ -70,6 +70,8 @@ export const WORKSTREAM_METHODS = {
   status: "_agent-bridge/workstreams/status",
   selectProvider: "_agent-bridge/workstreams/select_provider",
   cancelDeferred: "_agent-bridge/workstreams/cancel_deferred",
+  listSchedules: "_agent-bridge/schedules/list",
+  manageSchedule: "_agent-bridge/schedules/manage",
   commands: "_agent-bridge/commands/list",
   runCommand: "_agent-bridge/commands/run",
   transcribeVoice: "_agent-bridge/voice/transcribe",
@@ -201,11 +203,13 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
   const supportsLoad = Boolean(sessions?.get && sessions?.history);
   const workstreams = options.workstreams;
   const supportsWorkstreams = Boolean(workstreams && sessions?.get && sessions.list && sessions.update);
+  const supportsSchedules = supportsWorkstreams && workstreams?.supportsSchedules === true && Boolean(workstreams.listSchedules && workstreams.manageSchedule);
   let app = acp.agent({ name: "agent-bridge" }).onRequest(acp.methods.agent.initialize, () => ({
     protocolVersion: bridgeAgentProtocolVersion(),
     agentCapabilities: bridgeAgentCapabilities({
       loadSession: supportsLoad,
       workstreams: supportsWorkstreams,
+      schedules: supportsSchedules,
       commands: supportsWorkstreams && Boolean(options.commands),
       deferredCapacity: supportsWorkstreams && options.promptExecutor?.supportsDeferredCapacity === true,
       ordinaryContinuations: supportsWorkstreams && options.promptExecutor?.supportsOrdinaryContinuations === true,
@@ -303,6 +307,20 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         const session = getKnown(ctx.params);
         return { workstream: workstreamView(session), status: await control.cancelDeferred(session) };
       });
+    if (supportsSchedules) {
+      app = app
+        .onRequest(WORKSTREAM_METHODS.listSchedules, objectParams, (ctx) => {
+          const cwd = authorizeWorkspacePath(stringParam(ctx.params, "cwd", 4096), workspaceRoot);
+          return control.listSchedules!(sessions.list!(cwd, { includeArchived: true }));
+        })
+        .onRequest(WORKSTREAM_METHODS.manageSchedule, objectParams, async (ctx) => {
+          const session = getKnown(ctx.params);
+          const kind = stringParam(ctx.params, "kind", 32);
+          if (kind !== "continuation" && kind !== "routine") throw acp.RequestError.invalidParams({ field: "kind" }, "unknown schedule kind");
+          await control.manageSchedule!(session, kind, stringParam(ctx.params, "id"), stringParam(ctx.params, "action", 32));
+          return { accepted: true };
+        });
+    }
     // These requests resolve the Workstream on the guest and never accept
     // filesystem paths supplied by a browser/ACP client.
     app = app

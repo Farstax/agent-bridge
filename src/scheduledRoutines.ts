@@ -405,6 +405,26 @@ export function latestDueScheduledOccurrence(
   };
 }
 
+/** Next future scheduled wall time, using the same timezone rules as dispatch. */
+export function nextScheduledRoutineAt(routine: ScheduledRoutine, nowMs = Date.now()): string | null {
+  if (!routine.enabled) return null;
+  if (routine.schedule.type === "once") {
+    const at = localWallTimeToUtc(parseLocalDateTime(routine.schedule.localDateTime), routine.timezone);
+    return at > nowMs ? new Date(at).toISOString() : null;
+  }
+  const { hour, minute } = parseTime(routine.schedule.time);
+  const date = calendarDateAt(nowMs, routine.timezone);
+  for (let ahead = 0; ahead <= 14; ahead++) {
+    const day = previousCalendarDate(date, -ahead);
+    if (!routine.schedule.weekdays.includes(weekday(day))) continue;
+    try {
+      const at = localWallTimeToUtc({ ...day, hour, minute }, routine.timezone);
+      if (at > nowMs && at >= Date.parse(routine.createdAt)) return new Date(at).toISOString();
+    } catch { /* skip nonexistent recurring wall times, as the scheduler does */ }
+  }
+  return null;
+}
+
 /**
  * Requests an immediate, ad hoc dispatch of a routine's stored instruction, bypassing
  * its schedule. Collapses to the single most recent pending request if called again

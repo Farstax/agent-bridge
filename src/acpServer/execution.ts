@@ -18,7 +18,7 @@ import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
-import { buildScheduledInteractiveTurn, listScheduledRoutines, outwardRoutineOwnerKey, type ScheduledRoutine } from "../scheduledRoutines.js";
+import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
 import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
@@ -156,6 +156,14 @@ export interface OutwardWorkstreamControl {
   withIdleLane?<T>(session: OutwardAcpSessionRecord, operation: () => T): T;
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus;
   cancelDeferred?(session: OutwardAcpSessionRecord): Promise<OutwardWorkstreamStatus>;
+  readonly supportsSchedules?: boolean;
+  listSchedules?(sessions: readonly OutwardAcpSessionRecord[]): OutwardScheduleList;
+  manageSchedule?(session: OutwardAcpSessionRecord, kind: "continuation" | "routine", id: string, action: string): Promise<void>;
+}
+
+export interface OutwardScheduleList {
+  continuations: Array<{ id: string; sessionId: string; title: string | null; reason: string; dueAt: string; expiresAt: string; state: "pending" | "claimed"; capacityWait: boolean; cancellable: boolean }>;
+  routines: Array<{ id: string; sessionId: string; title: string | null; name: string; schedule: ScheduledRoutine["schedule"]; timezone: string; enabled: boolean; nextAt: string | null; archived: boolean }>;
 }
 
 export type OutwardAcpExecutionEngine = Pick<BridgeEngine, "executeSurfaceNeutralTurn" | "recoverPendingQueue">;
@@ -303,6 +311,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   get supportsOrdinaryContinuations(): boolean {
     return this.supportsDeferredCapacity && Boolean(this.options.lookupSession);
   }
+  get supportsSchedules(): boolean { return this.supportsOrdinaryContinuations; }
   readonly supportsBusyMessages = true;
   private closing = false;
 
@@ -456,11 +465,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
    * and is still safely cancellable. ACP v1 `session/cancel` is request-scoped
    * and leaves accepted queued work intact; user-facing Stop owns queue cancellation.
    */
-  async cancelDeferred(session: OutwardAcpSessionRecord): Promise<OutwardWorkstreamStatus> {
+  async cancelDeferred(session: OutwardAcpSessionRecord, expectedId?: string): Promise<OutwardWorkstreamStatus> {
     const { db } = this.options;
     const wait = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) =>
       item.capacityWait === true && item.chatKey === session.conversationId && item.outward?.sessionId === session.sessionId
-      && (item.state === "pending" || item.state === "claimed"));
+      && (item.state === "pending" || item.state === "claimed") && (expectedId === undefined || item.id === expectedId));
     if (!wait) throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "no pending deferred Workstream task");
     const lane = db.acquireLock(OUTWARD_ACP_SURFACE, session.conversationId);
     if (!lane) throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "deferred Workstream is busy");
@@ -496,6 +505,76 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     } finally { db.unlock(lane); }
     await releaseRetainedOutwardAcpAttachments(session.cwd, wait.id);
     return this.status(session);
+  }
+
+  listSchedules(sessions: readonly OutwardAcpSessionRecord[]): OutwardScheduleList {
+    const { db } = this.options;
+    const byId = new Map(sessions.map((session) => [session.sessionId, session]));
+    const result: OutwardScheduleList = { continuations: [], routines: [] };
+    const now = Date.now();
+    for (const wake of listRunContinuations(db, OUTWARD_ACP_SURFACE)) {
+      const session = byId.get(wake.capacityWait ? wake.outward?.sessionId ?? "" : wake.outwardSessionId ?? "");
+      if (!session || wake.chatKey !== session.conversationId || (wake.state !== "pending" && wake.state !== "claimed")) continue;
+      result.continuations.push({ id: wake.id, sessionId: session.sessionId, title: session.title ?? null,
+        reason: wake.reason, dueAt: wake.dueAt, expiresAt: wake.expiresAt, state: wake.state,
+        capacityWait: wake.capacityWait === true, cancellable: !wake.successorRunId });
+    }
+    for (const routine of listScheduledRoutines(db, OUTWARD_ACP_SURFACE)) {
+      const session = byId.get(String(routine.delivery?.chatId));
+      if (!session || routine.chatKey !== session.conversationId || routine.ownerKey !== outwardRoutineOwnerKey(session.sessionId)) continue;
+      const due = latestDueScheduledOccurrence(routine, now);
+      const dueAt = due && !due.stale && !db.getSetting(scheduledOccurrenceKey(routine.id, due.intendedAt)) ? due.intendedAt : null;
+      result.routines.push({ id: routine.id, sessionId: session.sessionId, title: session.title ?? null, name: routine.name,
+        schedule: routine.schedule, timezone: routine.timezone, enabled: routine.enabled,
+        archived: Boolean(session.archivedAt), nextAt: session.archivedAt ? null : dueAt ?? nextScheduledRoutineAt(routine, now) });
+    }
+    result.continuations.sort((a, b) => a.dueAt.localeCompare(b.dueAt));
+    return result;
+  }
+
+  async manageSchedule(session: OutwardAcpSessionRecord, kind: "continuation" | "routine", id: string, action: string): Promise<void> {
+    const { db, lookupSession } = this.options;
+    const unknown = () => acp.RequestError.invalidParams({ field: "id" }, "unknown schedule in this Workstream");
+    const capacity = db.runInImmediateTransaction(() => {
+      const current = lookupSession?.(session.sessionId);
+      if (!current || current.conversationId !== session.conversationId || current.cwd !== session.cwd) throw unknown();
+      if (kind === "continuation") {
+        if (action !== "cancel") throw acp.RequestError.invalidParams({ field: "action" }, "continuations support cancel only");
+        const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === id &&
+          item.chatKey === current.conversationId && (item.capacityWait ? item.outward?.sessionId : item.outwardSessionId) === current.sessionId);
+        if (!wake) throw unknown();
+        if (wake.state === "cancelled") return false;
+        if ((wake.state !== "pending" && wake.state !== "claimed") || wake.successorRunId) {
+          throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "continuation is no longer awaiting execution");
+        }
+        if (wake.capacityWait) return true;
+        // Same transaction as the wake admission fence. A queued claim is
+        // invalidated by the existing cancellation owner; an admitted Run is
+        // not stopped by this individual schedule operation.
+        if (!cancelPendingRunContinuation(db, id, "cancelled_by_owner")) throw unknown();
+        return false;
+      }
+      const owner = outwardRoutineOwnerKey(current.sessionId);
+      const routine = listScheduledRoutines(db, OUTWARD_ACP_SURFACE, current.conversationId, owner).find((item) => item.id === id);
+      if (!routine) throw unknown();
+      if (current.archivedAt && (action === "run" || action === "resume")) {
+        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "restore the Workstream before running routines");
+      }
+      switch (action) {
+        case "pause": case "resume":
+          updateScheduledRoutine(db, id, OUTWARD_ACP_SURFACE, current.conversationId, owner, { enabled: action === "resume" });
+          break;
+        case "delete": deleteScheduledRoutine(db, id, OUTWARD_ACP_SURFACE, current.conversationId, owner); break;
+        case "run": requestScheduledRoutineRun(db, id, OUTWARD_ACP_SURFACE, current.conversationId, owner); break;
+        default: throw acp.RequestError.invalidParams({ field: "action" }, "unknown routine action");
+      }
+      return false;
+    });
+    if (capacity) {
+      await this.cancelDeferred(session, id);
+      const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === id);
+      if (wake?.state !== "cancelled") throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "continuation has already settled");
+    }
   }
 
   /** Run a Workstream mutation under its lane fence; busy when a Run holds the lane. */

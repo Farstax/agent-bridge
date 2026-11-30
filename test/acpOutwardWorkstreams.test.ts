@@ -9,6 +9,7 @@ import { openDb, type BridgeDb } from "../src/db.js";
 import { type as eventType } from "../src/events/types.js";
 import { getHandoffReason } from "../src/handoffState.js";
 import { listRunContinuations, requestRunContinuation, settleRunContinuation } from "../src/runContinuation.js";
+import { createScheduledRoutine, listScheduledRoutines, outwardRoutineOwnerKey, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../src/repositories/conversationRepository.js";
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpAgentOptions, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
@@ -111,6 +112,59 @@ async function call<T>(app: ReturnType<typeof createOutwardAcpAgent>, method: st
 }
 
 describe("outward ACP Workstreams (#1101)", () => {
+  it("exposes schedules only within the requested workspace and manages one bound schedule without stopping other work", async () => {
+    const f = fixture();
+    const nested = join(f.root, "other");
+    mkdirSync(nested);
+    const a = f.repo.create({ sessionId: "s1", conversationId: "acp:c1", cwd: f.root, });
+    const b = f.repo.create({ sessionId: "s2", conversationId: "acp:c2", cwd: f.root });
+    const c = f.repo.create({ sessionId: "s3", conversationId: "acp:c3", cwd: nested });
+    const control = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], enableDeferredCapacity: true,
+      lookupSession: (id) => f.repo.get(id),
+      createEngine: () => { throw new Error("schedule management must not execute a provider"); },
+    });
+    const app = agent(f, { workstreams: control, promptExecutor: control });
+    for (const s of [a, b, c]) {
+      f.db.insertRun("origin-" + s.sessionId, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: s.conversationId }, "codex");
+      requestRunContinuation(f.db, { originRunId: "origin-" + s.sessionId,
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: s.conversationId, provider: "codex",
+        outwardSessionId: s.sessionId, afterSeconds: 600, reason: "Later check" });
+      createScheduledRoutine(f.db, { id: "routine-" + s.sessionId, name: "Report", instruction: "Report.",
+        kind: "companion", surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: s.conversationId,
+        ownerKey: outwardRoutineOwnerKey(s.sessionId), timezone: "UTC", enabled: true,
+        createdAt: new Date().toISOString(), schedule: { type: "weekly", weekdays: [1], time: "08:00" },
+        delivery: { chatId: s.sessionId, chatType: "acp" } });
+    }
+    const list = () => call<{ continuations: Array<{ id: string; sessionId: string }>; routines: Array<{ id: string; sessionId: string; enabled: boolean; nextAt: string | null }> }>(
+      app, WORKSTREAM_METHODS.listSchedules, { cwd: f.root });
+    const manage = (sessionId: string, kind: string, id: string, action: string) => call(
+      app, WORKSTREAM_METHODS.manageSchedule, { cwd: f.root, sessionId, kind, id, action });
+    const initial = await list();
+    expect(initial.continuations.map((x) => x.sessionId).sort()).toEqual(["s1", "s2"]);
+    expect(initial.routines.map((x) => x.sessionId).sort()).toEqual(["s1", "s2"]);
+    expect(initial.routines.every((x) => x.enabled && x.nextAt)).toBe(true);
+    await expect(manage("s1", "routine", "routine-s2", "pause")).rejects.toMatchObject({ code: -32602 });
+    await expect(manage("s3", "routine", "routine-s3", "pause")).rejects.toMatchObject({ code: -32602 });
+    await expect(manage("s1", "continuation", "origin-s2", "cancel")).rejects.toMatchObject({ code: -32602 });
+    await manage("s1", "continuation", "origin-s1", "cancel");
+    expect((await list()).continuations.map((x) => x.id)).toEqual(["origin-s2"]);
+    expect(f.db.getRun("origin-s1")?.status).toBe("running");
+    expect(f.db.getRun("origin-s2")?.status).toBe("running");
+    await manage("s1", "routine", "routine-s1", "pause");
+    expect((await list()).routines.find((x) => x.id === "routine-s1")).toMatchObject({ enabled: false, nextAt: null });
+    await manage("s1", "routine", "routine-s1", "resume");
+    expect((await list()).routines.find((x) => x.id === "routine-s1")?.enabled).toBe(true);
+    await manage("s1", "routine", "routine-s1", "run");
+    const triggered: string[] = [];
+    await scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE, async (routine, _at, key) => {
+      if (key.includes(":manual:")) triggered.push(routine.id);
+    });
+    expect(triggered).toEqual(["routine-s1"]);
+    await manage("s1", "routine", "routine-s1", "delete");
+    expect(listScheduledRoutines(f.db, OUTWARD_ACP_SURFACE).map((x) => x.id).sort()).toEqual(["routine-s2", "routine-s3"]);
+  });
+
   it("preserves optional context across Workstream archive/restore and passes stable identity to the Run", async () => {
     const f = fixture();
     const seen: Array<string | undefined> = [];
