@@ -27,7 +27,7 @@ Never infer routines from habits. Never create or modify a routine from a schedu
 A routine always runs in the conversation that created it. That conversation decides whether another provider can take over:
 
 - A **dedicated provider conversation** (for example the Claude-only Telegram bot, surface `telegram:claude`) is locked to that provider. If the provider is unavailable or out of quota, the occurrence fails; there is no cross-provider fallback and Agent Bridge will not switch it to another bot or conversation.
-- The **unified interactive conversation** (`telegram:interactive`, or a configured Discord interactive surface) can fall back to another configured, available provider when a failure is safe to recover. This is capability, not a guarantee: it depends on the configured chain, provider availability and the recovery safety rules.
+- The **unified interactive conversation** (`telegram:interactive`, a configured Discord interactive surface, or a supervised outward ACP Workstream such as Desk) can fall back to another configured, available provider when a failure is safe to recover. This is capability, not a guarantee: it depends on the configured chain, provider availability and the recovery safety rules.
 
 Check `AGENT_BRIDGE_SURFACE_IDENTITY` (or the `Route:` line printed by `list`/`create`) before the user confirms recurring or important work. When the conversation is provider-locked, say so plainly before creating the routine and tell the user they can ask for it from the unified interactive conversation instead if it must survive that provider being unavailable.
 
@@ -55,7 +55,7 @@ Routine management is scoped mechanically to the current canonical conversation 
 ROUTINES="$(dirname "$AGENT_BRIDGE_CONTEXT_COMMAND")/agent-bridge-routines"
 ```
 
-If `AGENT_BRIDGE_CONTEXT_COMMAND`, `AGENT_BRIDGE_CHAT_KEY`, `AGENT_BRIDGE_SURFACE_IDENTITY`, `AGENT_BRIDGE_CONTEXT_DB`, or `AGENT_BRIDGE_OWNER_KEY` is unavailable, do not work around the boundary. Continue the alignment conversation and create the routine only from a later confirmed turn where the scoped helper is available.
+If `AGENT_BRIDGE_CONTEXT_COMMAND`, `AGENT_BRIDGE_CHAT_KEY`, `AGENT_BRIDGE_SURFACE_IDENTITY`, or `AGENT_BRIDGE_CONTEXT_DB` is unavailable, do not work around the boundary. The helper also requires `AGENT_BRIDGE_OWNER_KEY` for messaging surfaces, or `AGENT_BRIDGE_ROUTINE_WORKSTREAM_ID` for supervised outward ACP. ACP authority is bound to the persisted Workstream, not owner-wide conversation search. Continue the alignment conversation and create the routine only from a later confirmed turn where the scoped helper is available.
 
 List this conversation's routines:
 

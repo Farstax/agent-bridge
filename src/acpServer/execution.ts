@@ -18,6 +18,8 @@ import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
+import { buildScheduledInteractiveTurn, outwardRoutineOwnerKey, type ScheduledRoutine } from "../scheduledRoutines.js";
+import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
@@ -821,6 +823,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     };
     const idempotencyKey = queued?.key
       ?? (input.busyMessages === true && input.requestId ? requestKey(input.session, input.requestId) : null);
+    const capacityRoutineKey = input.capacityResume ? listRunContinuations(db, OUTWARD_ACP_SURFACE)
+      .find((wait) => wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
+        wait.chatKey === input.session.conversationId && wait.outward?.sessionId === input.session.sessionId)?.outward?.receiptKey : undefined;
+    const routineKey = [queued?.key, capacityRoutineKey].find((key) => key?.startsWith(SCHEDULED_OCCURRENCE_PREFIX));
     let provider = input.ordinaryResume?.provider ?? this.selectedProvider(input.session);
     let continuationObjective: string | undefined;
     const ordinaryWorkstreamId = input.ordinaryResume || (input.ordinaryContinuations && this.supportsOrdinaryContinuations)
@@ -905,7 +911,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // Run persistence belongs to the existing shared EventStore. Keep
         // ACP receipt/claim correlation in this same fenced transaction.
         const admittedStore = new EventStore(db, identity);
+        if (routineKey) {
+          const current = this.options.lookupSession?.(input.session.sessionId);
+          if (!current || current.archivedAt || current.conversationId !== input.session.conversationId || current.cwd !== input.session.cwd) {
+            throw new Error("scheduled ACP routine Workstream authority changed");
+          }
+        }
         admittedStore.admitRun(runId, input.session.conversationId, provider);
+        if (routineKey && !linkScheduledOccurrenceRun(db, routineKey, runId)) {
+          throw new Error("scheduled ACP routine occurrence correlation unavailable");
+        }
         // Persist the Run -> queued row link with the Run, so a crash after this
         // point can never replay a prompt whose execution may have started.
         if (idempotencyKey) {
@@ -1342,6 +1357,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       try {
         // Core owns queued claim/retirement. Direct requests still release their own lane.
+        if (routineKey && db.getRun(runId)?.status && db.getRun(runId)?.status !== "running") {
+          linkScheduledOccurrenceRun(db, routineKey, runId);
+        }
         if (queued) {
           queued.coreOutcome = await this.settleQueuedThroughCore(input.session, queued, runId, queueCapacityRequeue);
           if ((queued.coreOutcome === "committed" || queued.settled) && queued.retainedId) {
@@ -1460,6 +1478,20 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         if (["done", "failed", "cancelled", "expired", "steered", "uncertain"].includes(String(receipt.status))) return "committed";
       } catch { /* corrupt receipts fail closed through the Run link below */ }
+    }
+    if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
+      const current = this.options.lookupSession?.(session.sessionId);
+      const evidence = parseScheduledOccurrenceEvidence(this.options.db.getSetting(key));
+      if (!current || current.archivedAt || current.conversationId !== session.conversationId ||
+          current.cwd !== session.cwd || message.chatKey !== session.conversationId ||
+          String(message.chatId) !== session.sessionId || !evidence) {
+        this.writeQueueReceipt(key, { status: "failed", reason: "routine_authority_lost" });
+        return "committed";
+      }
+      if (evidence.runId && this.options.db.getRun(evidence.runId)?.status === "done") {
+        this.writeQueueReceipt(key, { status: "done", runId: evidence.runId });
+        return "committed";
+      }
     }
     const ordinaryId = key.startsWith(RUN_CONTINUATION_PREFIX)
       ? key.slice(RUN_CONTINUATION_PREFIX.length) : null;
@@ -1804,6 +1836,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       const now = Date.now();
       db.setSetting(queueReceiptKey(key), JSON.stringify({ ...receipt, at: new Date(now).toISOString() }));
+      if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
+        if (typeof receipt.runId === "string" && ["done", "failed", "cancelled"].includes(String(receipt.status))) {
+          linkScheduledOccurrenceRun(db, key, receipt.runId);
+        } else if (receipt.status === "failed" || receipt.status === "cancelled" || receipt.status === "expired") {
+          markScheduledOccurrenceFailed(db, key, typeof receipt.reason === "string" ? receipt.reason : "routine_not_executed");
+        }
+      }
       if (receipt.status === "cancelled") {
         // A steering RPC might have injected the prompt before Stop. Never claim "not run" then.
         let wasSteering = false;
@@ -1863,6 +1902,34 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         : "settled";
     return this.queueReceipt(outcome, {
       ...(requestId ? { requestId } : {}), ...receipt,
+    });
+  }
+
+  /** The supervised scheduler submits a claimed occurrence to the existing Core queue.
+   * It never steers or interrupts a user Run and does not need a connected ACP client. */
+  enqueueScheduledRoutine(routine: ScheduledRoutine, intendedAt: string, key: string): "queued" | "failed" {
+    const { db, lookupSession } = this.options;
+    const sessionId = routine.delivery?.chatId;
+    if (this.closing || routine.surfaceIdentity !== OUTWARD_ACP_SURFACE || routine.kind !== "companion" ||
+        typeof sessionId !== "string" || routine.ownerKey !== outwardRoutineOwnerKey(sessionId) ||
+        (key !== scheduledOccurrenceKey(routine.id, intendedAt) &&
+         key !== scheduledOccurrenceKey(routine.id, intendedAt, "manual"))) return "failed";
+    return db.runInImmediateTransaction(() => {
+      const session = lookupSession?.(sessionId);
+      if (!session || session.archivedAt || session.conversationId !== routine.chatKey ||
+          !isAbsolute(session.cwd) || realpathSync(session.cwd) !== session.cwd) return "failed";
+      const evidence = parseScheduledOccurrenceEvidence(db.getSetting(key));
+      if (!evidence || evidence.status === "failed" || evidence.status === "fenced") return "failed";
+      // The original durable occurrence survives the shorter ACP receipt retention.
+      if (evidence.runId) return "queued";
+      const turn = buildScheduledInteractiveTurn(routine, intendedAt, sessionId, key);
+      const admission = db.admitQueuedMessageOnce(OUTWARD_ACP_SURFACE, session.conversationId, {
+        prompt: turn.text, chatId: sessionId, chatType: "acp", scheduledOccurrenceKey: key,
+      }, MAX_QUEUE_DEPTH, queueReceiptKey(key), queueRunLinkKey(key), queueReservationKey(key), "",
+      stopFenceKey(session.conversationId));
+      if (admission.kind === "queued" && this.supportsOrdinaryContinuations) db.setSetting(ordinaryConsentKey(key), "1");
+      return admission.kind === "queued" || admission.kind === "existing" || admission.kind === "running"
+        ? "queued" : "failed";
     });
   }
 
@@ -2096,6 +2163,8 @@ export function createProductionOutwardAcpPromptExecutor(
       workingDir: session.executionCwd ?? session.cwd,
       ...(session.executionCwd ? { sourceWorkspaceDir: session.cwd } : {}),
       fullConfig,
+      ...(env.BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED === "1" && lookupSession && !session.archivedAt
+        ? { outwardRoutineWorkstreamId: session.sessionId } : {}),
       maxConcurrentExecutions: capacity.maxConcurrentExecutions,
       executionCapacityDb: executionCapacityDb ?? undefined,
       hooks: {

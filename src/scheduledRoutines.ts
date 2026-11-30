@@ -196,10 +196,22 @@ function validateRoutine(routine: ScheduledRoutine): ScheduledRoutine {
   return normalized;
 }
 
+/** ACP has no owner-wide actor identity. Bind standing authority to the
+ * persisted Workstream capability, not to a fabricated account identity. */
+export function outwardRoutineOwnerKey(sessionId: string): string {
+  return JSON.stringify(["acp:outward", sessionId]);
+}
+
 function parseRoutine(value: string): ScheduledRoutine | null {
   try {
     const candidate = JSON.parse(value) as ScheduledRoutine;
     const routine = validateRoutine(candidate);
+    if (routine.surfaceIdentity === "acp:outward") {
+      const delivery = routine.delivery;
+      return routine.kind === "companion" && typeof delivery?.chatId === "string" &&
+        delivery.chatType === "acp" && delivery.threadId === undefined &&
+        routine.ownerKey === outwardRoutineOwnerKey(delivery.chatId) ? routine : null;
+    }
     if (routine.delivery) return routine;
     // Legacy v1 rows did not persist delivery. Decode once at the compatibility
     // boundary; all newly written rows carry delivery directly.
@@ -272,6 +284,7 @@ export function describeScheduledRoutineRoute(surfaceIdentity: string): string {
   if (surfaceIdentity === "telegram:interactive" || surfaceIdentity === "discord:interactive") {
     return "unified interactive conversation: another provider can take over only when a fallback chain is configured and a provider is available; this is not guaranteed.";
   }
+  if (surfaceIdentity === "acp:outward") return "bound ACP Workstream: uses its configured provider selection and authorised fallback chain; fallback is not guaranteed.";
   return "route is not a recognised interactive surface; provider fallback is not asserted.";
 }
 
@@ -532,6 +545,14 @@ export function buildScheduledInteractiveTurn(
   ].join("\n");
   const messageId = `scheduled:${routine.id}:${claimedOccurrenceKey}:${syntheticId}`;
 
+  if (routine.surfaceIdentity === "acp:outward") {
+    if (routine.kind !== "companion" || routine.delivery?.chatId !== authorizedUserId ||
+        routine.delivery.chatType !== "acp" || routine.delivery.threadId !== undefined ||
+        routine.ownerKey !== outwardRoutineOwnerKey(authorizedUserId)) {
+      throw new Error("scheduled ACP routine has invalid Workstream authority");
+    }
+    return { surfaceIdentity: routine.surfaceIdentity, chatKey: routine.chatKey, actorId: authorizedUserId, messageId, text, scheduledOccurrenceKey: claimedOccurrenceKey, delivery: routine.delivery, attachments: [] };
+  }
   if (routine.surfaceIdentity.startsWith("telegram:")) {
     const destination = routine.delivery;
     if (!destination) throw new Error("scheduled Telegram routine has no delivery coordinates");

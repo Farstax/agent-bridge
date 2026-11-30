@@ -26,7 +26,7 @@ Again, the routine should be confirmed before creation.
 
 A companion routine records the canonical conversation context needed to re-enter the same workstream. When the occurrence becomes due, Agent Bridge creates the ordinary interactive turn and uses the existing provider selection, session, persistence, cancellation, and delivery path.
 
-For Telegram topic workstreams, this means the scheduled result returns to the topic rather than only to the containing group. For Discord, it returns through the bound Discord conversation.
+For Telegram topic workstreams, this means the scheduled result returns to the topic rather than only to the containing group. For Discord, it returns through the bound Discord conversation. For supervised outward ACP (including Desk), the existing worker admits the occurrence into the same Workstream queue, even with no client connected, and the result appears in its retained history. A routine never interrupts or augments an active Run. Archived or missing Workstreams cannot admit routine work. Only companion routines are supported on ACP.
 
 ## Inspecting routines
 
