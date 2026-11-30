@@ -280,6 +280,13 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           if (state.state === "waiting" || (archived === true && (state.state === "running" || state.queued > 0))) {
             throw new acp.RequestError(-32002, "Workstream has active or queued work; Stop it before archiving");
           }
+          // The client may have just paused routines, but another authorised
+          // action could have resumed one since that readback. Check under the
+          // existing Workstream lane transaction before deleting its directory.
+          if (archived === true && supportsSchedules &&
+              control.listSchedules!([session]).routines.some((routine) => routine.enabled)) {
+            throw new acp.RequestError(-32002, "Pause Workstream routines before archiving");
+          }
           const identity = { surfaceIdentity: "acp:outward", chatKey: session.conversationId };
           if (archived === true && session.executionCwd) {
             deleteConversationDirectory(session.cwd, identity, session.executionCwd);

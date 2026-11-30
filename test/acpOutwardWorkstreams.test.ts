@@ -202,6 +202,34 @@ describe("outward ACP Workstreams (#1101)", () => {
     await manage("s1", "routine", "spent", "run");
   });
 
+  it("rejects archive if a routine has been resumed since the client's pause readback", async () => {
+    const f = fixture();
+    const session = f.repo.create({ sessionId: "archive-routine", conversationId: "acp:archive-routine", cwd: f.root });
+    const control = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], enableDeferredCapacity: true,
+      lookupSession: (id) => f.repo.get(id),
+      createEngine: () => { throw new Error("archive must not execute a provider"); },
+    });
+    const app = agent(f, { workstreams: control, promptExecutor: control });
+    createScheduledRoutine(f.db, { id: "archive-report", name: "Report", instruction: "Report.",
+      kind: "companion", surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId,
+      ownerKey: outwardRoutineOwnerKey(session.sessionId), timezone: "UTC", enabled: true,
+      createdAt: new Date().toISOString(), schedule: { type: "weekly", weekdays: [1], time: "08:00" },
+      delivery: { chatId: session.sessionId, chatType: "acp" } });
+    const params = { cwd: f.root, sessionId: session.sessionId };
+    const manage = (action: string) => call(app, WORKSTREAM_METHODS.manageSchedule,
+      { ...params, kind: "routine", id: "archive-report", action });
+    await manage("pause");
+    await manage("resume");
+    await expect(call(app, WORKSTREAM_METHODS.update, { ...params, archived: true })).rejects.toMatchObject({ code: -32002 });
+    expect(f.repo.get(session.sessionId)?.archivedAt).toBeNull();
+    await manage("pause");
+    await call(app, WORKSTREAM_METHODS.update, { ...params, archived: true });
+    expect(f.repo.get(session.sessionId)?.archivedAt).toBeTruthy();
+    await call(app, WORKSTREAM_METHODS.update, { ...params, archived: false });
+    expect(listScheduledRoutines(f.db, OUTWARD_ACP_SURFACE)[0].enabled).toBe(false);
+  });
+
   it("preserves optional context across Workstream archive/restore and passes stable identity to the Run", async () => {
     const f = fixture();
     const seen: Array<string | undefined> = [];
