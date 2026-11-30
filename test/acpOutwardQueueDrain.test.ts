@@ -11,7 +11,7 @@ import { claimDueRunContinuation, listRunContinuations, requestRunContinuation }
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
-import { createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines } from "../src/scheduledRoutines.js";
+import { claimScheduledRoutineOccurrence, createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines, updateScheduledRoutine, deleteScheduledRoutine } from "../src/scheduledRoutines.js";
 import { parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
@@ -99,6 +99,30 @@ describe("outward ACP durable queue ownership", () => {
       const evidence = parseScheduledOccurrenceEvidence(f.db.getSetting(key));
       expect(evidence).toMatchObject({ status: "completed", runId: expect.any(String) });
       expect(f.db.getRun(evidence!.runId!)?.chat_id).toBe(f.session.conversationId);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+    } finally { f.cleanup(); }
+  });
+
+  it("rejects an edited or deleted routine snapshot at queue admission", () => {
+    const f = fixture();
+    try {
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = createScheduledRoutine(f.db, {
+        id: "edited-routine", name: "Check", instruction: "Old instruction.", kind: "companion",
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "weekly", weekdays: [7], time: "08:00" },
+        enabled: true, createdAt: "2026-08-30T00:00:00.000Z",
+        delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      });
+      expect(claimScheduledRoutineOccurrence(f.db, routine.id, due)).toBe(true);
+      const key = scheduledOccurrenceKey(routine.id, due);
+      const edited = updateScheduledRoutine(f.db, routine.id, routine.surfaceIdentity, routine.chatKey, routine.ownerKey, {
+        instruction: "Replacement instruction.",
+      });
+      expect(f.executor.enqueueScheduledRoutine(routine, due, key)).toBe("failed");
+      expect(deleteScheduledRoutine(f.db, routine.id, routine.surfaceIdentity, routine.chatKey, routine.ownerKey)).toBe(true);
+      expect(f.executor.enqueueScheduledRoutine(edited, due, key)).toBe("failed");
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
     } finally { f.cleanup(); }
   });

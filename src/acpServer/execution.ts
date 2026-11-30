@@ -18,7 +18,7 @@ import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
-import { buildScheduledInteractiveTurn, outwardRoutineOwnerKey, type ScheduledRoutine } from "../scheduledRoutines.js";
+import { buildScheduledInteractiveTurn, listScheduledRoutines, outwardRoutineOwnerKey, type ScheduledRoutine } from "../scheduledRoutines.js";
 import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
@@ -1917,7 +1917,19 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return db.runInImmediateTransaction(() => {
       const session = lookupSession?.(sessionId);
       if (!session || session.archivedAt || session.conversationId !== routine.chatKey ||
-          !isAbsolute(session.cwd) || realpathSync(session.cwd) !== session.cwd) return "failed";
+          !isAbsolute(session.cwd)) return "failed";
+      try {
+        if (realpathSync(session.cwd) !== session.cwd) return "failed";
+      } catch { return "failed"; }
+      // The scheduler may have yielded since listing this routine. Never
+      // admit an instruction or schedule that has since been replaced/deleted.
+      // A claimed one-shot is disabled by the scheduler itself; manual runs
+      // may explicitly execute a disabled routine.
+      const current = listScheduledRoutines(db, OUTWARD_ACP_SURFACE, routine.chatKey, routine.ownerKey)
+        .find((item) => item.id === routine.id);
+      const manual = key === scheduledOccurrenceKey(routine.id, intendedAt, "manual");
+      if (!current || (!manual && current.schedule.type !== "once" && !current.enabled) ||
+          JSON.stringify({ ...current, enabled: routine.enabled }) !== JSON.stringify(routine)) return "failed";
       const evidence = parseScheduledOccurrenceEvidence(db.getSetting(key));
       if (!evidence || evidence.status === "failed" || evidence.status === "fenced") return "failed";
       // The original durable occurrence survives the shorter ACP receipt retention.
