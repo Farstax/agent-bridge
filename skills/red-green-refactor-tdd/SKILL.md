@@ -37,4 +37,4 @@ Do not copy production decision logic into the test oracle or assert incidental 
 
 ## Verification
 
-Use focused local validation during iteration. Widen only when the changed surface warrants it. The repository's final exact-head CI owns the full regression gate; do not routinely duplicate that suite locally or on intermediate candidate states.
+Use the narrowest available executable validation during iteration: focused local tests when available, or the repository's supported focused hosted execution when local execution is unavailable (for example, connector-only agents). For hosted RED/GREEN, record the exact tested commit, selected tests, run identity and observed failure/pass; verify the failure is the intended assertion, not an infrastructure error. Widen only when the changed surface warrants it. Focused evidence never replaces required exact-head CI, which owns the full regression gate; do not routinely duplicate that suite locally or on intermediate candidate states.
