@@ -8,6 +8,7 @@ import { connectWithAcpInitialization } from "./support/initializedAcpClient.js"
 import { openDb, type BridgeDb } from "../src/db.js";
 import { type as eventType } from "../src/events/types.js";
 import { getHandoffReason } from "../src/handoffState.js";
+import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { claimDueRunContinuation, linkRunContinuationRun, listRunContinuations, requestRunContinuation, settleRunContinuation } from "../src/runContinuation.js";
 import { createScheduledRoutine, listScheduledRoutines, outwardRoutineOwnerKey, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
@@ -175,6 +176,7 @@ describe("outward ACP Workstreams (#1101)", () => {
     await manage("s2", "routine", "routine-s2", "resume");
 
     const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: b.conversationId };
+    persistProviderSession(f.db, identity, "codex", "native", "origin-s2");
     expect(f.db.updateRunCompleted("origin-s2", "partial", "native")).toBe(true);
     const wake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find((w) => w.id === "origin-s2")!;
     const claim = claimDueRunContinuation(f.db, wake.id, Date.parse(wake.dueAt) + 1, {
