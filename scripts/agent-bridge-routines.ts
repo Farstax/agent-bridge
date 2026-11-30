@@ -2,12 +2,14 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { BridgeDb } from "../src/db.js";
+import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import {
   createScheduledRoutine,
   deleteScheduledRoutine,
   describeScheduledRoutineRoute,
   disableScheduledRoutine,
   listScheduledRoutines,
+  outwardRoutineOwnerKey,
   requestScheduledRoutineRun,
   updateScheduledRoutine,
   type ScheduledRoutineKind,
@@ -67,19 +69,32 @@ function scheduleFromArgsIfPresent(args: string[]): ScheduledRoutineSchedule | u
   return undefined;
 }
 
-function openScopedDb(): { db: BridgeDb; surfaceIdentity: string; chatKey: string; ownerKey: string } {
+function openScopedDb(): { db: BridgeDb; surfaceIdentity: string; chatKey: string; ownerKey: string; outwardSessionId?: string } {
   const dbPath = env("AGENT_BRIDGE_CONTEXT_DB");
   const surfaceIdentity = env("AGENT_BRIDGE_SURFACE_IDENTITY");
   const chatKey = env("AGENT_BRIDGE_CHAT_KEY");
-  const ownerKey = env("AGENT_BRIDGE_OWNER_KEY");
+  const outwardSessionId = surfaceIdentity === "acp:outward" ? env("AGENT_BRIDGE_ROUTINE_WORKSTREAM_ID") : undefined;
+  const ownerKey = outwardSessionId ? outwardRoutineOwnerKey(outwardSessionId) : env("AGENT_BRIDGE_OWNER_KEY");
   const raw = new Database(dbPath, { fileMustExist: true });
-  raw.pragma("foreign_keys = ON");
-  return {
-    db: new BridgeDb(raw, { serviceId: "scheduled-routine-command", runId: randomUUID(), leaseMs: 90_000 }),
-    surfaceIdentity,
-    chatKey,
-    ownerKey,
-  };
+  try {
+    raw.pragma("foreign_keys = ON");
+    if (outwardSessionId) {
+      const session = new OutwardAcpSessionRepository(raw).get(outwardSessionId);
+      if (!session || session.archivedAt || session.conversationId !== chatKey) {
+        throw new Error("scheduled ACP routine Workstream authority is unavailable");
+      }
+    }
+    return {
+      db: new BridgeDb(raw, { serviceId: "scheduled-routine-command", runId: randomUUID(), leaseMs: 90_000 }),
+      surfaceIdentity,
+      chatKey,
+      ownerKey,
+      outwardSessionId,
+    };
+  } catch (error) {
+    raw.close();
+    throw error;
+  }
 }
 
 function renderSchedule(schedule: ScheduledRoutineSchedule): string {
@@ -164,6 +179,7 @@ function main(args: string[]): string {
       surfaceIdentity: scope.surfaceIdentity,
       chatKey: scope.chatKey,
       ownerKey: scope.ownerKey,
+      ...(scope.outwardSessionId ? { delivery: { chatId: scope.outwardSessionId, chatType: "acp" } } : {}),
       timezone,
       schedule: scheduleFromArgs(args),
       enabled: true,

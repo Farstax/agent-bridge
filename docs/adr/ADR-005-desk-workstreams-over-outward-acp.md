@@ -22,6 +22,8 @@ ACP v1 equivalent use the ACP extension-method namespace and are advertised in
 | `_agent-bridge/workstreams/update` | `sessionId`, `cwd`, `title?`, `archived?` | `workstream` |
 | `_agent-bridge/workstreams/status` | `sessionId`, `cwd` | `workstream`, `status` |
 | `_agent-bridge/workstreams/select_provider` | `sessionId`, `cwd`, `provider` | `workstream`, `status` |
+| `_agent-bridge/schedules/list` | `cwd` | `continuations[]`, `routines[]` |
+| `_agent-bridge/schedules/manage` | `sessionId`, `cwd`, `kind`, `id`, `action` | `accepted: true` |
 | `_agent-bridge/commands/list` | `sessionId`, `cwd` | provider-aware `commands[]` with route, availability and reason |
 | `_agent-bridge/commands/run` | `sessionId`, `cwd`, `command`, optional `argument`, `select`, `confirm` | command result and selectable options |
 
@@ -55,6 +57,15 @@ removes only owner-marked staging directories more than 24 hours old when
 the staging process is known to be absent. Legacy directories without a
 process marker are retained because their ownership cannot be proven. A `resource_link` alone is metadata, not uploaded bytes,
 and is not treated as an attachment.
+
+## Schedules (opt-in capability)
+
+When `agentCapabilities._meta["agent-bridge"].schedules = 1`, clients can list schedules for the exact authorised workspace cwd, including archived Workstreams. The server selects records by persisted Workstream identity, not client-provided owner or conversation IDs.
+
+- `continuations`: id, sessionId, title, reason, dueAt, expiresAt, pending/claimed state, capacityWait and cancellable. Only live pending/claimed records appear; cancellation refuses a successor that has already been admitted.
+- `routines`: id, sessionId, title, name, schedule (once/weekly), timezone, enabled, archived, resumable, nextAt (UTC ISO timestamp or null). nextAt is the scheduled time, not a promise of provider availability. Archived Workstreams cannot run/resume routines. A client must cancel outstanding continuations and pause routines before archiving; the existing fenced Workstream update rejects archive if a routine remains enabled. An elapsed or already claimed one-shot cannot be resumed; an explicit run-now request is still available.
+- Manage accepts kind `continuation` + action `cancel` or kind `routine` + action `run`, `pause`, `resume`, `delete`. A run request triggers the existing scanner; acceptance does not prove execution. Pause/delete affect future admission, not already accepted Runs. Cancellation never stops an unrelated active Run. A cancelled claimed ordinary continuation cannot subsequently create a Run. Re-list after management.
+- Creating or editing stored instructions stays conversational and uses the existing confirmation Skill.
 
 ## Status truth
 

@@ -4,14 +4,15 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.js";
-import { describeScheduledRoutineRoute } from "../src/scheduledRoutines.js";
+import { describeScheduledRoutineRoute, listScheduledRoutines, outwardRoutineOwnerKey } from "../src/scheduledRoutines.js";
+import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 
 const paths: string[] = [];
 afterEach(() => {
   for (const path of paths.splice(0)) for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
 });
 
-function helper(surfaceIdentity: string, args: string[], dbPath: string): string {
+function helper(surfaceIdentity: string, args: string[], dbPath: string, extraEnv: Record<string, string> = {}): string {
   return execFileSync(process.execPath, [join(process.cwd(), "node_modules/tsx/dist/cli.mjs"), "scripts/agent-bridge-routines.ts", ...args], {
     cwd: process.cwd(),
     encoding: "utf8",
@@ -21,6 +22,7 @@ function helper(surfaceIdentity: string, args: string[], dbPath: string): string
       AGENT_BRIDGE_SURFACE_IDENTITY: surfaceIdentity,
       AGENT_BRIDGE_CHAT_KEY: "-100:42",
       AGENT_BRIDGE_OWNER_KEY: "owner:test",
+      ...extraEnv,
     },
   });
 }
@@ -49,6 +51,25 @@ describe("scheduled routine route descriptor (#947)", () => {
 });
 
 describe("agent-bridge-routines route output (#947)", () => {
+  it("binds ACP routines to the supervised Workstream rather than an account-wide owner key", () => {
+    const dbPath = join(tmpdir(), `routine-acp-${Date.now()}-${Math.random()}.sqlite`);
+    paths.push(dbPath);
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const repo = new OutwardAcpSessionRepository(db.raw);
+      repo.create({ sessionId: "s1", conversationId: "acp:c1", cwd: tmpdir() });
+      repo.create({ sessionId: "s2", conversationId: "acp:c2", cwd: tmpdir() });
+      const scope = { AGENT_BRIDGE_CHAT_KEY: "acp:c1", AGENT_BRIDGE_ROUTINE_WORKSTREAM_ID: "s1" };
+      expect(helper("acp:outward", ["create", "--name", "Nightly", "--instruction", "Check.",
+        "--timezone", "UTC", "--weekly", "mon", "--time", "04:00"], dbPath, scope)).toContain("Created scheduled routine");
+      const [routine] = listScheduledRoutines(db, "acp:outward", "acp:c1", outwardRoutineOwnerKey("s1"));
+      expect(routine).toMatchObject({ ownerKey: outwardRoutineOwnerKey("s1"), delivery: { chatId: "s1", chatType: "acp" } });
+      expect(() => helper("acp:outward", ["list"], dbPath, { ...scope, AGENT_BRIDGE_ROUTINE_WORKSTREAM_ID: "s2" })).toThrow();
+      expect(helper("acp:outward", ["list"], dbPath, { AGENT_BRIDGE_CHAT_KEY: "acp:c2", AGENT_BRIDGE_ROUTINE_WORKSTREAM_ID: "s2" })).toContain("No scheduled routines");
+      expect(() => helper("acp:outward", ["list"], dbPath, { ...scope, AGENT_BRIDGE_ROUTINE_WORKSTREAM_ID: "" })).toThrow();
+    } finally { db.close(); }
+  }, 30_000);
+
   it("shows the route on create and list for a locked conversation without changing scoping", () => {
     const dbPath = join(tmpdir(), `routine-route-${Date.now()}-${Math.random()}.sqlite`);
     paths.push(dbPath);

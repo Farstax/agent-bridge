@@ -12,6 +12,7 @@ import {
   deleteScheduledRoutine,
   disableScheduledRoutine,
   latestDueScheduledOccurrence,
+  nextScheduledRoutineAt,
   listScheduledRoutines,
   requestScheduledRoutineRun,
   scanScheduledRoutines,
@@ -76,6 +77,14 @@ describe("scheduled companion routines", () => {
   it("resolves an explicit local recurring schedule in its timezone", () => {
     const due = latestDueScheduledOccurrence(weekly(), Date.parse("2026-08-31T06:00:30.000Z"));
     expect(due).toEqual({ intendedAt: "2026-08-31T06:00:00.000Z", stale: false });
+  });
+
+  it("projects the next scheduled wall time using the dispatch timezone and skips nonexistent DST times", () => {
+    expect(nextScheduledRoutineAt(weekly(), Date.parse("2026-08-31T06:00:30.000Z"))).toBe("2026-09-01T06:00:00.000Z");
+    const sunday = weekly({ createdAt: "2026-03-01T00:00:00.000Z", timezone: "Europe/London",
+      schedule: { type: "weekly", weekdays: [7], time: "01:30" } });
+    expect(nextScheduledRoutineAt(sunday, Date.parse("2026-03-28T12:00:00.000Z"))).toBe("2026-04-05T00:30:00.000Z");
+    expect(nextScheduledRoutineAt({ ...sunday, enabled: false }, Date.parse("2026-03-28T12:00:00.000Z"))).toBeNull();
   });
 
   it("does not catch up a recurring occurrence that predates routine creation", () => {

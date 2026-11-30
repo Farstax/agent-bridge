@@ -8,6 +8,7 @@ import { isAbsolute } from "node:path";
 import { openProductionDb, type BridgeDb } from "../db.js";
 import { RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, type RunContinuation } from "../runContinuation.js";
 import { lookupProviderSession } from "../providers/sessionRuntime.js";
+import { ScheduledRoutineRunner } from "../scheduledRoutines.js";
 import { outwardServiceId, recoverOutwardLanes } from "./recovery.js";
 import { prepareInteractiveCliAuth } from "../interactiveCliAuth.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
@@ -213,6 +214,9 @@ async function main(): Promise<void> {
     },
   });
   runner.start();
+  const routineRunner = new ScheduledRoutineRunner(db, OUTWARD_ACP_SURFACE, async (routine, intendedAt, key) =>
+    executor.enqueueScheduledRoutine(routine, intendedAt, key));
+  routineRunner.start();
   // Accepted busy-message work must progress when no ACP client is connected.
   // The lane lock and row claim keep this safe against any live ACP process.
   const gate = new OutwardRecoveryGate();
@@ -235,6 +239,7 @@ async function main(): Promise<void> {
   const shutdown = async () => {
     clearInterval(drainTimer);
     runner.stop();
+    routineRunner.stop();
     await executor.shutdown();
     db.close();
   };

@@ -158,6 +158,8 @@ export interface BridgeEngineOptions {
   workspaceContext?: string | null;
   fullConfig?: BridgeConfig;
   hooks?: BridgeEngineHooks;
+  /** Persisted ACP Workstream with an independently supervised routine owner. Not an owner-wide search identity. */
+  outwardRoutineWorkstreamId?: string;
   /** Disable ordinary continuation requests when this surface has no authorised unattended owner. */
   allowRunContinuations?: boolean;
   /** Positive only when all participating surfaces share executionCapacityDb. */
@@ -1985,6 +1987,8 @@ export class BridgeEngine {
       && (this.surfaceIdentity !== "acp:outward" || ordinaryWorkstreamId));
     const canOutcome = canContinue && outcomeEligible;
     const canScratch = Boolean(dbPath && runId && laneHandle);
+    const routineWorkstreamId = canScratch && this.surfaceIdentity === "acp:outward" &&
+      this.opts.outwardRoutineWorkstreamId === chatId ? this.opts.outwardRoutineWorkstreamId : undefined;
     const scratchCommandPath = join(process.cwd(), "bin", "agent-bridge-scratch");
     if (!hasContext && !canContinue && !canScratch) return null;
     const ownerKey = this._conversationOwnerKey();
@@ -2020,13 +2024,15 @@ export class BridgeEngine {
     ].join("\n") : "";
     return {
       prompt: contextPrompt,
-      continuationPrompt: continuationPrompt + outcomePrompt,
+      continuationPrompt: continuationPrompt + outcomePrompt + (routineWorkstreamId
+        ? "[Agent Bridge scheduled routines] This Workstream supports the scheduled-routines Skill. Create or change future routines only after explicit owner confirmation.\n\n" : ""),
       env: {
         ...((hasContext || canContinue || canScratch) ? {
           AGENT_BRIDGE_CONTEXT_DB: dbPath!,
           AGENT_BRIDGE_CHAT_KEY: chatKey,
           AGENT_BRIDGE_SURFACE_IDENTITY: this.surfaceIdentity,
           ...(ownerKey ? { AGENT_BRIDGE_OWNER_KEY: ownerKey } : {}),
+          ...(routineWorkstreamId ? { AGENT_BRIDGE_ROUTINE_WORKSTREAM_ID: routineWorkstreamId } : {}),
         } : {}),
         ...(hasContext ? {
           AGENT_BRIDGE_CONTEXT_AVAILABLE: "1",

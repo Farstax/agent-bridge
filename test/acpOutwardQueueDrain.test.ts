@@ -11,6 +11,8 @@ import { claimDueRunContinuation, listRunContinuations, requestRunContinuation }
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
+import { claimScheduledRoutineOccurrence, createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines, updateScheduledRoutine, deleteScheduledRoutine } from "../src/scheduledRoutines.js";
+import { parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import { BridgeEngine, type PendingMessage, type QueuedMessageOutcome } from "../src/engine.js";
@@ -66,6 +68,90 @@ function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: Pendin
 }
 
 describe("outward ACP durable queue ownership", () => {
+  it("admits a claimed ACP routine once, waits behind the existing lane and links its real Run", async () => {
+    const f = fixture();
+    try {
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = createScheduledRoutine(f.db, {
+        id: "desk-routine", name: "Morning check", instruction: "Check the build.", kind: "companion",
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "once", localDateTime: "2026-08-30T08:00" },
+        enabled: true, createdAt: "2026-08-30T00:00:00.000Z",
+        delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      });
+      const lane = f.db.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId)!;
+      setLaneBusyMessageMode(f.db, OUTWARD_ACP_SURFACE, f.session.conversationId, "interrupt", "queue");
+      const scan = () => scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE,
+        async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
+      await scan();
+      await scan();
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(f.ran).toEqual([]);
+      expect(f.db.ownsLock(lane)).toBe(true);
+      f.db.unlock(lane);
+      await f.executor.drainAllQueued();
+      await scan();
+      await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(1);
+      expect(f.ran[0]).toContain("Check the build.");
+      const key = scheduledOccurrenceKey(routine.id, due);
+      const evidence = parseScheduledOccurrenceEvidence(f.db.getSetting(key));
+      expect(evidence).toMatchObject({ status: "completed", runId: expect.any(String) });
+      expect(f.db.getRun(evidence!.runId!)?.chat_id).toBe(f.session.conversationId);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+    } finally { f.cleanup(); }
+  });
+
+  it("rejects an edited or deleted routine snapshot at queue admission", () => {
+    const f = fixture();
+    try {
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = createScheduledRoutine(f.db, {
+        id: "edited-routine", name: "Check", instruction: "Old instruction.", kind: "companion",
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "weekly", weekdays: [7], time: "08:00" },
+        enabled: true, createdAt: "2026-08-30T00:00:00.000Z",
+        delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      });
+      expect(claimScheduledRoutineOccurrence(f.db, routine.id, due)).toBe(true);
+      const key = scheduledOccurrenceKey(routine.id, due);
+      const edited = updateScheduledRoutine(f.db, routine.id, routine.surfaceIdentity, routine.chatKey, routine.ownerKey, {
+        instruction: "Replacement instruction.",
+      });
+      expect(f.executor.enqueueScheduledRoutine(routine, due, key)).toBe("failed");
+      expect(deleteScheduledRoutine(f.db, routine.id, routine.surfaceIdentity, routine.chatKey, routine.ownerKey)).toBe(true);
+      expect(f.executor.enqueueScheduledRoutine(edited, due, key)).toBe("failed");
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+    } finally { f.cleanup(); }
+  });
+
+  it("does not dispatch a routine bound to a different conversation or archived Workstream", async () => {
+    const f = fixture();
+    try {
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = {
+        id: "wrong-conversation", name: "Check", instruction: "Check.", kind: "companion" as const,
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:other",
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "once" as const, localDateTime: "2026-08-30T08:00" },
+        enabled: true, createdAt: "2026-08-30T00:00:00.000Z",
+        delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      };
+      createScheduledRoutine(f.db, routine);
+      createScheduledRoutine(f.db, { ...routine, id: "archived", chatKey: f.session.conversationId });
+      new OutwardAcpSessionRepository(f.db.raw).update(f.session.sessionId, { archived: true });
+      await scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE,
+        async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
+      for (const id of ["wrong-conversation", "archived"]) {
+        expect(parseScheduledOccurrenceEvidence(f.db.getSetting(scheduledOccurrenceKey(id, due)))).toMatchObject({ status: "failed", runId: null });
+      }
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(f.ran).toEqual([]);
+    } finally { f.cleanup(); }
+  });
+
   it.each(["queue", "augment", "interrupt"] as const)(
     "preserves a post-Stop %s message without executing before containment", async (mode) => {
       const f = fixture(120);

@@ -18,6 +18,8 @@ import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
+import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
+import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
@@ -154,6 +156,14 @@ export interface OutwardWorkstreamControl {
   withIdleLane?<T>(session: OutwardAcpSessionRecord, operation: () => T): T;
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus;
   cancelDeferred?(session: OutwardAcpSessionRecord): Promise<OutwardWorkstreamStatus>;
+  readonly supportsSchedules?: boolean;
+  listSchedules?(sessions: readonly OutwardAcpSessionRecord[]): OutwardScheduleList;
+  manageSchedule?(session: OutwardAcpSessionRecord, kind: "continuation" | "routine", id: string, action: string): Promise<void>;
+}
+
+export interface OutwardScheduleList {
+  continuations: Array<{ id: string; sessionId: string; title: string | null; reason: string; dueAt: string; expiresAt: string; state: "pending" | "claimed"; capacityWait: boolean; cancellable: boolean }>;
+  routines: Array<{ id: string; sessionId: string; title: string | null; name: string; schedule: ScheduledRoutine["schedule"]; timezone: string; enabled: boolean; nextAt: string | null; archived: boolean; resumable: boolean }>;
 }
 
 export type OutwardAcpExecutionEngine = Pick<BridgeEngine, "executeSurfaceNeutralTurn" | "recoverPendingQueue">;
@@ -301,6 +311,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   get supportsOrdinaryContinuations(): boolean {
     return this.supportsDeferredCapacity && Boolean(this.options.lookupSession);
   }
+  get supportsSchedules(): boolean { return this.supportsOrdinaryContinuations; }
   readonly supportsBusyMessages = true;
   private closing = false;
 
@@ -454,11 +465,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
    * and is still safely cancellable. ACP v1 `session/cancel` is request-scoped
    * and leaves accepted queued work intact; user-facing Stop owns queue cancellation.
    */
-  async cancelDeferred(session: OutwardAcpSessionRecord): Promise<OutwardWorkstreamStatus> {
+  async cancelDeferred(session: OutwardAcpSessionRecord, expectedId?: string): Promise<OutwardWorkstreamStatus> {
     const { db } = this.options;
     const wait = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) =>
       item.capacityWait === true && item.chatKey === session.conversationId && item.outward?.sessionId === session.sessionId
-      && (item.state === "pending" || item.state === "claimed"));
+      && (item.state === "pending" || item.state === "claimed") && (expectedId === undefined || item.id === expectedId));
     if (!wait) throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "no pending deferred Workstream task");
     const lane = db.acquireLock(OUTWARD_ACP_SURFACE, session.conversationId);
     if (!lane) throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "deferred Workstream is busy");
@@ -494,6 +505,88 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     } finally { db.unlock(lane); }
     await releaseRetainedOutwardAcpAttachments(session.cwd, wait.id);
     return this.status(session);
+  }
+
+  /** A spent one-shot cannot be re-enabled: its occurrence is already claimed
+   * or its agreed wall time has passed. Run now remains an explicit action. */
+  private routineResumable(routine: ScheduledRoutine, now: number): boolean {
+    if (routine.schedule.type !== "once") return true;
+    const at = nextScheduledRoutineAt({ ...routine, enabled: true }, now);
+    return at !== null && !this.options.db.getSetting(scheduledOccurrenceKey(routine.id, at));
+  }
+
+  listSchedules(sessions: readonly OutwardAcpSessionRecord[]): OutwardScheduleList {
+    const { db } = this.options;
+    const byId = new Map(sessions.map((session) => [session.sessionId, session]));
+    const result: OutwardScheduleList = { continuations: [], routines: [] };
+    const now = Date.now();
+    for (const wake of listRunContinuations(db, OUTWARD_ACP_SURFACE)) {
+      const session = byId.get(wake.capacityWait ? wake.outward?.sessionId ?? "" : wake.outwardSessionId ?? "");
+      if (!session || wake.chatKey !== session.conversationId || (wake.state !== "pending" && wake.state !== "claimed")) continue;
+      result.continuations.push({ id: wake.id, sessionId: session.sessionId, title: session.title ?? null,
+        reason: wake.reason, dueAt: wake.dueAt, expiresAt: wake.expiresAt, state: wake.state,
+        capacityWait: wake.capacityWait === true, cancellable: !wake.successorRunId });
+    }
+    for (const routine of listScheduledRoutines(db, OUTWARD_ACP_SURFACE)) {
+      const session = byId.get(String(routine.delivery?.chatId));
+      if (!session || routine.chatKey !== session.conversationId || routine.ownerKey !== outwardRoutineOwnerKey(session.sessionId)) continue;
+      const due = latestDueScheduledOccurrence(routine, now);
+      const dueAt = due && !due.stale && !db.getSetting(scheduledOccurrenceKey(routine.id, due.intendedAt)) ? due.intendedAt : null;
+      result.routines.push({ id: routine.id, sessionId: session.sessionId, title: session.title ?? null, name: routine.name,
+        schedule: routine.schedule, timezone: routine.timezone, enabled: routine.enabled,
+        archived: Boolean(session.archivedAt), resumable: !session.archivedAt && !routine.enabled && this.routineResumable(routine, now),
+        nextAt: session.archivedAt ? null : dueAt ?? nextScheduledRoutineAt(routine, now) });
+    }
+    result.continuations.sort((a, b) => a.dueAt.localeCompare(b.dueAt));
+    return result;
+  }
+
+  async manageSchedule(session: OutwardAcpSessionRecord, kind: "continuation" | "routine", id: string, action: string): Promise<void> {
+    const { db, lookupSession } = this.options;
+    const unknown = () => acp.RequestError.invalidParams({ field: "id" }, "unknown schedule in this Workstream");
+    const capacity = db.runInImmediateTransaction(() => {
+      const current = lookupSession?.(session.sessionId);
+      if (!current || current.conversationId !== session.conversationId || current.cwd !== session.cwd) throw unknown();
+      if (kind === "continuation") {
+        if (action !== "cancel") throw acp.RequestError.invalidParams({ field: "action" }, "continuations support cancel only");
+        const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === id &&
+          item.chatKey === current.conversationId && (item.capacityWait ? item.outward?.sessionId : item.outwardSessionId) === current.sessionId);
+        if (!wake) throw unknown();
+        if (wake.state === "cancelled") return false;
+        if ((wake.state !== "pending" && wake.state !== "claimed") || wake.successorRunId) {
+          throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "continuation is no longer awaiting execution");
+        }
+        if (wake.capacityWait) return true;
+        // Same transaction as the wake admission fence. A queued claim is
+        // invalidated by the existing cancellation owner; an admitted Run is
+        // not stopped by this individual schedule operation.
+        if (!cancelPendingRunContinuation(db, id, "cancelled_by_owner")) throw unknown();
+        return false;
+      }
+      const owner = outwardRoutineOwnerKey(current.sessionId);
+      const routine = listScheduledRoutines(db, OUTWARD_ACP_SURFACE, current.conversationId, owner).find((item) => item.id === id);
+      if (!routine) throw unknown();
+      if (current.archivedAt && (action === "run" || action === "resume")) {
+        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "restore the Workstream before running routines");
+      }
+      switch (action) {
+        case "pause": case "resume":
+          if (action === "resume" && !routine.enabled && !this.routineResumable(routine, Date.now())) {
+            throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "one-shot schedule has elapsed; agree a new time or use run now");
+          }
+          updateScheduledRoutine(db, id, OUTWARD_ACP_SURFACE, current.conversationId, owner, { enabled: action === "resume" });
+          break;
+        case "delete": deleteScheduledRoutine(db, id, OUTWARD_ACP_SURFACE, current.conversationId, owner); break;
+        case "run": requestScheduledRoutineRun(db, id, OUTWARD_ACP_SURFACE, current.conversationId, owner); break;
+        default: throw acp.RequestError.invalidParams({ field: "action" }, "unknown routine action");
+      }
+      return false;
+    });
+    if (capacity) {
+      await this.cancelDeferred(session, id);
+      const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === id);
+      if (wake?.state !== "cancelled") throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "continuation has already settled");
+    }
   }
 
   /** Run a Workstream mutation under its lane fence; busy when a Run holds the lane. */
@@ -821,6 +914,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     };
     const idempotencyKey = queued?.key
       ?? (input.busyMessages === true && input.requestId ? requestKey(input.session, input.requestId) : null);
+    const capacityRoutineKey = input.capacityResume ? listRunContinuations(db, OUTWARD_ACP_SURFACE)
+      .find((wait) => wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
+        wait.chatKey === input.session.conversationId && wait.outward?.sessionId === input.session.sessionId)?.outward?.receiptKey : undefined;
+    const routineKey = [queued?.key, capacityRoutineKey].find((key) => key?.startsWith(SCHEDULED_OCCURRENCE_PREFIX));
     let provider = input.ordinaryResume?.provider ?? this.selectedProvider(input.session);
     let continuationObjective: string | undefined;
     const ordinaryWorkstreamId = input.ordinaryResume || (input.ordinaryContinuations && this.supportsOrdinaryContinuations)
@@ -905,7 +1002,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // Run persistence belongs to the existing shared EventStore. Keep
         // ACP receipt/claim correlation in this same fenced transaction.
         const admittedStore = new EventStore(db, identity);
+        if (routineKey) {
+          const current = this.options.lookupSession?.(input.session.sessionId);
+          if (!current || current.archivedAt || current.conversationId !== input.session.conversationId || current.cwd !== input.session.cwd) {
+            throw new Error("scheduled ACP routine Workstream authority changed");
+          }
+        }
         admittedStore.admitRun(runId, input.session.conversationId, provider);
+        if (routineKey && !linkScheduledOccurrenceRun(db, routineKey, runId)) {
+          throw new Error("scheduled ACP routine occurrence correlation unavailable");
+        }
         // Persist the Run -> queued row link with the Run, so a crash after this
         // point can never replay a prompt whose execution may have started.
         if (idempotencyKey) {
@@ -1342,6 +1448,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       try {
         // Core owns queued claim/retirement. Direct requests still release their own lane.
+        if (routineKey && db.getRun(runId)?.status && db.getRun(runId)?.status !== "running") {
+          linkScheduledOccurrenceRun(db, routineKey, runId);
+        }
         if (queued) {
           queued.coreOutcome = await this.settleQueuedThroughCore(input.session, queued, runId, queueCapacityRequeue);
           if ((queued.coreOutcome === "committed" || queued.settled) && queued.retainedId) {
@@ -1460,6 +1569,20 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         if (["done", "failed", "cancelled", "expired", "steered", "uncertain"].includes(String(receipt.status))) return "committed";
       } catch { /* corrupt receipts fail closed through the Run link below */ }
+    }
+    if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
+      const current = this.options.lookupSession?.(session.sessionId);
+      const evidence = parseScheduledOccurrenceEvidence(this.options.db.getSetting(key));
+      if (!current || current.archivedAt || current.conversationId !== session.conversationId ||
+          current.cwd !== session.cwd || message.chatKey !== session.conversationId ||
+          String(message.chatId) !== session.sessionId || !evidence) {
+        this.writeQueueReceipt(key, { status: "failed", reason: "routine_authority_lost" });
+        return "committed";
+      }
+      if (evidence.runId && this.options.db.getRun(evidence.runId)?.status === "done") {
+        this.writeQueueReceipt(key, { status: "done", runId: evidence.runId });
+        return "committed";
+      }
     }
     const ordinaryId = key.startsWith(RUN_CONTINUATION_PREFIX)
       ? key.slice(RUN_CONTINUATION_PREFIX.length) : null;
@@ -1804,6 +1927,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       const now = Date.now();
       db.setSetting(queueReceiptKey(key), JSON.stringify({ ...receipt, at: new Date(now).toISOString() }));
+      if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
+        if (typeof receipt.runId === "string" && ["done", "failed", "cancelled"].includes(String(receipt.status))) {
+          linkScheduledOccurrenceRun(db, key, receipt.runId);
+        } else if (receipt.status === "failed" || receipt.status === "cancelled" || receipt.status === "expired") {
+          markScheduledOccurrenceFailed(db, key, typeof receipt.reason === "string" ? receipt.reason : "routine_not_executed");
+        }
+      }
       if (receipt.status === "cancelled") {
         // A steering RPC might have injected the prompt before Stop. Never claim "not run" then.
         let wasSteering = false;
@@ -1863,6 +1993,46 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         : "settled";
     return this.queueReceipt(outcome, {
       ...(requestId ? { requestId } : {}), ...receipt,
+    });
+  }
+
+  /** The supervised scheduler submits a claimed occurrence to the existing Core queue.
+   * It never steers or interrupts a user Run and does not need a connected ACP client. */
+  enqueueScheduledRoutine(routine: ScheduledRoutine, intendedAt: string, key: string): "queued" | "failed" {
+    const { db, lookupSession } = this.options;
+    const sessionId = routine.delivery?.chatId;
+    if (this.closing || routine.surfaceIdentity !== OUTWARD_ACP_SURFACE || routine.kind !== "companion" ||
+        typeof sessionId !== "string" || routine.ownerKey !== outwardRoutineOwnerKey(sessionId) ||
+        (key !== scheduledOccurrenceKey(routine.id, intendedAt) &&
+         key !== scheduledOccurrenceKey(routine.id, intendedAt, "manual"))) return "failed";
+    return db.runInImmediateTransaction(() => {
+      const session = lookupSession?.(sessionId);
+      if (!session || session.archivedAt || session.conversationId !== routine.chatKey ||
+          !isAbsolute(session.cwd)) return "failed";
+      try {
+        if (realpathSync(session.cwd) !== session.cwd) return "failed";
+      } catch { return "failed"; }
+      // The scheduler may have yielded since listing this routine. Never
+      // admit an instruction or schedule that has since been replaced/deleted.
+      // A claimed one-shot is disabled by the scheduler itself; manual runs
+      // may explicitly execute a disabled routine.
+      const current = listScheduledRoutines(db, OUTWARD_ACP_SURFACE, routine.chatKey, routine.ownerKey)
+        .find((item) => item.id === routine.id);
+      const manual = key === scheduledOccurrenceKey(routine.id, intendedAt, "manual");
+      if (!current || (!manual && current.schedule.type !== "once" && !current.enabled) ||
+          JSON.stringify({ ...current, enabled: routine.enabled }) !== JSON.stringify(routine)) return "failed";
+      const evidence = parseScheduledOccurrenceEvidence(db.getSetting(key));
+      if (!evidence || evidence.status === "failed" || evidence.status === "fenced") return "failed";
+      // The original durable occurrence survives the shorter ACP receipt retention.
+      if (evidence.runId) return "queued";
+      const turn = buildScheduledInteractiveTurn(routine, intendedAt, sessionId, key);
+      const admission = db.admitQueuedMessageOnce(OUTWARD_ACP_SURFACE, session.conversationId, {
+        prompt: turn.text, chatId: sessionId, chatType: "acp", scheduledOccurrenceKey: key,
+      }, MAX_QUEUE_DEPTH, queueReceiptKey(key), queueRunLinkKey(key), queueReservationKey(key), "",
+      stopFenceKey(session.conversationId));
+      if (admission.kind === "queued" && this.supportsOrdinaryContinuations) db.setSetting(ordinaryConsentKey(key), "1");
+      return admission.kind === "queued" || admission.kind === "existing" || admission.kind === "running"
+        ? "queued" : "failed";
     });
   }
 
@@ -2096,6 +2266,8 @@ export function createProductionOutwardAcpPromptExecutor(
       workingDir: session.executionCwd ?? session.cwd,
       ...(session.executionCwd ? { sourceWorkspaceDir: session.cwd } : {}),
       fullConfig,
+      ...(env.BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED === "1" && lookupSession && !session.archivedAt
+        ? { outwardRoutineWorkstreamId: session.sessionId } : {}),
       maxConcurrentExecutions: capacity.maxConcurrentExecutions,
       executionCapacityDb: executionCapacityDb ?? undefined,
       hooks: {
