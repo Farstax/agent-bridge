@@ -1705,14 +1705,22 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
     const linkedRun = this.options.db.getSetting(queueRunLinkKey(key));
     if (linkedRun) {
-      const run = this.options.db.getRun(linkedRun);
-      if (run?.status === "running") return "settled";
-      if (!run || run.surface_identity !== OUTWARD_ACP_SURFACE || run.chat_id !== message.chatKey) return "settled";
-      this.options.db.runWithLockFence(message.laneHandle, () => this.options.db.runInTransaction(() => {
-        this.writeQueueReceipt(key, { status: run.status, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}), runId: linkedRun });
+      // A linked receipt may already have crossed the provider boundary. Never
+      // replay it, even when its Run row is missing. A foreign Run is not
+      // evidence about this Workstream's request. Read and settle under the
+      // same queue/lane authority; preserve a proven terminal local result.
+      return this.options.db.runWithLockFence(message.laneHandle, () => this.options.db.runInTransaction(() => {
+        if (!this.options.db.ownsPendingClaim(message.laneHandle!, message.id)) return "settled";
+        const run = this.options.db.getRun(linkedRun);
+        if (!run || run.surface_identity !== OUTWARD_ACP_SURFACE || run.chat_id !== message.chatKey) {
+          this.writeQueueReceipt(key, { status: "failed", reason: run ? "run_authority_lost" : "interrupted" });
+        } else {
+          if (run.status === "running") return "settled";
+          this.writeQueueReceipt(key, { status: run.status, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}), runId: linkedRun });
+        }
         clearSetting(this.options.db, queueRunLinkKey(key));
+        return "committed";
       }));
-      return "committed";
     }
     const marker = message.attachments.find((entry) => entry.startsWith(RETAINED_ATTACHMENT_MARKER));
     const retainedId = marker ? marker.slice(RETAINED_ATTACHMENT_MARKER.length) : null;

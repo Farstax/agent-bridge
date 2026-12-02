@@ -56,7 +56,9 @@ describe("EventStore", () => {
     store.queueCompleted(type.runCompleted({ runId: "r-acp", bot: "claude", chatId: "workstream-id", chatKey: identity.chatKey, text: "done", sessionId: "native-session" }));
     store.finalize();
     expect(db.getRun("r-acp")).toMatchObject({ status: "done", session_id: "native-session" });
-    expect(db.getEventsForRun("r-acp").map((event) => event.type)).toEqual(["run.completed"]);
+    // A pre-admitted Run still records its first provider start for durable
+    // attempt attribution and process-containment evidence.
+    expect(db.getEventsForRun("r-acp").map((event) => event.type)).toEqual(["run.started", "run.completed"]);
   });
 
   it.each(["telegram:interactive", "acp:outward"])("fences final settlement and retires only ordinary wakes on %s", async (surfaceIdentity) => {
