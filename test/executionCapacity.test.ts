@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { BTW_PENDING_OCCURRENCE_KEY, openDb, type BridgeDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
 import { withExecutionCapacity } from "../src/executionCapacity.js";
@@ -62,23 +64,50 @@ describe("global provider execution capacity", () => {
     expect(db.executionCapacityCount()).toBe(0);
   });
 
-  it("recovers a crashed claimant's slot only after its lease expires and fences its late release", () => {
-    const coordinatorPath = join(tmpdir(), `execution-capacity-lease-${Date.now()}-${Math.random()}.sqlite`);
-    paths.push(coordinatorPath);
-    let now = Date.parse("2026-10-18T12:00:00Z");
-    const crashed = openDb(coordinatorPath, { serviceId: "telegram:interactive", runId: "old-process", lockLeaseMs: 1_000, clock: () => now });
-    const restarted = openDb(coordinatorPath, { serviceId: "telegram:interactive", runId: "new-process", lockLeaseMs: 1_000, clock: () => now });
-    dbs.push(crashed, restarted);
-
-    const stale = crashed.acquireExecutionCapacity(1, "chat-1", "lane-1");
-    expect(stale).not.toBeNull();
-    expect(restarted.acquireExecutionCapacity(1, "chat-2", "lane-2")).toBeNull();
-    now += 1_001;
-    expect(restarted.acquireExecutionCapacity(1, "chat-2", "lane-2")).not.toBeNull();
-    expect(crashed.heartbeatExecutionCapacity(stale!)).toBe(false);
-    expect(crashed.releaseExecutionCapacity(stale!)).toBe(false);
-    expect(restarted.executionCapacityCount()).toBe(1);
-  });
+  it("does not reclaim an expired slot from a paused owner or its surviving native process", async () => {
+    const path = join(tmpdir(), `execution-capacity-process-${Date.now()}-${Math.random()}.sqlite`);
+    paths.push(path);
+    const start = Date.now();
+    let now = start;
+    const observer = openDb(path, { serviceId: "observer", runId: "observer-process", lockLeaseMs: 1000, clock: () => now });
+    dbs.push(observer);
+    const owner = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import { openDb } from "./src/db.ts";
+      import { spawn } from "node:child_process";
+      const db = openDb(process.argv[1], { serviceId: "owner", runId: "owner-process", lockLeaseMs: 1000, clock: () => Number(process.argv[2]) });
+      if (!db.acquireExecutionCapacity(1, "native-capacity-test-run", "lane")) process.exit(2);
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        env: { ...process.env, AGENT_BRIDGE_RUN_ID: "native-capacity-test-run" },
+        stdio: "ignore"
+      });
+      child.once("spawn", () => process.send({ pid: child.pid }));
+      setInterval(() => {}, 1000);
+    `, path, String(start)], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+    const exited = once(owner, "exit");
+    let nativePid: number | undefined;
+    try {
+      const [message] = await once(owner, "message") as [{ pid: number }];
+      nativePid = message.pid;
+      expect(observer.executionCapacityCount()).toBe(1);
+      owner.kill("SIGSTOP");
+      now += 1001;
+      expect(observer.acquireExecutionCapacity(1, "contender", "other-lane")).toBeNull();
+      expect(observer.executionCapacityCount()).toBe(1);
+      owner.kill("SIGKILL");
+      await exited;
+      expect(observer.acquireExecutionCapacity(1, "contender", "other-lane")).toBeNull();
+      process.kill(nativePid!, "SIGKILL");
+      await vi.waitFor(() => {
+        const claim = observer.acquireExecutionCapacity(1, "contender", "other-lane");
+        expect(claim).not.toBeNull();
+        expect(observer.releaseExecutionCapacity(claim!)).toBe(true);
+      }, { timeout: 3000, interval: 50 });
+    } finally {
+      owner.kill("SIGKILL");
+      if (nativePid) { try { process.kill(nativePid, "SIGKILL"); } catch {} }
+      await exited;
+    }
+  }, 15000);
 
   it("records the queued-capacity notice once per durable receipt", () => {
     const path = join(tmpdir(), `execution-capacity-notice-${Date.now()}-${Math.random()}.sqlite`);

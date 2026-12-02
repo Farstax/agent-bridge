@@ -629,6 +629,27 @@ describe("outward ACP durable queue ownership", () => {
     } finally { f.cleanup(); }
   });
 
+  it("recovers the true completed receipt from a terminal linked Run after an owner dies before queue retirement", async () => {
+    const f = fixture();
+    try {
+      const key = "acp-request:s1:crash-after-completion";
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "already executed", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
+      });
+      f.db.insertRun("crash-completed", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
+      f.db.updateRunCompleted("crash-completed", "verified", "native");
+      f.db.addConvTurn(f.session.conversationId, "assistant", "verified", "codex", { surfaceIdentity: OUTWARD_ACP_SURFACE });
+      f.db.setSetting(`outward-queue-run:${key}`, "crash-completed");
+      await f.executor.drainQueued(f.session);
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!))
+        .toMatchObject({ status: "done", runId: "crash-completed" });
+      const replay = await f.executor.execute(base(f.session, "already executed", { busyMessages: true, requestId: "crash-after-completion" }));
+      expect((replay._meta as any)["agent-bridge"]).toMatchObject({ outcome: "settled", status: "done", runId: "crash-completed" });
+    } finally { f.cleanup(); }
+  });
+
   it("preserves Stop's receipt when a completed Run settles its retired queue claim", async () => {
     const f = fixture();
     try {
