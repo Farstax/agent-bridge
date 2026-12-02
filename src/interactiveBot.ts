@@ -440,7 +440,7 @@ export function dispatchInteractiveTurnWithFallback(
   if (claimedMessage) return dispatchClaimedInteractiveExecution(claimedMessage, turn.chatKey, deps);
   if (isResetTurn(turn)) clearInteractiveFallbackState(deps.fallbackChain, turn.chatKey);
   const { engine, routing } = interactiveRoute({ surfaceIdentity: turn.surfaceIdentity, chatKey: turn.chatKey }, deps, turn.scheduledOccurrenceKey);
-  return (async () => {
+  return (async (): Promise<ExecutionOutcome> => {
     const contextualTurn = await loadPassiveContext(turn, engine);
     let outcome: ExecutionOutcome | void = undefined;
     await withPassiveSurroundingContext(contextualTurn.surroundingContext ?? [], async () => {

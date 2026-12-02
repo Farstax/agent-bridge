@@ -1257,7 +1257,7 @@ export class BridgeEngine {
         chatId: input.chatId,
         body: { message_thread_id: input.threadId },
         showProgressNarration: this.kind === "antigravity" && isAntigravityNarrationVisible(this.db, this.surfaceIdentity, input.chatKey),
-        allowAnswerPreview: [this._executionKind(), ...(input.routing?.providers ?? [])].some(supportsProvisionalAnswers) ? true : undefined,
+        allowAnswerPreview: [this._executionKind(), ...(input.routing?.providers ?? [])].some(provider => supportsProvisionalAnswers(provider)) ? true : undefined,
         // A provider-side ACP cancellation (result.stopReason === "cancelled")
         // must never reach normal delivery/memory-commit, even though the
         // turn resolved without throwing and even if it carries partial text.

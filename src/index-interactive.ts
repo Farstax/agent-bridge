@@ -66,7 +66,6 @@ import {
   buildTelegramRunContinuationTurn,
 } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
-import { createCapacityFallbackRequestedHook } from "./providers/capacityFallbackHook.js";
 import { recoveryCopySurfaceIdentity } from "./db/recoveryCopyIsolation.js";
 import { admitInteractivePolledUpdate, INTERACTIVE_POLL_RECEIPT_SOURCE } from "./telegramPollAdmission.js";
 
@@ -199,8 +198,6 @@ const fallbackChain = new ProviderFallbackChain(
   surfaceIdentity,
   (cli) => getAvailableCliKinds().has(cli as CliKind),
 );
-const fallbackRequests = new Map<string, import("./engine.js").ProviderFallbackReason>();
-const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>();
 
 function resolveCredentialCheckedPreference(chatKey: string): { pref: CliKind | null; available: Set<CliKind>; stored: CliKind } {
   const detected = getAvailableCliKinds();
@@ -252,11 +249,6 @@ const engines = Object.fromEntries(
                 return { text: `Unable to load live ACP settings for ${kind}: ${userText}` };
               }
             },
-            onProviderFallbackRequested: createCapacityFallbackRequestedHook(kind, {
-              fallbackRequests,
-              capacityFallbackAttempts,
-              fetchCodexCapacityResetAt,
-            }),
           },
         },
         db,
@@ -367,7 +359,7 @@ for (const engine of Object.values(engines)) {
   engine.setQueuedMessageHandler(async (queued) => {
     const chatKey = queued.chatKey;
     return dispatchClaimedInteractiveWithFallback(queued, chatKey, {
-      surfaceIdentity: surfaceIdentity, engines, fallbackChain, fallbackRequests, capacityFallbackAttempts, db,
+      surfaceIdentity: surfaceIdentity, engines, fallbackChain, deferCapacity: true, fetchCodexCapacityResetAt, db,
       notify: async (msg) => {
         await sendTelegramMessage({ client, kind: "interactive", chatId: queued.chatId, body: { text: msg, message_thread_id: queued.threadId ?? undefined } });
       },
@@ -448,8 +440,8 @@ const scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new Sched
     return await dispatchInteractiveTurnWithFallback(turn, {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
+      fetchCodexCapacityResetAt,
       db,
       notify: sendNotice,
       onCliSwitched: async (newCli) => {
@@ -475,8 +467,8 @@ const runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
     return dispatchInteractiveTurnWithFallback(turn, {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
+      fetchCodexCapacityResetAt,
       db,
       notify: async (msg) => {
         await sendTelegramMessage({
@@ -716,8 +708,8 @@ async function processAdmittedInteractiveUpdate(
               await dispatchInteractiveTurnWithFallback(turn, {
                 engines,
                 fallbackChain,
-                fallbackRequests,
-                capacityFallbackAttempts,
+                deferCapacity: true,
+                fetchCodexCapacityResetAt,
                 db,
                 notify: async (msg) => {
                   await sendTelegramMessage({ client, kind: "interactive", chatId, body: { text: msg, message_thread_id: threadId } });

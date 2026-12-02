@@ -49,7 +49,6 @@ import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { ScheduledRoutineRunner, buildScheduledInteractiveTurn } from "./scheduledRoutines.js";
 import { RunContinuationRunner, buildDiscordRunContinuationTurn, cancelPendingRunContinuationsForChat } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
-import { createCapacityFallbackRequestedHook } from "./providers/capacityFallbackHook.js";
 
 dotenv.config({
   path: process.env.BRIDGE_ENV_FILE || ".env.discord-interactive",
@@ -113,8 +112,6 @@ const cliChain = parseCliChain(
   { allowed: interactiveChainKinds(), fallback: ["codex", "claude", "antigravity", "grok", "cursor"] },
 );
 const fallbackChain = new ProviderFallbackChain(cliChain, db, "discord:interactive", (cli) => getAvailableCliKinds().has(cli as CliKind));
-const fallbackRequests = new Map<string, import("./engine.js").ProviderFallbackReason>();
-const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>();
 let scheduledRoutineRunner: ScheduledRoutineRunner | null = null;
 let runContinuationRunner: RunContinuationRunner | null = null;
 // ── DiscordClient ─────────────────────────────────────────────────────────────
@@ -178,11 +175,6 @@ const engines = Object.fromEntries(
         maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
         executionCapacityDb: executionCapacityDb ?? undefined,
         hooks: {
-          onProviderFallbackRequested: createCapacityFallbackRequestedHook(kind, {
-            fallbackRequests,
-            capacityFallbackAttempts,
-            fetchCodexCapacityResetAt,
-          }),
         },
       },
       db,
@@ -194,7 +186,7 @@ const engines = Object.fromEntries(
 for (const engine of Object.values(engines)) {
   engine.setQueuedMessageHandler(async (queued) => {
     return dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, {
-      surfaceIdentity: "discord:interactive", engines, fallbackChain, fallbackRequests, capacityFallbackAttempts, db,
+      surfaceIdentity: "discord:interactive", engines, fallbackChain, deferCapacity: true, fetchCodexCapacityResetAt, db,
       notify: async (msg) => { await client.sendMessage({ chat_id: queued.chatKey, text: msg }); },
     });
   });
@@ -224,8 +216,8 @@ if (scheduledOwnerKey && scheduledActorId) {
       return await dispatchInteractiveTurnWithFallback(turn, {
         engines,
         fallbackChain,
-        fallbackRequests,
-        capacityFallbackAttempts,
+        deferCapacity: true,
+        fetchCodexCapacityResetAt,
         db,
         notify: async (msg) => { await client.sendMessage({ chat_id: routine.chatKey, text: msg }); },
       });
@@ -248,8 +240,8 @@ if (scheduledActorId) {
       return dispatchInteractiveTurnWithFallback(turn, {
         engines,
         fallbackChain,
-        fallbackRequests,
-        capacityFallbackAttempts,
+        deferCapacity: true,
+        fetchCodexCapacityResetAt,
         db,
         notify: async (msg) => { await client.sendMessage({ chat_id: continuation.chatKey, text: msg }); },
       }, new Set([provider]));
@@ -390,8 +382,8 @@ async function handleMessage(d: any): Promise<void> {
   await dispatchInteractiveTurnWithFallback(turn, {
     engines,
     fallbackChain,
-    fallbackRequests,
-    capacityFallbackAttempts,
+    deferCapacity: true,
+    fetchCodexCapacityResetAt,
     db,
     notify: async (msg) => {
       await client.sendMessage({ chat_id: channelId, text: msg });
@@ -496,7 +488,8 @@ async function handleInteraction(d: any): Promise<void> {
       await dispatchInteractiveTurnWithFallback(resolution.turn, {
         engines,
         fallbackChain,
-        fallbackRequests,
+        deferCapacity: true,
+        fetchCodexCapacityResetAt,
         db,
         notify: async (text) => { await client.sendMessage({ chat_id: channelId, text }); },
       });
@@ -528,7 +521,8 @@ async function handleInteraction(d: any): Promise<void> {
     await dispatchInteractiveTurnWithFallback(turn, {
       engines,
       fallbackChain,
-      fallbackRequests,
+      deferCapacity: true,
+      fetchCodexCapacityResetAt,
       db,
       notify: async (text) => { await client.sendMessage({ chat_id: channelId, text }); },
     });

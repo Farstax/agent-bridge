@@ -34,7 +34,6 @@ import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { ScheduledRoutineRunner, buildScheduledInteractiveTurn } from "./scheduledRoutines.js";
 import { RunContinuationRunner, buildTelegramRunContinuationTurn } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
-import { createCapacityFallbackRequestedHook } from "./providers/capacityFallbackHook.js";
 import { SlackClient } from "./slack.js";
 import { loadSlackConfig, SlackConfigError } from "./slackConfig.js";
 import {
@@ -171,8 +170,6 @@ const executionCapacityDb = openExecutionCapacityCoordinator(executionCapacity, 
 const client = new SlackClient(web as unknown as import("./slack.js").SlackPostingClient);
 const cliChain = parseCliChain(process.env.INTERACTIVE_CLI_CHAIN, { allowed: interactiveChainKinds(), fallback: ["codex", "claude", "antigravity", "grok", "cursor"] });
 const fallbackChain = new ProviderFallbackChain(cliChain, db, surfaceIdentity, (cli) => getAvailableCliKinds().has(cli as CliKind));
-const fallbackRequests = new Map<string, import("./engine.js").ProviderFallbackReason>();
-const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>();
 
 const CLI_KINDS: CliKind[] = interactiveChainKinds();
 const engines = Object.fromEntries(CLI_KINDS.map((kind) => [kind, new BridgeEngine({
@@ -189,11 +186,6 @@ const engines = Object.fromEntries(CLI_KINDS.map((kind) => [kind, new BridgeEngi
   maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
   executionCapacityDb: executionCapacityDb ?? undefined,
   hooks: {
-    onProviderFallbackRequested: createCapacityFallbackRequestedHook(kind, {
-      fallbackRequests,
-      capacityFallbackAttempts,
-      fetchCodexCapacityResetAt,
-    }),
   },
 }, db, client)])) as Record<CliKind, BridgeEngine>;
 
@@ -207,7 +199,7 @@ async function notifyNative(channel: string, thread: string | undefined, text: s
     .catch((error) => console.warn(`${TAG} notice delivery failed`, safeSlackErrorCode(error)));
 }
 const dispatchDeps = (channel: string, thread: string | undefined, chatKey: string) => ({
-  surfaceIdentity, engines, fallbackChain, fallbackRequests, capacityFallbackAttempts, db,
+  surfaceIdentity, engines, fallbackChain, deferCapacity: true, fetchCodexCapacityResetAt, db,
   notify: async (msg: string) => { await notifyNative(channel, thread, msg); },
 });
 
