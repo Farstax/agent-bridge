@@ -69,7 +69,7 @@ describe("EventStore", () => {
     requestRunContinuation(db, {
       originRunId: "r-stop", surfaceIdentity, chatKey: identity.chatKey, provider: "codex",
       afterSeconds: 60, reason: "continue",
-      ...(surfaceIdentity === "acp:outward" ? { outwardSessionId: "workstream" } : {}),
+      ...(surfaceIdentity === "acp:outward" ? { outwardSessionId: "workstream" } : { delivery: { chatId: "conversation", chatType: "private" } }),
     });
     store.queueCompleted(type.runCompleted({
       runId: "r-stop", bot: "codex", chatId: "conversation", chatKey: identity.chatKey,
@@ -83,7 +83,9 @@ describe("EventStore", () => {
     const capacity = new EventStore(db, identity);
     capacity.admitRun("r-capacity", identity.chatKey, "codex");
     requestRunContinuation(db, { originRunId: "r-capacity", surfaceIdentity, chatKey: identity.chatKey,
-      provider: "codex", afterSeconds: 60, reason: "quota", capacityWait: true });
+      provider: "codex", afterSeconds: 60, reason: "quota", capacityWait: true,
+      ...(surfaceIdentity === "acp:outward" ? { outward: { sessionId: "workstream", prompt: "original task", attachmentCount: 0 } }
+        : { delivery: { chatId: "conversation", chatType: "private" } }) });
     capacity.finalizeRun("r-capacity", { status: "failed", reason: "capacity" });
     expect(listRunContinuations(db, surfaceIdentity).find((wait) => wait.id === "r-capacity"))
       .toMatchObject({ state: "pending", capacityWait: true });

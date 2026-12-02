@@ -110,8 +110,17 @@ export async function resumeOutwardOrdinaryContinuation(
     busyMessages: true,
   });
   const responseMeta = (result._meta as Record<string, unknown> | undefined)?.["agent-bridge"];
-  if (responseMeta && typeof responseMeta === "object" &&
-      ["queued", "running"].includes(String((responseMeta as { outcome?: unknown }).outcome))) return "queued";
+  if (responseMeta && typeof responseMeta === "object") {
+    const outcome = (responseMeta as { outcome?: unknown }).outcome;
+    if (outcome === "queued" || outcome === "running") return "queued";
+    if (outcome === "deferred") {
+      const pending = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wake.id);
+      if (pending?.state === "pending" && !pending.successorRunId && pending.originRunId === wake.originRunId &&
+          pending.chatKey === wake.chatKey && pending.outwardSessionId === wake.outwardSessionId &&
+          pending.expiresAt === wake.expiresAt) return "queued";
+      throw new Error("outward ordinary capacity retry was not durably retained");
+    }
+  }
   // ACP end_turn alone cannot prove durable Run/outcome settlement.
   const current = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wake.id);
   if (result.stopReason !== "end_turn" || !current || current.claimToken !== wake.claimToken ||

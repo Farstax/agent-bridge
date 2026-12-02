@@ -114,6 +114,30 @@ describe("outward ACP durable capacity continuations (#1114)", () => {
     } finally { db.close(); }
   });
 
+  it("does not accept a false callback as authority to replay a submitted outward successor", async () => {
+    const { db } = setup();
+    try {
+      const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:ambiguous-retry" };
+      db.insertRun("retry-origin", identity, "codex");
+      db.updateRunFailed("retry-origin", "MODEL_CAPACITY_EXHAUSTED");
+      const wait = requestRunContinuation(db, { originRunId: "retry-origin", ...identity, provider: "codex",
+        reason: "capacity", afterSeconds: 5, capacityWait: true,
+        outward: { sessionId: "workstream", prompt: "original task", attachmentCount: 0 } }, 1_000);
+      const dispatch = vi.fn(async (claimed) => {
+        db.insertRun("retry-ambiguous", identity, "codex");
+        expect(linkCapacityContinuationRun(db, claimed.id, claimed.claimToken!, "retry-ambiguous")).toBe(true);
+        db.updateRunFailed("retry-ambiguous", "MODEL_CAPACITY_EXHAUSTED");
+        return false;
+      });
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, 6_000);
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, 400_000);
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toMatchObject({
+        id: wait.id, state: "failed", successorRunId: "retry-ambiguous",
+      });
+    } finally { db.close(); }
+  });
+
   it("holds ambiguous outward ACP successors for inspection instead of replaying them", async () => {
     const { db } = setup();
     const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:conversation-2" };

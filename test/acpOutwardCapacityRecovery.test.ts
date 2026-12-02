@@ -617,6 +617,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
             runId: turn.runId, bot: provider, chatId: String(turn.chatId),
             chatKey: turn.chatKey, command: "fake", cwd: root, model: null,
           }));
+          if (attempted.length > 2) expect(turn.prompt).toContain("never blindly repeat side effects");
           if (!recovered || provider !== "codex") {
             const failureError = new Error(provider === "codex" && failure === "auth"
               ? "Authentication required" : "MODEL_CAPACITY_EXHAUSTED");
@@ -663,6 +664,8 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       const pending = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
       expect(pending).toMatchObject({ id: original.id, state: "pending" });
       expect(pending.successorRunId).toBeUndefined();
+      expect(Date.parse(pending.dueAt) - Date.parse(original.dueAt)).toBeGreaterThan(55_000);
+      expect(Date.parse(pending.dueAt) - Date.parse(original.dueAt)).toBeLessThanOrEqual(66_000);
       expect(getStoredCliPreference(db, identity)).toBe("codex");
       expect(readdirSync(root).some((name) => name.startsWith(".agent-bridge-attachments-wait-"))).toBe(true);
 

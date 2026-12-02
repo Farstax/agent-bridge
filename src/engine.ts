@@ -897,6 +897,7 @@ export class BridgeEngine {
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
         executionCapacityClaim: lease.claim, executionMode, verificationOnly,
+        providerPrompt: capacityContinuation ? prependProviderFallbackContinuation(prompt) : undefined,
       });
       if (!result) {
         if (!this.laneCoordinator.hasCancellation(executionLane)) finalize();
@@ -1210,6 +1211,7 @@ export class BridgeEngine {
     eventContext: CliOptions["eventContext"];
     collect: (event: BridgeEvent) => void;
     suppressTransientRetry?: boolean;
+    providerPrompt?: string;
     executionCapacityClaim?: ExecutionCapacityClaim;
     executionMode?: "safe" | "trusted";
     verificationOnly?: boolean;
@@ -1251,7 +1253,7 @@ export class BridgeEngine {
             verificationOnly: input.verificationOnly,
           };
           result = await this.executePromptAsync(
-            input.prompt, input.sessionId, input.chatId, body, onProgress, input.attachments,
+            input.providerPrompt ?? input.prompt, input.sessionId, input.chatId, body, onProgress, input.attachments,
             input.eventContext, input.runId, input.collect, input.chatKey, input.laneHandle,
           );
           return result;

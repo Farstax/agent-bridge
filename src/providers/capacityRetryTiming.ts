@@ -23,6 +23,15 @@ export interface CapacityRetryOpportunity {
 
 export const BOUNDED_UNKNOWN_RETRY_SECONDS = 300;
 
+/** Local congestion is not a provider quota failure. Recheck at the existing
+ * continuation scan cadence without consuming provider retries or resetting
+ * the task's lifetime. */
+export const HOST_CAPACITY_RETRY_SECONDS = 5;
+
+export function providerCapacityRetrySeconds(opportunity?: CapacityRetryOpportunity): number {
+  return opportunity?.retryAfterSeconds ?? BOUNDED_UNKNOWN_RETRY_SECONDS;
+}
+
 /** Validate the actual provider quota evidence once, for either transport. */
 export function capacityRetryOpportunity(error: unknown, nowMs = Date.now()): CapacityRetryOpportunity {
   const providerError = error instanceof Error && error.name === "RunOutcomeReconciliationError" && error.cause instanceof Error
@@ -35,7 +44,7 @@ export function capacityRetryOpportunity(error: unknown, nowMs = Date.now()): Ca
 export function providerCapacityWaitPolicy(opportunity: CapacityRetryOpportunity, mixedAuthAndCapacity: boolean):
   { afterSeconds: number; reason: string; capacityWait: true } {
   return {
-    afterSeconds: opportunity.retryAfterSeconds ?? BOUNDED_UNKNOWN_RETRY_SECONDS,
+    afterSeconds: providerCapacityRetrySeconds(opportunity),
     reason: mixedAuthAndCapacity
       ? "configured providers are temporarily at capacity or require authentication"
       : "all permitted providers are temporarily at capacity",

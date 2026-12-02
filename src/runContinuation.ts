@@ -10,6 +10,7 @@ import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
 import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/sessionRuntime.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
+import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
 export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
 export const OUTWARD_RUN_ACCEPTED_TURN_PREFIX = "outward-run-accepted-turn:v1:";
@@ -1047,6 +1048,18 @@ export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string,
 }
 
 /** A wake that did not obtain the retained queue work remains retryable. */
+/** Rotate exactly one claim without granting another lifetime or losing its
+ * original task/provider binding. All retry paths share this transition. */
+function persistContinuationRetry(db: BridgeDb, current: RunContinuation, nowMs: number, delaySeconds: number, clearSuccessor = false): void {
+  const base = Math.max(nowMs, Date.parse(current.claimedAt ?? current.dueAt));
+  const dueAt = new Date(Math.min(Date.parse(current.expiresAt), base + delaySeconds * 1_000)).toISOString();
+  db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
+    ...current, state: "pending", dueAt,
+    ...(clearSuccessor ? { successorRunId: undefined } : {}),
+    claimedAt: undefined, claimRunId: undefined, claimToken: undefined, claimExpiresAt: undefined,
+  }), key(current.id));
+}
+
 export function requeueClaimedCapacityWait(
   db: BridgeDb,
   id: string,
@@ -1054,52 +1067,54 @@ export function requeueClaimedCapacityWait(
   claimantToken?: string,
 ): void {
   db.runInTransaction(() => {
-    const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
-    const current = row ? parse(row.value) : null;
-    if (!current?.capacityWait || current.state !== "claimed") return;
-    if (!claimantToken || current.claimToken !== claimantToken) return;
-    if (Date.parse(current.expiresAt) <= nowMs) {
-      // Leave expiry finalisation to the expiry path so it can retire the
-      // original receipt and deliver its durable final notification.
-      return;
-    }
+    const current = parse(db.getSetting(key(id)) ?? "");
+    if (!current?.capacityWait || current.state !== "claimed" || !claimantToken || current.claimToken !== claimantToken) return;
+    if (Date.parse(current.expiresAt) <= nowMs) return;
+    // A callback returning false cannot establish that an outward successor
+    // was safely abandoned. Only its live fenced execution owner may do so.
+    if (current.outward && current.successorRunId) return;
     const ids = current.retainedPendingMessageIds ?? [];
-    // A thrown wake is retryable only after the durable receipt is known to be
-    // queued again.  Any active or ambiguous owner keeps the wait claimed.
     if ((ids.length > 0 && (!db.hasAnyPendingMessageId(current.surfaceIdentity, current.chatKey, ids)
       || db.isAnyPendingMessageClaimed(current.surfaceIdentity, current.chatKey, ids)))
       || db.hasChatLock(current.chatKey)) return;
-    const dueAt = new Date(Math.min(Date.parse(current.expiresAt), nowMs + 300_000)).toISOString();
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
-    .run(JSON.stringify({ ...current, state: "pending", dueAt, claimedAt: undefined, claimRunId: undefined, claimToken: undefined, claimExpiresAt: undefined }), key(id));
+    persistContinuationRetry(db, current, nowMs, providerCapacityRetrySeconds());
   });
 }
 
-/** The worker has positively classified this *specific* successor as a
- * pre-submission capacity rejection. Clear only that failed successor link
- * under its exact claim, permitting a bounded repeat without blind replay. */
-export function requeueProvenOutwardCapacityRejection(
+/** Called only by the live execution owner while the exact lane is fenced.
+ * Host refusal proves no successor exists. Provider refusal requires the
+ * exact failed successor with no recorded objective disposition. Its next
+ * invocation is inspection-first (never a blind replay), even when prompt
+ * submission is unknown. Keep ordinary wakes ordinary: preserve their
+ * original native-session binding and let normal admission revalidate it. */
+export function requeueContinuationAfterCapacity(
   db: BridgeDb,
   id: string,
   claimantToken: string,
+  lane: ExecutionLaneHandle,
+  retry: { kind: "host" } | { kind: "provider"; runId: string; opportunity: CapacityRetryOpportunity },
   nowMs = Date.now(),
 ): boolean {
-  return db.runInTransaction(() => {
-    const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
-    const current = row ? parse(row.value) : null;
-    if (!current?.outward || current.state !== "claimed" || current.claimToken !== claimantToken
-        || !current.successorRunId || db.hasChatLock(current.chatKey)
-        || Date.parse(current.expiresAt) <= nowMs) return false;
-    const successor = db.getRun(current.successorRunId);
-    if (!successor || successor.status !== "failed"
-        || successor.surface_identity !== current.surfaceIdentity || successor.chat_id !== current.chatKey) return false;
-    const dueAt = new Date(Math.min(Date.parse(current.expiresAt), nowMs + 300_000)).toISOString();
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
-      ...current, state: "pending", dueAt, successorRunId: undefined,
-      claimedAt: undefined, claimRunId: undefined, claimToken: undefined, claimExpiresAt: undefined,
-    }), key(id));
+  return db.runWithLockFence(lane, () => db.runInTransaction(() => {
+    const current = parse(db.getSetting(key(id)) ?? "");
+    if (!current || current.state !== "claimed" || !claimantToken || current.claimToken !== claimantToken
+        || current.surfaceIdentity !== lane.surface || current.chatKey !== lane.chatKey
+        || (!current.outward && !current.outwardSessionId)) return false;
+    if (retry.kind === "host") {
+      if (current.successorRunId) return false;
+    } else {
+      if (current.successorRunId !== retry.runId) return false;
+      const run = db.getRun(retry.runId);
+      if (!run || run.status !== "failed" || run.surface_identity !== current.surfaceIdentity
+          || run.chat_id !== current.chatKey || run.outcome_status) return false;
+    }
+    // Clamp to the original expiry even if it elapsed during this attempt.
+    // The runner's existing expiry path, not this callback, owns retirement.
+    persistContinuationRetry(db, current, nowMs,
+      retry.kind === "host" ? HOST_CAPACITY_RETRY_SECONDS : providerCapacityRetrySeconds(retry.opportunity),
+      retry.kind === "provider");
     return true;
-  });
+  }));
 }
 
 export async function scanRunContinuations(
@@ -1181,19 +1196,8 @@ export async function scanRunContinuations(
       if (claimed.capacityWait) {
         const current = listRunContinuations(db, surfaceIdentity).find((item) => item.id === claimed.id);
         if (!current || current.state !== "claimed" || current.claimToken !== claimed.claimToken) continue;
-        // A worker that has positively classified this attempt as a
-        // pre-submission capacity rejection requests a safe bounded retry.
-        // All other failures require authoritative terminal evidence.
-        if (current.outward && outcome === false) {
-          if (current.successorRunId) {
-            requeueProvenOutwardCapacityRejection(db, claimed.id, claimed.claimToken!, nowMs);
-          } else {
-            // Host-slot refusal occurs before the successor Run exists.
-            // The existing claim/expiry/lock guards own this safe retry.
-            requeueClaimedCapacityWait(db, claimed.id, nowMs, claimed.claimToken);
-          }
-          continue;
-        }
+        // A live capacity retry already rotated the exact claim under the
+        // lane fence. A bare callback result cannot clear a successor link.
         const failure = capacitySuccessorFailure(db, current);
         if (failure) {
           settleRunContinuation(db, current.id, failure, `successor Run ${failure}`, nowMs, claimed.claimToken);
@@ -1287,7 +1291,7 @@ export function buildRunContinuationInstruction(continuation: RunContinuation): 
     "[Agent Bridge continuation]",
     "A required bounded operation was still pending in the previous Run.",
     "Re-check current external state and continue the original objective from where you left off.",
-    "Do not repeat completed side effects. If the operation is still pending and keeping this Run open is impractical, request another bounded continuation.",
+    "Inspect prior tool actions, durable outcomes and current workspace state before taking any action. Do not repeat completed or uncertain side effects without establishing their result. If the operation is still pending and keeping this Run open is impractical, request another bounded continuation.",
     "Work quietly: scratchpad and clock checks, polling, retries, and continuation scheduling are internal activity, not user progress updates.",
     "Only report meaningful new results or blockers in concise user-facing language; do not repeat unchanged status or expose internal identifiers or timestamps unless needed.",
     `Pending reason: ${continuation.reason}`,

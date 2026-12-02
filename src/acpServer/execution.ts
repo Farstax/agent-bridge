@@ -15,6 +15,7 @@ import { abortCliProcess, abortCliProcessAndWait, toUserMessage } from "../cli.j
 import { loadBotsConfig, resolveExecutionCapacityConfig, resolveExecutionMode } from "../config.js";
 import { openExecutionCapacityCoordinator, ProviderExecutionCapacityError, withExecutionCapacity } from "../executionCapacity.js";
 import { combineCapacityRetryOpportunities, providerCapacityWaitPolicy, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
+import { prependProviderFallbackContinuation } from "../promptWrapping.js";
 import type { ExecutionCapacityClaim } from "../repositories/executionCapacityRepository.js";
 import type { BridgeDb, DiscardedPendingMessage } from "../db.js";
 import type { ExecutionLaneHandle } from "../db.js";
@@ -39,7 +40,7 @@ import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutw
 import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, requestRunContinuation, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, settleRunContinuation, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, requestRunContinuation, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, requeueContinuationAfterCapacity, settleRunContinuation, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE, outwardServiceId, recoverOutwardLanes } from "./recovery.js";
@@ -49,11 +50,11 @@ const OUTWARD_ACP_BUSY_ERROR = -32002;
 const CANCELLATION_SWEEP_MS = 10;
 const REMOTE_STOP_POLL_MS = 200;
 const REMOTE_STOP_WAIT_MS = 5_000;
-const QUEUE_CAPACITY_RETRIES = 5;
 const QUEUE_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const RETAINED_ATTACHMENT_MARKER = QUEUED_ATTACHMENT_MARKER;
 
-/** Internal-only: bounded requeue permitted after a verified capacity rejection. */
+/** Internal-only acknowledgement of an already committed, fenced retry.
+ * The worker must never infer retry authority from this exception alone. */
 export class OutwardCapacityRetry extends Error {
   constructor() { super("outward provider capacity temporarily exhausted"); this.name = "OutwardCapacityRetry"; }
 }
@@ -924,7 +925,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         queued.coreOutcome = "deferred";
         throw error;
       }
-      if (input.capacityResume) throw new OutwardCapacityRetry();
+      if (input.capacityResume) {
+        const wait = input.capacityResume;
+        if (db.runWithLockFence(lane, () => {
+          if (db.getSetting(stopFenceKey(input.session.conversationId))) return false;
+          return requeueContinuationAfterCapacity(db, wait.id, wait.claimToken, lane, { kind: "host" });
+        })) throw new OutwardCapacityRetry();
+        throw new Error("outward capacity claim no longer owns the task");
+      }
       if (input.busyMessages === true) {
         // Host congestion never interrupts or steers an unrelated Workstream.
         return await this.queueBehindActive(input, reservationToken, true);
@@ -973,7 +981,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let activeProvider: RouteableBotKind = provider;
     let capacityOpportunity: CapacityRetryOpportunity | undefined;
     let encounteredAuthRequired = false;
-    let queueCapacityRequeue = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
     let clearLivePreview: (() => void) | null = null;
@@ -1200,7 +1207,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
 
       activeProvider = provider;
       const result = await this.routerFor(input.session, provider).executeSurfaceNeutralTurn({
-        prompt: continuationObjective === undefined ? input.prompt : input.prompt
+        // Retained provider-capacity input may already have caused side effects
+        // in ANY previous attempt, including old persisted waits. Re-enter
+        // through the existing inspection-first contract, never raw replay.
+        prompt: input.capacityResume ? prependProviderFallbackContinuation(input.prompt)
+          : continuationObjective === undefined ? input.prompt : input.prompt
           + "\nPreviously accepted objective (reference only; inspect prior effects and never blindly replay):\n"
           + continuationObjective.slice(0, 20_000),
         attachments: input.attachments ?? [],
@@ -1363,9 +1374,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       // An exhausted chain with a durable capacity wait is not terminal:
       // only the claimed continuation owns the next user-facing result.
-      const capacityWaitEligible = recoveryChainExhausted && capacityOpportunity !== undefined;
+      const capacityWaitEligible = recoveryChainExhausted && capacityOpportunity !== undefined &&
+        !db.getRun(runId)?.outcome_status;
+      const resume = input.capacityResume ?? input.ordinaryResume;
       const capacityWillDefer = capacityWaitEligible && !active?.cancelRequested
-        && Boolean(queued || input.capacityResume || (input.deferCapacity && this.supportsDeferredCapacity));
+        && Boolean(resume || ((queued || input.deferCapacity) && this.supportsDeferredCapacity));
+      // The router owns actual provider attribution even if it never emitted
+      // run.started before a quota rejection.
+      activeProvider = (db.getRun(runId)?.bot as RouteableBotKind | undefined) ?? activeProvider;
       if (eventStore && db.getRun(runId)?.status === "running") {
         // Failed ACP requests are not assistant history. Persist a bounded,
         // sanitized explanation with the failed Run so reconnects show it.
@@ -1408,16 +1424,35 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           { sessionId: input.session.sessionId, runId, reason: "workspace_busy" },
         );
       }
-      // A standard ACP client has no deferred-result semantics. Only clients
-      // that explicitly opted in, and only when the independently supervised
-      // workspace worker is enabled, may receive a durable waiting outcome.
-      if (queued && capacityWaitEligible && !active?.cancelRequested) queueCapacityRequeue = true;
-      if (input.capacityResume && capacityWaitEligible && !active?.cancelRequested) {
-        // The continuation runner, not this request, owns the retry schedule.
-        throw new OutwardCapacityRetry();
+      // Direct and queued successors have the same owner and retry policy.
+      // Rotate the existing claim while its Run and queue correlation are
+      // still fenced. No second continuation or fresh lifetime is created.
+      if (resume && capacityWillDefer) {
+        const accepted = db.runWithLockFence(lane, () => db.runInImmediateTransaction(() => {
+          if (active?.cancelRequested || db.getSetting(stopFenceKey(input.session.conversationId)) ||
+              (queued && !db.ownsPendingClaim(lane, queued.id))) return false;
+          if (!requeueContinuationAfterCapacity(db, resume.id, resume.claimToken, lane, {
+            kind: "provider", runId, opportunity: capacityOpportunity!,
+          })) return false;
+          if (queued) {
+            if (!db.completePendingMsg(lane, queued.id)) throw new Error("queued continuation claim was lost before retry");
+            clearSetting(db, queueRunLinkKey(queued.key));
+            clearSetting(db, `outward-queue-attempts:${queued.key}`);
+          }
+          return true;
+        }));
+        if (accepted) {
+          if (queued) queued.settled = true;
+          if (input.capacityResume) throw new OutwardCapacityRetry();
+          return { stopReason: "end_turn", _meta: { "agent-bridge": { outcome: "deferred", runId } } };
+        }
+        if (active?.cancelRequested || db.getSetting(stopFenceKey(input.session.conversationId))) return { stopReason: "cancelled" };
+        throw new Error("outward continuation capacity retry lost its claim");
       }
-      if (input.deferCapacity && this.supportsDeferredCapacity && !input.capacityResume && !active?.cancelRequested &&
-          capacityWaitEligible) {
+      // A standard ACP client without the negotiated durable wait extension
+      // cannot receive an unattended provider retry. No adapter-local retry
+      // budget remains. Accepted supervised queued work uses the same wait.
+      if (!resume && capacityWillDefer) {
         const continuationId = `acp-capacity-wait:${runId}`;
         try {
           await retainOutwardAcpAttachmentsForWait(input.session.cwd, input.attachments ?? [], continuationId);
@@ -1453,7 +1488,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             return true;
           }));
           if (!accepted) {
-            queueCapacityRequeue = false;
             await releaseRetainedOutwardAcpAttachments(input.session.cwd, continuationId).catch(() => undefined);
             return { stopReason: "cancelled" };
           }
@@ -1461,9 +1495,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         } catch (persistError) {
           // An intended capacity deferral was not durably accepted. A direct
           // request is terminal: retain its explanation instead of leaving a
-          // failed Run without an assistant history turn. Queued work stays
-          // owned by its existing retry receipt; do not fabricate a failure.
-          if (!queued) db.runWithLockFence(lane, () => {
+          // failed Run without an assistant history turn. A queued Run whose
+          // wait could not be persisted also has a terminal failure.
+          db.runWithLockFence(lane, () => {
             db.addConvTurn(input.session.conversationId, "assistant",
               "The agent could not schedule a provider-capacity retry. Existing work may be incomplete; inspect it before continuing.",
               activeProvider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
@@ -1495,7 +1529,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           linkScheduledOccurrenceRun(db, routineKey, runId);
         }
         if (queued) {
-          queued.coreOutcome = await this.settleQueuedThroughCore(input.session, queued, runId, queueCapacityRequeue);
+          queued.coreOutcome = await this.settleQueuedThroughCore(input.session, queued, runId);
           if ((queued.coreOutcome === "committed" || queued.settled) && queued.retainedId) {
             await releaseRetainedOutwardAcpAttachments(input.session.cwd, queued.retainedId).catch(() => undefined);
           }
@@ -1527,33 +1561,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     session: OutwardAcpSessionRecord,
     queued: QueuedExecution,
     runId: string,
-    capacityRequeue: boolean,
   ): Promise<"committed" | "deferred" | "settled"> {
     const { db } = this.options;
-    if (queued.settled) return "settled"; // capacity continuation handoff retired it atomically
-    if (capacityRequeue) {
-      const attemptsKey = `outward-queue-attempts:${queued.key}`;
-      const attempts = Number(db.getSetting(attemptsKey) ?? "0") + 1;
-      const settled = db.runInImmediateTransaction(() => {
-        if (!db.ownsPendingClaim(queued.laneHandle, queued.id)) return false;
-        db.setSetting(attemptsKey, String(attempts));
-        clearSetting(db, queueRunLinkKey(queued.key));
-        if (attempts < QUEUE_CAPACITY_RETRIES) {
-          this.writeQueueReceipt(queued.key, { outcome: "queued", status: "queued", reason: "provider_capacity" });
-        } else {
-          this.writeQueueReceipt(queued.key, { outcome: "settled", status: "failed", reason: "provider_capacity" });
-          // No continuation or queued retry remains. Explain the terminal
-          // failure atomically with its receipt, under the existing queue claim.
-          db.addConvTurn(session.conversationId, "assistant",
-            "The agent could not finish this queued request because all provider-capacity retries were exhausted. Existing work may be incomplete; inspect it before continuing.",
-            db.getRun(runId)?.bot ?? this.selectedProvider(session), { surfaceIdentity: OUTWARD_ACP_SURFACE });
-          clearSetting(db, attemptsKey);
-        }
-        return true;
-      });
-      if (!settled) return "settled"; // Stop or recovery retired this claim; preserve its receipt.
-      return attempts < QUEUE_CAPACITY_RETRIES ? "deferred" : "committed";
-    }
+    if (queued.settled) return "settled"; // durable continuation handoff retired it atomically
     const run = db.getRun(runId);
     if (!run && queued.admissionRefused && queued.ordinaryClaimToken) {
       // A refusal before Run creation is a truthful terminal disposition
