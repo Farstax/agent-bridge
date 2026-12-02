@@ -618,8 +618,11 @@ describe("outward ACP durable capacity worker (#1114)", () => {
             chatKey: turn.chatKey, command: "fake", cwd: root, model: null,
           }));
           if (!recovered || provider !== "codex") {
-            throw attachProviderFailureEvidence(new Error(provider === "codex" && failure === "auth"
-              ? "Authentication required" : "MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+            const failureError = new Error(provider === "codex" && failure === "auth"
+              ? "Authentication required" : "MODEL_CAPACITY_EXHAUSTED");
+            throw attachProviderFailureEvidence(Object.assign(failureError, {
+              data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },
+            }), { promptSubmitted: false });
           }
           return { text: "recovered result", sessionId: "codex-native", stopReason: "end_turn" };
         },
@@ -639,6 +642,9 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       expect(attempted).toEqual(["codex", "claude"]);
       const original = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
       expect(original).toMatchObject({ state: "pending", capacityWait: true, outward: { attachmentCount: 1 } });
+      const delay = Date.parse(original.dueAt) - Date.parse(original.requestedAt);
+      expect(delay).toBeGreaterThanOrEqual(55_000);
+      expect(delay).toBeLessThanOrEqual(65_000);
       const receiptKey = "outward-queue-receipt:acp-request:reconsider:retry";
       const receipt = db.getSetting(receiptKey);
       expect(JSON.parse(receipt!)).toMatchObject({ outcome: "deferred", continuationId: original.id });

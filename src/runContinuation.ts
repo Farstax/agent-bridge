@@ -873,6 +873,17 @@ export function cancelPendingRunContinuation(
   });
 }
 
+/** Failed/cancelled ordinary Runs cannot leave an actionable agent wake.
+ * A capacity continuation is a different retained task and must not be
+ * cancelled as a side effect of its origin's technical failure. */
+export function cancelOriginatingOrdinaryContinuation(db: BridgeDb, runId: string, reason: string): boolean {
+  return db.runInTransaction(() => {
+    const current = parse(db.getSetting(key(runId)) ?? "");
+    if (!current || current.capacityWait || current.originRunId !== runId) return false;
+    return cancelPendingRunContinuation(db, current.id, reason);
+  });
+}
+
 export function cancelPendingRunContinuationsForChat(
   db: BridgeDb,
   surfaceIdentity: string,

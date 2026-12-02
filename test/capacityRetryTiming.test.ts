@@ -1,6 +1,6 @@
 import { capacityWaitNotice } from "../src/interactiveBot.js";
 import { describe, expect, it } from "vitest";
-import { capacityRetryAfterSeconds, combineCapacityRetryOpportunities } from "../src/providers/capacityRetryTiming.js";
+import { capacityRetryAfterSeconds, capacityRetryOpportunity, combineCapacityRetryOpportunities, providerCapacityWaitPolicy } from "../src/providers/capacityRetryTiming.js";
 
 describe("capacity retry timing", () => {
   const now = Date.parse("2026-10-13T12:00:00.000Z");
@@ -10,6 +10,15 @@ describe("capacity retry timing", () => {
       data: { capacityResetsAt: "2026-10-13T12:00:20.000Z" },
     });
     expect(capacityRetryAfterSeconds(error, now)).toBe(25);
+  });
+
+  it("uses one durable wait policy for validated wrapped telemetry and unknown timing", () => {
+    const cause = Object.assign(new Error("limited"), { data: { capacityResetsAt: "2026-10-13T12:00:20.000Z" } });
+    const wrapped = Object.assign(new Error("outcome reconciliation", { cause }), { name: "RunOutcomeReconciliationError" });
+    expect(providerCapacityWaitPolicy(capacityRetryOpportunity(wrapped, now), false))
+      .toEqual({ afterSeconds: 25, reason: "all permitted providers are temporarily at capacity", capacityWait: true });
+    expect(providerCapacityWaitPolicy(capacityRetryOpportunity(new Error("limited"), now), true))
+      .toEqual({ afterSeconds: 300, reason: "configured providers are temporarily at capacity or require authentication", capacityWait: true });
   });
 
   it("preserves a validated daily-window retry instead of turning it into a tight poll", () => {

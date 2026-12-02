@@ -59,6 +59,36 @@ describe("EventStore", () => {
     expect(db.getEventsForRun("r-acp").map((event) => event.type)).toEqual(["run.completed"]);
   });
 
+  it.each(["telegram:interactive", "acp:outward"])("fences final settlement and retires only ordinary wakes on %s", async (surfaceIdentity) => {
+    const { EventStore } = await import("../src/events/store.js");
+    const { type } = await import("../src/events/types.js");
+    const { requestRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
+    const identity = { surfaceIdentity, chatKey: "conversation" };
+    const store = new EventStore(db, identity);
+    store.admitRun("r-stop", identity.chatKey, "codex");
+    requestRunContinuation(db, {
+      originRunId: "r-stop", surfaceIdentity, chatKey: identity.chatKey, provider: "codex",
+      afterSeconds: 60, reason: "continue",
+      ...(surfaceIdentity === "acp:outward" ? { outwardSessionId: "workstream" } : {}),
+    });
+    store.queueCompleted(type.runCompleted({
+      runId: "r-stop", bot: "codex", chatId: "conversation", chatKey: identity.chatKey,
+      text: "late answer", sessionId: "native",
+    }));
+    store.finalizeRun("r-stop", { status: "cancelled", reason: "user" }, true);
+    store.finalizeRun("r-stop");
+    expect(db.getRun("r-stop")).toMatchObject({ status: "cancelled" });
+    expect(db.getEventsForRun("r-stop").some((event) => event.type === "run.completed")).toBe(false);
+    expect(listRunContinuations(db, surfaceIdentity)[0]).toMatchObject({ state: "cancelled" });
+    const capacity = new EventStore(db, identity);
+    capacity.admitRun("r-capacity", identity.chatKey, "codex");
+    requestRunContinuation(db, { originRunId: "r-capacity", surfaceIdentity, chatKey: identity.chatKey,
+      provider: "codex", afterSeconds: 60, reason: "quota", capacityWait: true });
+    capacity.finalizeRun("r-capacity", { status: "failed", reason: "capacity" });
+    expect(listRunContinuations(db, surfaceIdentity).find((wait) => wait.id === "r-capacity"))
+      .toMatchObject({ state: "pending", capacityWait: true });
+  });
+
   it("keeps each spawned provider process attributable after the run row exists", async () => {
     const { EventStore } = await import("../src/events/store.js");
     const store = new EventStore(db);

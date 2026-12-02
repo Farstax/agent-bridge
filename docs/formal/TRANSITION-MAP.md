@@ -37,6 +37,18 @@ Maintain **model action → current code/transaction guard → real implementati
 
 `src/executionCapacity.ts::withExecutionCapacity` owns the existing atomic host-slot acquire/heartbeat/release. ACP reserves the exact slot before persisting the Run, queue link, occurrence and transcript; BridgeEngine reuses that claim for its provider attempts. A proven pre-admission refusal leaves the original queued row owned by Core and releases the lane via its existing deferred outcome; legacy unopted-in ACP remains fail-fast. `test/acpOutwardQueueDrain.test.ts` exercises a due occurrence on an otherwise free lane, direct opted-in admission and release; `test/acpOutwardPrompt.test.ts` exercises legacy fail-fast. QueueStop abstracts pre-admission waiting without modeling host-slot count or wake fairness; CapacityWait models safe retry without a successor. Neither proves the real capacity lease/process boundary.
 
+## Single lifecycle policy ownership (#1169)
+
+| Decision | Existing shared owner | Transport-specific responsibility retained |
+| --- | --- | --- |
+| Host execution admission/lease | `executionCapacity.ts::acquireRunExecutionCapacity/withExecutionCapacity` for both messaging and ACP; claim reused across attempts; no provider runs on refusal | Acceptance acknowledgement and retained inputs; legacy ACP v1 refusal |
+| Provider recovery and fallback | `providers/recoveryVerdict.ts::decideProviderRecovery` (including fresh-session eligibility), `ProviderFallbackChain.nextUntriedAvailable`, `prepareProviderHandoff` atomically retires abandoned disposition and stale binding | Messaging delivery/re-entry to an already-owned queue vs ACP streaming and same-Run receipts; existing successful Desk selection contract |
+| Quota wait | `providers/capacityRetryTiming.ts` validates and combines reset opportunities, derives the persisted delay/reason; `runContinuation.ts` owns claims, expiry, requeue | Messaging retained queue IDs vs ACP private attachment snapshots and protocol consent |
+| Stop queued work | `BridgeEngine.discardPendingMessages` atomically retires the queue and correlated wakes/receipts; `cancelPendingRunContinuationsForChat` owns ordinary wake cancellation | ACP durable Stop fence and receipt projection, request-scoped cancellation and cross-process containment proof |
+| Run and wake settlement | `EventStore.finalizeRun` uses existing terminal CAS and retires failed/cancelled ordinary wakes; `runContinuation.ts::ordinarySuccessorDisposition/capacityCompletionProven` own terminal successor evidence | ACP atomic accepted-turn and queue/request correlation, messaging final delivery, live connection cancellation and artifact lifecycle |
+
+The separate transport dispatch/receipt paths remain; they must not decide different shared policy. Tests in the existing capacity, recovery-verdict, router, EventStore, continuation and ACP queue/recovery suites cover these seams. The models abstract away quota telemetry, transport delivery, provider selection and host-slot fairness; executable checks remain required. No model/CI result is asserted for this draft.
+
 ## Other inventoried ownership (deliberately not one model per enum)
 
 | Owner | Classification / reason not to add a new model here |

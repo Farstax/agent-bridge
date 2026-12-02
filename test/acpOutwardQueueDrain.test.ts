@@ -36,7 +36,6 @@ function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0) {
     maxConcurrentExecutions, executionCapacityDb: db,
     ...(stopWaitMs === undefined ? {} : { remoteStopWaitMs: stopWaitMs }),
     lookupSession: (id) => sessions.get(id),
-    discardPendingMessages: (owner, before, after) => core.discardPendingMessages(owner.conversationId, before, after),
     createEngine: () => ({
       executeSurfaceNeutralTurn: async (input) => {
         if (maxConcurrentExecutions > 0) {
@@ -171,6 +170,33 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
       expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE).filter((turn) => turn.role === "user")).toHaveLength(1);
       expect(f.db.executionCapacityCount()).toBe(0);
+    } finally { f.cleanup(); }
+  });
+
+  it("Stop retires a routine waiting for host capacity without starting it after release", async () => {
+    const f = fixture(undefined, 1);
+    try {
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = createScheduledRoutine(f.db, {
+        id: "stop-host-wait", name: "Morning check", instruction: "Never start.", kind: "companion",
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "once", localDateTime: "2026-08-30T08:00" }, enabled: true,
+        createdAt: "2026-08-30T00:00:00.000Z", delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      });
+      const held = f.db.acquireExecutionCapacity(1, "other", "other-lane")!;
+      expect(held).not.toBeNull();
+      await scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE,
+        async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
+      await f.executor.drainAllQueued();
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(await f.executor.cancel(f.session)).toBe("confirmed");
+      expect(f.db.releaseExecutionCapacity(held)).toBe(true);
+      await f.executor.drainAllQueued();
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(parseScheduledOccurrenceEvidence(f.db.getSetting(scheduledOccurrenceKey(routine.id, due))))
+        .toMatchObject({ runId: null, status: "failed", error: "stopped" });
     } finally { f.cleanup(); }
   });
 

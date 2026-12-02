@@ -24,10 +24,10 @@ export interface CapacityRetryOpportunity {
 export const BOUNDED_UNKNOWN_RETRY_SECONDS = 300;
 
 /** Validate the actual provider quota evidence once, for either transport. */
-export function capacityRetryOpportunity(error: unknown): CapacityRetryOpportunity {
+export function capacityRetryOpportunity(error: unknown, nowMs = Date.now()): CapacityRetryOpportunity {
   const providerError = error instanceof Error && error.name === "RunOutcomeReconciliationError" && error.cause instanceof Error
     ? error.cause : error;
-  const retryAfterSeconds = capacityRetryAfterSeconds(providerError);
+  const retryAfterSeconds = capacityRetryAfterSeconds(providerError, nowMs);
   return retryAfterSeconds === null ? { hasUnknownCapacityTiming: true } : { retryAfterSeconds };
 }
 

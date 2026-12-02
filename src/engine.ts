@@ -14,9 +14,9 @@ import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition } from "./runOutcome.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
 import { randomUUID } from "node:crypto";
-import { basename, dirname, join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { existsSync, readFileSync, realpathSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import {
   buildCliInvocation,
   buildExecutionOptions,
@@ -49,7 +49,7 @@ import type { ProviderInvocation } from "./providers/types.js";
 import { surfaceCapabilities, type MessagingPlatform } from "./platform.js";
 import { adaptTelegramMessage, adaptTelegramUpdate, InteractiveTurnBuffer, type InteractiveTurnInput } from "./interactiveIngress.js";
 import { hasAudioAttachment, prepareVoiceBatchForDispatch } from "./voiceIngress.js";
-import { downloadSurfaceAttachment } from "./fileDownload.js";
+import { deleteQueuedAttachments, downloadSurfaceAttachment } from "./fileDownload.js";
 import { cleanOutputDir, prepareOutputDir, uploadOutputFiles } from "./fileOutput.js";
 import { createPollErrorState, planPollError, notePollSuccess } from "./polling.js";
 import { sendSurfaceMessage, sendMessageWithProgress, PreviewCleanupError } from "./messageDelivery.js";
@@ -846,7 +846,7 @@ export class BridgeEngine {
     }, this.db.lockHeartbeatMs) : null;
     lockHeartbeat?.unref();
 
-    const { runId, eventContext, collect: collectEvent, finalize } = this._createEventContext(chatId, chatKey, threadId, laneHandle);
+    const { runId, eventContext, collect: collectEvent, finalize, finalizeRun } = this._createEventContext(chatId, chatKey, threadId, laneHandle);
     // #943: correlate admission receipts as soon as the Run row exists, which is
     // before the provider prompt is submitted, so a crash leaves a linked receipt.
     const receiptKeys = scheduledOccurrenceKeys.filter((key) => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX));
@@ -1163,13 +1163,11 @@ export class BridgeEngine {
       try { lease?.release(); }
       catch (error) { console.error(`[${this.kind}] execution capacity release failed`, error); }
       const cancelled = this.laneCoordinator.hasCancellation(executionLane);
-      if (!cancelled) finalize();
       if (outcome == null) outcome = cancelled ? "fenced" : "failed";
-      const run = this.db.getRun(runId);
-      if (run?.status === "running") {
-        if (cancelled || outcome === "fenced") this.db.updateRunCancelled(runId, cancelled ? "user" : "fenced");
-        else if (outcome === "failed") this.db.updateRunFailed(runId, "prompt execution failed");
-      }
+      finalizeRun(cancelled || outcome === "fenced"
+        ? { status: "cancelled", reason: cancelled ? "user" : "fenced" }
+        : outcome === "failed" ? { status: "failed", reason: "prompt execution failed" } : undefined,
+        cancelled);
       if (cancelled || outcome === "fenced" || outcome === "failed") {
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(RUN_CONTINUATION_PREFIX)) {
@@ -1182,11 +1180,6 @@ export class BridgeEngine {
             );
           }
         }
-        cancelPendingRunContinuation(
-          this.db,
-          runId,
-          cancelled ? "originating Run cancelled by user" : outcome === "fenced" ? "originating Run lost execution ownership" : "originating Run failed",
-        );
       }
       if (lockHeartbeat) clearInterval(lockHeartbeat);
       if (!activeTaskCommitted) {
@@ -1346,6 +1339,7 @@ export class BridgeEngine {
     eventContext: CliOptions["eventContext"];
     collect: (e: BridgeEvent) => void;
     finalize: () => void;
+    finalizeRun: (fallback?: { status: "failed" | "cancelled"; reason: string }, suppressCompletion?: boolean) => void;
     events: BridgeEvent[];
   } {
     const runId = existingRunId ?? randomUUID();
@@ -1370,7 +1364,9 @@ export class BridgeEngine {
       }
     };
     const finalize = () => store.finalize();
-    return { runId, eventContext, collect, finalize, events };
+    const finalizeRun = (fallback?: { status: "failed" | "cancelled"; reason: string }, suppressCompletion = false) =>
+      store.finalizeRun(runId, fallback, suppressCompletion);
+    return { runId, eventContext, collect, finalize, finalizeRun, events };
   }
 
   private _discardPendingMessages(chatKey: string): void {
@@ -1383,28 +1379,38 @@ export class BridgeEngine {
     beforeDiscard?: () => void,
     afterDiscard?: (pending: DiscardedPendingMessage[]) => void,
   ): DiscardedPendingMessage[] {
-    const pending = this.db.runInImmediateTransaction(() => {
+    return BridgeEngine.discardPendingMessages(this.db, this.surfaceIdentity, chatKey, beforeDiscard, afterDiscard);
+  }
+
+  /** The same queue/receipt retirement operation also serves detached ACP Stop.
+   * No adapter may substitute raw queue deletion for these durable transitions. */
+  static discardPendingMessages(
+    db: BridgeDb, surfaceIdentity: string, chatKey: string,
+    beforeDiscard?: () => void,
+    afterDiscard?: (pending: DiscardedPendingMessage[]) => void,
+  ): DiscardedPendingMessage[] {
+    const pending = db.runInImmediateTransaction(() => {
       beforeDiscard?.();
-      const rows = this.db.discardPendingMsgs(this.surfaceIdentity, chatKey);
+      const rows = db.discardPendingMsgs(surfaceIdentity, chatKey);
       for (const queued of rows) {
         if (queued.scheduledOccurrenceKey) {
           if (queued.scheduledOccurrenceKey.startsWith(RUN_CONTINUATION_PREFIX)) {
             const continuationId = queued.scheduledOccurrenceKey.slice(RUN_CONTINUATION_PREFIX.length);
-            settleRunContinuation(this.db, continuationId, "cancelled", "continuation cancelled while queued");
+            cancelPendingRunContinuation(db, continuationId, "continuation cancelled while queued");
           } else if (queued.scheduledOccurrenceKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
             const receiptId = Number(queued.scheduledOccurrenceKey.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length));
             if (Number.isSafeInteger(receiptId)) {
-              this.db.finishEventReceipt(receiptId, { status: "cancelled", error_class: "cancelled_while_queued" });
+              db.finishEventReceipt(receiptId, { status: "cancelled", error_class: "cancelled_while_queued" });
             }
           } else if (queued.scheduledOccurrenceKey.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
-            markScheduledOccurrenceFailed(this.db, queued.scheduledOccurrenceKey, "cancelled_while_queued");
+            markScheduledOccurrenceFailed(db, queued.scheduledOccurrenceKey, "cancelled_while_queued");
           }
         }
       }
       afterDiscard?.(rows);
       return rows;
     });
-    for (const queued of pending) this._deleteQueuedAttachments(queued.attachments);
+    for (const queued of pending) deleteQueuedAttachments(queued.attachments);
     return pending;
   }
 
@@ -1503,10 +1509,10 @@ export class BridgeEngine {
           // surface the lost evidence rather than submitting it twice.
           console.error(`[${this.kind}] injected steering history commit failed; retiring delivered rows without replay`, error);
           for (const row of augmentingRows) this.db.deletePendingMsg(row.id);
-          this._deleteQueuedAttachments(attachments);
+          deleteQueuedAttachments(attachments);
           return false;
         }
-        this._deleteQueuedAttachments(attachments);
+        deleteQueuedAttachments(attachments);
         if (!continuedOwnership || record.mode !== "augment") return false;
         injectedAtLeastOnce = true;
         continue;
@@ -1783,7 +1789,7 @@ export class BridgeEngine {
           if (this.db.ownsLock(handle)) this.db.unlock(handle);
           return;
         }
-        this._deleteQueuedAttachments(next.attachments);
+        deleteQueuedAttachments(next.attachments);
         if (activeContinuationId) {
           if (this.db.ownsLock(handle)) this.db.unlock(handle);
           return;
@@ -1883,19 +1889,6 @@ export class BridgeEngine {
       next.scheduledOccurrenceKeys ?? (next.scheduledOccurrenceKey ? [next.scheduledOccurrenceKey] : []),
       null, undefined, false, next.capacityContinuation,
     );
-  }
-
-  private _deleteQueuedAttachments(attachments: string[]): void {
-    const uploadDirs = new Set<string>();
-    for (const attachment of attachments) {
-      const parent = dirname(attachment);
-      if (dirname(parent) !== tmpdir() || !basename(parent).startsWith("bridge-uploads-")) continue;
-      try { unlinkSync(attachment); } catch {}
-      uploadDirs.add(parent);
-    }
-    for (const dir of uploadDirs) {
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    }
   }
 
   private _assertLaneOwned(handle: ExecutionLaneHandle): void {

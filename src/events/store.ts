@@ -3,6 +3,7 @@ import { RunRepository } from "../repositories/runRepository.js";
 import { finalizeRunTelemetry } from "../runTelemetry.js";
 import type { BridgeEvent } from "./types.js";
 import type { ConversationIdentity } from "../conversationIdentity.js";
+import { cancelOriginatingOrdinaryContinuation } from "../runContinuation.js";
 
 /**
  * A dropped bridge_runs/bridge_events write leaves a run permanently
@@ -104,6 +105,31 @@ export class EventStore {
       warnPersistenceFailure("finalize", runId, chatKey, error);
     }
     this.lastFailed = null;
+  }
+
+  /** Single final Run settlement for both messaging and ACP. Stop suppresses
+   * an uncommitted completion; fallback terminal writes still use the existing
+   * RunRepository CAS. Retire only the failed/cancelled Run's ordinary wake,
+   * never a separately owned provider-capacity wait. */
+  finalizeRun(
+    runId: string, fallback?: { status: "failed" | "cancelled"; reason: string },
+    suppressCompletion = false,
+  ): void {
+    this.db.runInTransaction(() => {
+      if (suppressCompletion) {
+        this.pendingCompleted = null;
+        this.lastFailed = null;
+      } else this.finalize();
+      const run = this.db.getRun(runId);
+      if (run?.status === "running" && fallback) {
+        if (fallback.status === "cancelled") this.db.updateRunCancelled(runId, fallback.reason);
+        else this.db.updateRunFailed(runId, fallback.reason);
+      }
+      const settled = this.db.getRun(runId);
+      if (settled?.status === "failed" || settled?.status === "cancelled") {
+        cancelOriginatingOrdinaryContinuation(this.db, runId, `originating Run ${settled.status}`);
+      }
+    });
   }
 
   /** Store reducer-inert durable evidence without changing the Run terminal state. */

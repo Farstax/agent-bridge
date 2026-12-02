@@ -31,9 +31,10 @@ describe("Claude weekly limit (2026-10-10 incident)", () => {
 
 describe("provider recovery verdict", () => {
   it("makes an evidenced provider failure eligible for inspection-first recovery", () => {
-    expect(decideProviderRecovery("codex", tagged("Internal error: boom", false)).reason)
-      .toBe("provider_transport_failure");
-    expect(decideProviderRecovery("codex", tagged("Internal error: boom", true)).reason).toBe("provider_transport_failure");
+    expect(decideProviderRecovery("codex", tagged("Internal error: boom", false)))
+      .toMatchObject({ reason: "provider_transport_failure", freshSessionRetry: true });
+    expect(decideProviderRecovery("codex", tagged("Internal error: boom", true)))
+      .toMatchObject({ reason: "provider_transport_failure", freshSessionRetry: true });
   });
 
   it("preserves provider quota classification through outcome reconciliation", () => {
@@ -97,7 +98,8 @@ describe("provider recovery verdict", () => {
     expect(decideProviderRecovery("claude", tagged("model \"x\" not found", true)).reason).toBe("capacity");
     expect(decideProviderRecovery("codex", tagged("socket hang up", true)).reason).toBe("provider_transport_failure");
     expect(decideProviderRecovery("codex", tagged("socket hang up", true)).freshSessionRetry).toBe(true);
-    expect(decideProviderRecovery("codex", new ProviderStallError("stalled")).reason).toBe("provider_stall");
+    expect(decideProviderRecovery("codex", new ProviderStallError("stalled")))
+      .toMatchObject({ reason: "provider_stall", freshSessionRetry: false });
     expect(decideProviderRecovery("codex", new CliTimeoutError("t", "hard")).reason).toBeNull();
     expect(decideProviderRecovery("codex", attachProviderFailureEvidence(new CliTimeoutError("t", "hard"), { promptSubmitted: false })).reason)
       .toBe("provider_transport_failure");

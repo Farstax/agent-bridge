@@ -516,6 +516,19 @@ describe("surface-neutral provider availability (#954)", () => {
     } finally { db.close(); }
   });
 
+  it("tries a newly available earlier provider once instead of skipping it on fallback", async () => {
+    let available = new Set(["claude", "grok"]);
+    const { db, router, calls } = routerWith(
+      ["codex", "claude", "grok"], () => available,
+      { claude: new Error("usage limit reached") },
+      (provider) => { if (provider === "claude") available = new Set(["codex", "claude", "grok"]); },
+    );
+    try {
+      expect((await router.executeSurfaceNeutralTurn(input() as any)).text).toBe("codex answer");
+      expect(calls).toEqual(["claude", "codex"]);
+    } finally { db.close(); }
+  });
+
   it("fails clearly without invoking any provider when none is routeable", async () => {
     const { db, router, calls } = routerWith(["codex", "claude"], () => new Set());
     try {
