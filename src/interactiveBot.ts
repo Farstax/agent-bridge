@@ -8,15 +8,12 @@ import type { BridgeDb } from "./db.js";
 import type { TelegramUpdate } from "./types.js";
 import { buildTelegramCommands } from "./commands.js";
 import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
-import type { ExecutionOutcome, PendingMessage, ProviderFallbackReason } from "./engine.js";
+import type { BridgeEngine, ExecutionOutcome, InteractiveProviderRouting, PendingMessage, ProviderFallbackReason } from "./engine.js";
 import { adaptTelegramUpdate, EVENT_RECEIPT_CORRELATION_PREFIX, type InteractiveSurroundingContextMessage, type InteractiveTurnInput } from "./interactiveIngress.js";
 import { surfaceCapabilities, type MessagingPlatform } from "./platform.js";
 import { withPassiveSurroundingContext } from "./workspaceContext.js";
-import { providerIdForBotName } from "./providers/registry.js";
-import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
-import { claimCapacityWaitNotice, requestRunContinuation, RUN_CONTINUATION_PREFIX, listRunContinuations } from "./runContinuation.js";
-import { providerCapacityWaitPolicy } from "./providers/capacityRetryTiming.js";
+import { RUN_CONTINUATION_PREFIX, listRunContinuations } from "./runContinuation.js";
 
 export type CliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "custom-acp";
 export type InteractiveCommandRegistration = {
@@ -285,9 +282,10 @@ type PassiveContextClient = MessagingPlatform & {
 
 export interface InteractiveDispatchEngine {
   client?: PassiveContextClient;
-  handleInteractiveTurn?: (turn: InteractiveTurnInput) => Promise<ExecutionOutcome | void>;
+  handleInteractiveTurn?: (turn: InteractiveTurnInput, routing?: InteractiveProviderRouting) => Promise<ExecutionOutcome | void>;
+  executePromptAsync?: BridgeEngine["executePromptAsync"];
   handleUpdate?: (update: TelegramUpdate, chatKey?: string) => Promise<ExecutionOutcome | void>;
-  executeClaimedMessage(message: PendingMessage): Promise<ExecutionOutcome>;
+  executeClaimedMessage(message: PendingMessage, routing?: InteractiveProviderRouting): Promise<ExecutionOutcome>;
   recoverPendingQueue?: (chatKey: string, activeContinuationId?: string, claimToken?: string) => Promise<boolean>;
 }
 
@@ -295,6 +293,8 @@ export interface InteractiveDispatchDeps {
   surfaceIdentity?: string;
   engines: Record<string, InteractiveDispatchEngine>;
   fallbackChain: ProviderFallbackChain;
+  deferCapacity?: boolean;
+  fetchCodexCapacityResetAt?: () => Promise<string | null>;
   fallbackRequests?: Map<string, ProviderFallbackReason>;
   capacityFallbackAttempts?: Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>;
   /** Legacy test/embedding compatibility; production uses fallbackRequests. */
@@ -333,73 +333,11 @@ export async function resumeCapacityHeldQueue(
   return false;
 }
 
-interface FallbackProgress {
-  tried: Set<string>;
-  authRequiredClis: Set<string>;
-}
-
-const pendingFallbackTries = new WeakMap<ProviderFallbackChain, Map<string, FallbackProgress>>();
-
-function fallbackTryMap(chain: ProviderFallbackChain): Map<string, FallbackProgress> {
-  let pending = pendingFallbackTries.get(chain);
-  if (!pending) {
-    pending = new Map();
-    pendingFallbackTries.set(chain, pending);
-  }
-  return pending;
-}
-
-function markPendingFallbackResume(chain: ProviderFallbackChain, chatKey: string, tried: ReadonlySet<string>, authRequiredClis?: ReadonlySet<string>): void {
-  fallbackTryMap(chain).set(chatKey, {
-    tried: new Set(tried),
-    authRequiredClis: new Set(authRequiredClis ?? []),
-  });
-}
-
-function consumePendingFallbackResume(chain: ProviderFallbackChain, chatKey: string): FallbackProgress | null {
-  const pending = pendingFallbackTries.get(chain);
-  const progress = pending?.get(chatKey) ?? null;
-  if (!progress) return null;
-  pending!.delete(chatKey);
-  if (pending!.size === 0) pendingFallbackTries.delete(chain);
-  return progress;
-}
-
-function clearPendingFallbackResume(chain: ProviderFallbackChain, chatKey: string): void {
-  const pending = pendingFallbackTries.get(chain);
-  if (!pending) return;
-  pending.delete(chatKey);
-  if (pending.size === 0) pendingFallbackTries.delete(chain);
-}
-
 export function clearInteractiveFallbackState(chain: ProviderFallbackChain, chatKey: string): void {
-  clearPendingFallbackResume(chain, chatKey);
+  chain.resetToHead(chatKey);
 }
 
-export function capacityWaitNotice(
-  retryAfterSeconds: number | undefined,
-  unknownTiming: boolean | undefined,
-  userTimeZone?: string,
-  mixedAuthAndCapacity = false,
-): string {
-  const prefix = mixedAuthAndCapacity
-    ? "Configured providers are temporarily at capacity or require authentication."
-    : "All available providers are temporarily at capacity.";
-  if (unknownTiming || retryAfterSeconds === undefined) {
-    return `${prefix} I’ll retry automatically and continue your task when one becomes available.`;
-  }
-  const timeZone = userTimeZone || "UTC";
-  const when = new Intl.DateTimeFormat("en-GB", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  }).format(new Date(Date.now() + retryAfterSeconds * 1_000));
-  return `${prefix} I’ll retry automatically at ${when} (${timeZone}) and continue your task.`;
-}
+export { capacityWaitNotice } from "./providers/capacityRetryTiming.js";
 
 export function applyManualCliSwitchHandoff(db: BridgeDb, identity: ConversationIdentity, newCli: CliKind): void {
   db.raw.transaction(() => {
@@ -423,153 +361,50 @@ export function switchManualCli(
   fallbackChain.setActiveCli(identity.chatKey, newCli);
 }
 
-interface InteractiveFallbackExecution {
-  identity: ConversationIdentity;
-  chatKey: string;
-  execute: (engine: InteractiveDispatchEngine) => Promise<ExecutionOutcome>;
-  recoverPendingQueue: boolean;
-  exhaustedOutcome: ExecutionOutcome;
-  capacityContinuationId?: string;
-  retainedPendingMessageIds?: number[];
-}
-
-async function dispatchInteractiveExecutionWithFallback(
-  execution: InteractiveFallbackExecution,
-  deps: InteractiveDispatchDeps,
-  tried: Set<string>,
-  authRequiredClis = new Set<string>(),
-): Promise<ExecutionOutcome> {
-  const { chatKey, identity } = execution;
-  const { engines, fallbackChain, fallbackRequests, capacityFallbackAttempts, exhaustedChats, authRequiredChats, db, notify, onCliSwitched } = deps;
-  fallbackRequests?.delete(chatKey);
-  exhaustedChats?.delete(chatKey);
-  authRequiredChats?.delete(chatKey);
-  if (tried.size === 0) {
-    capacityFallbackAttempts?.delete(chatKey);
-    const pref = getUserCliPreference(db, identity);
-    fallbackChain.resetToHead(chatKey);
-    fallbackChain.setActiveCli(chatKey, pref);
-  }
-
-  const activeCli = fallbackChain.getActiveCli(chatKey) as CliKind;
-  tried.add(activeCli);
-  const engine = engines[activeCli];
-  if (!engine) throw new Error(`No engine configured for CLI ${activeCli}`);
-  let outcome: ExecutionOutcome;
-  try {
-    outcome = await execution.execute(engine);
-  } catch (error) {
-    const failure = error instanceof Error ? error : new Error(String(error));
-    const decision = decideProviderRecovery(providerIdForBotName(activeCli), failure);
-    if (!decision.reason) throw error;
-    fallbackRequests?.set(chatKey, decision.reason);
-    outcome = "failed";
-  }
-
-  const legacyAuthRequired = authRequiredChats?.has(chatKey) ?? false;
-  const legacyCapacity = exhaustedChats?.has(chatKey) ?? false;
-  const fallbackReason = fallbackRequests?.get(chatKey)
-    ?? (legacyAuthRequired ? "auth_required" : legacyCapacity ? "capacity" : null);
-  if (fallbackReason) {
-    if (fallbackReason === "auth_required") authRequiredClis.add(activeCli);
-    fallbackRequests?.delete(chatKey);
-    exhaustedChats?.delete(chatKey);
-    authRequiredChats?.delete(chatKey);
-    const next = fallbackChain.nextUntriedAvailable(chatKey, tried) as CliKind | null;
-    if (next) {
-      prepareProviderHandoff(db, identity, next, `fallback_from_${activeCli}`);
-      fallbackChain.setActiveCli(chatKey, next);
-      // Legacy embeddings do not opt into durable capacity holding and retain
-      // their existing progress notices. Managed capacity waits emit only the
-      // final persisted waiting notice.
-      if (fallbackReason !== "capacity" || !capacityFallbackAttempts) {
-        const notice = fallbackReason === "auth_required"
-          ? `${activeCli} needs re-authentication. Falling back to ${next}…`
-          : fallbackReason === "capacity"
-            ? `Switching to ${next} (${activeCli} at capacity)`
-            : `Switching to ${next} after ${activeCli} became unavailable.`;
-        await Promise.resolve(notify(notice)).catch((error) => console.warn("[interactive] fallback notice failed", error));
+/** Select initial provider and pass authorised candidates into the existing
+ * Core Run owner. No adapter retries, Run re-entry or per-chat retry budget. */
+function interactiveRoute(
+  identity: ConversationIdentity, deps: InteractiveDispatchDeps, ordinaryKey?: string | null,
+): { engine: InteractiveDispatchEngine; routing: InteractiveProviderRouting } {
+  const { chatKey } = identity;
+  const { db, fallbackChain, engines } = deps;
+  const wake = ordinaryKey?.startsWith(RUN_CONTINUATION_PREFIX)
+    ? listRunContinuations(db, identity.surfaceIdentity).find(item => item.id === ordinaryKey.slice(RUN_CONTINUATION_PREFIX.length))
+    : undefined;
+  fallbackChain.resetToHead(chatKey);
+  fallbackChain.setActiveCli(chatKey, wake?.provider ?? getUserCliPreference(db, identity));
+  const provider = wake?.provider ?? fallbackChain.getActiveCli(chatKey) as CliKind;
+  const engine = engines[provider];
+  if (!engine) throw new Error(`No engine configured for CLI ${provider}`);
+  const deferCapacity = deps.deferCapacity ?? Boolean(deps.capacityFallbackAttempts);
+  return { engine, routing: {
+    providers: fallbackChain.configuredChain().filter((candidate): candidate is CliKind => isValidCliKind(candidate) && !!engines[candidate]),
+    available: candidate => fallbackChain.getChain().includes(candidate),
+    engineForProvider: candidate => {
+      const target = engines[candidate];
+      if (!target?.executePromptAsync) throw new Error(`No Core provider engine configured for ${candidate}`);
+      return { executePromptAsync: target.executePromptAsync.bind(target) };
+    },
+    deferCapacity, notify: deps.notify, fetchCodexCapacityResetAt: deps.fetchCodexCapacityResetAt,
+    onFallback: async (reason, from, to) => {
+      fallbackChain.setActiveCli(chatKey, to);
+      if (reason !== "capacity" || !deferCapacity) {
+        const notice = reason === "auth_required"
+          ? `${from} needs re-authentication. Falling back to ${to}…`
+          : reason === "capacity" ? `Switching to ${to} (${from} at capacity)`
+          : `Switching to ${to} after ${from} became unavailable.`;
+        await Promise.resolve(deps.notify(notice)).catch(error => console.warn("[interactive] fallback notice failed", error));
       }
-      if (onCliSwitched) await Promise.resolve(onCliSwitched(next)).catch((error) => console.warn("[interactive] fallback switch callback failed", error));
-      if (execution.recoverPendingQueue && engines[next].recoverPendingQueue) {
-        markPendingFallbackResume(fallbackChain, chatKey, tried, authRequiredClis);
-        try {
-          const hasPending = await engines[next].recoverPendingQueue!(chatKey);
-          if (hasPending) return "queued";
-        } catch (error) {
-          clearPendingFallbackResume(fallbackChain, chatKey);
-          throw error;
-        }
-        clearPendingFallbackResume(fallbackChain, chatKey);
-      }
-      return dispatchInteractiveExecutionWithFallback(execution, deps, tried, authRequiredClis);
-    }
-    // Capacity recovery remains valid if a later eligible fallback needs auth:
-    // the existing configured chain still contains a provider that can recover.
-    if (fallbackReason === "capacity" || capacityFallbackAttempts?.has(chatKey)) {
-      const attempt = capacityFallbackAttempts?.get(chatKey);
-      if (attempt) {
-        const heldReceipt = execution.recoverPendingQueue
-          ? db.dequeueMsgs(identity.surfaceIdentity, chatKey)[0]
-          : null;
-        const retainedPendingMessageIds = execution.retainedPendingMessageIds
-          ?? (heldReceipt ? [heldReceipt.id] : undefined);
-        const isMixed = authRequiredClis.size > 0;
-        const continuation = requestRunContinuation(db, {
-          ...(execution.capacityContinuationId || heldReceipt ? { continuationId: execution.capacityContinuationId ?? `capacity-wait:${heldReceipt!.id}` } : {}),
-          originRunId: attempt.runId,
-          surfaceIdentity: identity.surfaceIdentity,
-          chatKey,
-          provider: attempt.provider ?? activeCli,
-          ...providerCapacityWaitPolicy(attempt, isMixed),
-          ...(retainedPendingMessageIds ? { retainedPendingMessageIds } : {}),
-          delivery: { chatId: attempt.chatId, chatType: attempt.chatType, ...(attempt.threadId === undefined ? {} : { threadId: attempt.threadId }) },
-        });
-        if (claimCapacityWaitNotice(db, continuation.id)) {
-          await notify(capacityWaitNotice(attempt.retryAfterSeconds, attempt.hasUnknownCapacityTiming, undefined, isMixed));
-        }
-        return "deferred";
-      }
-    }
-    await notify(fallbackReason === "auth_required"
-      ? `${activeCli} needs re-authentication. No remaining configured fallback provider is available.`
-      : "No remaining configured fallback provider is available. Please try again later.");
-    return execution.exhaustedOutcome;
-  }
-
-  return outcome;
+      if (deps.onCliSwitched) await Promise.resolve(deps.onCliSwitched(to)).catch(error => console.warn("[interactive] fallback notification failed", error));
+    },
+  } };
 }
 
 function dispatchClaimedInteractiveExecution(
-  message: PendingMessage,
-  chatKey: string,
-  deps: InteractiveDispatchDeps,
-  tried: Set<string>,
-  authRequiredClis = new Set<string>(),
+  message: PendingMessage, chatKey: string, deps: InteractiveDispatchDeps,
 ): Promise<ExecutionOutcome> {
-  // The ordinary wake must first enter its original native provider, not
-  // whichever preference is currently selected for unrelated user input.
-  const ordinaryKey = message.scheduledOccurrenceKey;
-  if (ordinaryKey?.startsWith(RUN_CONTINUATION_PREFIX)) {
-    const wake = listRunContinuations(deps.db, deps.surfaceIdentity ?? "telegram:interactive")
-      .find(item => item.id === ordinaryKey.slice(RUN_CONTINUATION_PREFIX.length));
-    if (wake && deps.engines[wake.provider]) {
-      deps.fallbackChain.setActiveCli(chatKey, wake.provider);
-      tried.add(wake.provider);
-    }
-  }
-  const retainedPendingMessageIds = message.pendingIds && message.pendingIds.length > 0
-    ? message.pendingIds
-    : [message.id];
-  return dispatchInteractiveExecutionWithFallback({
-    identity: { surfaceIdentity: deps.surfaceIdentity ?? "telegram:interactive", chatKey },
-    chatKey,
-    recoverPendingQueue: false,
-    exhaustedOutcome: "committed",
-    capacityContinuationId: `capacity-wait:${message.id}`,
-    retainedPendingMessageIds,
-    execute: (engine) => engine.executeClaimedMessage(message),
-  }, deps, tried, authRequiredClis);
+  const { engine, routing } = interactiveRoute({ surfaceIdentity: deps.surfaceIdentity ?? "telegram:interactive", chatKey }, deps, message.scheduledOccurrenceKey);
+  return engine.executeClaimedMessage(message, routing);
 }
 
 function shouldLoadPassiveContext(turn: InteractiveTurnInput): boolean {
@@ -602,34 +437,21 @@ export function dispatchInteractiveTurnWithFallback(
   tried = new Set<string>(),
   claimedMessage?: PendingMessage,
 ): Promise<ExecutionOutcome> {
-  if (claimedMessage) {
-    return dispatchClaimedInteractiveExecution(claimedMessage, turn.chatKey, deps, tried);
-  }
-
-  const chatKey = turn.chatKey;
-  if (isResetTurn(turn)) clearInteractiveFallbackState(deps.fallbackChain, chatKey);
-  let contextualTurnPromise: Promise<InteractiveTurnInput> | null = null;
-  return dispatchInteractiveExecutionWithFallback({
-    identity: { surfaceIdentity: turn.surfaceIdentity, chatKey },
-    chatKey,
-    recoverPendingQueue: true,
-    exhaustedOutcome: "failed",
-    execute: async (engine) => {
-      const contextualTurn = await (contextualTurnPromise ??= loadPassiveContext(turn, engine));
-      const context = contextualTurn.surroundingContext ?? [];
-      let outcome: ExecutionOutcome | void = undefined;
-      await withPassiveSurroundingContext(context, async () => {
-        if (deps.legacyUpdate && !engine.handleInteractiveTurn && engine.handleUpdate) {
-          outcome = await engine.handleUpdate(deps.legacyUpdate, chatKey);
-        } else if (engine.handleInteractiveTurn) {
-          outcome = await engine.handleInteractiveTurn(contextualTurn);
-        } else {
-          throw new Error(`interactive engine ${deps.fallbackChain.getActiveCli(chatKey)} does not accept neutral turns`);
-        }
-      });
-      return outcome ?? "committed";
-    },
-  }, deps, tried);
+  if (claimedMessage) return dispatchClaimedInteractiveExecution(claimedMessage, turn.chatKey, deps);
+  if (isResetTurn(turn)) clearInteractiveFallbackState(deps.fallbackChain, turn.chatKey);
+  const { engine, routing } = interactiveRoute({ surfaceIdentity: turn.surfaceIdentity, chatKey: turn.chatKey }, deps, turn.scheduledOccurrenceKey);
+  return (async () => {
+    const contextualTurn = await loadPassiveContext(turn, engine);
+    let outcome: ExecutionOutcome | void = undefined;
+    await withPassiveSurroundingContext(contextualTurn.surroundingContext ?? [], async () => {
+      if (deps.legacyUpdate && !engine.handleInteractiveTurn && engine.handleUpdate) {
+        outcome = await engine.handleUpdate(deps.legacyUpdate, turn.chatKey);
+      } else if (engine.handleInteractiveTurn) {
+        outcome = await engine.handleInteractiveTurn(contextualTurn, routing);
+      } else throw new Error("interactive engine does not accept neutral turns");
+    });
+    return outcome ?? "committed";
+  })();
 }
 
 export interface UnifiedTelegramUpdateEngine {
@@ -715,12 +537,5 @@ export function dispatchClaimedInteractiveWithFallback(
   chatKey: string,
   deps: InteractiveDispatchDeps,
 ): Promise<ExecutionOutcome> {
-  const resumedProgress = consumePendingFallbackResume(deps.fallbackChain, chatKey);
-  return dispatchClaimedInteractiveExecution(
-    message,
-    chatKey,
-    deps,
-    resumedProgress?.tried ?? new Set(),
-    resumedProgress?.authRequiredClis ?? new Set(),
-  );
+  return dispatchClaimedInteractiveExecution(message, chatKey, deps);
 }

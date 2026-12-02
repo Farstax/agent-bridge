@@ -267,7 +267,7 @@ export async function sendMessageWithProgress({
   client: MessagingPlatform;
   kind: string;
   chatId: number | string;
-  execution: ((onProgress: ProgressReporter, onAnswerDelta: (text: string) => void) => Promise<CliResult>) | Promise<CliResult>;
+  execution: ((onProgress: ProgressReporter, onAnswerDelta: (text: string) => void, abandonAttempt: () => Promise<void>) => Promise<CliResult>) | Promise<CliResult>;
   onProgress?: ProgressReporter;
   body?: any;
   showProgressNarration?: boolean;
@@ -750,7 +750,11 @@ export async function sendMessageWithProgress({
   try {
     let result: any;
     if (typeof execution === "function") {
-      result = await execution(wrappedOnProgress, onAnswerDelta);
+      result = await execution(wrappedOnProgress, onAnswerDelta, async () => {
+        // A replacement attempt must not inherit an abandoned answer preview.
+        await discardAnswerPreview();
+        currentText = "";
+      });
     } else {
       result = await execution;
     }

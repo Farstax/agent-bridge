@@ -83,3 +83,29 @@ export function combineCapacityRetryOpportunities(
     hasUnknownCapacityTiming: true,
   };
 }
+
+export function capacityWaitNotice(
+  retryAfterSeconds: number | undefined,
+  unknownTiming: boolean | undefined,
+  userTimeZone?: string,
+  mixedAuthAndCapacity = false,
+): string {
+  const prefix = mixedAuthAndCapacity
+    ? "Configured providers are temporarily at capacity or require authentication."
+    : "All available providers are temporarily at capacity.";
+  if (unknownTiming || retryAfterSeconds === undefined) {
+    return `${prefix} I’ll retry automatically and continue your task when one becomes available.`;
+  }
+  const timeZone = userTimeZone || "UTC";
+  const when = new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(Date.now() + retryAfterSeconds * 1_000));
+  return `${prefix} I’ll retry automatically at ${when} (${timeZone}) and continue your task.`;
+}
+

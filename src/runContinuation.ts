@@ -625,7 +625,7 @@ export function claimDueRunContinuation(
         return null;
       }
       if (isClaimedCapacity) {
-        if (current.outward && current.successorRunId) {
+        if (current.successorRunId) {
           const successor = db.getRun(current.successorRunId);
           if (!successor || successor.status === "running") return null;
           if (capacityCompletionProven(db, current)) {
@@ -1023,10 +1023,7 @@ export function linkCapacityContinuationRun(db: BridgeDb, id: string, claimToken
     const run = db.getRun(runId);
     if (!current?.capacityWait || current.state !== "claimed" || current.claimToken !== claimToken ||
         !run || run.surface_identity !== current.surfaceIdentity || run.chat_id !== current.chatKey) return false;
-    if (current.successorRunId && current.successorRunId !== runId) {
-      const previous = db.getRun(current.successorRunId);
-      if (!previous || previous.status !== "failed") return false;
-    }
+    if (current.successorRunId && current.successorRunId !== runId) return false;
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
       .run(JSON.stringify({ ...current, successorRunId: runId }), key(id));
     return true;
@@ -1123,7 +1120,7 @@ export function requeueClaimedCapacityWait(
     if (Date.parse(current.expiresAt) <= nowMs) return;
     // A callback returning false cannot establish that an outward successor
     // was safely abandoned. Only its live fenced execution owner may do so.
-    if (current.outward && current.successorRunId) return;
+    if (current.successorRunId) return;
     const ids = current.retainedPendingMessageIds ?? [];
     if ((ids.length > 0 && (!db.hasAnyPendingMessageId(current.surfaceIdentity, current.chatKey, ids)
       || db.isAnyPendingMessageClaimed(current.surfaceIdentity, current.chatKey, ids)))

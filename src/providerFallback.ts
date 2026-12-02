@@ -45,6 +45,8 @@ export class ProviderFallbackChain {
     this.isCliAvailable = isCliAvailable;
   }
 
+  configuredChain(): readonly string[] { return this.chain; }
+
   getChain(): string[] {
     return this.chain.filter((cli) => this.isCliAvailable(cli));
   }
