@@ -1123,6 +1123,35 @@ describe("ordinary Run continuation", () => {
     db.close();
   });
 
+  it.each(["done", "failed", "cancelled"] as const)("retires a retained receipt after its linked successor is terminal (%s)", async (status) => {
+    const { db, path } = setup();
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "123" };
+    const id = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "original task", chatId: 123, chatType: "private" });
+    const otherId = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "unrelated task", chatId: 123, chatType: "private" });
+    const wait = requestForActiveRun(db, {
+      ...identity, originRunId: "retained-origin", provider: "codex", reason: "capacity wait",
+      afterSeconds: 5, capacityWait: true, retainedPendingMessageIds: [id],
+    }, 1_000);
+    db.updateRunFailed(wait.originRunId, "MODEL_CAPACITY_EXHAUSTED");
+    const claim = claimDueRunContinuation(db, wait.id, 6_000, { leaseMs: 500 })!;
+    db.insertRun("retained-successor", identity, "codex");
+    expect(linkCapacityContinuationRun(db, wait.id, claim.claimToken!, "retained-successor")).toBe(true);
+    if (status === "done") completeOriginRun(db, "retained-successor");
+    if (status === "failed") db.updateRunFailed("retained-successor", "terminal failure");
+    if (status === "cancelled") db.updateRunCancelled("retained-successor", "user");
+    db.close();
+
+    const reopened = openDb(path, { serviceId: "reconcile-retained", runId: "new-owner" });
+    try {
+      const dispatch = vi.fn();
+      await scanRunContinuations(reopened, identity.surfaceIdentity, dispatch, 100_000, { isProcessAlive: () => false });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(listRunContinuations(reopened)[0].state).toBe(status === "done" ? "completed" : status);
+      expect(reopened.hasAnyPendingMessageId(identity.surfaceIdentity, identity.chatKey, [id])).toBe(false);
+      expect(reopened.hasAnyPendingMessageId(identity.surfaceIdentity, identity.chatKey, [otherId])).toBe(true);
+    } finally { reopened.close(); }
+  });
+
   it("does not mark capacity wait expired while chat execution lock is held (P1)", async () => {
     const { db } = setup();
     db.enqueueMsg("telegram:interactive", "123", { prompt: "test prompt", chatId: 123, chatType: "private", userId: 42 });
