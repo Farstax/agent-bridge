@@ -1059,7 +1059,7 @@ describe("BridgeEngine", () => {
   });
 
   describe("onCapacityExhausted hook", () => {
-    it("defers the queued capacity message until the final recovery attempt", async () => {
+    it("rejects a fabricated queue claim and settles an actual exhausted admission once", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const runCli = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
       const client = makeMockClient();
@@ -1093,10 +1093,14 @@ describe("BridgeEngine", () => {
         queueRecoveryAttempt: 2,
       } as any);
 
+      expect(runCli).not.toHaveBeenCalled();
       expect(client.sendMessage).not.toHaveBeenCalled();
+      const id = db.enqueueMsg("test", "100", { prompt: "hello", chatId: 100, chatType: "private", userId: 42 });
+      const claimed = db.claimNextPendingMsg(laneHandle!);
+      expect(claimed?.id).toBe(id);
 
       await engine.executeClaimedMessage({
-        id: 1,
+        id,
         chatKey: "100",
         prompt: "hello",
         chatId: 100,
@@ -1109,6 +1113,7 @@ describe("BridgeEngine", () => {
         queueRecoveryAttempt: 3,
       } as any);
 
+      expect(runCli).toHaveBeenCalledTimes(1);
       expect(client.sendMessage).toHaveBeenCalledTimes(1);
     });
 

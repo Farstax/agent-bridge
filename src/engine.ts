@@ -1169,9 +1169,14 @@ export class BridgeEngine {
             : "No remaining configured fallback provider is available. Please try again later.";
           await Promise.resolve(routing.notify(notice)).catch(() => undefined);
         } else if (this.hooks.onProviderFallbackRequested) {
-          await this.hooks.onProviderFallbackRequested(chatKey, exhaustedReason, retry ? {
-            runId, provider: activeProvider, chatId, chatType, threadId, ...retry,
-          } : undefined);
+          try {
+            await this.hooks.onProviderFallbackRequested(chatKey, exhaustedReason, retry ? {
+              runId, provider: activeProvider, chatId, chatType, threadId, ...retry,
+            } : undefined);
+          } catch (hookError) {
+            console.warn(`[${this.kind}] fallback notification failed`, hookError);
+            await this.sendText(chatId, { text: `Error: ${toUserMessage(providerError)}`, message_thread_id: threadId }).catch(() => undefined);
+          }
         } else if (exhaustedReason === "auth_required" && this.hooks.onAuthRequired) {
           await this.hooks.onAuthRequired(chatKey);
         } else if (exhaustedReason === "capacity" && this.hooks.onCapacityExhausted) {
@@ -1182,8 +1187,8 @@ export class BridgeEngine {
       } else {
         await this.sendText(chatId, { text: `Error: ${toUserMessage(providerError)}`, message_thread_id: threadId }).catch(() => undefined);
       }
-      if (claimedPendingIds.length) return "committed";
       outcome = "failed";
+      if (claimedPendingIds.length) return "committed";
       return "failed";
     } finally {
       // Release the active Run's slot before any queued successor is admitted.

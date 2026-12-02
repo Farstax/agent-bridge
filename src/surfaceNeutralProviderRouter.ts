@@ -9,6 +9,8 @@ import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
 import { capacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 import { toUserMessage } from "./cli.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
+import { persistProviderSession } from "./providers/sessionRuntime.js";
+import { prependProviderFallbackContinuation } from "./promptWrapping.js";
 import type { BotKind, RouteableBotKind } from "./types.js";
 import { readProviderFailureEvidence, type ProviderFailureEvidence } from "./providers/failureEvidence.js";
 
@@ -97,16 +99,16 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         let attemptEvents: BridgeEvent[] = [];
         const providerInput: SurfaceNeutralTurnInput = {
           ...input,
-          prompt: failures.length === 0 ? input.prompt : [
+          prompt: failures.length === 0 ? input.prompt : (attemptMode === "fallback" ? prependProviderFallbackContinuation : (prompt: string) => prompt)([
             "[Agent Bridge provider recovery]",
-            "Original objective follows below. Inspect earlier tool effects, previous tool actions, repository state, artifacts and durable outcomes before any side effect.",
+            "Original objective follows below. Inspect previous tool actions, repository state, artifacts and durable outcomes before any side effect. Inspect earlier tool effects and reconcile them against the original objective.",
             "Preserve verified progress and perform only unfinished work. Do not retry an action whose result is uncertain without inspecting it first.",
             ...(failures.length <= 3 ? failures : [failures[0], ...failures.slice(-2)])
               .map((failure) => "Previous provider error: " + failure),
             "Sanitised original error: " + failures[0],
             "",
             input.prompt,
-          ].join("\n"),
+          ].join("\n")),
           // The original continuation session is mandatory only for its admitted
           // first attempt. A successor provider must never inherit that requirement.
           requireBoundProviderSession: input.requireBoundProviderSession === true
@@ -127,7 +129,11 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             }
             if (event.type === "run.started") {
               input.onProviderExecutionStarted?.();
-              attemptEvents = [event];
+              // Persist actual process evidence immediately for containment.
+              // Preserve same-provider model attempt failures for the final audit.
+              const prior = attemptEvents.filter(item => item.type === "run.failed" || item.type === "run.diagnostic");
+              if (event.process) { input.collect(event); attemptEvents = prior; }
+              else attemptEvents = [event, ...prior];
               return;
             }
             attemptEvents.push(event);
@@ -139,7 +145,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             (event): event is Extract<BridgeEvent, { type: "run.completed" }> => event.type === "run.completed",
           );
           for (const event of attemptEvents) {
-            if (event.type === "run.failed" || event.type === "run.cancelled" || event.type === "run.completed") continue;
+            if (event.type === "run.completed" || (event.type === "run.cancelled" && result.stopReason !== "cancelled")) continue;
             input.collect(event);
           }
           if (completed) {
@@ -210,6 +216,10 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             throw error;
           }
           if (input.mayContinueRecovery?.() === false) throw error;
+          if (decision.transportReason === "provider_stall" && !input.requireBoundProviderSession && options.db.getRun(input.runId)?.status === "running") {
+            options.db.runWithLockFence(input.laneHandle, () => persistProviderSession(options.db,
+              { surfaceIdentity: options.surfaceIdentity, chatKey: input.chatKey }, provider, null));
+          }
           handoff(next, `fallback_from_${provider}`);
           priorEvidence = null;
           fallback.setActiveCli(input.chatKey, next);
