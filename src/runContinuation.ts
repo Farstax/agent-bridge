@@ -424,6 +424,38 @@ export function capacityCompletionProven(db: BridgeDb, wait: RunContinuation): b
     && (wait.outward !== undefined || !db.hasAnyPendingMessageId(wait.surfaceIdentity, wait.chatKey, wait.retainedPendingMessageIds!));
 }
 
+/** A linked successor is the durable disposition, not a new dispatch budget.
+ * Reconcile any surviving exact queue receipts before releasing the capacity hold.
+ * Called inside the continuation transaction; never take over an existing lane.
+ */
+function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, nowMs: number): void {
+  if (!wait.successorRunId || db.hasChatLock(wait.chatKey)) return;
+  const run = db.getRun(wait.successorRunId);
+  if (!run || run.surface_identity !== wait.surfaceIdentity || run.chat_id !== wait.chatKey ||
+      (run.status !== "done" && run.status !== "failed" && run.status !== "cancelled")) return;
+  const ids = (wait.retainedPendingMessageIds ?? []).filter(id =>
+    db.hasAnyPendingMessageId(wait.surfaceIdentity, wait.chatKey, [id]));
+  if (ids.length) {
+    if (getRunOwnedProcessState(wait.successorRunId) !== "absent") return;
+    const lane = db.acquireLock(wait.surfaceIdentity, wait.chatKey, false);
+    if (!lane) return;
+    try {
+      const rows = db.claimPendingMsgs(lane, ids);
+      for (const row of rows) db.releasePendingClaim(lane, row.id);
+      if (rows.length !== ids.length || !db.retireQueuedPendingMsgs(wait.surfaceIdentity, wait.chatKey, ids)) return;
+    } finally {
+      db.unlock(lane);
+    }
+  }
+  const failure = capacitySuccessorFailure(db, wait);
+  const state = capacityCompletionProven(db, wait) ? "completed" : failure;
+  if (!state) return;
+  db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
+    ...wait, state, completedAt: new Date(nowMs).toISOString(),
+    ...(failure ? { error: `successor Run ${failure}; inspect before re-execution` } : {}),
+  }), key(wait.id));
+}
+
 /** Accept only one exact persisted user turn with no later instructions. */
 export function acceptedRecoveryTurn(db: BridgeDb, wake: Pick<RunContinuation,
   "surfaceIdentity" | "chatKey" | "provider" | "recoveryOriginalTurnId">): { id: number; text: string } | null {
@@ -578,6 +610,10 @@ export function claimDueRunContinuation(
     const isPending = current.state === "pending";
     const isClaimedCapacity = current.state === "claimed" && current.capacityWait === true;
     if (!isPending && !isClaimedCapacity) return null;
+    if (current.capacityWait && current.successorRunId) {
+      reconcileLinkedCapacitySuccessor(db, current, nowMs);
+      return null;
+    }
 
     if (Date.parse(current.expiresAt) <= nowMs) {
       if (current.capacityWait) return null;
@@ -625,19 +661,6 @@ export function claimDueRunContinuation(
         return null;
       }
       if (isClaimedCapacity) {
-        if (current.successorRunId) {
-          const successor = db.getRun(current.successorRunId);
-          if (!successor || successor.status === "running") return null;
-          if (capacityCompletionProven(db, current)) {
-            db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(
-              JSON.stringify({ ...current, state: "completed", completedAt: new Date(nowMs).toISOString() }), key(id));
-            return null;
-          }
-          // A completed response is the only safe evidence of success. A
-          // non-capacity failed successor must not be replayed after restart.
-          if (successor.status === "cancelled") return cancel("outward ACP successor was cancelled");
-          if (successor.status === "failed") return cancel("outward ACP successor failed before durable retry was confirmed; inspect before re-execution", "failed");
-        }
         if (current.retainedPendingMessageIds?.length && !db.hasAnyPendingMessageId(current.surfaceIdentity, current.chatKey, current.retainedPendingMessageIds)) {
           const failure = capacitySuccessorFailure(db, current);
           const state = capacityCompletionProven(db, current) ? "completed" : failure;
@@ -1193,7 +1216,17 @@ export async function scanRunContinuations(
   for (const candidate of listRunContinuations(db, surfaceIdentity)) {
     if (candidate.state !== "pending" && !(candidate.state === "claimed" && candidate.capacityWait)) continue;
     if (candidate.capacityWait && Date.parse(candidate.expiresAt) <= nowMs) {
-// Candidate state is pending or claimed capacity wait
+      // Reconcile a linked successor even beyond the wait's original expiry.
+      // Never convert an admitted successor into an expiry notice or a retry.
+      if (candidate.successorRunId) {
+        db.runInImmediateTransaction(() => {
+          const current = parse(db.getSetting(key(candidate.id)) ?? "");
+          if (current?.capacityWait && (current.state === "pending" || current.state === "claimed")) {
+            reconcileLinkedCapacitySuccessor(db, current, nowMs);
+          }
+        });
+        continue;
+      }
       const ids = candidate.retainedPendingMessageIds ?? [];
       if (!candidate.expiryDeliveryPending) {
         if ((ids.length > 0 && !db.hasAnyPendingMessageId(candidate.surfaceIdentity, candidate.chatKey, ids)) || (candidate.outward && candidate.successorRunId)) {
@@ -1218,7 +1251,12 @@ export async function scanRunContinuations(
         const current = row ? parse(row.value) : null;
         // Revalidate the current state, not the stale scan candidate: a
         // concurrently failed continuation must not be revived for expiry.
-        if (!current?.capacityWait || (current.state !== "pending" && current.state !== "claimed")) return null;
+        if (!current?.capacityWait || (current.state !== "pending" && current.state !== "claimed") ||
+            Date.parse(current.expiresAt) > nowMs) return null;
+        if (current.successorRunId) {
+          reconcileLinkedCapacitySuccessor(db, current, nowMs);
+          return null;
+        }
 
         if (current.expiryDeliveryPending) {
           const claimExpiresAtMs = current.claimExpiresAt ? Date.parse(current.claimExpiresAt) : 0;
