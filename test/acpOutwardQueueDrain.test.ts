@@ -441,7 +441,8 @@ describe("outward ACP durable queue ownership", () => {
       createEngine: () => ({
         executeSurfaceNeutralTurn: async (input) => {
           calls++;
-          expect(input.prompt).toContain("Do not repeat completed or uncertain side effects");
+          expect(input.prompt).toContain("Do not repeat completed side effects.");
+          expect(input.prompt).toContain("Do not repeat uncertain side effects without establishing their result.");
           expect(input.requireBoundProviderSession).toBe(true);
           if (calls === 1) throw attachProviderFailureEvidence(Object.assign(new Error("MODEL_CAPACITY_EXHAUSTED"), {
             data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },

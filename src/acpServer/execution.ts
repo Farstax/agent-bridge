@@ -1459,7 +1459,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (!resume && capacityWillDefer) {
         const continuationId = `acp-capacity-wait:${runId}`;
         try {
-          await retainOutwardAcpAttachmentsForWait(input.session.cwd, input.attachments ?? [], continuationId);
+          await retainOutwardAcpAttachmentsForWait(input.session.cwd, input.attachments ?? [], continuationId, queued?.retainedId ?? undefined);
           const persistWait = () => requestRunContinuation(db, {
             continuationId,
             originRunId: runId,

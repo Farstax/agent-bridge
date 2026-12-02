@@ -212,10 +212,19 @@ export async function retainOutwardAcpAttachmentsForWait(
   cwd: string,
   stagedPaths: readonly string[],
   continuationId: string,
+  queuedSourceId?: string,
 ): Promise<void> {
   if (stagedPaths.length > MAX_FILES) throw new Error("attachment file limit exceeded");
   const workspace = await realpath(cwd);
   const dir = join(workspace, retainedDirName(continuationId));
+  // A claimed queue row may transfer its already verified snapshot into the
+  // capacity wait. Read the exact manifest-owned bytes, never an arbitrary
+  // retained path or a second unverified read after checking its digest.
+  if (queuedSourceId && !queuedSourceId.startsWith("acp-queue-")) throw new Error("invalid queued attachment source");
+  const source = queuedSourceId ? await readRetainedAttachmentSnapshot(workspace, queuedSourceId) : undefined;
+  if (source && (source.length !== stagedPaths.length || source.some((entry, index) => entry.path !== stagedPaths[index]))) {
+    throw new Error("queued attachment source changed");
+  }
   // Construct a complete, private snapshot before publishing the deterministic
   // continuation path. An interruption before rename leaves only an expirable
   // temporary directory; retry is never blocked by a half-written final path.
@@ -223,17 +232,19 @@ export async function retainOutwardAcpAttachmentsForWait(
   try {
     const entries: RetainedEntry[] = [];
     let total = 0;
-    for (const path of stagedPaths) {
-      const parent = await realpath(join(path, ".."));
-      if (relative(workspace, parent).startsWith(`..${sep}`) || parent === workspace ||
-          !basename(parent).startsWith(STAGING_PREFIX) || !(await verifiedOwnedDir(parent, OWNER_MARKER_CONTENT))) {
-        throw new Error("attachment source is not owned staging");
+    for (const [index, path] of stagedPaths.entries()) {
+      if (!source) {
+        const parent = await realpath(join(path, ".."));
+        if (relative(workspace, parent).startsWith(`..${sep}`) || parent === workspace ||
+            !basename(parent).startsWith(STAGING_PREFIX) || !(await verifiedOwnedDir(parent, OWNER_MARKER_CONTENT))) {
+          throw new Error("attachment source is not owned staging");
+        }
       }
       const name = basename(path);
       if (name === OWNER_MARKER || name === RETAINED_MANIFEST || entries.some((entry) => entry.name === name)) {
         throw new Error("invalid attachment name");
       }
-      const bytes = await readPrivateFile(path, MAX_FILE_BYTES);
+      const bytes = source ? source[index].bytes : await readPrivateFile(path, MAX_FILE_BYTES);
       total += bytes.length;
       if (total > MAX_TOTAL_BYTES) throw new Error("attachment total size limit exceeded");
       await writeFile(join(temporary, name), bytes, { flag: "wx", mode: 0o600 });
@@ -258,6 +269,10 @@ export async function retainOutwardAcpAttachmentsForWait(
 }
 
 export async function readRetainedOutwardAcpAttachments(cwd: string, continuationId: string): Promise<string[]> {
+  return (await readRetainedAttachmentSnapshot(cwd, continuationId)).map((entry) => entry.path);
+}
+
+async function readRetainedAttachmentSnapshot(cwd: string, continuationId: string): Promise<{ path: string; bytes: Buffer }[]> {
   const workspace = await realpath(cwd);
   const dir = join(workspace, retainedDirName(continuationId));
   if (!(await verifiedOwnedDir(dir, RETAINED_WAIT_OWNER_MARKER_CONTENT))) throw new Error("retained attachments missing or unverified");
@@ -267,7 +282,7 @@ export async function readRetainedOutwardAcpAttachments(cwd: string, continuatio
       !("entries" in manifest) || !Array.isArray(manifest.entries) || manifest.entries.length > MAX_FILES) {
     throw new Error("invalid retained attachment manifest");
   }
-  const paths: string[] = [];
+  const snapshot: { path: string; bytes: Buffer }[] = [];
   let total = 0;
   const names = new Set<string>();
   for (const entry of manifest.entries) {
@@ -280,11 +295,11 @@ export async function readRetainedOutwardAcpAttachments(cwd: string, continuatio
     const path = join(dir, entry.name);
     const bytes = await readPrivateFile(path, MAX_FILE_BYTES);
     if (bytes.length !== entry.size || createHash("sha256").update(bytes).digest("hex") !== entry.sha256) throw new Error("retained attachment integrity mismatch");
-    paths.push(path);
+    snapshot.push({ path, bytes });
   }
   const expected = new Set([OWNER_MARKER, RETAINED_MANIFEST, ...names]);
   if ((await readdir(dir)).some((name) => !expected.has(name))) throw new Error("unexpected retained attachment entry");
-  return paths;
+  return snapshot;
 }
 
 /** Idempotent cleanup on settlement (completed/cancelled/expired) or explicit release. */
