@@ -1386,31 +1386,36 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // The router owns actual provider attribution even if it never emitted
       // run.started before a quota rejection.
       activeProvider = (db.getRun(runId)?.bot as RouteableBotKind | undefined) ?? activeProvider;
-      if (eventStore && db.getRun(runId)?.status === "running") {
-        // Failed ACP requests are not assistant history. Persist a bounded,
-        // sanitized explanation with the failed Run so reconnects show it.
-        const nextStep = exhaustedReason === "auth_required"
-          ? "Reconnect the affected provider subscription, then resume the remaining work."
-          : exhaustedReason === "capacity"
-            ? "Wait for provider capacity or make another authorised provider available, then resume."
-            : "Check the configured providers and their connectivity, then resume the unfinished work.";
-        const explanation = "The agent could not finish this Run. "
-          + (recoveryChainExhausted ? "Available authorised provider recovery attempts were exhausted. " : "")
-          + outwardFailureMessage(error)
-          + " Inspect prior tool actions, files and durable results before repeating anything. "
-          + nextStep;
-        db.runWithLockFence(lane, () => db.runInTransaction(() => {
-          if (!capacityWillDefer) db.addConvTurn(input.session.conversationId, "assistant", explanation, activeProvider, {
-            surfaceIdentity: OUTWARD_ACP_SURFACE,
-          });
-          eventStore!.collect(failedEvent(runId, activeProvider, input.session, error));
-          eventStore!.finalizeRun(runId);
-          if (db.getRun(runId)?.status === "failed") {
-            db.raw.prepare("DELETE FROM settings WHERE key = ?")
-              .run(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + runId);
-          }
-        }));
-      }
+      const nextStep = exhaustedReason === "auth_required"
+        ? "Reconnect the affected provider subscription, then resume the remaining work."
+        : exhaustedReason === "capacity"
+          ? "Wait for provider capacity or make another authorised provider available, then resume."
+          : "Check the configured providers and their connectivity, then resume the unfinished work.";
+      const explanation = "The agent could not finish this Run. "
+        + (recoveryChainExhausted ? "Available authorised provider recovery attempts were exhausted. " : "")
+        + outwardFailureMessage(error)
+        + " Inspect prior tool actions, files and durable results before repeating anything. "
+        + nextStep;
+      // Construct a fresh store for settlement: a rolled-back transaction must
+      // not leave the in-memory event sequence or terminal flag authoritative.
+      const settleFailure = (history?: string): void => {
+        if (!eventStore || db.getRun(runId)?.status !== "running") return;
+        if (history) db.addConvTurn(input.session.conversationId, "assistant", history, activeProvider, {
+          surfaceIdentity: OUTWARD_ACP_SURFACE,
+        });
+        const store = new EventStore(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.session.conversationId }, runId);
+        store.collect(failedEvent(runId, activeProvider, input.session, error));
+        store.finalizeRun(runId, { status: "failed", reason: outwardFailureMessage(error) });
+        if (db.getRun(runId)?.status !== "failed") throw new Error("Run failure settlement lost");
+        db.raw.prepare("DELETE FROM settings WHERE key = ?").run(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + runId);
+      };
+      const settleCancelled = (): void => {
+        if (!eventStore || db.getRun(runId)?.status !== "running") return;
+        const store = new EventStore(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.session.conversationId }, runId);
+        store.collect(cancelledEvent(runId, activeProvider, input.session, active?.cancelReason ?? "user"));
+        store.finalizeRun(runId, { status: "cancelled", reason: active?.cancelReason ?? "user" });
+      };
+      if (!capacityWillDefer) db.runWithLockFence(lane, () => db.runInTransaction(() => settleFailure(explanation)));
       // An idempotent contender can lose the race before its own Run is
       // persisted while another process commits the same request ID. Report
       // that durable winner, not an execution error for an unstarted attempt.
@@ -1435,9 +1440,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         const accepted = db.runWithLockFence(lane, () => db.runInImmediateTransaction(() => {
           if (active?.cancelRequested || db.getSetting(stopFenceKey(input.session.conversationId)) ||
               (queued && !db.ownsPendingClaim(lane, queued.id))) return false;
+          settleFailure();
           if (!requeueContinuationAfterCapacity(db, resume.id, resume.claimToken, lane, {
             kind: "provider", runId, opportunity: capacityOpportunity!,
-          })) return false;
+          })) throw new Error("outward continuation capacity retry lost its claim");
           if (queued) {
             if (!db.completePendingMsg(lane, queued.id)) throw new Error("queued continuation claim was lost before retry");
             clearSetting(db, queueRunLinkKey(queued.key));
@@ -1450,7 +1456,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           if (input.capacityResume) throw new OutwardCapacityRetry();
           return { stopReason: "end_turn", _meta: { "agent-bridge": { outcome: "deferred", runId } } };
         }
-        if (active?.cancelRequested || db.getSetting(stopFenceKey(input.session.conversationId))) return { stopReason: "cancelled" };
+        if (active?.cancelRequested || db.getSetting(stopFenceKey(input.session.conversationId))) {
+          db.runWithLockFence(lane, () => db.runInTransaction(settleCancelled));
+          return { stopReason: "cancelled" };
+        }
         throw new Error("outward continuation capacity retry lost its claim");
       }
       // A standard ACP client without the negotiated durable wait extension
@@ -1480,18 +1489,22 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             // after the attachment snapshot's asynchronous copy.
             if (active?.cancelRequested || db.getSetting(stopFenceKey(input.session.conversationId)) ||
                 (queued && !db.ownsPendingClaim(lane, queued.id))) return false;
+            settleFailure();
             persistWait();
             // Commit the wait and queue-row retirement together; recovery
             // can never run both records for the same accepted turn.
             if (queued) {
               if (!db.completePendingMsg(lane, queued.id)) throw new Error("queued row claim was lost before capacity handoff");
-              this.writeQueueReceipt(queued.key, { outcome: "deferred", status: "waiting", runId, continuationId });
-              clearSetting(db, queueRunLinkKey(queued.key));
               clearSetting(db, `outward-queue-attempts:${queued.key}`);
+            }
+            if (idempotencyKey) {
+              this.writeQueueReceipt(idempotencyKey, { outcome: "deferred", status: "waiting", runId, continuationId });
+              clearSetting(db, queueRunLinkKey(idempotencyKey));
             }
             return true;
           }));
           if (!accepted) {
+            db.runWithLockFence(lane, () => db.runInTransaction(settleCancelled));
             await releaseRetainedOutwardAcpAttachments(input.session.cwd, continuationId).catch(() => undefined);
             return { stopReason: "cancelled" };
           }
@@ -1501,11 +1514,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // request is terminal: retain its explanation instead of leaving a
           // failed Run without an assistant history turn. A queued Run whose
           // wait could not be persisted also has a terminal failure.
-          db.runWithLockFence(lane, () => {
-            db.addConvTurn(input.session.conversationId, "assistant",
-              "The agent could not schedule a provider-capacity retry. Existing work may be incomplete; inspect it before continuing.",
-              activeProvider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
-          });
+          db.runWithLockFence(lane, () => db.runInTransaction(() => settleFailure(
+            "The agent could not schedule a provider-capacity retry. Existing work may be incomplete; inspect it before continuing.",
+          )));
           // Leave a short-lived orphan for the bounded owner-marker cleanup;
           // never signal deferred admission if its durable record was not made.
           throw persistError;
@@ -1690,7 +1701,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (linkedRun) {
       const run = this.options.db.getRun(linkedRun);
       if (run?.status === "running") return "settled";
-      if (!run || run.surface_identity !== OUTWARD_ACP_SURFACE || run.chat_key !== message.chatKey) return "settled";
+      if (!run || run.surface_identity !== OUTWARD_ACP_SURFACE || run.chat_id !== message.chatKey) return "settled";
       this.options.db.runWithLockFence(message.laneHandle, () => this.options.db.runInTransaction(() => {
         this.writeQueueReceipt(key, { status: run.status, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}), runId: linkedRun });
         clearSetting(this.options.db, queueRunLinkKey(key));
