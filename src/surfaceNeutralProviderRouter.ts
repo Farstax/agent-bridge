@@ -190,7 +190,7 @@ export function createSurfaceNeutralProviderRouter(
           }
           // Both routes use the same finite untried-provider selection; a
           // concurrent read-only status peek cannot shift this Run's budget.
-          const next = fallback.nextUntriedAvailable(input.chatKey, tried, provider) as BotKind | null;
+          const next = fallback.nextUntriedAvailable(input.chatKey, tried) as BotKind | null;
           if (decision.capacityExhausted) input.onProviderCapacity?.(capacityRetryOpportunity(failure));
           input.onProviderRecoveryDecision?.(decision.reason, next === null, next && next !== provider
             ? { fromProvider: provider, toProvider: next } : undefined);

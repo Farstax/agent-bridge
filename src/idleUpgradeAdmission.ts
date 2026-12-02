@@ -14,7 +14,8 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
-import { readProcessStartTicks } from "./cliSupervisor.js";
+import { currentBootId, readProcessStartTicks } from "./runOwnedProcesses.js";
+import { hasUncontainedCapacityClaims, isCapacityClaimContained } from "./repositories/executionCapacityRepository.js";
 import { parseRunContinuation, OUTWARD_RUN_ACCEPTED_TURN_PREFIX } from "./runContinuation.js";
 import { ConversationRepository } from "./repositories/conversationRepository.js";
 import { conversationDirectorySettingKey } from "./conversationDirectory.js";
@@ -45,12 +46,6 @@ export type IdleUpgradeAdmission =
   | { state: "admitted"; fence: IdleUpgradeFence }
   | { state: IdleUpgradeState; reason?: IdleUpgradeDeferralReason };
 
-function currentBootId(): string | null {
-  try {
-    const value = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim().toLowerCase();
-    return /^[0-9a-f-]{36}$/.test(value) ? value : null;
-  } catch { return null; }
-}
 
 const TRIGGER_PREFIX = "ab_idle_maintenance_";
 /**
@@ -86,9 +81,6 @@ const TRANSIENT_QUERIES = [
   // Durable queued messages are retained across the release transaction. The
   // fence's UPDATE trigger prevents a queued message becoming claimed after
   // admission, and the INSERT trigger prevents fresh submissions.
-  // An expired claim is relinquished under the existing lease contract;
-  // the capacity owner deletes it on its next acquisition.
-  "SELECT 1 FROM execution_capacity_claims WHERE lease_expires_at IS NULL OR lease_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now') OR strftime('%Y-%m-%dT%H:%M:%fZ', lease_expires_at) IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', lease_expires_at) != lease_expires_at LIMIT 1",
   "SELECT 1 FROM settings WHERE key LIKE 'outward-queue-reservation:%' LIMIT 1",
   // Ambiguous is already a terminal receipt state, not an active dispatch.
   // A received receipt is persisted but not dispatching. The update trigger
@@ -183,6 +175,7 @@ function armInterruptedWorkstreamRecovery(db: Database.Database, nowMs: number):
 function idleState(db: Database.Database, options: IdleUpgradeAdmissionOptions = {}): IdleUpgradeState {
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "deferred_busy" : "unknown";
+  if (hasUncontainedCapacityClaims(db)) return "deferred_busy";
   for (const sql of options.interruptActive ? TRANSIENT_QUERIES : ACTIVE_QUERIES) if (db.prepare(sql).get()) return "deferred_busy";
   const continuationRows = db.prepare(
     "SELECT value FROM settings WHERE key LIKE 'run-continuation:v1:%'",
@@ -224,15 +217,11 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
     SELECT r.surface_identity AS surfaceIdentity, r.chat_id AS chatKey
       FROM event_receipts e LEFT JOIN bridge_runs r ON r.run_id = e.run_id
       WHERE e.status IN ('dispatching', 'run_created')
-    UNION
-    SELECT r.surface_identity, r.chat_id
-      -- run_id identifies the capacity service incarnation, not the Bridge Run.
-      FROM execution_capacity_claims c LEFT JOIN bridge_runs r ON r.run_id = c.execution_id
-      WHERE c.lease_expires_at IS NULL OR c.lease_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-        OR strftime('%Y-%m-%dT%H:%M:%fZ', c.lease_expires_at) IS NULL
-        OR strftime('%Y-%m-%dT%H:%M:%fZ', c.lease_expires_at) != c.lease_expires_at
+
   `).all() as Array<{ surfaceIdentity: string | null; chatKey: string | null }>;
-  for (const lane of ingress) {
+  const capacity = db.prepare(`SELECT c.claim_id, c.execution_id, c.lease_expires_at, r.surface_identity AS surfaceIdentity, r.chat_id AS chatKey
+    FROM execution_capacity_claims c LEFT JOIN bridge_runs r ON r.run_id = c.execution_id`).all() as Array<{ claim_id: string; execution_id: string; lease_expires_at: string; surfaceIdentity: string | null; chatKey: string | null }>;
+  for (const lane of [...ingress, ...capacity.filter(row => !isCapacityClaimContained(row))]) {
     if (!lane.surfaceIdentity || !lane.chatKey) return false;
     if (conversationDirectorySettingKey({ surfaceIdentity: lane.surfaceIdentity, chatKey: lane.chatKey }) === directoryKey) return false;
   }
@@ -260,7 +249,8 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
 function interruptibleDeferralReason(db: Database.Database): IdleUpgradeDeferralReason {
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "existing_fence" : "unknown";
-  const reasons = ["capacity_claim", "outward_reservation", "event_dispatch"] as const;
+  if (hasUncontainedCapacityClaims(db)) return "capacity_claim";
+  const reasons = ["outward_reservation", "event_dispatch"] as const;
   for (let i = 0; i < TRANSIENT_QUERIES.length; i++) {
     if (db.prepare(TRANSIENT_QUERIES[i]).get()) return reasons[i];
   }

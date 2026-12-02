@@ -117,26 +117,22 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     if (result.state === "admitted") expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
   });
 
-  it("ignores expired capacity claims but preserves live claims and ambiguous dispatch (#1207)", () => {
+  it("preserves live capacity claims even after expiry, and ambiguous dispatch", () => {
     const options = { interruptActive: true };
     const claim = db.acquireExecutionCapacity(2, "execution", "acquisition");
     expect(claim).not.toBeNull();
     expect(tryAdmitIdleUpgrade(path, process.pid, options))
       .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
-    // The existing capacity lease contract relinquishes expired claims; admission
-    // must neither delete them prematurely nor ignore live ownership.
+    // Expiry does not establish containment of a live owner.
     db.raw.prepare("UPDATE execution_capacity_claims SET lease_expires_at = ? WHERE claim_id = ?")
       .run("invalid-expiry", claim!.claimId);
     expect(tryAdmitIdleUpgrade(path, process.pid, options))
       .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
     db.raw.prepare("UPDATE execution_capacity_claims SET lease_expires_at = ? WHERE claim_id = ?")
       .run("2000-01-01T00:00:00.000Z", claim!.claimId);
-    const expiredClaimAdmission = tryAdmitIdleUpgrade(path, process.pid, options);
-    expect(expiredClaimAdmission.state).toBe("admitted");
-    if (expiredClaimAdmission.state !== "admitted") throw new Error("expired claim should not defer");
-    expect(db.raw.prepare("SELECT claim_id FROM execution_capacity_claims").get())
-      .toMatchObject({ claim_id: claim!.claimId });
-    expect(releaseIdleUpgrade(path, expiredClaimAdmission.fence.token)).toBe(true);
+    expect(tryAdmitIdleUpgrade(path, process.pid, options))
+      .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
+    expect(db.releaseExecutionCapacity(claim!)).toBe(true);
 
     db.setSetting("outward-queue-reservation:test", "{}");
     expect(tryAdmitIdleUpgrade(path, process.pid, options))

@@ -1,4 +1,35 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+
+/** Kernel start time (clock ticks since boot); with the PID it names one process instance. */
+export function readProcessStartTicks(pid: number | undefined): string | null {
+  if (!pid) return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    return ticks && /^\d+$/.test(ticks) ? ticks : null;
+  } catch {
+    return null;
+  }
+}
+
+export function currentBootId(): string | null {
+  try {
+    const value = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim().toLowerCase();
+    return /^[0-9a-f-]{36}$/.test(value) ? value : null;
+  } catch { return null; }
+}
+
+/** PID reuse or confirmed process absence, never an unreadable process identity. */
+export function isProcessInstanceAbsent(pid: number, startTicks: string): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try { process.kill(pid, 0); } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+  const ticks = readProcessStartTicks(pid);
+  return ticks !== null && ticks !== startTicks;
+}
+
 
 const RUN_MARKER_ENV = "AGENT_BRIDGE_RUN_ID";
 const PROCESS_POLL_MS = 25;

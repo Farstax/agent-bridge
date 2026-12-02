@@ -1690,8 +1690,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (linkedRun) {
       const run = this.options.db.getRun(linkedRun);
       if (run?.status === "running") return "settled";
-      this.writeQueueReceipt(key, { status: "failed", reason: "interrupted", runId: linkedRun });
-      clearSetting(this.options.db, queueRunLinkKey(key));
+      if (!run || run.surface_identity !== OUTWARD_ACP_SURFACE || run.chat_key !== message.chatKey) return "settled";
+      this.options.db.runWithLockFence(message.laneHandle, () => this.options.db.runInTransaction(() => {
+        this.writeQueueReceipt(key, { status: run.status, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}), runId: linkedRun });
+        clearSetting(this.options.db, queueRunLinkKey(key));
+      }));
       return "committed";
     }
     const marker = message.attachments.find((entry) => entry.startsWith(RETAINED_ATTACHMENT_MARKER));

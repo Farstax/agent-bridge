@@ -87,17 +87,8 @@ const ACQUISITION_MARKER_ENV = "AGENT_BRIDGE_ACQUISITION_ID";
 
 export type ExecutionProcessState = "live" | "absent" | "ambiguous";
 
-/** Kernel start time (clock ticks since boot); with the PID it names one process instance. */
-export function readProcessStartTicks(pid: number | undefined): string | null {
-  if (!pid) return null;
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-    return ticks && /^\d+$/.test(ticks) ? ticks : null;
-  } catch {
-    return null;
-  }
-}
+export { readProcessStartTicks } from "./runOwnedProcesses.js";
+import { readProcessStartTicks } from "./runOwnedProcesses.js";
 
 function spawnedProcess(pid: number | undefined): { pid: number; startTicks: string } | null {
   const startTicks = readProcessStartTicks(pid);

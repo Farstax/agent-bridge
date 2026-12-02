@@ -1,6 +1,6 @@
 import { readProcessStartTicks } from "../cliSupervisor.js";
 import type { BridgeDb } from "../db.js";
-import { getRunOwnedProcessState, type RunOwnedProcessState } from "../runOwnedProcesses.js";
+import { getRunOwnedProcessState, isProcessInstanceAbsent, type RunOwnedProcessState } from "../runOwnedProcesses.js";
 export const OUTWARD_ACP_SURFACE = "acp:outward";
 
 /** Identify the actual stdio owner without relying on a reusable PID alone. */
@@ -12,13 +12,7 @@ export function outwardServiceId(): string {
 function ownerAbsent(serviceId: string): boolean {
   const match = /^acp:outward\/([1-9][0-9]*)\/([0-9]+)$/.exec(serviceId);
   if (!match) return false; // legacy/unknown ownership stays fenced
-  const pid = Number(match[1]);
-  if (!Number.isSafeInteger(pid) || pid > 0x7fffffff) return false;
-  try { process.kill(pid, 0); } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
-  }
-  const ticks = readProcessStartTicks(pid);
-  return ticks !== null && ticks !== match[2];
+  return isProcessInstanceAbsent(Number(match[1]), match[2]);
 }
 
 /** Reconcile only lanes whose process owner and every associated provider are absent. */
