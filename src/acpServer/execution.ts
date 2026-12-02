@@ -1,3 +1,12 @@
+/**
+ * Architecture invariant (#1169): one Bridge Core execution policy for
+ * Telegram, Discord, Slack, Desk/outward ACP, routines and continuations.
+ * Communication adapters translate and deliver; Core admits, executes,
+ * coordinates and recovers. Do not implement a second admission, capacity,
+ * queue, fallback, cancellation or Run-settlement policy here.
+ * Keep only ACP protocol, identity/authority, receipts and delivery plumbing.
+ * A resident worker is a transport-lifetime boundary, not a policy owner.
+ */
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
