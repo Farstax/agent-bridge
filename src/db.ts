@@ -23,6 +23,7 @@ import type { AcpSessionBinding } from "./acp/sessionMap.js";
 import { SettingsRepository } from "./repositories/settingsRepository.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
+import { RUN_CONTINUATION_PREFIX } from "./runContinuation.js";
 
 type OrphanProcessState = "live" | "absent" | "ambiguous";
 export type ReconciliationContainment = "proven" | "unproven" | "ambiguous";
@@ -1055,9 +1056,11 @@ export class BridgeDb {
         }
         if (rows.length !== wanted.size) return [];
       }
-      // A queued /btw side question never merges with ordinary turns.
-      const btwIndex = rows.findIndex((row) => row.scheduledOccurrenceKey === BTW_PENDING_OCCURRENCE_KEY);
-      if (btwIndex >= 0) rows.splice(btwIndex === 0 ? 1 : btwIndex);
+      // Side questions and ordinary wakes carry their own authority and
+      // cannot be merged into an unrelated augmented objective.
+      const boundary = rows.findIndex((row) => row.scheduledOccurrenceKey === BTW_PENDING_OCCURRENCE_KEY ||
+        row.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX));
+      if (boundary >= 0) rows.splice(boundary === 0 ? 1 : boundary);
       if (rows.length === 0) return [];
       const claimedAt = new Date().toISOString();
       const claim = this.raw.prepare(`

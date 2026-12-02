@@ -40,7 +40,7 @@ import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutw
 import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, requestRunContinuation, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, deferCapacityBeforeAdmission, requeueContinuationAfterCapacity, settleRunContinuation, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, requestRunContinuation, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, deferCapacityBeforeAdmission, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE, outwardServiceId, recoverOutwardLanes } from "./recovery.js";
@@ -889,13 +889,20 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         position,
       });
     }
-    const linkedRun = db.getSetting(queueRunLinkKey(key));
-    if (!linkedRun) return null;
-    const run = db.getRun(linkedRun);
-    if (run?.status === "running") return this.queueReceipt("running", { requestId, runId: linkedRun });
-    this.writeQueueReceipt(key, { status: run?.status ?? "failed", runId: linkedRun });
-    clearSetting(db, queueRunLinkKey(key));
-    return this.queueReceipt("settled", { requestId, status: run?.status ?? "failed", runId: linkedRun });
+    return db.runInImmediateTransaction(() => {
+      const linkedRun = db.getSetting(queueRunLinkKey(key));
+      if (!linkedRun) return null;
+      const run = db.getRun(linkedRun);
+      if (run && run.surface_identity === OUTWARD_ACP_SURFACE && run.chat_id === session.conversationId) {
+        if (run.status === "running") return this.queueReceipt("running", { requestId, runId: linkedRun });
+        this.writeQueueReceipt(key, { status: run.status, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}), runId: linkedRun });
+        clearSetting(db, queueRunLinkKey(key));
+        return this.queueReceipt("settled", { requestId, status: run.status, runId: linkedRun });
+      }
+      this.writeQueueReceipt(key, { status: "failed", reason: run ? "run_authority_lost" : "interrupted" });
+      clearSetting(db, queueRunLinkKey(key));
+      return this.queueReceipt("settled", { requestId, status: "failed" });
+    });
   }
 
   private hasRunningRun(conversationId: string): boolean {
@@ -1009,7 +1016,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           const claimed = listRunContinuations(db, OUTWARD_ACP_SURFACE)
             .find((wake) => wake.id === input.ordinaryResume!.id && wake.state === "claimed"
               && wake.claimToken === input.ordinaryResume!.claimToken);
-          if (!claimed || claimed.outwardSessionId !== input.session.sessionId ||
+          if (!ordinaryContinuationAdmission(db, identity, input.ordinaryResume.id, input.ordinaryResume.claimToken, queued?.id) ||
+              !claimed || claimed.outwardSessionId !== input.session.sessionId ||
               claimed.chatKey !== identity.chatKey || claimed.provider !== input.ordinaryResume.provider ||
               !Number.isFinite(Date.parse(claimed.expiresAt)) || Date.parse(claimed.expiresAt) <= Date.now() ||
               !claimed.claimExpiresAt || !Number.isFinite(Date.parse(claimed.claimExpiresAt)) ||
@@ -1660,7 +1668,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       ? key.slice(RUN_CONTINUATION_PREFIX.length) : null;
     const ordinaryWait = ordinaryId
       ? listRunContinuations(this.options.db, OUTWARD_ACP_SURFACE).find((item) => item.id === ordinaryId) : null;
-    if (ordinaryWait?.state === "claimed" && ordinaryWait.claimToken &&
+    const originalClaim = ordinaryWait?.queuedClaim?.messageId === message.id ? ordinaryWait.queuedClaim.token : undefined;
+    if (ordinaryWait?.state === "claimed" && originalClaim && originalClaim === ordinaryWait.claimToken &&
         ordinaryWait.outwardSessionId === session.sessionId && ordinaryWait.chatKey === session.conversationId &&
         !ordinaryWait.successorRunId && Number.isFinite(Date.parse(ordinaryWait.expiresAt)) &&
         Date.parse(ordinaryWait.expiresAt) <= Date.now()) {
@@ -1681,24 +1690,24 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       ? rolloutRecoveryProviderAuthority(this.options.db, ordinaryWait) : null;
     const regular = Boolean(ordinaryWait && !ordinaryWait.rolloutRecoveryOnly && origin?.status === "done"
       && ordinaryWakeBindingAuthorised(this.options.db, ordinaryWait, origin.session_id, providerSessionId));
-    const ordinaryResume = ordinaryWait?.state === "claimed" && ordinaryWait.claimToken &&
+    const ordinaryResume = ordinaryWait?.state === "claimed" && originalClaim && originalClaim === ordinaryWait.claimToken &&
       ordinaryWait.provider !== "custom-acp" &&
       ordinaryWait.outwardSessionId === session.sessionId &&
       (ordinaryWait.selectionRevision === undefined
         ? this.selectedProvider(session) === ordinaryWait.provider
         : ordinaryWait.selectionRevision <= outwardSelectionRevision(this.options.db, session.conversationId)) &&
       (regular || recovery)
-      ? { id: ordinaryWait.id, claimToken: ordinaryWait.claimToken, provider: ordinaryWait.provider,
+      ? { id: ordinaryWait.id, claimToken: originalClaim, provider: ordinaryWait.provider,
           ...(recovery ? recovery : providerSessionId ? { providerSessionId } : {}) } : undefined;
     if (ordinaryId && !ordinaryResume) {
       const unconfiguredLegacy = ordinaryWait?.state === "claimed" && ordinaryWait.selectionRevision === undefined &&
         ordinaryWait.outwardSessionId === session.sessionId && ordinaryWait.chatKey === session.conversationId &&
         origin?.surface_identity === ordinaryWait.surfaceIdentity && origin.chat_id === ordinaryWait.chatKey &&
         origin.bot === ordinaryWait.provider && regular && ordinaryWait.provider !== "custom-acp" && !this.options.providerChain.includes(ordinaryWait.provider);
-      if (ordinaryWait?.claimToken) {
+      if (originalClaim && originalClaim === ordinaryWait?.claimToken) {
         settleRunContinuation(this.options.db, ordinaryWait.id, "failed", unconfiguredLegacy
           ? "ordinary continuation provider is not configured for this worker"
-          : "ordinary continuation Workstream or provider authority changed", Date.now(), ordinaryWait.claimToken);
+          : "ordinary continuation Workstream or provider authority changed", Date.now(), originalClaim);
       }
       this.writeQueueReceipt(key, { status: "failed", reason: unconfiguredLegacy ? "provider_not_configured" : "ordinary_continuation_authority_lost" });
       return "committed";
@@ -1814,7 +1823,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       admission = db.runInImmediateTransaction(() => {
         if (input.ordinaryResume) {
           const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === input.ordinaryResume!.id);
-          if (!wake || wake.state !== "claimed" || wake.claimToken !== input.ordinaryResume.claimToken ||
+          if (!ordinaryContinuationAdmission(db, this.identity(session), input.ordinaryResume.id, input.ordinaryResume.claimToken) ||
+              !wake || wake.state !== "claimed" || wake.claimToken !== input.ordinaryResume.claimToken ||
               wake.outwardSessionId !== session.sessionId || wake.chatKey !== session.conversationId ||
               wake.provider !== input.ordinaryResume.provider || wake.successorRunId ||
               !wake.claimExpiresAt || !Number.isFinite(Date.parse(wake.claimExpiresAt)) ||
@@ -1835,6 +1845,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // serialize against the Stop discard transaction and can follow it.
         input.ordinaryResume ? stopFenceKey(session.conversationId) : undefined);
         if (accepted.kind === "queued") {
+          if (input.ordinaryResume && !bindOrdinaryContinuationQueue(db, this.identity(session),
+              input.ordinaryResume.id, input.ordinaryResume.claimToken, accepted.id)) {
+            throw new Error("ordinary continuation queue authority lost");
+          }
           if (input.requestId && !input.ordinaryResume) {
             rememberQueuedDisplay(db, session.sessionId, input.requestId, input.prompt, attachments.length);
           }

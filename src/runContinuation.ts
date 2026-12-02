@@ -65,6 +65,8 @@ export interface RunContinuation {
   /** Unique acquisition generation within a continuation-runner process. */
   claimToken?: string;
   claimExpiresAt?: string;
+  /** Original scanner authority transferred atomically to this exact queue row. */
+  queuedClaim?: { messageId: number; token: string };
   completedAt?: string;
   error?: string;
   delivery?: { chatId: string | number; chatType: string; threadId?: string | number };
@@ -181,6 +183,7 @@ function parse(value: string): RunContinuation | null {
     if (candidate.capacityNoticeSent !== undefined && candidate.capacityNoticeSent !== true) return null;
     if (candidate.expiryDeliveryPending !== undefined && candidate.expiryDeliveryPending !== true) return null;
     if (candidate.claimToken !== undefined && (typeof candidate.claimToken !== "string" || !candidate.claimToken)) return null;
+    if (candidate.queuedClaim !== undefined && (!Number.isSafeInteger(candidate.queuedClaim.messageId) || candidate.queuedClaim.messageId < 1 || typeof candidate.queuedClaim.token !== "string" || !candidate.queuedClaim.token)) return null;
     if (candidate.retainedPendingMessageIds !== undefined && (!Array.isArray(candidate.retainedPendingMessageIds) || candidate.retainedPendingMessageIds.some((id) => !Number.isSafeInteger(id) || id < 1))) return null;
     if (candidate.successorRunId !== undefined && typeof candidate.successorRunId !== "string") return null;
     if (candidate.outwardSessionId !== undefined && (
@@ -804,11 +807,9 @@ export function claimDueRunContinuation(
 
       const claimed: RunContinuation = {
         ...recoveryWake, rolloutProvenance, state: "claimed", claimedAt: new Date(nowMs).toISOString(),
-        ...(current.outwardSessionId ? {
-          claimRunId: options?.runId ?? (db as any).runId,
-          claimToken: options?.claimToken ?? randomUUID(),
-          claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
-        } : {}),
+        claimRunId: options?.runId ?? (db as any).runId,
+        claimToken: options?.claimToken ?? randomUUID(),
+        claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
       };
       db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(claimed), key(id));
       return claimed;
@@ -840,12 +841,9 @@ export function claimDueRunContinuation(
     if (Date.parse(current.dueAt) > nowMs) return null;
     const claimed = {
       ...current, state: "claimed" as const, claimedAt: new Date(nowMs).toISOString(),
-      // ACP wakes must prove exact runner claim before the provider boundary.
-      ...(current.outwardSessionId ? {
-        claimRunId: options?.runId ?? (db as any).runId,
-        claimToken: options?.claimToken ?? randomUUID(),
-        claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
-      } : {}),
+      claimRunId: options?.runId ?? (db as any).runId,
+      claimToken: options?.claimToken ?? randomUUID(),
+      claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
     };
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(claimed), key(id));
     return claimed;
@@ -928,9 +926,9 @@ export function settleRunContinuation(
       && !(current.capacityWait && outcome === "completed" && current.state === "pending")) return;
     // Capacity callbacks must prove the exact acquisition, rather than the
     // long-lived service process that happened to perform it.
-    if ((current.capacityWait || current.outwardSessionId) && current.state === "claimed") {
+    if (current.state === "claimed" && (current.claimToken || current.capacityWait || current.outwardSessionId)) {
       if (!claimantToken || current.claimToken !== claimantToken) return;
-    } else if (claimantToken && current.claimToken && current.claimToken !== claimantToken) return;
+    }
     const settled: RunContinuation = {
       ...current,
       state: outcome,
@@ -940,6 +938,49 @@ export function settleRunContinuation(
     if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(settled), key(id));
   });
+}
+
+/** Validate the original claimant at the admission boundary, not a token read
+ * from the current record by a delayed dispatcher. An accepted queue row
+ * transfers the exact claim for its bounded task lifetime, not a fresh lease.
+ * Call under the existing immediate queue/Run admission transaction. */
+export function ordinaryContinuationAdmission(
+  db: BridgeDb, identity: { surfaceIdentity: string; chatKey: string },
+  id: string, token: string | undefined, queuedMessageId?: number, nowMs = Date.now(),
+): RunContinuation | null {
+  const wake = parse(db.getSetting(key(id)) ?? "");
+  if (!wake || wake.capacityWait || wake.state !== "claimed" || !token || wake.claimToken !== token ||
+      wake.surfaceIdentity !== identity.surfaceIdentity || wake.chatKey !== identity.chatKey ||
+      wake.successorRunId || !(Date.parse(wake.expiresAt) > nowMs)) return null;
+  if (queuedMessageId !== undefined) {
+    if (wake.queuedClaim?.messageId !== queuedMessageId || wake.queuedClaim.token !== token ||
+        db.getPendingMessageIdByCorrelationKey(identity.surfaceIdentity, key(id)) !== queuedMessageId) return null;
+  } else if (wake.queuedClaim || !(Date.parse(wake.claimExpiresAt ?? "") > nowMs)) return null;
+  const origin = db.getRun(wake.originRunId);
+  if (!origin || origin.surface_identity !== wake.surfaceIdentity || origin.chat_id !== wake.chatKey ||
+      origin.bot !== wake.provider) return null;
+  // Workstream-specific selection and accepted-objective authority are checked
+  // by the authenticated ACP adapter in this same admission transaction.
+  if (!wake.outwardSessionId) {
+    if (wake.rolloutProvenance) {
+      if (origin.status !== "failed" || origin.error !== "interrupted_by_controlled_rollout" ||
+          !provenPostRolloutAudit(db, wake.originRunId) || getRunOwnedProcessState(wake.originRunId) !== "absent") return null;
+    } else if (origin.status !== "done" || !origin.session_id ||
+        !ordinaryWakeBindingAuthorised(db, wake, origin.session_id,
+          lookupProviderSession(db, identity, wake.provider))) return null;
+  }
+  return wake;
+}
+
+/** Transfer the original claim with the accepted queue row in one transaction. */
+export function bindOrdinaryContinuationQueue(
+  db: BridgeDb, identity: { surfaceIdentity: string; chatKey: string },
+  id: string, token: string | undefined, messageId: number, nowMs = Date.now(),
+): boolean {
+  const wake = ordinaryContinuationAdmission(db, identity, id, token, undefined, nowMs);
+  if (!wake || !token || db.getPendingMessageIdByCorrelationKey(identity.surfaceIdentity, key(id)) !== messageId) return false;
+  db.setSetting(key(id), JSON.stringify({ ...wake, queuedClaim: { messageId, token } }));
+  return true;
 }
 
 export function linkRunContinuationRun(db: BridgeDb, id: string, runId: string, claimantToken?: string, authorisedProvider?: RouteableBotKind, lane?: ExecutionLaneHandle): boolean {
@@ -1015,8 +1056,8 @@ export function ordinarySuccessorDisposition(db: BridgeDb, wake: RunContinuation
 export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string, nowMs = Date.now()): void {
   for (const continuation of listRunContinuations(db, surfaceIdentity)) {
     if (continuation.capacityWait || continuation.state !== "claimed") continue;
-    // A live outward worker may hold its claim before atomic successor admission.
-    if (continuation.outwardSessionId && !continuation.successorRunId &&
+    // A live worker may hold its claim before atomic successor admission.
+    if (continuation.claimToken && !continuation.successorRunId &&
         continuation.claimExpiresAt && Date.parse(continuation.claimExpiresAt) > nowMs) continue;
     const correlationKey = `${PREFIX}${continuation.id}`;
     if (db.hasPendingMessageForCorrelationKey(continuation.surfaceIdentity, correlationKey)) continue;
@@ -1029,7 +1070,7 @@ export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string,
         continue;
       }
     }
-    if (continuation.outwardSessionId && !continuation.successorRunId &&
+    if (continuation.claimToken && !continuation.successorRunId &&
         continuation.claimExpiresAt && Date.parse(continuation.claimExpiresAt) <= nowMs) {
       // The existing atomic successor link is committed before any provider
       // execution. No successor + no queued occurrence proves this wake never
@@ -1039,12 +1080,16 @@ export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string,
         const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?")
           .get(key(continuation.id)) as { value: string } | undefined;
         const current = row ? parse(row.value) : null;
-        if (!current || current.state !== "claimed" || !current.outwardSessionId ||
+        if (!current || current.state !== "claimed" || !current.claimToken ||
             current.claimToken !== continuation.claimToken || current.successorRunId ||
             db.hasPendingMessageForCorrelationKey(current.surfaceIdentity, `${PREFIX}${current.id}`)) return;
+        if (Date.parse(current.expiresAt) <= nowMs) {
+          settleRunContinuation(db, current.id, "expired", undefined, nowMs, current.claimToken);
+          return;
+        }
         db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
           ...current, state: "pending", claimedAt: undefined, claimRunId: undefined,
-          claimToken: undefined, claimExpiresAt: undefined,
+          claimToken: undefined, claimExpiresAt: undefined, queuedClaim: undefined,
         }), key(current.id));
       });
       continue;
@@ -1062,7 +1107,7 @@ function persistContinuationRetry(db: BridgeDb, current: RunContinuation, nowMs:
   db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
     ...current, state: "pending", dueAt,
     ...(clearSuccessor ? { successorRunId: undefined } : {}),
-    claimedAt: undefined, claimRunId: undefined, claimToken: undefined, claimExpiresAt: undefined,
+    claimedAt: undefined, claimRunId: undefined, claimToken: undefined, claimExpiresAt: undefined, queuedClaim: undefined,
   }), key(current.id));
 }
 
@@ -1336,8 +1381,9 @@ export function buildTelegramRunContinuationTurn(
     surfaceIdentity: continuation.surfaceIdentity,
     chatKey: continuation.chatKey,
     actorId,
-    messageId: `continuation:${continuation.id}`,
+    messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
     scheduledOccurrenceKey: `${PREFIX}${continuation.id}`,
+    ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
     text: isRollout
       ? buildPostRolloutVerificationTurnText(continuation.reason)
       : buildRunContinuationInstruction(continuation),
@@ -1361,8 +1407,9 @@ export function buildDiscordRunContinuationTurn(
     surfaceIdentity: continuation.surfaceIdentity,
     chatKey: continuation.chatKey,
     actorId,
-    messageId: `continuation:${continuation.id}`,
+    messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
     scheduledOccurrenceKey: `${PREFIX}${continuation.id}`,
+    ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
     text: isRollout
       ? buildPostRolloutVerificationTurnText(continuation.reason)
       : buildRunContinuationInstruction(continuation),

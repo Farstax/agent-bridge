@@ -86,7 +86,7 @@ import {
   type FinalDeliveryPhase,
 } from "./executionLaneCoordinator.js";
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
-import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinarySuccessorDisposition } from "./runContinuation.js";
+import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinarySuccessorDisposition, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue } from "./runContinuation.js";
 import { capacityRetryOpportunity, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
 export interface HookContext {
@@ -607,7 +607,7 @@ export class BridgeEngine {
         executionOutcome = await this._executeAndSend(
           prompt, chatId, chatKey, primaryMessage.delivery.chatType, threadId, userId, hookCtx,
           attachments, attachmentLocalPath, null, true, true, !finalDeliveryActive && !queueOnly, ownsAugmentedTask, true,
-          [], scheduledOccurrenceKeys, preProviderScope, turnExecutionMode, turnVerificationOnly,
+          [], scheduledOccurrenceKeys, preProviderScope, turnExecutionMode, turnVerificationOnly, undefined, primaryMessage.continuationClaimToken,
         );
       } finally {
         const transferred = this.laneCoordinator.isAugmentTransferred(executionLane);
@@ -747,8 +747,13 @@ export class BridgeEngine {
     executionMode?: "safe" | "trusted",
     verificationOnly = false,
     capacityContinuation?: { id: string; claimToken: string },
+    ordinaryClaimToken?: string,
   ): Promise<ExecutionOutcome> {
     void attachmentLocalPath;
+    const identity = { surfaceIdentity: this.surfaceIdentity, chatKey };
+    const ordinaryKeys = scheduledOccurrenceKeys.filter(key => key.startsWith(RUN_CONTINUATION_PREFIX));
+    const ordinaryId = ordinaryKeys[0]?.slice(RUN_CONTINUATION_PREFIX.length);
+    if (ordinaryKeys.length > 1 || (ordinaryId && !ordinaryClaimToken)) return "fenced";
     let prompt = rawPrompt;
     try {
       if (this.hooks.onBeforeExecute) {
@@ -774,7 +779,7 @@ export class BridgeEngine {
         } else if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
           markScheduledOccurrenceFailed(this.db, key, "pre_admission_failed");
         } else if (key.startsWith(RUN_CONTINUATION_PREFIX)) {
-          settleRunContinuation(this.db, key.slice(RUN_CONTINUATION_PREFIX.length), "failed", "pre_admission_failed");
+          settleRunContinuation(this.db, key.slice(RUN_CONTINUATION_PREFIX.length), "failed", "pre_admission_failed", Date.now(), ordinaryClaimToken);
         }
       }
       return "failed";
@@ -792,10 +797,21 @@ export class BridgeEngine {
       // admission. A stop accepted before the claim aborts the scope and makes
       // the claim fail; after the claim, the ordinary durable lane owns stop.
       if (preProviderScope && !this.laneCoordinator.claimPreProviderIngress(this._executionLane(chatKey), preProviderScope)) return "fenced";
-      const admission = this.db.admitMessage(this.surfaceIdentity, chatKey, {
-        prompt, chatId, threadId, chatType, userId, attachments,
-        scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
-      }, MAX_QUEUE_DEPTH, honorBusyMode && !ownsActiveTask && this.laneCoordinator.hasAugmentedTask(this._executionLane(chatKey)));
+      const admission = this.db.runInImmediateTransaction(() => {
+        if (ordinaryId && !ordinaryContinuationAdmission(this.db, identity, ordinaryId, ordinaryClaimToken)) return null;
+        const result = this.db.admitMessage(this.surfaceIdentity, chatKey, {
+          prompt, chatId, threadId, chatType, userId, attachments,
+          scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
+        }, MAX_QUEUE_DEPTH, honorBusyMode && !ownsActiveTask && this.laneCoordinator.hasAugmentedTask(this._executionLane(chatKey)));
+        if (ordinaryId && (result.kind === "queued" || result.kind === "execute_claimed")) {
+          const rowId = this.db.getPendingMessageIdByCorrelationKey(this.surfaceIdentity, ordinaryKeys[0]);
+          if (rowId === null || !bindOrdinaryContinuationQueue(this.db, identity, ordinaryId, ordinaryClaimToken, rowId)) {
+            throw new Error("ordinary continuation queue authority lost");
+          }
+        }
+        return result;
+      });
+      if (!admission) return "fenced";
       if (admission.kind === "full") {
         await this.sendText(chatId, { text: `⏳ Queue is full (max ${MAX_QUEUE_DEPTH}). Please wait.`, message_thread_id: threadId });
         return "failed";
@@ -855,7 +871,7 @@ export class BridgeEngine {
     let routineOccurrencesCorrelated = routineOccurrenceKeys.length === 0;
     // The continuation chain depth (#1084) is read from this link, so it must
     // exist before the provider can request another continuation.
-    const continuationKeys = scheduledOccurrenceKeys.filter((key) => key.startsWith(RUN_CONTINUATION_PREFIX));
+    const continuationKeys = ordinaryKeys;
     const collect = (event: BridgeEvent) => {
       collectEvent(event);
       if (!routineOccurrencesCorrelated) {
@@ -887,8 +903,11 @@ export class BridgeEngine {
           admitRun();
           for (const key of continuationKeys) {
             const id = key.slice(RUN_CONTINUATION_PREFIX.length);
-            const wake = listRunContinuations(this.db, this.surfaceIdentity).find(item => item.id === id);
-            if (!wake || !linkRunContinuationRun(this.db, id, runId, wake.claimToken, undefined, laneHandle)) {
+            const queuedId = claimedPendingIds[0];
+            const wake = ordinaryContinuationAdmission(this.db, identity, id, ordinaryClaimToken, queuedId);
+            if (!wake || wake.provider !== this._executionKind() ||
+                (queuedId !== undefined && !this.db.ownsPendingClaim(laneHandle!, queuedId)) ||
+                !linkRunContinuationRun(this.db, id, runId, ordinaryClaimToken, undefined, laneHandle)) {
               throw new Error("ordinary continuation correlation unavailable before Run admission");
             }
           }
@@ -901,10 +920,11 @@ export class BridgeEngine {
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
         executionCapacityClaim: lease.claim, executionMode, verificationOnly,
         providerPrompt: capacityContinuation ? prependProviderFallbackContinuation(prompt) : undefined,
+        requireBoundProviderSession: Boolean(ordinaryId && !verificationOnly),
       });
       if (!result) {
         if (!this.laneCoordinator.hasCancellation(executionLane)) finalize();
-        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId);
+        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
         outcome = "fenced";
         return "fenced";
       }
@@ -912,7 +932,7 @@ export class BridgeEngine {
       if (capacityContinuation && !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
         throw new LostExecutionLeaseError();
       }
-      this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId);
+      this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
       await this._deliverContinuationLimitNotice(chatKey, chatId, threadId);
       if (activePendingIds.length && !this.db.completePendingMsgs(laneHandle, activePendingIds)) throw new LostExecutionLeaseError();
       activeTaskCommitted = true;
@@ -929,6 +949,16 @@ export class BridgeEngine {
         return "fenced";
       }
       if (error instanceof ProviderExecutionCapacityError && !lease) {
+        if (ordinaryId && claimedPendingIds.length === 0 && ordinaryClaimToken) {
+          // No provider or successor exists; rotate the original claim rather
+          // than creating a separate retry or consuming the wake.
+          if (!requeueContinuationAfterCapacity(this.db, ordinaryId, ordinaryClaimToken, laneHandle, { kind: "host" })) {
+            outcome = "fenced";
+            return "fenced";
+          }
+          outcome = "deferred";
+          return "deferred";
+        }
         if (capacityContinuation && !requeueContinuationAfterCapacity(this.db, capacityContinuation.id,
           capacityContinuation.claimToken, laneHandle, { kind: "host" })) {
           outcome = "fenced";
@@ -981,7 +1011,7 @@ export class BridgeEngine {
       if (error instanceof PostExecutionHookError) {
         try {
           finalize();
-          this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId);
+          this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
         } catch (linkError) {
           console.error(`[${this.kind}] scheduled occurrence correlation failed after post-execution error`, linkError);
         }
@@ -1019,7 +1049,7 @@ export class BridgeEngine {
         }
         const recorded = readRunOutcome(this.db, runId)!;
         finalize();
-        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId);
+        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
         if (activePendingIds.length && !this.db.completePendingMsgs(laneHandle, activePendingIds)) {
           outcome = "fenced";
           return "fenced";
@@ -1066,14 +1096,14 @@ export class BridgeEngine {
           });
           if (retryResult) {
             finalize();
-            this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId);
+            this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
             if (activePendingIds.length && !this.db.completePendingMsgs(laneHandle, activePendingIds)) throw new LostExecutionLeaseError();
             activeTaskCommitted = true;
             outcome = "committed";
             return "committed";
           }
           if (!this.laneCoordinator.hasCancellation(executionLane)) finalize();
-          this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId);
+          this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
           outcome = "fenced";
           return "fenced";
         } catch (retryError) {
@@ -1097,7 +1127,7 @@ export class BridgeEngine {
 
       try {
         finalize();
-        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId);
+        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
       } catch (linkError) {
         console.error(`[${this.kind}] scheduled occurrence correlation failed after execution error`, linkError);
       }
@@ -1186,6 +1216,7 @@ export class BridgeEngine {
               continuationId,
               cancelled || outcome === "fenced" ? "cancelled" : "failed",
               cancelled ? "Run cancelled by user" : outcome === "fenced" ? "Run lost execution ownership" : "Run failed",
+              Date.now(), ordinaryClaimToken,
             );
           }
         }
@@ -1223,6 +1254,7 @@ export class BridgeEngine {
     executionCapacityClaim?: ExecutionCapacityClaim;
     executionMode?: "safe" | "trusted";
     verificationOnly?: boolean;
+    requireBoundProviderSession?: boolean;
   }): Promise<StagedCliResult | null> {
     let result: StagedCliResult | null = null;
     let finalDeliveryPhase: FinalDeliveryPhase | null = null;
@@ -1259,6 +1291,7 @@ export class BridgeEngine {
             executionCapacityClaim: input.executionCapacityClaim,
             executionMode: input.executionMode,
             verificationOnly: input.verificationOnly,
+            requireBoundProviderSession: input.requireBoundProviderSession,
           };
           result = await this.executePromptAsync(
             input.providerPrompt ?? input.prompt, input.sessionId, input.chatId, body, onProgress, input.attachments,
@@ -1311,18 +1344,18 @@ export class BridgeEngine {
     }
   }
 
-  private _correlateRunContinuations(keys: string[], runId: string): void {
+  private _correlateRunContinuations(keys: string[], runId: string, claimantToken?: string): void {
     for (const key of keys) {
       const continuationId = key.slice(RUN_CONTINUATION_PREFIX.length);
       if (!continuationId) continue;
       const wake = listRunContinuations(this.db, this.surfaceIdentity).find(item => item.id === continuationId);
-      if (!wake || wake.successorRunId !== runId) continue;
+      if (!wake || wake.successorRunId !== runId || !claimantToken || wake.claimToken !== claimantToken) continue;
       const disposition = ordinarySuccessorDisposition(this.db, wake);
-      if (disposition) settleRunContinuation(this.db, continuationId, disposition.outcome, disposition.error, Date.now(), wake.claimToken);
+      if (disposition) settleRunContinuation(this.db, continuationId, disposition.outcome, disposition.error, Date.now(), claimantToken);
     }
   }
 
-  private _linkScheduledOccurrences(scheduledOccurrenceKeys: string[], runId: string): void {
+  private _linkScheduledOccurrences(scheduledOccurrenceKeys: string[], runId: string, claimantToken?: string): void {
     if (scheduledOccurrenceKeys.length === 0) return;
     if (!this.db.getRun(runId)) return;
     for (const occurrenceKey of scheduledOccurrenceKeys) {
@@ -1334,7 +1367,7 @@ export class BridgeEngine {
         continue;
       }
       if (occurrenceKey.startsWith(RUN_CONTINUATION_PREFIX)) {
-        this._correlateRunContinuations([occurrenceKey], runId);
+        this._correlateRunContinuations([occurrenceKey], runId, claimantToken);
         continue;
       }
       if (!linkScheduledOccurrenceRun(this.db, occurrenceKey, runId)) {
@@ -1891,6 +1924,30 @@ export class BridgeEngine {
       });
     }
     const hookCtx: HookContext = { chatId: next.chatId, chatKey, threadId: next.threadId ?? undefined, userId: next.userId ?? undefined };
+    const ordinaryId = next.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX)
+      ? next.scheduledOccurrenceKey.slice(RUN_CONTINUATION_PREFIX.length) : undefined;
+    const wake = ordinaryId ? listRunContinuations(this.db, this.surfaceIdentity).find(item => item.id === ordinaryId) : undefined;
+    const token = wake?.queuedClaim?.messageId === next.id ? wake.queuedClaim.token : undefined;
+    if (ordinaryId) {
+      // A previous owner may have committed the Run but died before retiring
+      // its queue row. The linked Run is evidence, never a replay instruction.
+      if (!wake || !token || token !== wake.claimToken || wake.state !== "claimed") return "committed";
+      if (wake.successorRunId) {
+        const disposition = ordinarySuccessorDisposition(this.db, wake);
+        if (disposition) {
+          settleRunContinuation(this.db, wake.id, disposition.outcome, disposition.error, Date.now(), token);
+          return "committed";
+        }
+        if (this.db.getRun(wake.successorRunId)?.status === "running") return "deferred";
+        settleRunContinuation(this.db, wake.id, "failed", "successor Run unavailable; inspect before resuming", Date.now(), token);
+        return "committed";
+      }
+      if (!ordinaryContinuationAdmission(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, ordinaryId, token, next.id)) {
+        settleRunContinuation(this.db, wake.id, Date.parse(wake.expiresAt) <= Date.now() ? "expired" : "failed",
+          "ordinary continuation authority lost", Date.now(), token);
+        return "committed";
+      }
+    }
     return this._executeAndSend(
       next.prompt, next.chatId, chatKey, next.chatType, next.threadId ?? undefined,
       next.userId ?? undefined, hookCtx, next.attachments, null, next.laneHandle,
@@ -1898,7 +1955,7 @@ export class BridgeEngine {
       next.queueRecoveryAttempt == null || next.queueRecoveryAttempt >= MAX_QUEUE_RECOVERY_ATTEMPTS,
       next.pendingIds ?? [next.id],
       next.scheduledOccurrenceKeys ?? (next.scheduledOccurrenceKey ? [next.scheduledOccurrenceKey] : []),
-      null, undefined, false, next.capacityContinuation,
+      null, wake?.rolloutProvenance ? "safe" : undefined, Boolean(wake?.rolloutProvenance), next.capacityContinuation, token,
     );
   }
 

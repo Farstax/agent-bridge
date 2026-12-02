@@ -15,7 +15,7 @@ import { withPassiveSurroundingContext } from "./workspaceContext.js";
 import { providerIdForBotName } from "./providers/registry.js";
 import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
-import { claimCapacityWaitNotice, requestRunContinuation } from "./runContinuation.js";
+import { claimCapacityWaitNotice, requestRunContinuation, RUN_CONTINUATION_PREFIX, listRunContinuations } from "./runContinuation.js";
 import { providerCapacityWaitPolicy } from "./providers/capacityRetryTiming.js";
 
 export type CliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "custom-acp";
@@ -547,6 +547,17 @@ function dispatchClaimedInteractiveExecution(
   tried: Set<string>,
   authRequiredClis = new Set<string>(),
 ): Promise<ExecutionOutcome> {
+  // The ordinary wake must first enter its original native provider, not
+  // whichever preference is currently selected for unrelated user input.
+  const ordinaryKey = message.scheduledOccurrenceKey;
+  if (ordinaryKey?.startsWith(RUN_CONTINUATION_PREFIX)) {
+    const wake = listRunContinuations(deps.db, deps.surfaceIdentity ?? "telegram:interactive")
+      .find(item => item.id === ordinaryKey.slice(RUN_CONTINUATION_PREFIX.length));
+    if (wake && deps.engines[wake.provider]) {
+      deps.fallbackChain.setActiveCli(chatKey, wake.provider);
+      tried.add(wake.provider);
+    }
+  }
   const retainedPendingMessageIds = message.pendingIds && message.pendingIds.length > 0
     ? message.pendingIds
     : [message.id];

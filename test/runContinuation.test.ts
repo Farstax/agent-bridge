@@ -939,8 +939,8 @@ describe("ordinary Run continuation", () => {
     settleRunContinuation(db, "run-8", "completed", undefined, 2_000);
     completeOriginRun(db, "run-8");
     expect(listRunContinuations(db)[0].state).toBe("pending");
-    claimDueRunContinuation(db, "run-8", 6_000);
-    settleRunContinuation(db, "run-8", "completed", undefined, 7_000);
+    const claimed = claimDueRunContinuation(db, "run-8", 6_000)!;
+    settleRunContinuation(db, "run-8", "completed", undefined, 7_000, claimed.claimToken);
     expect(listRunContinuations(db)[0].state).toBe("completed");
     db.close();
   });
@@ -1544,6 +1544,7 @@ describe("ordinary Run continuation", () => {
   });
   it("settles a queued continuation to completed when the queued turn later executes and succeeds", async () => {
     const { db } = setup();
+    const now = Date.now() - 6000;
     const chatKey = "123";
     requestForActiveRun(db, {
       originRunId: "run-queued-e2e-ok",
@@ -1552,7 +1553,7 @@ describe("ordinary Run continuation", () => {
       provider: "claude",
       reason: "CI pending",
       afterSeconds: 5,
-    }, 1_000);
+    }, now);
     completeOriginRun(db, "run-queued-e2e-ok");
 
     const cliMock = vi.fn().mockImplementation(async (_cmd, _args, _cwd, opts) => {
@@ -1620,7 +1621,7 @@ describe("ordinary Run continuation", () => {
     await scanRunContinuations(db, "telegram:interactive", async (c) => {
       const turn = buildTelegramRunContinuationTurn(c, "42");
       return engine.handleInteractiveTurn(turn);
-    }, 6_000);
+    }, now + 5000);
 
     // Verify continuation is claimed and pending message has correlation key
     const continuations = listRunContinuations(db);
@@ -1640,6 +1641,7 @@ describe("ordinary Run continuation", () => {
 
   it("settles a queued continuation to failed when the queued turn later executes and fails", async () => {
     const { db } = setup();
+    const now = Date.now() - 6000;
     const chatKey = "124";
     requestForActiveRun(db, {
       originRunId: "run-queued-e2e-fail",
@@ -1648,7 +1650,7 @@ describe("ordinary Run continuation", () => {
       provider: "claude",
       reason: "CI pending",
       afterSeconds: 5,
-    }, 1_000);
+    }, now);
     completeOriginRun(db, "run-queued-e2e-fail");
 
     const cliMock = vi.fn().mockImplementation(async (_cmd, _args, _cwd, opts) => {
@@ -1708,7 +1710,7 @@ describe("ordinary Run continuation", () => {
     await scanRunContinuations(db, "telegram:interactive", async (c) => {
       const turn = buildTelegramRunContinuationTurn(c, "42");
       return engine.handleInteractiveTurn(turn);
-    }, 6_000);
+    }, now + 5000);
 
     const nextMsg = db.claimNextPendingMsg(handle!);
     expect(nextMsg).not.toBeNull();
@@ -1721,6 +1723,7 @@ describe("ordinary Run continuation", () => {
 
   it("settles a queued continuation to cancelled when /stop arrives while queued", async () => {
     const { db } = setup();
+    const now = Date.now() - 6000;
     const chatKey = "125";
     requestForActiveRun(db, {
       originRunId: "run-queued-e2e-stop",
@@ -1729,7 +1732,7 @@ describe("ordinary Run continuation", () => {
       provider: "claude",
       reason: "CI pending",
       afterSeconds: 5,
-    }, 1_000);
+    }, now);
     completeOriginRun(db, "run-queued-e2e-stop");
 
     const engine = new BridgeEngine({
@@ -1761,7 +1764,7 @@ describe("ordinary Run continuation", () => {
     await scanRunContinuations(db, "telegram:interactive", async (c) => {
       const turn = buildTelegramRunContinuationTurn(c, "42");
       return engine.handleInteractiveTurn(turn);
-    }, 6_000);
+    }, now + 5000);
 
     expect(db.hasPendingMessageForCorrelationKey("telegram:interactive", "run-continuation:v1:run-queued-e2e-stop")).toBe(true);
     expect(listRunContinuations(db)[0].state).toBe("claimed");
@@ -1815,12 +1818,12 @@ describe("ordinary Run continuation", () => {
       afterSeconds: 5,
     }, 1_000);
     completeOriginRun(db, "run-rec-2");
-    claimDueRunContinuation(db, "run-rec-2", 6_000);
+    const claimed2 = claimDueRunContinuation(db, "run-rec-2", 6_000)!;
     db.insertRun("successor-run-2", { surfaceIdentity: "telegram:interactive", chatKey: "127" }, "claude");
     db.updateRunCompleted("successor-run-2", "success", "session-2");
-    linkRunContinuationRun(db, "run-rec-2", "successor-run-2");
+    expect(linkRunContinuationRun(db, "run-rec-2", "successor-run-2", claimed2.claimToken)).toBe(true);
 
-    // 3. Claimed continuation with no pending message and no successor run settles failed
+    // 3. A live claim without a successor remains owned until lease expiry
     const c3 = requestForActiveRun(db, {
       originRunId: "run-rec-3",
       surfaceIdentity: "telegram:interactive",
@@ -1838,7 +1841,9 @@ describe("ordinary Run continuation", () => {
     const conts = Object.fromEntries(listRunContinuations(db).map((c) => [c.id, c.state]));
     expect(conts["run-rec-1"]).toBe("claimed");
     expect(conts["run-rec-2"]).toBe("completed");
-    expect(conts["run-rec-3"]).toBe("failed");
+    expect(conts["run-rec-3"]).toBe("claimed");
+    reconcileRunContinuations(db, "telegram:interactive", 100_000);
+    expect(listRunContinuations(db).find(c => c.id === "run-rec-3")?.state).toBe("pending");
     db.close();
   });
 });

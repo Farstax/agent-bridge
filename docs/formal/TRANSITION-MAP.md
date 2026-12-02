@@ -85,3 +85,8 @@ PR #1279 merged on `77be1be2c8649a9d0f2ee0e85d4f9e013f084d2b`. Its qualified hea
 - Finite models abstract some OS timing, process death, provider sessions, external operations and liveness; preserve implementation tests and record any new limitations.
 
 To maintain this map, update the affected row and relevant `.tla` / `.cfg` as warranted; run TLC using the trusted local JAR and the [README procedure](README.md), run the owning implementation tests and the existing exact-head qualification when code changes. [RECOVERY.md](RECOVERY.md) is a historical record, not a current merge runbook.
+
+
+### Ordinary claimant authority across transports
+
+`claimDueRunContinuation` issues an acquisition token and lease for every ordinary wake. Messaging ingress carries the original token in `InteractiveTurnInput`; `bindOrdinaryContinuationQueue` transfers it with the exact existing queue row in its admission transaction. `ordinaryContinuationAdmission` validates the original token, bounded lifetime, row ownership and eligible origin/session; ACP adds its existing authenticated Workstream selection checks. `linkRunContinuationRun` commits successor correlation before provider invocation. `reconcileRunContinuations` reclaims an expired token only when no successor or queued row exists; a linked Run is reconciled rather than replayed. `test/runContinuation.test.ts` covers claim rotation and queued messaging; ACP queue and capacity recovery suites exercise Workstream admission. The OrdinaryContinuation model abstracts the finite claim token/Stop/correlation rules; run bounded TLC before merge. Real process and installed wake evidence remains separate.

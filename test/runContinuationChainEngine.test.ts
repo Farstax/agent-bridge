@@ -27,7 +27,7 @@ describe("engine integration of the continuation chain limit (#1084)", () => {
     const scope = { surfaceIdentity: "telegram:interactive", chatKey };
     // Build 19 completed hops, then a pending 20th continuation (depth 20).
     let previous: string | null = null;
-    let now = 1_000;
+    let now = Date.now() - 100_000;
     for (let i = 0; i < 20; i += 1) {
       const runId = `hop-${i}`;
       const claim = previous ? claimDueRunContinuation(db, previous, now) : null;
