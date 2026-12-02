@@ -34,7 +34,7 @@ async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKin
   const fallbackRequests = new Map<string, ProviderFallbackReason>();
   const fallbackChain = new ProviderFallbackChain(locked ? [sourceKind] : [sourceKind, targetKind], db, "telegram:interactive", () => true);
   const telegram = client();
-  const targetRun = vi.fn(async () => ({ text: "answer from fallback", sessionId: "claude-fresh", stopReason: "end_turn" }));
+  const targetRun = vi.fn(async (..._args: unknown[]) => ({ text: "answer from fallback", sessionId: "claude-fresh", stopReason: "end_turn" }));
   const make = (kind: "codex" | "claude", runProviderInvocation: any) => new BridgeEngine({
     surfaceIdentity: "telegram:interactive",
     kind,
@@ -138,6 +138,25 @@ describe("evidence-based provider recovery through the interactive route owner",
       expect(listRunContinuations(db, identity.surfaceIdentity)).toEqual([
         expect.objectContaining({ state: "cancelled", reason: "verify the result" }),
       ]);
+    } finally { db.close(); }
+  });
+
+  it("retains one admitted Run and one logical provider route across messaging fallback", async () => {
+    const db = openDb(":memory:");
+    let firstRunId: string | undefined;
+    const sourceRun = vi.fn(async (_bot: unknown, _invocation: unknown, _cwd: unknown, options: any) => {
+      firstRunId = options.eventContext.runId;
+      expect(db.getRun(firstRunId!)?.status).toBe("running");
+      throw submitted("MODEL_CAPACITY_EXHAUSTED", false);
+    });
+    try {
+      const result = await runCodexThenClaude(sourceRun, "codex", false, db);
+      expect(sourceRun).toHaveBeenCalledTimes(1);
+      expect(result.targetRun).toHaveBeenCalledTimes(1);
+      const options = result.targetRun.mock.calls[0][3] as { eventContext: { runId: string } };
+      expect(options.eventContext.runId).toBe(firstRunId);
+      expect(db.getRun(firstRunId!)).toMatchObject({ status: "done", bot: "claude" });
+      expect(result.texts.filter(t => t === "answer from fallback")).toHaveLength(1);
     } finally { db.close(); }
   });
 
