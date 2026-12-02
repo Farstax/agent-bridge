@@ -16,6 +16,8 @@ import { ExecutionCapacityRepository, type ExecutionCapacityClaim } from "./repo
 export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 /** Occurrence key marking a /btw side question held for execution capacity. */
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
+/** Durable correlation key prefix for ordinary continuation queue rows. */
+export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
 import { RunRepository, type RunningRun } from "./repositories/runRepository.js";
 import { SessionRepository } from "./repositories/sessionRepository.js";
 import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
@@ -23,7 +25,6 @@ import type { AcpSessionBinding } from "./acp/sessionMap.js";
 import { SettingsRepository } from "./repositories/settingsRepository.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
-import { RUN_CONTINUATION_PREFIX } from "./runContinuation.js";
 
 type OrphanProcessState = "live" | "absent" | "ambiguous";
 export type ReconciliationContainment = "proven" | "unproven" | "ambiguous";

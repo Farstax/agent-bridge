@@ -4,7 +4,7 @@
  * will admit one later ordinary Run against the same conversation/provider session.
  * This is intentionally not a scheduler or workflow engine.
  */
-import type { BridgeDb, ExecutionLaneHandle } from "./db.js";
+import { RUN_CONTINUATION_PREFIX, type BridgeDb, type ExecutionLaneHandle } from "./db.js";
 import { randomUUID } from "node:crypto";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
@@ -12,7 +12,7 @@ import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/s
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
-export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
+export { RUN_CONTINUATION_PREFIX };
 export const OUTWARD_RUN_ACCEPTED_TURN_PREFIX = "outward-run-accepted-turn:v1:";
 const PREFIX = RUN_CONTINUATION_PREFIX;
 const DEFAULT_SCAN_MS = 5_000;
