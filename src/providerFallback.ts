@@ -19,10 +19,14 @@ import { markHandoffRequired } from "./handoffState.js";
 export function prepareProviderHandoff(
   db: BridgeDb, identity: ConversationIdentity, target: RouteableBotKind,
   reason: string, abandonedRunId?: string,
+  freshInvocation = false,
 ): void {
   db.runInTransaction(() => {
     if (abandonedRunId) resetAbandonedRunDisposition(db, abandonedRunId);
-    persistProviderSession(db, identity, target, null);
+    // A same-Run recovery explicitly supplies a fresh native invocation.
+    // Preserve the previous durable binding until its replacement succeeds.
+    // A new Run using the persisted pointer must clear it before admission.
+    if (!freshInvocation) persistProviderSession(db, identity, target, null);
     markHandoffRequired(db, identity.surfaceIdentity, identity.chatKey, target, reason);
   });
 }

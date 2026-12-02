@@ -55,6 +55,7 @@ describe("surface-neutral provider attempt isolation", () => {
     };
     const router = createSurfaceNeutralProviderRouter({
       db,
+      surfaceIdentity: "autonomous",
       initialProvider: "claude",
       providerChain: ["claude"],
       engineForProvider: () => engine as any,
@@ -93,6 +94,7 @@ describe("surface-neutral provider attempt isolation", () => {
     const engines: Record<BotKind, any> = { claude, codex, antigravity: codex };
     const router = createSurfaceNeutralProviderRouter({
       db,
+      surfaceIdentity: "autonomous",
       initialProvider: "claude",
       providerChain: ["claude", "codex"],
       engineForProvider: (provider) => engines[provider],
@@ -122,7 +124,7 @@ describe("surface-neutral provider attempt isolation", () => {
       codex: "authentication required",
     };
     const router = createSurfaceNeutralProviderRouter({
-      db, initialProvider: "claude", providerChain: ["claude", "codex", "grok"],
+      db, surfaceIdentity: "autonomous", initialProvider: "claude", providerChain: ["claude", "codex", "grok"],
       engineForProvider: (provider) => ({
         executeSurfaceNeutralTurn: async () => {
           attempts.push(provider);
@@ -273,6 +275,7 @@ describe("surface-neutral provider attempt isolation", () => {
     };
     const router = createSurfaceNeutralProviderRouter({
       db,
+      surfaceIdentity: "autonomous",
       initialProvider: "claude",
       providerChain: ["claude"],
       engineForProvider: () => engine as any,

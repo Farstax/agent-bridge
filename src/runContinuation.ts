@@ -1291,7 +1291,7 @@ export function buildRunContinuationInstruction(continuation: RunContinuation): 
     "[Agent Bridge continuation]",
     "A required bounded operation was still pending in the previous Run.",
     "Re-check current external state and continue the original objective from where you left off.",
-    "Inspect prior tool actions, durable outcomes and current workspace state before taking any action. Do not repeat completed or uncertain side effects without establishing their result. If the operation is still pending and keeping this Run open is impractical, request another bounded continuation.",
+    "Inspect prior tool actions, durable outcomes and current workspace state before taking any action. Do not repeat completed side effects. Do not repeat uncertain side effects without establishing their result. If the operation is still pending and keeping this Run open is impractical, request another bounded continuation.",
     "Work quietly: scratchpad and clock checks, polling, retries, and continuation scheduling are internal activity, not user progress updates.",
     "Only report meaningful new results or blockers in concise user-facing language; do not repeat unchanged status or expose internal identifiers or timestamps unless needed.",
     `Pending reason: ${continuation.reason}`,

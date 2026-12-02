@@ -49,7 +49,8 @@ export function createSurfaceNeutralProviderRouter(
     options.surfaceIdentity,
     (provider) => probe(provider as BotKind),
   );
-  // Routing state is per admitted Turn, not a sticky failed-chain cursor.
+  // The router lives for its owning scope: an ACP Run or an autonomous
+  // Episode. Preserve the active provider across Turns in that scope.
 
   return {
     activeProvider(chatKey: string): BotKind | null {
@@ -62,8 +63,6 @@ export function createSurfaceNeutralProviderRouter(
       return fallback.peekActiveCli(chatKey) as BotKind | null;
     },
     async executeSurfaceNeutralTurn(input: SurfaceNeutralTurnInput) {
-      fallback.resetToHead(input.chatKey);
-      fallback.setActiveCli(input.chatKey, options.initialProvider);
       const tried = new Set<string>();
 
       // A recovery stays inside the admitted Run and the existing finite fallback chain.
@@ -176,9 +175,9 @@ export function createSurfaceNeutralProviderRouter(
             const identity = { surfaceIdentity: options.surfaceIdentity, chatKey: input.chatKey };
             if (options.db.getRun(input.runId)?.status === "running") {
               options.db.runWithLockFence(input.laneHandle, () =>
-                prepareProviderHandoff(options.db, identity, target, reason, input.runId));
+                prepareProviderHandoff(options.db, identity, target, reason, input.runId, true));
             } else {
-              prepareProviderHandoff(options.db, identity, target, reason);
+              prepareProviderHandoff(options.db, identity, target, reason, undefined, true);
             }
           };
           if (attemptMode !== "recovery" && decision.freshSessionRetry) {
@@ -191,7 +190,7 @@ export function createSurfaceNeutralProviderRouter(
           }
           // Both routes use the same finite untried-provider selection; a
           // concurrent read-only status peek cannot shift this Run's budget.
-          const next = fallback.nextUntriedAvailable(input.chatKey, tried) as BotKind | null;
+          const next = fallback.nextUntriedAvailable(input.chatKey, tried, provider) as BotKind | null;
           if (decision.capacityExhausted) input.onProviderCapacity?.(capacityRetryOpportunity(failure));
           input.onProviderRecoveryDecision?.(decision.reason, next === null, next && next !== provider
             ? { fromProvider: provider, toProvider: next } : undefined);

@@ -662,11 +662,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (id) await releaseRetainedOutwardAcpAttachments(session.cwd, id).catch(() => undefined);
     }
     const run = await this.cancelRun(session);
-    const waitPending = await this.cancelCapacityWait(session, run === "confirmed");
-    const laneSettled = run === "confirmed" && !waitPending
-      ? await this.waitForLaneSettlement(session)
-      : false;
-    if (run === "confirmed") {
+    // Terminal Run persistence may precede release of its execution lane.
+    // Wait for containment before attempting to acquire that lane to retire
+    // a detached capacity wait and its retained attachments.
+    const laneSettled = run === "confirmed" && await this.waitForLaneSettlement(session);
+    const waitPending = await this.cancelCapacityWait(session, laneSettled);
+    if (laneSettled) {
       // The claimed row's Run has ended, so its snapshot has no reader left.
       for (const row of discarded.filter((candidate) => candidate.state === "claimed")) {
         const id = retainedOf(row);
