@@ -302,21 +302,19 @@ describe("interactive capacity fallback durable admission", () => {
          () => true);
     const notifications: string[] = [];
 
-    const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
-    const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
+    const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
+    const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
     const antigravityRun = vi.fn().mockResolvedValue(JSON.stringify({
       type: "result",
       session_id: "fallback-success-session",
       result: "opened the PR",
     }));
 
-    const makeEngine = (runCli: typeof codexRun) => new BridgeEngine(
+    const makeEngine = (kind: "codex" | "claude" | "antigravity", runCli: typeof codexRun) => new BridgeEngine(
       {
         surfaceIdentity: "telegram:interactive",
-        // Use one parser contract for all three keyed engines; this test is about
-        // interactive admission/fallback ownership, not provider output parsing.
-        kind: "claude",
-        botConfig: { command: "claude", modelPreference: ["test-model"] },
+        kind,
+        botConfig: { command: kind, modelPreference: ["test-model"] },
         allowedUserIds: new Set(["42"]),
         executionMode: "safe",
         busyMessageMode: "augment",
@@ -333,9 +331,9 @@ describe("interactive capacity fallback durable admission", () => {
     );
 
     const engines = {
-      codex: makeEngine(codexRun),
-      claude: makeEngine(claudeRun),
-      antigravity: makeEngine(antigravityRun as any),
+      codex: makeEngine("codex", codexRun),
+      claude: makeEngine("claude", claudeRun),
+      antigravity: makeEngine("antigravity", antigravityRun as any),
     };
     const deps = {
       engines,
@@ -405,15 +403,15 @@ describe("interactive capacity fallback durable admission", () => {
          () => true);
     const notifications: string[] = [];
 
-    const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
-    const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
-    const antigravityRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
+    const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
+    const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
+    const antigravityRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
 
-    const makeEngine = (runCli: typeof codexRun) => new BridgeEngine(
+    const makeEngine = (kind: "codex" | "claude" | "antigravity", runCli: typeof codexRun) => new BridgeEngine(
       {
         surfaceIdentity: "telegram:interactive",
-        kind: "claude",
-        botConfig: { command: "claude", modelPreference: ["test-model"] },
+        kind,
+        botConfig: { command: kind, modelPreference: ["test-model"] },
         allowedUserIds: new Set(["42"]),
         executionMode: "safe",
         busyMessageMode: "augment",
@@ -430,9 +428,9 @@ describe("interactive capacity fallback durable admission", () => {
     );
 
     const engines = {
-      codex: makeEngine(codexRun),
-      claude: makeEngine(claudeRun),
-      antigravity: makeEngine(antigravityRun),
+      codex: makeEngine("codex", codexRun),
+      claude: makeEngine("claude", claudeRun),
+      antigravity: makeEngine("antigravity", antigravityRun),
     };
     const deps = {
       engines,

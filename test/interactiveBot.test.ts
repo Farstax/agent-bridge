@@ -32,6 +32,8 @@ import {
 } from "../src/interactiveBot.js";
 import { isHandoffRequired } from "../src/handoffState.js";
 import { BridgeEngine } from "../src/engine.js";
+import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
+import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 
 const VALID_CLI_KINDS: CliKind[] = ["codex", "claude", "antigravity"];
@@ -682,30 +684,46 @@ describe("handleCliSwitchCallback", () => {
 
 describe("dispatchInteractiveWithFallback", () => {
   let db: BridgeDb;
-  let codex: { handleInteractiveTurn: any; handleCount: number };
-  let claude: { handleInteractiveTurn: any; handleCount: number };
-  let antigravity: { handleInteractiveTurn: any; handleCount: number };
+  let codex: ReturnType<typeof vi.fn>;
+  let claude: ReturnType<typeof vi.fn>;
+  let antigravity: ReturnType<typeof vi.fn>;
   let fallbackChain: ProviderFallbackChain;
-  let exhaustedChats: Set<string>;
+  let engines: Record<string, BridgeEngine>;
   let sentMessages: string[];
   let onCliSwitchedCalls: CliKind[];
 
   beforeEach(() => {
     db = openDb(":memory:");
-    codex = { handleCount: 0, handleInteractiveTurn: async () => { codex.handleCount++; } };
-    claude = { handleCount: 0, handleInteractiveTurn: async () => { claude.handleCount++; } };
-    antigravity = { handleCount: 0, handleInteractiveTurn: async () => { antigravity.handleCount++; } };
-    fallbackChain = new ProviderFallbackChain(["codex", "claude", "antigravity"], db, "telegram:interactive",
-         () => true);
-    exhaustedChats = new Set();
+    onTestFinished(() => db.close());
+    const client = {
+      capabilities: TELEGRAM_SURFACE_CAPABILITIES,
+      sendMessage: vi.fn().mockResolvedValue({ ok: true, result: { message_id: 1 } }),
+      sendChatAction: vi.fn().mockResolvedValue({ ok: true }),
+      editMessageText: vi.fn().mockResolvedValue({ ok: true }),
+      deleteMessage: vi.fn().mockResolvedValue({ ok: true }),
+    } as any;
+    const makeRun = (kind: string) => vi.fn(async (..._args: unknown[]) =>
+      ({ text: "answer", sessionId: kind + "-fresh", stopReason: "end_turn" }));
+    codex = makeRun("codex");
+    claude = makeRun("claude");
+    antigravity = makeRun("antigravity");
+    const makeEngine = (kind: "codex" | "claude" | "antigravity", run: any) =>
+      new BridgeEngine({
+        surfaceIdentity: "telegram:interactive", kind,
+        botConfig: { command: kind, modelPreference: [] },
+        allowedUserIds: new Set(["1"]), executionMode: "safe", busyMessageMode: "queue",
+        pollIntervalMs: 1000, workingDir: process.cwd(),
+      }, db, client, { runProviderInvocation: run } as any);
+    engines = { codex: makeEngine("codex", codex), claude: makeEngine("claude", claude),
+      antigravity: makeEngine("antigravity", antigravity) };
+    fallbackChain = new ProviderFallbackChain(["codex", "claude", "antigravity"], db, "telegram:interactive", () => true);
     sentMessages = [];
     onCliSwitchedCalls = [];
   });
 
   const deps = () => ({
-    engines: { codex, claude, antigravity },
+    engines,
     fallbackChain,
-    exhaustedChats,
     db,
     notify: (msg: string) => { sentMessages.push(msg); },
     onCliSwitched: async (newCli: CliKind) => { onCliSwitchedCalls.push(newCli); },
@@ -714,25 +732,21 @@ describe("dispatchInteractiveWithFallback", () => {
   it("routes to the user's preferred CLI from DB", async () => {
     setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "claude");
     await dispatchInteractiveTurnWithFallback({ surfaceIdentity: "telegram:interactive", chatKey: "chat:1", actorId: "1", messageId: "1", text: "hello", delivery: { chatId: 1, chatType: "private" }, attachments: [] }, deps());
-    expect(claude.handleCount).toBe(1);
-    expect(codex.handleCount).toBe(0);
+    expect(claude).toHaveBeenCalledTimes(1);
+    expect(codex).toHaveBeenCalledTimes(0);
   });
 
   it("falls back to the next CLI when the active provider requires re-authentication", async () => {
-    const authRequiredChats = new Set<string>();
     setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "claude");
-    claude.handleInteractiveTurn = async () => {
-      claude.handleCount++;
-      authRequiredChats.add("chat:1");
-    };
+    claude.mockRejectedValue(attachProviderFailureEvidence(new Error("authentication required: please run auth"), { promptSubmitted: false }));
 
     await dispatchInteractiveTurnWithFallback(
       { surfaceIdentity: "telegram:interactive", chatKey: "chat:1", actorId: "1", messageId: "1", text: "hello", delivery: { chatId: 1, chatType: "private" }, attachments: [] },
-      { ...deps(), authRequiredChats },
+      deps(),
     );
 
-    expect(claude.handleCount).toBe(1);
-    expect(codex.handleCount).toBe(1);
+    expect(claude).toHaveBeenCalledTimes(1);
+    expect(codex).toHaveBeenCalledTimes(1);
     expect(sentMessages).toContain("claude needs re-authentication. Falling back to codex…");
     expect(getUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" } )).toBe("claude");
   });
@@ -741,10 +755,7 @@ describe("dispatchInteractiveWithFallback", () => {
     fallbackChain = new ProviderFallbackChain(["codex"], db, "telegram:interactive",
          () => true);
     setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "codex");
-    codex.handleInteractiveTurn = async () => {
-      codex.handleCount++;
-      exhaustedChats.add("chat:1");
-    };
+    codex.mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
 
     await dispatchInteractiveTurnWithFallback(
       { surfaceIdentity: "telegram:interactive", chatKey: "chat:1", actorId: "1", messageId: "1", text: "hello", delivery: { chatId: 1, chatType: "private" }, attachments: [] },
@@ -757,15 +768,12 @@ describe("dispatchInteractiveWithFallback", () => {
 
   it("automatically falls back to the next CLI when exhausted", async () => {
     setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "codex");
-    codex.handleInteractiveTurn = async () => {
-      codex.handleCount++;
-      exhaustedChats.add("chat:1");
-    };
+    codex.mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
 
     await dispatchInteractiveTurnWithFallback({ surfaceIdentity: "telegram:interactive", chatKey: "chat:1", actorId: "1", messageId: "1", text: "hello", delivery: { chatId: 1, chatType: "private" }, attachments: [] }, deps());
 
-    expect(codex.handleCount).toBe(1);
-    expect(claude.handleCount).toBe(1);
+    expect(codex).toHaveBeenCalledTimes(1);
+    expect(claude).toHaveBeenCalledTimes(1);
     expect(getUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" } )).toBe("codex");
     expect(sentMessages).toContain("Switching to claude (codex at capacity)");
     expect(onCliSwitchedCalls).toContain("claude");
@@ -773,10 +781,7 @@ describe("dispatchInteractiveWithFallback", () => {
 
   it("auto-fallback keeps the explicit stored DB preference", async () => {
     setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "codex");
-    codex.handleInteractiveTurn = async () => {
-      codex.handleCount++;
-      exhaustedChats.add("chat:1");
-    };
+    codex.mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
 
     await dispatchInteractiveTurnWithFallback({ surfaceIdentity: "telegram:interactive", chatKey: "chat:1", actorId: "1", messageId: "1", text: "hello", delivery: { chatId: 1, chatType: "private" }, attachments: [] }, deps());
 
@@ -786,28 +791,25 @@ describe("dispatchInteractiveWithFallback", () => {
 
   it("second message after fallback starts from the preferred CLI again", async () => {
     setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "codex");
-    codex.handleInteractiveTurn = async () => {
-      codex.handleCount++;
-      exhaustedChats.add("chat:1");
-    };
+    codex.mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
 
     // First message: codex exhausted → falls back to claude
     await dispatchInteractiveTurnWithFallback({ surfaceIdentity: "telegram:interactive", chatKey: "chat:1", actorId: "1", messageId: "1", text: "hello", delivery: { chatId: 1, chatType: "private" }, attachments: [] }, deps());
-    expect(codex.handleCount).toBe(1);
-    expect(claude.handleCount).toBe(1);
+    expect(codex).toHaveBeenCalledTimes(1);
+    expect(claude).toHaveBeenCalledTimes(1);
 
     // The preference was not overwritten by the fallback, so codex is tried first.
-    codex.handleInteractiveTurn = async () => { codex.handleCount++; };
+    codex.mockResolvedValue({ text: "answer", sessionId: "codex-fresh", stopReason: "end_turn" });
 
     await dispatchInteractiveTurnWithFallback({ surfaceIdentity: "telegram:interactive", chatKey: "chat:1", actorId: "1", messageId: "2", text: "next", delivery: { chatId: 1, chatType: "private" }, attachments: [] }, deps());
-    expect(codex.handleCount).toBe(2);
-    expect(claude.handleCount).toBe(1);
+    expect(codex).toHaveBeenCalledTimes(2);
+    expect(claude).toHaveBeenCalledTimes(1);
   });
 
   it("wakes a capacity-held queue through the existing queue recovery boundary", async () => {
     const recover = vi.fn().mockResolvedValue(true);
     const result = await resumeCapacityHeldQueue(
-      { chatKey: "chat:1", provider: "claude" },
+      { surfaceIdentity: "telegram:interactive", chatKey: "chat:1", provider: "claude" },
       {
         fallbackChain,
         engines: {
@@ -820,18 +822,15 @@ describe("dispatchInteractiveWithFallback", () => {
     expect(recover).toHaveBeenCalledWith("chat:1");
   });
 
-  it("clears the target CLI's stale session and marks handoff required on fallback", async () => {
+  it("starts a fresh target session instead of resuming a stale binding on fallback", async () => {
     setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "codex");
-    db.setSession( { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "claude", "stale-claude-session-from-weeks-ago");
-    codex.handleInteractiveTurn = async () => {
-      codex.handleCount++;
-      exhaustedChats.add("chat:1");
-    };
+    persistProviderSession(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "claude", "stale-claude-session-from-weeks-ago");
+    codex.mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
 
     await dispatchInteractiveTurnWithFallback({ surfaceIdentity: "telegram:interactive", chatKey: "chat:1", actorId: "1", messageId: "1", text: "hello", delivery: { chatId: 1, chatType: "private" }, attachments: [] }, deps());
 
-    expect(db.getSession( { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "claude")).toBeNull();
-    expect(isHandoffRequired(db, "telegram:interactive", "chat:1", "claude")).toBe(true);
+    expect(claude.mock.calls[0][4]).toMatchObject({ sessionId: null });
+    expect(lookupProviderSession(db, { surfaceIdentity: "telegram:interactive", chatKey: "chat:1" }, "claude")).toBe("claude-fresh");
   });
 
 });
