@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { BTW_PENDING_OCCURRENCE_KEY, openDb, type BridgeDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
+import { withExecutionCapacity } from "../src/executionCapacity.js";
 import { acpEngineExec } from "./support/acpEngineExec.js";
 
 describe("global provider execution capacity", () => {
@@ -35,6 +36,30 @@ describe("global provider execution capacity", () => {
 
     expect(telegram.releaseExecutionCapacity(first!)).toBe(true);
     expect(discord.acquireExecutionCapacity(2, "discord:channel-2", "discord-lane-2")).not.toBeNull();
+  });
+
+  it("reuses only the exact Run's live host-slot claim without double admission", async () => {
+    const path = join(tmpdir(), `execution-capacity-reuse-${Date.now()}-${Math.random()}.sqlite`);
+    paths.push(path);
+    const db = openDb(path, { serviceId: "outward:interactive", runId: "owner-process" });
+    dbs.push(db);
+    const options = { maxConcurrentExecutions: 1, executionCapacityDb: db };
+    const onLost = vi.fn();
+    await withExecutionCapacity(options, "run-1", "lane-1", onLost, async (claim) => {
+      expect(claim).toBeDefined();
+      expect(db.executionCapacityCount()).toBe(1);
+      await withExecutionCapacity(options, "run-1", "lane-1", onLost, async () => {
+        expect(db.executionCapacityCount()).toBe(1);
+        expect(db.acquireExecutionCapacity(1, "other-run", "other-lane")).toBeNull();
+      }, claim);
+      expect(db.executionCapacityCount()).toBe(1);
+      const unrelated = vi.fn(async () => undefined);
+      await expect(withExecutionCapacity(options, "run-2", "lane-2", onLost, unrelated, claim))
+        .rejects.toThrow("execution capacity ownership lost");
+      expect(unrelated).not.toHaveBeenCalled();
+      expect(onLost).toHaveBeenCalledOnce();
+    });
+    expect(db.executionCapacityCount()).toBe(0);
   });
 
   it("recovers a crashed claimant's slot only after its lease expires and fences its late release", () => {

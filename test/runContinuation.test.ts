@@ -81,6 +81,39 @@ describe("outward ACP durable capacity continuations (#1114)", () => {
     db.close();
   });
 
+  it("retains an outward capacity wait when host admission refuses before a successor exists", async () => {
+    const { db } = setup();
+    try {
+      const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:host-wait" };
+      db.insertRun("host-wait-origin", identity, "codex");
+      db.updateRunFailed("host-wait-origin", "MODEL_CAPACITY_EXHAUSTED");
+      const wait = requestRunContinuation(db, {
+        originRunId: "host-wait-origin", surfaceIdentity: identity.surfaceIdentity,
+        chatKey: identity.chatKey, provider: "codex", reason: "capacity",
+        afterSeconds: 5, capacityWait: true,
+        outward: { sessionId: "host-workstream", prompt: "retained objective", attachmentCount: 0 },
+      }, 1_000);
+      await scanRunContinuations(db, identity.surfaceIdentity, async () => false, 6_000);
+      const pending = listRunContinuations(db, identity.surfaceIdentity)[0];
+      expect(pending).toMatchObject({ id: wait.id, state: "pending", outward: { prompt: "retained objective" } });
+      expect(pending.successorRunId).toBeUndefined();
+      const dispatch = vi.fn(async (claimed) => {
+        db.insertRun("host-wait-successor", identity, "codex");
+        expect(linkCapacityContinuationRun(db, claimed.id, claimed.claimToken!, "host-wait-successor")).toBe(true);
+        completeOriginRun(db, "host-wait-successor");
+        return true;
+      });
+      const due = Date.parse(pending.dueAt);
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, due - 1);
+      expect(dispatch).not.toHaveBeenCalled();
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, due + 1);
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toMatchObject({
+        id: wait.id, state: "completed", successorRunId: "host-wait-successor",
+      });
+    } finally { db.close(); }
+  });
+
   it("holds ambiguous outward ACP successors for inspection instead of replaying them", async () => {
     const { db } = setup();
     const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:conversation-2" };
