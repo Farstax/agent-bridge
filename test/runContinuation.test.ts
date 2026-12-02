@@ -385,6 +385,40 @@ describe("ordinary Run continuation", () => {
     reopened.close();
   });
 
+  it.each(["telegram:interactive", "discord:interactive", "slack:interactive"])("rotates an unadmitted ordinary wake without transferring authority to its stale dispatcher (%s)", (surfaceIdentity) => {
+    const { db } = setup();
+    try {
+      const now = Date.now() - 6000;
+      const identity = { surfaceIdentity, chatKey: "123" };
+      const wake = requestForActiveRun(db, {
+        ...identity, originRunId: "ordinary-origin", provider: "codex",
+        reason: "continue existing objective", afterSeconds: 5,
+        delivery: { chatId: "123", chatType: "private" },
+      }, now);
+      completeOriginRun(db, wake.originRunId);
+      const first = claimDueRunContinuation(db, wake.id, now + 5000, {
+        runId: "first-worker", claimToken: "first-token", leaseMs: 50,
+      })!;
+      expect(first).toMatchObject({ state: "claimed", claimToken: "first-token" });
+      const turn = surfaceIdentity.startsWith("discord")
+        ? buildDiscordRunContinuationTurn(first, "42")
+        : buildTelegramRunContinuationTurn(first, "42");
+      expect(turn).toMatchObject({ continuationClaimToken: "first-token" });
+      reconcileRunContinuations(db, surfaceIdentity, now + 5100);
+      const second = claimDueRunContinuation(db, wake.id, now + 5101, {
+        runId: "second-worker", claimToken: "second-token", leaseMs: 10000,
+      })!;
+      expect(second).toMatchObject({ state: "claimed", claimToken: "second-token", expiresAt: wake.expiresAt });
+      const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
+      db.insertRun("ordinary-successor", identity, "codex");
+      expect(linkRunContinuationRun(db, wake.id, "ordinary-successor", first.claimToken, "codex", lane)).toBe(false);
+      settleRunContinuation(db, wake.id, "failed", "stale dispatcher", Date.now(), first.claimToken);
+      expect(listRunContinuations(db, surfaceIdentity)[0]).toMatchObject({ state: "claimed", claimToken: "second-token" });
+      expect(linkRunContinuationRun(db, wake.id, "ordinary-successor", second.claimToken, "codex", lane)).toBe(true);
+      db.unlock(lane);
+    } finally { db.close(); }
+  });
+
   it("allows a capacity wait to resume after its failed provider attempt settles", () => {
     const { db } = setup();
     const continuation = requestForActiveRun(db, {
