@@ -17,6 +17,7 @@ import {
   scanRunContinuations,
   settleRunContinuation,
   requeueClaimedCapacityWait,
+  deferCapacityBeforeAdmission,
   claimCapacityWaitNotice,
   hasPendingCapacityWait,
   reconcileRunContinuations,
@@ -52,6 +53,34 @@ function completeOriginRun(db: ReturnType<typeof openDb>, runId: string): void {
 afterEach(() => {
   vi.restoreAllMocks();
   for (const path of paths.splice(0)) try { rmSync(path); } catch { /* already removed */ }
+});
+
+describe("shared pre-admission capacity deferral", () => {
+  it.each(["telegram:interactive", "acp:outward"])("retains the exact wait on local lane contention (%s)", (surfaceIdentity) => {
+    const { db } = setup();
+    try {
+      const identity = { surfaceIdentity, chatKey: "local-contention" };
+      db.insertRun("contended-origin", identity, "codex");
+      db.updateRunFailed("contended-origin", "MODEL_CAPACITY_EXHAUSTED");
+      const wait = requestRunContinuation(db, {
+        ...identity, originRunId: "contended-origin", provider: "codex", reason: "capacity",
+        afterSeconds: 5, capacityWait: true,
+        ...(surfaceIdentity === "acp:outward" ? {
+          outward: { sessionId: "workstream", prompt: "original", attachmentCount: 0 },
+        } : { delivery: { chatId: 1, chatType: "private" } }),
+      }, 1000);
+      const claimed = claimDueRunContinuation(db, wait.id, 6000)!;
+      expect(claimed).not.toBeNull();
+      const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      expect(deferCapacityBeforeAdmission(db, identity, wait.id, claimed.claimToken!, 6000)).toBe(true);
+      expect(deferCapacityBeforeAdmission(db, identity, wait.id, claimed.claimToken!, 6000)).toBe(false);
+      const retained = listRunContinuations(db, surfaceIdentity)[0];
+      expect(retained).toMatchObject({ state: "pending", expiresAt: wait.expiresAt });
+      expect(Date.parse(retained.dueAt)).toBe(11000);
+      db.unlock(lane);
+      expect(claimDueRunContinuation(db, wait.id, 11000)?.state).toBe("claimed");
+    } finally { db.close(); }
+  });
 });
 
 describe("outward ACP durable capacity continuations (#1114)", () => {

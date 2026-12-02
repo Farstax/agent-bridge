@@ -946,10 +946,15 @@ export function linkRunContinuationRun(db: BridgeDb, id: string, runId: string, 
   return db.runInTransaction(() => {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
     const current = row ? parse(row.value) : null;
-    if (!current || current.capacityWait) return false;
+    if (!current || current.capacityWait || current.state !== "claimed") return false;
+    const run = db.getRun(runId);
+    if (!run || run.surface_identity !== current.surfaceIdentity || run.chat_id !== current.chatKey ||
+        (current.successorRunId && current.successorRunId !== runId)) return false;
+    if (lane && (lane.surface !== current.surfaceIdentity || lane.chatKey !== current.chatKey || !db.ownsLock(lane))) return false;
+    if (current.claimToken && current.claimToken !== claimantToken) return false;
     if (current.outwardSessionId) {
       if (!lane || lane.surface !== current.surfaceIdentity || lane.chatKey !== current.chatKey || !db.ownsLock(lane)) return false;
-      const successor = db.getRun(runId);
+      const successor = run;
       if (authorisedProvider && authorisedProvider !== current.provider) {
         const preference = db.raw.prepare("SELECT interactive_cli_preference AS pref FROM bridge_state WHERE surface_identity = ? AND chat_id = ?")
           .get(current.surfaceIdentity, current.chatKey) as { pref: string | null } | undefined;
@@ -996,7 +1001,8 @@ export function ordinarySuccessorDisposition(db: BridgeDb, wake: RunContinuation
   const run = db.getRun(wake.successorRunId);
   if (!run || run.surface_identity !== wake.surfaceIdentity || run.chat_id !== wake.chatKey) return null;
   if (run.status === "done") {
-    return wake.outwardSessionId && !run.outcome_status
+    const origin = db.getRun(wake.originRunId);
+    return (wake.outwardSessionId || origin?.outcome_status === "continue") && !run.outcome_status
       ? { outcome: "failed", error: "successor objective outcome unresolved" }
       : { outcome: "completed" };
   }
@@ -1087,6 +1093,22 @@ export function requeueClaimedCapacityWait(
  * invocation is inspection-first (never a blind replay), even when prompt
  * submission is unknown. Keep ordinary wakes ordinary: preserve their
  * original native-session binding and let normal admission revalidate it. */
+export function deferCapacityBeforeAdmission(
+  db: BridgeDb, identity: { surfaceIdentity: string; chatKey: string },
+  id: string, claimantToken: string, nowMs = Date.now(),
+): boolean {
+  return db.runInImmediateTransaction(() => {
+    const current = parse(db.getSetting(key(id)) ?? "");
+    if (!current?.capacityWait || current.state !== "claimed" || !claimantToken
+        || current.claimToken !== claimantToken || current.surfaceIdentity !== identity.surfaceIdentity
+        || current.chatKey !== identity.chatKey || current.successorRunId) return false;
+    // The exact claim is the pre-admission authority. A competing lane cannot
+    // create this wake's successor once its claim has been rotated.
+    persistContinuationRetry(db, current, nowMs, HOST_CAPACITY_RETRY_SECONDS);
+    return true;
+  });
+}
+
 export function requeueContinuationAfterCapacity(
   db: BridgeDb,
   id: string,
@@ -1098,9 +1120,10 @@ export function requeueContinuationAfterCapacity(
   return db.runWithLockFence(lane, () => db.runInTransaction(() => {
     const current = parse(db.getSetting(key(id)) ?? "");
     if (!current || current.state !== "claimed" || !claimantToken || current.claimToken !== claimantToken
-        || current.surfaceIdentity !== lane.surface || current.chatKey !== lane.chatKey
-        || (!current.outward && !current.outwardSessionId)) return false;
-    if (retry.kind === "host") {
+        || current.surfaceIdentity !== lane.surface || current.chatKey !== lane.chatKey) return false;
+    if (retry.kind === "host" && current.capacityWait) {
+      return deferCapacityBeforeAdmission(db, current, id, claimantToken, nowMs);
+    } else if (retry.kind === "host") {
       if (current.successorRunId) return false;
     } else {
       if (current.successorRunId !== retry.runId) return false;

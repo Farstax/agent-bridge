@@ -40,7 +40,7 @@ import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutw
 import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, requestRunContinuation, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, requeueContinuationAfterCapacity, settleRunContinuation, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, requestRunContinuation, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, deferCapacityBeforeAdmission, requeueContinuationAfterCapacity, settleRunContinuation, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE, outwardServiceId, recoverOutwardLanes } from "./recovery.js";
@@ -847,6 +847,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         lane = null;
       }
       if (!lane) {
+        if (input.capacityResume && db.runInImmediateTransaction(() =>
+          !db.getSetting(stopFenceKey(conversationId)) &&
+          deferCapacityBeforeAdmission(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: conversationId },
+            input.capacityResume!.id, input.capacityResume!.claimToken))) {
+          throw new OutwardCapacityRetry();
+        }
         if (optedIn) return this.queueBehindActive(input, requestToken ?? undefined);
         throw new acp.RequestError(
           OUTWARD_ACP_BUSY_ERROR,

@@ -86,7 +86,7 @@ import {
   type FinalDeliveryPhase,
 } from "./executionLaneCoordinator.js";
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
-import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait } from "./runContinuation.js";
+import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinarySuccessorDisposition } from "./runContinuation.js";
 import { capacityRetryOpportunity, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
 export interface HookContext {
@@ -846,7 +846,7 @@ export class BridgeEngine {
     }, this.db.lockHeartbeatMs) : null;
     lockHeartbeat?.unref();
 
-    const { runId, eventContext, collect: collectEvent, finalize, finalizeRun } = this._createEventContext(chatId, chatKey, threadId, laneHandle);
+    const { runId, eventContext, collect: collectEvent, admitRun, finalize, finalizeRun } = this._createEventContext(chatId, chatKey, threadId, laneHandle);
     // #943: correlate admission receipts as soon as the Run row exists, which is
     // before the provider prompt is submitted, so a crash leaves a linked receipt.
     const receiptKeys = scheduledOccurrenceKeys.filter((key) => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX));
@@ -856,22 +856,8 @@ export class BridgeEngine {
     // The continuation chain depth (#1084) is read from this link, so it must
     // exist before the provider can request another continuation.
     const continuationKeys = scheduledOccurrenceKeys.filter((key) => key.startsWith(RUN_CONTINUATION_PREFIX));
-    let continuationsLinked = continuationKeys.length === 0;
     const collect = (event: BridgeEvent) => {
       collectEvent(event);
-      if (capacityContinuation && this.db.getRun(runId) &&
-          !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
-        throw new Error("capacity continuation claim lost before Run correlation");
-      }
-      if (!continuationsLinked && this.db.getRun(runId)) {
-        try {
-          // Retried on later events until it succeeds: a missed link would reset the chain depth.
-          for (const key of continuationKeys) linkRunContinuationRun(this.db, key.slice(RUN_CONTINUATION_PREFIX.length), runId);
-          continuationsLinked = true;
-        } catch (error) {
-          console.error(`[${this.kind}] continuation correlation failed at Run admission`, error);
-        }
-      }
       if (!routineOccurrencesCorrelated) {
         try {
           if (this.db.getRun(runId)) {
@@ -894,6 +880,23 @@ export class BridgeEngine {
         this.laneCoordinator.markAborted(executionLane);
         abortCliProcess(executionLane);
       });
+      if (continuationKeys.length || capacityContinuation) {
+        // Establish the successor before the first provider instruction can run.
+        // Admission and correlation either both commit or both roll back.
+        this._runWithFence(laneHandle, () => this.db.runInImmediateTransaction(() => {
+          admitRun();
+          for (const key of continuationKeys) {
+            const id = key.slice(RUN_CONTINUATION_PREFIX.length);
+            const wake = listRunContinuations(this.db, this.surfaceIdentity).find(item => item.id === id);
+            if (!wake || !linkRunContinuationRun(this.db, id, runId, wake.claimToken, undefined, laneHandle)) {
+              throw new Error("ordinary continuation correlation unavailable before Run admission");
+            }
+          }
+          if (capacityContinuation && !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
+            throw new Error("capacity continuation claim lost before Run admission");
+          }
+        }));
+      }
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
         executionCapacityClaim: lease.claim, executionMode, verificationOnly,
@@ -926,6 +929,11 @@ export class BridgeEngine {
         return "fenced";
       }
       if (error instanceof ProviderExecutionCapacityError && !lease) {
+        if (capacityContinuation && !requeueContinuationAfterCapacity(this.db, capacityContinuation.id,
+          capacityContinuation.claimToken, laneHandle, { kind: "host" })) {
+          outcome = "fenced";
+          return "fenced";
+        }
         // A claimed receipt remains the single durable owner. It is released
         // by the queue drainer after this deferred outcome, then recovered by
         // the existing lease-based queue recovery path.
@@ -1307,11 +1315,10 @@ export class BridgeEngine {
     for (const key of keys) {
       const continuationId = key.slice(RUN_CONTINUATION_PREFIX.length);
       if (!continuationId) continue;
-      linkRunContinuationRun(this.db, continuationId, runId);
-      const status = this.db.getRun(runId)?.status;
-      if (status === "done") settleRunContinuation(this.db, continuationId, "completed");
-      else if (status === "failed") settleRunContinuation(this.db, continuationId, "failed", this.db.getRun(runId)?.error ?? "run failed");
-      else if (status === "cancelled") settleRunContinuation(this.db, continuationId, "cancelled", this.db.getRun(runId)?.error ?? "run cancelled");
+      const wake = listRunContinuations(this.db, this.surfaceIdentity).find(item => item.id === continuationId);
+      if (!wake || wake.successorRunId !== runId) continue;
+      const disposition = ordinarySuccessorDisposition(this.db, wake);
+      if (disposition) settleRunContinuation(this.db, continuationId, disposition.outcome, disposition.error, Date.now(), wake.claimToken);
     }
   }
 
@@ -1340,6 +1347,7 @@ export class BridgeEngine {
     runId: string;
     eventContext: CliOptions["eventContext"];
     collect: (e: BridgeEvent) => void;
+    admitRun: () => void;
     finalize: () => void;
     finalizeRun: (fallback?: { status: "failed" | "cancelled"; reason: string }, suppressCompletion?: boolean) => void;
     events: BridgeEvent[];
@@ -1368,7 +1376,8 @@ export class BridgeEngine {
     const finalize = () => store.finalize();
     const finalizeRun = (fallback?: { status: "failed" | "cancelled"; reason: string }, suppressCompletion = false) =>
       store.finalizeRun(runId, fallback, suppressCompletion);
-    return { runId, eventContext, collect, finalize, finalizeRun, events };
+    const admitRun = () => store.admitRun(runId, chatKey, this._executionKind());
+    return { runId, eventContext, collect, admitRun, finalize, finalizeRun, events };
   }
 
   private _discardPendingMessages(chatKey: string): void {

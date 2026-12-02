@@ -187,7 +187,7 @@ export class EventStore {
         if (!updated) throw new Error("running Run provider attribution update rejected");
       }
       // Each spawned provider process stays attributable to this Run.
-      if (e.process) {
+      if (e.process || this.seq === 0) {
         const nextSeq = this.seq + 1;
         this.db.insertEvent(e.runId, nextSeq, e.type, e.timestamp, e);
         this.seq = nextSeq;
