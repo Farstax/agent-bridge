@@ -11,9 +11,10 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { abortCliProcessAndWait, toUserMessage } from "../cli.js";
+import { abortCliProcess, abortCliProcessAndWait, toUserMessage } from "../cli.js";
 import { loadBotsConfig, resolveExecutionCapacityConfig, resolveExecutionMode } from "../config.js";
-import { openExecutionCapacityCoordinator } from "../executionCapacity.js";
+import { openExecutionCapacityCoordinator, ProviderExecutionCapacityError, withExecutionCapacity } from "../executionCapacity.js";
+import type { ExecutionCapacityClaim } from "../repositories/executionCapacityRepository.js";
 import type { BridgeDb, DiscardedPendingMessage } from "../db.js";
 import type { ExecutionLaneHandle } from "../db.js";
 import { BridgeEngine, MAX_QUEUE_DEPTH, type PendingMessage, type SurfaceNeutralTurnInput } from "../engine.js";
@@ -188,6 +189,9 @@ export interface BridgeOutwardAcpPromptExecutorOptions {
   runId?: () => string;
   /** Enabled only with an independently supervised workspace continuation owner. */
   enableDeferredCapacity?: boolean;
+  /** Same Core coordinator/config used by every provider execution. */
+  maxConcurrentExecutions?: number;
+  executionCapacityDb?: BridgeDb;
   /** Resolves a queued message's Workstream when a supervised owner drains the durable queue. */
   lookupSession?: (sessionId: string) => OutwardAcpSessionRecord | null;
   /** Bridge Core owns queue retirement; ACP supplies only its fence and receipt updates. */
@@ -904,10 +908,55 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return this.options.db.listRunningRuns(OUTWARD_ACP_SURFACE).some((run) => run.chat_id === conversationId);
   }
 
-  /** Execute one prompt under an already-acquired lane; always releases the lane. */
+  /** Translate Core's pre-admission result into the existing ACP receipt.
+   *  No Run, transcript or occurrence link exists until a host slot is owned. */
   private async runOnLane(
     input: OutwardAcpPromptExecutionInput,
     lane: ExecutionLaneHandle,
+    queued?: QueuedExecution,
+    reservationToken?: string,
+  ): Promise<acp.PromptResponse> {
+    const { db } = this.options;
+    const runId = input.runId ?? this.options.runId?.() ?? randomUUID();
+    let admitted = false;
+    try {
+      return await withExecutionCapacity(this.options, runId, lane.acquisitionId, () => {
+        const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
+        const key = executionLane(input.session.conversationId);
+        coordinator.markAborted(key);
+        abortCliProcess(key);
+      }, (claim) => {
+        admitted = true;
+        return this.runAdmittedOnLane(input, lane, runId, claim, queued, reservationToken);
+      });
+    } catch (error) {
+      // Only a proven rejection before Run admission is safe to retain/retry.
+      if (admitted || !(error instanceof ProviderExecutionCapacityError)) throw error;
+      if (queued) {
+        // Core owns release of this exact claim and subsequent ordered drain.
+        // No new receipt, Run, provider retry or continuation is created.
+        queued.coreOutcome = "deferred";
+        throw error;
+      }
+      if (input.capacityResume) throw new OutwardCapacityRetry();
+      if (input.busyMessages === true) {
+        // Host congestion never interrupts or steers an unrelated Workstream.
+        return await this.queueBehindActive(input, reservationToken, true);
+      }
+      // Legacy ACP v1 is not authorised for unattended queueing.
+      throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP execution capacity is occupied",
+        { sessionId: input.session.sessionId, reason: "execution_capacity" });
+    } finally {
+      if (!admitted && !queued && db.ownsLock(lane)) db.unlock(lane);
+    }
+  }
+
+  /** Execute the admitted Run; the existing lane/receipt fences own settlement. */
+  private async runAdmittedOnLane(
+    input: OutwardAcpPromptExecutionInput,
+    lane: ExecutionLaneHandle,
+    runId: string,
+    executionCapacityClaim?: ExecutionCapacityClaim,
     queued?: QueuedExecution,
     reservationToken?: string,
   ): Promise<acp.PromptResponse> {
@@ -931,7 +980,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let continuationObjective: string | undefined;
     const ordinaryWorkstreamId = input.ordinaryResume || (input.ordinaryContinuations && this.supportsOrdinaryContinuations)
       ? input.session.sessionId : undefined;
-    const runId = input.runId ?? this.options.runId?.() ?? randomUUID();
     let eventStore: EventStore | null = null;
     let active: ActiveOutwardExecution | null = null;
     let signalAbort: (() => void) | null = null;
@@ -1179,6 +1227,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         runId,
         eventContext,
         collect,
+        executionCapacityClaim,
         ...(ordinaryWorkstreamId ? { ordinaryWorkstreamId } : {}),
         contextWorkstreamId: input.session.sessionId,
         ...(input.ordinaryResume?.providerSessionId && continuationObjective === undefined ? { requireBoundProviderSession: true } : {}),
@@ -1300,8 +1349,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         console.warn("[acp:outward] could not reclaim failed Desk artifacts");
       });
       if (error instanceof QueuedMessageStopped) return { stopReason: "cancelled" };
-      if (!eventStore && input.ordinaryResume && queued &&
-          !(error instanceof Error && error.name === "ProviderExecutionCapacityError")) {
+      if (!eventStore && input.ordinaryResume && queued) {
         queued.admissionRefused = error instanceof Error ? error.message : String(error);
       }
       if (!eventStore && input.ordinaryResume && db.ownsLock(lane)) {
@@ -1357,16 +1405,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (!queued && idempotencyKey && input.requestId && !db.getRun(runId)) {
         const accepted = this.replayRequest(input.session, input.requestId);
         if (accepted) return accepted;
-      }
-      if (error instanceof Error && error.name === "ProviderExecutionCapacityError") {
-        // Host-wide execution slots are shared by every provider. Do not wrap
-        // this as a generic execution failure and do not enter deferred wait
-        // or provider fallback — switching CLIs cannot create a slot.
-        throw new acp.RequestError(
-          OUTWARD_ACP_BUSY_ERROR,
-          "outward ACP execution capacity is occupied",
-          { sessionId: input.session.sessionId, runId, reason: "execution_capacity" },
-        );
       }
       if (error instanceof Error && error.name === "WorkspaceLockBusyError") {
         // Another Run owns this Git worktree. Report the real condition; do not
@@ -1697,12 +1735,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
    * admission primitive. Acceptance is not completion: the receipt names the
    * queue row, and execution is observable through Workstream status.
    */
-  private async queueBehindActive(input: OutwardAcpPromptExecutionInput, reservationToken?: string): Promise<acp.PromptResponse> {
+  private async queueBehindActive(input: OutwardAcpPromptExecutionInput, reservationToken?: string, hostCapacityWait = false): Promise<acp.PromptResponse> {
     const { db } = this.options;
     const { session } = input;
     // A supervised continuation must never interrupt or steer an unrelated
     // in-flight user Run, regardless of the user-selected busy-message mode.
-    const mode = input.ordinaryResume ? "queue" : this.busyMode(session);
+    const mode = input.ordinaryResume || hostCapacityWait ? "queue" : this.busyMode(session);
     const key = input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}`
       : input.requestId ? requestKey(session, input.requestId) : `acp-queue:${randomUUID()}`;
     const settled = db.getSetting(queueReceiptKey(key));
@@ -2293,6 +2331,8 @@ export function createProductionOutwardAcpPromptExecutor(
     getAvailableProviders: () => getCachedAvailableCliKinds({ env }) as ReadonlySet<BotKind>,
     isProviderAvailable: (provider) => getCachedAvailableCliKinds({ env }).has(provider as CliKind),
     enableDeferredCapacity: env.BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED === "1",
+    maxConcurrentExecutions: capacity.maxConcurrentExecutions,
+    executionCapacityDb: executionCapacityDb ?? undefined,
     lookupSession,
     discardPendingMessages: (session, beforeDiscard, afterDiscard) =>
       buildEngine(session, providerChain[0]).discardPendingMessages(session.conversationId, beforeDiscard, afterDiscard),

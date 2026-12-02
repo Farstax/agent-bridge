@@ -741,16 +741,17 @@ describe("outward ACP prompt execution", () => {
         cwd: root,
       });
       let attempts = 0;
+      const held = db.acquireExecutionCapacity(1, "other-work", "other-lane")!;
+      expect(held).not.toBeNull();
       const executor = new BridgeOutwardAcpPromptExecutor({
         db,
         providerChain: ["codex", "claude"] as const,
+        maxConcurrentExecutions: 1, executionCapacityDb: db,
         runId: () => "run-host-capacity",
         createEngine: () => ({
           executeSurfaceNeutralTurn: async () => {
             attempts += 1;
-            const error = new Error("all provider execution slots are occupied");
-            error.name = "ProviderExecutionCapacityError";
-            throw error;
+            throw new Error("provider must not execute before host admission");
           },
         }),
       });
@@ -762,15 +763,13 @@ describe("outward ACP prompt execution", () => {
       })).rejects.toMatchObject({
         code: -32002,
         message: "outward ACP execution capacity is occupied",
-        data: expect.objectContaining({ reason: "execution_capacity", runId: "run-host-capacity" }),
+        data: expect.objectContaining({ reason: "execution_capacity" }),
       });
-      expect(attempts).toBe(1);
-      expect(db.getRun("run-host-capacity")).toMatchObject({ status: "failed" });
-      // A reconnect/history read must retain a truthful failure even when
-      // the ACP request itself ended in an error instead of an assistant chunk.
-      const history = db.getRecentConvTurns("acp:host-capacity", 5, undefined, OUTWARD_ACP_SURFACE);
-      expect(history.filter((turn) => turn.role === "assistant")).toHaveLength(1);
-      expect(history.find((turn) => turn.role === "assistant")?.text).toContain("could not finish");
+      expect(attempts).toBe(0);
+      expect(db.getRun("run-host-capacity")).toBeFalsy();
+      expect(db.pendingMsgCount(OUTWARD_ACP_SURFACE, session.conversationId)).toBe(0);
+      expect(db.getRecentConvTurns(session.conversationId, 5, undefined, OUTWARD_ACP_SURFACE)).toEqual([]);
+      expect(db.releaseExecutionCapacity(held)).toBe(true);
 
     } finally {
       db.close();

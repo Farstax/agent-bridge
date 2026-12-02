@@ -1,7 +1,10 @@
 /**
- * PURPOSE: Reusable BridgeEngine — polling loop, concurrency locking, message queuing,
- *   and CLI execution dispatcher. Extracted from BridgeBot (index.ts) so both the agent
- *   bots and the health bot can share one robust implementation.
+ * PURPOSE: Reusable BridgeEngine — durable admission, execution, coordination and recovery.
+ * ARCHITECTURE (#1169): one Core execution policy for messaging, outward ACP,
+ *   routines and continuations. Adapters translate and deliver; they must not
+ *   implement independent admission, queue, capacity, fallback, cancellation
+ *   or Run-settlement policies. Distinct transport authority is not a second
+ *   lifecycle owner.
  * INPUTS: Engine options (kind, botConfig, allowedUserIds, hooks), BridgeDb, TelegramClient.
  * OUTPUTS: Telegram replies, CLI dispatches, session/lock state updates.
  * NEIGHBORS: src/index.ts, src/index-health.ts, src/cli.ts, src/db.ts, src/telegram.ts
@@ -67,6 +70,7 @@ import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
 import { BTW_PENDING_OCCURRENCE_KEY, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
+import { ProviderExecutionCapacityError, withExecutionCapacity } from "./executionCapacity.js";
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
 import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
@@ -190,6 +194,8 @@ export interface SurfaceNeutralTurnInput {
   onInterimCommentary?: (text: string | null, messageKey?: string) => void;
   /** Outward ACP owns generated files; never send them through a messaging client. */
   onOutputArtifacts?: (outDir: string) => Promise<{ retained: number; discarded: number }>;
+  /** Internal Core admission claim, never client input; reused by every attempt of this Run. */
+  executionCapacityClaim?: ExecutionCapacityClaim;
   /** Per-Run provider recovery evidence for durable capacity decisions. */
   onProviderRecoveryDecision?: (reason: ProviderFallbackReason | null, exhausted: boolean, transition?: { fromProvider: BotKind; toProvider: BotKind }) => void;
   /** Trusted, request-authorised Desk Workstream for ordinary outcomes/continuations. */
@@ -207,12 +213,6 @@ export interface SurfaceNeutralTurnInput {
 export const MAX_QUEUE_DEPTH = 5;
 const EXECUTION_CAPACITY_NOTICE = "All agents are currently busy. I've queued your request and will start automatically when capacity is available.";
 
-class ProviderExecutionCapacityError extends Error {
-  constructor() {
-    super("all provider execution slots are occupied");
-    this.name = "ProviderExecutionCapacityError";
-  }
-}
 const ENGINE_CONTEXT_MAX_CHARS = parseInt(process.env.BRIDGE_CONTEXT_MAX_CHARS ?? "") || DEFAULT_CONTEXT_MAX_CHARS;
 const MANAGED_BOT_KINDS = new Set<string>(["codex", "antigravity", "claude", "grok", "cursor"]);
 function isManagedBotKind(kind: string): kind is BotKind {
@@ -2175,6 +2175,7 @@ export class BridgeEngine {
           onOutputArtifacts: input.onOutputArtifacts,
           ordinaryWorkstreamId: input.ordinaryWorkstreamId,
           contextWorkstreamId: input.contextWorkstreamId,
+          executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true },
         () => {},
         input.attachments ?? [],
@@ -2236,29 +2237,11 @@ export class BridgeEngine {
     return { stdout, parsed: null };
   }
 
-  private async _withExecutionCapacity<T>(executionId: string, acquisitionId: string, onLost: () => void, operation: () => Promise<T>): Promise<T> {
-    const limit = this.opts.maxConcurrentExecutions ?? 0;
-    if (limit === 0) return operation();
-    const coordinator = this.opts.executionCapacityDb!;
-    const claim = coordinator.acquireExecutionCapacity(limit, executionId, acquisitionId);
-    if (!claim) throw new ProviderExecutionCapacityError();
-    const heartbeat = setInterval(() => {
-      try {
-        if (!coordinator.heartbeatExecutionCapacity(claim)) {
-          console.error(`[${this.kind}] execution-capacity claim lost execution=${executionId}`);
-          onLost();
-        }
-      } catch (error) {
-        console.error(`[${this.kind}] execution-capacity heartbeat failed execution=${executionId}`, error);
-      }
-    }, coordinator.lockHeartbeatMs);
-    heartbeat.unref();
-    try {
-      return await operation();
-    } finally {
-      clearInterval(heartbeat);
-      coordinator.releaseExecutionCapacity(claim);
-    }
+  private async _withExecutionCapacity<T>(
+    executionId: string, acquisitionId: string, onLost: () => void, operation: () => Promise<T>,
+    heldClaim?: ExecutionCapacityClaim,
+  ): Promise<T> {
+    return withExecutionCapacity(this.opts, executionId, acquisitionId, onLost, operation, heldClaim);
   }
 
   private async _notifyExecutionCapacityOnce(pendingId: number, chatId: number | string, threadId?: number | string): Promise<void> {
@@ -2415,7 +2398,7 @@ export class BridgeEngine {
             preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
           },
           { conversationId: chatKey, runId: runId ?? randomUUID() },
-        )).catch((error: unknown) => {
+        ), body.executionCapacityClaim).catch((error: unknown) => {
           const recovered = recordedOutcomeWithoutAnswer(error);
           if (!recovered) throw error;
           return { stdout: "", parsed: recovered };
@@ -2549,6 +2532,7 @@ export class BridgeEngine {
               },
               { conversationId: chatKey, runId: runId! },
             ),
+            body.executionCapacityClaim,
           );
         } catch (error) {
           if (error instanceof LostExecutionLeaseError) throw error;

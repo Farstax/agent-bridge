@@ -1159,7 +1159,13 @@ export async function scanRunContinuations(
         // pre-submission capacity rejection requests a safe bounded retry.
         // All other failures require authoritative terminal evidence.
         if (current.outward && outcome === false) {
-          requeueProvenOutwardCapacityRejection(db, claimed.id, claimed.claimToken!, nowMs);
+          if (current.successorRunId) {
+            requeueProvenOutwardCapacityRejection(db, claimed.id, claimed.claimToken!, nowMs);
+          } else {
+            // Host-slot refusal occurs before the successor Run exists.
+            // The existing claim/expiry/lock guards own this safe retry.
+            requeueClaimedCapacityWait(db, claimed.id, nowMs, claimed.claimToken);
+          }
           continue;
         }
         const failure = capacitySuccessorFailure(db, current);

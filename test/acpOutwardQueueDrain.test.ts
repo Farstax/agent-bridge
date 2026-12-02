@@ -21,7 +21,7 @@ import { QUEUED_ATTACHMENT_MARKER, retainOutwardAcpAttachmentsForWait, stageOutw
 
 // Issue #1130: durable queue drained by a supervised owner, and augment steering.
 
-function fixture(stopWaitMs?: number) {
+function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "outward-queue-drain-")));
   const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
   const sessions = new OutwardAcpSessionRepository(db.raw);
@@ -33,11 +33,16 @@ function fixture(stopWaitMs?: number) {
   executor = new BridgeOutwardAcpPromptExecutor({
     db,
     providerChain: ["codex"] as const,
+    maxConcurrentExecutions, executionCapacityDb: db,
     ...(stopWaitMs === undefined ? {} : { remoteStopWaitMs: stopWaitMs }),
     lookupSession: (id) => sessions.get(id),
     discardPendingMessages: (owner, before, after) => core.discardPendingMessages(owner.conversationId, before, after),
     createEngine: () => ({
       executeSurfaceNeutralTurn: async (input) => {
+        if (maxConcurrentExecutions > 0) {
+          expect(input.executionCapacityClaim).toMatchObject({ executionId: input.runId, acquisitionId: input.laneHandle.acquisitionId });
+          expect(db.executionCapacityCount()).toBeLessThanOrEqual(maxConcurrentExecutions);
+        }
         ran.push(input.prompt);
         input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, command: "fake", cwd: root, model: null }));
         await gate;
@@ -100,6 +105,72 @@ describe("outward ACP durable queue ownership", () => {
       expect(evidence).toMatchObject({ status: "completed", runId: expect.any(String) });
       expect(f.db.getRun(evidence!.runId!)?.chat_id).toBe(f.session.conversationId);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+    } finally { f.cleanup(); }
+  });
+
+  it("retains a due routine on a free lane until a host execution slot is released", async () => {
+    const f = fixture(undefined, 2);
+    try {
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = createScheduledRoutine(f.db, {
+        id: "host-capacity-routine", name: "Morning check", instruction: "Check the build.", kind: "companion",
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "once", localDateTime: "2026-08-30T08:00" },
+        enabled: true, createdAt: "2026-08-30T00:00:00.000Z",
+        delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      });
+      const first = f.db.acquireExecutionCapacity(2, "other-work-1", "lane-1")!;
+      const second = f.db.acquireExecutionCapacity(2, "other-work-2", "lane-2")!;
+      expect(first).not.toBeNull();
+      expect(second).not.toBeNull();
+      const scan = () => scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE,
+        async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
+      const key = scheduledOccurrenceKey(routine.id, due);
+      await scan();
+      for (let i = 0; i < 2; i++) {
+        await f.executor.drainAllQueued();
+        await scan();
+        expect(f.ran).toEqual([]);
+        expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+        expect(parseScheduledOccurrenceEvidence(f.db.getSetting(key))).toMatchObject({ runId: null });
+        expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)).toEqual([]);
+      }
+      expect(f.db.releaseExecutionCapacity(first)).toBe(true);
+      await f.executor.drainAllQueued();
+      await scan();
+      await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(1);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(parseScheduledOccurrenceEvidence(f.db.getSetting(key))).toMatchObject({ status: "completed", runId: expect.any(String) });
+      const history = f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE);
+      expect(history.filter((turn) => turn.role === "user")).toHaveLength(1);
+      expect(history.filter((turn) => turn.role === "assistant")).toHaveLength(1);
+      expect(f.db.executionCapacityCount()).toBe(1);
+      expect(f.db.releaseExecutionCapacity(second)).toBe(true);
+    } finally { f.cleanup(); }
+  });
+
+  it("durably queues an opted-in direct request on host congestion without duplicate history", async () => {
+    const f = fixture(undefined, 1);
+    try {
+      const held = f.db.acquireExecutionCapacity(1, "other-work", "other-lane")!;
+      expect(held).not.toBeNull();
+      const input = base(f.session, "Check the build.", { busyMessages: true, requestId: "host-wait" });
+      const response = await f.executor.execute(input);
+      expect(response._meta).toMatchObject({ "agent-bridge": { outcome: "queued" } });
+      await f.executor.execute(input);
+      await f.executor.drainAllQueued();
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)).toEqual([]);
+      expect(f.db.releaseExecutionCapacity(held)).toBe(true);
+      await f.executor.drainAllQueued();
+      await f.executor.drainAllQueued();
+      expect(f.ran).toEqual(["Check the build."]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE).filter((turn) => turn.role === "user")).toHaveLength(1);
+      expect(f.db.executionCapacityCount()).toBe(0);
     } finally { f.cleanup(); }
   });
 

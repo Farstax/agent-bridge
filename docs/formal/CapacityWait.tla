@@ -7,6 +7,9 @@ Init == /\ state = "pending" /\ receipt = "queued" /\ successor = "none"
         /\ retryProof = FALSE /\ stopped = FALSE
 Claim == /\ state = "pending" /\ ~stopped /\ state' = "claimed"
          /\ UNCHANGED <<receipt, successor, retryProof, stopped>>
+DeferBeforeAdmission == /\ state = "claimed" /\ successor = "none" /\ receipt = "queued" /\ ~stopped
+                        /\ state' = "pending"
+                        /\ UNCHANGED <<receipt, successor, retryProof, stopped>>
 Admit == /\ state = "claimed" /\ successor = "none" /\ receipt = "queued" /\ ~stopped
          /\ successor' = "running" /\ receipt' = "claimed"
          /\ UNCHANGED <<state, retryProof, stopped>>
@@ -25,7 +28,7 @@ Retry == /\ state = "claimed" /\ successor = "capacityRejected" /\ retryProof /\
 Stop == /\ state \in {"pending", "claimed"} /\ ~stopped /\ state' = "cancelled" /\ stopped' = TRUE
         /\ UNCHANGED <<receipt, successor, retryProof>>
 Expire == /\ state = "pending" /\ state' = "expired" /\ UNCHANGED <<receipt, successor, retryProof, stopped>>
-Next == Claim \/ Admit \/ (\E s \in {"done", "failed", "capacityRejected"}: Finish(s)) \/ ReceiptLost \/ Complete \/ Fail \/ Retry \/ Stop \/ Expire
+Next == Claim \/ DeferBeforeAdmission \/ Admit \/ (\E s \in {"done", "failed", "capacityRejected"}: Finish(s)) \/ ReceiptLost \/ Complete \/ Fail \/ Retry \/ Stop \/ Expire
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ state \in {"pending", "claimed", "completed", "failed", "cancelled", "expired"}
           /\ receipt \in {"queued", "claimed", "missing"}
