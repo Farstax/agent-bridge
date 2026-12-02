@@ -6,7 +6,7 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { openProductionDb, type BridgeDb } from "../db.js";
-import { RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, type RunContinuation } from "../runContinuation.js";
+import { RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, ordinarySuccessorDisposition, capacityCompletionProven, type RunContinuation } from "../runContinuation.js";
 import { lookupProviderSession } from "../providers/sessionRuntime.js";
 import { ScheduledRoutineRunner } from "../scheduledRoutines.js";
 import { outwardServiceId, recoverOutwardLanes } from "./recovery.js";
@@ -114,11 +114,10 @@ export async function resumeOutwardOrdinaryContinuation(
       ["queued", "running"].includes(String((responseMeta as { outcome?: unknown }).outcome))) return "queued";
   // ACP end_turn alone cannot prove durable Run/outcome settlement.
   const current = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wake.id);
-  const successor = current?.successorRunId ? db.getRun(current.successorRunId) : null;
   if (result.stopReason !== "end_turn" || !current || current.claimToken !== wake.claimToken ||
-      current.state !== "claimed" || !successor || successor.status !== "done" ||
-      successor.surface_identity !== OUTWARD_ACP_SURFACE || successor.chat_id !== wake.chatKey ||
-      !successor.outcome_status) {
+      current.state !== "claimed" || current.chatKey !== wake.chatKey ||
+      current.outwardSessionId !== wake.outwardSessionId ||
+      ordinarySuccessorDisposition(db, current)?.outcome !== "completed") {
     throw new Error("outward ordinary continuation successor was not durably settled");
   }
   return true;
@@ -127,11 +126,9 @@ export async function resumeOutwardOrdinaryContinuation(
 /** Read-only, claim-fenced evidence required before retiring retained inputs. */
 export function outwardCapacityCompletionProven(db: BridgeDb, wait: RunContinuation): boolean {
   const current = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wait.id);
-  const successor = current?.successorRunId ? db.getRun(current.successorRunId) : null;
-  return Boolean(current && current.state === "claimed" &&
-    current.claimToken === wait.claimToken && successor &&
-    successor.status === "done" && successor.chat_id === wait.chatKey &&
-    successor.surface_identity === OUTWARD_ACP_SURFACE);
+  return Boolean(current && current.state === "claimed" && current.capacityWait && current.outward &&
+    current.claimToken === wait.claimToken && current.chatKey === wait.chatKey &&
+    current.outward.sessionId === wait.outward?.sessionId && capacityCompletionProven(db, current));
 }
 
 /**

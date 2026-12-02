@@ -413,7 +413,7 @@ function capacitySuccessorFailure(db: BridgeDb, wait: RunContinuation): "failed"
 }
 
 /** A receipt disappearing is ambiguous unless its correlated successor actually completed. */
-function capacityCompletionProven(db: BridgeDb, wait: RunContinuation): boolean {
+export function capacityCompletionProven(db: BridgeDb, wait: RunContinuation): boolean {
   if (!wait.successorRunId || (!wait.outward && !wait.retainedPendingMessageIds?.length)) return false;
   const run = db.getRun(wait.successorRunId);
   return run?.status === "done" && run.surface_identity === wait.surfaceIdentity && run.chat_id === wait.chatKey
@@ -879,10 +879,14 @@ export function cancelPendingRunContinuationsForChat(
   chatKey: string,
   reason: string,
   nowMs = Date.now(),
+  /** A transport can restrict cancellation to its authenticated ordinary Workstream.
+   * Detached capacity waits retain their own containment/attachment boundary. */
+  ordinaryWorkstreamId?: string,
 ): number {
   return db.runInTransaction(() => {
     const continuations = listRunContinuations(db, surfaceIdentity).filter(
-      (c) => c.chatKey === chatKey && (c.state === "pending" || c.state === "claimed"),
+      (c) => c.chatKey === chatKey && (c.state === "pending" || c.state === "claimed") &&
+        (ordinaryWorkstreamId === undefined || (!c.capacityWait && c.outwardSessionId === ordinaryWorkstreamId)),
     );
     let count = 0;
     for (const c of continuations) {
@@ -972,6 +976,24 @@ export function linkCapacityContinuationRun(db: BridgeDb, id: string, claimToken
 }
 
 /** Reconcile only ordinary handoffs. Capacity waits retain their original receipt. */
+/** One durable successor-disposition rule, for live settlement and restart.
+ * ACP requires an objective outcome as well as the technical Run completion. */
+export function ordinarySuccessorDisposition(db: BridgeDb, wake: RunContinuation):
+  { outcome: "completed" | "failed" | "cancelled"; error?: string } | null {
+  if (wake.capacityWait || !wake.successorRunId) return null;
+  const run = db.getRun(wake.successorRunId);
+  if (!run || run.surface_identity !== wake.surfaceIdentity || run.chat_id !== wake.chatKey) return null;
+  if (run.status === "done") {
+    return wake.outwardSessionId && !run.outcome_status
+      ? { outcome: "failed", error: "successor objective outcome unresolved" }
+      : { outcome: "completed" };
+  }
+  if (run.status === "failed" || run.status === "cancelled") {
+    return { outcome: run.status, error: run.error ?? `run ${run.status}` };
+  }
+  return null;
+}
+
 export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string, nowMs = Date.now()): void {
   for (const continuation of listRunContinuations(db, surfaceIdentity)) {
     if (continuation.capacityWait || continuation.state !== "claimed") continue;
@@ -983,16 +1005,9 @@ export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string,
     if (continuation.successorRunId) {
       const run = db.getRun(continuation.successorRunId);
       if (run) {
-        if (run.status === "done") {
-          if (continuation.outwardSessionId && !run.outcome_status) {
-            // ACP end_turn proves only the technical exchange ended. A
-            // missing objective disposition must never be reported as done.
-            settleRunContinuation(db, continuation.id, "failed", "successor objective outcome unresolved", nowMs, continuation.claimToken);
-          } else settleRunContinuation(db, continuation.id, "completed", undefined, nowMs, continuation.claimToken);
-        }
-        else if (run.status === "failed" || run.status === "cancelled") {
-          settleRunContinuation(db, continuation.id, run.status === "cancelled" ? "cancelled" : "failed", run.error ?? `run ${run.status}`, nowMs, continuation.claimToken);
-        }
+        const disposition = ordinarySuccessorDisposition(db, continuation);
+        if (disposition) settleRunContinuation(db, continuation.id, disposition.outcome, disposition.error,
+          nowMs, continuation.claimToken);
         continue;
       }
     }

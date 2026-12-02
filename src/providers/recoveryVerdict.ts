@@ -118,6 +118,8 @@ export function decideProviderRecovery(
     capacityExhausted,
     authRequired,
     transportReason,
-    freshSessionRetry: classification.kind === "transient",
+    // A fresh inspection-first attempt is for evidenced transport failures,
+    // not quota/auth failures, unavailability or a stalled provider.
+    freshSessionRetry: reason === "provider_transport_failure",
   };
 }

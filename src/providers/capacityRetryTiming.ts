@@ -23,6 +23,26 @@ export interface CapacityRetryOpportunity {
 
 export const BOUNDED_UNKNOWN_RETRY_SECONDS = 300;
 
+/** Validate the actual provider quota evidence once, for either transport. */
+export function capacityRetryOpportunity(error: unknown): CapacityRetryOpportunity {
+  const providerError = error instanceof Error && error.name === "RunOutcomeReconciliationError" && error.cause instanceof Error
+    ? error.cause : error;
+  const retryAfterSeconds = capacityRetryAfterSeconds(providerError);
+  return retryAfterSeconds === null ? { hasUnknownCapacityTiming: true } : { retryAfterSeconds };
+}
+
+/** A single durable provider-capacity policy; transport supplies its retained input. */
+export function providerCapacityWaitPolicy(opportunity: CapacityRetryOpportunity, mixedAuthAndCapacity: boolean):
+  { afterSeconds: number; reason: string; capacityWait: true } {
+  return {
+    afterSeconds: opportunity.retryAfterSeconds ?? BOUNDED_UNKNOWN_RETRY_SECONDS,
+    reason: mixedAuthAndCapacity
+      ? "configured providers are temporarily at capacity or require authentication"
+      : "all permitted providers are temporarily at capacity",
+    capacityWait: true,
+  };
+}
+
 export function combineCapacityRetryOpportunities(
   previous?: CapacityRetryOpportunity,
   current?: CapacityRetryOpportunity,

@@ -14,6 +14,7 @@ import { isAbsolute } from "node:path";
 import { abortCliProcess, abortCliProcessAndWait, toUserMessage } from "../cli.js";
 import { loadBotsConfig, resolveExecutionCapacityConfig, resolveExecutionMode } from "../config.js";
 import { openExecutionCapacityCoordinator, ProviderExecutionCapacityError, withExecutionCapacity } from "../executionCapacity.js";
+import { combineCapacityRetryOpportunities, providerCapacityWaitPolicy, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import type { ExecutionCapacityClaim } from "../repositories/executionCapacityRepository.js";
 import type { BridgeDb, DiscardedPendingMessage } from "../db.js";
 import type { ExecutionLaneHandle } from "../db.js";
@@ -38,7 +39,7 @@ import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutw
 import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, requestRunContinuation, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, settleRunContinuation, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, requestRunContinuation, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, settleRunContinuation, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE, outwardServiceId, recoverOutwardLanes } from "./recovery.js";
@@ -640,12 +641,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       db.setSetting(stopFenceKey(session.conversationId), new Date().toISOString());
       // The same durable Stop admission fence cancels ordinary pending and
       // claimed wakes. Capacity waits retain their separate recovery proof.
-      for (const wait of listRunContinuations(db, OUTWARD_ACP_SURFACE)) {
-        if (!wait.capacityWait && wait.chatKey === session.conversationId &&
-            wait.outwardSessionId === session.sessionId) {
-          cancelPendingRunContinuation(db, wait.id, "cancelled_by_owner");
-        }
-      }
+      cancelPendingRunContinuationsForChat(db, OUTWARD_ACP_SURFACE, session.conversationId,
+        "cancelled_by_owner", Date.now(), session.sessionId);
     };
     const afterDiscard = (rows: DiscardedPendingMessage[]) => {
       for (const row of rows) {
@@ -985,7 +982,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let signalAbort: (() => void) | null = null;
     let stopPoll: NodeJS.Timeout | null = null;
     let activeProvider: RouteableBotKind = provider;
-    let encounteredCapacity = false;
+    let capacityOpportunity: CapacityRetryOpportunity | undefined;
+    let encounteredAuthRequired = false;
     let queueCapacityRequeue = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
@@ -1250,6 +1248,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             _meta: { "agent-bridge/interim-commentary": { id: messageKey ?? "1", text } },
           } as OutwardUpdate);
         } : undefined,
+        onProviderCapacity: (opportunity) => {
+          capacityOpportunity = combineCapacityRetryOpportunities(capacityOpportunity, opportunity);
+        },
         onProviderRecoveryDecision: (reason, exhausted, transition) => {
           if (reason !== null) resetAttemptPresentation();
           // A Bridge-authored, metadata-only transition; never provider text or transcript.
@@ -1258,7 +1259,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             content: { type: "text", text: "" },
             _meta: { "agent-bridge/provider-fallback": { ...transition, reason } },
           } as OutwardUpdate);
-          if (reason === "capacity") encounteredCapacity = true;
+          if (reason === "auth_required") encounteredAuthRequired = true;
           if (exhausted) {
             recoveryChainExhausted = true;
             exhaustedReason = reason;
@@ -1371,7 +1372,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       // An exhausted chain with a durable capacity wait is not terminal:
       // only the claimed continuation owns the next user-facing result.
-      const capacityWillDefer = recoveryChainExhausted && encounteredCapacity && !active?.cancelRequested
+      const capacityWaitEligible = recoveryChainExhausted && capacityOpportunity !== undefined;
+      const capacityWillDefer = capacityWaitEligible && !active?.cancelRequested
         && Boolean(queued || input.capacityResume || (input.deferCapacity && this.supportsDeferredCapacity));
       if (eventStore && db.getRun(runId)?.status === "running") {
         // Failed ACP requests are not assistant history. Persist a bounded,
@@ -1418,7 +1420,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // A standard ACP client has no deferred-result semantics. Only clients
       // that explicitly opted in, and only when the independently supervised
       // workspace worker is enabled, may receive a durable waiting outcome.
-      const capacityWaitEligible = recoveryChainExhausted && encounteredCapacity;
       if (queued && capacityWaitEligible && !active?.cancelRequested) queueCapacityRequeue = true;
       if (input.capacityResume && capacityWaitEligible && !active?.cancelRequested) {
         // The continuation runner, not this request, owns the retry schedule.
@@ -1435,9 +1436,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             surfaceIdentity: OUTWARD_ACP_SURFACE,
             chatKey: input.session.conversationId,
             provider: activeProvider,
-            reason: "configured providers at capacity or requiring authentication",
-            afterSeconds: 300,
-            capacityWait: true,
+            ...providerCapacityWaitPolicy(capacityOpportunity!, encounteredAuthRequired),
             outward: {
               sessionId: input.session.sessionId,
               prompt: input.prompt,
@@ -1585,12 +1584,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wakeId);
         if (!wake || wake.state !== "claimed" || !wake.claimToken || wake.claimToken !== queued.ordinaryClaimToken ||
             wake.successorRunId !== runId || wake.outwardSessionId !== session.sessionId || wake.chatKey !== session.conversationId) return false;
-        const outcome = run.status === "done" ? (run.outcome_status ? "completed" : "failed")
-          : run.status === "cancelled" ? "cancelled" : "failed";
-        settleRunContinuation(db, wake.id, outcome,
-          run.status === "done" && !run.outcome_status ? "successor objective outcome unresolved" : run.error ?? undefined,
-          Date.now(), wake.claimToken);
-        if (outcome === "failed") receiptStatus = "failed";
+        const disposition = ordinarySuccessorDisposition(db, wake);
+        if (!disposition) return false;
+        settleRunContinuation(db, wake.id, disposition.outcome, disposition.error, Date.now(), wake.claimToken);
+        if (disposition.outcome === "failed") receiptStatus = "failed";
       }
       this.writeQueueReceipt(queued.key, { status: receiptStatus, runId });
       clearSetting(db, queueRunLinkKey(queued.key));

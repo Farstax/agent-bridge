@@ -7,6 +7,25 @@
  */
 
 import type { BridgeDb } from "./db.js";
+import type { ConversationIdentity } from "./conversationIdentity.js";
+import type { RouteableBotKind } from "./types.js";
+import { persistProviderSession } from "./providers/sessionRuntime.js";
+import { resetAbandonedRunDisposition } from "./runOutcome.js";
+import { markHandoffRequired } from "./handoffState.js";
+
+/** Core-owned fresh-session handoff. The caller holds the lane fence for a
+ * live Run; manual selection has its own admission authority. Never carry an
+ * abandoned attempt's disposition or session into its successor. */
+export function prepareProviderHandoff(
+  db: BridgeDb, identity: ConversationIdentity, target: RouteableBotKind,
+  reason: string, abandonedRunId?: string,
+): void {
+  db.runInTransaction(() => {
+    if (abandonedRunId) resetAbandonedRunDisposition(db, abandonedRunId);
+    persistProviderSession(db, identity, target, null);
+    markHandoffRequired(db, identity.surfaceIdentity, identity.chatKey, target, reason);
+  });
+}
 
 export class ProviderFallbackChain {
   private readonly chain: string[];

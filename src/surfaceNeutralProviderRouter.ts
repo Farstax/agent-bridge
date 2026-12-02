@@ -1,12 +1,12 @@
 import type { BridgeDb } from "./db.js";
 import type { BridgeEngine, SurfaceNeutralTurnInput } from "./engine.js";
 import type { BridgeEvent } from "./events/types.js";
-import { ProviderFallbackChain } from "./providerFallback.js";
+import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
 import { RunRepository } from "./repositories/runRepository.js";
-import { hasAuthoritativeRunOutcome, resetAbandonedRunDisposition } from "./runOutcome.js";
+import { hasAuthoritativeRunOutcome } from "./runOutcome.js";
 import { providerIdForBotName } from "./providers/registry.js";
 import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
-import { markHandoffRequired } from "./handoffState.js";
+import { capacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 import { toUserMessage } from "./cli.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 import type { BotKind } from "./types.js";
@@ -49,7 +49,7 @@ export function createSurfaceNeutralProviderRouter(
     options.surfaceIdentity,
     (provider) => probe(provider as BotKind),
   );
-  const initialized = new Set<string>();
+  // Routing state is per admitted Turn, not a sticky failed-chain cursor.
 
   return {
     activeProvider(chatKey: string): BotKind | null {
@@ -62,17 +62,16 @@ export function createSurfaceNeutralProviderRouter(
       return fallback.peekActiveCli(chatKey) as BotKind | null;
     },
     async executeSurfaceNeutralTurn(input: SurfaceNeutralTurnInput) {
-      if (!initialized.has(input.chatKey)) {
-        fallback.setActiveCli(input.chatKey, options.initialProvider);
-        initialized.add(input.chatKey);
-      }
+      fallback.resetToHead(input.chatKey);
+      fallback.setActiveCli(input.chatKey, options.initialProvider);
+      const tried = new Set<string>();
 
       // A recovery stays inside the admitted Run and the existing finite fallback chain.
       // Each provider can receive at most one fresh, inspection-first recovery attempt.
       let attemptMode: "initial" | "recovery" | "fallback" = "initial";
       const failures: string[] = [];
+      let provider = fallback.getActiveCli(input.chatKey) as BotKind;
       for (;;) {
-        const provider = fallback.getActiveCli(input.chatKey) as BotKind;
         // The chain returns its head when nothing is routeable; a non-messaging
         // Run must fail clearly instead of invoking an unusable provider.
         if (!probe(provider)) {
@@ -92,6 +91,7 @@ export function createSurfaceNeutralProviderRouter(
             }
           });
         }
+        tried.add(provider);
         const engine = options.engineForProvider(provider);
         let attemptEvents: BridgeEvent[] = [];
         const providerInput: SurfaceNeutralTurnInput = {
@@ -172,43 +172,36 @@ export function createSurfaceNeutralProviderRouter(
             ? sanitizeProviderFailureText(originalError.message)
             : summarizedError;
           failures.push(errorContext.slice(0, 1_000));
-          if (attemptMode !== "recovery" &&
-              decision.reason !== "auth_required" && decision.reason !== "capacity" &&
-              decision.reason !== "provider_unavailable") {
+          const handoff = (target: BotKind, reason: string): void => {
+            const identity = { surfaceIdentity: options.surfaceIdentity, chatKey: input.chatKey };
             if (options.db.getRun(input.runId)?.status === "running") {
-              options.db.runWithLockFence(input.laneHandle, () => {
-                resetAbandonedRunDisposition(options.db, input.runId);
-              });
+              options.db.runWithLockFence(input.laneHandle, () =>
+                prepareProviderHandoff(options.db, identity, target, reason, input.runId));
+            } else {
+              prepareProviderHandoff(options.db, identity, target, reason);
             }
-            markHandoffRequired(options.db, options.surfaceIdentity, input.chatKey, provider, "provider_recovery");
+          };
+          if (attemptMode !== "recovery" && decision.freshSessionRetry) {
+            handoff(provider, "provider_recovery");
             for (const event of attemptEvents) {
               if (event.type === "run.diagnostic") input.collect(event);
             }
             attemptMode = "recovery";
             continue;
           }
-          // Anchor to the provider that actually attempted and failed, not to
-          // whatever chatActiveIdx currently holds — a concurrent status peek
-          // must never be able to shift this (#1114 P0).
-          const next = fallback.advance(input.chatKey, provider);
+          // Both routes use the same finite untried-provider selection; a
+          // concurrent read-only status peek cannot shift this Run's budget.
+          const next = fallback.nextUntriedAvailable(input.chatKey, tried) as BotKind | null;
+          if (decision.capacityExhausted) input.onProviderCapacity?.(capacityRetryOpportunity(failure));
           input.onProviderRecoveryDecision?.(decision.reason, next === null, next && next !== provider
-            ? { fromProvider: provider, toProvider: next as BotKind } : undefined);
+            ? { fromProvider: provider, toProvider: next } : undefined);
           if (!next) {
             for (const event of attemptEvents) input.collect(event);
             throw error;
           }
-          // The failed provider's disposition and pending ordinary wake
-          // cannot be carried into a different provider's attempt. Reuse the
-          // exact same fenced Core owner as messaging's provider retries.
-          if (options.db.getRun(input.runId)?.status === "running") {
-            options.db.runWithLockFence(input.laneHandle, () => {
-              resetAbandonedRunDisposition(options.db, input.runId);
-            });
-          }
-          // This route has no chat-specific presentation layer, but uses the
-          // same durable inspection-first handoff context as interactive
-          // turns. The successor is instructed to reconcile prior work.
-          markHandoffRequired(options.db, options.surfaceIdentity, input.chatKey, next, `fallback_from_${provider}`);
+          handoff(next, `fallback_from_${provider}`);
+          fallback.setActiveCli(input.chatKey, next);
+          provider = next;
           attemptMode = "fallback";
           // The failed provider/model attempt was abandoned in favour of the
           // next configured CLI. Preserve its non-terminal diagnostics for

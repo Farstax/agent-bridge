@@ -7,17 +7,16 @@
 import type { BridgeDb } from "./db.js";
 import type { TelegramUpdate } from "./types.js";
 import { buildTelegramCommands } from "./commands.js";
-import { ProviderFallbackChain } from "./providerFallback.js";
-import { markHandoffRequired } from "./handoffState.js";
+import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
 import type { ExecutionOutcome, PendingMessage, ProviderFallbackReason } from "./engine.js";
 import { adaptTelegramUpdate, EVENT_RECEIPT_CORRELATION_PREFIX, type InteractiveSurroundingContextMessage, type InteractiveTurnInput } from "./interactiveIngress.js";
 import { surfaceCapabilities, type MessagingPlatform } from "./platform.js";
 import { withPassiveSurroundingContext } from "./workspaceContext.js";
-import { persistProviderSession } from "./providers/sessionRuntime.js";
 import { providerIdForBotName } from "./providers/registry.js";
 import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
 import { claimCapacityWaitNotice, requestRunContinuation } from "./runContinuation.js";
+import { providerCapacityWaitPolicy } from "./providers/capacityRetryTiming.js";
 
 export type CliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "custom-acp";
 export type InteractiveCommandRegistration = {
@@ -402,14 +401,9 @@ export function capacityWaitNotice(
   return `${prefix} I’ll retry automatically at ${when} (${timeZone}) and continue your task.`;
 }
 
-function prepareCliHandoff(db: BridgeDb, identity: ConversationIdentity, targetCli: CliKind, reason: string): void {
-  persistProviderSession(db, identity, targetCli, null);
-  markHandoffRequired(db, identity.surfaceIdentity, identity.chatKey, targetCli, reason);
-}
-
 export function applyManualCliSwitchHandoff(db: BridgeDb, identity: ConversationIdentity, newCli: CliKind): void {
   db.raw.transaction(() => {
-    prepareCliHandoff(db, identity, newCli, "manual_switch");
+    prepareProviderHandoff(db, identity, newCli, "manual_switch");
     setUserCliPreference(db, identity, newCli);
   })();
 }
@@ -453,6 +447,7 @@ async function dispatchInteractiveExecutionWithFallback(
   if (tried.size === 0) {
     capacityFallbackAttempts?.delete(chatKey);
     const pref = getUserCliPreference(db, identity);
+    fallbackChain.resetToHead(chatKey);
     fallbackChain.setActiveCli(chatKey, pref);
   }
 
@@ -482,7 +477,7 @@ async function dispatchInteractiveExecutionWithFallback(
     authRequiredChats?.delete(chatKey);
     const next = fallbackChain.nextUntriedAvailable(chatKey, tried) as CliKind | null;
     if (next) {
-      prepareCliHandoff(db, identity, next, `fallback_from_${activeCli}`);
+      prepareProviderHandoff(db, identity, next, `fallback_from_${activeCli}`);
       fallbackChain.setActiveCli(chatKey, next);
       // Legacy embeddings do not opt into durable capacity holding and retain
       // their existing progress notices. Managed capacity waits emit only the
@@ -526,11 +521,7 @@ async function dispatchInteractiveExecutionWithFallback(
           surfaceIdentity: identity.surfaceIdentity,
           chatKey,
           provider: attempt.provider ?? activeCli,
-          reason: isMixed
-            ? "configured providers are temporarily at capacity or require authentication"
-            : "all permitted providers are temporarily at capacity",
-          afterSeconds: attempt.retryAfterSeconds ?? 300,
-          capacityWait: true,
+          ...providerCapacityWaitPolicy(attempt, isMixed),
           ...(retainedPendingMessageIds ? { retainedPendingMessageIds } : {}),
           delivery: { chatId: attempt.chatId, chatType: attempt.chatType, ...(attempt.threadId === undefined ? {} : { threadId: attempt.threadId }) },
         });

@@ -59,7 +59,8 @@ import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, resolveLaneBu
 import { applyEffortSelection, buildEffortKeyboard, buildEffortText, resolveDefaultEffort, resolveEffort, storeEffortPreference, type EffortLevel } from "./effort.js";
 import { resolveAcpTelegramConfigCallback } from "./acp/telegramConfigCallback.js";
 import { getCodexUsageText } from "./codexUsage.js";
-import { clearHandoffRequired, isProviderFallbackHandoffRequired, markHandoffRequired } from "./handoffState.js";
+import { clearHandoffRequired, isProviderFallbackHandoffRequired } from "./handoffState.js";
+import { prepareProviderHandoff } from "./providerFallback.js";
 import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { contextSourcesSignpost, prependWorkspaceContext } from "./workspaceContext.js";
 import { OutwardAcpSessionRepository } from "./repositories/outwardAcpSessionRepository.js";
@@ -70,7 +71,7 @@ import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
 import { BTW_PENDING_OCCURRENCE_KEY, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
-import { ProviderExecutionCapacityError, withExecutionCapacity } from "./executionCapacity.js";
+import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity } from "./executionCapacity.js";
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
 import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
@@ -86,7 +87,7 @@ import {
 } from "./executionLaneCoordinator.js";
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
 import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait } from "./runContinuation.js";
-import { capacityRetryAfterSeconds } from "./providers/capacityRetryTiming.js";
+import { capacityRetryOpportunity, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
 export interface HookContext {
   chatId: number | string;
@@ -197,6 +198,7 @@ export interface SurfaceNeutralTurnInput {
   /** Internal Core admission claim, never client input; reused by every attempt of this Run. */
   executionCapacityClaim?: ExecutionCapacityClaim;
   /** Per-Run provider recovery evidence for durable capacity decisions. */
+  onProviderCapacity?: (opportunity: CapacityRetryOpportunity) => void;
   onProviderRecoveryDecision?: (reason: ProviderFallbackReason | null, exhausted: boolean, transition?: { fromProvider: BotKind; toProvider: BotKind }) => void;
   /** Trusted, request-authorised Desk Workstream for ordinary outcomes/continuations. */
   ordinaryWorkstreamId?: string;
@@ -886,10 +888,15 @@ export class BridgeEngine {
       }
     };
     let outcome: ExecutionOutcome | null = null;
+    let lease: ReturnType<typeof acquireRunExecutionCapacity> | undefined;
     try {
+      lease = acquireRunExecutionCapacity(this.opts, runId, laneHandle.acquisitionId, () => {
+        this.laneCoordinator.markAborted(executionLane);
+        abortCliProcess(executionLane);
+      });
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
-        executionMode, verificationOnly,
+        executionCapacityClaim: lease.claim, executionMode, verificationOnly,
       });
       if (!result) {
         if (!this.laneCoordinator.hasCancellation(executionLane)) finalize();
@@ -917,7 +924,7 @@ export class BridgeEngine {
         outcome = "fenced";
         return "fenced";
       }
-      if (error instanceof ProviderExecutionCapacityError) {
+      if (error instanceof ProviderExecutionCapacityError && !lease) {
         // A claimed receipt remains the single durable owner. It is released
         // by the queue drainer after this deferred outcome, then recovered by
         // the existing lease-based queue recovery path.
@@ -1028,21 +1035,12 @@ export class BridgeEngine {
       // unknown ACP failures with explicit provider-origin evidence and wrapped
       // reconciliation failures; untagged local failures stay terminal.
       // Known quota/auth/model failures retain their existing targeted paths.
-      const providerOrigin = readProviderFailureEvidence(providerError)
-        ?? (providerError.cause instanceof Error ? readProviderFailureEvidence(providerError.cause) : null);
-      if ((decision.freshSessionRetry || (providerOrigin && decision.reason === "provider_transport_failure"))
-        && isRouteableKind(sourceKind)) {
+      if (decision.freshSessionRetry && isRouteableKind(sourceKind)) {
         // Submission evidence is monotonic across the admitted action: a first
         // attempt without evidence is treated as possibly submitted.
         priorEvidence = readProviderFailureEvidence(providerError) ?? { promptSubmitted: true };
-        this._runWithFence(laneHandle, () => {
-          // A failed provider attempt is not the terminal answer for this Run.
-          // Its outcome (and any requested wake) must not survive a fresh
-          // attempt that may make a different final determination.
-          resetAbandonedRunDisposition(this.db, runId);
-          persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, sourceKind, null);
-        });
-        markHandoffRequired(this.db, this.surfaceIdentity, chatKey, sourceKind, "provider_recovery");
+        this._runWithFence(laneHandle, () => prepareProviderHandoff(this.db,
+          { surfaceIdentity: this.surfaceIdentity, chatKey }, sourceKind, "provider_recovery", runId));
         try {
           const retryResult = await this._executeAndDeliverTurn({
             prompt: [
@@ -1055,7 +1053,7 @@ export class BridgeEngine {
               prompt,
             ].join("\n"), sessionId: null, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
             suppressTransientRetry: true,
-            executionMode, verificationOnly,
+            executionCapacityClaim: lease?.claim, executionMode, verificationOnly,
           });
           if (retryResult) {
             finalize();
@@ -1098,7 +1096,7 @@ export class BridgeEngine {
         return await reportRecordedOutcomeFailure();
       }
       const capacityExhausted = decision.capacityExhausted;
-      const capacityRetryAfter = capacityExhausted ? capacityRetryAfterSeconds(providerError) : null;
+      const capacityOpportunity = capacityExhausted ? capacityRetryOpportunity(providerError) : undefined;
       const authRequired = decision.authRequired;
       const providerFallbackReason = isRouteableKind(this._executionKind()) ? decision.transportReason : null;
       if (providerFallbackReason && isRouteableKind(sourceKind)) {
@@ -1117,7 +1115,7 @@ export class BridgeEngine {
             chatId,
             chatType,
             ...(threadId === undefined ? {} : { threadId }),
-            ...(capacityRetryAfter === null ? { hasUnknownCapacityTiming: true as const } : { retryAfterSeconds: capacityRetryAfter }),
+            ...capacityOpportunity,
           });
           fallbackNotified = true;
         } else if (providerFallbackReason && this.hooks.onProviderFallbackRequested) {
@@ -1161,6 +1159,9 @@ export class BridgeEngine {
       outcome = "failed";
       return "failed";
     } finally {
+      // Release the active Run's slot before any queued successor is admitted.
+      try { lease?.release(); }
+      catch (error) { console.error(`[${this.kind}] execution capacity release failed`, error); }
       const cancelled = this.laneCoordinator.hasCancellation(executionLane);
       if (!cancelled) finalize();
       if (outcome == null) outcome = cancelled ? "fenced" : "failed";
@@ -1216,6 +1217,7 @@ export class BridgeEngine {
     eventContext: CliOptions["eventContext"];
     collect: (event: BridgeEvent) => void;
     suppressTransientRetry?: boolean;
+    executionCapacityClaim?: ExecutionCapacityClaim;
     executionMode?: "safe" | "trusted";
     verificationOnly?: boolean;
   }): Promise<StagedCliResult | null> {
@@ -1251,6 +1253,7 @@ export class BridgeEngine {
             message_thread_id: input.threadId,
             onAnswerDelta: supportsProvisionalAnswers(executionKind) ? onAnswerDelta : undefined,
             suppressTransientRetry: input.suppressTransientRetry,
+            executionCapacityClaim: input.executionCapacityClaim,
             executionMode: input.executionMode,
             verificationOnly: input.verificationOnly,
           };
