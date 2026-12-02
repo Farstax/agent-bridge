@@ -22,6 +22,53 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe("outward ACP durable capacity worker (#1114)", () => {
+  it("keeps a real engine's bound continuation session across repeated quota failures", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-bound-quota-")); roots.push(root);
+    const db = openDb(join(root, "state.sqlite"), { databaseRole: "interactive" });
+    const repo = new OutwardAcpSessionRepository(db.raw);
+    const session = repo.create({ sessionId: "bound-quota", conversationId: "acp:bound-quota", cwd: root });
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+    const lookup = (id: string) => repo.get(id);
+    let calls = 0;
+    const engine = new BridgeEngine({
+      ...{ surfaceIdentity: OUTWARD_ACP_SURFACE }, kind: "codex",
+      botConfig: { command: "codex", modelPreference: [] }, allowedUserIds: new Set(),
+      executionMode: "safe", pollIntervalMs: 1000, workingDir: root,
+    }, db, {} as any, { runProviderInvocation: vi.fn(async (_provider, _invocation, _cwd, _options, request) => {
+      calls++;
+      expect(request.sessionId).toBe("bound-native");
+      throw attachProviderFailureEvidence(Object.assign(new Error("MODEL_CAPACITY_EXHAUSTED"), {
+        data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },
+      }), { promptSubmitted: false });
+    }) } as any);
+    const executor = new BridgeOutwardAcpPromptExecutor({ db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: lookup,
+      createEngine: () => ({
+        executeSurfaceNeutralTurn: (input) => engine.executeSurfaceNeutralTurn({
+          ...input, sessionId: lookupProviderSession(db, identity, "codex"),
+        }),
+      }),
+    });
+    try {
+      db.insertRun("bound-quota-origin", identity, "codex");
+      persistProviderSession(db, identity, "codex", "bound-native", "bound-quota-origin");
+      const wake = requestRunContinuation(db, { originRunId: "bound-quota-origin", ...identity, provider: "codex",
+        reason: "verify remaining work", afterSeconds: 5, outwardSessionId: session.sessionId });
+      db.updateRunCompleted(wake.originRunId, "pending", "bound-native");
+      for (let i = 0; i < 3; i++) {
+        const current = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
+        await scanRunContinuations(db, OUTWARD_ACP_SURFACE,
+          (claimed) => resumeOutwardOrdinaryContinuation(db, lookup, executor, claimed), Date.parse(current.dueAt) + 1);
+        expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)).toEqual([expect.objectContaining({
+          id: wake.id, state: "pending", expiresAt: wake.expiresAt, originRunId: wake.originRunId,
+        })]);
+        expect(lookupProviderSession(db, identity, "codex")).toBe("bound-native");
+      }
+      expect(calls).toBe(3);
+      expect(await executor.cancel(session)).toBe("confirmed");
+      expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ state: "cancelled" });
+    } finally { await executor.shutdown(); db.close(); }
+  });
+
   it("resumes an ordinary bound objective after database restart with no ACP client", async () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-acp-ordinary-wake-"));
     roots.push(root);

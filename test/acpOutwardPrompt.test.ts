@@ -230,6 +230,34 @@ describe("outward ACP prompt execution", () => {
   });
 
 
+  it("continues admitted provider fallback after transport loss, without a connected client", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-detached-fallback-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "detached-fallback", conversationId: "acp:detached-fallback", cwd: root });
+      const controller = new AbortController();
+      const attempted: string[] = [];
+      const executor = new BridgeOutwardAcpPromptExecutor({ db, providerChain: ["codex", "claude"], createEngine: (_session, provider) => ({
+        executeSurfaceNeutralTurn: async () => {
+          attempted.push(provider);
+          if (provider === "codex") {
+            controller.abort(new Error("transport closed"));
+            throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: true });
+          }
+          return { text: "verified after reconnect", sessionId: "claude-native", stopReason: "end_turn" as const };
+        },
+      }) });
+      try {
+        await expect(executor.execute({ session, prompt: "accepted objective", busyMessages: true, requestId: "detached",
+          signal: controller.signal, onUpdate: () => { if (controller.signal.aborted) throw new Error("transport closed"); } }))
+          .resolves.toMatchObject({ stopReason: "end_turn" });
+        expect(attempted).toEqual(["codex", "claude"]);
+        expect(db.getRecentConvTurns(session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+          .filter((turn) => turn.role === "assistant").map((turn) => turn.text)).toEqual(["verified after reconnect"]);
+      } finally { await executor.shutdown(); }
+    } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("emits ordered, metadata-only fallback transitions without provider error text or transcript contamination", async () => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-fallback-notices-"));
     const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });

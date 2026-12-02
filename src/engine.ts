@@ -2710,14 +2710,23 @@ export class BridgeEngine {
       // for a fenced lane (e.g. a "killed by signal" message) and would
       // otherwise skip straight past any cleanup placed after it.
       if (!canPublish) await this._cleanTerminalOutputDir(outDir, "terminal provider attempt");
-      if (mayRetry) this._handleCircuitBreaker(error as Error, chatKey, laneHandle);
+      // Quota/authentication availability is not evidence that the native
+      // conversation vanished. In particular a bound ordinary wake must be
+      // able to survive repeated quota windows without losing its authority.
+      // A positively identified invalid session still follows the existing
+      // invalidation path.
+      if (mayRetry && (isInvalidProviderSessionError(error) || (!recovery.capacityExhausted && !recovery.authRequired))) {
+        this._handleCircuitBreaker(error as Error, chatKey, laneHandle);
+      }
       throw error;
     }
   }
 
   /**
-   * Any genuine provider failure from a managed bot counts toward the circuit
-   * breaker, not just timeout/killed-by-signal text. Provider adapters throw
+   * Genuine provider transport/session failures from a managed bot count
+   * toward the circuit breaker, not just timeout/killed-by-signal text.
+   * Quota/authentication failures alone do not invalidate a native session.
+   * Provider adapters throw
    * a wide and evolving variety of opaque transport/runtime errors (ACP
    * connection drops, SDK-internal failures, etc.); enumerating patterns is a
    * losing game and leaves the Bridge stuck on unrecognised error shapes.

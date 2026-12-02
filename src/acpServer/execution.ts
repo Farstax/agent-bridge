@@ -1229,7 +1229,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         ...(ordinaryWorkstreamId ? { ordinaryWorkstreamId } : {}),
         contextWorkstreamId: input.session.sessionId,
         ...(input.ordinaryResume?.providerSessionId && continuationObjective === undefined ? { requireBoundProviderSession: true } : {}),
-        mayContinueRecovery: () => !active?.cancelRequested && !input.signal.aborted
+        // A disconnected client lost delivery, not the authority of its
+        // already admitted Run. Only an explicit request cancellation or
+        // the durable Stop/ownership fence suppresses recovery.
+        mayContinueRecovery: () => !active?.cancelRequested && !isAcpRequestCancelled(input.signal)
           && !db.getSetting(stopFenceKey(input.session.conversationId)) && db.ownsLock(lane),
         onProviderExecutionStarted: resetAttemptPresentation,
         onAnswerDelta: input.answerPreview === true ? (delta) => {
