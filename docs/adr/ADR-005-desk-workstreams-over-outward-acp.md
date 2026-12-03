@@ -154,6 +154,10 @@ capacity wait, subject to its existing expiry and authority; other terminal Runs
 The Core shares a single inspection-first reconciliation allowance per logical Run across provider, model, session and missing-outcome recovery. Exhaustion or uncertainty is terminal; only positively proven pre-submission failures may use ordinary availability fallback or defer on capacity. Queued
 progress needs a live ACP process or the worker; accepted work is never lost,
 but it does not run until one exists.
+The resident worker discovers work on later ticks while other Workstreams are
+active, and starts independent lane drains concurrently under the host limit.
+A lane remains fenced while terminal settlement writes fail; the live owner
+retries them before it admits the next queued request.
 
 `BridgeEngine.recoverPendingQueue()` owns the queue claim, ordered drain and
 row retirement for every surface, including ACP. ACP supplies the claimed

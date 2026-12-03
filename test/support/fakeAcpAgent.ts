@@ -1,7 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 
 
@@ -173,6 +173,16 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         .map((block) => block.type === "text" ? block.text : "")
         .join("");
       session.history.push({ role: "user", text });
+
+      if (process.env.FAKE_ACP_EXECUTION_LOG) appendFileSync(process.env.FAKE_ACP_EXECUTION_LOG, `${JSON.stringify(text)}\n`);
+      if (text.includes("DETACHED_CONTAINMENT_FIXTURE")) {
+        const pidFile = process.env.FAKE_ACP_DETACHED_PID;
+        if (!pidFile) throw new Error("FAKE_ACP_DETACHED_PID is required");
+        const child = spawn(process.execPath, ["-e", "require('fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000)", pidFile],
+          { detached: true, stdio: "ignore" });
+        child.unref();
+        while (!existsSync(pidFile)) await new Promise((resolve) => setTimeout(resolve, 10));
+      }
 
       if (text.includes("THROW_CREDENTIAL_ERROR")) {
         throw acp.RequestError.internalError({

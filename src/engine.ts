@@ -239,7 +239,6 @@ export interface SurfaceNeutralTurnInput {
 
 export const MAX_QUEUE_DEPTH = 5;
 const STOP_CONFIRMATION_MS = 6_000;
-const FINAL_SETTLEMENT_ATTEMPTS = 10;
 const EXECUTION_CAPACITY_NOTICE = "All agents are currently busy. I've queued your request and will start automatically when capacity is available.";
 
 const ENGINE_CONTEXT_MAX_CHARS = parseInt(process.env.BRIDGE_CONTEXT_MAX_CHARS ?? "") || DEFAULT_CONTEXT_MAX_CHARS;
@@ -1139,18 +1138,25 @@ export class BridgeEngine {
       try {
         const cancellation = this.laneCoordinator.getCancellation(executionLane);
         if (outcome == null) outcome = cancellation ? "fenced" : "failed";
-        // Only this live owner can settle its Run, so a transient write failure is
-        // retried under the held lane instead of leaving the Run running for good.
+        // Keep the lane until this live owner settles its admitted Run. A write
+        // outage may exceed any fixed retry budget and is not proof of completion.
         for (let attempt = 1; admissionCommitted && !runSettled && outcome !== "deferred"; attempt += 1) {
           try {
             if (!this.db.ownsLock(laneHandle)) EventStore.settleFencedRun(this.db, runId);
-            else settle(cancellation || outcome === "fenced"
-              ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
-              : { status: "failed", reason: "prompt execution failed" });
+            else {
+              try {
+                settle(cancellation || outcome === "fenced"
+                  ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
+                  : { status: "failed", reason: "prompt execution failed" });
+              } catch (error) {
+                if (!(error instanceof LostExecutionLeaseError)) throw error;
+                EventStore.settleFencedRun(this.db, runId);
+              }
+            }
             break;
           } catch (error) {
             console.error(`[${this.kind}] final Run settlement failed runId=${runId} attempt=${attempt}`, error);
-            if (attempt === FINAL_SETTLEMENT_ATTEMPTS || !this.db.raw.open) break;
+            if (!this.db.raw.open) break;
             await new Promise((resolve) => setTimeout(resolve, this.db.lockHeartbeatMs));
           }
         }

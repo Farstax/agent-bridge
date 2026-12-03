@@ -74,6 +74,51 @@ function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: Pendin
 }
 
 describe("outward ACP durable queue ownership", () => {
+  it("does not admit queued input after shutdown starts during attachment loading", async () => {
+    const f = fixture();
+    let entered!: () => void;
+    let resume!: () => void;
+    const enteredRead = new Promise<void>((resolve) => { entered = resolve; });
+    const continueRead = new Promise<void>((resolve) => { resume = resolve; });
+    const attachments = await import("../src/acpServer/attachments.js");
+    const read = vi.spyOn(attachments, "readRetainedOutwardAcpAttachments").mockImplementation(async () => {
+      entered(); await continueRead; return [];
+    });
+    try {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, { prompt: "queued", chatId: f.session.sessionId,
+        chatType: "acp", scheduledOccurrenceKey: "acp-queue:shutdown-loading", attachments: [`${QUEUED_ATTACHMENT_MARKER}fixture`] });
+      const drain = f.executor.drainQueued(f.session);
+      await enteredRead;
+      await f.executor.shutdown();
+      resume();
+      await drain;
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+    } finally { resume(); read.mockRestore(); f.cleanup(); }
+  });
+
+  it("keeps an admitted Run fenced until failed settlement writes recover", async () => {
+    const f = fixture();
+    let release!: () => void;
+    f.hold(new Promise<void>((resolve) => { release = resolve; }));
+    const original = EventStore.settleAcceptedRun;
+    let failures = 0;
+    const fault = vi.spyOn(EventStore, "settleAcceptedRun").mockImplementation((...args) => {
+      if (failures++ < 4) throw new Error("injected settlement failure");
+      return original(...args);
+    });
+    try {
+      const first = f.executor.execute(base(f.session, "first"));
+      await vi.waitFor(() => expect(f.ran).toEqual(["first"]));
+      await f.executor.execute(base(f.session, "second", { busyMessages: true, requestId: "next" }));
+      release();
+      await first.catch(() => undefined);
+      await vi.waitFor(() => expect(f.ran).toEqual(["first", "second"]), { timeout: 5000 });
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "failed" }, { status: "done" }]);
+      expect(failures).toBeGreaterThan(4);
+    } finally { release(); fault.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
+  }, 10000);
+
   it("retains accepted work when Run admission rolls back and retries without losing the request", async () => {
     const f = fixture();
     try {

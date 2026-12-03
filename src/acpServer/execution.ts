@@ -1447,7 +1447,29 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       );
     } finally {
       executionCapacity.release();
-      if (eventStore && !db.ownsLock(lane)) EventStore.settleFencedRun(db, runId);
+      // A failed terminal transaction cannot release an admitted Run's lane.
+      // Keep its exact owner alive and retry until durable settlement succeeds.
+      if (eventStore) {
+        for (let attempt = 1; db.raw.open; attempt += 1) {
+          try {
+            if (db.getRun(runId)?.status !== "running") break;
+            if (!db.ownsLock(lane)) EventStore.settleFencedRun(db, runId);
+            else {
+              const result = settle({ status: "failed", reason: "Run settlement could not be completed" }, (status, store) => {
+                if (status === "cancelled") store.collect(cancelledEvent(runId, activeProvider, input.session, stopped() === "user" ? "user" : "shutdown"));
+                else store.collect(failedEvent(runId, activeProvider, input.session, new Error("Run settlement could not be completed")));
+              });
+              if (result.kind === "fenced") EventStore.settleFencedRun(db, runId);
+              else if (result.kind !== "terminal") throw new Error("Run settlement remains unresolved");
+            }
+            break;
+          } catch (error) {
+            console.error(`[acp:outward] final Run settlement failed runId=${runId} attempt=${attempt}`, error);
+            if (!db.raw.open) break;
+            await new Promise((resolve) => setTimeout(resolve, Math.min(db.lockHeartbeatMs, 1000)));
+          }
+        }
+      }
       if (signalAbort) input.signal.removeEventListener("abort", signalAbort);
       if (stopPoll) {
         clearInterval(stopPoll);
@@ -1539,10 +1561,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (retainedId) {
       try { attachments = await readRetainedOutwardAcpAttachments(session.cwd, retainedId); }
       catch {
+        if (this.closing) return "deferred";
         await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
         return refuse({ status: "failed", reason: "attachments_unavailable" });
       }
     }
+    if (this.closing) return "deferred";
     try {
       await this.runOnLane({
         session,
@@ -1908,10 +1932,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (!lookupSession) return;
     const rows = db.raw.prepare("SELECT DISTINCT chat_id AS chatId FROM pending_messages WHERE surface = ?")
       .all(OUTWARD_ACP_SURFACE) as Array<{ chatId: string }>;
-    for (const { chatId } of rows) {
-      const session = lookupSession(String(chatId));
-      if (session) await this.drainQueued(session);
-    }
+    await Promise.all(rows.map(async ({ chatId }) => {
+      try {
+        const session = lookupSession(String(chatId));
+        if (session) await this.drainQueued(session);
+      } catch (error) {
+        console.error("[acp:outward] shared queue recovery failed", error);
+      }
+    }));
   }
 
   // ── Cross-process Stop ──────────────────────────────────────────────────

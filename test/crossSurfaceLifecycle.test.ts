@@ -299,7 +299,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(seenAttachments).toHaveLength(1);
     expect(seenAttachments[0].content).toBe("accepted-payload-bytes");
     expect(h.db.pendingMsgCount(surface, h.chatKey("2"))).toBe(0);
-    expect(existsSync(seenAttachments[0].path)).toBe(false);
+    await vi.waitFor(() => expect(existsSync(seenAttachments[0].path)).toBe(false));
   }, 10_000);
 
   it.each(["augment", "queue"] as const)("retains accepted attachment bytes across a pre-admission fault in %s mode and cleans them on retirement", async (busy) => {

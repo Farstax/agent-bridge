@@ -132,6 +132,34 @@ describe("BridgeEngine", () => {
   });
 
   describe("claimed message durable terminal settlement", () => {
+    it("keeps the lane fenced and recovers after settlement writes fail beyond the short retry budget", async () => {
+      const { BridgeEngine } = await import("../src/engine.js");
+      const { EventStore } = await import("../src/events/store.js");
+      db.close();
+      db = openDb(dbPath, { lockLeaseMs: 300 });
+      let unblock!: () => void;
+      const providerGate = new Promise<void>((resolve) => { unblock = resolve; });
+      const runCli = vi.fn().mockImplementationOnce(async () => { await providerGate; return cursorResult("first", "s1"); })
+        .mockResolvedValue(cursorResult("second", "s2"));
+      const engine = new BridgeEngine({ surfaceIdentity: "test", kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["42"]), executionMode: "safe", busyMessageMode: "queue", pollIntervalMs: 1000, workingDir: process.cwd() }, db, makeMockClient(), acpEngineExec(runCli));
+      const original = EventStore.settleAcceptedRun;
+      let failures = 0;
+      const fault = vi.spyOn(EventStore, "settleAcceptedRun").mockImplementation((...args) => {
+        if (failures++ < 12) throw new Error("injected settlement failure");
+        return original(...args);
+      });
+      try {
+        const first = engine.handleMessages([makeMessage("first")]);
+        await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(1));
+        await engine.handleMessages([makeMessage("second")]);
+        unblock();
+        await first.catch(() => undefined);
+        await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(2), { timeout: 5000 });
+        expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "failed" }, { status: "done" }]);
+        expect(failures).toBeGreaterThan(12);
+      } finally { unblock(); fault.mockRestore(); }
+    }, 10000);
     it.each(["telegram:interactive", "discord:interactive", "slack:interactive"])(
       "commits Run, history and exact queue retirement together on %s",
       async (surfaceIdentity) => {

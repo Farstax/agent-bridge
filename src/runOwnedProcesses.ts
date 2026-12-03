@@ -87,8 +87,11 @@ export function withOwnerLimit(
     try { accessSync(path, constants.X_OK); return statSync(path).isFile(); } catch { return false; }
   };
   const { command } = invocation;
+  if (owner?.runId && !executable(PRLIMIT)) {
+    throw new Error(`Run process attribution requires executable ${PRLIMIT} (util-linux prlimit)`);
+  }
   // A missing executable keeps its native spawn error.
-  if (!owner?.runId || !executable(PRLIMIT) || !(command.includes("/") ? executable(resolve(cwd, command))
+  if (!owner?.runId || !(command.includes("/") ? executable(resolve(cwd, command))
     : (env.PATH ?? "").split(delimiter).some((directory) => executable(join(directory, command))))) return invocation;
   const limit = ((digest(owner.acquisitionId ?? "") >> 1n) << 32n) | digest(owner.runId);
   return { command: PRLIMIT, args: [`--locks=${limit}:`, "--", command, ...invocation.args] };

@@ -189,11 +189,9 @@ async function main(): Promise<void> {
   // Accepted busy-message work must progress when no ACP client is connected.
   // The lane lock and row claim keep this safe against any live ACP process.
   const gate = new OutwardRecoveryGate();
-  let ticking = false;
+  const drains = new Set<Promise<void>>();
   const drainTimer = setInterval(() => {
-    if (ticking) { console.warn("[acp:outward:continuations] previous recovery/drain tick is still running"); return; }
-    ticking = true;
-    void (async () => {
+    const drain = (async () => {
       // Cheap durable evidence decides whether a full Run/lock/process
       // reconciliation can find anything; the drain itself is one indexed read.
       const evidence = outwardRecoveryEvidence(db);
@@ -201,7 +199,8 @@ async function main(): Promise<void> {
       await executor.drainAllQueued();
     })()
       .catch((error) => console.error("[acp:outward:continuations] queue drain failed", error))
-      .finally(() => { ticking = false; });
+      .finally(() => { drains.delete(drain); });
+    drains.add(drain);
   }, 5_000);
   // Keep the drain timer referenced: this systemd worker must remain alive
   // even when there are no pending continuations or other active handles.
@@ -210,6 +209,7 @@ async function main(): Promise<void> {
     runner.stop();
     routineRunner.stop();
     await executor.shutdown();
+    await Promise.allSettled(drains);
     db.close();
   };
   process.once("SIGINT", () => { void shutdown().then(() => process.exit(0)); });

@@ -14,6 +14,8 @@ Agent Bridge coordinates capable native agent CLIs; it is not a competing agent 
 
 ## Technical invariants
 
+The outward continuation worker discovers queued Workstreams on every tick even while another lane is containing a Run. Core lane ownership deduplicates concurrent drains. On shutdown the worker stops discovery, cancels active Runs and waits for outstanding drains before closing the database. Terminal settlement write failures keep the admitted Run's lane fenced and retry while the database remains open; a retry limit must not allow a successor to start beside an unsettled Run. Run-owned process attribution requires executable `/usr/bin/prlimit` from util-linux; provider launch fails closed when it is unavailable.
+
 ### Repository-grounded implementation explanations
 
 For questions about how this repository works or other implementation-specific behavior, inspect the relevant implementation source with the active provider's native repository/search/file tools before describing it. Prefer verified implementation over plausible inference. Treat native source inspection as the normal first step; use retained conversation context only to locate likely areas, not as evidence for current implementation. If the relevant source cannot be inspected, state that limitation instead of presenting an inferred implementation as verified.

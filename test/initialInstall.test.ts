@@ -121,6 +121,27 @@ with tempfile.TemporaryDirectory() as directory:
     expect(result.calls.flat().join(" ")).not.toContain(result.node);
   });
 
+  it("rejects a host without the Run attribution dependency", () => {
+    const result = probe(`
+import pathlib, pwd, types
+account = next(user for user in pwd.getpwall() if user.pw_uid > 0 and module.USERNAME.fullmatch(user.pw_name))
+with tempfile.TemporaryDirectory() as directory:
+  node = pathlib.Path(directory) / "node"
+  node.write_text("#!/bin/sh\\nexit 0\\n")
+  node.chmod(0o755)
+  original = module.os.access
+  module.os.access = lambda path, mode: False if str(path) == "/usr/bin/prlimit" else original(path, mode)
+  module.subprocess.run = lambda *args, **kwargs: types.SimpleNamespace(returncode=0, stdout="")
+  try:
+    module.validate_host(account.pw_name, node)
+  except RuntimeError as error:
+    print(json.dumps({"error": str(error)}))
+  else:
+    print(json.dumps({"error": ""}))
+`) as { error: string };
+    expect(result.error).toContain("prlimit");
+  });
+
   it("blocks caller shell and Node loader environment from component installers", () => {
     const result = probe(`
 import pathlib, subprocess, tempfile
