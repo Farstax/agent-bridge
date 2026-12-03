@@ -130,8 +130,9 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             if (event.type === "run.started") {
               input.onProviderExecutionStarted?.();
               // Persist actual process evidence immediately for containment.
-              // Preserve same-provider model attempt failures for the final audit.
-              const prior = attemptEvents.filter(item => item.type === "run.failed" || item.type === "run.diagnostic");
+              // Keep non-terminal attempt diagnostics, not an abandoned attempt's
+              // terminal Run event. The logical Run settles only once.
+              const prior = attemptEvents.filter(item => item.type === "run.diagnostic");
               if (event.process) { input.collect(event); attemptEvents = prior; }
               else attemptEvents = [event, ...prior];
               return;

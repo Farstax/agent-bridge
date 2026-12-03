@@ -525,7 +525,15 @@ export class BridgeEngine {
           if (commandResponse.kind === "message") {
             if (isReset) {
               try { await this.sendText(initialChatId, { text: commandResponse.text, message_thread_id: initialThreadId }); }
-              finally { this.laneCoordinator.clearResetting(executionLane); if (resetHandle) this.db.unlock(resetHandle); }
+              finally {
+                // Reset has joined the aborted execution. Do not leave its
+                // in-memory fence on the next independently claimed task.
+                if (!this.laneCoordinator.hasCancellation(executionLane)) {
+                  this.laneCoordinator.clearAborted(executionLane);
+                }
+                this.laneCoordinator.clearResetting(executionLane);
+                if (resetHandle) this.db.unlock(resetHandle);
+              }
             } else await this.sendText(initialChatId, { text: commandResponse.text, message_thread_id: initialThreadId });
             return "committed";
           }
