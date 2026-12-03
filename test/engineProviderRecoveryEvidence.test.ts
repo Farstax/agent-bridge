@@ -269,16 +269,17 @@ describe("evidence-based provider recovery through the interactive route owner",
     } finally { db.close(); }
   });
 
-  it("does not terminate a wrapped, evidenced provider failure during outcome reconciliation", async () => {
+  it("stops after failed outcome reconciliation instead of routing the objective again", async () => {
     const sourceRun = vi.fn(async () => {
       throw new RunOutcomeReconciliationError("provider failed during outcome reconciliation", {
         cause: submitted("AcpSystemError: provider disconnected after tools", true),
       });
     });
-    const { db, targetRun } = await runCodexThenClaude(sourceRun);
+    const { db, targetRun, texts } = await runCodexThenClaude(sourceRun);
     try {
-      expect(sourceRun).toHaveBeenCalledTimes(2);
-      expect(targetRun).toHaveBeenCalledTimes(1);
+      expect(sourceRun).toHaveBeenCalledTimes(1);
+      expect(targetRun).not.toHaveBeenCalled();
+      expect(texts.some(text => text.includes("original intent remains unresolved"))).toBe(true);
     } finally { db.close(); }
   });
 
