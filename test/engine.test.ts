@@ -156,7 +156,7 @@ describe("BridgeEngine", () => {
         unblock();
         await first.catch(() => undefined);
         await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(2), { timeout: 5000 });
-        expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "failed" }, { status: "done" }]);
+        await vi.waitFor(() => expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "failed" }, { status: "done" }]));
         expect(failures).toBeGreaterThan(12);
       } finally { unblock(); fault.mockRestore(); }
     }, 10000);

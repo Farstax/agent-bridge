@@ -114,7 +114,7 @@ describe("outward ACP durable queue ownership", () => {
       release();
       await first.catch(() => undefined);
       await vi.waitFor(() => expect(f.ran).toEqual(["first", "second"]), { timeout: 5000 });
-      expect(f.db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "failed" }, { status: "done" }]);
+      await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "failed" }, { status: "done" }]));
       expect(failures).toBeGreaterThan(4);
     } finally { release(); fault.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
   }, 10000);
