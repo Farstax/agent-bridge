@@ -117,7 +117,7 @@ describe("tier 2: same-provider fresh-session retry for a transient failure", ()
     expect(lookupProviderSession(db, { surfaceIdentity: "test", chatKey }, "codex")).toBe("fresh-session-id");
   });
 
-  it("falls through to the existing cross-provider fallback path when the fresh-session retry also fails", async () => {
+  it("stops after one uncertain fresh-session reconciliation without cross-provider fallback", async () => {
     const chatKey = "100";
     runProviderInvocationMock.mockRejectedValue(
       attachProviderFailureEvidence(new Error("Selected model is at capacity. Please try a different model."), { promptSubmitted: true }),
@@ -145,7 +145,12 @@ describe("tier 2: same-provider fresh-session retry for a transient failure", ()
 
     // Exactly one primary attempt plus one tier-2 retry -- no further looping.
     expect(runProviderInvocationMock).toHaveBeenCalledTimes(2);
-    expect(fallbackRequests).toEqual(["provider_transport_failure"]);
+    // Submission was reported on both attempts: another provider cannot safely
+    // replay the objective, even if it is available.
+    expect(fallbackRequests).toEqual([]);
+    expect(client.sendMessage.mock.calls.map(([body]: [any]) => String(body.text)).join("\n")).toMatch(/intent remains unresolved/i);
+    const runs = db.raw.prepare("SELECT status FROM bridge_runs").all();
+    expect(runs).toEqual([{ status: "failed" }]);
     expect(lookupProviderSession(db, { surfaceIdentity: "test", chatKey }, "codex")).toBeNull();
   });
 

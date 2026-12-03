@@ -174,7 +174,7 @@ describe("interactive capacity fallback durable admission", () => {
       expect(db.pendingMsgCount("telegram:interactive", "100")).toBe(0);
       await new Promise((resolve) => setTimeout(resolve, 150));
       expect(run).toHaveBeenCalledOnce();
-      expect(client.sendMessage.mock.calls.map(([body]: [any]) => body.text)).toContain("Error: Completion could not be verified safely. Please retry this request.");
+      expect(client.sendMessage.mock.calls.map(([body]: [any]) => body.text)).toContain("Error: Completion could not be verified safely. Inspect prior results before repeating work.");
     } finally { db.close(); }
   });
 
