@@ -1,4 +1,6 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { accessSync, constants, readdirSync, readFileSync, statSync } from "node:fs";
+import { delimiter, join, resolve } from "node:path";
 
 /** Kernel start time (clock ticks since boot); with the PID it names one process instance. */
 export function readProcessStartTicks(pid: number | undefined): string | null {
@@ -66,10 +68,52 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Live processes that carry one of the markers; null when the process table
- * cannot be read. Another user's processes are neither readable nor signalable
- * here and stay out of scope, and so does a process that dropped its markers. */
-function listOwnedProcesses(markers: ReadonlySet<string>, excludePid = process.pid): OwnedProcess[] | null {
+const digest = (value: string): bigint => BigInt(`0x${createHash("sha256").update(value).digest("hex").slice(0, 8)}`);
+const PRLIMIT = "/usr/bin/prlimit";
+
+/**
+ * Give a provider child the second form of its identity. A process can hide its
+ * environment from its own user (PR_SET_DUMPABLE=0: ssh-agent, hardened CLIs),
+ * but not its resource limits. The kernel ignores RLIMIT_LOCKS since Linux 2.4,
+ * and every descendant inherits it, so its soft value can name the Run (low 32
+ * bits) and the lane acquisition (high 31 bits) without any other effect.
+ * prlimit execs in place: PID, signals and stdio stay those of the command.
+ */
+export function withOwnerLimit(
+  invocation: { command: string; args: string[] }, owner: { runId?: string; acquisitionId?: string } | undefined,
+  cwd: string, env: NodeJS.ProcessEnv,
+): { command: string; args: string[] } {
+  const executable = (path: string) => {
+    try { accessSync(path, constants.X_OK); return statSync(path).isFile(); } catch { return false; }
+  };
+  const { command } = invocation;
+  // A missing executable keeps its native spawn error.
+  if (!owner?.runId || !executable(PRLIMIT) || !(command.includes("/") ? executable(resolve(cwd, command))
+    : (env.PATH ?? "").split(delimiter).some((directory) => executable(join(directory, command))))) return invocation;
+  const limit = ((digest(owner.acquisitionId ?? "") >> 1n) << 32n) | digest(owner.runId);
+  return { command: PRLIMIT, args: [`--locks=${limit}:`, "--", command, ...invocation.args] };
+}
+
+/** Whether a process that hides its environment belongs to one of the owners;
+ * null when that cannot be read. Another user's process is out of scope. */
+function ownsByLimit(pid: string, owners: Owners): boolean | null {
+  const status = readFileSync(`/proc/${pid}/status`, "utf8").match(/^Uid:\s+(\d+)\s+\d+\s+(\d+)/m);
+  if (!status) return null;
+  if (!status.slice(1).includes(String(process.getuid?.()))) return false;
+  const limit = readFileSync(`/proc/${pid}/limits`, "utf8").match(/^Max file locks\s+(\S+)/m)?.[1];
+  if (!limit) return null;
+  if (!/^\d+$/.test(limit)) return false;
+  return owners.ids.some((id) => owners.marker === RUN_MARKER_ENV
+    ? (BigInt(limit) & 0xffffffffn) === digest(id) : BigInt(limit) >> 32n === digest(id) >> 1n);
+}
+
+interface Owners { marker: string; ids: readonly string[] }
+
+/** Live processes of the owners; null when their absence cannot be proven. A
+ * process that another user runs, or that deliberately left its Run by dropping
+ * the markers, is out of scope. */
+function listOwnedProcesses(owners: Owners, excludePid = process.pid): OwnedProcess[] | null {
+  const markers = new Set(owners.ids.map((id) => `${owners.marker}=${id}`));
   for (let scan = 1; ; scan += 1) {
     const owned: OwnedProcess[] = [];
     let vanished = false;
@@ -78,11 +122,15 @@ function listOwnedProcesses(markers: ReadonlySet<string>, excludePid = process.p
     for (const entry of entries) {
       if (!/^\d+$/.test(entry) || Number(entry) === excludePid) continue;
       try {
-        if (!readFileSync(`/proc/${entry}/environ`, "utf8").split("\0").some((item) => markers.has(item))) continue;
+        let environment: string | null = null;
+        try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
+        catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+        const ours = environment === null ? ownsByLimit(entry, owners) : environment.split("\0").some((item) => markers.has(item));
+        if (ours === null) return null;
+        if (!ours) continue;
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ESRCH") vanished = true;
-        else if (code !== "EACCES" && code !== "EPERM") return null;
+        if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
+        vanished = true;
         continue;
       }
       const startTicks = readProcessStartTicks(Number(entry));
@@ -93,22 +141,22 @@ function listOwnedProcesses(markers: ReadonlySet<string>, excludePid = process.p
   }
 }
 
-const runMarkers = (runIds: readonly string[]) => new Set(runIds.filter(Boolean).map((id) => `${RUN_MARKER_ENV}=${id}`));
+const runOwners = (runIds: readonly string[]): Owners => ({ marker: RUN_MARKER_ENV, ids: runIds.filter(Boolean) });
 
 /** True only when the process table proves that no listed Run has a live process. */
 export function areRunProcessesAbsent(runIds: readonly string[]): boolean {
-  const markers = runMarkers(runIds);
-  return markers.size === 0 || listOwnedProcesses(markers)?.length === 0;
+  const owners = runOwners(runIds);
+  return owners.ids.length === 0 || listOwnedProcesses(owners)?.length === 0;
 }
 
 /** The same proof for everything started under one lane acquisition, whatever
  * its Runs' rows say. */
 export function areAcquisitionProcessesAbsent(acquisitionId: string): boolean {
-  return listOwnedProcesses(new Set([`${ACQUISITION_MARKER_ENV}=${acquisitionId}`]))?.length === 0;
+  return listOwnedProcesses({ marker: ACQUISITION_MARKER_ENV, ids: [acquisitionId] })?.length === 0;
 }
 
 export function getRunOwnedProcessState(runId: string, excludePid = process.pid): RunOwnedProcessState {
-  const owned = runId ? listOwnedProcesses(runMarkers([runId]), excludePid) : [];
+  const owned = runId ? listOwnedProcesses(runOwners([runId]), excludePid) : [];
   return owned === null ? "ambiguous" : owned.length ? "live" : "absent";
 }
 
@@ -122,16 +170,15 @@ function isExecuting({ pid, startTicks }: OwnedProcess): boolean {
 }
 
 /** One bounded attempt: SIGTERM, then SIGKILL after the grace. Only the process
- * instances observed with this Run's marker are signalled. Returns the last proof. */
+ * instances observed with this Run's identity are signalled. Returns the last proof. */
 export async function killRunOwnedDescendants(
   runId: string, graceMs = defaultKillGraceMs(), excludePid = process.pid,
 ): Promise<RunOwnedProcessState> {
   if (!runId) return "absent";
-  const markers = runMarkers([runId]);
   const killAt = Date.now() + Math.max(0, graceMs);
   const endAt = killAt + FINAL_KILL_POLL_MS;
   for (;;) {
-    const owned = listOwnedProcesses(markers, excludePid);
+    const owned = listOwnedProcesses(runOwners([runId]), excludePid);
     if (owned === null) return "ambiguous";
     if (owned.length === 0) return "absent";
     const now = Date.now();

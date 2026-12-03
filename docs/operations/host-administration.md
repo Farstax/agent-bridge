@@ -76,6 +76,36 @@ work rather than relying on a later janitor to discover arbitrary leftovers.
 The expected end state of a host operation is therefore both functionally
 correct and free of unnecessary transient state introduced by that operation.
 
+## Temporary and persistent processes
+
+Bridge ends every process that a Run started when the Run ends, after a normal
+answer as well as after Stop. This includes processes detached with `setsid`,
+`nohup` or `&`. Provider-native background work is complete only if the provider
+waits for it before it ends its turn; a task it leaves running ends with the Run.
+
+A process that must keep running needs an owner other than the Run:
+
+- **Applications and development servers:** the platform's application
+  management, or a systemd unit. A transient unit is enough for a temporary
+  server:
+
+  ```bash
+  export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  systemd-run --user --unit=my-dev-server --working-directory="$PWD" npm run dev
+  systemctl --user status my-dev-server   # stop: systemctl --user stop my-dev-server
+  ```
+
+  The user manager must be running (`loginctl enable-linger`); otherwise use
+  `sudo systemd-run --uid="$(id -u)"`. systemd starts the process, so it does not
+  inherit the Run's identity. Do not use `--scope`: a scope is started by the Run.
+- **Authentication that waits for the user:** the recipes in the
+  `cli-auth-telegram` Skill, which carry their own time limit and cleanup.
+
+This is a lifecycle rule, not a sandbox. Bridge recognises a Run's processes by
+the marker in their environment, or by an inherited resource limit if they hide
+their environment. A process of another user (for example through `sudo`) and a
+process that deliberately removes its Run identity are outside it.
+
 ## Bounded helpers do not reduce authority
 
 Agent Bridge can still provide narrow helpers for common high-risk or

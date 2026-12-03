@@ -23,7 +23,7 @@ Use this skill whenever a user chatting over Telegram asks to connect, sign in, 
 
 ## Running the login
 
-Remove the Run markers (`env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID`) only from a login that must outlive its Run. You then own its timeout and cleanup; Bridge no longer does. Never use this for ordinary task work.
+Bridge ends what a Run started when the Run ends. A login that waits for the user must therefore leave the Run: a new session (`setsid`), its own time limit and cleanup, and no inherited output (otherwise the starting command waits for the login), no Run identity (`prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID`). The recipes below do all of this. All parts are needed; a plain `&` job ends with the Run. Use it for logins only, never for ordinary task work or applications.
 
 Each CLI behaves differently. Do not send the same instructions for all four.
 
@@ -35,7 +35,7 @@ If the current owning Run is itself Claude, do not launch Claude re-authenticati
 DISPLAY= <resolved-claude-bin> auth login
 ```
 
-Prints an OAuth URL, then may prompt for a pasted code. The login must survive the shell and Run that started it. Bridge ends every process that still carries the Run's markers when the Run ends, including detached ones. On the Linux host, detach the login with `setsid` and remove both Run markers from its environment, capture output in a private log, and keep stdin open through a named pipe:
+Prints an OAuth URL, then may prompt for a pasted code. The login must survive the shell and Run that started it. On the Linux host, detach it as below, capture output in a private log, and keep stdin open through a named pipe:
 
 ```bash
 umask 077
@@ -61,7 +61,7 @@ chmod 700 "$RUNTIME_DIR"
 test ! -e "$AUTH_PIPE" || test -p "$AUTH_PIPE" || { echo "Auth pipe path is occupied" >&2; exit 1; }
 if ! test -p "$AUTH_PIPE"; then mkfifo -m 600 "$AUTH_PIPE"; fi
 CLAUDE_CREDENTIAL_LOCK="$HOME/.agent-bridge/locks/claude-credentials.lock"
-"$SETSID_BIN" -f env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
+"$SETSID_BIN" -f prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
   pipe="$1"; flock_bin="$2"; timeout_bin="$3"; lock_file="$4"; claude_bin="$5"; log_file="$6"; pid_file="$7"; session_pid_file="$8"
   printf "%s\n" "$$" > "$session_pid_file"
   exec 3<>"$pipe"
@@ -71,9 +71,9 @@ CLAUDE_CREDENTIAL_LOCK="$HOME/.agent-bridge/locks/claude-credentials.lock"
   printf "%s\n" "$login_pid" > "$pid_file"
   wait "$login_pid"
   result=$?
-  if test "$result" -eq 124; then rm -f -- "$log_file" "$pipe" "$pid_file" "$session_pid_file"; fi
+  case "$result" in 124|137) rm -f -- "$log_file" "$pipe" "$pid_file" "$session_pid_file" ;; esac
   exit "$result"
-' claude-auth "$AUTH_PIPE" "$FLOCK_BIN" "$TIMEOUT_BIN" "$CLAUDE_CREDENTIAL_LOCK" "$CLAUDE_BIN" "$AUTH_LOG" "$AUTH_PID" "$AUTH_SESSION_PID"
+' claude-auth "$AUTH_PIPE" "$FLOCK_BIN" "$TIMEOUT_BIN" "$CLAUDE_CREDENTIAL_LOCK" "$CLAUDE_BIN" "$AUTH_LOG" "$AUTH_PID" "$AUTH_SESSION_PID" </dev/null >/dev/null 2>&1
 ```
 
 The login command runs under the exclusive credential lock. `timeout` terminates the attempt after 15 minutes, including time spent waiting for the lock, and the detached wrapper removes its log, pipe, and PID files on timeout. Poll the log briefly for the URL line. Before sharing the URL, use a separate shell invocation to confirm both recorded PIDs are alive, `claude-auth.pid` still runs the resolved `claude auth login` command, and the log contains the URL. With `setsid -f`, the session PID is also its session and process-group ID. If `setsid` or `timeout` is unavailable, do not fall back to a plain `&` job; use a supported persistent process manager or stop and explain the limitation.
@@ -82,13 +82,37 @@ Reply with the URL as a Markdown link plus: "After approving, reply here with th
 
 For a live attempt, write the code to the existing pipe (`printf '%s\n' "$CODE" > "$AUTH_PIPE"`) and confirm that `~/.claude/.credentials.json` exists, is non-empty, and has a newer modification time before reporting success. Keep the exclusive credential lock held for the full login. The log contains the temporary OAuth URL, so keep it private and remove the log, pipe, and PID files when the attempt finishes or expires.
 
-### Codex
+### Detached device login
+
+Codex and Grok share this recipe. Set `LOGIN_NAME` to `codex` or `grok`:
 
 ```bash
-<resolved-codex-bin> login --device-auth
+umask 077
+LOGIN_NAME=grok
+LOGIN_BIN="$(command -v "$LOGIN_NAME")" || { echo "$LOGIN_NAME is not installed" >&2; exit 1; }
+RUNTIME_DIR="$HOME/.agent-bridge/runtime/$LOGIN_NAME-auth"
+AUTH_LOG="$RUNTIME_DIR/$LOGIN_NAME-auth.log"
+AUTH_PID="$RUNTIME_DIR/$LOGIN_NAME-auth.pid"
+mkdir -p "$RUNTIME_DIR" && chmod 700 "$RUNTIME_DIR"
+if test -s "$AUTH_PID" && ps -p "$(cat "$AUTH_PID")" -o args= 2>/dev/null | grep -Fq "$LOGIN_BIN login --device-auth"; then
+  echo "A $LOGIN_NAME login is already running; do not start another one" >&2
+  exit 1
+fi
+setsid -f prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
+  log_file="$1"; pid_file="$2"; shift 2
+  printf "%s\n" "$$" > "$pid_file"
+  timeout --signal=TERM --kill-after=5s 900 "$@" </dev/null >"$log_file" 2>&1
+  result=$?
+  case "$result" in 0|124|137) rm -f -- "$log_file" "$pid_file" ;; esac
+  exit "$result"
+' device-login "$AUTH_LOG" "$AUTH_PID" "$LOGIN_BIN" login --device-auth </dev/null >/dev/null 2>&1
 ```
 
-Prints a URL and a device code. Codex polls the provider itself — no code needs relaying back through chat. Reply with the link and device code as a Markdown link + code, tell the user no further reply is needed, then poll for the credential file to appear before confirming.
+Poll the log briefly for the URL and code. The login ends by itself after 15 minutes. It removes its log and PID file on success and on expiry; after any other failure, read the log and then remove both files. To cancel an attempt, run `pkill -TERM -s "$(cat "$AUTH_PID")"` and remove both files. `setsid`, `prlimit` and `timeout` are part of the supported Linux host; if one is missing, stop and explain the limitation instead of using a plain `&` job.
+
+### Codex
+
+Use the detached device login with `LOGIN_NAME=codex`. It prints a URL and a device code. Codex polls the provider itself — no code needs relaying back through chat. Reply with the link and device code as a Markdown link + code, tell the user no further reply is needed, then poll for the credential file to appear before confirming.
 
 ### Agy (Antigravity)
 
@@ -96,22 +120,11 @@ Prints a URL and a device code. Codex polls the provider itself — no code need
 <resolved-agy-bin>
 ```
 
-Starts Agy's own provider-owned browser OAuth flow and prints a temporary browser URL; the session stays alive until the callback completes. Reply with the link and poll for the credential file rather than expecting a pasted-back code, unless the CLI's own output explicitly asks for one — if it does, relay it the same way as the Claude flow via a dedicated pipe.
+Starts Agy's own provider-owned browser OAuth flow and prints a temporary browser URL; the session stays alive until the callback completes. Keep this Run open while it waits; a detached Agy login is not a verified path. Reply with the link and poll for the credential file rather than expecting a pasted-back code, unless the CLI's own output explicitly asks for one — if it does, relay it the same way as the Claude flow via a dedicated pipe.
 
 ### Grok Build
 
-```bash
-<resolved-grok-bin> login --device-auth
-```
-
-`--device-code` is an alias. The device flow prints a verification URL and short user code, then Grok polls xAI for completion. The command must remain alive while the user approves it, so run it in the background with output captured under the runtime directory:
-
-```bash
-mkdir -p "$RUNTIME_DIR"
-( env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID "$GROK_BIN" login --device-auth >"$RUNTIME_DIR/grok-auth.log" 2>&1 & echo $! >"$RUNTIME_DIR/grok-auth.pid" )
-```
-
-Poll the log briefly for the verification URL and code, reply with them as a Markdown link + code, and tell the user no further reply is needed. Then poll for either supported Grok credential path before confirming. On timeout, kill the PID recorded in `grok-auth.pid` if it is still running, then remove the Grok auth log/PID files.
+Use the detached device login with `LOGIN_NAME=grok`. It prints a verification URL and a short user code, then Grok polls xAI for completion. Reply with them as a Markdown link + code, and tell the user no further reply is needed. Then poll for either supported Grok credential path before confirming.
 
 Do not use plain `grok login` in a headless/Telegram context because its default flow tries to launch a local browser. `XAI_API_KEY` is a supported Grok automation credential and Agent Bridge can route with it after native verification, but do not substitute it when the user asked to connect their own Grok account; use an API key only when the operator explicitly requested or approved that authentication method.
 

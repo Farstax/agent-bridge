@@ -76,7 +76,7 @@ const SERVICE_MARKER_ENV = "AGENT_BRIDGE_SERVICE_ID";
 export type ExecutionProcessState = "live" | "absent" | "ambiguous";
 
 export { readProcessStartTicks } from "./runOwnedProcesses.js";
-import { ACQUISITION_MARKER_ENV, RUN_MARKER_ENV, containRunProcesses, defaultKillGraceMs, getRunOwnedProcessState, readProcessStartTicks } from "./runOwnedProcesses.js";
+import { ACQUISITION_MARKER_ENV, RUN_MARKER_ENV, containRunProcesses, defaultKillGraceMs, getRunOwnedProcessState, readProcessStartTicks, withOwnerLimit } from "./runOwnedProcesses.js";
 
 function spawnedProcess(pid: number | undefined): { pid: number; startTicks: string } | null {
   const startTicks = readProcessStartTicks(pid);
@@ -422,8 +422,9 @@ export async function runSupervisedProcess(
     if (options.eventContext?.runId) childEnv[RUN_MARKER_ENV] = options.eventContext.runId;
     if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
     if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
-    const child = spawn(spawnInvocation.command, spawnInvocation.args, { cwd, shell: false, detached: true, env: childEnv });
-      if (options.stdin) child.stdin?.write(options.stdin);
+    const owned = withOwnerLimit(spawnInvocation, options.eventContext, cwd, childEnv);
+    const child = spawn(owned.command, owned.args, { cwd, shell: false, detached: true, env: childEnv });
+    if (options.stdin) child.stdin?.write(options.stdin);
     child.stdin?.end();
     if (options.chatId != null) registerProcess(options.chatId, child, options.eventContext?.runId ?? null);
     const pid = child.pid;
@@ -637,7 +638,8 @@ export async function runSupervisedStdioSession<T>(
   if (options.eventContext?.runId) childEnv[RUN_MARKER_ENV] = options.eventContext.runId;
   if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
   if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
-  const child = spawn(spawnInvocation.command, spawnInvocation.args, { cwd, shell: false, detached: true, env: childEnv });
+  const owned = withOwnerLimit(spawnInvocation, options.eventContext, cwd, childEnv);
+  const child = spawn(owned.command, owned.args, { cwd, shell: false, detached: true, env: childEnv });
   if (!child.stdin || !child.stdout || !child.stderr) {
     child.kill();
     throw new Error("ACP child is missing stdio pipes");

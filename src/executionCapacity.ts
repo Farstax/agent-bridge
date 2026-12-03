@@ -30,7 +30,8 @@ export function acquireRunExecutionCapacity(
   options: ExecutionCapacityOptions, executionId: string, acquisitionId: string, onLost: () => void,
 ): RunExecutionCapacity {
   const limit = options.maxConcurrentExecutions ?? 0;
-  if (limit === 0) return { release: () => {} };
+  // No slot to free, but what the turn left running ends with it all the same.
+  if (limit === 0) return { release: () => { void containRunProcesses(executionId); } };
   const coordinator = options.executionCapacityDb;
   if (!coordinator || limit <= 0) throw new Error("execution capacity coordinator is required");
   const claim = coordinator.acquireExecutionCapacity(limit, executionId, acquisitionId);

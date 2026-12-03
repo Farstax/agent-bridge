@@ -573,7 +573,8 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
   // Review 6178697940: the end of a provider turn does not prove that its
   // processes ended. The tool leaves the provider's process group, ignores
   // SIGTERM and has its own effect counter; its tracked parent exits first.
-  const escapedTool = (root: string, name = "tool") => {
+  const escapedTool = (root: string, environment: "readable" | "unreadable" = "readable") => {
+    const name = "tool";
     const effects = join(root, `${name}.effects`); const pidFile = join(root, `${name}.pid`);
     const alive = () => {
       try { return !readFileSync(`/proc/${readFileSync(pidFile, "utf8")}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; }
@@ -581,10 +582,16 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     cleanups.push(() => { try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* gone */ } });
     const tool = `process.on('SIGTERM',()=>{});const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));`
       + `setInterval(()=>fs.appendFileSync(${JSON.stringify(effects)},'x'),10);setTimeout(()=>process.exit(0),20000);`;
-    const leader = (stay: boolean) => `const fs=require('node:fs');require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(tool)}],{detached:true,stdio:'ignore'}).unref();`
+    // PR_SET_DUMPABLE=0 hides /proc/<pid>/environ from its own user, as ssh-agent and hardened CLIs do.
+    const hidden = `import ctypes,os,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nctypes.CDLL(None).prctl(4,0,0,0,0)\n`
+      + `open(${JSON.stringify(pidFile)},'w').write(str(os.getpid()))\nfor _ in range(2000):\n  open(${JSON.stringify(effects)},'a').write('x')\n  time.sleep(0.01)\n`;
+    const [toolCommand, toolArgs] = environment === "readable" ? [process.execPath, ["-e", tool]] : ["python3", ["-c", hidden]];
+    const leader = (stay: boolean) => `const fs=require('node:fs');require('node:child_process').spawn(${JSON.stringify(toolCommand)},${JSON.stringify(toolArgs)},{detached:true,stdio:'ignore'}).unref();`
       + `const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(effects)})){clearInterval(t);${stay ? "setTimeout(()=>{},20000)" : "process.exit(0)"}}},5);`;
     return {
-      alive, size: () => existsSync(effects) ? statSync(effects).size : 0,
+      alive,
+      hidden: () => { try { readFileSync(`/proc/${readFileSync(pidFile, "utf8")}/environ`); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "EACCES"; } },
+      size: () => existsSync(effects) ? statSync(effects).size : 0,
       run: (opts: any, stay = false) => cli.runCli(process.execPath, ["-e", leader(stay)], root, opts),
       /** A process that outlives the bounded SIGKILL wait cannot be made safely: withhold the signals instead. */
       survive: () => {
@@ -598,7 +605,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
   };
   const settleFor = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  it.each(["running", "delivering"] as const)("keeps Stop, the lane and the only slot fenced while an escaped tool survives (provider %s)", async (phase) => {
+  it.each([["running", "readable"], ["delivering", "readable"], ["running", "unreadable"], ["delivering", "unreadable"]] as const)("keeps Stop, the lane and the only slot fenced while an escaped tool survives (provider %s, environment %s)", async (phase, environment) => {
     vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
     const delivery = gate(); const delivering = gate();
     const executed: string[] = [];
@@ -611,10 +618,10 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     }, { cap: 1, busy: "queue", leaseMs: 300, deliver: async (chat, text) => {
       if (phase === "delivering" && chat === "1" && text === "answer 1") { delivering.open(); await delivery.wait; }
     } });
-    tool = escapedTool(h.root);
+    tool = escapedTool(h.root, environment);
     const release = tool.survive();
     const work: Array<Promise<unknown>> = [h.submit("1", "original work").catch(() => undefined)];
-    await (phase === "delivering" ? delivering.wait : vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0)));
+    await (phase === "delivering" ? delivering.wait : vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0), { timeout: 5_000 }));
     let confirmed = false;
     const stop = Promise.resolve(h.userStop("1")).then((result) => { if (surface === OUTWARD_ACP_SURFACE) confirmed = result === "confirmed"; });
     work.push(stop, h.submit("1", "replacement work").catch(() => undefined), h.submit("2", "other lane").catch(() => undefined));
@@ -623,6 +630,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
       // Past SIGTERM grace and the bounded SIGKILL wait.
       await settleFor(1_800);
       expect(tool.alive()).toBe(true);
+      if (environment === "unreadable") expect(tool.hidden()).toBe(true);
       expect(executed).toHaveLength(1);
       expect(stopConfirmed()).toBe(false);
       expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
@@ -657,7 +665,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     }, { cap: 1, leaseMs: 300 });
     tool = escapedTool(h.root);
     const first = h.submit("1", "original work");
-    await vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0), { timeout: 5_000 });
     const next = h.submit("1", "next task");
     await first;
     await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 8_000, interval: 50 });
@@ -685,19 +693,35 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(new Set(executed).size).toBe(3);
   }, 20_000);
 
-  it("holds the slot of a /btw side execution until its escaped tool has ended", async () => {
+  it.each([[0, "readable"], [1, "readable"], [0, "unreadable"], [1, "unreadable"]] as const)("ends the escaped tool of a /btw side execution with host cap %i (environment %s)", async (cap, environment) => {
     vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
     let tool!: ReturnType<typeof escapedTool>;
-    const h = harness(surface, async (_prompt, opts) => { await tool.run(opts); return { text: "side answer", sessionId: "side" }; }, { cap: 1 });
-    tool = escapedTool(h.root);
+    const h = harness(surface, async (_prompt, opts) => { await tool.run(opts); return { text: "side answer", sessionId: "side" }; }, { cap });
+    tool = escapedTool(h.root, environment);
     const release = tool.survive();
+    // The answer waits for neither the tool nor a slot.
     await expect(h.engine.executeSurfaceNeutralBtw("side question", h.chatKey("1"))).resolves.toBe("side answer");
     await settleFor(300);
     expect(tool.alive()).toBe(true);
-    expect(h.db.executionCapacityCount()).toBe(1);
+    expect(h.db.executionCapacityCount()).toBe(cap);
+    expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(false);
     release();
+    await vi.waitFor(() => expect(tool.alive()).toBe(false), { timeout: 5_000 });
     await vi.waitFor(() => expect(h.db.executionCapacityCount()).toBe(0), { timeout: 5_000 });
-    expect(tool.alive()).toBe(false);
+  }, 15_000);
+
+  it("frees a conversation whose final cleanup met a transient database failure", async () => {
+    const executed: string[] = []; let failing = false;
+    const h = harness(surface, async (prompt) => { executed.push(prompt); return { text: `answer ${executed.length}`, sessionId: "native" }; },
+      { leaseMs: 300, deliver: async (_chat, text) => { if (text === "answer 1") { failing = true; setTimeout(() => { failing = false; }, 150); } } });
+    const ownsLock = h.db.ownsLock.bind(h.db);
+    vi.spyOn(h.db, "ownsLock").mockImplementation((lane) => { if (failing) throw new Error("SQLITE_IOERR: disk I/O error"); return ownsLock(lane); });
+    await h.submit("1", "original work").catch(() => undefined);
+    await vi.waitFor(() => expect(failing).toBe(false));
+    await h.submit("1", "next task").catch(() => undefined);
+    await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 5_000 });
+    expect(executed[1]).toContain("next task");
+    await vi.waitFor(() => expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(false), { timeout: 5_000 });
   }, 15_000);
 
   // An augmentation in flight is never abort authority for the original Run.

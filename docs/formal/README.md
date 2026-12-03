@@ -307,7 +307,10 @@ in `Claim`, `NoSecondProvider` is violated; without it in `Recover` or `Unlock`,
 `LaneCoversProcesses` is violated. These counts supersede the earlier ones.
 
 The model assumes that a process eventually ends and that an owner can observe it.
-Host slots, signals, the process table and processes that drop their markers or
-run as another user are outside it. `test/crossSurfaceLifecycle.test.ts` uses a
+Host slots, signals, the process table and processes that drop their identity or
+run as another user are outside it. How a process is attributed to its Run is
+also outside it: `test/cliSupervisorMatrix.test.ts` proves that with a process
+that hides its environment, beside unrelated hidden processes. Review 6179398050
+changed only that attribution, so the transitions and counts are unchanged. `test/crossSurfaceLifecycle.test.ts` uses a
 real detached tool, withheld signals and an unreadable process table;
 `test/laneRecovery.test.ts` covers an expired lane under a terminal Run row.

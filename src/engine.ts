@@ -239,6 +239,7 @@ export interface SurfaceNeutralTurnInput {
 
 export const MAX_QUEUE_DEPTH = 5;
 const STOP_CONFIRMATION_MS = 6_000;
+const FINAL_SETTLEMENT_ATTEMPTS = 10;
 const EXECUTION_CAPACITY_NOTICE = "All agents are currently busy. I've queued your request and will start automatically when capacity is available.";
 
 const ENGINE_CONTEXT_MAX_CHARS = parseInt(process.env.BRIDGE_CONTEXT_MAX_CHARS ?? "") || DEFAULT_CONTEXT_MAX_CHARS;
@@ -1135,27 +1136,30 @@ export class BridgeEngine {
     } finally {
       // A failed attempt may still hold the slot; release it before the queue drains.
       lease?.release();
-      const cancellation = this.laneCoordinator.getCancellation(executionLane);
-      if (outcome == null) outcome = cancellation ? "fenced" : "failed";
-      if (admissionCommitted && !this.db.ownsLock(laneHandle)) EventStore.settleFencedRun(this.db, runId);
-      else if (admissionCommitted && !runSettled && outcome !== "deferred") {
-        // The lane is still ours, so this Run's final disposition is too.
-        try {
-          settle(cancellation || outcome === "fenced"
-            ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
-            : { status: "failed", reason: "prompt execution failed" });
-        } catch (error) {
-          // Abandoned-lane recovery settles the Run if this transaction cannot.
-          console.error(`[${this.kind}] final Run settlement failed runId=${runId}`, error);
-        }
-      }
-      if (!admissionCommitted && ordinaryId && (cancellation || outcome === "fenced" || outcome === "failed")) {
-        settleRunContinuation(this.db, ordinaryId, cancellation || outcome === "fenced" ? "cancelled" : "failed",
-          cancellation ? "Run cancelled by user" : outcome === "fenced" ? "Run lost execution ownership" : "Run failed",
-          Date.now(), ordinaryClaimToken);
-      }
-      if (lockHeartbeat) clearInterval(lockHeartbeat);
       try {
+        const cancellation = this.laneCoordinator.getCancellation(executionLane);
+        if (outcome == null) outcome = cancellation ? "fenced" : "failed";
+        // Only this live owner can settle its Run, so a transient write failure is
+        // retried under the held lane instead of leaving the Run running for good.
+        for (let attempt = 1; admissionCommitted && !runSettled && outcome !== "deferred"; attempt += 1) {
+          try {
+            if (!this.db.ownsLock(laneHandle)) EventStore.settleFencedRun(this.db, runId);
+            else settle(cancellation || outcome === "fenced"
+              ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
+              : { status: "failed", reason: "prompt execution failed" });
+            break;
+          } catch (error) {
+            console.error(`[${this.kind}] final Run settlement failed runId=${runId} attempt=${attempt}`, error);
+            if (attempt === FINAL_SETTLEMENT_ATTEMPTS || !this.db.raw.open) break;
+            await new Promise((resolve) => setTimeout(resolve, this.db.lockHeartbeatMs));
+          }
+        }
+        if (!admissionCommitted && ordinaryId && (cancellation || outcome === "fenced" || outcome === "failed")) {
+          settleRunContinuation(this.db, ordinaryId, cancellation || outcome === "fenced" ? "cancelled" : "failed",
+            cancellation ? "Run cancelled by user" : outcome === "fenced" ? "Run lost execution ownership" : "Run failed",
+            Date.now(), ordinaryClaimToken);
+        }
+        if (lockHeartbeat) clearInterval(lockHeartbeat);
         // Neither a drained successor nor another owner may use this lane while a process of the Run survives.
         if (admissionCommitted) await containRunProcesses(runId);
         if (!capacityPendingHeld && drainOnCompletion && !this.laneCoordinator.isResetting(executionLane)) {
@@ -1165,6 +1169,8 @@ export class BridgeEngine {
           this.db.unlock(laneHandle);
         }
       } finally {
+        // Local ownership ends here whatever the database did; the durable lock keeps its own recovery.
+        if (lockHeartbeat) clearInterval(lockHeartbeat);
         if (lifecycleToken) completeExecutionLifecycle(executionLane, lifecycleToken);
       }
     }
@@ -1497,7 +1503,9 @@ export class BridgeEngine {
         if (handle) await this._drainQueueAndUnlock(handle, undefined, 0, false);
       } finally {
         finish();
-        if (handle && !this.laneCoordinator.hasCancellation(executionLane) && this.db.ownsLock(handle)) this.db.unlock(handle);
+        // A later cancellation that interrupted this drain may already be draining the same lane handle.
+        if (handle && !this.laneCoordinator.hasCancellation(executionLane) && !this.laneCoordinator.getDrainer(executionLane)
+          && this.db.ownsLock(handle)) this.db.unlock(handle);
       }
     })();
     return record;

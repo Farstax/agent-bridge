@@ -1,3 +1,4 @@
+import { areAcquisitionProcessesAbsent, containRunProcesses, getRunOwnedProcessState } from "../src/runOwnedProcesses.js";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -492,3 +493,42 @@ describe("12. abort and shutdown wait for the full process tree, not just the le
   }, 8_000);
 });
 
+
+describe("13. ownership of processes that hide their environment", () => {
+  const hide = "import ctypes,time;ctypes.CDLL(None).prctl(4,0,0,0,0);print('hidden',flush=True);time.sleep(20)";
+  const unreadable = (pid: number) => { try { readFileSync(`/proc/${pid}/environ`); return false; } catch { return true; } };
+  const running = (pid: number) => { try { return !readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; } };
+
+  it("contains the Run's own one, and neither touches nor waits for unrelated ones", async () => {
+    const runId = `hidden-${Date.now()}-${Math.random()}`; const acquisitionId = `acquisition-${runId}`;
+    const pidFile = join(cliTestCwd, `hidden-${Math.random()}.pid`);
+    // Same user, unreadable, live for the whole test: one outside every Run, one of another live Run.
+    const bystander = spawn("python3", ["-c", hide], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    await new Promise((resolve) => bystander.stdout!.once("data", resolve));
+    const other = runCliAsync("python3", ["-c", hide], cliTestCwd, { chatId: "hidden-other", eventContext: { runId: `${runId}-other`, bot: "codex", chatId: "2", chatKey: "2", acquisitionId: `${acquisitionId}-other` } });
+    try {
+      await runCliAsync(process.execPath, ["-e",
+        `const c=require('node:child_process').spawn('python3',['-c',${JSON.stringify(hide)}],{detached:true,stdio:['ignore','pipe','ignore']});`
+        + `c.stdout.once('data',()=>{require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));process.exit(0)})`],
+      cliTestCwd, { chatId: "hidden-owner", eventContext: { runId, bot: "codex", chatId: "1", chatKey: "1", acquisitionId } });
+      const tool = Number(readFileSync(pidFile, "utf8"));
+      expect([unreadable(tool), unreadable(bystander.pid!), running(tool)]).toEqual([true, true, true]);
+      expect(getRunOwnedProcessState(runId)).toBe("live");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(false);
+      await containRunProcesses(runId);
+      expect(running(tool)).toBe(false);
+      expect(getRunOwnedProcessState(runId)).toBe("absent");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(true);
+      expect(running(bystander.pid!)).toBe(true);
+      expect(getRunOwnedProcessState(`${runId}-other`)).toBe("live");
+    } finally {
+      bystander.kill("SIGKILL");
+      await abortCliProcessAndWait("hidden-other"); await other.catch(() => undefined);
+    }
+  }, 15_000);
+
+  it("still reports a missing provider executable as a spawn failure", async () => {
+    await expect(runCliAsync("agent-bridge-no-such-provider", [], cliTestCwd, { eventContext: { runId: "missing-binary", bot: "codex", chatId: "1", chatKey: "1" } }))
+      .rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
