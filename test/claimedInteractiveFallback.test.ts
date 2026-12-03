@@ -23,7 +23,6 @@ describe("claimed interactive fallback", () => {
       await expect(dispatchClaimedInteractiveWithFallback(message, "discord-channel", {
         engines: { codex: { executeClaimedMessage } },
         fallbackChain,
-        exhaustedChats: new Set<string>(),
         db,
         notify: vi.fn(),
       })).resolves.toBe("committed");

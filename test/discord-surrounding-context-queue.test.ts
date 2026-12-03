@@ -67,7 +67,6 @@ describe("Discord passive context queue authority", () => {
       }, {
         engines: { codex: engine },
         fallbackChain,
-        exhaustedChats: new Set(),
         db: database,
         notify: vi.fn(),
       });

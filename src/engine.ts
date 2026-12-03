@@ -1125,7 +1125,8 @@ export class BridgeEngine {
       lease?.release();
       const cancellation = this.laneCoordinator.getCancellation(executionLane);
       if (outcome == null) outcome = cancellation ? "fenced" : "failed";
-      if (admissionCommitted && !activeTaskCommitted && outcome !== "deferred" && this.db.ownsLock(laneHandle)) {
+      if (admissionCommitted && !this.db.ownsLock(laneHandle)) EventStore.settleFencedRun(this.db, runId);
+      else if (admissionCommitted && !activeTaskCommitted && outcome !== "deferred") {
         // The lane is still ours, so this Run's final disposition is too. A live
         // user-authorised augmentation transfers the cancelled input to the next Run.
         try {

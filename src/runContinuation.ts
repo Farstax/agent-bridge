@@ -1296,13 +1296,14 @@ export async function scanRunContinuations(
     }
     const claimed = claimDueRunContinuation(db, candidate.id, nowMs, options);
     if (!claimed) continue;
+    const dispatchedAt = Date.now();
     let failure: unknown;
     try { await dispatch(claimed); }
     catch (error) {
       failure = error;
       console.error(`[run-continuation] dispatch failed id=${claimed.id}`, error);
     }
-    settleDispatchedContinuation(db, claimed, failure, nowMs);
+    settleDispatchedContinuation(db, claimed, failure, nowMs + Date.now() - dispatchedAt);
   }
 }
 
@@ -1330,7 +1331,7 @@ function settleDispatchedContinuation(db: BridgeDb, claimed: RunContinuation, fa
   const disposition = ordinarySuccessorDisposition(db, current);
   if (disposition) settle(disposition.outcome, disposition.error);
   else if (current.successorRunId || db.hasPendingMessageForCorrelationKey(current.surfaceIdentity, key(current.id))) return;
-  else if (Date.parse(current.expiresAt) <= Date.now()) settle("expired");
+  else if (Date.parse(current.expiresAt) <= nowMs) settle("expired");
   else settle("failed", detail ?? "continuation was not admitted");
 }
 

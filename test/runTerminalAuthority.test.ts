@@ -160,7 +160,7 @@ describe("durable Run terminal authority", () => {
     db.close();
   });
 
-  it("settles a completed Run when a later message fences final delivery", async () => {
+  it("keeps a live owner's finished Run when its lease lapses before final delivery", async () => {
     const path = sqlitePath("fenced-delivery");
     let now = Date.parse("2026-07-15T10:00:00.000Z");
     const runA = openDb(path, { serviceId: "test", runId: "a", lockLeaseMs: 100, clock: () => now });
@@ -189,7 +189,7 @@ describe("durable Run terminal authority", () => {
       expect(runCliAsync).toHaveBeenCalled();
     });
     now += 101;
-    expect(runB.acquireLock("test", "100")).not.toBeNull();
+    expect(runB.acquireLock("test", "100")).toBeNull();
     release();
     await active;
 

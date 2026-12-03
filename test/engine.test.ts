@@ -1103,7 +1103,7 @@ describe("BridgeEngine", () => {
     });
   });
 
-  describe("onCapacityExhausted hook", () => {
+  describe("exhausted provider capacity", () => {
     it("rejects a fabricated queue claim and settles an actual exhausted admission once", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const runCli = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
@@ -1162,11 +1162,10 @@ describe("BridgeEngine", () => {
       expect(client.sendMessage).toHaveBeenCalledTimes(1);
     });
 
-    it("calls onCapacityExhausted when CLI throws a capacity error", async () => {
+    it("reports an exhausted capacity rejection once to the user", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const runCli = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
       const client = makeMockClient();
-      const exhaustedChats: string[] = [];
       const engine = new BridgeEngine(
         {
           surfaceIdentity: "test",
@@ -1175,7 +1174,6 @@ describe("BridgeEngine", () => {
           allowedUserIds: new Set(["42"]),
           executionMode: "safe",
           pollIntervalMs: 1000, workingDir: process.cwd(),
-          hooks: { onCapacityExhausted: async (chatKey) => { exhaustedChats.push(chatKey); } },
         },
         db,
         client,
@@ -1183,17 +1181,16 @@ describe("BridgeEngine", () => {
       );
 
       await engine.handleMessages([makeMessage("hello")]);
-      expect(exhaustedChats).toHaveLength(1);
-      expect(exhaustedChats[0]).toBe("100");
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+      expect(db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "failed" }]);
     });
 
-    it("signals auth-required fallback without sending the masked provider error", async () => {
+    it("never sends the masked provider error", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const runCli = vi.fn().mockRejectedValue(
         attachProviderFailureEvidence(new Error("Internal error: Failed to authenticate: OAuth session expired and could not be refreshed"), { promptSubmitted: false }),
       );
       const client = makeMockClient();
-      const authRequired = vi.fn();
       const engine = new BridgeEngine(
         {
           surfaceIdentity: "test",
@@ -1202,7 +1199,6 @@ describe("BridgeEngine", () => {
           allowedUserIds: new Set(["42"]),
           executionMode: "safe",
           pollIntervalMs: 1000, workingDir: process.cwd(),
-          hooks: { onAuthRequired: authRequired },
         },
         db,
         client,
@@ -1211,35 +1207,10 @@ describe("BridgeEngine", () => {
 
       await engine.handleMessages([makeMessage("hello")]);
 
-      expect(authRequired).toHaveBeenCalledOnce();
-      expect(authRequired).toHaveBeenCalledWith("100");
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
       expect(client.sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({
         text: expect.stringContaining("Internal error"),
       }));
-    });
-
-    it("does not call onCapacityExhausted for non-capacity errors", async () => {
-      const { BridgeEngine } = await import("../src/engine.js");
-      const runCli = vi.fn().mockRejectedValue(new Error("some other error"));
-      const client = makeMockClient();
-      const exhaustedCalled = vi.fn();
-      const engine = new BridgeEngine(
-        {
-          surfaceIdentity: "test",
-          kind: "codex",
-          botConfig: { command: "codex", modelPreference: [] },
-          allowedUserIds: new Set(["42"]),
-          executionMode: "safe",
-          pollIntervalMs: 1000, workingDir: process.cwd(),
-          hooks: { onCapacityExhausted: exhaustedCalled },
-        },
-        db,
-        client,
-        acpEngineExec(runCli),
-      );
-
-      await engine.handleMessages([makeMessage("hello")]);
-      expect(exhaustedCalled).not.toHaveBeenCalled();
     });
 
     it("clears session ID, remembers recent turns, and retries with context on invalid session error", async () => {
@@ -2225,7 +2196,7 @@ describe("BridgeEngine", () => {
       expect(sentText).not.toContain("model-2");
     });
 
-    it("settles Run as failed and does not strand running state when onProviderFallbackRequested rejects", async () => {
+    it("settles Run as failed and does not strand running state when the failure notice rejects", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const client = makeMockClient();
       const runCli = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("rate limit reached"), { promptSubmitted: false }));
@@ -2238,17 +2209,13 @@ describe("BridgeEngine", () => {
           executionMode: "safe",
           pollIntervalMs: 1000,
           workingDir: process.cwd(),
-          hooks: {
-            onProviderFallbackRequested: async () => {
-              throw new Error("network partition during fallback notification");
-            },
-          },
         },
         db,
         client,
         acpEngineExec(runCli),
       );
 
+      client.sendMessage.mockRejectedValue(new Error("network partition during failure notice"));
       await engine.handleMessages([makeMessage("do work")]);
       const runs = db.raw.prepare("SELECT * FROM bridge_runs").all() as any[];
       expect(runs).toHaveLength(1);

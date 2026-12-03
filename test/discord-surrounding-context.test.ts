@@ -165,7 +165,6 @@ describe("Discord passive surrounding context", () => {
     }, {
       engines: { cursor: engine },
       fallbackChain,
-      exhaustedChats: new Set(),
       db: database,
       notify: vi.fn(),
     });
@@ -200,7 +199,6 @@ describe("Discord passive surrounding context", () => {
     const deps = {
       engines: { codex: discordEngine },
       fallbackChain,
-      exhaustedChats: new Set<string>(),
       db: database,
       notify: vi.fn(),
     };

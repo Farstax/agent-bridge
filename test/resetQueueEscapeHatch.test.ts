@@ -75,7 +75,6 @@ describe("/reset queue escape hatch", () => {
       await interactiveBot.dispatchInteractiveWithFallback(resetUpdate(1), "100", {
         engines: { codex: engine },
         fallbackChain,
-        exhaustedChats: new Set(),
         db,
         notify: vi.fn(),
       } as any);

@@ -1439,6 +1439,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       );
     } finally {
       executionCapacity.release();
+      if (eventStore && !db.ownsLock(lane)) EventStore.settleFencedRun(db, runId);
       if (signalAbort) input.signal.removeEventListener("abort", signalAbort);
       if (stopPoll) {
         clearInterval(stopPoll);

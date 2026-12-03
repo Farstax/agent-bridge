@@ -69,7 +69,6 @@ describe("Codex in-band systemError capacity wording", () => {
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive",
          () => true);
     const notifications: string[] = [];
-    const fallbackRequests = new Map<string, import("../src/engine.js").ProviderFallbackReason>();
 
     // The exact in-band system-error wording observed in production
     // (src/acp/client.ts's AcpSystemError, thrown from a `threadStatus.type
@@ -90,18 +89,13 @@ describe("Codex in-band systemError capacity wording", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey: string, reason: import("../src/engine.js").ProviderFallbackReason) => {
-            fallbackRequests.set(chatKey, reason);
-          },
-        },
       },
       db,
       client,
       { runCli, runProviderInvocation: asAcpAdapter(runCli) },
     );
     const engines = { codex: makeEngine("codex", codexRun), claude: makeEngine("claude", claudeRun) };
-    const deps = { engines, fallbackChain, fallbackRequests, db, notify: async (message: string) => { notifications.push(message); } };
+    const deps = { engines, fallbackChain, db, notify: async (message: string) => { notifications.push(message); } };
 
     try {
       setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, "codex");

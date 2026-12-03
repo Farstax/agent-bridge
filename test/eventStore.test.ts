@@ -29,16 +29,16 @@ describe("EventStore", () => {
     const id = db.enqueueMsg(surfaceIdentity, identity.chatKey, { prompt: "accepted work", chatId: "failure-transaction", chatType: "private" });
     const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
     expect(db.claimNextPendingMsg(lane)?.id).toBe(id);
-    const input = { lane, runId: "failure-run", pendingIds: [id], reason: "provider failed" };
-    expect(EventStore.settleAcceptedFailure(db, input)).toEqual({ kind: "retained" });
-    expect(db.getPendingRunLink(lane, id)).toBeNull();
+    const input = { lane, runId: "failure-run", pendingIds: [id], correlationKeys: [], terminal: { status: "failed" as const, reason: "provider failed" } };
+    expect(EventStore.settleAcceptedRun(db, input)).toEqual({ kind: "retained" });
+    expect(db.getPendingAdmission(lane, id)?.admittedRunId ?? null).toBeNull();
     expect(db.ownsPendingClaim(lane, id)).toBe(true);
     new EventStore(db, identity).admitRun(input.runId, identity.chatKey, "codex", { handle: lane, ids: [id] });
-    expect(db.getPendingRunLink(lane, id)).toBe(input.runId);
-    expect(() => EventStore.settleAcceptedFailure(db, { ...input, projectTerminal: () => { throw new Error("projection failed"); } })).toThrow("projection failed");
+    expect(db.getPendingAdmission(lane, id)?.admittedRunId ?? null).toBe(input.runId);
+    expect(() => EventStore.settleAcceptedRun(db, { ...input, project: () => { throw new Error("projection failed"); } })).toThrow("projection failed");
     expect(db.getRun(input.runId)?.status).toBe("running");
-    expect(db.getPendingRunLink(lane, id)).toBe(input.runId);
-    expect(EventStore.settleAcceptedFailure(db, input)).toEqual({ kind: "terminal", retired: true });
+    expect(db.getPendingAdmission(lane, id)?.admittedRunId ?? null).toBe(input.runId);
+    expect(EventStore.settleAcceptedRun(db, input)).toEqual({ kind: "terminal", status: "failed" });
     expect(db.getRun(input.runId)?.status).toBe("failed");
     expect(db.hasAnyPendingMessageId(surfaceIdentity, identity.chatKey, [id])).toBe(false);
   });
@@ -97,8 +97,12 @@ describe("EventStore", () => {
       runId: "r-stop", bot: "codex", chatId: "conversation", chatKey: identity.chatKey,
       text: "late answer", sessionId: "native",
     }));
-    store.finalizeRun("r-stop", { status: "cancelled", reason: "user" }, true);
-    store.finalizeRun("r-stop");
+    const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
+    const settle = (runId: string, terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"], stopped?: () => string) =>
+      EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: [], correlationKeys: [], terminal, stopped });
+    // Stop observed inside the settlement transaction outranks a staged completion.
+    expect(settle("r-stop", { status: "done", store }, () => "user")).toEqual({ kind: "terminal", status: "cancelled" });
+    expect(() => settle("r-stop", { status: "done", store })).toThrow("already settled");
     expect(db.getRun("r-stop")).toMatchObject({ status: "cancelled" });
     expect(db.getEventsForRun("r-stop").some((event) => event.type === "run.completed")).toBe(false);
     expect(listRunContinuations(db, surfaceIdentity)[0]).toMatchObject({ state: "cancelled" });
@@ -108,7 +112,7 @@ describe("EventStore", () => {
       provider: "codex", afterSeconds: 60, reason: "quota", capacityWait: true,
       ...(surfaceIdentity === "acp:outward" ? { outward: { sessionId: "workstream", prompt: "original task", attachmentCount: 0 } }
         : { delivery: { chatId: "conversation", chatType: "private" } }) });
-    capacity.finalizeRun("r-capacity", { status: "failed", reason: "capacity" });
+    settle("r-capacity", { status: "failed", reason: "capacity" });
     expect(listRunContinuations(db, surfaceIdentity).find((wait) => wait.id === "r-capacity"))
       .toMatchObject({ state: "pending", capacityWait: true });
   });

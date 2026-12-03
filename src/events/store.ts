@@ -213,13 +213,22 @@ export class EventStore {
       }
       const status: SettledStatus = db.getRun(runId).status;
       for (const key of input.correlationKeys) {
-        input.projectReceipt?.(key, settleQueueCorrelation(db, key, {
+        // Settle first: an absent projection must never skip the durable origin.
+        const disposition = settleQueueCorrelation(db, key, {
           status, runId, ...(status === "failed" ? { reason: db.getRun(runId).error ?? undefined } : {}),
-        }, input.claimToken));
+        }, input.claimToken);
+        input.projectReceipt?.(key, disposition);
       }
       if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
       return { kind: "terminal", status };
     }));
+  }
+
+  /** The lane was lost without a recovery that settled this Run. Its own owner
+   * may still record that the Run ended fenced; the terminal CAS keeps any
+   * settlement that another owner already made. */
+  static settleFencedRun(db: BridgeDb, runId: string): void {
+    if (db.getRun(runId)?.status === "running") new EventStore(db, undefined, runId).finalizeRun(runId, { status: "cancelled", reason: "fenced" });
   }
 
   private static transferToCapacityWait(

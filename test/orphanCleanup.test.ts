@@ -13,17 +13,16 @@ describe("startup orphan reconciliation", () => {
     const entrypoints = [
       "src/index-interactive.ts",
       "src/index-discord-interactive.ts",
-          ];
+      "src/index-slack-interactive.ts",
+    ];
 
     for (const entrypoint of entrypoints) {
       const source = readSource(entrypoint);
       expect(source, `${entrypoint} should rely on service-scoped cleanup`).not.toContain("pkill");
       expect(source, `${entrypoint} should not kill CLI processes by global pattern`).not.toContain("killOrphanedCli");
-      expect(source, `${entrypoint} should invoke guarded reconciliation`).toContain("reconcileOrphanedRuns");
-      expect(source, `${entrypoint} should provide a process-liveness proof`).toContain("getExecutionProcessState");
+      expect(source, `${entrypoint} should start from the shared lane recovery`).toContain("recoverPendingQueues()");
+      expect(source, `${entrypoint} should report interrupted direct Runs`).toContain("onRunInterrupted");
+      expect(source, `${entrypoint} must not choose its own reconciliation policy`).not.toMatch(/recoverLane|recoverSurfaceLanes|lease_expires_at/);
     }
-    const discord = readSource("src/index-discord-interactive.ts");
-    expect(discord).toContain("reconciliationReady");
-    expect(discord).toMatch(/reconciliationReady\s*\.then/);
   });
 });

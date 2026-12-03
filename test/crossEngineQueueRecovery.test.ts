@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.js";
@@ -150,6 +150,8 @@ describe("cross-engine queue recovery", () => {
     const db = openDb(":memory:", { lockLeaseMs: 300 });
     const run = vi.fn().mockResolvedValue(claudeResult("new work", "new-session"));
     const engine = makeEngine("codex", db, makeMockClient(), run);
+    // The dead owner's provider still runs: only its exit contains the Run.
+    const provider = spawn("sleep", ["30"], { env: { AGENT_BRIDGE_RUN_ID: "interrupted" }, stdio: "ignore" });
     try {
       const chatKey = "100";
       const id = db.enqueueMsg(SURFACE, chatKey, { prompt: "interrupted objective", chatId: 100, chatType: "private" });
@@ -165,12 +167,14 @@ describe("cross-engine queue recovery", () => {
       await engine.recoverPendingQueue(chatKey);
       expect(run).not.toHaveBeenCalled();
       expect(db.pendingMsgCount(SURFACE, chatKey)).toBe(2);
-      db.updateRunFailed("interrupted", "contained orphan");
+      provider.kill("SIGKILL");
       await vi.waitFor(() => expect(db.pendingMsgCount(SURFACE, chatKey)).toBe(0));
       expect(run).toHaveBeenCalledTimes(1);
       expect(run.mock.calls[0][1][1]).toContain("new objective");
       expect(run.mock.calls[0][1][1]).not.toContain("interrupted objective");
+      expect(db.getRun("interrupted")).toMatchObject({ status: "failed" });
     } finally {
+      provider.kill("SIGKILL");
       db.close();
     }
   });
@@ -234,7 +238,6 @@ describe("cross-engine queue recovery", () => {
       engines,
       fallbackChain: new ProviderFallbackChain(["codex", "grok"], db, "telegram:interactive",
          () => true),
-      exhaustedChats: new Set<string>(),
       db,
       notify: vi.fn(),
     };
@@ -286,7 +289,6 @@ describe("cross-engine queue recovery", () => {
       engines,
       fallbackChain: new ProviderFallbackChain(["codex", "grok"], db, "telegram:interactive",
          () => true),
-      exhaustedChats: new Set<string>(),
       db,
       notify: vi.fn(),
     };

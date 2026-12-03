@@ -209,7 +209,6 @@ describe("scheduled companion routines", () => {
         },
       },
       fallbackChain,
-      exhaustedChats: new Set(),
       db,
       notify: async () => undefined,
     });

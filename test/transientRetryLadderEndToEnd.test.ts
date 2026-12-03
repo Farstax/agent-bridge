@@ -92,7 +92,6 @@ describe("end-to-end transient retry ladder: exactly 3 total attempts before fal
   it("a persistent transient failure produces exactly 3 real attempts (tier 1's 2 same-session + tier 2's 1 fresh-session), then falls back", async () => {
     runAcpTurnMock.mockRejectedValue(new Error("Selected model is at capacity. Please try a different model."));
 
-    const fallbackRequests: string[] = [];
     const client = makeMockClient();
     const { BridgeEngine } = await import("../src/engine.js");
     const engine = new BridgeEngine(
@@ -103,9 +102,6 @@ describe("end-to-end transient retry ladder: exactly 3 total attempts before fal
         allowedUserIds: new Set(["42"]),
         executionMode: "safe",
         pollIntervalMs: 1000,
-        hooks: {
-          onProviderFallbackRequested: async (_chatKey: string, reason: string) => { fallbackRequests.push(reason); },
-        },
       },
       db, client, {},
     );
@@ -116,6 +112,6 @@ describe("end-to-end transient retry ladder: exactly 3 total attempts before fal
     // Tier 2 (same provider, fresh session, inside engine.ts): 1 attempt,
     // with tier 1 suppressed for it. 2 + 1 = 3 total, not 4.
     expect(runAcpTurnMock).toHaveBeenCalledTimes(3);
-    expect(fallbackRequests).toEqual(["provider_transport_failure"]);
+    expect(db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "failed" }]);
   }, 15_000);
 });

@@ -1,3 +1,4 @@
+import { admitSuccessor } from "./support/admitSuccessor.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { rmSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
@@ -686,7 +687,7 @@ describe("ordinary Run continuation", () => {
       afterSeconds: 5,
     }, 1_000);
 
-    const dispatch = vi.fn(async () => undefined);
+    const dispatch = vi.fn(async (wake: RunContinuation) => { admitSuccessor(db, wake); });
     await scanRunContinuations(db, "telegram:interactive", dispatch, 6_000);
     expect(dispatch).not.toHaveBeenCalled();
     expect(listRunContinuations(db)[0].state).toBe("pending");
@@ -726,11 +727,10 @@ describe("ordinary Run continuation", () => {
 
     const continuationCallback = async (continuation: RunContinuation) => {
       const turn = buildTelegramRunContinuationTurn(continuation, 42);
-      return dispatchInteractiveTurnWithFallback(turn, deps, new Set([continuation.provider]));
+      return dispatchInteractiveTurnWithFallback(turn, deps);
     };
 
-    await expect(scanRunContinuations(db, "telegram:interactive", continuationCallback, 6_000))
-      .rejects.toThrow();
+    await scanRunContinuations(db, "telegram:interactive", continuationCallback, 6_000);
     expect(listRunContinuations(db)[0].state).toBe("failed");
     db.close();
   });
@@ -747,7 +747,9 @@ describe("ordinary Run continuation", () => {
     }, 1_000);
     completeOriginRun(db, "run-queued-dispatch");
 
-    await scanRunContinuations(db, "telegram:interactive", async () => "queued", 6_000);
+    await scanRunContinuations(db, "telegram:interactive", async (wake) => {
+      db.enqueueMsg(wake.surfaceIdentity, wake.chatKey, { prompt: "wake", chatId: 123, chatType: "private", scheduledOccurrenceKey: `run-continuation:v1:${wake.id}` });
+    }, 6_000);
     const continuations = listRunContinuations(db);
     expect(continuations[0].state).toBe("claimed");
     db.close();
@@ -765,9 +767,43 @@ describe("ordinary Run continuation", () => {
     }, 1_000);
     completeOriginRun(db, "run-failed-dispatch");
 
-    await expect(scanRunContinuations(db, "telegram:interactive", async () => "failed", 6_000))
-      .rejects.toThrow(/did not settle/);
+    // A successful callback cannot outrank the successor's durable failure.
+    await scanRunContinuations(db, "telegram:interactive", async (wake) => { admitSuccessor(db, wake, "failed"); return "committed"; }, 6_000);
     expect(listRunContinuations(db)[0]).toEqual(expect.objectContaining({ state: "failed" }));
+    db.close();
+  });
+
+  it.each(["telegram:interactive", "acp:outward"])("derives ordinary completion from the exact successor, never the dispatcher, on %s", async (surfaceIdentity) => {
+    const { db } = setup();
+    const identity = { surfaceIdentity, chatKey: "evidence" };
+    const request = (originRunId: string) => {
+      db.insertRun(originRunId, identity, "codex");
+      persistProviderSession(db, identity, "codex", "session", originRunId);
+      requestRunContinuation(db, { originRunId, ...identity, provider: "codex", reason: "check", afterSeconds: 5,
+        ...(surfaceIdentity === "acp:outward" ? { outwardSessionId: "ws" } : { delivery: { chatId: 1, chatType: "private" } }) }, 1_000);
+      db.updateRunCompleted(originRunId, "pending", "session");
+    };
+    const state = (id: string) => listRunContinuations(db).find((wake) => wake.id === id);
+    const outcome = (runId: string) => db.raw.prepare("UPDATE bridge_runs SET outcome_status = 'complete' WHERE run_id = ?").run(runId);
+    // Success reported without any durable successor is not completion.
+    request("claimed-success");
+    await scanRunContinuations(db, surfaceIdentity, async () => true, 6_000);
+    expect(state("claimed-success")).toMatchObject({ state: "failed" });
+    // A callback that throws after its successor finished did complete.
+    request("late-throw");
+    await scanRunContinuations(db, surfaceIdentity, async (wake) => {
+      outcome(admitSuccessor(db, wake));
+      throw new Error("delivery failed after commit");
+    }, 6_000);
+    expect(state("late-throw")).toMatchObject({ state: "completed", successorRunId: "late-throw-successor" });
+    // A still-running successor stays claimed and settles later from its own Run.
+    request("running");
+    await scanRunContinuations(db, surfaceIdentity, async (wake) => { admitSuccessor(db, wake, "running"); throw new Error("lost"); }, 6_000);
+    expect(state("running")).toMatchObject({ state: "claimed" });
+    outcome("running-successor");
+    db.updateRunCompleted("running-successor", "done", "session");
+    await scanRunContinuations(db, surfaceIdentity, async () => { throw new Error("must not dispatch again"); }, 7_000);
+    expect(state("running")).toMatchObject({ state: "completed" });
     db.close();
   });
 
@@ -809,7 +845,7 @@ describe("ordinary Run continuation", () => {
     db.close();
 
     const reopened = openDb(path, { serviceId: "run-continuation-test-reopen", runId: "test-process-2" });
-    const dispatch = vi.fn(async () => undefined);
+    const dispatch = vi.fn(async (wake: RunContinuation) => { admitSuccessor(reopened, wake); });
     await scanRunContinuations(reopened, "telegram:interactive", dispatch, 6_000);
     await scanRunContinuations(reopened, "telegram:interactive", dispatch, 7_000);
     expect(dispatch).toHaveBeenCalledTimes(1);
@@ -846,7 +882,7 @@ describe("ordinary Run continuation", () => {
     }, 1_000);
     completeOriginRun(db, "run-5");
     const dispatch = vi.fn(async () => { throw new Error("dispatch failed"); });
-    await expect(scanRunContinuations(db, "telegram:interactive", dispatch, 6_000)).rejects.toThrow("dispatch failed");
+    await scanRunContinuations(db, "telegram:interactive", dispatch, 6_000);
     await scanRunContinuations(db, "telegram:interactive", dispatch, 7_000);
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(listRunContinuations(db)[0]).toEqual(expect.objectContaining({ state: "failed", error: "dispatch failed" }));
@@ -1894,7 +1930,7 @@ describe("explicit one-shot future wake", () => {
     expect(wake.dueAt).toBe(new Date(dueAtMs).toISOString());
     expect(Date.parse(wake.expiresAt)).toBeGreaterThan(dueAtMs);
     completeOriginRun(db, "run-at");
-    const dispatch = vi.fn(async () => undefined);
+    const dispatch = vi.fn(async (wake: RunContinuation) => { admitSuccessor(db, wake); });
     await scanRunContinuations(db, "telegram:interactive", dispatch, 1_000 + 3 * 60 * 60 * 1_000);
     expect(dispatch).not.toHaveBeenCalled();
     expect(listRunContinuations(db)[0].state).toBe("pending");

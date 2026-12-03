@@ -304,7 +304,7 @@ export interface InteractiveDispatchDeps {
 /**
  * Wake a capacity-held admission without manufacturing a second interactive
  * turn. Each engine observes the same durable queue and handler, so a fresh
- * queue claim re-enters the normal fallback chain with a fresh tried set.
+ * queue claim re-enters the normal fallback chain.
  */
 export async function resumeCapacityHeldQueue(
   input: { chatKey: string; provider: string; surfaceIdentity: string; id?: string; claimToken?: string; retainedPendingMessageIds?: number[] },
@@ -429,10 +429,7 @@ async function loadPassiveContext(turn: InteractiveTurnInput, engine: Interactiv
 export function dispatchInteractiveTurnWithFallback(
   turn: InteractiveTurnInput,
   deps: InteractiveDispatchDeps,
-  tried = new Set<string>(),
-  claimedMessage?: PendingMessage,
 ): Promise<ExecutionOutcome> {
-  if (claimedMessage) return dispatchClaimedInteractiveExecution(claimedMessage, turn.chatKey, deps);
   if (isResetTurn(turn)) clearInteractiveFallbackState(deps.fallbackChain, turn.chatKey);
   const { engine, routing } = interactiveRoute({ surfaceIdentity: turn.surfaceIdentity, chatKey: turn.chatKey }, deps, turn.scheduledOccurrenceKey);
   return (async (): Promise<ExecutionOutcome> => {
@@ -514,12 +511,10 @@ export function dispatchInteractiveWithFallback(
   update: TelegramUpdate,
   chatKey: string,
   deps: InteractiveDispatchDeps,
-  tried = new Set<string>(),
-  claimedMessage?: PendingMessage,
 ): Promise<ExecutionOutcome> {
   const turn = adaptTelegramUpdate(update, "telegram:interactive", chatKey);
-  if (!turn) return Promise.resolve(claimedMessage ? "committed" : "failed");
-  return dispatchInteractiveTurnWithFallback(turn, { ...deps, legacyUpdate: update }, tried, claimedMessage);
+  if (!turn) return Promise.resolve("failed");
+  return dispatchInteractiveTurnWithFallback(turn, { ...deps, legacyUpdate: update });
 }
 
 function isResetTurn(turn: InteractiveTurnInput): boolean {

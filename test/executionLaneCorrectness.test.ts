@@ -186,7 +186,6 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     ));
     const claudeRun = vi.fn().mockResolvedValue(cursorResult("claude done"));
     const fallbackChain = new ProviderFallbackChain(["cursor"], db, "telegram:interactive");
-    const exhaustedChats = new Set<string>();
     const engines = {} as Record<string, BridgeEngine>;
     // This test is about durable FIFO routing across providers, not busy-mode
     // admission — pin busyMessageMode explicitly so a default flip elsewhere
@@ -194,7 +193,7 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     const codex = new BridgeEngine({
       ...options("cursor", {
         onQueuedMessage: (queued: any) => dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, {
-          engines, fallbackChain, exhaustedChats, db, notify: vi.fn(),
+          engines, fallbackChain, db, notify: vi.fn(),
         }),
       }),
       busyMessageMode: "queue",
@@ -970,7 +969,7 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
   it("returns a fenced queued outcome and preserves the row until successor recovery", async () => {
     const path = join(tmpdir(), `queued-outcome-${Date.now()}-${Math.random()}.sqlite`);
     let now = Date.parse("2026-07-15T10:00:00.000Z");
-    const runA = openDb(path, { serviceId: "telegram:interactive", runId: "a", lockLeaseMs: 100, clock: () => now });
+    const runA = openDb(path, { serviceId: "telegram:interactive", runId: "a", lockLeaseMs: 100, ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", clock: () => now });
     const runB = openDb(path, { serviceId: "telegram:interactive", runId: "b", lockLeaseMs: 100, clock: () => now });
     const handleA = runA.acquireLock("telegram:interactive", "100:7")!;
     runA.enqueueMsg("telegram:interactive", "100:7", { prompt: "claimed work", chatId: 100, threadId: 7, chatType: "private" });
@@ -1134,7 +1133,7 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
   it("fences a displaced run before it publishes or commits conversation state", async () => {
     const path = join(tmpdir(), `fence-${Date.now()}-${Math.random()}.sqlite`);
     let now = Date.parse("2026-07-15T10:00:00.000Z");
-    const runA = openDb(path, { serviceId: "telegram:interactive", runId: "a", lockLeaseMs: 100, clock: () => now });
+    const runA = openDb(path, { serviceId: "telegram:interactive", runId: "a", lockLeaseMs: 100, ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", clock: () => now });
     const runB = openDb(path, { serviceId: "telegram:interactive", runId: "b", lockLeaseMs: 100, clock: () => now });
     const c = client(); let resume!: (value: string) => void;
     const paused = new Promise<string>((resolve) => { resume = resolve; });

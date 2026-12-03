@@ -469,7 +469,7 @@ const runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
           await registerGroupChatCommands(newCli, turn.delivery.chatId);
         }
       },
-    }, new Set([provider]));
+    });
   },
   undefined,
   {

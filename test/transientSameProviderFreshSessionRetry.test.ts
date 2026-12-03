@@ -87,7 +87,6 @@ describe("tier 2: same-provider fresh-session retry for a transient failure", ()
       stopReason: "end_turn",
     });
 
-    const fallbackRequests: string[] = [];
     const client = makeMockClient();
     const { BridgeEngine } = await import("../src/engine.js");
     const engine = new BridgeEngine(
@@ -98,9 +97,6 @@ describe("tier 2: same-provider fresh-session retry for a transient failure", ()
         allowedUserIds: new Set(["42"]),
         executionMode: "safe",
         pollIntervalMs: 1000,
-        hooks: {
-          onProviderFallbackRequested: async (_chatKey: string, reason: string) => { fallbackRequests.push(reason); },
-        },
       },
       db, client, {},
     );
@@ -113,7 +109,6 @@ describe("tier 2: same-provider fresh-session retry for a transient failure", ()
     expect(client.sendMessage).toHaveBeenCalledTimes(1);
     expect(client.sendMessage.mock.calls[0][0].text).toContain("recovered on fresh session");
     // Silent: no cross-provider fallback was requested, no "Switching to..." style notice.
-    expect(fallbackRequests).toEqual([]);
     expect(lookupProviderSession(db, { surfaceIdentity: "test", chatKey }, "codex")).toBe("fresh-session-id");
   });
 
@@ -123,7 +118,6 @@ describe("tier 2: same-provider fresh-session retry for a transient failure", ()
       attachProviderFailureEvidence(new Error("Selected model is at capacity. Please try a different model."), { promptSubmitted: true }),
     );
 
-    const fallbackRequests: string[] = [];
     const client = makeMockClient();
     const { BridgeEngine } = await import("../src/engine.js");
     const engine = new BridgeEngine(
@@ -134,9 +128,6 @@ describe("tier 2: same-provider fresh-session retry for a transient failure", ()
         allowedUserIds: new Set(["42"]),
         executionMode: "safe",
         pollIntervalMs: 1000,
-        hooks: {
-          onProviderFallbackRequested: async (_chatKey: string, reason: string) => { fallbackRequests.push(reason); },
-        },
       },
       db, client, {},
     );
@@ -147,7 +138,6 @@ describe("tier 2: same-provider fresh-session retry for a transient failure", ()
     expect(runProviderInvocationMock).toHaveBeenCalledTimes(2);
     // Submission was reported on both attempts: another provider cannot safely
     // replay the objective, even if it is available.
-    expect(fallbackRequests).toEqual([]);
     expect(client.sendMessage.mock.calls.map(([body]: [any]) => String(body.text)).join("\n")).toMatch(/intent remains unresolved/i);
     const runs = db.raw.prepare("SELECT status FROM bridge_runs").all();
     expect(runs).toEqual([{ status: "failed" }]);

@@ -228,7 +228,7 @@ if (scheduledActorId) {
         fetchCodexCapacityResetAt,
         db,
         notify: async (msg) => { await client.sendMessage({ chat_id: continuation.chatKey, text: msg }); },
-      }, new Set([provider]));
+      });
     },
     undefined,
     {

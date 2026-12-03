@@ -31,7 +31,6 @@ const submitted = (message: string, promptSubmitted: boolean) =>
 async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKind: "codex" | "claude" = "codex", locked = false, db = openDb(":memory:")) {
   const targetKind = sourceKind === "codex" ? "claude" : "codex";
   const chatKey = "946";
-  const fallbackRequests = new Map<string, ProviderFallbackReason>();
   const fallbackChain = new ProviderFallbackChain(locked ? [sourceKind] : [sourceKind, targetKind], db, "telegram:interactive", () => true);
   const telegram = client();
   const targetRun = vi.fn(async (..._args: unknown[]) => ({ text: "answer from fallback", sessionId: "claude-fresh", stopReason: "end_turn" }));
@@ -44,13 +43,10 @@ async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKin
     busyMessageMode: "augment",
     pollIntervalMs: 1000,
     workingDir: process.cwd(),
-    hooks: {
-      onProviderFallbackRequested: async (key, reason) => { fallbackRequests.set(key, reason); },
-    },
   }, db, telegram, { runProviderInvocation } as any);
   const engines = { [sourceKind]: make(sourceKind, sourceRun), [targetKind]: make(targetKind, targetRun) } as Record<"codex" | "claude", BridgeEngine>;
   const notices: string[] = [];
-  const deps = { engines, fallbackChain, fallbackRequests, db, notify: async (m: string) => { notices.push(m); } };
+  const deps = { engines, fallbackChain, db, notify: async (m: string) => { notices.push(m); } };
   for (const engine of Object.values(engines)) {
     engine.setQueuedMessageHandler(async (queued) => dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, deps));
   }
@@ -191,7 +187,6 @@ describe("evidence-based provider recovery through the interactive route owner",
   it("proves the sole authorised successor inspects seeded partial work and completes remaining work", async () => {
     const db = openDb(":memory:");
     const chatKey = "946";
-    const fallbackRequests = new Map<string, ProviderFallbackReason>();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
     const telegram = client();
 
@@ -227,16 +222,13 @@ describe("evidence-based provider recovery through the interactive route owner",
       busyMessageMode: "augment",
       pollIntervalMs: 1000,
       workingDir: process.cwd(),
-      hooks: {
-        onProviderFallbackRequested: async (key, reason) => { fallbackRequests.set(key, reason); },
-      },
     }, db, telegram, { runProviderInvocation } as any);
 
     const engines = {
       codex: make("codex", codexRun),
       claude: make("claude", claudeRun),
     };
-    const deps = { engines, fallbackChain, fallbackRequests, db, notify: async () => {} };
+    const deps = { engines, fallbackChain, db, notify: async () => {} };
     for (const engine of Object.values(engines)) {
       engine.setQueuedMessageHandler(async (queued) => dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, deps));
     }

@@ -123,7 +123,8 @@ describe("conversation scratchpad (#972)", () => {
     // Expired lease.
     db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ? WHERE acquisition_id = ?").run(new Date(Date.now() - 1000).toISOString(), a.lane.acquisitionId);
     expect(() => writeScratch(db.raw, id(), a.fence, 1, "late")).toThrow(/lease/);
-    // Replaced acquisition: a later Run takes the lane.
+    // Replaced acquisition: a later Run takes the lane after its owner is contained.
+    db.raw.prepare("UPDATE execution_locks SET acquisition_id = ?").run("00000000-0000-4000-8000-000000000000/1/1/00000000-0000-4000-8000-000000000001");
     const b = startRun();
     expect(() => writeScratch(db.raw, id(), a.fence, 1, "stale")).toThrow(ScratchFenceError);
     expect(() => clearScratch(db.raw, id(), a.fence, 1)).toThrow(ScratchFenceError);

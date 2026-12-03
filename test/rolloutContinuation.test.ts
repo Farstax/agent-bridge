@@ -260,14 +260,7 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
 
     // Process crashed abruptly WITHOUT reconcileControlledRollout
     // Startup orphan reconciliation runs instead
-    const reconcileNow = t0 + 2_000;
-    await db.reconcileOrphanedRuns({
-      reason: "stale_after_cutoff",
-      minAgeMs: 0,
-      nowMs: reconcileNow,
-      containmentState: () => "proven",
-      processState: () => "absent",
-    });
+    expect(db.recoverSurfaceLanes(surfaceIdentity).map((run) => run.run_id)).toEqual([runId]);
 
     // Continuation should fail closed because originRun ended with failed and has no rollout provenance
     expect(claimDueRunContinuation(db, runId, t0 + 12_000)).toBeNull();
