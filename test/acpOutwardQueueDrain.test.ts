@@ -2,7 +2,7 @@ import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.
 import { mkdtempSync, realpathSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
 import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
 import { type as eventType } from "../src/events/types.js";
@@ -72,6 +72,26 @@ function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: Pendin
 }
 
 describe("outward ACP durable queue ownership", () => {
+  it("retains accepted work when Run admission rolls back and retries without losing the request", async () => {
+    const f = fixture();
+    try {
+      const lane = f.db.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId)!;
+      setLaneBusyMessageMode(f.db, OUTWARD_ACP_SURFACE, f.session.conversationId, "queue", "queue");
+      const input = base(f.session, "accepted work", { busyMessages: true, requestId: "admission-retry" });
+      const accepted = await f.executor.execute(input);
+      expect(accepted._meta).toMatchObject({ "agent-bridge": { outcome: "queued" } });
+      const insert = vi.spyOn(f.db, "insertRun").mockImplementationOnce(() => {
+        throw new Error("database is locked");
+      });
+      f.db.unlock(lane);
+      await f.executor.drainAllQueued();
+      await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(1);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      insert.mockRestore();
+    } finally { f.cleanup(); }
+  });
+
   it("admits a claimed ACP routine once, waits behind the existing lane and links its real Run", async () => {
     const f = fixture();
     try {

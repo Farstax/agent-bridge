@@ -921,6 +921,7 @@ export class BridgeEngine {
     let exhaustedReason: ProviderFallbackReason | null = null;
     let lease: ReturnType<typeof acquireRunExecutionCapacity> | undefined;
     let deliverySettlementError: unknown;
+    let admissionCommitted = false;
     // A consumed queue receipt is retired at the same SQLite boundary as its
     // Run and transport history. The drainer handles only rows not yet retired.
     const settleTerminal = (
@@ -930,6 +931,7 @@ export class BridgeEngine {
       discardUncommittedCompletion = false,
     ): void => {
       this._runWithFence(laneHandle!, () => this.db.runInImmediateTransaction(() => {
+        if (!this.db.getRun(runId)) throw new Error("cannot settle a Run that was not admitted");
         const ids = [...new Set([...activePendingIds, ...claimedPendingIds])];
         if (ids.length && !this.db.completePendingMsgs(laneHandle!, ids)) throw new LostExecutionLeaseError();
         commitResult?.();
@@ -941,7 +943,7 @@ export class BridgeEngine {
           finalizeRun(fallback);
         }
         const status = this.db.getRun(runId)?.status;
-        if (status === "running" || (expectedStatus && status !== expectedStatus)) {
+        if (!status || status === "running" || (expectedStatus && status !== expectedStatus)) {
           throw new Error("terminal Run settlement unavailable");
         }
         this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
@@ -981,6 +983,7 @@ export class BridgeEngine {
             throw new Error("capacity continuation claim lost before Run admission");
           }
         }));
+        admissionCommitted = true;
       }
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
@@ -1078,6 +1081,18 @@ export class BridgeEngine {
         return "queued";
       }
       console.error(`[${this.kind}] prompt execution failed`, error);
+      // The admission transaction rolled back: no provider was invoked and no
+      // Run owns these receipts. Release their claims for the existing drainer.
+      if (!admissionCommitted && (claimedPendingIds.length || activePendingIds.length)) {
+        if (activePendingIds.length) this._scheduleDurableQueueRecovery(chatKey);
+        outcome = "deferred";
+        return "deferred";
+      }
+      if (!admissionCommitted) {
+        await this.sendText(chatId, { text: `Error: ${toUserMessage(error instanceof Error ? error : new Error(String(error)))}`, message_thread_id: threadId }).catch(() => undefined);
+        outcome = "failed";
+        return "failed";
+      }
       if (deliverySettlementError !== undefined) {
         // Delivery already crossed its external boundary. A failed history or
         // session transaction is not a provider failure and must never produce
@@ -1104,12 +1119,7 @@ export class BridgeEngine {
         return "failed";
       }
       if (error instanceof PostExecutionHookError) {
-        try {
-          finalize();
-          this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
-        } catch (linkError) {
-          console.error(`[${this.kind}] scheduled occurrence correlation failed after post-execution error`, linkError);
-        }
+        settleTerminal({ status: "failed", reason: "post-execution hook failed" }, undefined, "failed", true);
         await sendSurfaceMessage({
           client: this.client,
           kind: this._deliveryKind(),
@@ -1117,18 +1127,19 @@ export class BridgeEngine {
           body: { text: `Error: ${toUserMessage(error.cause instanceof Error ? error.cause : error)}`, message_thread_id: threadId },
         }).catch((sendError) => console.error(`[${this.kind}] post-execution failure notification failed`, sendError));
         outcome = "failed";
-        return "failed";
+        return claimedPendingIds.length ? "committed" : "failed";
       }
       // A provider-origin failure may be wrapped by outcome reconciliation.
       // Only validation-only outcome failures remain terminal here.
       if ((error instanceof MissingRunOutcomeError || error instanceof RunOutcomeReconciliationError)
         && decideProviderRecovery(providerIdForBotName(this._executionKind()), error).reason === null) {
+        settleTerminal({ status: "failed", reason: error.message }, undefined, "failed", true);
         await sendSurfaceMessage({
           client: this.client, kind: this._deliveryKind(), chatId,
           body: { text: `Error: ${error.message} The original intent remains unresolved.`, message_thread_id: threadId },
         }).catch((sendError) => console.error(`[${this.kind}] outcome failure delivery failed`, sendError));
         outcome = "failed";
-        return "failed";
+        return claimedPendingIds.length ? "committed" : "failed";
       }
       const providerError = error instanceof Error ? error : new Error(String(error));
       // If final settlement cannot establish a native session, do not replay a
@@ -1235,7 +1246,7 @@ export class BridgeEngine {
       catch (error) { console.error(`[${this.kind}] execution capacity release failed`, error); }
       const cancelled = this.laneCoordinator.hasCancellation(executionLane);
       if (outcome == null) outcome = cancelled ? "fenced" : "failed";
-      if (!activeTaskCommitted && deliverySettlementError === undefined) {
+      if (admissionCommitted && !activeTaskCommitted && deliverySettlementError === undefined) {
         finalizeRun(cancelled || outcome === "fenced"
           ? { status: "cancelled", reason: cancelled ? "user" : "fenced" }
           : outcome === "failed" ? { status: "failed", reason: "prompt execution failed" } : undefined,

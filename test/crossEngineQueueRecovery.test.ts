@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { openDb } from "../src/db.js";
-import { BridgeEngine } from "../src/engine.js";
+import { BridgeEngine, type BridgeEngineHooks } from "../src/engine.js";
 import { isAbortRequested } from "../src/cliSupervisor.js";
 import {
   dispatchClaimedInteractiveWithFallback,
@@ -32,6 +35,7 @@ function makeEngine(
   db: ReturnType<typeof openDb>,
   client: ReturnType<typeof makeMockClient>,
   runCli: ReturnType<typeof vi.fn>,
+  hooks?: BridgeEngineHooks,
 ) {
   return new BridgeEngine(
     {
@@ -41,7 +45,7 @@ function makeEngine(
       allowedUserIds: new Set(["42"]),
       executionMode: "safe",
       busyMessageMode: "augment",
-      pollIntervalMs: 1000, workingDir: process.cwd(),
+      pollIntervalMs: 1000, workingDir: process.cwd(), hooks,
     },
     db,
     client,
@@ -87,6 +91,50 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 describe("cross-engine queue recovery", () => {
+  it("retains accepted work when Run admission rolls back and retries without losing the request", async () => {
+    const root = mkdtempSync(join(tmpdir(), "queue-admission-"));
+    const db = openDb(join(root, "bridge.sqlite"));
+    const client = makeMockClient();
+    const run = vi.fn().mockResolvedValue(claudeResult("recovered", "session-recovered"));
+    const engine = makeEngine("codex", db, client, run);
+    const insert = vi.spyOn(db, "insertRun").mockImplementationOnce(() => {
+      throw new Error("database is locked");
+    });
+    try {
+      db.enqueueMsg(SURFACE, "100", { prompt: "accepted work", chatId: 100, chatType: "private", userId: 42 });
+      await engine.recoverPendingQueue("100");
+      expect(run).not.toHaveBeenCalled();
+      expect(db.pendingMsgCount(SURFACE, "100")).toBe(1);
+      await engine.recoverPendingQueue("100");
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(db.pendingMsgCount(SURFACE, "100")).toBe(0);
+    } finally {
+      insert.mockRestore();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not execute consumed queued work again after a post-execution hook fails", async () => {
+    const root = mkdtempSync(join(tmpdir(), "queue-post-execution-"));
+    const db = openDb(join(root, "bridge.sqlite"));
+    const client = makeMockClient();
+    const run = vi.fn().mockResolvedValue(claudeResult("completed work", "session-completed"));
+    const engine = makeEngine("codex", db, client, run, {
+      onAfterExecute: () => { throw new Error("post-execution hook failed"); },
+    });
+    try {
+      db.enqueueMsg(SURFACE, "100", { prompt: "perform work", chatId: 100, chatType: "private", userId: 42 });
+      await engine.recoverPendingQueue("100");
+      await engine.recoverPendingQueue("100");
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(db.pendingMsgCount(SURFACE, "100")).toBe(0);
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("does not poison the next live message after default-engine recovery executes on the preferred engine", async () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
