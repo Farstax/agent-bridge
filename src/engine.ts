@@ -83,8 +83,7 @@ import {
   type ExecutionLaneCoordinator,
   type LaneCancellation,
   type PreProviderIngressScope,
-  type AugmentedTask,
-  type LaneDrainer,
+    type LaneDrainer,
   type FinalDeliveryPhase,
 } from "./executionLaneCoordinator.js";
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
@@ -438,7 +437,7 @@ export class BridgeEngine {
     if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey, activeContinuationId)) return true;
     const handle = this._acquireLane(chatKey);
     if (handle) {
-      await this._drainQueueAndUnlock(handle, undefined, 0, false, this.opts.busyMessageMode === "augment", undefined, activeContinuationId, capacityClaimToken);
+      await this._drainQueueAndUnlock(handle, undefined, 0, false, this.opts.busyMessageMode === "augment", activeContinuationId, capacityClaimToken);
       return true;
     }
     this._scheduleDurableQueueRecovery(chatKey);
@@ -665,11 +664,11 @@ export class BridgeEngine {
           ordinaryClaimToken: primaryMessage.continuationClaimToken, routing,
         });
       } finally {
-        const transferred = this.laneCoordinator.isAugmentTransferred(executionLane);
         const retainedByCancellation = this.laneCoordinator.hasCancellation(executionLane);
-        if (executionOutcome !== "queued" && !transferred && !retainedByCancellation) { try { rmSync(uploadDir, { recursive: true, force: true }); } catch {} }
-        if (transferred) this.laneCoordinator.clearAugmentTransferred(executionLane);
-        if (ownsAugmentedTask && !retainedByCancellation && !transferred) this.laneCoordinator.clearAugmentedTask(executionLane);
+        const retainedByQueue = this.db.dequeueMsgs(this.surfaceIdentity, chatKey)
+          .some((row) => row.attachments.some((path) => attachments.includes(path)));
+        if (!retainedByQueue && !retainedByCancellation) { try { rmSync(uploadDir, { recursive: true, force: true }); } catch {} }
+        if (ownsAugmentedTask && !retainedByCancellation) this.laneCoordinator.clearAugmentedTask(executionLane);
       }
       return executionOutcome;
     } finally {
@@ -930,13 +929,13 @@ export class BridgeEngine {
     /** Core settlement; this surface contributes only its history projection. */
     const settle = (
       terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"],
-      options: { commitResult?: () => void; transferInput?: boolean } = {},
+      options: { commitResult?: () => void } = {},
     ) => {
       let settled: ReturnType<typeof EventStore.settleAcceptedRun>;
       try {
         settled = EventStore.settleAcceptedRun(this.db, {
           lane: laneHandle!, runId, pendingIds: inputIds(), correlationKeys: scheduledOccurrenceKeys, claimToken: ordinaryClaimToken,
-          terminal, transferInput: options.transferInput,
+          terminal,
           stopped: () => this.laneCoordinator.isAborted(executionLane) ? "user" : null,
           project: (status) => { if (status === "done") options.commitResult?.(); },
         });
@@ -945,7 +944,7 @@ export class BridgeEngine {
         throw error;
       }
       if (settled.kind === "fenced") throw new LostExecutionLeaseError();
-      if (settled.kind === "terminal" && !options.transferInput) activeTaskCommitted = true;
+      if (settled.kind === "terminal") activeTaskCommitted = true;
       return settled;
     };
     const fenced = () => this.laneCoordinator.hasCancellation(executionLane)
@@ -1023,12 +1022,14 @@ export class BridgeEngine {
         // after a post-delivery commit failure. Do not acknowledge a result
         // whose durable terminal transaction was not established.
         if (result.stopReason !== "cancelled") throw deliverySettlementError ?? new Error("delivery result was not durably settled");
-        settle({ status: "cancelled", reason: "provider" });
+        // The admission store already holds the staged run.cancelled event.
+        settle({ status: "cancelled", reason: "provider", store });
       }
       await this._deliverContinuationLimitNotice(chatKey, chatId, threadId);
       outcome = "committed";
       return "committed";
     } catch (error) {
+      lease?.release();
       if (error instanceof LostExecutionLeaseError) console.warn(`[${this.kind}] discarded fenced result surface=${this.surfaceIdentity} chatKey=${chatKey}`);
       if (error instanceof LostExecutionLeaseError || fenced()) {
         outcome = "fenced";
@@ -1127,13 +1128,11 @@ export class BridgeEngine {
       if (outcome == null) outcome = cancellation ? "fenced" : "failed";
       if (admissionCommitted && !this.db.ownsLock(laneHandle)) EventStore.settleFencedRun(this.db, runId);
       else if (admissionCommitted && !activeTaskCommitted && outcome !== "deferred") {
-        // The lane is still ours, so this Run's final disposition is too. A live
-        // user-authorised augmentation transfers the cancelled input to the next Run.
+        // The lane is still ours, so this Run's final disposition is too.
         try {
           settle(cancellation || outcome === "fenced"
             ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
-            : { status: "failed", reason: "prompt execution failed" },
-          { transferInput: cancellation?.mode === "augment" });
+            : { status: "failed", reason: "prompt execution failed" });
         } catch (error) {
           // Abandoned-lane recovery settles the Run if this transaction cannot.
           console.error(`[${this.kind}] final Run settlement failed runId=${runId}`, error);
@@ -1382,23 +1381,9 @@ export class BridgeEngine {
     return pending;
   }
 
-  /**
-   * Issue #748: when a live ACP turn advertised and was qualified for
-   * mid-turn steering, inject the augmenting message into it directly
-   * instead of the existing kill+restart+coalesce dance. Loops so that any
-   * further augment arriving while an earlier steering RPC is in flight —
-   * which dedupes onto this same `_cancelLane` call rather than starting
-   * its own — still gets steered, in arrival order, into the same live
-   * turn: each iteration re-claims whatever is newly queued and steers it
-   * before checking again. Returns true only once the queue has been fully
-   * drained via steering with at least one successful injection; the caller
-   * must fall through to the existing fallback for every other outcome
-   * (nothing to steer, an unsteerable batch, or an escalation), including a
-   * failed/errored/anomalous steering attempt for whatever remains queued.
-   * Only ever called for `record.mode === "augment"` with no final-delivery
-   * phase active, matching the one case the existing cancel path itself
-   * defers for un-steered augments.
-   */
+  /** Steer newly queued text into the live turn. Proven non-injection leaves
+   * only the new input queued. Uncertain submission is retired without replay.
+   * Stop/interrupt escalation retains its existing containment authority. */
   private async _trySteerAugment(chatKey: string, executionLane: string, record: LaneCancellation): Promise<boolean> {
     const steer = this.laneCoordinator.getSteerHandle(executionLane);
     const augmentedTask = this.laneCoordinator.getAugmentedTask(executionLane);
@@ -1419,9 +1404,8 @@ export class BridgeEngine {
       const allClaimed = this.db.claimPendingMsgs(handle);
       const augmentingRows = allClaimed.filter((row) => !activeIds.has(row.id));
       if (augmentingRows.length === 0) {
-        // Nothing left to steer. If we already delivered at least one round
-        // this call, the whole queue was drained via steering — no
-        // kill+restart needed at all. `_cancelLane`'s dedup kept this call
+        // Nothing left to steer. A completed injection round consumed the
+        // added input without disturbing the running task. `_cancelLane`'s dedup kept this call
         // the sole owner of `record` for its whole duration, so any augment
         // that arrived mid-loop was necessarily claimed by an earlier
         // iteration here rather than starting its own `_cancelLane`.
@@ -1463,12 +1447,17 @@ export class BridgeEngine {
         this._installStopFence(chatKey, executionLane);
         return false;
       }
-      if (verdict === "uncertain" && owned) {
-        // The running task keeps going; restarting it would replay both inputs.
-        await this.sendText(augmentingRows[0].chatId, {
-          text: "I could not confirm whether your added instruction reached the running task, so it was not sent again. Check the result before repeating it.",
-          message_thread_id: augmentingRows[0].threadId ?? undefined,
-        }).catch(() => undefined);
+      if (verdict === "uncertain") {
+        // Uncertain input is already retired. Keep the original Run; never
+        // cancel-and-replay it to deliver a later queued augmentation.
+        if (owned) {
+          await this.sendText(augmentingRows[0].chatId, {
+            text: "I could not confirm whether your added instruction reached the running task, so it was not sent again. Check the result before repeating it.",
+            message_thread_id: augmentingRows[0].threadId ?? undefined,
+          }).catch(() => undefined);
+        }
+        this.laneCoordinator.clearCancellation(executionLane, record);
+        return true;
       }
       if (!owned || record.mode !== "augment") return false;
       injectedAtLeastOnce = true;
@@ -1495,9 +1484,15 @@ export class BridgeEngine {
       if (record.mode === "augment" && !finalDelivery && await this._trySteerAugment(chatKey, executionLane, record)) {
         return;
       }
-      if (finalDelivery && record.mode === "augment") {
-        await finalDelivery.promise;
-        if (record.mode === "augment") return;
+      if (record.mode === "augment") {
+        // Same policy as outward ACP: when steering cannot inject, leave the
+        // new input queued and let the original Run finish. Cancelling it
+        // would combine and replay work that may already have executed.
+        if (finalDelivery) await finalDelivery.promise;
+        if (record.mode === "augment") {
+          this.laneCoordinator.clearCancellation(executionLane, record);
+          return;
+        }
       }
       if (finalDelivery && record.mode !== "stop") await finalDelivery.promise;
       if (record.mode !== "stop") {
@@ -1511,12 +1506,9 @@ export class BridgeEngine {
         this.laneCoordinator.clearAborted(executionLane);
         this.laneCoordinator.clearResetting(executionLane);
         const activeDrainer = this.laneCoordinator.getDrainer(executionLane);
-        if (activeDrainer && record.mode !== "augment") await activeDrainer.promise;
-        if (record.mode === "augment") await new Promise<void>((resolve) => setImmediate(resolve));
         if (activeDrainer) await activeDrainer.promise;
-        if (record.mode === "augment") this.laneCoordinator.markAugmentTransferred(executionLane);
         this.laneCoordinator.clearCancellation(executionLane, record);
-        if (handle) await this._drainQueueAndUnlock(handle, undefined, 0, false, record.mode === "augment");
+        if (handle) await this._drainQueueAndUnlock(handle, undefined, 0, false);
         if (!this.laneCoordinator.hasCancellation(executionLane)) this.laneCoordinator.clearAugmentedTask(executionLane);
       } finally {
         if (this.laneCoordinator.getCancellation(executionLane) === record) {
@@ -1570,13 +1562,13 @@ export class BridgeEngine {
     }
   }
 
-  private async _drainQueueAndUnlock(handle: ExecutionLaneHandle, initial?: PendingMessage, recoveryAttempt = 0, lifecycleAlreadyManaged = false, coalesce = false, augmentation?: AugmentedTask, activeContinuationId?: string, capacityClaimToken?: string): Promise<void> {
+  private async _drainQueueAndUnlock(handle: ExecutionLaneHandle, initial?: PendingMessage, recoveryAttempt = 0, lifecycleAlreadyManaged = false, coalesce = false, activeContinuationId?: string, capacityClaimToken?: string): Promise<void> {
     const executionLane = this._executionLane(handle.chatKey);
     const existing = this.laneCoordinator.getDrainer(executionLane);
     if (existing) return existing.promise;
 
     const record = { promise: Promise.resolve() } as LaneDrainer;
-    const operation = this._drainQueueAndUnlockOwned(handle, initial, recoveryAttempt, lifecycleAlreadyManaged, coalesce, augmentation, activeContinuationId, capacityClaimToken);
+    const operation = this._drainQueueAndUnlockOwned(handle, initial, recoveryAttempt, lifecycleAlreadyManaged, coalesce, activeContinuationId, capacityClaimToken);
     record.promise = operation.finally(() => {
       this.laneCoordinator.clearDrainer(executionLane, record);
     });
@@ -1615,7 +1607,6 @@ export class BridgeEngine {
     recoveryAttempt: number,
     lifecycleAlreadyManaged: boolean,
     coalesce: boolean,
-    augmentation?: AugmentedTask,
     activeContinuationId?: string,
     capacityClaimToken?: string,
   ): Promise<void> {
@@ -1679,12 +1670,12 @@ export class BridgeEngine {
       // claimPendingMsgs never merges a wake with other input.
       const wake = claimed.length ? authoriseQueuedWake(this.db, handle, claimed[0], this.hooks.onQueueDisposition) : { kind: "none" as const };
       if (wake.kind === "refused") continue;
-      const next = claimed.length === 0 ? null : claimed.length === 1 && !augmentation ? {
+      const next = claimed.length === 0 ? null : claimed.length === 1 ? {
         ...claimed[0],
       } : {
         ...claimed[0],
-        prompt: [...(augmentation ? [augmentation.prompt] : []), ...claimed.map((row) => row.prompt)].join("\n\n"),
-        attachments: [...(augmentation?.attachments ?? []), ...claimed.flatMap((row) => row.attachments)],
+        prompt: claimed.map((row) => row.prompt).join("\n\n"),
+        attachments: claimed.flatMap((row) => row.attachments),
         pendingIds: claimed.map((row) => row.id),
         scheduledOccurrenceKeys: [...new Set(claimed.map((row) => row.scheduledOccurrenceKey).filter((key): key is string => Boolean(key)))],
       };
@@ -2389,6 +2380,8 @@ export class BridgeEngine {
         if (collect && runId && eventContext) {
           collect(eventType.runCancelled({ ...eventContext, reason: "provider" }));
         }
+        // Provider execution is terminal; free the host slot before cleanup.
+        body.onProviderExecutionSettled?.();
         await this._cleanTerminalOutputDir(outDir, "provider cancellation");
         return stagedResult;
       }
@@ -2503,6 +2496,7 @@ export class BridgeEngine {
           if (collect && runId && eventContext) {
             collect(eventType.runCancelled({ ...eventContext, reason: "provider" }));
           }
+          body.onProviderExecutionSettled?.();
           await this._cleanTerminalOutputDir(outDir, "provider cancellation");
           return stagedResult;
         }
@@ -2597,6 +2591,7 @@ export class BridgeEngine {
         throw error;
       }
       if (error instanceof PostExecutionHookError) {
+        // Success already released the slot before the hook ran.
         throw error;
       }
       if (error instanceof ProviderExecutionCapacityError) {
@@ -2620,6 +2615,12 @@ export class BridgeEngine {
       );
       const providerFallbackReason = recovery.transportReason;
       const canPublish = this._canPublish(laneHandle);
+      // Only terminal execution may release here. Recoverable failures keep
+      // the exact slot through model/session/provider attempts.
+      if (recovery.reason === null || reconciliation.used || !canPublish ||
+          (runId && hasAuthoritativeRunOutcome(this.db, runId, ordinaryWorkstreamId))) {
+        body.onProviderExecutionSettled?.();
+      }
       if (providerFallbackReason || !publishArtifacts) {
         await this._cleanTerminalOutputDir(outDir, providerFallbackReason ? "provider fallback" : "non-messaging Run");
       } else if (canPublish) {

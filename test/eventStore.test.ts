@@ -186,7 +186,7 @@ describe("EventStore", () => {
     expect(db.getRun("r-2")).toMatchObject({ status: "failed", error: "timeout" });
   });
 
-  it("collect(run.cancelled) updates status to cancelled", async () => {
+  it("collect(run.cancelled) stages until finalize settles the Run", async () => {
     const { EventStore } = await import("../src/events/store.js");
     const store = new EventStore(db);
     const { type } = await import("../src/events/types.js");
@@ -194,7 +194,10 @@ describe("EventStore", () => {
     store.collect(type.runStarted({ runId: "r-3", bot: "claude", chatId: "100", chatKey: "100", command: "claude", cwd: "/", model: null }));
     store.collect(type.runCancelled({ runId: "r-3", bot: "claude", chatId: "100", chatKey: "100", reason: "user" }));
 
+    expect(db.getRun("r-3").status).toBe("running");
+    store.finalize();
     expect(db.getRun("r-3").status).toBe("cancelled");
+    expect(db.getEventsForRun("r-3").some((event) => event.type === "run.cancelled")).toBe(true);
   });
 
   it("finalize() persists a deferred run.completed event", async () => {

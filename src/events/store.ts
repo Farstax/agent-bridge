@@ -28,14 +28,12 @@ interface AcceptedRunSettlement {
   correlationKeys: readonly string[];
   claimToken?: string;
   terminal:
-    /** `store` holds the staged completion event. */
+    /** `store` holds the staged completion or cancellation event. */
     | { status: "done"; store: EventStore }
-    | { status: "cancelled"; reason: string }
-    | { status: "failed"; reason: string; capacity?: CapacityFailureDisposition };
+    | { status: "cancelled"; reason: string; store?: EventStore }
+    | { status: "failed"; reason: string; capacity?: CapacityFailureDisposition; store?: EventStore };
   /** Stop evidence, re-read inside the settlement transaction; it outranks every outcome. */
   stopped?: () => string | null;
-  /** A live, user-authorised augmentation re-runs this cancelled input with the new text. */
-  transferInput?: boolean;
   /** Transport history and session projection, before the Run becomes terminal. */
   project?: (status: SettledStatus | "deferred", store: EventStore) => void;
   projectReceipt?: QueueProjection;
@@ -71,6 +69,7 @@ export class EventStore {
   private runInserted = false;
   private terminalPersisted = false;
   private pendingCompleted: Extract<BridgeEvent, { type: "run.completed" }> | null = null;
+  private pendingCancelled: Extract<BridgeEvent, { type: "run.cancelled" }> | null = null;
   private lastFailed: Extract<BridgeEvent, { type: "run.failed" }> | null = null;
   private attemptFailurePersisted = false;
 
@@ -104,7 +103,9 @@ export class EventStore {
       if (event.type === "run.started") {
         this._persistRunStart(event);
       } else if (event.type === "run.cancelled") {
-        this._persistTerminal(event);
+        // Stage like run.completed so Run, queue and originating continuation
+        // settle together inside settleAcceptedRun's transaction.
+        this.pendingCancelled = event;
       } else if (event.type === "run.failed") {
         this._persistAttemptFailure(event);
       } else if (event.type === "acp.event" || event.type === "run.diagnostic") {
@@ -123,7 +124,7 @@ export class EventStore {
     this.pendingCompleted = event;
   }
 
-  /** Persist the queued run.completed event, or settle a recorded attempt failure. */
+  /** Persist the queued terminal event, or settle a recorded attempt failure. */
   finalize(): void {
     if (this.pendingCompleted) {
       const { runId, chatKey } = this.pendingCompleted;
@@ -138,6 +139,18 @@ export class EventStore {
         warnPersistenceFailure("finalize", runId, chatKey, error);
       }
       this.pendingCompleted = null;
+      this.pendingCancelled = null;
+      this.lastFailed = null;
+      return;
+    }
+    if (this.pendingCancelled) {
+      const { runId, chatKey } = this.pendingCancelled;
+      try {
+        this._persistTerminal(this.pendingCancelled);
+      } catch (error) {
+        warnPersistenceFailure("finalize", runId, chatKey, error);
+      }
+      this.pendingCancelled = null;
       this.lastFailed = null;
       return;
     }
@@ -198,8 +211,9 @@ export class EventStore {
       const defer = EventStore.mayDeferCapacity(db, runId, capacity);
       if (run.status === "running") {
         // A rolled-back settlement leaves staged events behind; they are not durable authority.
+        // Cancellation and failure reuse the admission store when it already holds the staged event.
         const store = terminal.status === "done" ? terminal.store
-          : new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId);
+          : (terminal.store ?? new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId));
         input.project?.(defer ? "deferred" : terminal.status, store);
         store.finalizeRun(runId, terminal.status === "done" ? undefined : { status: terminal.status, reason: terminal.reason });
         if (db.getRun(runId)?.status !== terminal.status) throw new Error("terminal Run settlement unavailable");
@@ -207,10 +221,6 @@ export class EventStore {
         throw new Error("Run was already settled without this result");
       }
       if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
-      if (input.transferInput && terminal.status === "cancelled") {
-        db.releasePendingRunLinks(lane, owned, runId);
-        return { kind: "terminal", status: "cancelled" };
-      }
       const status: SettledStatus = db.getRun(runId).status;
       for (const key of input.correlationKeys) {
         // Settle first: an absent projection must never skip the durable origin.

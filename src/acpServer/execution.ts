@@ -1332,6 +1332,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       return { stopReason: cancelled ? "cancelled" : normalizeStopReason(result.stopReason) };
     } catch (error) {
+      // Provider execution has ended for this attempt. Free the host slot
+      // before slow presentation, artifact cleanup or transport errors.
+      executionCapacity.release();
       clearLivePreview?.();
       await settleLiveUpdates?.().catch(() => undefined);
       await discardDeskRunArtifacts(input.session.conversationId, runId).catch(() => {

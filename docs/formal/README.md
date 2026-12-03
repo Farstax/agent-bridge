@@ -251,3 +251,26 @@ On `e435ce6`, `runContinuation.test.ts` and `rolloutContinuation.test.ts` pass 7
 `ScheduledCorrelation.tla` models repository correlation for two Runs, including running-to-terminal transitions and replaceable missing/failed/cancelled links and protection of a done link from replacement or failure marking. TLC checked 170 distinct states, 717 generated and depth 4. Removing the replacement guard produces a counterexample. This is a narrow atomic repository abstraction: terminal statuses are fixed, and it excludes Run admission, transactions in flight, external effects, dispatch, crashes, retry safety and refinement. In particular, replaceable `missing` is not proof that a Run never produced an effect.
 
 Removing the model's separate failure-mark guard also violates `NoReplaceDone`. The existing scheduled-correlation rebinding regression now additionally checks the implementation rejects late failure marking after linking a completed Run; the targeted case passes. Neither result establishes behavior under concurrent direct database writers.
+
+
+## Review 6172990099 correction evidence
+
+QueueStop now names augmentation fallback as NotInjected: only the new instruction
+returns to the queue, while the original running instruction keeps its admission.
+There is no augmentation transfer/replay epoch in the implementation.
+Provider cancellation is staged until Finish commits Run, queue and continuation
+state. The cross-surface SQLite test observes the pre-commit Run from a second
+connection, then verifies cancellation and wake retirement without a scanner.
+
+TLC 2.19 rechecked QueueStop: 19,846 generated / 7,361 distinct states, depth 16,
+seven invariants and three progress properties passed. QueueStopLegacy.cfg starts
+at the post-migration/post-containment boundary with item 1 possibly already
+executed and terminal: 3,122 generated / 1,174 distinct, depth 15; the same checks
+pass. This assumes migration preserved that evidence. It does not model the SQL
+migration, original external effects or attachment filesystem durability. The
+v27 SQLite migration -> controlled rollout -> production engine drain test owns
+that correspondence, including untouched genuinely unadmitted queued input.
+
+```sh
+java -cp tla2tools.jar tlc2.TLC -config QueueStopLegacy.cfg QueueStop.tla
+```

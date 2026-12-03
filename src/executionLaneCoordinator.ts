@@ -69,7 +69,6 @@ export class ExecutionLaneCoordinator {
   private readonly laneRecoveries = new Map<string, LaneRecoveryState>();
   private readonly finalDeliveryPhases = new Map<string, FinalDeliveryPhase>();
   private readonly activeAugmentedTasks = new Map<string, AugmentedTask>();
-  private readonly transferredAugmentedLanes = new Set<string>();
   private readonly steerHandles = new Map<string, LaneSteerHandle>();
   private readonly abortedChats = new Set<string>();
   private readonly resettingChats = new Set<string>();
@@ -211,16 +210,13 @@ export class ExecutionLaneCoordinator {
   clearAugmentedTask(lane: string): void { this.activeAugmentedTasks.delete(lane); }
   augmentedTaskCount(): number { return this.activeAugmentedTasks.size; }
 
-  markAugmentTransferred(lane: string): void { this.transferredAugmentedLanes.add(lane); }
-  isAugmentTransferred(lane: string): boolean { return this.transferredAugmentedLanes.has(lane); }
-  clearAugmentTransferred(lane: string): void { this.transferredAugmentedLanes.delete(lane); }
 
   getSteerHandle(lane: string): LaneSteerHandle | undefined { return this.steerHandles.get(lane); }
   setSteerHandle(lane: string, handle: LaneSteerHandle): void { this.steerHandles.set(lane, handle); }
   clearSteerHandle(lane: string): void { this.steerHandles.delete(lane); }
 
-  // markAborted is also used by the non-stop "augment"/"interrupt" busy-mode
-  // coalescing paths (see BridgeEngine._cancelLane), where it must NOT tear
+  // markAborted is also used by the interrupt busy-mode
+  // replacement path (see BridgeEngine._cancelLane), where it must NOT tear
   // down other in-flight pre-provider ingress scopes (e.g. a concurrently
   // arriving message's voice transcription) that are legitimately queuing
   // for the same lane. Only a real /stop fences pre-provider ingress; callers

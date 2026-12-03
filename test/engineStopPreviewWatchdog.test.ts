@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDb } from "../src/db.js";
+import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { BridgeEngine } from "../src/engine.js";
 import { shutdownCliProcessesAndWait } from "../src/cli.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
@@ -91,6 +92,13 @@ async function runEngineStopPreviewScenario(kind: "claude" | "antigravity"): Pro
     db,
     client as any,
     {
+      // The child executes outside Vitest's setup mocks. Supply the actual
+      // ACP seam so this regression can never invoke an authenticated CLI.
+      runProviderInvocation: async (_bot, _invocation, _cwd, options) => {
+        if (phase !== "later") options?.onAnswerDelta?.("preview in flight");
+        return { text: phase === "later" ? "later turn ok" : "must not be delivered",
+          sessionId: phase === "later" ? "11111111-1111-4111-8111-111111111111" : "11111111-1111-4111-8111-111111111112" };
+      },
       runCliAsync: async (_command, _args, _cwd, options) => {
         if (phase === "later") {
           return {
@@ -119,13 +127,13 @@ async function runEngineStopPreviewScenario(kind: "claude" | "antigravity"): Pro
     void settled;
     expect(sentTexts.some((text) => text.includes("aborted"))).toBe(true);
     expect(sentTexts.some((text) => text.includes("must not be delivered"))).toBe(false);
-    expect(db.getSession( { surfaceIdentity: "telegram:interactive", chatKey: "100" }, kind)).toBeNull();
+    expect(lookupProviderSession(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, kind)).toBeNull();
 
     releasePreview({ ok: true });
     phase = "later";
     await engine.handleMessages([makeMessage("next turn")]);
     expect(sentTexts.some((text) => text.includes("later turn ok"))).toBe(true);
-    expect(db.getSession( { surfaceIdentity: "telegram:interactive", chatKey: "100" }, kind)).toBeTruthy();
+    expect(lookupProviderSession(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, kind)).toBeTruthy();
   } finally {
     releasePreview({ ok: true });
     await shutdownCliProcessesAndWait();

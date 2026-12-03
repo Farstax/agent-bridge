@@ -6,8 +6,9 @@ EXTENDS Naturals, FiniteSets, TLC
 \* Atomic actions abstract SQLite transactions. An owner is one process
 \* incarnation: it never returns from the dead. A lapsed lease says nothing
 \* about whether its owner or the owner's provider process is alive.
-\* Capacity deferral and augmentation transfer are separate successor epochs.
-CONSTANTS Owners, None, Items
+\* Capacity deferral is a separate successor epoch. Augment fallback leaves
+\* the original Run untouched; NotInjected queues only the new instruction.
+CONSTANTS Owners, None, Items, LegacyItems
 VARIABLES
   alive,       \* owner process incarnations that still exist
   lane,        \* current lane owner
@@ -30,8 +31,8 @@ Holds(o) == lane = o /\ o \in alive
 
 Init == /\ alive = Owners /\ lane = None /\ lapsed = FALSE
         /\ queue = [i \in Items |-> "queued"] /\ claim = [i \in Items |-> None]
-        /\ run = [i \in Items |-> "none"] /\ mark = [i \in Items |-> FALSE]
-        /\ effects = [i \in Items |-> 0] /\ provider = FALSE
+        /\ run = [i \in Items |-> IF i \in LegacyItems THEN "failed" ELSE "none"] /\ mark = [i \in Items |-> FALSE]
+        /\ effects = [i \in Items |-> IF i \in LegacyItems THEN 1 ELSE 0] /\ provider = FALSE
         /\ stop = FALSE /\ hiccups = 0 /\ stalls = 0 /\ overlap = FALSE
 
 Acquire(o) == /\ o \in alive /\ lane = None /\ \E i \in Items : Open(i)

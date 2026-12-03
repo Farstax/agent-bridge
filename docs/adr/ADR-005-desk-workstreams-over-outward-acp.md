@@ -134,7 +134,7 @@ should resend with the same `request-id` instead.
 `queue` for outward). `queue` stores the message. `interrupt` stores it, then
 stops the active Run, wherever its owner process is, and the stored message
 runs next. `augment` steers a live turn only when the owner is this process and
-the provider qualified for steering; otherwise it falls back to `queue`. The row is
+the provider qualified for steering; otherwise it falls back to `queue` on every surface. The active Run finishes without replaying its original instruction. The row is
 marked before submission, on every surface: only the provider's explicit
 non-injection answer returns it to the queue, and a lost or ambiguous
 acknowledgement settles `uncertain` without a retry.
@@ -143,7 +143,7 @@ acknowledgement settles `uncertain` without a retry.
 worker, may run queued work: the lane lock and a per-row claim give exactly one
 owner. A Run is linked to its queue row in the transaction that creates the
 Run. A restart that finds a row whose Run may already have started settles it
-as failed (`interrupted`) and never replays it. A verified capacity rejection can transfer the retained request to a durable
+as failed (`interrupted`) and never replays it. The v27 upgrade preserves existing receipt and successor links, marks previously claimed input as possibly executed, and leaves unrelated queued input available. Provider cancellation is staged and committed with queue and continuation settlement in Core. A verified capacity rejection can transfer the retained request to a durable
 capacity wait, subject to its existing expiry and authority; other terminal Runs settle it.
 The Core shares a single inspection-first reconciliation allowance per logical Run across provider, model, session and missing-outcome recovery. Exhaustion or uncertainty is terminal; only positively proven pre-submission failures may use ordinary availability fallback or defer on capacity. Queued
 progress needs a live ACP process or the worker; accepted work is never lost,

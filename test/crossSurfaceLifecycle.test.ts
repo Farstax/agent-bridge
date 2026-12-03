@@ -1,4 +1,5 @@
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import Database from "better-sqlite3";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,24 +11,40 @@ import { SAFE_SURFACE_CAPABILITIES, TELEGRAM_SURFACE_CAPABILITIES } from "../src
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
-import { listRunContinuations } from "../src/runContinuation.js";
+import { listRunContinuations, requestRunContinuation } from "../src/runContinuation.js";
+import { resumeOutwardCapacityWait } from "../src/acpServer/continuationWorker.js";
+import { scanRunContinuations } from "../src/runContinuation.js";
+import { stageOutwardAcpAttachments } from "../src/acpServer/attachments.js";
+import { recordRunOutcome } from "../src/runOutcome.js";
 
 // The same failure on every surface, through its production admission path and
 // a real BridgeEngine. Only the provider invocation and the wire are fakes.
 const SURFACES = ["telegram:interactive", "discord:interactive", "slack:T1:A1", OUTWARD_ACP_SURFACE] as const;
 const cleanups: Array<() => void> = [];
-afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+afterEach(() => { vi.restoreAllMocks(); for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 
 const gate = () => { let open!: () => void; const wait = new Promise<void>((resolve) => { open = resolve; }); return { open, wait }; };
 
-interface Options { afterExecute?: () => Promise<void>; cap?: number; busy?: "queue" | "augment"; deliver?: (chat: string) => Promise<void>; codexReset?: () => Promise<string | null> }
+interface Options {
+  afterExecute?: () => Promise<void>;
+  cap?: number;
+  busy?: "queue" | "augment";
+  deliver?: (chat: string, text?: string) => Promise<void>;
+  codexReset?: () => Promise<string | null>;
+}
 
-function harness(surface: string, provider: (prompt: string, options: any) => Promise<{ text: string; sessionId: string }>, options: Options = {}) {
+function harness(
+  surface: string,
+  provider: (prompt: string, options: any, invocation?: any) => Promise<{ text: string; sessionId: string; stopReason?: string }>,
+  options: Options = {},
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "cross-surface-")));
-  const db = openDb(join(root, "bridge.sqlite"), { serviceId: surface, databaseRole: "interactive" });
+  const dbPath = join(root, "bridge.sqlite");
+  const db = openDb(dbPath, { serviceId: surface, databaseRole: "interactive" });
   cleanups.push(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
   const notices: string[] = [];
-  const exec = { runProviderInvocation: vi.fn(async (_bot: string, invocation: any, _cwd: string, opts: any) => provider(String(invocation.prompt), opts)) } as any;
+  const uploadedFiles = new Map<string, string>();
+  const exec = { runProviderInvocation: vi.fn(async (_bot: string, invocation: any, _cwd: string, opts: any, request: any) => provider(String(invocation.prompt).split("[End context").pop()!.replace(/^.*?\]\n/s, ""), opts, request)) } as any;
   const common = {
     kind: "codex", surfaceIdentity: surface, botConfig: { command: "codex", modelPreference: ["m"] }, executionMode: "safe" as const,
     pollIntervalMs: 1_000, workingDir: root, maxConcurrentExecutions: options.cap ?? 0, executionCapacityDb: db,
@@ -36,24 +53,35 @@ function harness(surface: string, provider: (prompt: string, options: any) => Pr
     const client = {
       capabilities: TELEGRAM_SURFACE_CAPABILITIES, sendChatAction: vi.fn().mockResolvedValue({ ok: true }),
       editMessageText: vi.fn().mockResolvedValue({ ok: true }),
+      getFilePath: vi.fn(async (fileId: string) => fileId),
+      downloadFile: vi.fn(async (filePath: string, localPath: string) => {
+        writeFileSync(localPath, uploadedFiles.get(filePath) ?? "default-bytes");
+      }),
       sendMessage: vi.fn(async (body: any) => {
-        notices.push(String(body.text));
-        if (String(body.text).startsWith("answer")) await options.deliver?.(String(body.chat_id));
+        const text = String(body.text);
+        notices.push(text);
+        if (text.startsWith("answer") || text.startsWith("Error:")) await options.deliver?.(String(body.chat_id), text);
         return { ok: true, result: { message_id: notices.length } };
       }),
     } as any;
     const engine: BridgeEngine = new BridgeEngine({ ...common, allowedUserIds: new Set(["42"]), busyMessageMode: options.busy ?? "queue", hooks: { onAfterExecute: options.afterExecute } }, db, client, exec);
     const routing = {
       providers: ["codex" as const], available: () => true, engineForProvider: () => engine, deferCapacity: true,
-      notify: async (text: string) => { notices.push(text); }, onFallback: async () => undefined, fetchCodexCapacityResetAt: options.codexReset,
+      notify: async (text: string) => { notices.push(text); await options.deliver?.("notify", text); }, onFallback: async () => undefined, fetchCodexCapacityResetAt: options.codexReset,
     };
     let message = 0;
     return {
-      db, notices, chatKey: (chat: string) => chat, drain: (chat: string) => engine.recoverPendingQueue(chat),
-      submit: (chat: string, text: string) => engine.handleInteractiveTurn({
-        surfaceIdentity: surface, chatKey: chat, actorId: "42", messageId: `m${message += 1}`, text,
-        delivery: { chatId: Number(chat), chatType: "private" }, attachments: [],
-      } as any, routing),
+      db, dbPath, root, notices, engine, chatKey: (chat: string) => chat, drain: (chat: string) => engine.recoverPendingQueue(chat),
+      stop: (chat: string) => engine.discardPendingMessages(chat),
+      submit: (chat: string, text: string, attachment?: { name: string; content: string }) => {
+        const fileId = attachment ? `file-${message + 1}` : undefined;
+        if (fileId && attachment) uploadedFiles.set(fileId, attachment.content);
+        return engine.handleInteractiveTurn({
+          surfaceIdentity: surface, chatKey: chat, actorId: "42", messageId: `m${message += 1}`, text,
+          delivery: { chatId: Number(chat), chatType: "private" },
+          attachments: fileId && attachment ? [{ fileId, fileName: attachment.name, mimeType: "text/plain" }] : [],
+        } as any, routing);
+      },
     };
   }
   const sessions = new OutwardAcpSessionRepository(db.raw);
@@ -71,14 +99,28 @@ function harness(surface: string, provider: (prompt: string, options: any) => Pr
   } as any);
   let request = 0;
   return {
-    db, notices, chatKey: (chat: string) => `acp:${chat}`, drain: (chat: string) => executor.drainQueued(sessionOf(chat)),
-    submit: (chat: string, text: string) => {
+    db, dbPath, root, notices, engine, executor, chatKey: (chat: string) => `acp:${chat}`, drain: async (chat: string) => {
+      const wait = listRunContinuations(db, surface).find((w) => w.capacityWait && w.state === "pending");
+      if (wait) await scanRunContinuations(db, surface,
+        (claimed) => resumeOutwardCapacityWait(db, (id) => sessions.get(id), executor, claimed), Date.parse(wait.dueAt) + 1);
+      await executor.drainQueued(sessionOf(chat));
+    },
+    stop: (chat: string) => executor.cancel(sessionOf(chat)),
+    submit: async (chat: string, text: string, attachment?: { name: string; content: string }) => {
       const session = sessionOf(chat);
       setLaneBusyMessageMode(db, surface, session.conversationId, options.busy ?? "queue", "queue");
-      return executor.execute({
-        session, prompt: text, signal: new AbortController().signal, busyMessages: true, deferCapacity: true, requestId: `r${request += 1}`,
-        onUpdate: async (update: any) => { if (String(update.content?.text).startsWith("answer")) await options.deliver?.(chat); },
-      });
+      return stageOutwardAcpAttachments(root, attachment ? [{
+        type: "resource", resource: { uri: `file:///${attachment.name}`, mimeType: "text/plain", text: attachment.content },
+      }] : [], async (attachments) => executor.execute({
+        session, prompt: text, attachments, signal: new AbortController().signal, busyMessages: true, deferCapacity: true,
+        ordinaryContinuations: true, answerPreview: true, requestId: `r${request += 1}`,
+        onUpdate: async (update: any) => {
+          const chunk = String(update.content?.text ?? "");
+          if (chunk.startsWith("answer") || update._meta?.["agent-bridge/preview-reset"]) {
+            await options.deliver?.(chat, chunk || "preview-reset");
+          }
+        },
+      }));
     },
   };
 }
@@ -204,4 +246,243 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     await h.drain("1");
     expect(calls).toBe(1);
   });
+
+  // Finding 1 (P1): accepted attachments survive direct deferral & admission fault
+  it("retains accepted attachment bytes across host-capacity deferral in augment mode and cleans after retirement", async () => {
+    const lane1 = gate();
+    const seenAttachments: Array<{ prompt: string; path: string; content: string }> = [];
+    let lane1Started = false;
+    const h = harness(surface, async (prompt, _opts, invocation) => {
+      if (prompt.includes("blocker-task")) {
+        lane1Started = true;
+        await lane1.wait;
+        return { text: "answer blocker", sessionId: "s1" };
+      }
+      const files: string[] = invocation?.attachments ?? [];
+      for (const file of files) {
+        seenAttachments.push({ prompt, path: file, content: readFileSync(file, "utf8") });
+      }
+      return { text: "answer payload", sessionId: "s2" };
+    }, { cap: 1, busy: "augment" });
+
+    const first = h.submit("1", "blocker-task");
+    await vi.waitFor(() => expect(lane1Started).toBe(true));
+    await h.submit("2", "inspect file", { name: "note.txt", content: "accepted-payload-bytes" });
+    expect(h.db.pendingMsgCount(surface, h.chatKey("2"))).toBe(1);
+
+    lane1.open();
+    await first;
+    await h.drain("2");
+
+    await vi.waitFor(() => expect(h.db.pendingMsgCount(surface, h.chatKey("2"))).toBe(0));
+    expect(seenAttachments).toHaveLength(1);
+    expect(seenAttachments[0].content).toBe("accepted-payload-bytes");
+    expect(h.db.pendingMsgCount(surface, h.chatKey("2"))).toBe(0);
+    expect(existsSync(seenAttachments[0].path)).toBe(false);
+  }, 10_000);
+
+  it("retains accepted attachment bytes across a pre-admission fault and cleans them on retirement", async () => {
+    const seen: Array<{ path: string; content: string }> = [];
+    const h = harness(surface, async (_prompt, _opts, invocation) => {
+      for (const file of (invocation?.attachments ?? [])) {
+        seen.push({ path: file, content: readFileSync(file, "utf8") });
+      }
+      return { text: "answer recovered", sessionId: "s1" };
+    }, { busy: "augment" });
+
+    const origInsertRun = h.db.insertRun.bind(h.db);
+    let failOnce = true;
+    vi.spyOn(h.db, "insertRun").mockImplementation((...args: Parameters<typeof origInsertRun>) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("SQLITE_BUSY: database is locked");
+      }
+      return origInsertRun(...args);
+    });
+
+    if (surface === OUTWARD_ACP_SURFACE) {
+      // Queue behind an active lock, then fail admission once during drain.
+      const blocker = h.db.acquireLock(surface, h.chatKey("1"))!;
+      await h.submit("1", "faulted attachment", { name: "doc.txt", content: "survives-admission-fault" });
+      h.db.unlock(blocker);
+      await h.drain("1").catch(() => undefined);
+    } else {
+      await h.submit("1", "faulted attachment", { name: "doc.txt", content: "survives-admission-fault" });
+    }
+    if (h.db.pendingMsgCount(surface, h.chatKey("1")) > 0) {
+      await h.drain("1");
+    }
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen[0].content).toBe("survives-admission-fault");
+    expect(existsSync(seen[0].path)).toBe(false);
+    expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
+  }, 10_000);
+
+  // Finding 2 (P1): augment never cancels/replays possibly executed original work
+  it.each(["promptRequired", "unavailable", "attachment", "uncertain-then-unsteerable"] as const)(
+    "never replays an executed active Run in augment mode on %s fallback",
+    async (scenario) => {
+      const finishFirst = gate();
+      const firstStarted = gate();
+      let originalEffects = 0;
+      let additionEffects = 0;
+      let steerCalls = 0;
+      const seenAttachments: string[] = [];
+
+      const h = harness(surface, async (prompt, opts, invocation) => {
+        if (prompt.includes("original-effect")) {
+          originalEffects += 1;
+          if (scenario !== "unavailable") {
+            opts.onSteerReady?.(async () => {
+              steerCalls += 1;
+              if (scenario === "promptRequired") return { outcome: "promptRequired", reason: "noRunningTurn" };
+              if (scenario === "uncertain-then-unsteerable" && steerCalls === 1) throw new Error("transport dropped");
+              return { outcome: "promptRequired", reason: "noRunningTurn" };
+            });
+          }
+          firstStarted.open();
+          await finishFirst.wait;
+          return { text: "answer original", sessionId: "native-1" };
+        }
+        if (prompt.includes("follow-up-addition")) {
+          additionEffects += 1;
+          for (const file of (invocation?.attachments ?? [])) {
+            seenAttachments.push(readFileSync(file, "utf8"));
+          }
+        }
+        return { text: "answer addition", sessionId: "native-2" };
+      }, { busy: "augment" });
+
+      const first = h.submit("1", "original-effect");
+      await firstStarted.wait;
+
+      let second: Promise<unknown>;
+      let third: Promise<unknown> | undefined;
+      if (scenario === "attachment") {
+        second = h.submit("1", "follow-up-addition", { name: "extra.txt", content: "attached-content" });
+      } else if (scenario === "uncertain-then-unsteerable") {
+        second = h.submit("1", "uncertain-middle");
+        await second;
+        third = h.submit("1", "follow-up-addition");
+      } else {
+        second = h.submit("1", "follow-up-addition");
+      }
+
+      if (scenario === "promptRequired") await vi.waitFor(() => expect(steerCalls).toBe(1));
+      if (scenario === "uncertain-then-unsteerable") await vi.waitFor(() => expect(steerCalls).toBe(2));
+      finishFirst.open();
+      await Promise.all([first, second, ...(third ? [third] : [])]);
+      await h.drain("1");
+
+      expect(originalEffects).toBe(1);
+      expect(additionEffects).toBe(1);
+      if (scenario === "attachment") expect(seenAttachments).toEqual(["attached-content"]);
+      expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
+    },
+    10_000,
+  );
+
+  // Finding 3 (P1): provider cancellation settles Run, queue, and originating continue wake atomically
+  it("settles provider cancellation atomically with originating continue wake across SQLite connections", async () => {
+    let observedBeforeSettle: { status: string; wakeState: string } | null = null;
+    const h = harness(surface, async (_prompt, opts) => {
+      const runId = opts.eventContext.runId as string;
+      const chatKey = h.chatKey("1");
+      const lock = h.db.raw.prepare("SELECT service_id, run_id, acquisition_id FROM execution_locks WHERE surface = ? AND chat_key = ?")
+        .get(surface, chatKey) as { service_id: string; run_id: string; acquisition_id: string };
+      recordRunOutcome(h.db, {
+        runId, surfaceIdentity: surface, chatKey, provider: "codex", status: "continue", detail: "more work pending",
+        lock: { serviceId: lock.service_id, runId: lock.run_id, acquisitionId: lock.acquisition_id },
+      });
+      requestRunContinuation(h.db, {
+        originRunId: runId, surfaceIdentity: surface, chatKey, provider: "codex",
+        afterSeconds: 60, reason: "more work pending",
+        ...(surface === OUTWARD_ACP_SURFACE ? { outwardSessionId: "s1" } : { delivery: { chatId: 1, chatType: "private" } }),
+      });
+      return { text: "", sessionId: "native-cancelled", stopReason: "cancelled" };
+    });
+
+    const secondConn = new Database(h.dbPath, { readonly: true });
+    cleanups.push(() => secondConn.close());
+    const origSettle = (await import("../src/events/store.js")).EventStore.settleAcceptedRun;
+    vi.spyOn((await import("../src/events/store.js")).EventStore, "settleAcceptedRun").mockImplementation((db, input) => {
+      const runRow = secondConn.prepare("SELECT status FROM bridge_runs WHERE run_id = ?").get(input.runId) as { status: string } | undefined;
+      const wakes = listRunContinuations(h.db, surface);
+      observedBeforeSettle = { status: runRow?.status ?? "missing", wakeState: wakes[0]?.state ?? "missing" };
+      return origSettle(db, input);
+    });
+
+    await h.submit("1", "continue then cancel");
+
+    // Before settleAcceptedRun commits, the Run must still be 'running' on a second connection.
+    expect(observedBeforeSettle).toEqual({ status: "running", wakeState: "pending" });
+    const [run] = h.db.raw.prepare("SELECT run_id, status FROM bridge_runs").all() as Array<{ run_id: string; status: string }>;
+    expect(run.status).toBe("cancelled");
+    expect(h.db.getEventsForRun(run.run_id).some((e) => e.type === "run.cancelled")).toBe(true);
+    // Originating ordinary continuation must be cancelled atomically without running any scanner.
+    const wakes = listRunContinuations(h.db, surface);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].state).toBe("cancelled");
+    expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
+  }, 10_000);
+
+  it("frees the host slot on provider cancellation before slow output cleanup", async () => {
+    const cleanup = gate();
+    const cleanupStarted = gate();
+    let calls = 0;
+    const h = harness(surface, async () => {
+      if (++calls === 1) return { text: "", sessionId: "native", stopReason: "cancelled" };
+      return { text: "answer second", sessionId: "native" };
+    }, { cap: 1 });
+    const original = (h.engine as any)._cleanTerminalOutputDir.bind(h.engine);
+    vi.spyOn(h.engine as any, "_cleanTerminalOutputDir").mockImplementation(async (...args: any[]) => {
+      if (args[1] === "provider cancellation") { cleanupStarted.open(); await cleanup.wait; }
+      return original(...args);
+    });
+    const first = h.submit("1", "cancel-first");
+    await cleanupStarted.wait;
+    const second = h.submit("2", "second-task");
+    try {
+      await vi.waitFor(() => expect(calls).toBe(2));
+      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
+    } finally { cleanup.open(); await Promise.all([first, second]); }
+    expect(h.db.executionCapacityCount()).toBe(0);
+  }, 10_000);
+
+  // Finding 5 (P2): host capacity slot released before slow failure or cancellation presentation
+  it("frees the host slot on terminal failure before slow error presentation", async () => {
+    const presentation = gate();
+    const order: string[] = [];
+    let active = 0; let peak = 0;
+    const h = harness(surface, async (prompt, opts) => {
+      const task = prompt.includes("zeta-task") ? "zeta" : "alpha";
+      order.push(`start:${task}`); peak = Math.max(peak, active += 1);
+      if (task === "alpha") {
+        opts.onAnswerDelta?.("partial preview");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        active -= 1; order.push("fail:alpha");
+        throw new Error("terminal provider failure");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      active -= 1; order.push("end:zeta");
+      return { text: "answer zeta", sessionId: "native" };
+    }, {
+      cap: 1,
+      deliver: async (chat, text) => {
+        if (chat === "1" && (text?.startsWith("Error:") || text === "preview-reset")) {
+          order.push("presenting:alpha-failure");
+          await presentation.wait;
+        }
+      },
+    });
+
+    const first = h.submit("1", "alpha-task").catch(() => undefined);
+    await vi.waitFor(() => expect(order).toContain("presenting:alpha-failure"));
+    const second = h.submit("2", "zeta-task");
+    try {
+      await vi.waitFor(() => expect(order).toContain("end:zeta"), { timeout: 3_000 });
+      expect(peak).toBe(1);
+    } finally { presentation.open(); await Promise.all([first, second]); }
+    expect(h.db.executionCapacityCount()).toBe(0);
+  }, 10_000);
 });
