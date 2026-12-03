@@ -86,8 +86,8 @@ import {
   type FinalDeliveryPhase,
 } from "./executionLaneCoordinator.js";
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
-import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinarySuccessorDisposition, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, requestRunContinuation, claimCapacityWaitNotice } from "./runContinuation.js";
-import { capacityRetryAfterSeconds, capacityWaitNotice, combineCapacityRetryOpportunities, providerCapacityWaitPolicy, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
+import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinarySuccessorDisposition, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice } from "./runContinuation.js";
+import { capacityRetryAfterSeconds, capacityWaitNotice, combineCapacityRetryOpportunities, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
 export interface HookContext {
   chatId: number | string;
@@ -889,33 +889,14 @@ export class BridgeEngine {
     }, this.db.lockHeartbeatMs) : null;
     lockHeartbeat?.unref();
 
-    const { runId, eventContext, collect: collectEvent, admitRun, finalize, finalizeRun } = this._createEventContext(chatId, chatKey, threadId, laneHandle);
+    const { runId, eventContext, collect, admitRun, finalize, finalizeRun } = this._createEventContext(chatId, chatKey, threadId, laneHandle);
     // #943: correlate admission receipts as soon as the Run row exists, which is
     // before the provider prompt is submitted, so a crash leaves a linked receipt.
     const receiptKeys = scheduledOccurrenceKeys.filter((key) => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX));
-    let receiptsCorrelated = receiptKeys.length === 0;
     const routineOccurrenceKeys = scheduledOccurrenceKeys.filter((key) => key.startsWith(SCHEDULED_OCCURRENCE_PREFIX));
-    let routineOccurrencesCorrelated = routineOccurrenceKeys.length === 0;
     // The continuation chain depth (#1084) is read from this link, so it must
     // exist before the provider can request another continuation.
     const continuationKeys = ordinaryKeys;
-    const collect = (event: BridgeEvent) => {
-      collectEvent(event);
-      if (!routineOccurrencesCorrelated) {
-        try {
-          if (this.db.getRun(runId)) {
-            this._linkScheduledOccurrences(routineOccurrenceKeys, runId);
-            routineOccurrencesCorrelated = true;
-          }
-        } catch (error) {
-          console.error(`[${this.kind}] scheduled occurrence correlation failed at Run admission`, error);
-        }
-      }
-      if (!receiptsCorrelated && this.db.getRun(runId)) {
-        receiptsCorrelated = true;
-        this._correlateEventReceipts(receiptKeys, runId);
-      }
-    };
     let outcome: ExecutionOutcome | null = null;
     let capacityOpportunity: CapacityRetryOpportunity | undefined;
     let recoveryChainExhausted = false;
@@ -932,6 +913,16 @@ export class BridgeEngine {
       expectedStatus?: "done" | "cancelled" | "failed",
       discardUncommittedCompletion = false,
     ): void => {
+      if (fallback?.status === "failed") {
+        const settled = EventStore.settleAcceptedFailure(this.db, {
+          lane: laneHandle!, runId, pendingIds: [...activePendingIds, ...claimedPendingIds],
+          reason: fallback.reason,
+          projectTerminal: () => this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken),
+        });
+        if (settled.kind !== "terminal" || !settled.retired) throw new LostExecutionLeaseError();
+        activeTaskCommitted = true;
+        return;
+      }
       this._runWithFence(laneHandle!, () => this.db.runInImmediateTransaction(() => {
         if (!this.db.getRun(runId)) throw new Error("cannot settle a Run that was not admitted");
         const ids = [...new Set([...activePendingIds, ...claimedPendingIds])];
@@ -965,11 +956,9 @@ export class BridgeEngine {
           admitRun([...activePendingIds, ...claimedPendingIds]);
           if (routineOccurrenceKeys.length) {
             this._linkScheduledOccurrences(routineOccurrenceKeys, runId);
-            routineOccurrencesCorrelated = true;
           }
           if (receiptKeys.length) {
             this._correlateEventReceipts(receiptKeys, runId);
-            receiptsCorrelated = true;
           }
           for (const key of continuationKeys) {
             const id = key.slice(RUN_CONTINUATION_PREFIX.length);
@@ -1170,49 +1159,45 @@ export class BridgeEngine {
       // the exact lane and accepted queue rows still belong to this Run.
       const activeProvider = (this.db.getRun(runId)?.bot ?? this._executionKind()) as RouteableBotKind;
       const retry = capacityOpportunity;
-      if (recoveryChainExhausted && retry && (routing?.deferCapacity || capacityContinuation || ordinaryId)) {
-        const wait = this._runWithFence(laneHandle, () => this.db.runInImmediateTransaction(() => {
-          if (this.laneCoordinator.hasCancellation(executionLane) ||
-              claimedPendingIds.some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
-          finalizeRun({ status: "failed", reason: toUserMessage(providerError) });
-          if (this.db.getRun(runId)?.status !== "failed") throw new Error("capacity failure settlement unavailable");
-          this.db.releasePendingRunLinks(laneHandle!, [...activePendingIds, ...claimedPendingIds], runId);
-          const resume = capacityContinuation ?? (ordinaryId && ordinaryClaimToken
-            ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined);
-          if (resume) {
-            if (!requeueContinuationAfterCapacity(this.db, resume.id, resume.claimToken, laneHandle!, {
-              kind: "provider", runId, opportunity: retry,
-            })) throw new Error("continuation capacity retry lost its claim");
-            if (ordinaryId && claimedPendingIds.length && !this.db.completePendingMsgs(laneHandle!, claimedPendingIds)) {
-              throw new Error("ordinary continuation queue claim lost");
-            }
-            return null;
-          }
-          const ids = [...new Set([...activePendingIds, ...claimedPendingIds])];
-          if (ids.length === 0) ids.push(this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
-            prompt, chatId, threadId, chatType, userId, attachments,
-            scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
-          }));
-          return requestRunContinuation(this.db, {
-            continuationId: `capacity-wait:${ids[0]}`, originRunId: runId,
-            ...identity, provider: activeProvider,
-            ...providerCapacityWaitPolicy(retry, encounteredAuthRequired),
-            retainedPendingMessageIds: ids,
-            delivery: { chatId, chatType, ...(threadId === undefined ? {} : { threadId }) },
-          });
-        }));
+      const resume = capacityContinuation ?? (ordinaryId && ordinaryClaimToken
+        ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined);
+      const disposition = EventStore.settleAcceptedFailure(this.db, {
+        lane: laneHandle, runId, pendingIds: [...activePendingIds, ...claimedPendingIds],
+        reason: toUserMessage(providerError),
+        cancelled: () => this.laneCoordinator.hasCancellation(executionLane),
+        capacity: {
+          exhausted: recoveryChainExhausted, opportunity: retry, authRequired: encounteredAuthRequired,
+          resume,
+          newWait: routing?.deferCapacity ? () => {
+            const ids = [...new Set([...activePendingIds, ...claimedPendingIds])];
+            if (!ids.length) ids.push(this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
+              prompt, chatId, threadId, chatType, userId, attachments,
+              scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
+            }));
+            return {
+              continuationId: `capacity-wait:${ids[0]}`,
+              retainedPendingMessageIds: ids,
+              delivery: { chatId, chatType, ...(threadId === undefined ? {} : { threadId }) },
+            };
+          } : undefined,
+        },
+        projectTerminal: () => this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken),
+      });
+      if (disposition.kind === "deferred") {
         capacityPendingHeld = claimedPendingIds.length === 0;
         outcome = "deferred";
-        if (wait && claimCapacityWaitNotice(this.db, wait.id)) {
+        if (disposition.wait && retry && claimCapacityWaitNotice(this.db, disposition.wait.id)) {
           const notice = capacityWaitNotice(retry.retryAfterSeconds, retry.hasUnknownCapacityTiming, undefined, encounteredAuthRequired);
           if (routing) await Promise.resolve(routing.notify(notice)).catch(error => console.warn("[bridge] capacity notice failed", error));
           else await this.sendText(chatId, { text: notice, message_thread_id: threadId }).catch(() => undefined);
         }
         return claimedPendingIds.length ? "deferred" : ordinaryId ? "deferred" : "queued";
       }
-      // A consumed provider attempt is terminal even when its objective failed.
-      // Do not release claimed input for a blind generic queue retry.
-      settleTerminal({ status: "failed", reason: toUserMessage(providerError) });
+      if (disposition.kind !== "terminal" || !disposition.retired) {
+        outcome = disposition.kind === "retained" ? "deferred" : "fenced";
+        return outcome;
+      }
+      activeTaskCommitted = true;
       if (recoveryChainExhausted && exhaustedReason) {
         if (routing) {
           const notice = exhaustedReason === "auth_required"
