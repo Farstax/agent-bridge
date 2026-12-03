@@ -1,3 +1,4 @@
+import * as cli from "../src/cli.js";
 import Database from "better-sqlite3";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,7 +61,7 @@ function harness(
       sendMessage: vi.fn(async (body: any) => {
         const text = String(body.text);
         notices.push(text);
-        if (text.startsWith("answer") || text.startsWith("Error:")) await options.deliver?.(String(body.chat_id), text);
+        if (text.startsWith("answer") || text.startsWith("Error:") || text.includes("could not confirm")) await options.deliver?.(String(body.chat_id), text);
         return { ok: true, result: { message_id: notices.length } };
       }),
     } as any;
@@ -446,6 +447,48 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
       await vi.waitFor(() => expect(calls).toBe(2));
       expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
     } finally { cleanup.open(); await Promise.all([first, second]); }
+    expect(h.db.executionCapacityCount()).toBe(0);
+  }, 10_000);
+
+  if (surface !== OUTWARD_ACP_SURFACE) it("contains Stop escalation while an uncertain steering notice is pending", async () => {
+    const finish = gate(); const notice = gate(); const noticeStarted = gate(); const started = gate();
+    const h = harness(surface, async (_prompt, opts) => {
+      opts.onSteerReady?.(async () => { throw new Error("ambiguous acknowledgement"); });
+      started.open(); await finish.wait;
+      return { text: "answer", sessionId: "native" };
+    }, { busy: "augment", deliver: async (_chat, text) => {
+      if (text?.includes("could not confirm")) { noticeStarted.open(); await notice.wait; }
+    } });
+    const abort = vi.spyOn(cli, "abortExecutionAndWait");
+    const first = h.submit("1", "original"); await started.wait;
+    const second = h.submit("1", "addition"); await noticeStarted.wait;
+    const stop = (h.engine as any)._cancelLane("1", "stop");
+    notice.open();
+    try { await vi.waitFor(() => expect(abort).toHaveBeenCalledWith(JSON.stringify([surface, "1"]))); }
+    finally { finish.open(); await Promise.all([first, second, stop]); }
+    expect(h.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "cancelled" }]);
+  }, 10_000);
+
+  it("frees the host slot on a thrown contained attempt before slow cleanup", async () => {
+    const cleanup = gate(); const cleanupStarted = gate();
+    let calls = 0;
+    const lane = JSON.stringify([surface, surface === OUTWARD_ACP_SURFACE ? "acp:1" : "1"]);
+    const h = harness(surface, async () => {
+      if (++calls === 1) {
+        executionLaneCoordinator(h.db, surface).markAborted(lane);
+        throw new Error("contained provider abort");
+      }
+      return { text: "answer second", sessionId: "native" };
+    }, { cap: 1 });
+    const original = (h.engine as any)._cleanTerminalOutputDir.bind(h.engine);
+    vi.spyOn(h.engine as any, "_cleanTerminalOutputDir").mockImplementation(async (...args: any[]) => {
+      if (args[1] === "fenced provider attempt") { cleanupStarted.open(); await cleanup.wait; }
+      return original(...args);
+    });
+    const first = h.submit("1", "first").catch(() => undefined); await cleanupStarted.wait;
+    const second = h.submit("2", "second");
+    try { await vi.waitFor(() => expect(calls).toBe(2)); }
+    finally { cleanup.open(); await Promise.all([first, second]); executionLaneCoordinator(h.db, surface).clearAborted(lane); }
     expect(h.db.executionCapacityCount()).toBe(0);
   }, 10_000);
 

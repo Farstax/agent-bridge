@@ -1456,6 +1456,7 @@ export class BridgeEngine {
             message_thread_id: augmentingRows[0].threadId ?? undefined,
           }).catch(() => undefined);
         }
+        if (record.mode !== "augment") return false;
         this.laneCoordinator.clearCancellation(executionLane, record);
         return true;
       }
@@ -2587,6 +2588,7 @@ export class BridgeEngine {
       if (error instanceof LostExecutionLeaseError) {
         // Fenced after losing the execution lease: never publish, and the
         // attempt owns no further continuation, so its output is terminal.
+        body.onProviderExecutionSettled?.();
         await this._cleanTerminalOutputDir(outDir, "lease loss");
         throw error;
       }
@@ -2606,6 +2608,7 @@ export class BridgeEngine {
         || this.laneCoordinator.isAborted(executionLane)
         || !this.db.ownsLock(laneHandle)
       )) {
+        body.onProviderExecutionSettled?.();
         await this._cleanTerminalOutputDir(outDir, "fenced provider attempt");
         throw new LostExecutionLeaseError();
       }
