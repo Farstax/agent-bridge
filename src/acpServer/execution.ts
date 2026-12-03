@@ -651,12 +651,15 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const marker = row.attachments.find((entry) => entry.startsWith(RETAINED_ATTACHMENT_MARKER));
       return marker ? marker.slice(RETAINED_ATTACHMENT_MARKER.length) : null;
     };
+    // Containment starts before any file cleanup is awaited.
+    const stopping = this.cancelRun(session);
+    stopping.catch(() => undefined);
     // Unstarted rows have no reader; release their private snapshots now.
     for (const row of discarded.filter((candidate) => candidate.state === "queued")) {
       const id = retainedOf(row);
       if (id) await releaseRetainedOutwardAcpAttachments(session.cwd, id).catch(() => undefined);
     }
-    const run = await this.cancelRun(session);
+    const run = await stopping;
     // Terminal Run persistence may precede release of its execution lane.
     // Wait for containment before attempting to acquire that lane to retire
     // a detached capacity wait and its retained attachments.
@@ -739,9 +742,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
     })();
     record.cancelPromise = operation;
-    void operation.finally(() => {
+    void operation.catch(() => undefined).then(() => {
       if (record.cancelPromise === operation) record.cancelPromise = null;
-    }).catch(() => undefined);
+    });
     // The owner may ignore SIGTERM or never return; keep its cancellation
     // running, leave admission fenced, and report pending instead of hanging.
     return this.awaitBoundedLocalStop(operation);
@@ -1268,7 +1271,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         },
       });
 
-      executionCapacity.release();
       let cancelled = active.cancelRequested || result.stopReason === "cancelled";
       if (cancelled) resetCommentary();
       // The router may have fallen back to a different provider mid-turn;
@@ -1448,6 +1450,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         clearInterval(stopPoll);
         try { clearSetting(db, remoteStopKey(runId)); } catch { /* expiry sweep removes it */ }
       }
+      if (active) {
+        // Containment belongs to this Run's lane. The lane is not free for a
+        // replacement until the abort has ended and its fence is cleared.
+        active.settled = true;
+        while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
+      }
       if (active && this.active.get(input.session.conversationId) === active) {
         this.active.delete(input.session.conversationId);
       }
@@ -1458,18 +1466,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         try {
           db.unlock(lane);
         } finally {
-          if (active) {
-            active.settled = true;
-            active.finishDone();
-          }
+          active?.finishDone();
           // Run the next accepted message once the lane is free; a closing
           // process leaves it durable for the supervised owner or next client.
           if (!this.closing) this.scheduleDrain(input.session);
         }
-      } else if (active) {
-        active.settled = true;
-        active.finishDone();
-      }
+      } else active?.finishDone();
     }
   }
 
@@ -1721,10 +1723,15 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
    * and the provider qualified for steering. Otherwise the message stays
    * durably queued (the documented safe fallback).
    */
-  private async trySteerQueued(session: OutwardAcpSessionRecord, queueId: number): Promise<boolean> {
+  private trySteerQueued(session: OutwardAcpSessionRecord, queueId: number): Promise<boolean> {
+    return executionLaneCoordinator(this.options.db, OUTWARD_ACP_SURFACE)
+      .steerInOrder(executionLane(session.conversationId), () => this.steerQueuedRow(session, queueId));
+  }
+
+  private async steerQueuedRow(session: OutwardAcpSessionRecord, queueId: number): Promise<boolean> {
     const { db } = this.options;
     const record = this.active.get(session.conversationId);
-    const steer = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getSteerHandle(executionLane(session.conversationId));
+    const steer = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getSteering(executionLane(session.conversationId))?.steer;
     if (!record || !steer) return false;
     const claimed = db.claimPendingMsgs(record.lane, [queueId]);
     const row = claimed[0];

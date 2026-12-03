@@ -274,3 +274,19 @@ that correspondence, including untouched genuinely unadmitted queued input.
 ```sh
 java -cp tla2tools.jar tlc2.TLC -config QueueStopLegacy.cfg QueueStop.tla
 ```
+
+## Review 6176626919 correction evidence
+
+QueueStop now models containment. `Interrupt` may fire at any step of a running
+Run, whatever steering is in flight, and its abort fence names a lane. The lane
+serves nothing else until `Contain`. The new invariant `NoStaleAbort` states that
+an abort never reaches a later Run. It records a defect that a real-process test
+found on outward ACP: the cancelled Run freed its lane first, and the replacement
+failed with "execution lane ownership lost".
+
+TLC 2.19: QueueStop 28,478 generated / 10,305 distinct states, depth 16;
+QueueStopLegacy 4,166 / 1,542, depth 15. Eight invariants and three progress
+properties passed on both. Removing the fence guard from `Claim` violates
+`NoStaleAbort` (1,864 generated, 990 distinct, depth 8). These counts supersede
+the QueueStop counts above. Blocked acknowledgements, notices, kernel processes
+and capacity-release writes are outside the model.

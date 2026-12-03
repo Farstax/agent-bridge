@@ -329,9 +329,9 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.listRunningRuns(OUTWARD_ACP_SURFACE)).toHaveLength(1);
       f.db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ? WHERE surface = ? AND chat_key = ?")
         .run(new Date(0).toISOString(), OUTWARD_ACP_SURFACE, f.session.conversationId);
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "must wait for live owner", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:expired-live-owner",
-      }, 5, true);
+      });
       const ran: string[] = [];
       const core = coreQueueOwner(f.db, async (message) => { ran.push(message.prompt); return "committed"; });
       expect(await core.recoverPendingQueue(f.session.conversationId)).toBe(true);
@@ -423,9 +423,9 @@ describe("outward ACP durable queue ownership", () => {
         expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ state: "expired" });
         expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(0);
         const key = `run-continuation:v1:${wake.id}`;
-        f.db.admitMessage(OUTWARD_ACP_SURFACE, identity.chatKey, {
+        f.db.enqueueMsg(OUTWARD_ACP_SURFACE, identity.chatKey, {
           prompt: "duplicate after crash", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
-        }, 5, true);
+        });
         await core.recoverPendingQueue(identity.chatKey);
         expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ status: "expired" });
         expect(calls).toEqual([]);
@@ -516,9 +516,9 @@ describe("outward ACP durable queue ownership", () => {
   it("a supervised owner drains accepted work with no connected client", async () => {
     const f = fixture();
     try {
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "accepted earlier", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:k1",
-      }, 5, true);
+      });
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual(["accepted earlier"]);
@@ -533,9 +533,9 @@ describe("outward ACP durable queue ownership", () => {
   it("fails closed on a queued row whose Run already started instead of replaying it", async () => {
     const f = fixture();
     try {
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "maybe started", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:k2",
-      }, 5, true);
+      });
       f.db.raw.prepare("UPDATE pending_messages SET admitted_run_id = 'earlier-run'").run();
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual([]);
@@ -547,9 +547,9 @@ describe("outward ACP durable queue ownership", () => {
     const f = fixture();
     try {
       const key = "acp-queue:already-settled";
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "must not run twice", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
-      }, 5, true);
+      });
       f.db.insertRun("already-done", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
       f.db.updateRunCompleted("already-done", "ok", null);
       f.db.raw.prepare("UPDATE pending_messages SET admitted_run_id = 'already-done'").run();
@@ -568,10 +568,10 @@ describe("outward ACP durable queue ownership", () => {
       await stageOutwardAcpAttachments(f.root, [
         { type: "resource", resource: { uri: "file:///values.csv", mimeType: "text/csv", text: "value\n12\n7\n" } },
       ], (paths) => retainOutwardAcpAttachmentsForWait(f.root, paths, retainedId));
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "retry with attachment", chatId: f.session.sessionId, chatType: "acp",
         attachments: [`${QUEUED_ATTACHMENT_MARKER}${retainedId}`], scheduledOccurrenceKey: key,
-      }, 5, true);
+      });
       let executor!: BridgeOutwardAcpPromptExecutor;
       const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
       let attempts = 0;
@@ -743,9 +743,9 @@ describe("outward ACP durable queue ownership", () => {
     const f = fixture();
     try {
       const queuedKey = "acp-request:s1:capacity-turn";
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "resume after capacity", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: queuedKey,
-      }, 5, true);
+      });
       let attempts = 0;
       let executor!: BridgeOutwardAcpPromptExecutor;
       const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));

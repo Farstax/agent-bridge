@@ -208,7 +208,6 @@ describe("Issue #229: silent queue/augment admission", () => {
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "first final")).toBe(true);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "merged answer")).toBe(true);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
-    expect((engine as any).laneCoordinator.augmentedTaskCount()).toBe(0);
     expect(anyStatusNoise(c)).toBe(false);
 
     db.close();

@@ -63,9 +63,10 @@ describe("queue mode callback acceptance", () => {
     await subject.handleMessages([{ message_id: 2, chat: { id: 100, type: "private" }, from: { id: 42 }, message_thread_id: 7, text: "second" } as any]);
 
     expect(runCli).toHaveBeenCalledOnce();
-    // The first accepted turn remains claimed; the new turn is appended rather
-    // than being merged, cancelled, or reclassified.
-    expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(2);
+    // The active turn is its Run; only the new turn waits in the queue, neither
+    // merged nor cancelled.
+    expect(db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "running" }]);
+    expect(db.dequeueMsgs("telegram:interactive", "100:7").map((row) => row.prompt)).toEqual(["second"]);
     release([JSON.stringify({ type: "text", data: "first complete" }), JSON.stringify({ type: "end", sessionId: "cursor-first", stopReason: "end_turn" })].join("\n") + "\n");
     await first;
     db.close();

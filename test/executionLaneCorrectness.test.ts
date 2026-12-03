@@ -1,3 +1,4 @@
+import * as cli from "../src/cli.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -794,7 +795,26 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     db.close();
   });
 
-  it.each(["augment", "interrupt"] as const)("installs the stop fence when upgrading a $mode cancellation behind final delivery", async (mode) => {
+  it("reports Stop as requested until the provider is proven gone", async () => {
+    const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: "stop-truth" });
+    const c = client();
+    const engine = new BridgeEngine(options("cursor"), db, c);
+    let contain!: () => void;
+    vi.spyOn(cli, "abortExecutionAndWait").mockImplementation(async (_lane, onContained) => {
+      await new Promise<void>((resolve) => { contain = resolve; });
+      onContained?.();
+      return null;
+    });
+    const texts = () => c.sendMessage.mock.calls.map((call: any[]) => String(call[0]?.text));
+    await engine.handleUpdate({ update_id: 900, message: message("/stop", 7) });
+    expect(texts()).toEqual([expect.stringContaining("Stop requested")]);
+    contain();
+    await vi.waitFor(() => expect(texts()).toContain("🛑 Execution aborted by user."));
+    db.close();
+  }, 12_000);
+
+  it("lets Stop start containment at once when it upgrades an interrupt behind final delivery", async () => {
+    const mode = "interrupt";
     const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: `upgrade-${mode}` });
     const engine = new BridgeEngine(options("cursor"), db, client());
     const chatKey = "100:7";
@@ -804,14 +824,15 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     (engine as any).laneCoordinator.setFinalDelivery(executionLane, { promise: delivery, release });
     db.enqueueMsg("telegram:interactive", chatKey, { prompt: "discard me", chatId: 100, threadId: 7, chatType: "private" });
 
-    const firstCancellation = (engine as any)._cancelLane(chatKey, mode);
-    const stopCancellation = (engine as any)._cancelLane(chatKey, "stop");
+    const firstCancellation = (engine as any)._cancelLane(chatKey, mode).promise;
+    const stopCancellation = (engine as any)._cancelLane(chatKey, "stop").promise;
 
     expect((engine as any).laneCoordinator.isAborted(executionLane)).toBe(true);
     expect(db.pendingMsgCount("telegram:interactive", chatKey)).toBe(0);
 
-    release();
+    // Stop does not wait for the delivery that the interrupt let finish.
     await Promise.all([firstCancellation, stopCancellation]);
+    release();
     db.close();
   });
 

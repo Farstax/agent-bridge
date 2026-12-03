@@ -118,7 +118,6 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     expect(steerCalls).toEqual(["second request"]);
     expect(mockRunProviderInvocation).toHaveBeenCalledTimes(1);
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
-    expect((engine as any).laneCoordinator.augmentedTaskCount()).toBe(0);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "first final")).toBe(true);
     expect(db.getRecentConvTurns("100:7", 10, undefined, "telegram:interactive").map((turn) => [turn.role, turn.text]))
@@ -234,14 +233,12 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     await firstStarted.promise;
     const second = engine.handleMessages([message("second request")]);
     await firstSteerEntered.promise;
-    // Third message arrives while the first augment's steering RPC is still
-    // in flight. Before the fix, _cancelLane's dedup just returns the
-    // existing in-flight promise and never re-attempts steering for this
-    // one — it would sit queued until the turn finishes naturally instead
-    // of being steered in arrival order like "second request" was.
+    // Third message arrives while the first steering RPC is still in flight;
+    // it is steered next, in arrival order.
     const third = engine.handleMessages([message("third request")]);
-    await waitForCondition(() => db.pendingMsgCount("telegram:interactive", "100:7") >= 3);
+    await waitForCondition(() => db.pendingMsgCount("telegram:interactive", "100:7") >= 2);
     firstSteerGate.release();
+    await waitForCondition(() => steerCalls.length === 2);
     firstGate.release();
     await Promise.all([first, second, third]);
 
@@ -295,7 +292,6 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     // task continues and the uncertain instruction is reported, not replayed.
     expect(mockRunProviderInvocation).toHaveBeenCalledTimes(1);
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
-    expect((engine as any).laneCoordinator.augmentedTaskCount()).toBe(0);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "first final")).toBe(true);
     expect(c.sendMessage.mock.calls.filter((call: any[]) => String(call[0]?.text).includes("could not confirm"))).toHaveLength(1);
@@ -304,7 +300,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     rmSync(dbPath, { force: true });
   }, 8_000);
 
-  it("never resubmits the same content when steering returns startedNewTurn — fences the lane instead of falling back to cancel+restart", async () => {
+  it("never resubmits the same content when steering returns startedNewTurn — contains the provider instead", async () => {
     const dbPath = join(tmpdir(), `acp-steer-anomaly-${Date.now()}-${Math.random()}.sqlite`);
     const db = openDb(dbPath);
     const c = client();
@@ -347,8 +343,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     // Fail closed: never resubmit content the provider may have already
     // started acting on in a detached, Bridge-unowned turn.
     expect(mockRunProviderInvocation).toHaveBeenCalledTimes(1);
-    // Not silently lost either — discarded (not left stuck forever), and
-    // the anomaly is surfaced loudly so it's not a silent drop.
+    // Not silently lost either: its uncertain outcome is retired and reported.
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
     expect(errorSpy.mock.calls.some((call) => String(call[0]).includes("startedNewTurn"))).toBe(true);
@@ -358,7 +353,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     rmSync(dbPath, { force: true });
   }, 8_000);
 
-  it("falls back to cancel+restart when steering reports promptRequired (turn already idle)", async () => {
+  it("queues only the new input when steering reports promptRequired (turn already idle)", async () => {
     const dbPath = join(tmpdir(), `acp-steer-fallback-${Date.now()}-${Math.random()}.sqlite`);
     const db = openDb(dbPath);
     const c = client();
@@ -395,7 +390,6 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     expect(steerCalls).toEqual(["second request"]);
     expect(mockRunProviderInvocation).toHaveBeenCalledTimes(2);
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
-    expect((engine as any).laneCoordinator.augmentedTaskCount()).toBe(0);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "second final")).toBe(true);
 
@@ -441,7 +435,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     await firstStarted.promise;
     const second = engine.handleMessages([message("second request")]);
     await steerEntered.promise;
-    const stop = (engine as any)._cancelLane("100:7", "stop");
+    const stop = (engine as any)._cancelLane("100:7", "stop").promise;
     steerGate.release();
     await Promise.all([first, second, stop]);
 

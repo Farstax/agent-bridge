@@ -1,6 +1,6 @@
 import * as cli from "../src/cli.js";
 import Database from "better-sqlite3";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,7 @@ import { resumeOutwardCapacityWait } from "../src/acpServer/continuationWorker.j
 import { scanRunContinuations } from "../src/runContinuation.js";
 import { stageOutwardAcpAttachments } from "../src/acpServer/attachments.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
+import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 
 // The same failure on every surface, through its production admission path and
 // a real BridgeEngine. Only the provider invocation and the wire are fakes.
@@ -61,7 +62,7 @@ function harness(
       sendMessage: vi.fn(async (body: any) => {
         const text = String(body.text);
         notices.push(text);
-        if (text.startsWith("answer") || text.startsWith("Error:") || text.includes("could not confirm")) await options.deliver?.(String(body.chat_id), text);
+        if (text.startsWith("answer") || text.startsWith("Error:") || text.startsWith("⏹️") || text.includes("could not confirm")) await options.deliver?.(String(body.chat_id), text);
         return { ok: true, result: { message_id: notices.length } };
       }),
     } as any;
@@ -74,6 +75,11 @@ function harness(
     return {
       db, dbPath, root, notices, engine, chatKey: (chat: string) => chat, drain: (chat: string) => engine.recoverPendingQueue(chat),
       stop: (chat: string) => engine.discardPendingMessages(chat),
+      setBusy: (chat: string, mode: "interrupt" | "augment") => setLaneBusyMessageMode(db, surface, chat, mode, "queue"),
+      userStop: (chat: string): Promise<unknown> => engine.handleInteractiveTurn({
+        surfaceIdentity: surface, chatKey: chat, actorId: "42", messageId: `m${message += 1}`, text: "/stop",
+        delivery: { chatId: Number(chat), chatType: "private" }, attachments: [],
+      } as any, routing),
       submit: (chat: string, text: string, attachment?: { name: string; content: string }) => {
         const fileId = attachment ? `file-${message + 1}` : undefined;
         if (fileId && attachment) uploadedFiles.set(fileId, attachment.content);
@@ -99,6 +105,7 @@ function harness(
     createEngine: () => engine,
   } as any);
   let request = 0;
+  let busy = options.busy;
   return {
     db, dbPath, root, notices, engine, executor, chatKey: (chat: string) => `acp:${chat}`, drain: async (chat: string) => {
       const wait = listRunContinuations(db, surface).find((w) => w.capacityWait && w.state === "pending");
@@ -107,9 +114,11 @@ function harness(
       await executor.drainQueued(sessionOf(chat));
     },
     stop: (chat: string) => executor.cancel(sessionOf(chat)),
+    setBusy: (_chat: string, mode: "interrupt" | "augment") => { busy = mode as any; },
+    userStop: (chat: string): Promise<unknown> => executor.cancel(sessionOf(chat)),
     submit: async (chat: string, text: string, attachment?: { name: string; content: string }) => {
       const session = sessionOf(chat);
-      setLaneBusyMessageMode(db, surface, session.conversationId, options.busy ?? "queue", "queue");
+      setLaneBusyMessageMode(db, surface, session.conversationId, busy ?? "queue", "queue");
       return stageOutwardAcpAttachments(root, attachment ? [{
         type: "resource", resource: { uri: `file:///${attachment.name}`, mimeType: "text/plain", text: attachment.content },
       }] : [], async (attachments) => executor.execute({
@@ -282,14 +291,14 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(existsSync(seenAttachments[0].path)).toBe(false);
   }, 10_000);
 
-  it("retains accepted attachment bytes across a pre-admission fault and cleans them on retirement", async () => {
+  it.each(["augment", "queue"] as const)("retains accepted attachment bytes across a pre-admission fault in %s mode and cleans them on retirement", async (busy) => {
     const seen: Array<{ path: string; content: string }> = [];
     const h = harness(surface, async (_prompt, _opts, invocation) => {
       for (const file of (invocation?.attachments ?? [])) {
         seen.push({ path: file, content: readFileSync(file, "utf8") });
       }
       return { text: "answer recovered", sessionId: "s1" };
-    }, { busy: "augment" });
+    }, { busy });
 
     const origInsertRun = h.db.insertRun.bind(h.db);
     let failOnce = true;
@@ -450,24 +459,128 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(h.db.executionCapacityCount()).toBe(0);
   }, 10_000);
 
-  if (surface !== OUTWARD_ACP_SURFACE) it.each(["stop", "interrupt"] as const)("contains %s escalation while an uncertain steering notice is pending", async (mode) => {
-    const finish = gate(); const notice = gate(); const noticeStarted = gate(); const started = gate();
-    const h = harness(surface, async (_prompt, opts) => {
-      opts.onSteerReady?.(async () => { throw new Error("ambiguous acknowledgement"); });
+  // Review 6176626919: containment never waits for steering or for a notice. The
+  // provider is a real process with an observable effect; gates open only at the end.
+  it.each([
+    ["stop", "rpc"], ["interrupt", "rpc"],
+    ...(surface === OUTWARD_ACP_SURFACE ? [] : [["stop", "notice"], ["interrupt", "notice"]]),
+  ] as Array<["stop" | "interrupt", "rpc" | "notice"]>)(
+    "starts %s containment while a steering %s is still blocked", async (mode, blocked) => {
+      const late = gate(); const entered = gate();
+      const executed: string[] = []; const steered: string[] = [];
+      let effects = "";
+      const h = harness(surface, async (prompt, opts) => {
+        executed.push(prompt);
+        if (executed.length > 1) {
+          opts.onSteerReady?.(async (text: string) => { steered.push(`replacement:${text}`); return { outcome: "injected" }; });
+          return { text: "answer replacement", sessionId: "native-2" };
+        }
+        opts.onSteerReady?.(async (text: string) => {
+          steered.push(text);
+          if (blocked === "notice") throw new Error("ambiguous acknowledgement");
+          entered.open(); await late.wait;
+          return { outcome: "injected" };
+        });
+        await cli.runCli(process.execPath, ["-e",
+          "const fs=require('node:fs');setInterval(()=>fs.appendFileSync(process.argv[1],'x'),10)", effects], h.root, opts);
+        return { text: "answer original", sessionId: "native-1" };
+      }, { busy: "augment", deliver: async (_chat, text) => {
+        if (blocked === "notice" && text?.includes("could not confirm")) { entered.open(); await late.wait; }
+        if (text?.startsWith("⏹️")) await late.wait;
+      } });
+      effects = join(h.root, "effects");
+      const size = () => existsSync(effects) ? statSync(effects).size : 0;
+      const work: Array<Promise<unknown>> = [h.submit("1", "original work").catch(() => undefined)];
+      await vi.waitFor(() => expect(size()).toBeGreaterThan(0));
+      work.push(h.submit("1", "added instruction").catch(() => undefined));
+      await entered.wait;
+      try {
+        if (mode === "stop") {
+          work.push(Promise.resolve(h.userStop("1")));
+          // Effects cease and new input runs with both gates still closed.
+          await vi.waitFor(() => expect(h.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "cancelled" }]), { timeout: 8_000 });
+        } else {
+          h.setBusy("1", "interrupt");
+        }
+        work.push(h.submit("1", "replacement work").catch(() => undefined));
+        await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 8_000 });
+        const stoppedAt = size();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(size()).toBe(stoppedAt);
+      } finally { late.open(); await Promise.all(work); }
+      await h.drain("1");
+      // A late acknowledgement neither replays input nor touches the new Run.
+      expect(executed[1]).toContain("replacement work");
+      expect(executed).toHaveLength(2);
+      expect(steered).toEqual(["added instruction"]);
+      expect(h.db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "cancelled" }, { status: "done" }]);
+      expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
+      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(false);
+    }, 20_000);
+
+  it("steers for a conversation that selected augment over a queue default", async () => {
+    const finish = gate(); const started = gate();
+    const executed: string[] = []; const steered: string[] = [];
+    const h = harness(surface, async (prompt, opts) => {
+      executed.push(prompt);
+      opts.onSteerReady?.(async (text: string) => { steered.push(text); return { outcome: "injected" }; });
       started.open(); await finish.wait;
       return { text: "answer", sessionId: "native" };
-    }, { busy: "augment", deliver: async (_chat, text) => {
-      if (text?.includes("could not confirm")) { noticeStarted.open(); await notice.wait; }
-    } });
-    const abort = vi.spyOn(cli, "abortExecutionAndWait");
-    const first = h.submit("1", "original"); await started.wait;
-    const second = h.submit("1", "addition"); await noticeStarted.wait;
-    const stop = (h.engine as any)._cancelLane("1", mode);
-    notice.open();
-    try { await vi.waitFor(() => expect(abort).toHaveBeenCalledWith(JSON.stringify([surface, "1"]))); }
-    finally { finish.open(); await Promise.all([first, second, stop]); }
-    expect(h.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "cancelled" }]);
-  }, 10_000);
+    }, { busy: "queue" });
+    const first = h.submit("1", "original work"); await started.wait;
+    h.setBusy("1", "augment");
+    const second = h.submit("1", "added instruction");
+    try { await vi.waitFor(() => expect(steered).toEqual(["added instruction"])); }
+    finally { finish.open(); await Promise.all([first, second]); }
+    expect(executed).toHaveLength(1);
+    expect(h.db.getRecentConvTurns(h.chatKey("1"), 10).map((turn) => [turn.role, turn.text]))
+      .toEqual([["user", "original work"], ["user", "added instruction"], ["assistant", "answer"]]);
+  });
+
+  // An augmentation in flight is never abort authority for the original Run.
+  it.each([
+    ["none", "quota"], ["rpc", "quota"], ["none", "outcome"], ["rpc", "outcome"], ["stop", "quota"], ["stop", "outcome"],
+    ...(surface === OUTWARD_ACP_SURFACE ? [] : [["notice", "quota"], ["notice", "outcome"]]),
+  ] as Array<["none" | "rpc" | "notice" | "stop", "quota" | "outcome"]>)(
+    "settles the original Run by its own evidence: pending augmentation %s, provider ends with %s", async (pending, ending) => {
+      const late = gate(); const entered = gate(); const finish = gate(); const started = gate();
+      const h = harness(surface, async (_prompt, opts) => {
+        opts.onSteerReady?.(async () => {
+          if (pending === "notice") throw new Error("ambiguous acknowledgement");
+          entered.open(); await late.wait;
+          return { outcome: "injected" };
+        });
+        started.open(); await finish.wait;
+        if (ending === "quota") throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+        const lock = h.db.raw.prepare("SELECT service_id, run_id, acquisition_id FROM execution_locks WHERE surface = ?")
+          .get(surface) as { service_id: string; run_id: string; acquisition_id: string };
+        recordRunOutcome(h.db, {
+          runId: opts.eventContext.runId, surfaceIdentity: surface, chatKey: h.chatKey("1"), provider: "codex", status: "complete", detail: "verified",
+          lock: { serviceId: lock.service_id, runId: lock.run_id, acquisitionId: lock.acquisition_id },
+        });
+        throw attachProviderFailureEvidence(new MissingAcpAnswerError("codex", "live text", "native-answerless", "end_turn"), { promptSubmitted: true, sessionId: "native-answerless" });
+      }, { busy: "augment", deliver: async (_chat, text) => {
+        if (pending === "notice" && text?.includes("could not confirm")) { entered.open(); await late.wait; }
+      } });
+      const work: Array<Promise<unknown>> = [h.submit("1", "original work").catch(() => undefined)];
+      await started.wait;
+      if (pending !== "none") { work.push(h.submit("1", "added instruction").catch(() => undefined)); await entered.wait; }
+      try {
+        if (pending === "stop") work.push(Promise.resolve(h.userStop("1")));
+        finish.open();
+        await work[0];
+        const [run] = h.db.raw.prepare("SELECT status FROM bridge_runs").all() as Array<{ status: string }>;
+        const waits = listRunContinuations(h.db, surface).filter((item) => item.capacityWait && item.state === "pending");
+        if (pending === "stop") {
+          expect(run.status).toBe("cancelled");
+          expect(waits).toHaveLength(0);
+        } else if (ending === "outcome") expect(run.status).toBe("done");
+        else {
+          expect(run.status).toBe("failed");
+          expect(waits).toHaveLength(1);
+        }
+      } finally { late.open(); await Promise.all(work); }
+    }, 15_000);
 
   it("frees the host slot on a thrown contained attempt before slow cleanup", async () => {
     const cleanup = gate(); const cleanupStarted = gate();

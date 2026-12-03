@@ -171,7 +171,7 @@ describe("outward ACP Stop queue ownership", () => {
       const dead = openDb(join(f.root, "bridge.sqlite"), { databaseRole: "interactive", ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", lockLeaseMs: 1 });
       dead.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId);
       dead.insertRun("orphan-run", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
-      dead.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, { prompt: "accepted", chatId: "s1", chatType: "acp", scheduledOccurrenceKey: "acp-queue:dead" }, 5, true);
+      dead.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, { prompt: "accepted", chatId: "s1", chatType: "acp", scheduledOccurrenceKey: "acp-queue:dead" });
       dead.close();
       const stopper = f.make(f.observer, true);
       expect(await stopper.cancel(f.session)).toBe("pending");

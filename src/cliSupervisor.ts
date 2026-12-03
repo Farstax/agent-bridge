@@ -369,15 +369,18 @@ export function getActiveLaneHandle(chatId: string | number): ExecutionLaneHandl
   return activeExecutions.get(chatId)?.lifecycleHandle ?? null;
 }
 
-export async function abortExecutionAndWait(chatId: number | string): Promise<ExecutionLaneHandle | null> {
+/** `onContained` reports that no provider process of this lane is left, before
+ * the owning execution has settled and delivered. */
+export async function abortExecutionAndWait(chatId: number | string, onContained?: () => void): Promise<ExecutionLaneHandle | null> {
   const active = activeExecutions.get(chatId);
-  if (!active) return null;
+  if (!active) { onContained?.(); return null; }
   const handle = active.lifecycleHandle;
   if (active.child) {
     await abortCliProcessAndWait(chatId);
   } else {
     active.abortRequested = true;
   }
+  onContained?.();
   await active.lifecycleDone;
   return handle;
 }

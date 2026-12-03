@@ -1140,6 +1140,21 @@ export class BridgeDb {
     });
   }
 
+  /** Claim the leading queued text of a busy lane for its running turn. Files,
+   * wakes and side questions need their own Run, and nothing overtakes them. */
+  claimSteerableMsgs(handle: ExecutionLaneHandle): ReturnType<BridgeDb["claimPendingMsgs"]> {
+    return this.runInTransaction(() => {
+      const queued = this.raw.prepare(`
+        SELECT id, scheduled_occurrence_key AS key, attachments_json AS attachments, admitted_run_id AS admitted, steered_run_id AS steered
+        FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' ORDER BY id ASC
+      `).all(handle.surface, handle.chatKey) as Array<{ id: number; key: string | null; attachments: string | null; admitted: string | null; steered: string | null }>;
+      const boundary = queued.findIndex((row) => row.admitted || row.steered || JSON.parse(row.attachments || "[]").length > 0
+        || row.key === BTW_PENDING_OCCURRENCE_KEY || row.key?.startsWith(RUN_CONTINUATION_PREFIX));
+      const ids = (boundary < 0 ? queued : queued.slice(0, boundary)).map((row) => row.id);
+      return ids.length ? this.claimPendingMsgs(handle, ids) : [];
+    });
+  }
+
   completePendingMsg(handle: ExecutionLaneHandle, id: number): boolean {
     const { surface, chatKey } = handle;
     assertExecutionScope(surface, chatKey);
@@ -1160,7 +1175,7 @@ export class BridgeDb {
     cli: string,
     provenance: ConversationTurnProvenance,
     originalPrompt?: string,
-  ): boolean {
+  ): void {
     this.runInTransaction(() => {
       if (originalPrompt !== undefined) this.addConvTurn(handle.chatKey, "user", originalPrompt, cli, provenance);
       const accepted = this.raw.prepare("SELECT created_at AS createdAt FROM pending_messages WHERE id = ?");
@@ -1169,7 +1184,6 @@ export class BridgeDb {
         this.addConvTurn(handle.chatKey, "user", item.prompt, cli, provenance, row?.createdAt ?? item.createdAt);
       }
     });
-    return originalPrompt !== undefined;
   }
 
   completePendingMsgs(handle: ExecutionLaneHandle, ids: readonly number[]): boolean {
@@ -1201,18 +1215,17 @@ export class BridgeDb {
     chatKey: string,
     msg: { prompt: string; chatId: number | string; threadId?: number | string; chatType: string; userId?: number | string; attachments?: string[]; scheduledOccurrenceKey?: string },
     maxDepth: number,
-    forceQueue = false,
   ): { kind: "execute_current"; handle: ExecutionLaneHandle } | { kind: "queued"; position: number } | { kind: "full" } |
      { kind: "execute_claimed"; position: number; handle: ExecutionLaneHandle; claimed: ReturnType<BridgeDb["claimNextPendingMsg"]> & {} } {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
       const pending = this.pendingMsgCount(surface, chatKey);
-      const directHandle = pending === 0 && !forceQueue ? this.locks.acquire(surface, chatKey) : null;
+      const directHandle = pending === 0 ? this.locks.acquire(surface, chatKey) : null;
       if (directHandle) return { kind: "execute_current" as const, handle: directHandle };
       if (pending >= maxDepth) return { kind: "full" as const };
       this.enqueueMsg(surface, chatKey, msg);
       const position = pending + 1;
-      const queueHandle = forceQueue ? null : this.locks.acquire(surface, chatKey);
+      const queueHandle = this.locks.acquire(surface, chatKey);
       if (queueHandle) {
         const claimed = this.claimNextPendingMsg(queueHandle);
         if (claimed) return { kind: "execute_claimed" as const, position, handle: queueHandle, claimed };

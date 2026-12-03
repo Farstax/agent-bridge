@@ -14,6 +14,7 @@ describe("global provider execution capacity", () => {
   const paths: string[] = [];
 
   afterEach(() => {
+    vi.restoreAllMocks();
     for (const db of dbs.splice(0)) db.close();
     for (const path of paths.splice(0)) {
       rmSync(path, { force: true });
@@ -108,6 +109,58 @@ describe("global provider execution capacity", () => {
       await exited;
     }
   }, 15000);
+
+  // Review 6176626919: an owner that stays alive must give its slot back by itself.
+  it.each(["main Run", "/btw side execution"] as const)("recovers the only slot of a %s after every synchronous release write failed", async (kind) => {
+    const path = join(tmpdir(), `execution-capacity-release-${Date.now()}-${Math.random()}.sqlite`);
+    paths.push(path);
+    const db = openDb(path, { serviceId: "telegram:interactive", runId: "live-owner", lockLeaseMs: 300 });
+    dbs.push(db);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let active = 0; let peak = 0; let finishFirst!: () => void;
+    const firstMayEnd = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const runCli = vi.fn(async () => {
+      peak = Math.max(peak, active += 1);
+      if (runCli.mock.calls.length === 1) await firstMayEnd;
+      active -= 1;
+      return JSON.stringify({ type: "text", data: "done" }) + "\n" + JSON.stringify({ type: "end", sessionId: "session" }) + "\n";
+    });
+    const client = {
+      sendMessage: vi.fn().mockResolvedValue({ ok: true, result: { message_id: 1 } }), sendChatAction: vi.fn().mockResolvedValue({ ok: true }), editMessageText: vi.fn().mockResolvedValue({ ok: true }),
+    } as any;
+    const engine = new BridgeEngine({
+      kind: "claude", surfaceIdentity: "telegram:interactive", botConfig: { command: "claude", modelPreference: [] }, allowedUserIds: new Set(["42"]), executionMode: "safe", busyMessageMode: "queue", pollIntervalMs: 1_000, workingDir: process.cwd(), maxConcurrentExecutions: 1, executionCapacityDb: db,
+    }, db, client, acpEngineExec(runCli));
+    const submit = (chat: number) => engine.handleMessages([{ message_id: chat, chat: { id: chat, type: "private" }, from: { id: 42, first_name: "operator" }, text: "run" }]);
+    const first = kind === "main Run" ? submit(101) : (engine as any)._executeBtw("side question", 101, "101", undefined, 42);
+    await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(1));
+    const second = submit(202);
+    await vi.waitFor(() => expect(db.pendingMsgCount("telegram:interactive", "202")).toBe(1));
+    // While the provider lives, an expired lease still never yields a second slot.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(runCli).toHaveBeenCalledTimes(1);
+
+    const release = vi.spyOn(db, "releaseExecutionCapacity");
+    db.raw.exec("CREATE TRIGGER fail_release BEFORE DELETE ON execution_capacity_claims BEGIN SELECT RAISE(ABORT, 'database is locked'); END");
+    finishFirst();
+    await first;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(release.mock.results.length).toBeGreaterThan(0);
+    expect(release.mock.results.every((result) => result.type === "throw")).toBe(true);
+    expect(runCli).toHaveBeenCalledTimes(1);
+
+    db.raw.exec("DROP TRIGGER fail_release");
+    // No restart, no new message: the same live owner frees the slot and the queue moves.
+    await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(2), { timeout: 5_000 });
+    await second;
+    await vi.waitFor(() => expect(db.pendingMsgCount("telegram:interactive", "202")).toBe(0));
+    expect(peak).toBe(1);
+    expect(db.executionCapacityCount()).toBe(0);
+    // Proven release ends the retry.
+    const settledCalls = release.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(release.mock.calls.length).toBe(settledCalls);
+  }, 15_000);
 
   it("records the queued-capacity notice once per durable receipt", () => {
     const path = join(tmpdir(), `execution-capacity-notice-${Date.now()}-${Math.random()}.sqlite`);

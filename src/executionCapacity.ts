@@ -15,7 +15,8 @@ export class ProviderExecutionCapacityError extends Error {
 }
 
 /** `release` is idempotent and never throws, so it cannot change the Run's
- * settlement. A failed release is retried by the Run owner's final release. */
+ * settlement. Once requested, this owner repeats a failed write on the claim's
+ * own timer until the exact claim is gone; callers have nothing to retry. */
 export interface RunExecutionCapacity { readonly claim?: ExecutionCapacityClaim; readonly release: () => void }
 
 type ExecutionCapacityOptions = { maxConcurrentExecutions?: number; executionCapacityDb?: BridgeDb };
@@ -32,7 +33,23 @@ export function acquireRunExecutionCapacity(
   if (!coordinator || limit <= 0) throw new Error("execution capacity coordinator is required");
   const claim = coordinator.acquireExecutionCapacity(limit, executionId, acquisitionId);
   if (!claim) throw new ProviderExecutionCapacityError();
-  const heartbeat = setInterval(() => {
+  let state: "held" | "releasing" | "released" = "held";
+  const release = (): void => {
+    if (state === "released") return;
+    state = "releasing";
+    try {
+      // Exact-claim delete: false means that the claim is already absent.
+      coordinator.releaseExecutionCapacity(claim);
+      state = "released";
+      clearInterval(timer);
+    } catch (error) {
+      // A closed coordinator cannot be written again; its process exit proves containment.
+      if (!coordinator.raw.open) clearInterval(timer);
+      console.error(`[execution-capacity] release failed execution=${executionId}`, error);
+    }
+  };
+  const timer = setInterval(() => {
+    if (state !== "held") { release(); return; }
     try {
       if (!coordinator.heartbeatExecutionCapacity(claim)) {
         console.error(`[execution-capacity] claim lost execution=${executionId}`);
@@ -42,14 +59,8 @@ export function acquireRunExecutionCapacity(
       console.error(`[execution-capacity] heartbeat failed execution=${executionId}`, error);
     }
   }, coordinator.lockHeartbeatMs);
-  heartbeat.unref();
-  let released = false;
-  return { claim, release: () => {
-    if (released) return;
-    clearInterval(heartbeat);
-    try { coordinator.releaseExecutionCapacity(claim); released = true; }
-    catch (error) { console.error(`[execution-capacity] release failed execution=${executionId}`, error); }
-  } };
+  timer.unref();
+  return { claim, release };
 }
 
 /** An admitted Run can carry its exact slot through its provider attempts. */

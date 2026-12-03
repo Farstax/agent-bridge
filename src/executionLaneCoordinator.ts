@@ -1,15 +1,20 @@
 /**
  * PURPOSE: Own transient execution-lane coordination shared across provider engines.
  * INPUTS: BridgeDb identity, stable surface identity, and lane-scoped state transitions.
- * OUTPUTS: Shared in-process coordination for ingress, cancellation, drainers, durable recovery, delivery, augment, and fences.
+ * OUTPUTS: Shared in-process coordination for ingress, cancellation, drainers, durable recovery, delivery, steering, and fences.
  * NEIGHBORS: src/engine.ts, src/db.ts, src/durableQueueRecovery.ts
  */
 
 import type { BridgeDb } from "./db.js";
 
+/** Containment of the lane's current execution. Steering never creates one. */
 export interface LaneCancellation {
-  mode: "augment" | "interrupt" | "stop";
+  mode: "interrupt" | "stop";
   promise: Promise<void>;
+  /** Resolves once the lane's provider process tree is proven gone. */
+  contained: Promise<void>;
+  /** Stop does not wait for the delivery that an interrupt lets finish. */
+  escalate: () => void;
 }
 
 export interface PreProviderIngressScope {
@@ -17,19 +22,11 @@ export interface PreProviderIngressScope {
   state: "preparing" | "aborted" | "claimed";
 }
 
-export interface AugmentedTask {
-  prompt: string;
-  attachments: string[];
-  /**
-   * Pending-message row id(s) already claimed for THIS task's own prompt
-   * (not the augmenting message). Steering must exclude these from whatever
-   * it claims next — claimPendingMsgs also returns self-claimed rows, and
-   * the active task's own row is completed by its own normal execution
-   * path, not by the augment that raced it.
-   */
-  activeRowIds?: number[];
-  /** The original user prompt was persisted when the first steering round injected. */
-  historyRecorded?: boolean;
+/** The user turn a provider is answering. Its history order needs this when text is injected. */
+export interface SteeredTurn {
+  readonly prompt: string;
+  /** The first injection already recorded the original prompt. */
+  recorded: boolean;
 }
 
 export interface LaneDrainer {
@@ -44,15 +41,12 @@ export interface FinalDeliveryPhase {
 export type LaneRecoveryAttempt = () => Promise<boolean>;
 
 /**
- * Live ACP steering handle for one lane's currently in-flight provider turn.
- * Set only while a steering-capable turn is running, and only for the exact
- * (chatKey, chatId) lane that owns it; cleared unconditionally when that turn
- * ends so a stale handle can never outlive its turn. Kept intentionally
- * untyped against the ACP outcome shape here (`{ outcome: string; [key:
- * string]: unknown }`) so this module — shared across provider engines —
- * does not depend on the ACP client module.
+ * Live steering for one lane's in-flight provider turn, set only by the attempt
+ * that owns the turn. Kept untyped against the ACP outcome shape so this module
+ * does not depend on the ACP client.
  */
 export type LaneSteerHandle = (prompt: string) => Promise<{ outcome: string; [key: string]: unknown }>;
+interface LaneSteering { steer: LaneSteerHandle; turn?: SteeredTurn; end: () => void }
 
 type LaneRecoveryState = {
   attempt: LaneRecoveryAttempt;
@@ -68,8 +62,8 @@ export class ExecutionLaneCoordinator {
   private readonly laneDrainers = new Map<string, LaneDrainer>();
   private readonly laneRecoveries = new Map<string, LaneRecoveryState>();
   private readonly finalDeliveryPhases = new Map<string, FinalDeliveryPhase>();
-  private readonly activeAugmentedTasks = new Map<string, AugmentedTask>();
-  private readonly steerHandles = new Map<string, LaneSteerHandle>();
+  private readonly steerings = new Map<string, LaneSteering>();
+  private readonly steeringWork = new Map<string, Promise<void>>();
   private readonly abortedChats = new Set<string>();
   private readonly resettingChats = new Set<string>();
 
@@ -204,16 +198,33 @@ export class ExecutionLaneCoordinator {
     if (!expected || this.finalDeliveryPhases.get(lane) === expected) this.finalDeliveryPhases.delete(lane);
   }
 
-  setAugmentedTask(lane: string, task: AugmentedTask): void { this.activeAugmentedTasks.set(lane, task); }
-  getAugmentedTask(lane: string): AugmentedTask | undefined { return this.activeAugmentedTasks.get(lane); }
-  hasAugmentedTask(lane: string): boolean { return this.activeAugmentedTasks.has(lane); }
-  clearAugmentedTask(lane: string): void { this.activeAugmentedTasks.delete(lane); }
-  augmentedTaskCount(): number { return this.activeAugmentedTasks.size; }
-
-
-  getSteerHandle(lane: string): LaneSteerHandle | undefined { return this.steerHandles.get(lane); }
-  setSteerHandle(lane: string, handle: LaneSteerHandle): void { this.steerHandles.set(lane, handle); }
-  clearSteerHandle(lane: string): void { this.steerHandles.delete(lane); }
+  getSteering(lane: string): Omit<LaneSteering, "end"> | undefined { return this.steerings.get(lane); }
+  /** An acknowledgement belongs to its turn: one that is still missing when the
+   * turn ends is lost, and cannot reach the lane's next Run. */
+  setSteerHandle(lane: string, steer: LaneSteerHandle, turn?: SteeredTurn): void {
+    this.steerings.get(lane)?.end();
+    let end!: () => void;
+    const ended = new Promise<never>((_resolve, reject) => {
+      end = () => reject(new Error("provider turn ended before it acknowledged steering"));
+    });
+    ended.catch(() => undefined);
+    this.steerings.set(lane, { turn, end, steer: (prompt) => Promise.race([steer(prompt), ended]) });
+  }
+  /** End steering with its turn and wait for the dispositions of submitted input. */
+  async clearSteerHandle(lane: string): Promise<void> {
+    this.steerings.get(lane)?.end();
+    this.steerings.delete(lane);
+    await this.steeringWork.get(lane);
+  }
+  /** One steering submission at a time, in arrival order. Never blocks cancellation. */
+  steerInOrder<T>(lane: string, operation: () => Promise<T>): Promise<T> {
+    const result = (this.steeringWork.get(lane) ?? Promise.resolve()).then(operation);
+    const settled: Promise<void> = result.then(() => undefined, () => undefined).then(() => {
+      if (this.steeringWork.get(lane) === settled) this.steeringWork.delete(lane);
+    });
+    this.steeringWork.set(lane, settled);
+    return result;
+  }
 
   // markAborted is also used by the interrupt busy-mode
   // replacement path (see BridgeEngine._cancelLane), where it must NOT tear

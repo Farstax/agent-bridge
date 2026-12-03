@@ -43,10 +43,10 @@ describe("orphaned queued attachment snapshots", () => {
       age(root, recent, 5 * 60 * 1000);
 
       const db = openDb(":memory:");
-      db.admitMessage(OUTWARD_ACP_SURFACE, "acp:c1", {
+      db.enqueueMsg(OUTWARD_ACP_SURFACE, "acp:c1", {
         prompt: "queued for a long time", chatId: "s1", chatType: "acp", attachments: ["acp-retained:acp-queue-referenced"],
         scheduledOccurrenceKey: "acp-queue:k",
-      }, 5, true);
+      });
       const rows = (db.raw.prepare("SELECT attachments_json AS json FROM pending_messages WHERE surface = ?")
         .all(OUTWARD_ACP_SURFACE) as Array<{ json: string }>).map((row) => row.json);
       const refs = referencedQueuedAttachmentDirs(rows);
@@ -101,7 +101,7 @@ describe("worker recovery gating", () => {
 
   it("reconciles on new evidence at once, backs off while it is unchanged and resets when it clears", () => {
     const db = openDb(":memory:");
-    db.admitMessage(OUTWARD_ACP_SURFACE, "acp:c1", { prompt: "p", chatId: "s", chatType: "acp", scheduledOccurrenceKey: "k" }, 5, true);
+    db.enqueueMsg(OUTWARD_ACP_SURFACE, "acp:c1", { prompt: "p", chatId: "s", chatType: "acp", scheduledOccurrenceKey: "k" });
     expect(outwardRecoveryEvidence(db)).toBe("||1");
     db.insertRun("r1", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c2" }, "codex");
     expect(outwardRecoveryEvidence(db)).toBe("r1||1");

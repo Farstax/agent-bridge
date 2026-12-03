@@ -137,7 +137,12 @@ runs next. `augment` steers a live turn only when the owner is this process and
 the provider qualified for steering; otherwise it falls back to `queue` on every surface. The active Run finishes without replaying its original instruction. The row is
 marked before submission, on every surface: only the provider's explicit
 non-injection answer returns it to the queue, and a lost or ambiguous
-acknowledgement settles `uncertain` without a retry.
+acknowledgement settles `uncertain` without a retry. Messages are steered one at
+a time in arrival order. An acknowledgement still missing when the provider turn
+ends is lost; it cannot reach the next Run. Stop and `interrupt` start
+containment at once, without waiting for a steering answer. The cancelled Run
+keeps the Workstream until containment ends, so the stored message is not
+aborted with it.
 
 **Ownership and recovery.** Any ACP process, or the supervised workspace
 worker, may run queued work: the lane lock and a per-row claim give exactly one
