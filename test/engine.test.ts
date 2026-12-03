@@ -131,6 +131,51 @@ describe("BridgeEngine", () => {
     } as any, db, makeMockClient(), {})).toThrow("BridgeEngine surfaceIdentity is required");
   });
 
+  describe("claimed message durable terminal settlement", () => {
+    it.each(["telegram:interactive", "discord:interactive", "slack:interactive"])(
+      "commits Run, history and exact queue retirement together on %s",
+      async (surfaceIdentity) => {
+        const { BridgeEngine } = await import("../src/engine.js");
+        const runCli = vi.fn().mockResolvedValue(cursorResult("finished", "settlement-session"));
+        const engine = new BridgeEngine({
+          surfaceIdentity, kind: "grok",
+          botConfig: { command: "grok", modelPreference: [] },
+          allowedUserIds: new Set(["42"]), executionMode: "safe",
+          busyMessageMode: "queue", pollIntervalMs: 1000, workingDir: process.cwd(),
+        }, db, makeMockClient(), acpEngineExec(runCli));
+        const identity = { surfaceIdentity, chatKey: "100" };
+        const id = db.enqueueMsg(surfaceIdentity, "100", {
+          prompt: "complete this objective", chatId: 100, chatType: "private", userId: 42,
+        });
+        // A second SQLite connection observes the durable state at the exact
+        // receipt-retirement boundary. In-flight transaction writes must not
+        // yet be visible; this is the state a restart could actually read.
+        const reader = openDb(dbPath);
+        const observed: Array<{ status: unknown; turns: number }> = [];
+        db.raw.function("observe_terminal_receipt_boundary", () => {
+          observed.push({
+            status: reader.getLatestRunForConversation(identity)?.status,
+            turns: reader.getConvStatus("100", surfaceIdentity).turnCount,
+          });
+          return 0;
+        });
+        db.raw.exec(`CREATE TEMP TRIGGER observe_terminal_receipt AFTER DELETE ON pending_messages
+          WHEN OLD.id = ${id}
+          BEGIN SELECT observe_terminal_receipt_boundary(); END;`);
+        try {
+          await engine.recoverPendingQueue("100");
+          expect(runCli).toHaveBeenCalledTimes(1);
+          expect(observed).toEqual([{ status: "running", turns: 0 }]);
+          expect(reader.getLatestRunForConversation(identity)?.status).toBe("done");
+          expect(reader.getConvStatus("100", surfaceIdentity).turnCount).toBe(2);
+          expect(reader.hasAnyPendingMessageId(surfaceIdentity, "100", [id])).toBe(false);
+        } finally {
+          reader.close();
+        }
+      },
+    );
+  });
+
   describe("handoff consumption", () => {
     it("clears a pending handoff mark after the first turn for that chat+CLI", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
