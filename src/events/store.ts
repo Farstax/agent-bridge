@@ -6,6 +6,7 @@ import type { ConversationIdentity } from "../conversationIdentity.js";
 import { cancelOriginatingOrdinaryContinuation, listRunContinuations, requestRunContinuation, requeueContinuationAfterCapacity, type RequestRunContinuationInput, type RunContinuation } from "../runContinuation.js";
 import { providerCapacityWaitPolicy, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import type { RouteableBotKind } from "../types.js";
+import { settleQueueCorrelation, type QueueProjection } from "../queueDisposition.js";
 
 interface CapacityFailureDisposition {
   exhausted: boolean;
@@ -16,22 +17,35 @@ interface CapacityFailureDisposition {
   newWait?: () => Pick<RequestRunContinuationInput, "continuationId" | "retainedPendingMessageIds" | "delivery" | "outward">;
 }
 
-interface AcceptedRunFailure {
+type SettledStatus = "done" | "cancelled" | "failed";
+
+/** Everything Core needs to settle one admitted Run. Transports only project. */
+interface AcceptedRunSettlement {
   lane: ExecutionLaneHandle;
   runId: string;
+  /** Claimed queue rows this Run consumed, and the origin keys it answers. */
   pendingIds: readonly number[];
-  reason: string;
-  capacity?: CapacityFailureDisposition;
-  cancelled?: () => boolean;
-  /** Transport event/history projection, never a lifecycle decision. */
-  recordFailure?: (store: EventStore, deferred: boolean) => void;
-  projectTerminal?: () => boolean | void;
+  correlationKeys: readonly string[];
+  claimToken?: string;
+  terminal:
+    /** `store` holds the staged completion event. */
+    | { status: "done"; store: EventStore }
+    | { status: "cancelled"; reason: string }
+    | { status: "failed"; reason: string; capacity?: CapacityFailureDisposition };
+  /** Stop evidence, re-read inside the settlement transaction; it outranks every outcome. */
+  stopped?: () => string | null;
+  /** A live, user-authorised augmentation re-runs this cancelled input with the new text. */
+  transferInput?: boolean;
+  /** Transport history and session projection, before the Run becomes terminal. */
+  project?: (status: SettledStatus | "deferred", store: EventStore) => void;
+  projectReceipt?: QueueProjection;
   projectDeferred?: (wait: RunContinuation | null) => void;
 }
 
-type AcceptedRunFailureResult =
+type AcceptedRunResult =
+  /** `retained`: no Run was admitted. `fenced`: Stop or recovery owns the input. */
   | { kind: "retained" | "fenced" }
-  | { kind: "terminal"; retired: boolean }
+  | { kind: "terminal"; status: SettledStatus }
   | { kind: "deferred"; wait: RunContinuation | null };
 
 /**
@@ -137,19 +151,11 @@ export class EventStore {
     this.lastFailed = null;
   }
 
-  /** Single final Run settlement for both messaging and ACP. Stop suppresses
-   * an uncommitted completion; fallback terminal writes still use the existing
-   * RunRepository CAS. Retire only the failed/cancelled Run's ordinary wake,
+  /** Terminal writes use the RunRepository CAS. Retire only the failed/cancelled Run's ordinary wake,
    * never a separately owned provider-capacity wait. */
-  finalizeRun(
-    runId: string, fallback?: { status: "failed" | "cancelled"; reason: string },
-    suppressCompletion = false,
-  ): void {
+  private finalizeRun(runId: string, fallback?: { status: "failed" | "cancelled"; reason: string }): void {
     this.db.runInTransaction(() => {
-      if (suppressCompletion) {
-        this.pendingCompleted = null;
-        this.lastFailed = null;
-      } else this.finalize();
+      this.finalize();
       const run = this.db.getRun(runId);
       if (run?.status === "running" && fallback) {
         if (fallback.status === "cancelled") this.db.updateRunCancelled(runId, fallback.reason);
@@ -170,56 +176,80 @@ export class EventStore {
       capacity?.exhausted && capacity.opportunity && (capacity.resume || capacity.newWait));
   }
 
-  /** Core owns every admitted failure's terminal or deferred disposition.
-   * The exact queue receipt, Run and continuation transfer commit together.
-   * A failure before Run admission retains accepted input. Transport callers
-   * only supply retained input and project history/receipts. */
-  static settleAcceptedFailure(db: BridgeDb, input: AcceptedRunFailure): AcceptedRunFailureResult {
-    const { lane, runId, capacity } = input;
-    return db.runWithLockFence(lane, () => db.runInImmediateTransaction(() => {
+  /**
+   * The only settlement of an admitted Run: success, cancellation, failure and
+   * capacity deferral on every surface. The Run, its queue rows, the durable
+   * origin (receipt, routine or wake) and the transport projection commit
+   * together, so a crash leaves either running work or one final disposition.
+   */
+  static settleAcceptedRun(db: BridgeDb, input: AcceptedRunSettlement): AcceptedRunResult {
+    const { lane, runId } = input;
+    return db.runWithLockFence(lane, () => db.runInImmediateTransaction((): AcceptedRunResult => {
       const run = db.getRun(runId);
       if (!run) return { kind: "retained" };
-      if (run.surface_identity !== lane.surface || run.chat_id !== lane.chatKey) throw new Error("failure Run authority lost");
+      if (run.surface_identity !== lane.surface || run.chat_id !== lane.chatKey) throw new Error("settlement Run authority lost");
+      const stopReason = input.stopped?.() ?? null;
+      const terminal = stopReason ? { status: "cancelled" as const, reason: stopReason } : input.terminal;
       const ids = [...new Set(input.pendingIds)];
-      if (input.cancelled?.() || ids.some(id => !db.ownsPendingClaim(lane, id))) return { kind: "fenced" };
+      const owned = ids.filter((id) => db.ownsPendingClaim(lane, id));
+      // Only Stop may have retired this Run's accepted rows before it settled.
+      if (owned.length !== ids.length && terminal.status !== "cancelled") return { kind: "fenced" };
+      const capacity = terminal.status === "failed" ? terminal.capacity : undefined;
       const defer = EventStore.mayDeferCapacity(db, runId, capacity);
-      const store = new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId);
       if (run.status === "running") {
-        input.recordFailure?.(store, defer);
-        store.finalizeRun(runId, { status: "failed", reason: input.reason });
-        if (db.getRun(runId)?.status !== "failed") throw new Error("Run failure settlement unavailable");
+        // A rolled-back settlement leaves staged events behind; they are not durable authority.
+        const store = terminal.status === "done" ? terminal.store
+          : new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId);
+        input.project?.(defer ? "deferred" : terminal.status, store);
+        store.finalizeRun(runId, terminal.status === "done" ? undefined : { status: terminal.status, reason: terminal.reason });
+        if (db.getRun(runId)?.status !== terminal.status) throw new Error("terminal Run settlement unavailable");
+      } else if (terminal.status === "done" && run.status !== "done") {
+        throw new Error("Run was already settled without this result");
       }
-      if (defer) {
-        const retry = capacity!.opportunity!;
-        let wait: RunContinuation | null = null;
-        let retained: readonly number[] = [];
-        if (capacity!.resume) {
-          const { id, claimToken } = capacity!.resume;
-          const prior = listRunContinuations(db, lane.surface).find(item => item.id === id);
-          if (!requeueContinuationAfterCapacity(db, id, claimToken, lane, { kind: "provider", runId, opportunity: retry })) {
-            throw new Error("continuation capacity retry lost its claim");
-          }
-          retained = prior?.retainedPendingMessageIds ?? [];
-        } else {
-          wait = requestRunContinuation(db, {
-            ...capacity!.newWait!(),
-            originRunId: runId, surfaceIdentity: lane.surface, chatKey: lane.chatKey,
-            provider: run.bot as RouteableBotKind,
-            ...providerCapacityWaitPolicy(retry, capacity!.authRequired),
-          });
-          retained = wait.retainedPendingMessageIds ?? [];
-        }
-        const retainedClaims = ids.filter(id => retained.includes(id));
-        if (retainedClaims.length) db.releasePendingRunLinks(lane, retainedClaims, runId);
-        const retiredClaims = ids.filter(id => !retained.includes(id));
-        if (!db.completePendingMsgs(lane, retiredClaims)) throw new Error("capacity transfer lost its queue claim");
-        input.projectDeferred?.(wait);
-        return { kind: "deferred", wait };
+      if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
+      if (input.transferInput && terminal.status === "cancelled") {
+        db.releasePendingRunLinks(lane, owned, runId);
+        return { kind: "terminal", status: "cancelled" };
       }
-      const retired = input.projectTerminal?.() !== false;
-      if (retired && !db.completePendingMsgs(lane, ids)) throw new Error("terminal settlement lost its queue claim");
-      return { kind: "terminal", retired };
+      const status: SettledStatus = db.getRun(runId).status;
+      for (const key of input.correlationKeys) {
+        input.projectReceipt?.(key, settleQueueCorrelation(db, key, {
+          status, runId, ...(status === "failed" ? { reason: db.getRun(runId).error ?? undefined } : {}),
+        }, input.claimToken));
+      }
+      if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
+      return { kind: "terminal", status };
     }));
+  }
+
+  private static transferToCapacityWait(
+    db: BridgeDb, input: AcceptedRunSettlement, capacity: CapacityFailureDisposition, bot: string, ids: readonly number[],
+  ): RunContinuation | null {
+    const { lane, runId } = input;
+    const retry = capacity.opportunity!;
+    let wait: RunContinuation | null = null;
+    let retained: readonly number[] = [];
+    if (capacity.resume) {
+      const { id, claimToken } = capacity.resume;
+      const prior = listRunContinuations(db, lane.surface).find(item => item.id === id);
+      if (!requeueContinuationAfterCapacity(db, id, claimToken, lane, { kind: "provider", runId, opportunity: retry })) {
+        throw new Error("continuation capacity retry lost its claim");
+      }
+      retained = prior?.retainedPendingMessageIds ?? [];
+    } else {
+      wait = requestRunContinuation(db, {
+        ...capacity.newWait!(),
+        originRunId: runId, surfaceIdentity: lane.surface, chatKey: lane.chatKey,
+        provider: bot as RouteableBotKind,
+        ...providerCapacityWaitPolicy(retry, capacity.authRequired),
+      });
+      retained = wait.retainedPendingMessageIds ?? [];
+    }
+    const retainedClaims = ids.filter(id => retained.includes(id));
+    if (retainedClaims.length) db.releasePendingRunLinks(lane, retainedClaims, runId);
+    if (!db.completePendingMsgs(lane, ids.filter(id => !retained.includes(id)))) throw new Error("capacity transfer lost its queue claim");
+    input.projectDeferred?.(wait);
+    return wait;
   }
 
   /** Store reducer-inert durable evidence without changing the Run terminal state. */

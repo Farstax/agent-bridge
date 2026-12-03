@@ -14,14 +14,18 @@ export class ProviderExecutionCapacityError extends Error {
   }
 }
 
+/** `release` is idempotent and never throws, so it cannot change the Run's
+ * settlement. A failed release is retried by the Run owner's final release. */
+export interface RunExecutionCapacity { readonly claim?: ExecutionCapacityClaim; readonly release: () => void }
+
 type ExecutionCapacityOptions = { maxConcurrentExecutions?: number; executionCapacityDb?: BridgeDb };
 
 /** Reserve once at the active Run boundary, before any provider side effect.
- * All attempts of that Run reuse the exact live claim; the queue drainer
- * must release it before admitting another Run. */
+ * All attempts of that Run reuse the exact live claim. It counts provider
+ * execution only: presentation and delivery keep the lane, not the slot. */
 export function acquireRunExecutionCapacity(
   options: ExecutionCapacityOptions, executionId: string, acquisitionId: string, onLost: () => void,
-): { claim?: ExecutionCapacityClaim; release: () => void } {
+): RunExecutionCapacity {
   const limit = options.maxConcurrentExecutions ?? 0;
   if (limit === 0) return { release: () => {} };
   const coordinator = options.executionCapacityDb;
@@ -39,9 +43,12 @@ export function acquireRunExecutionCapacity(
     }
   }, coordinator.lockHeartbeatMs);
   heartbeat.unref();
+  let released = false;
   return { claim, release: () => {
+    if (released) return;
     clearInterval(heartbeat);
-    coordinator.releaseExecutionCapacity(claim);
+    try { coordinator.releaseExecutionCapacity(claim); released = true; }
+    catch (error) { console.error(`[execution-capacity] release failed execution=${executionId}`, error); }
   } };
 }
 

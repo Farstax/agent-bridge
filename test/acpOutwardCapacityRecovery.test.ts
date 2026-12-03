@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
-import { acceptedContinuationObjective, claimDueRunContinuation, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, requestRunContinuation, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
+import { acceptedContinuationObjective, claimDueRunContinuation, listRunContinuations, reconcileRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, requestRunContinuation, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
 import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { getStoredCliPreference, setUserCliPreference } from "../src/interactiveBot.js";
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
@@ -113,8 +113,8 @@ describe("outward ACP durable capacity worker (#1114)", () => {
         db.updateRunCompleted("ordinary-successor", "verified result", "provider-session");
         return { stopReason: "end_turn" as const };
       });
-      expect(await resumeOutwardOrdinaryContinuation(db, (id) => new OutwardAcpSessionRepository(db.raw).get(id),
-        { execute } as unknown as OutwardAcpPromptExecutor, claimed)).toBe(true);
+      await resumeOutwardOrdinaryContinuation(db, (id) => new OutwardAcpSessionRepository(db.raw).get(id),
+        { execute } as unknown as OutwardAcpPromptExecutor, claimed);
       settleRunContinuation(db, wake.id, "completed", undefined, Date.now(), claimed.claimToken);
       expect(db.getRun("ordinary-successor").status).toBe("done");
       expect(db.getRun("ordinary-successor").outcome_status).toBe("complete");
@@ -188,7 +188,8 @@ describe("outward ACP durable capacity worker (#1114)", () => {
         } finally { await intermediate.shutdown(); }
         const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1,
           { runId: "worker", claimToken: "objective-claim" })!;
-        expect(await resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), worker, claim)).toBe(true);
+        await resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), worker, claim);
+        expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === claim.id)?.state).toBe("completed");
         expect(calls).toEqual(["claude"]);
         expect(db.getRun("objective-successor")).toMatchObject({ bot: "claude", status: "done", outcome_status: "complete" });
       } finally { await worker.shutdown(); }
@@ -386,10 +387,10 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       }),
     });
     try {
-      const ok = await resumeOutwardOrdinaryContinuation(
+      await resumeOutwardOrdinaryContinuation(
         db, (id) => new OutwardAcpSessionRepository(db.raw).get(id), executor, claimed,
       );
-      expect(ok).toBe(true);
+      expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === claimed.id)?.state).toBe("completed");
       expect(attempts.map((item) => item.provider)).toEqual(
         failureMode === "quota" ? ["codex", "claude"] : ["codex", "codex", "claude"]);
       expect(attempts.map((item) => item.session)).toEqual(
@@ -406,7 +407,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       expect(getStoredCliPreference(db, identity)).toBe("codex");
       const continuations = listRunContinuations(db, OUTWARD_ACP_SURFACE);
       expect(continuations.find((item) => item.id === wake.id)).toMatchObject({
-        state: "claimed", successorRunId: "portable-successor",
+        state: "completed", successorRunId: "portable-successor",
       });
       expect(continuations.find((item) => item.originRunId === "portable-successor")).toMatchObject({
         provider: "claude", state: "pending", outwardSessionId: session.sessionId,
@@ -431,8 +432,9 @@ describe("outward ACP durable capacity worker (#1114)", () => {
         } }),
       });
       try {
-        expect(await resumeOutwardOrdinaryContinuation(db,
-          (id) => new OutwardAcpSessionRepository(db.raw).get(id), later, nextClaim)).toBe(true);
+        await resumeOutwardOrdinaryContinuation(db,
+          (id) => new OutwardAcpSessionRepository(db.raw).get(id), later, nextClaim);
+        expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === nextClaim.id)?.state).toBe("completed");
         expect(laterCalls).toEqual(["claude"]);
         expect(db.getRun("fallback-followup")).toMatchObject({ bot: "claude", status: "done", outcome_status: "complete" });
       } finally { await later.shutdown(); }
@@ -490,6 +492,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
     try {
       await expect(resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), executor, claim)).rejects.toThrow();
       expect(invoke).not.toHaveBeenCalled();
+      reconcileRunContinuations(db, OUTWARD_ACP_SURFACE, Date.parse(claim.claimExpiresAt!) + 1);
       expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ state: "expired" });
       expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)[0].successorRunId).toBeUndefined();
     } finally { await executor.shutdown(); db.close(); }

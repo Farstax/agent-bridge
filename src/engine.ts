@@ -69,10 +69,11 @@ import type { BridgeEvent } from "./events/types.js";
 import { type as eventType } from "./events/types.js";
 import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
+import { authoriseQueuedWake, retireAdmittedMessages, settleQueueCorrelation, steerClaimedMessages, type QueueProjection } from "./queueDisposition.js";
 import type { RunningRun } from "./repositories/runRepository.js";
 import { BTW_PENDING_OCCURRENCE_KEY, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
-import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity } from "./executionCapacity.js";
+import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity, type RunExecutionCapacity } from "./executionCapacity.js";
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
 import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
@@ -87,7 +88,7 @@ import {
   type FinalDeliveryPhase,
 } from "./executionLaneCoordinator.js";
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
-import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinarySuccessorDisposition, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice } from "./runContinuation.js";
+import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinarySuccessorDisposition, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice, type RunContinuation } from "./runContinuation.js";
 import { capacityRetryAfterSeconds, capacityWaitNotice, combineCapacityRetryOpportunities, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
 export interface HookContext {
@@ -105,13 +106,12 @@ export interface HookCommandResult {
 export interface BridgeEngineHooks {
   onCommand?: (cmd: string, ctx: HookContext) => Promise<HookCommandResult | null>;
   onBeforeExecute?: (prompt: string, ctx: HookContext) => Promise<string>;
-  onCapacityExhausted?: (chatKey: string) => void | Promise<void>;
-  onAuthRequired?: (chatKey: string) => void | Promise<void>;
-  onProviderFallbackRequested?: (chatKey: string, reason: ProviderFallbackReason, context?: { runId: string; provider?: string; chatId: number | string; chatType: string; threadId?: number | string; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }) => void | Promise<void>;
   onAfterExecute?: (prompt: string, resultText: string, ctx: HookContext) => void | Promise<void>;
   /** A direct Run whose owner died was settled as interrupted; never replayed. */
   onRunInterrupted?: (run: InterruptedRun) => void | Promise<void>;
-  onQueuedMessage?: (message: PendingMessage) => Promise<QueuedMessageOutcome>;
+  onQueuedMessage?: (message: PendingMessage) => Promise<ExecutionOutcome>;
+  /** Transport receipt of a queue row that Core retired without executing it. */
+  onQueueDisposition?: QueueProjection;
 }
 
 export interface PendingMessage {
@@ -121,13 +121,14 @@ export interface PendingMessage {
   laneHandle?: ExecutionLaneHandle;
   laneLifecycleManaged?: boolean;
   capacityContinuation?: { id: string; claimToken: string };
+  /** Core validated this queued ordinary wake under the lane before dispatch. */
+  ordinaryWake?: { wake: RunContinuation; claimToken: string };
 }
 
 export type InterruptedRun = Pick<RunningRun, "run_id" | "chat_id">;
 
 /** `deferred` retains the claimed admission for an existing durable continuation. */
 export type ExecutionOutcome = "committed" | "queued" | "deferred" | "failed" | "fenced";
-export type QueuedMessageOutcome = ExecutionOutcome | "settled";
 export type { ProviderFallbackReason } from "./providers/recoveryVerdict.js";
 
 type StagedCliResult = CliResult & {
@@ -212,8 +213,11 @@ export interface SurfaceNeutralTurnInput {
   onOutputArtifacts?: (outDir: string) => Promise<{ retained: number; discarded: number }>;
   /** Internal Core admission claim, never client input; reused by every attempt of this Run. */
   executionCapacityClaim?: ExecutionCapacityClaim;
+  /** No further provider attempt of this Run is possible: the host slot is free
+   * before hooks, file publication or final delivery. */
+  onProviderExecutionSettled?: () => void;
   /** Per-Run provider recovery evidence for durable capacity decisions. */
-  onProviderCapacity?: (opportunity: CapacityRetryOpportunity, provider: RouteableBotKind) => void | Promise<void>;
+  onProviderCapacity?: (opportunity: CapacityRetryOpportunity) => void;
   onProviderRecoveryDecision?: (reason: ProviderFallbackReason | null, exhausted: boolean, transition?: { fromProvider: RouteableBotKind; toProvider: RouteableBotKind }) => void | Promise<void>;
   /** Presentation must retire an abandoned preview before the next attempt. */
   beforeProviderRecovery?: () => Promise<void>;
@@ -275,7 +279,7 @@ export class BridgeEngine {
   private readonly db: BridgeDb;
   private readonly hooks: BridgeEngineHooks;
   private readonly exec: ExecFns;
-  private queuedMessageHandler?: (message: PendingMessage) => Promise<QueuedMessageOutcome>;
+  private queuedMessageHandler?: (message: PendingMessage) => Promise<ExecutionOutcome>;
   private readonly queueRecoveryTimers = new Map<string, NodeJS.Timeout>();
   private readonly laneCoordinator: ExecutionLaneCoordinator;
   private readonly seenInteractiveMessageKeys = new Set<string>();
@@ -827,16 +831,7 @@ export class BridgeEngine {
         body: { text: "Error: Unable to prepare this request. Please try again.", message_thread_id: threadId },
       }).catch((sendError) => console.error(`[${this.kind}] pre-admission failure notification failed`, sendError));
       for (const key of scheduledOccurrenceKeys) {
-        if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
-          const receiptId = Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length));
-          if (Number.isFinite(receiptId)) {
-            this.db.finishEventReceipt(receiptId, { status: "failed", error_class: "pre_admission_failed" });
-          }
-        } else if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
-          markScheduledOccurrenceFailed(this.db, key, "pre_admission_failed");
-        } else if (key.startsWith(RUN_CONTINUATION_PREFIX)) {
-          settleRunContinuation(this.db, key.slice(RUN_CONTINUATION_PREFIX.length), "failed", "pre_admission_failed", Date.now(), ordinaryClaimToken);
-        }
+        settleQueueCorrelation(this.db, key, { status: "failed", reason: "pre_admission_failed" }, ordinaryClaimToken);
       }
       return "failed";
     }
@@ -919,11 +914,7 @@ export class BridgeEngine {
     }, this.db.lockHeartbeatMs) : null;
     lockHeartbeat?.unref();
 
-    const { runId, eventContext, collect, admitRun, finalize, finalizeRun } = this._createEventContext(chatId, chatKey, threadId, laneHandle);
-    // #943: correlate admission receipts as soon as the Run row exists, which is
-    // before the provider prompt is submitted, so a crash leaves a linked receipt.
-    const receiptKeys = scheduledOccurrenceKeys.filter((key) => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX));
-    const routineOccurrenceKeys = scheduledOccurrenceKeys.filter((key) => key.startsWith(SCHEDULED_OCCURRENCE_PREFIX));
+    const { runId, eventContext, collect, store } = this._createEventContext(chatId, chatKey, threadId, laneHandle);
     // The continuation chain depth (#1084) is read from this link, so it must
     // exist before the provider can request another continuation.
     const continuationKeys = ordinaryKeys;
@@ -935,43 +926,38 @@ export class BridgeEngine {
     let lease: ReturnType<typeof acquireRunExecutionCapacity> | undefined;
     let deliverySettlementError: unknown;
     let admissionCommitted = false;
-    // A consumed queue receipt is retired at the same SQLite boundary as its
-    // Run and transport history. The drainer handles only rows not yet retired.
-    const settleTerminal = (
-      fallback?: { status: "failed" | "cancelled"; reason: string },
-      commitResult?: () => void,
-      expectedStatus?: "done" | "cancelled" | "failed",
-      discardUncommittedCompletion = false,
-    ): void => {
-      if (fallback?.status === "failed") {
-        const settled = EventStore.settleAcceptedFailure(this.db, {
-          lane: laneHandle!, runId, pendingIds: [...activePendingIds, ...claimedPendingIds],
-          reason: fallback.reason,
-          projectTerminal: () => this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken),
+    const inputIds = () => [...new Set([...activePendingIds, ...claimedPendingIds])];
+    /** Core settlement; this surface contributes only its history projection. */
+    const settle = (
+      terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"],
+      options: { commitResult?: () => void; transferInput?: boolean } = {},
+    ) => {
+      let settled: ReturnType<typeof EventStore.settleAcceptedRun>;
+      try {
+        settled = EventStore.settleAcceptedRun(this.db, {
+          lane: laneHandle!, runId, pendingIds: inputIds(), correlationKeys: scheduledOccurrenceKeys, claimToken: ordinaryClaimToken,
+          terminal, transferInput: options.transferInput,
+          stopped: () => this.laneCoordinator.isAborted(executionLane) ? "user" : null,
+          project: (status) => { if (status === "done") options.commitResult?.(); },
         });
-        if (settled.kind !== "terminal" || !settled.retired) throw new LostExecutionLeaseError();
-        activeTaskCommitted = true;
-        return;
+      } catch (error) {
+        if (error instanceof ExecutionLockLostError) throw new LostExecutionLeaseError();
+        throw error;
       }
-      this._runWithFence(laneHandle!, () => this.db.runInImmediateTransaction(() => {
-        if (!this.db.getRun(runId)) throw new Error("cannot settle a Run that was not admitted");
-        const ids = [...new Set([...activePendingIds, ...claimedPendingIds])];
-        if (ids.length && !this.db.completePendingMsgs(laneHandle!, ids)) throw new LostExecutionLeaseError();
-        commitResult?.();
-        if (discardUncommittedCompletion) {
-          // The previous transaction rolled back; its EventStore flags and
-          // staged completion are not durable authority.
-          new EventStore(this.db, identity, runId).finalizeRun(runId, fallback, true);
-        } else {
-          finalizeRun(fallback);
-        }
-        const status = this.db.getRun(runId)?.status;
-        if (!status || status === "running" || (expectedStatus && status !== expectedStatus)) {
-          throw new Error("terminal Run settlement unavailable");
-        }
-        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
-      }));
-      activeTaskCommitted = true;
+      if (settled.kind === "fenced") throw new LostExecutionLeaseError();
+      if (settled.kind === "terminal" && !options.transferInput) activeTaskCommitted = true;
+      return settled;
+    };
+    const fenced = () => this.laneCoordinator.hasCancellation(executionLane)
+      || this.laneCoordinator.isAborted(executionLane) || !this.db.ownsLock(laneHandle!);
+    /** Settle a possibly executed task as failed, then tell the user why it will not be retried. */
+    const failWithoutReplay = async (reason: string, text: string): Promise<ExecutionOutcome> => {
+      settle({ status: "failed", reason });
+      await sendSurfaceMessage({
+        client: this.client, kind: this._deliveryKind(), chatId,
+        body: { text, message_thread_id: threadId },
+      }).catch((sendError) => console.error(`[${this.kind}] failure notification failed`, sendError));
+      return "failed";
     };
     try {
       lease = acquireRunExecutionCapacity(this.opts, runId, laneHandle.acquisitionId, () => {
@@ -982,12 +968,13 @@ export class BridgeEngine {
       // Admission and correlation either both commit or both roll back.
       this._runWithFence(laneHandle, () => this.db.runInImmediateTransaction(() => {
         if (claimedPendingIds.some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
-        admitRun([...activePendingIds, ...claimedPendingIds]);
-        if (routineOccurrenceKeys.length) {
-          this._linkScheduledOccurrences(routineOccurrenceKeys, runId);
-        }
-        if (receiptKeys.length) {
-          this._correlateEventReceipts(receiptKeys, runId);
+        store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
+        for (const key of scheduledOccurrenceKeys) {
+          if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
+            this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);
+          } else if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX) && !linkScheduledOccurrenceRun(this.db, key, runId)) {
+            throw new Error(`scheduled occurrence correlation unavailable: ${key}`);
+          }
         }
         for (const key of continuationKeys) {
           const id = key.slice(RUN_CONTINUATION_PREFIX.length);
@@ -1006,26 +993,19 @@ export class BridgeEngine {
       admissionCommitted = true;
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
-        executionCapacityClaim: lease.claim, executionMode, verificationOnly,
+        executionCapacity: lease, executionMode, verificationOnly,
         providerPrompt: capacityContinuation ? prependProviderFallbackContinuation(prompt) : undefined,
         requireBoundProviderSession: Boolean(ordinaryId && !verificationOnly),
         routing: verificationOnly ? undefined : routing,
         commitDeliveredResult: (result, provider) => {
           try {
-            settleTerminal(undefined, () => this._commitResultState(laneHandle!, prompt, result, runId, provider), "done");
+            settle({ status: "done", store }, { commitResult: () => this._commitResultState(laneHandle!, prompt, result, runId, provider) });
           } catch (error) {
             deliverySettlementError = error;
             throw error;
           }
         },
-        onProviderCapacity: async (opportunity, provider) => {
-          if (provider === "codex" && opportunity.retryAfterSeconds === undefined && routing?.fetchCodexCapacityResetAt) {
-            const reset = await routing.fetchCodexCapacityResetAt().catch(() => null);
-            if (reset) {
-              const seconds = capacityRetryAfterSeconds({ data: { capacityResetsAt: reset } });
-              if (seconds !== null) opportunity = { retryAfterSeconds: seconds };
-            }
-          }
+        onProviderCapacity: (opportunity) => {
           capacityOpportunity = combineCapacityRetryOpportunities(capacityOpportunity, opportunity);
         },
         onProviderRecoveryDecision: async (reason, exhausted, transition) => {
@@ -1035,169 +1015,80 @@ export class BridgeEngine {
         },
       });
       if (!result) {
-        if (!this.laneCoordinator.hasCancellation(executionLane)) finalize();
-        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
         outcome = "fenced";
         return "fenced";
       }
       if (!activeTaskCommitted) {
-        if (result.stopReason === "cancelled") {
-          settleTerminal({ status: "cancelled", reason: "provider" }, undefined, "cancelled");
-        } else {
-          // Delivery recovery deliberately does not replay provider execution
-          // after a post-delivery commit failure. Do not acknowledge a result
-          // whose durable terminal transaction was not established.
-          throw deliverySettlementError ?? new Error("delivery result was not durably settled");
-        }
+        // Delivery recovery deliberately does not replay provider execution
+        // after a post-delivery commit failure. Do not acknowledge a result
+        // whose durable terminal transaction was not established.
+        if (result.stopReason !== "cancelled") throw deliverySettlementError ?? new Error("delivery result was not durably settled");
+        settle({ status: "cancelled", reason: "provider" });
       }
       await this._deliverContinuationLimitNotice(chatKey, chatId, threadId);
       outcome = "committed";
       return "committed";
     } catch (error) {
-      if (error instanceof LostExecutionLeaseError) {
-        console.warn(`[${this.kind}] discarded fenced result surface=${this.surfaceIdentity} chatKey=${chatKey}`);
+      if (error instanceof LostExecutionLeaseError) console.warn(`[${this.kind}] discarded fenced result surface=${this.surfaceIdentity} chatKey=${chatKey}`);
+      if (error instanceof LostExecutionLeaseError || fenced()) {
         outcome = "fenced";
         return "fenced";
-      }
-      if (this.laneCoordinator.hasCancellation(executionLane) || this.laneCoordinator.isAborted(executionLane) || !this.db.ownsLock(laneHandle)) {
-        outcome = "fenced";
-        return "fenced";
-      }
-      if (error instanceof ProviderExecutionCapacityError && !lease) {
-        if (ordinaryId && claimedPendingIds.length === 0 && ordinaryClaimToken) {
-          // No provider or successor exists; rotate the original claim rather
-          // than creating a separate retry or consuming the wake.
-          if (!requeueContinuationAfterCapacity(this.db, ordinaryId, ordinaryClaimToken, laneHandle, { kind: "host" })) {
-            outcome = "fenced";
-            return "fenced";
-          }
-          outcome = "deferred";
-          return "deferred";
-        }
-        if (capacityContinuation && !requeueContinuationAfterCapacity(this.db, capacityContinuation.id,
-          capacityContinuation.claimToken, laneHandle, { kind: "host" })) {
-          outcome = "fenced";
-          return "fenced";
-        }
-        // A claimed receipt remains the single durable owner. It is released
-        // by the queue drainer after this deferred outcome, then recovered by
-        // the existing lease-based queue recovery path.
-        if (claimedPendingIds.length > 0 || activePendingIds.length > 0) {
-          const pendingId = [...claimedPendingIds, ...activePendingIds][0];
-          if (pendingId !== undefined) await this._notifyExecutionCapacityOnce(pendingId, chatId, threadId);
-          this._scheduleDurableQueueRecovery(chatKey);
-          outcome = "deferred";
-          return "deferred";
-        }
-        const pendingId = this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
-          prompt, chatId, threadId, chatType, userId, attachments,
-          scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
-        });
-        capacityPendingHeld = true;
-        this._scheduleDurableQueueRecovery(chatKey);
-        await this._notifyExecutionCapacityOnce(pendingId, chatId, threadId);
-        outcome = "queued";
-        return "queued";
-      }
-      console.error(`[${this.kind}] prompt execution failed`, error);
-      // The admission transaction rolled back: no provider was invoked and no
-      // Run owns these receipts. Release their claims for the existing drainer.
-      if (!admissionCommitted && (claimedPendingIds.length || activePendingIds.length)) {
-        if (activePendingIds.length) this._scheduleDurableQueueRecovery(chatKey);
-        outcome = "deferred";
-        return "deferred";
       }
       if (!admissionCommitted) {
-        await this.sendText(chatId, { text: `Error: ${toUserMessage(error instanceof Error ? error : new Error(String(error)))}`, message_thread_id: threadId }).catch(() => undefined);
-        outcome = "failed";
-        return "failed";
+        // Admission rolled back or no host slot was free: no Run, no provider.
+        outcome = await this._retainBeforeAdmission(error, {
+          lane: laneHandle, message: { prompt, chatId, threadId, chatType, userId, attachments, scheduledOccurrenceKey: scheduledOccurrenceKeys[0] },
+          pendingIds: inputIds(), wake: capacityContinuation ?? (ordinaryId && ordinaryClaimToken && !claimedPendingIds.length
+            ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined), capacityWait: Boolean(capacityContinuation),
+        });
+        capacityPendingHeld = outcome === "queued";
+        return outcome;
       }
+      console.error(`[${this.kind}] prompt execution failed`, error);
       if (deliverySettlementError !== undefined) {
         // Delivery already crossed its external boundary. A failed history or
         // session transaction is not a provider failure and must never produce
         // a second answer/error or trigger provider recovery. Retire the exact
         // accepted rows with a truthful terminal failure instead.
-        settleTerminal({ status: "failed", reason: "final result persistence failed" },
-          undefined, "failed", true);
-        outcome = "failed";
-        return claimedPendingIds.length ? "committed" : "failed";
+        settle({ status: "failed", reason: "final result persistence failed" });
+        return outcome = "failed";
       }
+      // Provider execution has ended for each of these, but its result cannot be
+      // presented or verified. Releasing the input would replay its side effects.
       if (error instanceof PreviewCleanupError) {
-        console.error(`[${this.kind}] abandoned preview cleanup failed; suppressing terminal output`, error.cause);
-        // Provider execution has already settled, but final delivery cannot be
-        // established. Retire only the rows owned by this lane as terminally
-        // uncertain: releasing them would blindly replay side effects.
-        settleTerminal({ status: "failed", reason: "abandoned preview cleanup failed" }, undefined, "failed", true);
-        await sendSurfaceMessage({
-          client: this.client,
-          kind: this._deliveryKind(),
-          chatId,
-          body: { text: "Error: Completion could not be verified safely. Inspect prior results before repeating work.", message_thread_id: threadId },
-        }).catch((sendError) => console.error(`[${this.kind}] preview-cleanup failure notification failed`, sendError));
-        outcome = "failed";
-        return "failed";
+        return outcome = await failWithoutReplay("abandoned preview cleanup failed",
+          "Error: Completion could not be verified safely. Inspect prior results before repeating work.");
       }
       if (error instanceof PostExecutionHookError) {
-        settleTerminal({ status: "failed", reason: "post-execution hook failed" }, undefined, "failed", true);
-        await sendSurfaceMessage({
-          client: this.client,
-          kind: this._deliveryKind(),
-          chatId,
-          body: { text: `Error: ${toUserMessage(error.cause instanceof Error ? error.cause : error)}`, message_thread_id: threadId },
-        }).catch((sendError) => console.error(`[${this.kind}] post-execution failure notification failed`, sendError));
-        outcome = "failed";
-        return claimedPendingIds.length ? "committed" : "failed";
+        return outcome = await failWithoutReplay("post-execution hook failed",
+          `Error: ${toUserMessage(error.cause instanceof Error ? error.cause : error)}`);
       }
-      // Missing or failed outcome reconciliation is terminal for this logical execution.
       if (error instanceof MissingRunOutcomeError || error instanceof RunOutcomeReconciliationError) {
-        settleTerminal({ status: "failed", reason: error.message }, undefined, "failed", true);
-        await sendSurfaceMessage({
-          client: this.client, kind: this._deliveryKind(), chatId,
-          body: { text: `Error: ${error.message} The original intent remains unresolved.`, message_thread_id: threadId },
-        }).catch((sendError) => console.error(`[${this.kind}] outcome failure delivery failed`, sendError));
-        outcome = "failed";
-        return claimedPendingIds.length ? "committed" : "failed";
+        return outcome = await failWithoutReplay(error.message, `Error: ${error.message} The original intent remains unresolved.`);
       }
-      const providerError = error instanceof Error ? error : new Error(String(error));
       // If final settlement cannot establish a native session, do not replay a
       // recorded objective or promise a wake that the worker cannot resume.
-      const reportRecordedOutcomeFailure = async (): Promise<ExecutionOutcome> => {
-        if (this.laneCoordinator.hasCancellation(executionLane) || this.laneCoordinator.isAborted(executionLane) || !this.db.ownsLock(laneHandle)) {
-          outcome = "fenced";
-          return "fenced";
-        }
+      if (hasAuthoritativeRunOutcome(this.db, runId)) {
         const recorded = readRunOutcome(this.db, runId)!;
-        settleTerminal({ status: "failed", reason: "recorded outcome final settlement could not be verified" }, undefined, "failed", true);
-        await sendSurfaceMessage({
-          client: this.client, kind: this._deliveryKind(), chatId,
-          body: { text: "The agent recorded " + recorded.status + ": " + recorded.detail
+        return outcome = await failWithoutReplay("recorded outcome final settlement could not be verified",
+          "The agent recorded " + recorded.status + ": " + recorded.detail
             + ". Final settlement could not be verified."
             + (recorded.status === "continue" ? " Automatic continuation is not confirmed. Send a new message to resume the unfinished work after inspecting prior results."
-              : " Inspect the recorded result before repeating any work."), message_thread_id: threadId },
-        }).catch((sendError) => console.error(`[${this.kind}] recorded outcome notification failed`, sendError));
-        outcome = "failed";
-        return claimedPendingIds.length ? "committed" : "failed";
-      };
-      if (hasAuthoritativeRunOutcome(this.db, runId)) {
-        return await reportRecordedOutcomeFailure();
+              : " Inspect the recorded result before repeating any work."));
       }
 
       // The shared Core router has exhausted its finite recovery policy.
       // Commit failure and any durable retry disposition together, while
       // the exact lane and accepted queue rows still belong to this Run.
-      const activeProvider = (this.db.getRun(runId)?.bot ?? this._executionKind()) as RouteableBotKind;
+      const providerError = error instanceof Error ? error : new Error(String(error));
       const retry = capacityOpportunity;
-      const resume = capacityContinuation ?? (ordinaryId && ordinaryClaimToken
-        ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined);
-      const disposition = EventStore.settleAcceptedFailure(this.db, {
-        lane: laneHandle, runId, pendingIds: [...activePendingIds, ...claimedPendingIds],
-        reason: toUserMessage(providerError),
-        cancelled: () => this.laneCoordinator.hasCancellation(executionLane),
+      const disposition = settle({
+        status: "failed", reason: toUserMessage(providerError),
         capacity: {
           exhausted: recoveryChainExhausted, opportunity: retry, authRequired: encounteredAuthRequired,
-          resume,
+          resume: capacityContinuation ?? (ordinaryId && ordinaryClaimToken ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined),
           newWait: routing?.deferCapacity ? () => {
-            const ids = [...new Set([...activePendingIds, ...claimedPendingIds])];
+            const ids = inputIds();
             if (!ids.length) ids.push(this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
               prompt, chatId, threadId, chatType, userId, attachments,
               scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
@@ -1209,84 +1100,48 @@ export class BridgeEngine {
             };
           } : undefined,
         },
-        projectTerminal: () => this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken),
       });
       if (disposition.kind === "deferred") {
         capacityPendingHeld = claimedPendingIds.length === 0;
-        outcome = "deferred";
         if (disposition.wait && retry && claimCapacityWaitNotice(this.db, disposition.wait.id)) {
           const notice = capacityWaitNotice(retry.retryAfterSeconds, retry.hasUnknownCapacityTiming, undefined, encounteredAuthRequired);
           if (routing) await Promise.resolve(routing.notify(notice)).catch(error => console.warn("[bridge] capacity notice failed", error));
           else await this.sendText(chatId, { text: notice, message_thread_id: threadId }).catch(() => undefined);
         }
-        return claimedPendingIds.length ? "deferred" : ordinaryId ? "deferred" : "queued";
+        outcome = "deferred";
+        return claimedPendingIds.length || ordinaryId ? "deferred" : "queued";
       }
-      if (disposition.kind !== "terminal" || !disposition.retired) {
-        outcome = disposition.kind === "retained" ? "deferred" : "fenced";
-        return outcome;
-      }
-      activeTaskCommitted = true;
-      if (recoveryChainExhausted && exhaustedReason) {
-        if (routing) {
-          const notice = exhaustedReason === "auth_required"
-            ? `${activeProvider} needs re-authentication. No remaining configured fallback provider is available.`
-            : "No remaining configured fallback provider is available. Please try again later.";
-          await Promise.resolve(routing.notify(notice)).catch(() => undefined);
-        } else if (this.hooks.onProviderFallbackRequested) {
-          try {
-            await this.hooks.onProviderFallbackRequested(chatKey, exhaustedReason, retry ? {
-              runId, provider: activeProvider, chatId, chatType, threadId, ...retry,
-            } : undefined);
-          } catch (hookError) {
-            console.warn(`[${this.kind}] fallback notification failed`, hookError);
-            await this.sendText(chatId, { text: `Error: ${toUserMessage(providerError)}`, message_thread_id: threadId }).catch(() => undefined);
-          }
-        } else if (exhaustedReason === "auth_required" && this.hooks.onAuthRequired) {
-          await this.hooks.onAuthRequired(chatKey);
-        } else if (exhaustedReason === "capacity" && this.hooks.onCapacityExhausted) {
-          await this.hooks.onCapacityExhausted(chatKey);
-        } else {
-          await this.sendText(chatId, { text: `Error: ${toUserMessage(providerError)}`, message_thread_id: threadId }).catch(() => undefined);
-        }
+      if (recoveryChainExhausted && exhaustedReason && routing) {
+        const activeProvider = this.db.getRun(runId)?.bot ?? this._executionKind();
+        await Promise.resolve(routing.notify(exhaustedReason === "auth_required"
+          ? `${activeProvider} needs re-authentication. No remaining configured fallback provider is available.`
+          : "No remaining configured fallback provider is available. Please try again later.")).catch(() => undefined);
       } else {
         await this.sendText(chatId, { text: `Error: ${toUserMessage(providerError)}`, message_thread_id: threadId }).catch(() => undefined);
       }
-      outcome = "failed";
-      if (claimedPendingIds.length) return "committed";
-      return "failed";
+      return outcome = "failed";
     } finally {
-      // Release the active Run's slot before any queued successor is admitted.
-      try { lease?.release(); }
-      catch (error) { console.error(`[${this.kind}] execution capacity release failed`, error); }
-      const cancelled = this.laneCoordinator.hasCancellation(executionLane);
-      if (outcome == null) outcome = cancelled ? "fenced" : "failed";
-      if (admissionCommitted && !activeTaskCommitted && deliverySettlementError === undefined) {
-        finalizeRun(cancelled || outcome === "fenced"
-          ? { status: "cancelled", reason: cancelled ? "user" : "fenced" }
-          : outcome === "failed" ? { status: "failed", reason: "prompt execution failed" } : undefined,
-          cancelled);
-      }
-      if (cancelled || outcome === "fenced" || outcome === "failed") {
-        for (const key of scheduledOccurrenceKeys) {
-          if (key.startsWith(RUN_CONTINUATION_PREFIX)) {
-            const continuationId = key.slice(RUN_CONTINUATION_PREFIX.length);
-            settleRunContinuation(
-              this.db,
-              continuationId,
-              cancelled || outcome === "fenced" ? "cancelled" : "failed",
-              cancelled ? "Run cancelled by user" : outcome === "fenced" ? "Run lost execution ownership" : "Run failed",
-              Date.now(), ordinaryClaimToken,
-            );
-          }
+      // A failed attempt may still hold the slot; release it before the queue drains.
+      lease?.release();
+      const cancellation = this.laneCoordinator.getCancellation(executionLane);
+      if (outcome == null) outcome = cancellation ? "fenced" : "failed";
+      if (admissionCommitted && !activeTaskCommitted && outcome !== "deferred" && this.db.ownsLock(laneHandle)) {
+        // The lane is still ours, so this Run's final disposition is too. A live
+        // user-authorised augmentation transfers the cancelled input to the next Run.
+        try {
+          settle(cancellation || outcome === "fenced"
+            ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
+            : { status: "failed", reason: "prompt execution failed" },
+          { transferInput: cancellation?.mode === "augment" });
+        } catch (error) {
+          // Abandoned-lane recovery settles the Run if this transaction cannot.
+          console.error(`[${this.kind}] final Run settlement failed runId=${runId}`, error);
         }
       }
-      if (admissionCommitted && !activeTaskCommitted && this.laneCoordinator.getCancellation(executionLane)?.mode === "augment" && this.db.ownsLock(laneHandle)) {
-        // A live user-authorised augmentation transfers the cancelled input;
-        // neither a restarted process nor a generic retry has this authority.
-        const ids = [...activePendingIds, ...claimedPendingIds].filter(id => this.db.ownsPendingClaim(laneHandle!, id));
-        if (ids.length && this.db.getRun(runId)?.status === "cancelled") {
-          this.db.runInImmediateTransaction(() => this.db.releasePendingRunLinks(laneHandle!, ids, runId));
-        }
+      if (!admissionCommitted && ordinaryId && (cancellation || outcome === "fenced" || outcome === "failed")) {
+        settleRunContinuation(this.db, ordinaryId, cancellation || outcome === "fenced" ? "cancelled" : "failed",
+          cancellation ? "Run cancelled by user" : outcome === "fenced" ? "Run lost execution ownership" : "Run failed",
+          Date.now(), ordinaryClaimToken);
       }
       if (lockHeartbeat) clearInterval(lockHeartbeat);
       if (!activeTaskCommitted) {
@@ -1305,6 +1160,33 @@ export class BridgeEngine {
     }
   }
 
+  /** No Run was admitted, so the accepted input stays durable and no provider
+   * ran: rotate the wake, keep the claimed rows, or queue the direct request. */
+  private async _retainBeforeAdmission(error: unknown, input: {
+    lane: ExecutionLaneHandle;
+    message: Parameters<BridgeDb["enqueueMsg"]>[2];
+    pendingIds: readonly number[];
+    wake?: { id: string; claimToken: string };
+    capacityWait: boolean;
+  }): Promise<ExecutionOutcome> {
+    const { lane, message, pendingIds, wake } = input;
+    const { chatId, threadId } = message;
+    const hostCapacity = error instanceof ProviderExecutionCapacityError;
+    if (hostCapacity && wake) {
+      if (!requeueContinuationAfterCapacity(this.db, wake.id, wake.claimToken, lane, { kind: "host" })) return "fenced";
+      if (!input.capacityWait) return "deferred";
+    }
+    if (!hostCapacity) console.error(`[${this.kind}] Run admission failed`, error);
+    if (!pendingIds.length && !hostCapacity) {
+      await this.sendText(chatId, { text: `Error: ${toUserMessage(error instanceof Error ? error : new Error(String(error)))}`, message_thread_id: threadId }).catch(() => undefined);
+      return "failed";
+    }
+    const pendingId = pendingIds[0] ?? this.db.enqueueMsg(lane.surface, lane.chatKey, message);
+    if (hostCapacity) await this._notifyExecutionCapacityOnce(pendingId, chatId, threadId);
+    this._scheduleDurableQueueRecovery(lane.chatKey);
+    return pendingIds.length ? "deferred" : "queued";
+  }
+
   private async _executeAndDeliverTurn(input: {
     prompt: string;
     sessionId: string | null;
@@ -1318,7 +1200,7 @@ export class BridgeEngine {
     collect: (event: BridgeEvent) => void;
     suppressTransientRetry?: boolean;
     providerPrompt?: string;
-    executionCapacityClaim?: ExecutionCapacityClaim;
+    executionCapacity?: RunExecutionCapacity;
     executionMode?: "safe" | "trusted";
     verificationOnly?: boolean;
     requireBoundProviderSession?: boolean;
@@ -1359,6 +1241,7 @@ export class BridgeEngine {
           const router = createSurfaceNeutralProviderRouter<RouteableBotKind>({
             db: this.db, surfaceIdentity: this.surfaceIdentity, initialProvider,
             providerChain: input.routing?.providers ?? [initialProvider],
+            fetchCodexCapacityResetAt: input.routing?.fetchCodexCapacityResetAt,
             isProviderAvailable: provider => provider === initialProvider && input.requireBoundProviderSession
               ? true : input.routing?.available(provider) ?? provider === initialProvider,
             engineForProvider: provider => {
@@ -1373,7 +1256,8 @@ export class BridgeEngine {
                     onAnswerDelta: supportsProvisionalAnswers(provider) ? onAnswerDelta : undefined,
                     suppressTransientRetry: turn.suppressTransientRetry,
                     reconciliation: turn.reconciliation,
-                    executionCapacityClaim: input.executionCapacityClaim,
+                    executionCapacityClaim: turn.executionCapacityClaim,
+                    onProviderExecutionSettled: turn.onProviderExecutionSettled,
                     executionMode: input.executionMode,
                     verificationOnly: input.verificationOnly,
                     requireBoundProviderSession: turn.requireBoundProviderSession,
@@ -1386,7 +1270,8 @@ export class BridgeEngine {
             prompt: input.providerPrompt ?? input.prompt, sessionId: input.sessionId,
             chatId: input.chatId, chatKey: input.chatKey, laneHandle: input.laneHandle,
             runId: input.runId, eventContext: input.eventContext!, collect: input.collect,
-            attachments: input.attachments, executionCapacityClaim: input.executionCapacityClaim,
+            attachments: input.attachments, executionCapacityClaim: input.executionCapacity?.claim,
+            onProviderExecutionSettled: input.executionCapacity?.release,
             requireBoundProviderSession: input.requireBoundProviderSession,
             suppressTransientRetry: input.suppressTransientRetry,
             beforeProviderRecovery: abandonAttempt,
@@ -1410,19 +1295,6 @@ export class BridgeEngine {
     }
   }
 
-  /** Links admission receipts to their Run and settles them once the Run is terminal. */
-  private _correlateEventReceipts(keys: string[], runId: string): void {
-    for (const key of keys) {
-      const receiptId = Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length));
-      if (!Number.isSafeInteger(receiptId)) continue;
-      this.db.linkEventReceiptRun(receiptId, runId);
-      const status = this.db.getRun(runId)?.status;
-      if (status === "done") this.db.finishEventReceipt(receiptId, { status: "completed", result_reference: runId });
-      else if (status === "failed") this.db.finishEventReceipt(receiptId, { status: "failed", result_reference: runId });
-      else if (status === "cancelled") this.db.finishEventReceipt(receiptId, { status: "cancelled", result_reference: runId });
-    }
-  }
-
   /** Mechanical owner notice when the provider hit the automatic-continuation cap (#1084). Cleared only after it was sent. */
   private async _deliverContinuationLimitNotice(chatKey: string, chatId: number | string, threadId: number | string | undefined): Promise<void> {
     try {
@@ -1442,45 +1314,11 @@ export class BridgeEngine {
     }
   }
 
-  private _correlateRunContinuations(keys: string[], runId: string, claimantToken?: string): void {
-    for (const key of keys) {
-      const continuationId = key.slice(RUN_CONTINUATION_PREFIX.length);
-      if (!continuationId) continue;
-      const wake = listRunContinuations(this.db, this.surfaceIdentity).find(item => item.id === continuationId);
-      if (!wake || wake.successorRunId !== runId || !claimantToken || wake.claimToken !== claimantToken) continue;
-      const disposition = ordinarySuccessorDisposition(this.db, wake);
-      if (disposition) settleRunContinuation(this.db, continuationId, disposition.outcome, disposition.error, Date.now(), claimantToken);
-    }
-  }
-
-  private _linkScheduledOccurrences(scheduledOccurrenceKeys: string[], runId: string, claimantToken?: string): void {
-    if (scheduledOccurrenceKeys.length === 0) return;
-    if (!this.db.getRun(runId)) return;
-    for (const occurrenceKey of scheduledOccurrenceKeys) {
-      // Surface admission receipts (#943) travel through the same durable
-      // queue correlation as scheduled occurrences; they link to the receipt
-      // row rather than the scheduled-occurrence table.
-      if (occurrenceKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
-        this._correlateEventReceipts([occurrenceKey], runId);
-        continue;
-      }
-      if (occurrenceKey.startsWith(RUN_CONTINUATION_PREFIX)) {
-        this._correlateRunContinuations([occurrenceKey], runId, claimantToken);
-        continue;
-      }
-      if (!linkScheduledOccurrenceRun(this.db, occurrenceKey, runId)) {
-        throw new Error(`scheduled occurrence correlation unavailable: ${occurrenceKey}`);
-      }
-    }
-  }
-
   private _createEventContext(chatId: number | string, chatKey: string, threadId: number | string | undefined, laneHandle: ExecutionLaneHandle, existingRunId?: string): {
     runId: string;
     eventContext: CliOptions["eventContext"];
     collect: (e: BridgeEvent) => void;
-    admitRun: (ids: readonly number[]) => void;
-    finalize: () => void;
-    finalizeRun: (fallback?: { status: "failed" | "cancelled"; reason: string }, suppressCompletion?: boolean) => void;
+    store: EventStore;
     events: BridgeEvent[];
   } {
     const runId = existingRunId ?? randomUUID();
@@ -1504,11 +1342,7 @@ export class BridgeEngine {
         store.collect(e);
       }
     };
-    const finalize = () => store.finalize();
-    const finalizeRun = (fallback?: { status: "failed" | "cancelled"; reason: string }, suppressCompletion = false) =>
-      store.finalizeRun(runId, fallback, suppressCompletion);
-    const admitRun = (ids: readonly number[]) => store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle, ids });
-    return { runId, eventContext, collect, admitRun, finalize, finalizeRun, events };
+    return { runId, eventContext, collect, store, events };
   }
 
   private _discardPendingMessages(chatKey: string): void {
@@ -1536,17 +1370,8 @@ export class BridgeEngine {
       const rows = db.discardPendingMsgs(surfaceIdentity, chatKey);
       for (const queued of rows) {
         if (queued.scheduledOccurrenceKey) {
-          if (queued.scheduledOccurrenceKey.startsWith(RUN_CONTINUATION_PREFIX)) {
-            const continuationId = queued.scheduledOccurrenceKey.slice(RUN_CONTINUATION_PREFIX.length);
-            cancelPendingRunContinuation(db, continuationId, "continuation cancelled while queued");
-          } else if (queued.scheduledOccurrenceKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
-            const receiptId = Number(queued.scheduledOccurrenceKey.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length));
-            if (Number.isSafeInteger(receiptId)) {
-              db.finishEventReceipt(receiptId, { status: "cancelled", error_class: "cancelled_while_queued" });
-            }
-          } else if (queued.scheduledOccurrenceKey.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
-            markScheduledOccurrenceFailed(db, queued.scheduledOccurrenceKey, "cancelled_while_queued");
-          }
+          // An admitted or steered row answers to its Run, not to this queue removal.
+          settleQueueCorrelation(db, queued.scheduledOccurrenceKey, { status: "cancelled", reason: "stopped" });
         }
       }
       afterDiscard?.(rows);
@@ -1603,8 +1428,9 @@ export class BridgeEngine {
         return injectedAtLeastOnce;
       }
       const attachments = augmentingRows.flatMap((row) => row.attachments);
-      if (attachments.length > 0) {
-        // Steering only carries text today; a pending attachment needs the
+      if (attachments.length > 0 || augmentingRows.some((row) => row.scheduledOccurrenceKey === BTW_PENDING_OCCURRENCE_KEY
+        || row.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX))) {
+        // A wake or side question is never text for another task. Steering only carries text today; a pending attachment needs the
         // full session/invocation pipeline, so defer to the existing
         // fallback for this (and only this) batch rather than silently
         // dropping a file the user attached. Earlier successfully-injected
@@ -1612,82 +1438,39 @@ export class BridgeEngine {
         for (const row of augmentingRows) this.db.releasePendingClaim(handle, row.id);
         return false;
       }
-      const mergedPrompt = augmentingRows.map((row) => row.prompt).join("\n\n");
-
-      if (record.mode !== "augment") {
-        // Escalated to interrupt/stop before this round's steering request
-        // was even sent. Never send it — fall back for what's left.
-        for (const row of augmentingRows) this.db.releasePendingClaim(handle, row.id);
-        return false;
-      }
-
-      let outcome: { outcome: string } | null = null;
-      try {
-        outcome = await steer(mergedPrompt);
-      } catch (error) {
-        console.warn(`[${this.kind}] ACP steering request failed on lane ${executionLane}, falling back to cancel+restart`, error);
-      }
-
-      if (outcome?.outcome === "injected") {
-        // The provider has irreversibly consumed this exact text. Persist
-        // its accepted user turns before removing queue rows, even if /stop
-        // escalated while the RPC was in flight or the lane lease expired.
-        const ownerKey = this._conversationOwnerKey();
-        const provenance = { surfaceIdentity: this.surfaceIdentity, ...(ownerKey ? { ownerKey } : {}) };
-        let continuedOwnership = false;
-        try {
-          const retained = this.db.retainInjectedPendingMsgs(
-            handle,
-            augmentingRows.map((row) => ({ id: row.id, prompt: row.prompt, createdAt: row.createdAt })),
-            this.kind,
-            provenance,
-            augmentedTask.historyRecorded ? undefined : augmentedTask.prompt,
-          );
-          continuedOwnership = retained.continuedOwnership;
-          if (retained.originalRecorded) augmentedTask.historyRecorded = true;
-        } catch (error) {
-          // SQLite may reject the history write (e.g. disk exhaustion). The
-          // provider cannot be rolled back: fail closed against replay, then
-          // surface the lost evidence rather than submitting it twice.
-          console.error(`[${this.kind}] injected steering history commit failed; retiring delivered rows without replay`, error);
-          for (const row of augmentingRows) this.db.deletePendingMsg(row.id);
-          deleteQueuedAttachments(attachments);
-          return false;
-        }
-        deleteQueuedAttachments(attachments);
-        if (!continuedOwnership || record.mode !== "augment") return false;
-        injectedAtLeastOnce = true;
-        continue;
-      }
-
-      if (record.mode !== "augment") {
-        // The steering RPC failed or was inconclusive and an interrupt/stop
-        // won the race. Preserve the ordinary cancellation/discard behavior.
-        for (const row of augmentingRows) this.db.releasePendingClaim(handle, row.id);
-        return false;
-      }
-
-      if (outcome?.outcome === "startedNewTurn") {
-        // The agent violated the promptRequired opt-in and may have already
-        // started a detached, Bridge-unowned turn with this exact content.
-        // Falling back to the normal cancel+restart path would resubmit the
-        // same content and risk duplicate trusted side effects — exactly
-        // what blocked the earlier Codex draft of this issue. Never do
-        // that: escalate to the same stop-equivalent fence a real /stop
-        // uses (kills the tracked process, discards every pending row —
-        // including this batch — without restarting) instead of returning
-        // control to the normal augment fallback below.
-        console.error(`[${this.kind}] ACP steering returned "startedNewTurn" despite the promptRequired opt-in on lane ${executionLane}; a detached turn may already be running. Refusing to auto-resubmit — fencing the lane instead of falling back to cancel+restart.`);
+      const ownerKey = this._conversationOwnerKey();
+      const { verdict, owned, detachedTurn } = await steerClaimedMessages(this.db, {
+        lane: handle, rows: augmentingRows, steer,
+        // Escalated to interrupt/stop before this round was sent: never send it.
+        mayBegin: () => record.mode === "augment",
+        project: (result) => {
+          // The provider has irreversibly consumed this exact text. Keep its
+          // accepted user turns even if /stop or lease loss took the rows.
+          if (result !== "injected") return;
+          const retained = this.db.recordInjectedTurns(handle, augmentingRows, this.kind,
+            { surfaceIdentity: this.surfaceIdentity, ...(ownerKey ? { ownerKey } : {}) },
+            augmentedTask.historyRecorded ? undefined : augmentedTask.prompt);
+          if (retained) augmentedTask.historyRecorded = true;
+        },
+      });
+      if (verdict === "not_injected") return false;
+      if (detachedTurn) {
+        // The agent violated the promptRequired opt-in: a detached turn that
+        // Bridge does not own may be running. Contain this provider process.
+        console.error(`[${this.kind}] ACP steering returned "startedNewTurn" despite the promptRequired opt-in on lane ${executionLane}; a detached turn may already be running. Fencing the lane instead of resubmitting.`);
         record.mode = "stop";
         this._installStopFence(chatKey, executionLane);
         return false;
       }
-
-      // "promptRequired": the turn had already settled naturally. Bridge
-      // keeps ownership of this batch and falls back to the existing safe
-      // path for it.
-      for (const row of augmentingRows) this.db.releasePendingClaim(handle, row.id);
-      return false;
+      if (verdict === "uncertain" && owned) {
+        // The running task keeps going; restarting it would replay both inputs.
+        await this.sendText(augmentingRows[0].chatId, {
+          text: "I could not confirm whether your added instruction reached the running task, so it was not sent again. Check the result before repeating it.",
+          message_thread_id: augmentingRows[0].threadId ?? undefined,
+        }).catch(() => undefined);
+      }
+      if (!owned || record.mode !== "augment") return false;
+      injectedAtLeastOnce = true;
     }
   }
 
@@ -1864,54 +1647,37 @@ export class BridgeEngine {
         return one ? [one] : [];
       })());
       // A recovered claim is not execution authority for an admitted receipt.
-      // Reconcile terminal evidence before combining it with new queued work.
-      if (this.surfaceIdentity !== "acp:outward") {
-        const linked = claimed.flatMap(row => {
-          const runId = this.db.getPendingRunLink(handle, row.id);
-          return runId ? [{ row, runId }] : [];
-        });
-        if (linked.length) {
-          nextPending = undefined;
-          try {
-            const retired = this.db.runInImmediateTransaction(() => {
-              if (!this.db.ownsLock(handle)) throw new LostExecutionLeaseError();
-              const result: typeof linked = [];
-              for (const entry of linked) {
-                const run = this.db.getRun(entry.runId);
-                if (run?.surface_identity === handle.surface && run.chat_id === chatKey && run.status === "running") continue;
-                if (!this.db.completePendingMsg(handle, entry.row.id)) throw new LostExecutionLeaseError();
-                result.push(entry);
-              }
-              for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
-              return result;
-            });
-            for (const { row, runId } of retired) {
-              deleteQueuedAttachments(row.attachments);
-              const run = this.db.getRun(runId);
-              if (run?.surface_identity !== handle.surface || run.chat_id !== chatKey || run.status !== "done") {
-                await this.sendText(row.chatId, {
-                  text: "A previously admitted request was interrupted or failed. Its outcome cannot be safely retried automatically. Inspect prior results before repeating work.",
-                  message_thread_id: row.threadId ?? undefined,
-                }).catch(() => undefined);
-              }
-            }
-            if (retired.length !== linked.length || activeContinuationId) {
-              if (this.db.ownsLock(handle)) this.db.unlock(handle);
-              // A linked Run still awaits containment/terminal reconciliation.
-              // Recheck on the existing durable recovery cadence, not by replay.
-              if (!activeContinuationId && retired.length !== linked.length) this._scheduleDurableQueueRecovery(chatKey);
-              return;
-            }
-            continue;
-          } catch (error) {
-            for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
-            if (this.db.ownsLock(handle)) this.db.unlock(handle);
-            console.error(`[${this.kind}] admitted queue recovery failed`, error);
-            this._scheduleQueueRecovery(chatKey, recoveryAttempt + 1);
-            return;
+      // Record its disposition before combining it with new queued work.
+      nextPending = undefined;
+      try {
+        const admitted = retireAdmittedMessages(this.db, handle, claimed, this.hooks.onQueueDisposition);
+        if (admitted.marked) {
+          for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
+          for (const { row, disposition } of admitted.retired) {
+            deleteQueuedAttachments(row.attachments);
+            if (disposition.status !== "done") await this.sendText(row.chatId, {
+              text: disposition.status === "uncertain"
+                ? "I could not confirm whether your added instruction reached the running task, so it was not sent again. Check the result before repeating it."
+                : "A previously admitted request was interrupted or failed. Its outcome cannot be safely retried automatically. Inspect prior results before repeating work.",
+              message_thread_id: row.threadId ?? undefined,
+            }).catch(() => undefined);
           }
+          if (!admitted.waiting && !activeContinuationId) continue;
+          if (this.db.ownsLock(handle)) this.db.unlock(handle);
+          // The old Run still has a live process: recheck on the durable cadence.
+          if (admitted.waiting && !activeContinuationId) this._scheduleDurableQueueRecovery(chatKey);
+          return;
         }
+      } catch (error) {
+        for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
+        if (this.db.ownsLock(handle)) this.db.unlock(handle);
+        console.error(`[${this.kind}] admitted queue recovery failed`, error);
+        this._scheduleQueueRecovery(chatKey, recoveryAttempt + 1);
+        return;
       }
+      // claimPendingMsgs never merges a wake with other input.
+      const wake = claimed.length ? authoriseQueuedWake(this.db, handle, claimed[0], this.hooks.onQueueDisposition) : { kind: "none" as const };
+      if (wake.kind === "refused") continue;
       const next = claimed.length === 0 ? null : claimed.length === 1 && !augmentation ? {
         ...claimed[0],
       } : {
@@ -1921,7 +1687,6 @@ export class BridgeEngine {
         pendingIds: claimed.map((row) => row.id),
         scheduledOccurrenceKeys: [...new Set(claimed.map((row) => row.scheduledOccurrenceKey).filter((key): key is string => Boolean(key)))],
       };
-      nextPending = undefined;
       if (!next) {
         if (activeContinuationId) {
           if (this.db.ownsLock(handle)) this.db.unlock(handle);
@@ -1935,64 +1700,40 @@ export class BridgeEngine {
         if (!this.db.ownsLock(handle)) return;
         continue;
       }
+      const ids = next.pendingIds ?? [next.id];
+      let outcome: ExecutionOutcome;
       try {
-        let capacityContinuation: PendingMessage["capacityContinuation"];
-        if (activeContinuationId) {
-          const wait = listRunContinuations(this.db, this.surfaceIdentity).find((item) => item.id === activeContinuationId);
-          const ids = next.pendingIds ?? [next.id];
-          if (!wait?.capacityWait || wait.state !== "claimed" || !capacityClaimToken || wait.claimToken !== capacityClaimToken || wait.chatKey !== chatKey ||
-              !wait.retainedPendingMessageIds?.length || ids.length !== wait.retainedPendingMessageIds.length ||
-              ids.some((id) => !wait.retainedPendingMessageIds!.includes(id))) {
-            throw new Error("capacity continuation does not own the claimed queue messages");
-          }
-          capacityContinuation = { id: wait.id, claimToken: wait.claimToken };
-        }
-        const message = { ...next, laneHandle: handle, laneLifecycleManaged: lifecycleAlreadyManaged, capacityContinuation };
-        const outcome = this.queuedMessageHandler
+        const message: PendingMessage = {
+          ...next, laneHandle: handle, laneLifecycleManaged: lifecycleAlreadyManaged,
+          ...(capacityWait ? { capacityContinuation: { id: capacityWait.id, claimToken: capacityClaimToken! } } : {}),
+          ...(wake.kind === "authorised" ? { ordinaryWake: wake } : {}),
+        };
+        outcome = this.queuedMessageHandler
           ? await this.queuedMessageHandler(message)
           : await this.executeClaimedMessage(message);
-        if (outcome === "settled") {
-          if (this.db.ownsLock(handle)) this.db.unlock(handle);
-          return;
-        }
-        if (outcome === "fenced") {
-          for (const id of next.pendingIds ?? [next.id]) this.db.releasePendingClaim(handle, id);
-          return;
-        }
-        if (outcome === "deferred") {
-          for (const id of next.pendingIds ?? [next.id]) this.db.releasePendingClaim(handle, id);
-          this.db.unlock(handle);
-          if (!hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey)) {
-            this._scheduleQueueRecovery(chatKey, recoveryAttempt + 1);
-          }
-          return;
-        }
-        if (outcome !== "committed") {
-          for (const id of next.pendingIds ?? [next.id]) this.db.releasePendingClaim(handle, id);
-          this.db.unlock(handle);
-          if (this.laneCoordinator.isAborted(executionLane) || this.laneCoordinator.hasCancellation(executionLane)) return;
-          this._scheduleQueueRecovery(chatKey, recoveryAttempt + 1);
-          return;
-        }
-        // Core execution may have retired these exact receipts in the
-        // terminal transaction. A transport-only handler still returns
-        // committed with its claim intact for the drainer to retire.
-        if (!this.db.ownsLock(handle) || this.laneCoordinator.isAborted(executionLane)) return;
-        if (this.db.hasAnyPendingMessageId(this.surfaceIdentity, chatKey, next.pendingIds ?? [next.id]) &&
-            !(next.pendingIds ? this.db.completePendingMsgs(handle, next.pendingIds) : this.db.completePendingMsg(handle, next.id))) {
-          if (this.db.ownsLock(handle)) this.db.unlock(handle);
-          return;
-        }
-        deleteQueuedAttachments(next.attachments);
-        if (activeContinuationId) {
-          if (this.db.ownsLock(handle)) this.db.unlock(handle);
-          return;
-        }
       } catch (error) {
-        for (const id of next.pendingIds ?? [next.id]) this.db.releasePendingClaim(handle, id);
-        this.db.unlock(handle);
         console.error(`[${this.kind}] queued handoff failed`, error);
+        outcome = "deferred";
+      }
+      if (!this.db.ownsLock(handle)) return;
+      // Stop, interrupt or reset owns this lane's next step and its release.
+      if (this.laneCoordinator.isAborted(executionLane) || this.laneCoordinator.hasCancellation(executionLane)) {
+        for (const id of ids) this.db.releasePendingClaim(handle, id);
+        return;
+      }
+      // Durable rows, not the callback's word, decide what happens next. Core
+      // settlement already retired a settled row; an intact "committed" claim
+      // belongs to a transport-only handler (such as /btw) that finished it.
+      const remaining = ids.filter((id) => this.db.ownsPendingClaim(handle, id));
+      if (remaining.length && (outcome !== "committed" || !this.db.completePendingMsgs(handle, remaining))) {
+        for (const id of remaining) this.db.releasePendingClaim(handle, id);
+        this.db.unlock(handle);
         this._scheduleQueueRecovery(chatKey, recoveryAttempt + 1);
+        return;
+      }
+      deleteQueuedAttachments(next.attachments);
+      if (activeContinuationId || hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey)) {
+        this.db.unlock(handle);
         return;
       }
     }
@@ -2000,7 +1741,9 @@ export class BridgeEngine {
 
   private _scheduleQueueRecovery(chatKey: string, attempt: number): void {
     if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey)) return;
-    if (attempt > 3 || this.queueRecoveryTimers.has(chatKey)) return;
+    if (this.queueRecoveryTimers.has(chatKey)) return;
+    // Accepted input outlives the short retries on the existing durable cadence.
+    if (attempt > 3) { this._scheduleDurableQueueRecovery(chatKey); return; }
     const timer = setTimeout(() => {
       this.queueRecoveryTimers.delete(chatKey);
       try {
@@ -2042,9 +1785,8 @@ export class BridgeEngine {
         } catch (error) {
           console.error(`[${this.kind}] durable queue recovery failed chatKey=${chatKey}`, error);
         }
-        // Durable lease recovery owns liveness only until this process acquires
-        // the fenced lane. Provider/drainer failures remain governed by the
-        // existing bounded short-retry policy above.
+        // The drain owns the next step: it retries on the short cadence, or
+        // schedules this recovery again while accepted input remains.
         return true;
       },
     );
@@ -2078,30 +1820,7 @@ export class BridgeEngine {
       });
     }
     const hookCtx: HookContext = { chatId: next.chatId, chatKey, threadId: next.threadId ?? undefined, userId: next.userId ?? undefined };
-    const ordinaryId = next.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX)
-      ? next.scheduledOccurrenceKey.slice(RUN_CONTINUATION_PREFIX.length) : undefined;
-    const wake = ordinaryId ? listRunContinuations(this.db, this.surfaceIdentity).find(item => item.id === ordinaryId) : undefined;
-    const token = wake?.queuedClaim?.messageId === next.id ? wake.queuedClaim.token : undefined;
-    if (ordinaryId) {
-      // A previous owner may have committed the Run but died before retiring
-      // its queue row. The linked Run is evidence, never a replay instruction.
-      if (!wake || !token || token !== wake.claimToken || wake.state !== "claimed") return "committed";
-      if (wake.successorRunId) {
-        const disposition = ordinarySuccessorDisposition(this.db, wake);
-        if (disposition) {
-          settleRunContinuation(this.db, wake.id, disposition.outcome, disposition.error, Date.now(), token);
-          return "committed";
-        }
-        if (this.db.getRun(wake.successorRunId)?.status === "running") return "deferred";
-        settleRunContinuation(this.db, wake.id, "failed", "successor Run unavailable; inspect before resuming", Date.now(), token);
-        return "committed";
-      }
-      if (!ordinaryContinuationAdmission(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, ordinaryId, token, next.id)) {
-        settleRunContinuation(this.db, wake.id, Date.parse(wake.expiresAt) <= Date.now() ? "expired" : "failed",
-          "ordinary continuation authority lost", Date.now(), token);
-        return "committed";
-      }
-    }
+    const wake = next.ordinaryWake?.wake;
     return this._executeAndSend({
       rawPrompt: next.prompt, chatId: next.chatId, chatKey, chatType: next.chatType,
       threadId: next.threadId ?? undefined, userId: next.userId ?? undefined, hookCtx, attachments: next.attachments,
@@ -2109,7 +1828,7 @@ export class BridgeEngine {
       claimedPendingIds: next.pendingIds ?? [next.id],
       scheduledOccurrenceKeys: next.scheduledOccurrenceKeys ?? (next.scheduledOccurrenceKey ? [next.scheduledOccurrenceKey] : []),
       executionMode: wake?.rolloutProvenance ? "safe" : undefined, verificationOnly: Boolean(wake?.rolloutProvenance),
-      capacityContinuation: next.capacityContinuation, ordinaryClaimToken: token, routing,
+      capacityContinuation: next.capacityContinuation, ordinaryClaimToken: next.ordinaryWake?.claimToken, routing,
     });
   }
 
@@ -2820,6 +2539,7 @@ export class BridgeEngine {
           }
         }
       }
+      body.onProviderExecutionSettled?.();
       if (this.hooks.onAfterExecute) {
         try {
           await this.hooks.onAfterExecute(prompt, stagedResult.text, hookContext(chatId, chatKey, body.message_thread_id));

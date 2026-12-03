@@ -3,7 +3,8 @@ import { once } from "node:events";
 import { describe, expect, it } from "vitest";
 import { readProcessStartTicks } from "../src/cliSupervisor.js";
 import { openDb } from "../src/db.js";
-import { OUTWARD_ACP_SURFACE, recoverOutwardLanes } from "../src/acpServer/recovery.js";
+import { OUTWARD_ACP_SURFACE } from "../src/acpServer/recovery.js";
+import { currentBootId } from "../src/runOwnedProcesses.js";
 
 describe("outward ACP crash recovery", () => {
   it("retains an unexpired lease and later reconciles only after owner and provider are absent", async () => {
@@ -11,22 +12,22 @@ describe("outward ACP crash recovery", () => {
     await once(owner, "spawn");
     const ticks = readProcessStartTicks(owner.pid)!;
     expect(ticks).toBeTruthy();
-    const db = openDb(":memory:", { serviceId: `acp:outward/${owner.pid}/${ticks}`, runId: "lock-owner" });
+    const db = openDb(":memory:", { ownerProcess: `${currentBootId()}/${owner.pid}/${ticks}`, runId: "lock-owner" });
     try {
       const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:crashed" };
       db.insertRun("provider-run", identity, "codex");
       expect(db.acquireLock(identity.surfaceIdentity, identity.chatKey)).not.toBeNull();
       db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ?").run(new Date(0).toISOString());
-      await recoverOutwardLanes(db);
+      db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(db.hasChatLock(identity.chatKey)).toBe(true);
       expect(db.getRun("provider-run").status).toBe("running");
       owner.kill("SIGKILL");
       await once(owner, "exit");
       db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ?").run(new Date(Date.now() + 60_000).toISOString());
-      await recoverOutwardLanes(db);
+      db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(db.hasChatLock(identity.chatKey)).toBe(true);
       db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ?").run(new Date(0).toISOString());
-      await recoverOutwardLanes(db);
+      db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(db.hasChatLock(identity.chatKey)).toBe(false);
       expect(db.getRun("provider-run").status).toBe("failed");
     } finally {
@@ -42,7 +43,7 @@ describe("outward ACP crash recovery", () => {
       await once(owner, "spawn");
       const ticks = readProcessStartTicks(owner.pid)!;
       expect(ticks).toBeTruthy();
-      db = openDb(":memory:", { serviceId: `acp:outward/${owner.pid}/${ticks}`, runId: "dead-owner" });
+      db = openDb(":memory:", { ownerProcess: `${currentBootId()}/${owner.pid}/${ticks}`, runId: "dead-owner" });
       const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:queued-crash" };
       const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
       const admitted = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, {
@@ -58,13 +59,13 @@ describe("outward ACP crash recovery", () => {
       });
       db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ?").run(new Date(0).toISOString());
       // Expiry is not containment: the live owner still fences the receipts.
-      await recoverOutwardLanes(db);
+      db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(db.hasChatLock(identity.chatKey)).toBe(true);
       expect(db.getRun("interrupted-provider")?.status).toBe("running");
-      expect(db.getPendingRunLink(lane, admitted)).toBe("interrupted-provider");
+      expect(db.getPendingAdmission(lane, admitted)?.admittedRunId).toBe("interrupted-provider");
       owner.kill("SIGKILL");
       await once(owner, "exit");
-      await recoverOutwardLanes(db);
+      db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(db.hasChatLock(identity.chatKey)).toBe(false);
       expect(db.getRun("interrupted-provider")?.status).toBe("failed");
       // Recovery preserves the admitted link and the unrelated new input.
@@ -85,15 +86,16 @@ describe("outward ACP crash recovery", () => {
       await once(owner, "spawn");
       const ticks = readProcessStartTicks(owner.pid)!;
       expect(ticks).toBeTruthy();
-      db = openDb(":memory:", { serviceId: `acp:outward/${owner.pid}/${ticks}`, runId: "old-owner" });
+      db = openDb(":memory:", { ownerProcess: `${currentBootId()}/${owner.pid}/${ticks}`, runId: "old-owner" });
       const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:interrupted" };
       expect(db.acquireLock(identity.surfaceIdentity, identity.chatKey)).not.toBeNull();
       db.insertRun("interrupted-provider", identity, "codex");
       db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ?").run(new Date(0).toISOString());
-      expect(db.reconcileStaleExecutionLocks({ reason: "outward_acp_service_restart", containmentState: () => "proven", lockState: () => "stale" })).toHaveLength(1);
+      // An earlier release could delete the lock and die before settling the Run.
+      db.raw.prepare("DELETE FROM execution_locks").run();
       owner.kill("SIGKILL");
       await once(owner, "exit");
-      await recoverOutwardLanes(db);
+      db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(db.getRun("interrupted-provider").status).toBe("failed");
     } finally {
       if (owner.exitCode === null && owner.signalCode === null) { owner.kill("SIGKILL"); await once(owner, "exit"); }
@@ -102,12 +104,12 @@ describe("outward ACP crash recovery", () => {
   });
 
   it("keeps unknown legacy ownership fenced", async () => {
-    const db = openDb(":memory:", { serviceId: "acp:outward", runId: "legacy" });
+    const db = openDb(":memory:", { serviceId: "acp:outward", runId: "legacy", ownerProcess: "unknown-legacy-owner" });
     try {
       db.insertRun("old-provider", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:old" }, "codex");
       expect(db.acquireLock(OUTWARD_ACP_SURFACE, "acp:old")).not.toBeNull();
       db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ?").run(new Date(0).toISOString());
-      await recoverOutwardLanes(db);
+      db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(db.hasChatLock("acp:old")).toBe(true);
       expect(db.getRun("old-provider").status).toBe("running");
     } finally { db.close(); }

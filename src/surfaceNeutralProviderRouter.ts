@@ -6,7 +6,7 @@ import { RunRepository } from "./repositories/runRepository.js";
 import { hasAuthoritativeRunOutcome, RunOutcomeReconciliationError } from "./runOutcome.js";
 import { providerIdForBotName } from "./providers/registry.js";
 import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
-import { capacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
+import { providerCapacityOpportunity } from "./providers/capacityRetryTiming.js";
 import { toUserMessage } from "./cli.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 import { persistProviderSession } from "./providers/sessionRuntime.js";
@@ -26,6 +26,9 @@ export interface SurfaceNeutralProviderRouterOptions<P extends RouteableBotKind 
    * known runnable, e.g. unit tests.
    */
   isProviderAvailable?: (provider: P) => boolean;
+  /** Authorised Codex usage telemetry, consulted only when the rejection itself
+   * carries no reset time. Every surface supplies the same production reader. */
+  fetchCodexCapacityResetAt?: () => Promise<string | null>;
 }
 
 export interface SurfaceNeutralProviderRouter<P extends RouteableBotKind = BotKind> extends Pick<BridgeEngine, "executeSurfaceNeutralTurn"> {
@@ -222,7 +225,9 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             for (const event of attemptEvents) input.collect(event);
             throw unresolved();
           }
-          if (!possiblyExecuted && decision.capacityExhausted) await input.onProviderCapacity?.(capacityRetryOpportunity(failure), provider);
+          if (!possiblyExecuted && decision.capacityExhausted) {
+            input.onProviderCapacity?.(await providerCapacityOpportunity(provider, failure, options.fetchCodexCapacityResetAt));
+          }
           if (possiblyExecuted) reconciliation.used = true;
           if (next) {
             await input.beforeProviderRecovery?.();

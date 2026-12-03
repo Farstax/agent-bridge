@@ -1,0 +1,190 @@
+/**
+ * Core owns what happens to an accepted queue row, for every surface.
+ *
+ * Two durable marks decide it: `admitted_run_id` (a Run was created for the row)
+ * and `steered_run_id` (the row was submitted into a running provider turn).
+ * A marked row is never executed again; only its disposition is recorded.
+ * Transports supply a projection (receipt, history) that commits with it.
+ */
+import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
+import type { BridgeDb, ExecutionLaneHandle } from "./db.js";
+import { areRunProcessesAbsent } from "./runOwnedProcesses.js";
+import { cancelPendingRunContinuation, listRunContinuations, ordinaryContinuationAdmission, ordinarySuccessorDisposition, RUN_CONTINUATION_PREFIX, settleRunContinuation, type RunContinuation } from "./runContinuation.js";
+import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
+
+export interface QueueDisposition {
+  /** `uncertain`: a provider may have consumed the input; it is never retried. */
+  status: "done" | "failed" | "cancelled" | "expired" | "uncertain";
+  runId?: string;
+  reason?: string;
+}
+
+/** Runs inside the settlement transaction; a throw rolls the disposition back. */
+export type QueueProjection = (correlationKey: string, disposition: QueueDisposition) => void;
+
+interface QueueRow { id: number; chatKey: string; scheduledOccurrenceKey: string | null }
+
+/** Settle the durable origin (receipt, routine occurrence or wake) behind one queue key. */
+export function settleQueueCorrelation(
+  db: BridgeDb, correlationKey: string, disposition: QueueDisposition, claimToken?: string,
+): QueueDisposition {
+  const { status, runId, reason } = disposition;
+  if (correlationKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
+    const receiptId = Number(correlationKey.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length));
+    if (!Number.isSafeInteger(receiptId)) return disposition;
+    if (runId) db.linkEventReceiptRun(receiptId, runId);
+    db.finishEventReceipt(receiptId, {
+      status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
+      ...(runId ? { result_reference: runId } : { error_class: reason ?? status }),
+    });
+  } else if (correlationKey.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
+    if (!runId || !linkScheduledOccurrenceRun(db, correlationKey, runId)) {
+      markScheduledOccurrenceFailed(db, correlationKey, reason ?? status);
+    }
+  } else if (correlationKey.startsWith(RUN_CONTINUATION_PREFIX)) {
+    const id = correlationKey.slice(RUN_CONTINUATION_PREFIX.length);
+    if (!runId) {
+      // Stop cancels a wake whoever claimed it; every other refusal needs the claim.
+      if (status === "cancelled") cancelPendingRunContinuation(db, id, reason ?? "cancelled");
+      else settleRunContinuation(db, id, status === "expired" ? "expired" : "failed", reason, Date.now(), claimToken);
+      return disposition;
+    }
+    const wake = listRunContinuations(db).find((item) => item.id === id);
+    const successor = wake?.successorRunId === runId ? ordinarySuccessorDisposition(db, wake) : null;
+    if (successor) settleRunContinuation(db, id, successor.outcome, successor.error, Date.now(), claimToken);
+    // A finished exchange without an objective outcome is not a completed wake.
+    if (successor?.outcome === "failed") return { ...disposition, status: "failed", reason: successor.error };
+  }
+  return disposition;
+}
+
+/** Retire a claimed row that Core or its transport refuses to execute. No Run exists for it. */
+export function refuseQueuedMessage(
+  db: BridgeDb, lane: ExecutionLaneHandle, row: QueueRow, disposition: QueueDisposition,
+  project?: QueueProjection, claimToken?: string, detail?: string,
+): boolean {
+  return db.runInImmediateTransaction(() => {
+    const admission = db.getPendingAdmission(lane, row.id);
+    if (!admission || admission.admittedRunId || admission.steeredRunId) return false;
+    if (!db.completePendingMsg(lane, row.id)) return false;
+    if (row.scheduledOccurrenceKey) {
+      // Origins keep the readable detail; receipts keep the stable reason code.
+      settleQueueCorrelation(db, row.scheduledOccurrenceKey, { ...disposition, reason: detail ?? disposition.reason }, claimToken);
+      project?.(row.scheduledOccurrenceKey, disposition);
+    }
+    return true;
+  });
+}
+
+/**
+ * Give every already admitted or steered claim its durable disposition before
+ * any new work is considered. `waiting` means that a Run still has a live
+ * process: the lane must not execute anything until that is resolved.
+ */
+export function retireAdmittedMessages<T extends QueueRow>(
+  db: BridgeDb, lane: ExecutionLaneHandle, rows: readonly T[], project?: QueueProjection,
+): { marked: boolean; waiting: boolean; retired: Array<{ row: T; disposition: QueueDisposition }> } {
+  const marked = rows.flatMap((row) => {
+    const admission = db.getPendingAdmission(lane, row.id);
+    return admission?.admittedRunId || admission?.steeredRunId ? [{ row, ...admission }] : [];
+  });
+  const retired: Array<{ row: T; disposition: QueueDisposition }> = [];
+  let waiting = false;
+  for (const { row, admittedRunId, steeredRunId } of marked) {
+    const ownRun = () => {
+      const run = admittedRunId ? db.getRun(admittedRunId) : null;
+      return run?.surface_identity === lane.surface && run.chat_id === lane.chatKey ? run : null;
+    };
+    // This lane is owned now, so a Run still marked running lost its settlement.
+    const abandoned = ownRun()?.status === "running";
+    if (abandoned && !areRunProcessesAbsent([admittedRunId!])) { waiting = true; continue; }
+    const disposition = db.runInImmediateTransaction(() => {
+      if (abandoned) db.settleInterruptedRun(lane, admittedRunId!);
+      const run = ownRun();
+      const key = row.scheduledOccurrenceKey;
+      const token = key?.startsWith(RUN_CONTINUATION_PREFIX) ? queuedWake(db, lane.surface, row)?.claimToken : undefined;
+      let result: QueueDisposition = steeredRunId
+        ? { status: "uncertain", reason: "steering_interrupted", runId: steeredRunId }
+        : run ? { status: run.status, runId: admittedRunId!, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}) }
+        : { status: "failed", reason: db.getRun(admittedRunId!) ? "run_authority_lost" : "interrupted" };
+      if (!db.completePendingMsg(lane, row.id)) return null;
+      if (key) {
+        // The steered-into Run belongs to another request; it is not this origin's successor.
+        const origin = settleQueueCorrelation(db, key, steeredRunId ? { ...result, runId: undefined } : result, token);
+        result = { ...result, status: origin.status };
+        project?.(key, result);
+      }
+      return result;
+    });
+    if (disposition) retired.push({ row, disposition });
+  }
+  return { marked: marked.length > 0, waiting, retired };
+}
+
+function queuedWake(db: BridgeDb, surface: string, row: QueueRow): RunContinuation | undefined {
+  const id = row.scheduledOccurrenceKey!.slice(RUN_CONTINUATION_PREFIX.length);
+  return listRunContinuations(db, surface).find((item) => item.id === id && item.queuedClaim?.messageId === row.id &&
+    item.queuedClaim.token === item.claimToken);
+}
+
+/** Core's authority check for a queued ordinary wake. A refused wake is settled
+ * and its row retired here, whichever surface accepted it. */
+export function authoriseQueuedWake(
+  db: BridgeDb, lane: ExecutionLaneHandle, row: QueueRow, project?: QueueProjection,
+): { kind: "none" } | { kind: "authorised"; wake: RunContinuation; claimToken: string } | { kind: "refused" } {
+  if (!row.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX)) return { kind: "none" };
+  const wake = queuedWake(db, lane.surface, row);
+  const admitted = wake && ordinaryContinuationAdmission(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey },
+    wake.id, wake.claimToken, row.id);
+  if (admitted) return { kind: "authorised", wake: admitted, claimToken: admitted.claimToken! };
+  const expired = wake?.state === "claimed" && Date.parse(wake.expiresAt) <= Date.now();
+  refuseQueuedMessage(db, lane, row, expired
+    ? { status: "expired", reason: "continuation_expired" }
+    : { status: "failed", reason: "ordinary_continuation_authority_lost" }, project, wake?.claimToken);
+  return { kind: "refused" };
+}
+
+/** `uncertain` covers a lost, failed or protocol-violating acknowledgement. */
+export type SteerVerdict = "injected" | "not_injected" | "uncertain";
+
+/**
+ * Submit claimed rows into the lane's running provider turn. The mark commits
+ * before the provider boundary, so no crash, lease loss or transport failure
+ * can turn the same instruction into a second execution. Only the provider's
+ * explicit `promptRequired` proves non-injection and returns the rows to the queue.
+ */
+export async function steerClaimedMessages(db: BridgeDb, input: {
+  lane: ExecutionLaneHandle;
+  rows: readonly { id: number; prompt: string; scheduledOccurrenceKey: string | null }[];
+  steer: (prompt: string) => Promise<{ outcome: string }>;
+  mayBegin?: () => boolean;
+  /** History and receipts. `owned` is false once Stop or recovery took the rows. */
+  project: (verdict: SteerVerdict, owned: boolean) => void;
+}): Promise<{ verdict: SteerVerdict; owned: boolean; detachedTurn: boolean }> {
+  const { lane, rows } = input;
+  const ids = rows.map((row) => row.id);
+  const begun = db.runInImmediateTransaction(() => input.mayBegin?.() !== false && db.markPendingSteered(lane, ids));
+  if (!begun) {
+    for (const id of ids) db.releasePendingClaim(lane, id);
+    return { verdict: "not_injected", owned: false, detachedTurn: false };
+  }
+  let outcome: string | null = null;
+  try { outcome = (await input.steer(rows.map((row) => row.prompt).join("\n\n"))).outcome; }
+  catch (error) { console.warn(`[steering] acknowledgement lost surface=${lane.surface} chatKey=${lane.chatKey}`, error); }
+  const verdict: SteerVerdict = outcome === "injected" ? "injected" : outcome === "promptRequired" ? "not_injected" : "uncertain";
+  const owned = db.runInImmediateTransaction(() => {
+    const stillOwned = ids.every((id) => db.ownsPendingClaim(lane, id));
+    input.project(verdict, stillOwned);
+    if (verdict === "not_injected") db.clearPendingSteered(lane, ids);
+    else if (stillOwned) {
+      for (const { id, scheduledOccurrenceKey: key } of rows) {
+        if (key) settleQueueCorrelation(db, key, verdict === "injected"
+          ? { status: "done", runId: db.getPendingAdmission(lane, id)!.steeredRunId! }
+          : { status: "uncertain", reason: "steering_unconfirmed" });
+      }
+      db.retireSteeredMsgs(lane, ids);
+    }
+    return stillOwned;
+  });
+  return { verdict, owned, detachedTurn: outcome === "startedNewTurn" };
+}

@@ -54,6 +54,7 @@ function assertExecutionScope(surface: string, chatKey: string): void {
 export interface DiscardedPendingMessage {
   id: number;
   state: "queued" | "claimed";
+  steeredRunId: string | null;
   attachments: string[];
   scheduledOccurrenceKey: string | null;
 }
@@ -66,6 +67,8 @@ export interface OpenDbOptions {
   lockLeaseMs?: number;
   /** Test-only clock injection for deterministic lease expiry. */
   clock?: () => number;
+  /** Test fixtures may record another process as the lane owner. */
+  ownerProcess?: string;
   /** Appliance installation identity expected by production startup. */
   installationId?: string;
   /** Fail closed when the database has no fresh-install provenance. */
@@ -126,6 +129,7 @@ function finishOpen(raw: Database.Database, options: OpenDbOptions): BridgeDb {
     runId: options.runId ?? randomUUID(),
     leaseMs,
     clock: options.clock,
+    ownerProcess: options.ownerProcess,
   });
 }
 
@@ -257,7 +261,7 @@ export class BridgeDb {
   private readonly conversations: ConversationRepository;
 
   constructor(raw: Database.Database, lockOptions: {
-    serviceId: string; runId: string; leaseMs: number; clock?: () => number;
+    serviceId: string; runId: string; leaseMs: number; clock?: () => number; ownerProcess?: string;
   } = { serviceId: "diagnostic", runId: randomUUID(), leaseMs: 90_000 }) {
     this.raw = raw;
     this.sessions = new SessionRepository(raw);
@@ -346,9 +350,7 @@ export class BridgeDb {
     assertExecutionScope(surface, chatKey);
     const lock = this.locks.expiredLock(surface, chatKey);
     if (!lock) return [];
-    // A Run admitted after this lease lapsed cannot belong to the lapsed owner.
-    const abandoned = () => this.runs.listRunningRuns(surface)
-      .filter((run) => run.chat_id === chatKey && run.started_at <= lock.lease_expires_at);
+    const abandoned = () => this.runs.listRunningRuns(surface).filter((run) => run.chat_id === chatKey);
     const runs = abandoned();
     if (runs.length && !(isOwnerProcessAbsent(lock.acquisition_id)
       && areRunProcessesAbsent(runs.map((run) => run.run_id)))) return [];
@@ -893,7 +895,7 @@ export class BridgeDb {
   discardPendingMsgs(surface: string, chatKey: string): DiscardedPendingMessage[] {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
-      const rows = (this.raw.prepare(`SELECT id, state, attachments_json AS attachmentsJson, scheduled_occurrence_key AS scheduledOccurrenceKey
+      const rows = (this.raw.prepare(`SELECT id, state, steered_run_id AS steeredRunId, attachments_json AS attachmentsJson, scheduled_occurrence_key AS scheduledOccurrenceKey
         FROM pending_messages WHERE surface = ? AND chat_key = ? ORDER BY id ASC`).all(surface, chatKey) as any[])
         .map(({ attachmentsJson, ...row }) => ({ ...row, attachments: JSON.parse(attachmentsJson || "[]") }));
       this.raw.prepare(`DELETE FROM pending_messages WHERE surface = ? AND chat_key = ?`).run(surface, chatKey);
@@ -928,13 +930,50 @@ export class BridgeDb {
     }
   }
 
-  getPendingRunLink(handle: ExecutionLaneHandle, id: number): string | null {
-    const row = this.raw.prepare(`
-      SELECT admitted_run_id AS runId FROM pending_messages
+  /** Durable admission evidence of a row this handle has claimed; null without the claim. */
+  getPendingAdmission(handle: ExecutionLaneHandle, id: number): { admittedRunId: string | null; steeredRunId: string | null } | null {
+    return (this.raw.prepare(`
+      SELECT admitted_run_id AS admittedRunId, steered_run_id AS steeredRunId FROM pending_messages
       WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
         AND claim_run_id = ? AND claim_acquisition_id = ?
-    `).get(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId) as { runId: string | null } | undefined;
-    return row?.runId ?? null;
+    `).get(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId) as { admittedRunId: string | null; steeredRunId: string | null } | undefined) ?? null;
+  }
+
+  /** Record that claimed rows are about to cross into the lane's running provider
+   * turn. False when the lane, a claim or the running Run is no longer there. */
+  markPendingSteered(handle: ExecutionLaneHandle, ids: readonly number[]): boolean {
+    if (!this.raw.inTransaction || !this.ownsLock(handle)) return false;
+    const runs = this.runs.listRunningRuns(handle.surface).filter((run) => run.chat_id === handle.chatKey);
+    if (runs.length !== 1 || ids.some((id) => {
+      const admission = this.getPendingAdmission(handle, id);
+      return !admission || admission.admittedRunId || admission.steeredRunId;
+    })) return false;
+    const mark = this.raw.prepare("UPDATE pending_messages SET steered_run_id = ? WHERE id = ?");
+    for (const id of ids) mark.run(runs[0].run_id, id);
+    return true;
+  }
+
+  /** Only the provider's explicit proof of non-injection may clear the mark. */
+  clearPendingSteered(handle: ExecutionLaneHandle, ids: readonly number[]): void {
+    const clear = this.raw.prepare("UPDATE pending_messages SET steered_run_id = NULL WHERE id = ? AND surface = ? AND chat_key = ?");
+    for (const id of ids) {
+      clear.run(id, handle.surface, handle.chatKey);
+      this.releasePendingClaim(handle, id);
+    }
+  }
+
+  /** Steering is irreversible: the claim generation suffices even if the lease lapsed. */
+  retireSteeredMsgs(handle: ExecutionLaneHandle, ids: readonly number[]): void {
+    const remove = this.raw.prepare(`DELETE FROM pending_messages
+      WHERE id = ? AND surface = ? AND chat_key = ? AND steered_run_id IS NOT NULL AND claim_acquisition_id = ?`);
+    for (const id of ids) remove.run(id, handle.surface, handle.chatKey, handle.acquisitionId);
+  }
+
+  /** The lane's current owner settles a Run whose previous owner never did. */
+  settleInterruptedRun(handle: ExecutionLaneHandle, runId: string): void {
+    if (!this.raw.inTransaction || !this.ownsLock(handle)) throw new ExecutionLockLostError();
+    const run = this.getRun(runId);
+    if (run?.status === "running" && run.surface_identity === handle.surface && run.chat_id === handle.chatKey) this._settleInterruptedRun(run);
   }
 
   hasPendingMsgForRun(runId: string): boolean {
@@ -1115,55 +1154,27 @@ export class BridgeDb {
     });
   }
 
-  /**
-   * An ACP steering acknowledgement is irreversible. Retire the injected
-   * pending rows and retain their original accepted text/time in ONE SQLite
-   * transaction, even if the execution lock expired while the RPC was in
-   * flight. Deletion is the idempotency key: a retired row cannot be recorded
-   * or delivered a second time by another recovery pass.
-   *
-   * Returns false when the original claim/lease no longer belongs to caller;
-   * the agent must stop steering, but the injected rows are still retired.
-   */
-  retainInjectedPendingMsgs(
+  /** A confirmed injection is part of the conversation from its accepted time,
+   * whoever owns the queue row by now. */
+  recordInjectedTurns(
     handle: ExecutionLaneHandle,
     injected: readonly { id: number; prompt: string; createdAt: string }[],
     cli: string,
     provenance: ConversationTurnProvenance,
     originalPrompt?: string,
-  ): { continuedOwnership: boolean; originalRecorded: boolean } {
-    if (injected.length === 0) return { continuedOwnership: this.locks.owns(handle), originalRecorded: false };
-    const { surface, chatKey } = handle;
-    assertExecutionScope(surface, chatKey);
-    return this.runInImmediateTransaction(() => {
-      const persisted = injected.map(({ id }) => this.raw.prepare(`
-        SELECT id, created_at AS createdAt, state, claim_run_id AS claimRunId,
-          claim_acquisition_id AS claimAcquisitionId
-        FROM pending_messages WHERE id = ? AND surface = ? AND chat_key = ?
-      `).get(id, surface, chatKey) as {
-        id: number; createdAt: string; state: string;
-        claimRunId: string | null; claimAcquisitionId: string | null;
-      } | undefined);
-      const continuedOwnership = this.locks.owns(handle) && persisted.every((row) =>
-        row?.state === "claimed" && row.claimRunId === handle.runId
-          && row.claimAcquisitionId === handle.acquisitionId);
-      if (originalPrompt !== undefined) {
-        this.addConvTurn(chatKey, "user", originalPrompt, cli, provenance);
+  ): boolean {
+    this.runInTransaction(() => {
+      if (originalPrompt !== undefined) this.addConvTurn(handle.chatKey, "user", originalPrompt, cli, provenance);
+      const accepted = this.raw.prepare("SELECT created_at AS createdAt FROM pending_messages WHERE id = ?");
+      for (const item of injected) {
+        const row = accepted.get(item.id) as { createdAt: string } | undefined;
+        this.addConvTurn(handle.chatKey, "user", item.prompt, cli, provenance, row?.createdAt ?? item.createdAt);
       }
-      for (const [index, item] of injected.entries()) {
-        // /stop can retire a pending row while the ACP injection acknowledgement
-        // is in flight. The captured queue submission remains authoritative
-        // evidence that this user instruction was sent exactly once.
-        this.raw.prepare(
-          "DELETE FROM pending_messages WHERE id = ? AND surface = ? AND chat_key = ?",
-        ).run(item.id, surface, chatKey);
-        this.addConvTurn(chatKey, "user", item.prompt, cli, provenance, persisted[index]?.createdAt ?? item.createdAt);
-      }
-      return { continuedOwnership, originalRecorded: originalPrompt !== undefined };
     });
+    return originalPrompt !== undefined;
   }
 
-  completePendingMsgs(handle: ExecutionLaneHandle, ids: number[]): boolean {
+  completePendingMsgs(handle: ExecutionLaneHandle, ids: readonly number[]): boolean {
     if (ids.length === 0) return true;
     const { surface, chatKey } = handle;
     assertExecutionScope(surface, chatKey);

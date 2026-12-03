@@ -36,7 +36,6 @@ export class RunContinuationLimitError extends Error {
 
 export type RunContinuationState = "pending" | "claimed" | "completed" | "failed" | "expired" | "cancelled";
 
-export type ContinuationDispatchOutcome = "committed" | "queued" | "failed" | "fenced" | "deferred" | void | boolean;
 
 export interface RolloutProvenance {
   reconciledAt: string;
@@ -1053,6 +1052,9 @@ export function linkCapacityContinuationRun(db: BridgeDb, id: string, claimToken
   });
 }
 
+/** The wake's surface identity, workspace or retained input no longer matches its authority. */
+export class ContinuationAuthorityError extends Error {}
+
 /** Reconcile only ordinary handoffs. Capacity waits retain their original receipt. */
 /** One durable successor-disposition rule, for live settlement and restart.
  * ACP requires an objective outcome as well as the technical Run completion. */
@@ -1208,7 +1210,7 @@ export function requeueContinuationAfterCapacity(
 export async function scanRunContinuations(
   db: BridgeDb,
   surfaceIdentity: string,
-  dispatch: (continuation: RunContinuation) => Promise<ContinuationDispatchOutcome>,
+  dispatch: (continuation: RunContinuation) => Promise<unknown>,
   nowMs = Date.now(),
   options?: ClaimRunContinuationOptions & { onCapacityExpired?: (continuation: RunContinuation) => Promise<void> | void },
 ): Promise<void> {
@@ -1294,45 +1296,42 @@ export async function scanRunContinuations(
     }
     const claimed = claimDueRunContinuation(db, candidate.id, nowMs, options);
     if (!claimed) continue;
-    try {
-      const outcome = await dispatch(claimed);
-      if (claimed.capacityWait) {
-        const current = listRunContinuations(db, surfaceIdentity).find((item) => item.id === claimed.id);
-        if (!current || current.state !== "claimed" || current.claimToken !== claimed.claimToken) continue;
-        // A live capacity retry already rotated the exact claim under the
-        // lane fence. A bare callback result cannot clear a successor link.
-        const failure = capacitySuccessorFailure(db, current);
-        if (failure) {
-          settleRunContinuation(db, current.id, failure, `successor Run ${failure}`, nowMs, claimed.claimToken);
-          continue;
-        }
-        if (!capacityCompletionProven(db, current) || outcome === false || outcome === "queued") {
-          requeueClaimedCapacityWait(db, claimed.id, nowMs, claimed.claimToken);
-          continue;
-        }
-      }
-      if (outcome === "failed" || outcome === "fenced") {
-        throw new Error(`continuation dispatch did not settle: ${outcome}`);
-      }
-      if (outcome === "queued") {
-        continue;
-      }
-      settleRunContinuation(db, claimed.id, "completed", undefined, nowMs, claimed.claimToken);
-    } catch (error) {
-      if (claimed.outward || claimed.outwardSessionId) {
-        // Never retry a thrown/ambiguous provider outcome just because the
-        // continuation callback failed. Preserve the task for inspection.
-        settleRunContinuation(db, claimed.id, "failed", error instanceof Error ? error.message : "outward ACP resume failed", nowMs, claimed.claimToken);
-        continue;
-      }
-      if (claimed.capacityWait) {
-        requeueClaimedCapacityWait(db, claimed.id, nowMs, claimed.claimToken);
-        continue;
-      }
-      settleRunContinuation(db, claimed.id, "failed", error instanceof Error ? error.message : String(error), nowMs, claimed.claimToken);
-      throw error;
+    let failure: unknown;
+    try { await dispatch(claimed); }
+    catch (error) {
+      failure = error;
+      console.error(`[run-continuation] dispatch failed id=${claimed.id}`, error);
     }
+    settleDispatchedContinuation(db, claimed, failure, nowMs);
   }
+}
+
+/**
+ * A dispatcher's return value or exception is never evidence. The exact durable
+ * successor decides; without one, no provider boundary was crossed.
+ */
+function settleDispatchedContinuation(db: BridgeDb, claimed: RunContinuation, failure: unknown, nowMs: number): void {
+  const current = parse(db.getSetting(key(claimed.id)) ?? "");
+  // Core settled it with its Run, or rotated the claim after a capacity refusal.
+  if (!current || current.state !== "claimed" || current.claimToken !== claimed.claimToken) return;
+  const settle = (outcome: "completed" | "failed" | "cancelled" | "expired", error?: string) =>
+    settleRunContinuation(db, current.id, outcome, error, nowMs, claimed.claimToken);
+  const detail = failure instanceof Error ? failure.message : undefined;
+  if (current.capacityWait) {
+    const ended = capacitySuccessorFailure(db, current);
+    if (ended) settle(ended, `successor Run ${ended}`);
+    else if (capacityCompletionProven(db, current)) settle("completed");
+    // Still running, or its evidence is incomplete: reconciliation decides later.
+    else if (current.successorRunId) return;
+    else if (failure instanceof ContinuationAuthorityError) settle("failed", detail);
+    else requeueClaimedCapacityWait(db, current.id, nowMs, claimed.claimToken);
+    return;
+  }
+  const disposition = ordinarySuccessorDisposition(db, current);
+  if (disposition) settle(disposition.outcome, disposition.error);
+  else if (current.successorRunId || db.hasPendingMessageForCorrelationKey(current.surfaceIdentity, key(current.id))) return;
+  else if (Date.parse(current.expiresAt) <= Date.now()) settle("expired");
+  else settle("failed", detail ?? "continuation was not admitted");
 }
 
 export class RunContinuationRunner {
@@ -1342,7 +1341,7 @@ export class RunContinuationRunner {
   constructor(
     private readonly db: BridgeDb,
     private readonly surfaceIdentity: string,
-    private readonly dispatch: (continuation: RunContinuation) => Promise<ContinuationDispatchOutcome>,
+    private readonly dispatch: (continuation: RunContinuation) => Promise<unknown>,
     private readonly scanMs = DEFAULT_SCAN_MS,
     private readonly options?: ClaimRunContinuationOptions & { onCapacityExpired?: (continuation: RunContinuation) => Promise<void> | void },
   ) {}

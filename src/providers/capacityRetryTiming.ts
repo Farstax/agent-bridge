@@ -32,12 +32,18 @@ export function providerCapacityRetrySeconds(opportunity?: CapacityRetryOpportun
   return opportunity?.retryAfterSeconds ?? BOUNDED_UNKNOWN_RETRY_SECONDS;
 }
 
-/** Validate the actual provider quota evidence once, for either transport. */
-export function capacityRetryOpportunity(error: unknown, nowMs = Date.now()): CapacityRetryOpportunity {
+/** The one quota-reset evidence selection: the rejection's own reset time, then
+ * authorised Codex usage telemetry, otherwise explicitly unknown timing. */
+export async function providerCapacityOpportunity(
+  provider: string, error: unknown, fetchCodexResetAt?: () => Promise<string | null>, nowMs = Date.now(),
+): Promise<CapacityRetryOpportunity> {
   const providerError = error instanceof Error && error.name === "RunOutcomeReconciliationError" && error.cause instanceof Error
     ? error.cause : error;
-  const retryAfterSeconds = capacityRetryAfterSeconds(providerError, nowMs);
-  return retryAfterSeconds === null ? { hasUnknownCapacityTiming: true } : { retryAfterSeconds };
+  let seconds = capacityRetryAfterSeconds(providerError, nowMs);
+  if (seconds === null && provider === "codex" && fetchCodexResetAt) {
+    seconds = capacityRetryAfterSeconds({ data: { capacityResetsAt: await fetchCodexResetAt().catch(() => null) } }, nowMs);
+  }
+  return seconds === null ? { hasUnknownCapacityTiming: true } : { retryAfterSeconds: seconds };
 }
 
 /** A single durable provider-capacity policy; transport supplies its retained input. */

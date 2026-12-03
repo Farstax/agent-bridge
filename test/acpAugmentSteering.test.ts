@@ -75,11 +75,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     const rows = db.claimPendingMsgs(handle);
     expect(rows).toHaveLength(1);
     db.deletePendingMsg(rows[0].id); // /stop wins after the agent consumed steering
-    const retained = db.retainInjectedPendingMsgs(
-      handle, rows.map(({ id, prompt, createdAt }) => ({ id, prompt, createdAt })),
-      "claude", { surfaceIdentity: "telegram:interactive" }, "live original",
-    );
-    expect(retained.continuedOwnership).toBe(false);
+    db.recordInjectedTurns(handle, rows, "claude", { surfaceIdentity: "telegram:interactive" }, "live original");
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
     expect(db.getRecentConvTurns("100:7", 10, undefined, "telegram:interactive").map((turn) => [turn.role, turn.text]))
       .toEqual([["user", "live original"], ["user", "injected before stop"]]);
@@ -140,20 +136,13 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     const firstGate = signal();
     const steerCalls: string[] = [];
 
-    // Simulates losing execution-lease ownership between claiming this
-    // round's rows and completing them (e.g. a heartbeat failure): the
-    // round's own injection already happened at the provider, but Bridge
-    // can no longer safely trust this handle for a further round.
-    const retain = db.retainInjectedPendingMsgs.bind(db);
-    const completeSpy = vi.spyOn(db, "retainInjectedPendingMsgs").mockImplementationOnce((...args) => ({
-      ...retain(...args),
-      continuedOwnership: false,
-    }));
-
+    // Another generation takes this round's claim while the provider is
+    // acknowledging: the injection happened, but the handle is stale.
     const mockRunProviderInvocation = vi.fn()
       .mockImplementationOnce(async (_bot: string, _invocation: any, _cwd: string, opts: any) => {
         opts.onSteerReady?.(async (prompt: string) => {
           steerCalls.push(prompt);
+          db.raw.prepare("UPDATE pending_messages SET claim_acquisition_id = 'other-generation' WHERE prompt = 'second request'").run();
           return { outcome: "injected" };
         });
         firstStarted.release();
@@ -186,7 +175,6 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     // whatever else was queued against a handle that may no longer be
     // valid, or silently mask the lease loss).
     expect(steerCalls).toEqual(["second request"]);
-    expect(completeSpy).toHaveBeenCalledTimes(1);
 
     // The real invariant: the already-injected content must not merely be
     // left alone by THIS call — it must be durably unrecoverable, so an
@@ -268,7 +256,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     rmSync(dbPath, { force: true });
   }, 8_000);
 
-  it("falls back to cancel+restart, without losing or duplicating the message, when the steering RPC itself throws", async () => {
+  it("never resubmits the instruction or restarts the task when the steering acknowledgement is lost", async () => {
     const dbPath = join(tmpdir(), `acp-steer-error-${Date.now()}-${Math.random()}.sqlite`);
     const db = openDb(dbPath);
     const c = client();
@@ -286,7 +274,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
         await firstGate.promise;
         return { text: "first final", sessionId: "first-session" };
       })
-      .mockResolvedValueOnce({ text: "second final", sessionId: "second-session" });
+      .mockResolvedValue({ text: "second final", sessionId: "second-session" });
 
     const engine = new BridgeEngine(
       options(),
@@ -303,11 +291,14 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     await Promise.all([first, second]);
 
     expect(steerCalls).toEqual(["second request"]);
-    expect(mockRunProviderInvocation).toHaveBeenCalledTimes(2);
+    // The provider may have consumed it before the transport failed: the live
+    // task continues and the uncertain instruction is reported, not replayed.
+    expect(mockRunProviderInvocation).toHaveBeenCalledTimes(1);
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
     expect((engine as any).laneCoordinator.augmentedTaskCount()).toBe(0);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
-    expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "second final")).toBe(true);
+    expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "first final")).toBe(true);
+    expect(c.sendMessage.mock.calls.filter((call: any[]) => String(call[0]?.text).includes("could not confirm"))).toHaveLength(1);
 
     db.close();
     rmSync(dbPath, { force: true });

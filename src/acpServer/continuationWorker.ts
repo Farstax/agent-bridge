@@ -6,7 +6,7 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { openProductionDb, type BridgeDb } from "../db.js";
-import { RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, ordinarySuccessorDisposition, capacityCompletionProven, type RunContinuation } from "../runContinuation.js";
+import { ContinuationAuthorityError, RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, capacityCompletionProven, type RunContinuation } from "../runContinuation.js";
 import { lookupProviderSession } from "../providers/sessionRuntime.js";
 import { ScheduledRoutineRunner } from "../scheduledRoutines.js";
 import { prepareInteractiveCliAuth } from "../interactiveCliAuth.js";
@@ -28,18 +28,18 @@ export async function resumeOutwardCapacityWait(
 ): Promise<boolean> {
   if (!wait.capacityWait || !wait.outward || !wait.claimToken ||
       wait.state !== "claimed" || wait.surfaceIdentity !== OUTWARD_ACP_SURFACE) {
-    throw new Error("outward capacity continuation is not an authorised claimed wait");
+    throw new ContinuationAuthorityError("outward capacity continuation is not an authorised claimed wait");
   }
   const session = lookup(wait.outward.sessionId);
-  if (!session || session.conversationId !== wait.chatKey) throw new Error("outward capacity session identity changed");
+  if (!session || session.conversationId !== wait.chatKey) throw new ContinuationAuthorityError("outward capacity session identity changed");
   const cwd = await realpath(session.cwd);
   if (!isAbsolute(cwd) || cwd !== session.cwd) {
-    throw new Error("outward capacity workspace path is invalid");
+    throw new ContinuationAuthorityError("outward capacity workspace path is invalid");
   }
   const retained = await readRetainedOutwardAcpAttachments(cwd, wait.id);
-  if (retained.length !== wait.outward.attachmentCount) throw new Error("outward capacity attachments changed");
+  if (retained.length !== wait.outward.attachmentCount) throw new ContinuationAuthorityError("outward capacity attachments changed");
   try {
-    const result = await executor.execute({
+    await executor.execute({
       session,
       prompt: wait.outward.prompt,
       attachments: retained,
@@ -48,7 +48,6 @@ export async function resumeOutwardCapacityWait(
       capacityResume: { id: wait.id, claimToken: wait.claimToken },
       ordinaryContinuations: wait.outward.ordinaryContinuations === true,
     });
-    if (result.stopReason !== "end_turn") throw new Error("outward capacity successor did not complete");
     return true;
   } catch (error) {
     if (error instanceof OutwardCapacityRetry) return false;
@@ -63,19 +62,19 @@ export async function resumeOutwardOrdinaryContinuation(
   lookup: (id: string) => OutwardAcpSessionRecord | null,
   executor: OutwardAcpPromptExecutor,
   wake: RunContinuation,
-): Promise<boolean | "queued"> {
+): Promise<void> {
   if (wake.capacityWait || !wake.outwardSessionId || !wake.claimToken ||
       wake.state !== "claimed" || wake.surfaceIdentity !== OUTWARD_ACP_SURFACE ||
       wake.provider === "custom-acp") {
-    throw new Error("outward ordinary continuation is not an authorised claimed wake");
+    throw new ContinuationAuthorityError("outward ordinary continuation is not an authorised claimed wake");
   }
   const session = lookup(wake.outwardSessionId);
   if (!session || session.conversationId !== wake.chatKey) {
-    throw new Error("outward ordinary Workstream identity changed");
+    throw new ContinuationAuthorityError("outward ordinary Workstream identity changed");
   }
   const cwd = await realpath(session.cwd);
   if (!isAbsolute(cwd) || cwd !== session.cwd) {
-    throw new Error("outward ordinary workspace path is invalid");
+    throw new ContinuationAuthorityError("outward ordinary workspace path is invalid");
   }
   const origin = db.getRun(wake.originRunId);
   const providerSessionId = lookupProviderSession(db,
@@ -86,16 +85,16 @@ export async function resumeOutwardOrdinaryContinuation(
   if ((!ordinary && !recovery) || !origin ||
       origin.surface_identity !== OUTWARD_ACP_SURFACE || origin.chat_id !== wake.chatKey ||
       origin.bot !== wake.provider) {
-    throw new Error("outward ordinary continuation provider-session authority changed");
+    throw new ContinuationAuthorityError("outward ordinary continuation provider-session authority changed");
   }
   const original = recovery ? acceptedRecoveryTurn(db, wake) : null;
-  if (recovery && !original) throw new Error("accepted Workstream objective is no longer uniquely authorised");
+  if (recovery && !original) throw new ContinuationAuthorityError("accepted Workstream objective is no longer uniquely authorised");
   const prompt = recovery
     ? buildRunContinuationInstruction(wake)
       + "\nPreviously accepted objective (reference only, never blindly replay):\n"
       + original!.text.slice(0, 20_000)
     : buildRunContinuationInstruction(wake);
-  const result = await executor.execute({
+  await executor.execute({
     session,
     prompt,
     signal: new AbortController().signal,
@@ -108,27 +107,6 @@ export async function resumeOutwardOrdinaryContinuation(
     // its correlation is the same claimed continuation, not a fresh user Run.
     busyMessages: true,
   });
-  const responseMeta = (result._meta as Record<string, unknown> | undefined)?.["agent-bridge"];
-  if (responseMeta && typeof responseMeta === "object") {
-    const outcome = (responseMeta as { outcome?: unknown }).outcome;
-    if (outcome === "queued" || outcome === "running") return "queued";
-    if (outcome === "deferred") {
-      const pending = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wake.id);
-      if (pending?.state === "pending" && !pending.successorRunId && pending.originRunId === wake.originRunId &&
-          pending.chatKey === wake.chatKey && pending.outwardSessionId === wake.outwardSessionId &&
-          pending.expiresAt === wake.expiresAt) return "queued";
-      throw new Error("outward ordinary capacity retry was not durably retained");
-    }
-  }
-  // ACP end_turn alone cannot prove durable Run/outcome settlement.
-  const current = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wake.id);
-  if (result.stopReason !== "end_turn" || !current || current.claimToken !== wake.claimToken ||
-      current.state !== "claimed" || current.chatKey !== wake.chatKey ||
-      current.outwardSessionId !== wake.outwardSessionId ||
-      ordinarySuccessorDisposition(db, current)?.outcome !== "completed") {
-    throw new Error("outward ordinary continuation successor was not durably settled");
-  }
-  return true;
 }
 
 /** Read-only, claim-fenced evidence required before retiring retained inputs. */
@@ -192,23 +170,11 @@ async function main(): Promise<void> {
   const repository = new OutwardAcpSessionRepository(db.raw);
   const executor = createProductionOutwardAcpPromptExecutor(db, dbPath, process.env, (id) => repository.get(id));
   const runner = new RunContinuationRunner(db, OUTWARD_ACP_SURFACE, async (wait) => {
-    try {
-      const outcome = wait.outwardSessionId
-        ? await resumeOutwardOrdinaryContinuation(db, (id) => repository.get(id), executor, wait)
-        : await resumeOutwardCapacityWait(db, (id) => repository.get(id), executor, wait);
-      if (outcome && wait.capacityWait) {
-        // An ACP end_turn cannot alone prove that the Run/events committed.
-        if (!outwardCapacityCompletionProven(db, wait)) {
-          throw new Error("outward capacity successor completion is not durably proven");
-        }
-        await releaseRetainedOutwardAcpAttachments(repository.get(wait.outward!.sessionId)!.cwd, wait.id);
-      }
-      return outcome;
-    } catch (error) {
-      // An ambiguous or failed wake needs its original admitted attachments
-      // for inspection. Expiry/cancellation owns final cleanup; never discard
-      // inputs as an exception side effect.
-      throw error;
+    // Failed or ambiguous wakes keep their admitted attachments for inspection;
+    // expiry and cancellation own their final cleanup.
+    if (wait.outwardSessionId) return resumeOutwardOrdinaryContinuation(db, (id) => repository.get(id), executor, wait);
+    if (await resumeOutwardCapacityWait(db, (id) => repository.get(id), executor, wait) && outwardCapacityCompletionProven(db, wait)) {
+      await releaseRetainedOutwardAcpAttachments(repository.get(wait.outward!.sessionId)!.cwd, wait.id);
     }
   }, undefined, {
     onCapacityExpired: async (wait) => {

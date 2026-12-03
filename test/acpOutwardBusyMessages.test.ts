@@ -261,7 +261,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     const key = `acp-request:${sid}:${requestId}`;
     // Model a deceased ACP stdio owner after initialization, so the same
     // already-connected client must perform recovery on its prompt path.
-    const owner = openDb(dbPath, { serviceId: "acp:outward/2147483647/0", databaseRole: "interactive" });
+    const owner = openDb(dbPath, { ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", databaseRole: "interactive" });
     try {
       const row = owner.raw.prepare("SELECT conversation_id AS id FROM outward_acp_sessions WHERE session_id = ?")
         .get(sid) as { id: string };
@@ -285,7 +285,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
       expect(owner.getSetting(`outward-queue-reservation:${key}`)).toBeNull();
       expect(owner.getPendingMessageIdByCorrelationKey("acp:outward", key)).toBeNull();
       const audits = owner.raw.prepare(
-        "SELECT status FROM reconciliation_audit WHERE kind = 'lock' AND reason = 'outward_acp_service_restart'",
+        "SELECT status FROM reconciliation_audit WHERE kind = 'lock' AND reason = 'interrupted_owner'",
       ).all() as Array<{ status: string }>;
       expect(audits.some((audit) => audit.status === "completed")).toBe(true);
     } finally {

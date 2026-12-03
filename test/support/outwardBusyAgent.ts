@@ -13,16 +13,15 @@ import { createOutwardAcpAgent } from "../../src/acpServer/app.js";
 import { listQueuedDisplay } from "../../src/acpServer/queuedDisplay.js";
 import { AcpCommands } from "../../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE, outwardCommandConfig } from "../../src/acpServer/execution.js";
-import { outwardServiceId, recoverOutwardLanes } from "../../src/acpServer/recovery.js";
 import { executionLaneCoordinator } from "../../src/executionLaneCoordinator.js";
 import { type as eventType } from "../../src/events/types.js";
-import { BridgeEngine, type PendingMessage, type QueuedMessageOutcome } from "../../src/engine.js";
+import { BridgeEngine, type PendingMessage, type ExecutionOutcome } from "../../src/engine.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../../src/platform.js";
 
 console.log = (...args: unknown[]) => console.error(...args);
 const [dbPath, workspaceRoot, controlDir] = process.argv.slice(2);
-const db = openDb(dbPath, { serviceId: outwardServiceId(), databaseRole: "interactive" });
-await recoverOutwardLanes(db);
+const db = openDb(dbPath, { serviceId: OUTWARD_ACP_SURFACE, databaseRole: "interactive" });
+db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
 const sessions = new OutwardAcpSessionRepository(db.raw);
 
 let executor!: BridgeOutwardAcpPromptExecutor;
@@ -34,7 +33,8 @@ const noDelivery: MessagingPlatform = {
 const queueCore = new BridgeEngine({
   kind: "codex", surfaceIdentity: OUTWARD_ACP_SURFACE, botConfig: { command: "", modelPreference: [] },
   allowedUserIds: new Set(), executionMode: "safe", pollIntervalMs: 1000,
-  hooks: { onQueuedMessage: (message: PendingMessage): Promise<QueuedMessageOutcome> => executor.executeQueuedMessage(sessions.get(message.chatId as string)!, message) },
+  hooks: { onQueuedMessage: (message: PendingMessage): Promise<ExecutionOutcome> => executor.executeQueuedMessage(sessions.get(message.chatId as string)!, message),
+    onQueueDisposition: (key, disposition) => executor.projectQueueDisposition(key, disposition) },
 }, db, noDelivery);
 
 executor = new BridgeOutwardAcpPromptExecutor({
