@@ -215,6 +215,8 @@ export interface SurfaceNeutralTurnInput {
   /** Presentation must retire an abandoned preview before the next attempt. */
   beforeProviderRecovery?: () => Promise<void>;
   suppressTransientRetry?: boolean;
+  /** One shared allowance for reconciliation of possibly executed work. */
+  reconciliation?: { used: boolean };
   /** Trusted, request-authorised Desk Workstream for ordinary outcomes/continuations. */
   ordinaryWorkstreamId?: string;
   /** Stable, workspace-owned Workstream ID for optional on-demand context sources. */
@@ -1357,6 +1359,7 @@ export class BridgeEngine {
                     message_thread_id: input.threadId,
                     onAnswerDelta: supportsProvisionalAnswers(provider) ? onAnswerDelta : undefined,
                     suppressTransientRetry: turn.suppressTransientRetry,
+                    reconciliation: turn.reconciliation,
                     executionCapacityClaim: input.executionCapacityClaim,
                     executionMode: input.executionMode,
                     verificationOnly: input.verificationOnly,
@@ -2335,7 +2338,7 @@ export class BridgeEngine {
       prompt,
       sessionId,
       chatId,
-      body,
+      { ...body, reconciliation: body.reconciliation ?? { used: false } },
       onProgress,
       attachments,
       eventContext,
@@ -2374,7 +2377,7 @@ export class BridgeEngine {
           contextWorkstreamId: input.contextWorkstreamId,
           executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true,
-          suppressTransientRetry: input.suppressTransientRetry },
+          suppressTransientRetry: input.suppressTransientRetry, reconciliation: input.reconciliation },
         () => {},
         input.attachments ?? [],
         input.eventContext,
@@ -2472,6 +2475,7 @@ export class BridgeEngine {
     modelFallback?: { model: string; from: string | null },
   ): Promise<StagedCliResult> {
     if (!laneHandle) throw new Error("execution lane handle is required");
+    const reconciliation: NonNullable<SurfaceNeutralTurnInput["reconciliation"]> = body.reconciliation;
     const threadId = body.message_thread_id;
     const publishArtifacts = (body as { publishArtifacts?: boolean }).publishArtifacts !== false;
     const executionKind = this._executionKind();
@@ -2659,9 +2663,10 @@ export class BridgeEngine {
       // a forgotten helper invocation. Never prompt a refusing provider a
       // second time simply to obtain a shell-command disposition.
       if (eligibleOutcome && stagedResult.stopReason !== "refusal" && !readRunOutcome(this.db, runId!)) {
-        if (missingOutcomeRetries() === 0 || !stagedResult.sessionId) {
+        if (reconciliation.used || missingOutcomeRetries() === 0 || !stagedResult.sessionId) {
           throw new MissingRunOutcomeError("The provider finished without reporting an objective outcome.");
         }
+        reconciliation.used = true;
         const reconcilePrompt = [
           "[Agent Bridge missing outcome reconciliation]",
           "The previous provider turn ended without a required objective disposition.",
@@ -2879,11 +2884,14 @@ export class BridgeEngine {
       } else if (canPublish) {
         await uploadOutputFiles(outDir, chatId, this.client, fileSendOptions, () => this._canPublish(laneHandle)).catch(() => {});
       }
-      const mayRetry = recovery.reason !== null && canPublish
+      const mayRetry = !reconciliation.used && recovery.reason !== null && canPublish
         && !(runId && hasAuthoritativeRunOutcome(this.db, runId, ordinaryWorkstreamId));
-      const recoveryPrompt = () => readProviderFailureEvidence(error)?.promptSubmitted === false
-        ? prompt
-        : prependProviderFallbackContinuation(`Sanitised original error: ${toUserMessage(error instanceof Error ? error : new Error(String(error))).slice(0, 1_000)}\n\n${prompt}`);
+      const recoveryPrompt = () => {
+        if (readProviderFailureEvidence(error)?.promptSubmitted === false) return prompt;
+        reconciliation.used = true;
+        body.suppressTransientRetry = true;
+        return prependProviderFallbackContinuation(`Sanitised original error: ${toUserMessage(error instanceof Error ? error : new Error(String(error))).slice(0, 1_000)}\n\n${prompt}`);
+      };
       if (mayRetry && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && sessionId && isInvalidProviderSessionError(error)) {
         console.warn(`[${this.kind}] session ID invalid, retrying with fresh session...`);
         const kind = this.kind;

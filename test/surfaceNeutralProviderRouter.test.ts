@@ -128,7 +128,7 @@ describe("surface-neutral provider attempt isolation", () => {
       engineForProvider: (provider) => ({
         executeSurfaceNeutralTurn: async () => {
           attempts.push(provider);
-          if (failures[provider]) throw attachProviderFailureEvidence(new Error(failures[provider]), { promptSubmitted: true });
+          if (failures[provider]) throw attachProviderFailureEvidence(new Error(failures[provider]), { promptSubmitted: false });
           return { text: "done", sessionId: "grok-session" };
         },
       }) as any,
@@ -292,7 +292,7 @@ describe("surface-neutral provider attempt isolation", () => {
 
 
 describe("two-stage provider recovery (#1281)", () => {
-  it("retains the first failure context across a bounded multi-provider recovery", async () => {
+  it("retains the first failure context across a bounded proven pre-submission recovery", async () => {
     const db = openDb(":memory:");
     let promptForThirdProvider = "";
     let failures = 0;
@@ -307,7 +307,7 @@ describe("two-stage provider recovery (#1281)", () => {
           }
           const error = new Error("AcpSystemError: failure-" + (++failures));
           error.name = "AcpSystemError";
-          throw attachProviderFailureEvidence(error, { promptSubmitted: true });
+          throw attachProviderFailureEvidence(error, { promptSubmitted: false });
         },
       }) as any,
     });
@@ -349,7 +349,7 @@ describe("two-stage provider recovery (#1281)", () => {
     } finally { db.close(); }
   });
 
-  it("falls back to an authorised provider only after failed same-provider recovery", async () => {
+  it("stops after one inspection-first attempt for a possibly executed objective", async () => {
     const db = openDb(":memory:");
     const toolsAlreadyPerformed = Array.from({ length: 9 }, (_, n) => `existing-tool-${n + 1}`);
     const attempts: Array<{ provider: BotKind; fresh: boolean | undefined; bound: boolean | undefined; prompt: string }> = [];
@@ -372,17 +372,14 @@ describe("two-stage provider recovery (#1281)", () => {
       }) as any,
     });
     try {
-      const result = await router.executeSurfaceNeutralTurn({
+      await expect(router.executeSurfaceNeutralTurn({
         ...turnInput(vi.fn()), requireBoundProviderSession: true, onProviderRecoveryDecision: transitions,
-      });
-      expect(result.sessionId).toBe("claude-native-session");
-      expect(attempts.map((item) => item.provider)).toEqual(["codex", "codex", "claude"]);
-      expect(attempts.map((item) => item.fresh)).toEqual([false, true, true]);
-      expect(attempts.map((item) => item.bound)).toEqual([true, false, false]);
-      expect(attempts[2].prompt).toContain("AcpSystemError");
-      expect(transitions).toHaveBeenCalledWith("provider_transport_failure", false, {
-        fromProvider: "codex", toProvider: "claude",
-      });
+      })).rejects.toThrow(/intent remains unresolved/i);
+      expect(attempts.map((item) => item.provider)).toEqual(["codex", "codex"]);
+      expect(attempts.map((item) => item.fresh)).toEqual([false, true]);
+      expect(attempts.map((item) => item.bound)).toEqual([true, false]);
+      expect(attempts[1].prompt).toContain("AcpSystemError");
+      expect(transitions).toHaveBeenCalledWith(null, false);
     } finally { db.close(); }
   });
 
@@ -473,7 +470,7 @@ describe("surface-neutral provider availability (#954)", () => {
         executeSurfaceNeutralTurn: vi.fn(async () => {
           calls.push(provider);
           onAttempt(provider);
-          if (failures[provider]) throw attachProviderFailureEvidence(failures[provider], { promptSubmitted: true });
+          if (failures[provider]) throw attachProviderFailureEvidence(failures[provider], { promptSubmitted: false });
           return { text: `${provider} answer`, sessionId: provider };
         }),
       }) as any,

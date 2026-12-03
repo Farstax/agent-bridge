@@ -359,14 +359,14 @@ describe("outward ACP durable capacity worker (#1114)", () => {
             chatKey: turn.chatKey, command: "fake", cwd: root, model: null,
           }));
           if (provider === "codex") {
-            if (attempts.length === 1) priorToolEffects = 9; // simulated prior tool activity
+            if (attempts.length === 1 && failureMode === "quota") priorToolEffects = 9; // simulated prior tool activity
             const error = failureMode === "quota"
               ? new Error("RequestError: Codex usage limit reached; try again after quota reset")
-              : new Error("AcpSystemError: resumed Codex session stopped after tool activity");
+              : new Error("AcpSystemError: Codex session setup failed before submission");
             error.name = failureMode === "quota" ? "RequestError" : "AcpSystemError";
-            throw attachProviderFailureEvidence(error, { promptSubmitted: true });
+            throw attachProviderFailureEvidence(error, { promptSubmitted: failureMode === "quota" });
           }
-          expect(priorToolEffects).toBe(9); // no earlier operation was replayed
+          expect(priorToolEffects).toBe(failureMode === "quota" ? 9 : 0); // no earlier operation was replayed
           expect(turn.prompt).toContain("Inspect previous tool actions");
           recordRunOutcome(db, {
             runId: turn.runId, ...identity, chatKey: identity.chatKey, provider,

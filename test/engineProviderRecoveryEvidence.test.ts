@@ -188,7 +188,7 @@ describe("evidence-based provider recovery through the interactive route owner",
     } finally { db.close(); }
   });
 
-  it("proves the authorised successor inspects seeded partial work, receives handoff context, and completes remaining work", async () => {
+  it("proves the sole authorised successor inspects seeded partial work and completes remaining work", async () => {
     const db = openDb(":memory:");
     const chatKey = "946";
     const fallbackRequests = new Map<string, ProviderFallbackReason>();
@@ -204,7 +204,7 @@ describe("evidence-based provider recovery through the interactive route owner",
         throw submitted("Internal error: provider unavailable after reconciliation", true);
       }
       partialWork.step1Executed = true;
-      throw submitted("Internal error: connection lost mid-task", true);
+      throw submitted("MODEL_CAPACITY_EXHAUSTED", true);
     });
 
     const claudeRun = vi.fn(async (_cmd: string, _args: string[], _cwd: string, _opts: any, acpRequest: any) => {
@@ -247,7 +247,7 @@ describe("evidence-based provider recovery through the interactive route owner",
       message: { message_id: 1, chat: { id: 946, type: "private" }, from: { id: 42, first_name: "T" }, text: "Execute two-step migration" },
     }, chatKey, deps);
 
-    expect(codexRun).toHaveBeenCalledTimes(2);
+    expect(codexRun).toHaveBeenCalledTimes(1);
     expect(claudeRun).toHaveBeenCalledTimes(1);
     expect(partialWork.step1Executed).toBe(true);
     expect(partialWork.step2Executed).toBe(true);
@@ -259,13 +259,13 @@ describe("evidence-based provider recovery through the interactive route owner",
     db.close();
   });
 
-  it("hands an evidenced post-submission failure to the authorised successor", async () => {
+  it("reports an unresolved post-submission failure after one recovery", async () => {
     const sourceRun = vi.fn(async () => { throw submitted("Internal error: connection lost mid-task", true); });
     const { db, targetRun, texts } = await runCodexThenClaude(sourceRun);
     try {
       expect(sourceRun).toHaveBeenCalledTimes(2);
-      expect(targetRun).toHaveBeenCalledTimes(1);
-      expect(texts).toContain("answer from fallback");
+      expect(targetRun).not.toHaveBeenCalled();
+      expect(texts.join("\n")).toMatch(/intent remains unresolved/i);
     } finally { db.close(); }
   });
 
@@ -291,7 +291,7 @@ describe("evidence-based provider recovery through the interactive route owner",
     } finally { db.close(); }
   });
 
-  it("keeps evidence monotonic across a fresh-session retry and hands off", async () => {
+  it("keeps evidence monotonic across a fresh-session retry and stops even if the inspection attempt failed before submission", async () => {
     let calls = 0;
     const sourceRun = vi.fn(async () => {
       calls += 1;
@@ -301,7 +301,7 @@ describe("evidence-based provider recovery through the interactive route owner",
     const { db, targetRun } = await runCodexThenClaude(sourceRun);
     try {
       expect(sourceRun).toHaveBeenCalledTimes(2);
-      expect(targetRun).toHaveBeenCalledTimes(1);
+      expect(targetRun).not.toHaveBeenCalled();
     } finally { db.close(); }
   });
 
@@ -393,7 +393,6 @@ describe("the surface-neutral route owner consumes the same verdict", () => {
       submitted("usage limit reached", true),
       submitted("Failed to authenticate", false),
       submitted("socket hang up", false),
-      submitted("socket hang up", true),
       attachProviderFailureEvidence(new CliTimeoutError("pre-prompt timeout", "hard"), { promptSubmitted: false }),
     ];
     for (const error of advancing) {

@@ -449,7 +449,7 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await executor.shutdown(); f.cleanup(); }
   });
 
-  it.each([false, true])("retains the same ordinary wake after submitted provider quota failure (queued=%s)", async (queued) => {
+  it.each([false, true])("retains the same ordinary wake after proven pre-submission provider quota failure (queued=%s)", async (queued) => {
     const f = fixture();
     const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
     const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
@@ -466,7 +466,7 @@ describe("outward ACP durable queue ownership", () => {
           expect(input.requireBoundProviderSession).toBe(true);
           if (calls === 1) throw attachProviderFailureEvidence(Object.assign(new Error("MODEL_CAPACITY_EXHAUSTED"), {
             data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },
-          }), { promptSubmitted: true });
+          }), { promptSubmitted: false });
           recordRunOutcome(f.db, { runId: input.runId, ...identity, provider: "codex", status: "complete", detail: "verified",
             lock: { serviceId: input.laneHandle.serviceId, runId: input.laneHandle.runId, acquisitionId: input.laneHandle.acquisitionId } });
           return { text: "verified", sessionId: "bound", stopReason: "end_turn" as const };
@@ -575,7 +575,7 @@ describe("outward ACP durable queue ownership", () => {
             seen.push(...(input.attachments ?? []).map((path) => readFileSync(path, "utf8")));
             input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
             if (attempts === 1) {
-              throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: true });
+              throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
             }
             expect(input.prompt).toContain("never blindly repeat side effects");
             // The fake provider consumes the staged CSV and a deterministic
