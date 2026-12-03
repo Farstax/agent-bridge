@@ -936,6 +936,54 @@ export class BridgeDb {
     `).get(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId));
   }
 
+  /** Bind claimed input to its admitted Run, in the same admission transaction. */
+  linkPendingMsgsToRun(handle: ExecutionLaneHandle, ids: readonly number[], runId: string): void {
+    if (!this.raw.inTransaction || !this.ownsLock(handle)) throw new Error("pending admission requires the lane transaction");
+    const run = this.getRun(runId);
+    if (!run || run.status !== "running" || run.surface_identity !== handle.surface || run.chat_id !== handle.chatKey) {
+      throw new Error("pending admission Run authority lost");
+    }
+    const link = this.raw.prepare(`
+      UPDATE pending_messages SET admitted_run_id = ?
+      WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
+        AND claim_run_id = ? AND claim_acquisition_id = ? AND admitted_run_id IS NULL
+    `);
+    for (const id of new Set(ids)) {
+      if (link.run(runId, id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId).changes !== 1) {
+        throw new Error("pending admission receipt authority lost");
+      }
+    }
+  }
+
+  getPendingRunLink(handle: ExecutionLaneHandle, id: number): string | null {
+    const row = this.raw.prepare(`
+      SELECT admitted_run_id AS runId FROM pending_messages
+      WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
+        AND claim_run_id = ? AND claim_acquisition_id = ?
+    `).get(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId) as { runId: string | null } | undefined;
+    return row?.runId ?? null;
+  }
+
+  /** Only an explicit, fenced successor disposition may release an admission.
+   * Generic queue recovery never clears this evidence. */
+  releasePendingRunLinks(handle: ExecutionLaneHandle, ids: readonly number[], runId: string): void {
+    if (!this.raw.inTransaction || !this.ownsLock(handle)) throw new Error("pending successor requires the lane transaction");
+    const run = this.getRun(runId);
+    if (!run || !["failed", "cancelled"].includes(run.status) || run.surface_identity !== handle.surface || run.chat_id !== handle.chatKey) {
+      throw new Error("pending successor Run authority lost");
+    }
+    const unlink = this.raw.prepare(`
+      UPDATE pending_messages SET admitted_run_id = NULL
+      WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
+        AND claim_run_id = ? AND claim_acquisition_id = ? AND admitted_run_id = ?
+    `);
+    for (const id of new Set(ids)) {
+      if (unlink.run(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId, runId).changes !== 1) {
+        throw new Error("pending successor receipt authority lost");
+      }
+    }
+  }
+
   deletePendingMsg(id: number): void {
     this.raw.prepare(`DELETE FROM pending_messages WHERE id = ?`).run(id);
   }

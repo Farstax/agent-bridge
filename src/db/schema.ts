@@ -19,6 +19,7 @@ import { applyConversationIdentityMigration } from "./conversationIdentityMigrat
 import { applyLegacySettingsSurfaceMigration } from "./legacySettingsSurfaceMigration.js";
 import { applySlackReceiptsMigration } from "./slackReceiptsMigration.js";
 import { applyTelegramReceiptsMigration } from "./telegramReceiptsMigration.js";
+import { applyPendingMessageRunCorrelationMigration } from "./pendingMessageRunCorrelationMigration.js";
 import { applyOutwardWorkstreamsMigration } from "./outwardWorkstreamsMigration.js";
 import { applyExecutionCapacityMigration } from "./executionCapacityMigration.js";
 import { applyExecutionCapacityNotificationMigration } from "./executionCapacityNotificationMigration.js";
@@ -27,7 +28,7 @@ import { applyRecoveryCopyIsolationMigration } from "./recoveryCopyIsolationMigr
 import { applyConversationDirectoriesMigration } from "./conversationDirectoriesMigration.js";
 
 /** The schema version reached after the complete registered migration plan. */
-export const CURRENT_SCHEMA_VERSION = 27;
+export const CURRENT_SCHEMA_VERSION = 28;
 
 export interface Migration {
   version: number;
@@ -46,7 +47,7 @@ const MIGRATION_GROWTH: Readonly<Record<number, "none" | "copy">> = {
   1: "copy", 2: "copy", 3: "copy", 4: "copy", 5: "copy", 6: "none",
   7: "copy", 8: "copy", 9: "copy", 10: "copy", 11: "copy", 12: "copy",
   13: "copy", 14: "copy", 15: "copy", 16: "copy", 17: "copy", 18: "copy",
-  19: "none", 20: "copy", 21: "none", 22: "none", 23: "none", 24: "none", 25: "none", 26: "none", 27: "copy",
+  19: "none", 20: "copy", 21: "none", 22: "none", 23: "none", 24: "none", 25: "none", 26: "none", 27: "copy", 28: "none",
 };
 
 export function migrationGrowthClass(currentVersion: number): "none" | "copy" {
@@ -245,4 +246,5 @@ const DEFAULT_MIGRATIONS: readonly Migration[] = [
   { version: 25, name: "add-outward-workstream-metadata", up: applyOutwardWorkstreamsMigration },
   { version: 26, name: "add-conversation-execution-directories", up: applyConversationDirectoriesMigration },
   { version: 27, name: "add-telegram-poll-receipts", up: applyTelegramReceiptsMigration },
+  { version: 28, name: "correlate-pending-messages-to-runs", up: applyPendingMessageRunCorrelationMigration },
 ];

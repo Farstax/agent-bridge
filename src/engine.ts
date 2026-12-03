@@ -960,7 +960,7 @@ export class BridgeEngine {
         // Admission and correlation either both commit or both roll back.
         this._runWithFence(laneHandle, () => this.db.runInImmediateTransaction(() => {
           if (claimedPendingIds.some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
-          admitRun();
+          admitRun([...activePendingIds, ...claimedPendingIds]);
           if (routineOccurrenceKeys.length) {
             this._linkScheduledOccurrences(routineOccurrenceKeys, runId);
             routineOccurrencesCorrelated = true;
@@ -1174,6 +1174,7 @@ export class BridgeEngine {
               claimedPendingIds.some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
           finalizeRun({ status: "failed", reason: toUserMessage(providerError) });
           if (this.db.getRun(runId)?.status !== "failed") throw new Error("capacity failure settlement unavailable");
+          this.db.releasePendingRunLinks(laneHandle!, [...activePendingIds, ...claimedPendingIds], runId);
           const resume = capacityContinuation ?? (ordinaryId && ordinaryClaimToken
             ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined);
           if (resume) {
@@ -1262,6 +1263,14 @@ export class BridgeEngine {
               Date.now(), ordinaryClaimToken,
             );
           }
+        }
+      }
+      if (admissionCommitted && !activeTaskCommitted && this.laneCoordinator.getCancellation(executionLane)?.mode === "augment" && this.db.ownsLock(laneHandle)) {
+        // A live user-authorised augmentation transfers the cancelled input;
+        // neither a restarted process nor a generic retry has this authority.
+        const ids = [...activePendingIds, ...claimedPendingIds].filter(id => this.db.ownsPendingClaim(laneHandle!, id));
+        if (ids.length && this.db.getRun(runId)?.status === "cancelled") {
+          this.db.runInImmediateTransaction(() => this.db.releasePendingRunLinks(laneHandle!, ids, runId));
         }
       }
       if (lockHeartbeat) clearInterval(lockHeartbeat);
@@ -1453,7 +1462,7 @@ export class BridgeEngine {
     runId: string;
     eventContext: CliOptions["eventContext"];
     collect: (e: BridgeEvent) => void;
-    admitRun: () => void;
+    admitRun: (ids: readonly number[]) => void;
     finalize: () => void;
     finalizeRun: (fallback?: { status: "failed" | "cancelled"; reason: string }, suppressCompletion?: boolean) => void;
     events: BridgeEvent[];
@@ -1482,7 +1491,7 @@ export class BridgeEngine {
     const finalize = () => store.finalize();
     const finalizeRun = (fallback?: { status: "failed" | "cancelled"; reason: string }, suppressCompletion = false) =>
       store.finalizeRun(runId, fallback, suppressCompletion);
-    const admitRun = () => store.admitRun(runId, chatKey, this._executionKind());
+    const admitRun = (ids: readonly number[]) => store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle, ids });
     return { runId, eventContext, collect, admitRun, finalize, finalizeRun, events };
   }
 
@@ -1838,6 +1847,51 @@ export class BridgeEngine {
         const one = this.db.claimNextPendingMsg(handle);
         return one ? [one] : [];
       })());
+      // A recovered claim is not execution authority for an admitted receipt.
+      // Reconcile terminal evidence before combining it with new queued work.
+      if (this.surfaceIdentity !== "acp:outward") {
+        const linked = claimed.flatMap(row => {
+          const runId = this.db.getPendingRunLink(handle, row.id);
+          return runId ? [{ row, runId }] : [];
+        });
+        if (linked.length) {
+          nextPending = undefined;
+          try {
+            const retired = this.db.runInImmediateTransaction(() => {
+              if (!this.db.ownsLock(handle)) throw new LostExecutionLeaseError();
+              const result: typeof linked = [];
+              for (const entry of linked) {
+                const run = this.db.getRun(entry.runId);
+                if (run?.surface_identity === handle.surface && run.chat_id === chatKey && run.status === "running") continue;
+                if (!this.db.completePendingMsg(handle, entry.row.id)) throw new LostExecutionLeaseError();
+                result.push(entry);
+              }
+              for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
+              return result;
+            });
+            for (const { row, runId } of retired) {
+              deleteQueuedAttachments(row.attachments);
+              const run = this.db.getRun(runId);
+              if (run?.surface_identity !== handle.surface || run.chat_id !== chatKey || run.status !== "done") {
+                await this.sendText(row.chatId, {
+                  text: "A previously admitted request was interrupted or failed. Its outcome cannot be safely retried automatically. Inspect prior results before repeating work.",
+                  message_thread_id: row.threadId ?? undefined,
+                }).catch(() => undefined);
+              }
+            }
+            if (retired.length !== linked.length || activeContinuationId) {
+              if (this.db.ownsLock(handle)) this.db.unlock(handle);
+              return;
+            }
+            continue;
+          } catch (error) {
+            for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
+            if (this.db.ownsLock(handle)) this.db.unlock(handle);
+            console.error(`[${this.kind}] admitted queue recovery failed`, error);
+            return;
+          }
+        }
+      }
       const next = claimed.length === 0 ? null : claimed.length === 1 && !augmentation ? {
         ...claimed[0],
         queueRecoveryAttempt: recoveryAttempt,

@@ -1,4 +1,4 @@
-import type { BridgeDb } from "../db.js";
+import type { BridgeDb, ExecutionLaneHandle } from "../db.js";
 import { RunRepository } from "../repositories/runRepository.js";
 import { finalizeRunTelemetry } from "../runTelemetry.js";
 import type { BridgeEvent } from "./types.js";
@@ -45,13 +45,14 @@ export class EventStore {
     }
   }
 
-  /** Admit an already-fenced Run before provider dispatch. ACP requires the
-   * Run and its idempotent receipt/successor link in the same transaction;
-   * messaging can continue admitting on its first run.started event. Both
-   * reach this existing Run persistence owner. */
-  admitRun(runId: string, chatKey: string, bot: string): void {
+  /** Admit before provider dispatch; claimed input and the Run share one
+   * durable transaction on both interactive surfaces. */
+  admitRun(runId: string, chatKey: string, bot: string, pending?: { handle: ExecutionLaneHandle; ids: readonly number[] }): void {
     if (this.runInserted) throw new Error("Run already admitted");
-    this.db.insertRun(runId, this._identityFor(chatKey), bot);
+    this.db.runInTransaction(() => {
+      this.db.insertRun(runId, this._identityFor(chatKey), bot);
+      if (pending?.ids.length) this.db.linkPendingMsgsToRun(pending.handle, pending.ids, runId);
+    });
     this.runInserted = true;
   }
 

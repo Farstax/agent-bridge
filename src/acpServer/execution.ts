@@ -1082,7 +1082,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             throw new Error("scheduled ACP routine Workstream authority changed");
           }
         }
-        admittedStore.admitRun(runId, input.session.conversationId, provider);
+        admittedStore.admitRun(runId, input.session.conversationId, provider, queued ? { handle: lane, ids: [queued.id] } : undefined);
         if (routineKey && !linkScheduledOccurrenceRun(db, routineKey, runId)) {
           throw new Error("scheduled ACP routine occurrence correlation unavailable");
         }
@@ -1727,7 +1727,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       this.writeQueueReceipt(key, { status: "failed", reason: unconfiguredLegacy ? "provider_not_configured" : "ordinary_continuation_authority_lost" });
       return "committed";
     }
-    const linkedRun = this.options.db.getSetting(queueRunLinkKey(key));
+    const linkedRun = this.options.db.getPendingRunLink(message.laneHandle, message.id) ?? this.options.db.getSetting(queueRunLinkKey(key));
     if (linkedRun) {
       // A linked receipt may already have crossed the provider boundary. Never
       // replay it, even when its Run row is missing. A foreign Run is not
