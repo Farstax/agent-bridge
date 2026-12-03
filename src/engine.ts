@@ -69,6 +69,7 @@ import type { BridgeEvent } from "./events/types.js";
 import { type as eventType } from "./events/types.js";
 import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
+import type { RunningRun } from "./repositories/runRepository.js";
 import { BTW_PENDING_OCCURRENCE_KEY, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity } from "./executionCapacity.js";
@@ -108,6 +109,8 @@ export interface BridgeEngineHooks {
   onAuthRequired?: (chatKey: string) => void | Promise<void>;
   onProviderFallbackRequested?: (chatKey: string, reason: ProviderFallbackReason, context?: { runId: string; provider?: string; chatId: number | string; chatType: string; threadId?: number | string; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }) => void | Promise<void>;
   onAfterExecute?: (prompt: string, resultText: string, ctx: HookContext) => void | Promise<void>;
+  /** A direct Run whose owner died was settled as interrupted; never replayed. */
+  onRunInterrupted?: (run: InterruptedRun) => void | Promise<void>;
   onQueuedMessage?: (message: PendingMessage) => Promise<QueuedMessageOutcome>;
 }
 
@@ -119,6 +122,8 @@ export interface PendingMessage {
   laneLifecycleManaged?: boolean;
   capacityContinuation?: { id: string; claimToken: string };
 }
+
+export type InterruptedRun = Pick<RunningRun, "run_id" | "chat_id">;
 
 /** `deferred` retains the claimed admission for an existing durable continuation. */
 export type ExecutionOutcome = "committed" | "queued" | "deferred" | "failed" | "fenced";
@@ -408,10 +413,13 @@ export class BridgeEngine {
     this.queuedMessageHandler = handler;
   }
 
+  /** Startup recovery: abandoned lanes first, then accepted input in every lane. */
   async recoverPendingQueues(): Promise<void> {
-    await Promise.all(this.db.getPendingLaneKeys(this.surfaceIdentity).map(async (chatKey) => {
+    this._announceInterrupted(this.db.recoverSurfaceLanes(this.surfaceIdentity));
+    const lanes = new Set([...this.db.getPendingLaneKeys(this.surfaceIdentity), ...this.db.heldLaneKeys(this.surfaceIdentity)]);
+    await Promise.all([...lanes].map(async (chatKey) => {
       if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey)) return;
-      const handle = this.db.acquireLock(this.surfaceIdentity, chatKey);
+      const handle = this.db.pendingMsgCount(this.surfaceIdentity, chatKey) > 0 ? this._acquireLane(chatKey) : null;
       if (handle) {
         await this._drainQueueAndUnlock(handle, undefined, 0, false, this.opts.busyMessageMode === "augment");
         return;
@@ -420,19 +428,32 @@ export class BridgeEngine {
     }));
   }
 
-  async recoverPendingQueue(chatKey: string, activeContinuationId?: string, capacityClaimToken?: string, replaceExpiredLock = true): Promise<boolean> {
+  async recoverPendingQueue(chatKey: string, activeContinuationId?: string, capacityClaimToken?: string): Promise<boolean> {
     if (!this.db.raw.open) return false;
     if (this.db.pendingMsgCount(this.surfaceIdentity, chatKey) === 0) return false;
     if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey, activeContinuationId)) return true;
-    const handle = this.db.acquireLock(this.surfaceIdentity, chatKey, replaceExpiredLock);
+    const handle = this._acquireLane(chatKey);
     if (handle) {
       await this._drainQueueAndUnlock(handle, undefined, 0, false, this.opts.busyMessageMode === "augment", undefined, activeContinuationId, capacityClaimToken);
       return true;
     }
-    // A transient outward ACP client cannot prove that the expired lock's
-    // owner is dead. Its owner completion or startup recovery will retry.
-    if (replaceExpiredLock) this._scheduleDurableQueueRecovery(chatKey);
+    this._scheduleDurableQueueRecovery(chatKey);
     return true;
+  }
+
+  /** BridgeDb owns the recovery decision; the engine only reports what it settled. */
+  private _acquireLane(chatKey: string): ExecutionLaneHandle | null {
+    this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
+    return this.db.acquireLock(this.surfaceIdentity, chatKey);
+  }
+
+  private _announceInterrupted(runs: readonly InterruptedRun[]): void {
+    for (const run of runs) {
+      // A surviving admitted receipt is reported by the drainer that retires it.
+      if (this.db.hasPendingMsgForRun(run.run_id)) continue;
+      void (async () => this.hooks.onRunInterrupted?.(run))()
+        .catch((error) => console.error(`[${this.kind}] interrupted Run notice failed runId=${run.run_id}`, error));
+    }
   }
 
   async handleUpdate(update: TelegramUpdate, providedChatKey?: string): Promise<void> {
@@ -832,6 +853,7 @@ export class BridgeEngine {
       // admission. A stop accepted before the claim aborts the scope and makes
       // the claim fail; after the claim, the ordinary durable lane owns stop.
       if (preProviderScope && !this.laneCoordinator.claimPreProviderIngress(this._executionLane(chatKey), preProviderScope)) return "fenced";
+      this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
       const admission = this.db.runInImmediateTransaction(() => {
         if (ordinaryId && !ordinaryContinuationAdmission(this.db, identity, ordinaryId, ordinaryClaimToken)) return null;
         const result = this.db.admitMessage(this.surfaceIdentity, chatKey, {
@@ -1982,7 +2004,7 @@ export class BridgeEngine {
     const timer = setTimeout(() => {
       this.queueRecoveryTimers.delete(chatKey);
       try {
-        const handle = this.db.acquireLock(this.surfaceIdentity, chatKey);
+        const handle = this._acquireLane(chatKey);
         if (!handle) return;
         void this._drainQueueAndUnlock(handle, undefined, attempt).catch((error) =>
           console.error(`[${this.kind}] queue recovery failed chatKey=${chatKey}`, error)
@@ -2002,8 +2024,12 @@ export class BridgeEngine {
       chatKey,
       this.db.lockHeartbeatMs,
       async () => {
-        if (this.db.pendingMsgCount(this.surfaceIdentity, chatKey) === 0) return true;
-        const handle = this.db.acquireLock(this.surfaceIdentity, chatKey);
+        if (!this.db.raw.open) return true;
+        if (this.db.pendingMsgCount(this.surfaceIdentity, chatKey) === 0) {
+          this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
+          return !this.db.heldLaneKeys(this.surfaceIdentity).includes(chatKey);
+        }
+        const handle = this._acquireLane(chatKey);
         if (!handle) return false;
         try {
           await this._drainQueueAndUnlock(

@@ -45,7 +45,6 @@ import {
 import { isAcpConfigControlCommand, prepareInteractiveAcpConfigControl } from "./interactiveAcpConfig.js";
 import { targetTelegramAbortUpdate } from "./telegramCommandTarget.js";
 import { toUserMessage } from "./cli.js";
-import { getExecutionProcessState } from "./cliSupervisor.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
 import type { BridgeConfig, BotKind, TelegramUpdate } from "./types.js";
 import { SensorRegistry } from "./sensors/registry.js";
@@ -160,28 +159,6 @@ if (ownerNotificationIngress) {
 }
 const sensorRegistry = new SensorRegistry({ db, dbPath, env: process.env });
 
-await db.reconcileOrphanedRuns({
-  candidateRuns: db.listRunningRuns(surfaceIdentity),
-  minAgeMs: Number(process.env.ORPHAN_RECONCILIATION_MIN_AGE_MS || 10 * 60 * 1000),
-  processState: (run) => getExecutionProcessState(run.run_id),
-  containmentState: (_run, processState) => processState === "absent" ? "proven" : "ambiguous",
-  onReconciled: async (run) => {
-    const parts = run.chat_id.split(":");
-    const chatId = Number(parts[0]);
-    const threadId = parts.length > 1 ? Number(parts[1]) : undefined;
-    if (!Number.isNaN(chatId)) {
-      await sendTelegramMessage({
-        client,
-        kind: "interactive",
-        chatId,
-        body: {
-          text: "⚠️ **Agent bridge restarted.** The active task was interrupted. You can reply with `provide update` or `continue` to resume.",
-          message_thread_id: threadId,
-        },
-      }).catch((err) => console.error(`Failed to send restart notification to ${run.chat_id}`, err));
-    }
-  },
-});
 let botUsername = process.env.TELEGRAM_BOT_USERNAME || null;
 if (!botUsername) {
   try {
@@ -232,6 +209,14 @@ const engines = Object.fromEntries(
           maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
           executionCapacityDb: executionCapacityDb ?? undefined,
           hooks: {
+            onRunInterrupted: async (run) => {
+              const [chatId, threadId] = run.chat_id.split(":").map(Number);
+              if (Number.isNaN(chatId)) return;
+              await sendTelegramMessage({
+                client, kind: "interactive", chatId,
+                body: { text: "⚠️ **Agent bridge restarted.** The active task was interrupted. You can reply with `provide update` or `continue` to resume.", message_thread_id: threadId },
+              });
+            },
             onCommand: async (commandText, ctx) => {
               if (!isAcpConfigControlCommand(commandText)) return null;
               try {

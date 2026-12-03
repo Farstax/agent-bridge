@@ -437,7 +437,7 @@ function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, n
     db.hasAnyPendingMessageId(wait.surfaceIdentity, wait.chatKey, [id]));
   if (ids.length) {
     if (getRunOwnedProcessState(wait.successorRunId) !== "absent") return;
-    const lane = db.acquireLock(wait.surfaceIdentity, wait.chatKey, false);
+    const lane = db.acquireLock(wait.surfaceIdentity, wait.chatKey);
     if (!lane) return;
     try {
       const rows = db.claimPendingMsgs(lane, ids);

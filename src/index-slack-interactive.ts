@@ -14,7 +14,7 @@ import dotenv from "dotenv";
 import { WebClient } from "@slack/web-api";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
-import { getExecutionProcessState, shutdownCliProcesses } from "./cliSupervisor.js";
+import { shutdownCliProcesses } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
 import { BridgeEngine } from "./engine.js";
@@ -186,6 +186,10 @@ const engines = Object.fromEntries(CLI_KINDS.map((kind) => [kind, new BridgeEngi
   maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
   executionCapacityDb: executionCapacityDb ?? undefined,
   hooks: {
+    onRunInterrupted: async (run) => {
+      const { channel, thread } = nativeCoordinates(run.chat_id);
+      await notifyNative(channel, thread, "Agent Bridge restarted. The active task was interrupted. Reply `provide update` or `continue` to resume.");
+    },
   },
 }, db, client)])) as Record<CliKind, BridgeEngine>;
 
@@ -228,23 +232,6 @@ const receiptRuntime = createSlackReceiptRuntime({
   onAdmissionDegraded: (reason) => status.transition("connected", reason === "storage" ? "database_unavailable" : "socket_error"),
   onAdmissionRecovered: () => status.clearDegraded(),
 });
-let reconciliationReady: Promise<void> = Promise.resolve();
-
-reconciliationReady = db.reconcileOrphanedRuns({
-  candidateRuns: db.listRunningRuns(surfaceIdentity),
-  minAgeMs: Number(process.env.ORPHAN_RECONCILIATION_MIN_AGE_MS || 10 * 60 * 1000),
-  processState: (run) => getExecutionProcessState(run.run_id),
-  containmentState: (_run, processState) => processState === "absent" ? "proven" : "ambiguous",
-  onReconciled: async (run) => {
-    const { channel, thread } = nativeCoordinates(run.chat_id);
-    await notifyNative(channel, thread, "Agent Bridge restarted. The active task was interrupted. Reply `provide update` or `continue` to resume.");
-  },
-}).then(() => undefined).catch((error) => {
-  console.error(`${TAG} orphan reconciliation failed`, error);
-  throw error;
-});
-receiptRuntime.gateOn(reconciliationReady);
-
 await engines.codex.recoverPendingQueues();
 
 // ── Scheduled routines and continuations (previously established coordinates only) ──
@@ -343,9 +330,8 @@ try {
   // Transient: exit so the service manager restarts with fresh state.
   fail("socket_error", "socket could not be established", status, 1);
 }
-reconciliationReady
-  .then(async () => {
-    await receiptRuntime.recoverReceipts();
+receiptRuntime.recoverReceipts()
+  .then(() => {
     scheduledRoutineRunner?.start();
     runContinuationRunner?.start();
   })

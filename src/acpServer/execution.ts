@@ -43,7 +43,7 @@ import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, deferCapacityBeforeAdmission, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
 
 
-import { OUTWARD_ACP_SURFACE, outwardServiceId, recoverOutwardLanes } from "./recovery.js";
+import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 export { OUTWARD_ACP_SURFACE } from "./recovery.js";
 const OUTWARD_ACP_EXECUTION_ERROR = -32001;
 const OUTWARD_ACP_BUSY_ERROR = -32002;
@@ -605,7 +605,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (hasPendingCapacityWait(db, OUTWARD_ACP_SURFACE, session.conversationId)) {
       throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Workstream has a deferred task", { sessionId: session.sessionId });
     }
-    const lane = db.acquireLock(OUTWARD_ACP_SURFACE, session.conversationId, false);
+    const lane = db.acquireLock(OUTWARD_ACP_SURFACE, session.conversationId);
     if (!lane) {
       throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP session is busy", { sessionId: session.sessionId });
     }
@@ -811,7 +811,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (db.getSetting(stopFenceKey(conversationId))) {
       // A Stop caller may have disconnected while cancellation was pending.
       // Retry the existing proof-based recovery before keeping the lane fenced.
-      await recoverOutwardLanes(db);
+      db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       this.reconcileStopFences();
     }
     if (db.getSetting(stopFenceKey(conversationId))) {
@@ -831,12 +831,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         reservationKey, queueReceiptKey(requestKey(input.session, input.requestId)),
         queueRunLinkKey(requestKey(input.session, input.requestId)), requestToken,
       )
-      : db.acquireLock(OUTWARD_ACP_SURFACE, conversationId, false);
+      : db.acquireLock(OUTWARD_ACP_SURFACE, conversationId);
     try {
       let lane = acquire();
       if (!lane && !this.hasRunningRun(conversationId) &&
           !(reservationKey && db.getSetting(reservationKey))) {
-        await recoverOutwardLanes(db);
+        db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
         lane = acquire();
       }
       if (lane && (this.hasRunningRun(conversationId) ||
@@ -2029,7 +2029,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     // A crashed direct owner may leave its reservation and an expired lock
     // behind. Attempt the existing proof-based containment recovery once;
     // only a definitively absent owner can release the lane for safe replay.
-    await recoverOutwardLanes(db);
+    db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
     const accepted = input.requestId ? this.replayRequest(input.session, input.requestId) : null;
     if (accepted) return accepted;
     if (!db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, input.session.conversationId)) {
@@ -2120,14 +2120,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   async drainQueued(session: OutwardAcpSessionRecord): Promise<void> {
     if (this.closing || !this.options.db.raw.open) return;
     if (this.options.db.getSetting(stopFenceKey(session.conversationId))) {
-      await recoverOutwardLanes(this.options.db);
+      this.options.db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       // Post-Stop rows stay unclaimed until the old Run/lock has settled.
       if (!this.clearSettledStopFence(session)) return;
     }
     await this.options.createEngine(session, this.selectedProvider(session))
-      // A transient ACP client must not replace an expired lease while its
-      // previous owner may still be executing an external provider process.
-      .recoverPendingQueue(session.conversationId, undefined, undefined, false);
+      .recoverPendingQueue(session.conversationId);
   }
 
   /** Supervised-owner entry: give every Workstream with accepted work a chance to run. */
@@ -2283,7 +2281,7 @@ export function createProductionOutwardAcpPromptExecutor(
   const bots = loadBotsConfig(env);
   const capacity = resolveExecutionCapacityConfig(env);
   const executionCapacityDb = openExecutionCapacityCoordinator(capacity, dbPath, db, {
-    serviceId: outwardServiceId(),
+    serviceId: OUTWARD_ACP_SURFACE,
     installationId: env.AGENT_BRIDGE_INSTALLATION_ID,
     requireInstallationIdentity: env.NODE_ENV === "production" && Boolean(env.AGENT_BRIDGE_INSTALLATION_ID?.trim()),
     databaseRole: "interactive",
@@ -2361,7 +2359,7 @@ export function createProductionOutwardAcpPromptExecutor(
           },
         }),
         recoverPendingQueue: (chatKey, activeContinuationId, capacityClaimToken) =>
-          engine.recoverPendingQueue(chatKey, activeContinuationId, capacityClaimToken, false),
+          engine.recoverPendingQueue(chatKey, activeContinuationId, capacityClaimToken),
       };
     },
   });

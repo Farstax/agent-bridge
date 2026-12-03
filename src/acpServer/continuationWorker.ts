@@ -9,7 +9,6 @@ import { openProductionDb, type BridgeDb } from "../db.js";
 import { RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, ordinarySuccessorDisposition, capacityCompletionProven, type RunContinuation } from "../runContinuation.js";
 import { lookupProviderSession } from "../providers/sessionRuntime.js";
 import { ScheduledRoutineRunner } from "../scheduledRoutines.js";
-import { outwardServiceId, recoverOutwardLanes } from "./recovery.js";
 import { prepareInteractiveCliAuth } from "../interactiveCliAuth.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import { readRetainedOutwardAcpAttachments, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
@@ -182,14 +181,12 @@ async function main(): Promise<void> {
     throw new Error("outward capacity worker requires the installed interactive DB_PATH");
   }
   const db = openProductionDb(dbPath, {
-    serviceId: outwardServiceId(),
+    serviceId: OUTWARD_ACP_SURFACE,
     installationId: process.env.AGENT_BRIDGE_INSTALLATION_ID,
     requireInstallationIdentity: process.env.NODE_ENV === "production" && Boolean(process.env.AGENT_BRIDGE_INSTALLATION_ID?.trim()),
     databaseRole: "interactive",
   });
-  // Use the same process-identity / containment-aware recovery policy as
-  // the outward ACP stdio server; do not independently release live lanes.
-  await recoverOutwardLanes(db);
+  db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
   try { await prepareInteractiveCliAuth(process.env); }
   catch (error) { console.error("[acp:outward:continuations] API-key verification failed", error); }
   const repository = new OutwardAcpSessionRepository(db.raw);
@@ -234,7 +231,7 @@ async function main(): Promise<void> {
       // Cheap durable evidence decides whether a full Run/lock/process
       // reconciliation can find anything; the drain itself is one indexed read.
       const evidence = outwardRecoveryEvidence(db);
-      if (gate.shouldReconcile(evidence)) await recoverOutwardLanes(db);
+      if (gate.shouldReconcile(evidence)) db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       await executor.drainAllQueued();
     })()
       .catch((error) => console.error("[acp:outward:continuations] queue drain failed", error))

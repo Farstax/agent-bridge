@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { currentBootId, readProcessStartTicks, isProcessInstanceAbsent, getRunOwnedProcessState } from "../runOwnedProcesses.js";
+import { currentProcessOwner, isOwnerProcessAbsent, getRunOwnedProcessState } from "../runOwnedProcesses.js";
 
 interface CapacityClaimRow { claim_id: string; execution_id: string; lease_expires_at: string }
 
@@ -22,11 +22,7 @@ export function isLegacyCapacityContainmentCandidate(row: CapacityClaimRow, now 
  * be replaced; descendants must also be proven absent. Unknown old-format
  * claims remain fenced rather than guessing ownership. */
 export function isCapacityClaimContained(row: CapacityClaimRow, now = Date.now()): boolean {
-  if (!expired(row, now)) return false;
-  const match = /^([0-9a-f-]{36})\/([1-9][0-9]*)\/([0-9]+)\/([0-9a-f-]{36})$/.exec(row.claim_id);
-  const boot = currentBootId();
-  if (!match || !boot) return false;
-  return (boot !== match[1] || isProcessInstanceAbsent(Number(match[2]), match[3]))
+  return expired(row, now) && isOwnerProcessAbsent(row.claim_id)
     && getRunOwnedProcessState(row.execution_id) === "absent";
 }
 
@@ -65,11 +61,10 @@ export class ExecutionCapacityRepository {
     if (!Number.isInteger(limit) || limit <= 0) throw new Error("execution capacity limit must be a positive integer");
     const now = this.now();
     const acquiredAt = new Date(now).toISOString();
-    const boot = currentBootId();
-    const startTicks = readProcessStartTicks(process.pid);
-    if (!boot || !startTicks) throw new Error("execution capacity owner identity unavailable");
+    const owner = currentProcessOwner();
+    if (!owner) throw new Error("execution capacity owner identity unavailable");
     const claim: ExecutionCapacityClaim = Object.freeze({
-      claimId: `${boot}/${process.pid}/${startTicks}/${randomUUID()}`,
+      claimId: `${owner}/${randomUUID()}`,
       serviceId: this.options.serviceId,
       runId: this.options.runId,
       acquisitionId,

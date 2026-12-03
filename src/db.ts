@@ -24,31 +24,13 @@ import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
 import type { AcpSessionBinding } from "./acp/sessionMap.js";
 import { SettingsRepository } from "./repositories/settingsRepository.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
-import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
+import { areRunProcessesAbsent, getRunOwnedProcessState, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
 
 type OrphanProcessState = "live" | "absent" | "ambiguous";
 export type ReconciliationContainment = "proven" | "unproven" | "ambiguous";
 export type ReconciliationLockState = "absent" | "live" | "stale" | "ambiguous";
 
-export interface OrphanReconciliationOptions {
-  nowMs?: number;
-  minAgeMs: number;
-  processState: (run: RunningRun) => OrphanProcessState;
-  candidateRuns?: RunningRun[];
-  containmentState?: (run: RunningRun, processState: OrphanProcessState) => ReconciliationContainment;
-  beforeMutation?: (run: RunningRun) => void;
-  onReconciled?: (run: RunningRun & { ended_at: string }) => void | Promise<void>;
-}
-
 class ReconciliationLostRace extends Error {}
-
-export interface StaleLockReconciliationOptions {
-  nowMs?: number;
-  reason: string;
-  candidateLocks?: ExecutionLockRecord[];
-  containmentState: (lock: ExecutionLockRecord) => ReconciliationContainment;
-  lockState: (lock: ExecutionLockRecord) => Exclude<ReconciliationLockState, "absent">;
-}
 
 export interface ControlledRolloutReconciliationOptions {
   nowMs?: number;
@@ -341,9 +323,91 @@ export class BridgeDb {
 
   // ── Per-chat execution lock ──────────────────────────────────────────────
 
-  acquireLock(surface: string, chatKey: string, replaceExpired = true): ExecutionLaneHandle | null {
+  acquireLock(surface: string, chatKey: string): ExecutionLaneHandle | null {
+    this.recoverLane(surface, chatKey);
+    return this.locks.acquire(surface, chatKey);
+  }
+
+  /**
+   * The one abandoned-lane policy for every surface and every acquirer.
+   *
+   * An expired lease is necessary and never sufficient. Run admission is fenced
+   * by lane ownership, so a lane without a running Run authorises no provider
+   * execution and may be reclaimed once expired. A lane with a running Run also
+   * needs proof that its exact owner process is dead and that no process of
+   * those Runs survives. Otherwise the lane stays fenced.
+   *
+   * Interrupted Runs, the dead generation's queue claims and the lock settle in
+   * one transaction. An admitted row keeps its Run link, so the drainer reads
+   * its terminal disposition and never replays it; unadmitted input is only
+   * requeued. Returns the Runs this recovery settled.
+   */
+  recoverLane(surface: string, chatKey: string): RunningRun[] {
     assertExecutionScope(surface, chatKey);
-    return this.locks.acquire(surface, chatKey, replaceExpired);
+    const lock = this.locks.expiredLock(surface, chatKey);
+    if (!lock) return [];
+    // A Run admitted after this lease lapsed cannot belong to the lapsed owner.
+    const abandoned = () => this.runs.listRunningRuns(surface)
+      .filter((run) => run.chat_id === chatKey && run.started_at <= lock.lease_expires_at);
+    const runs = abandoned();
+    if (runs.length && !(isOwnerProcessAbsent(lock.acquisition_id)
+      && areRunProcessesAbsent(runs.map((run) => run.run_id)))) return [];
+    try {
+      return this.runInImmediateTransaction(() => {
+        const current = abandoned();
+        if (current.length !== runs.length || current.some((run, index) => run.run_id !== runs[index].run_id)
+          || !this.locks.releaseExact(lock)) throw new ReconciliationLostRace();
+        this._auditRecovery("lock", `${surface}:${chatKey}`, lock, { released: true });
+        for (const run of runs) this._settleInterruptedRun(run);
+        this.raw.prepare(`
+          UPDATE pending_messages SET state = 'queued', claim_run_id = NULL, claim_acquisition_id = NULL, claimed_at = NULL
+          WHERE surface = ? AND chat_key = ? AND state = 'claimed' AND claim_acquisition_id = ?
+        `).run(surface, chatKey, lock.acquisition_id);
+        return runs;
+      });
+    } catch (error) {
+      if (error instanceof ReconciliationLostRace) return [];
+      throw error;
+    }
+  }
+
+  /** Startup and supervised-worker recovery of every lane of one surface.
+   * A Run is admitted and settled only under its lane, so a running Run whose
+   * lane has no lock was abandoned by its owner's failed settlement. */
+  recoverSurfaceLanes(surface: string): RunningRun[] {
+    const recovered = this.locks.listLocks(surface).flatMap((lock) => this.recoverLane(surface, lock.chat_key));
+    for (const run of this.runs.listRunningRuns(surface)) {
+      if (this.locks.hasLaneLock(surface, run.chat_id) || !areRunProcessesAbsent([run.run_id])) continue;
+      const settled = this.runInImmediateTransaction(() => {
+        if (this.locks.hasLaneLock(surface, run.chat_id) || this.getRun(run.run_id)?.status !== "running") return false;
+        this._settleInterruptedRun(run);
+        return true;
+      });
+      if (settled) recovered.push(run);
+    }
+    return recovered;
+  }
+
+  /** Lanes of a surface that another owner still holds; their recovery is retried later. */
+  heldLaneKeys(surface: string): string[] {
+    return this.locks.listLocks(surface).filter((lock) => lock.run_id !== this.runId).map((lock) => lock.chat_key);
+  }
+
+  private _settleInterruptedRun(run: RunningRun): void {
+    const now = new Date().toISOString();
+    if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
+      reason: "interrupted_owner", errorMessage: "Process interrupted by bridge restart",
+      reconciledAt: now, processState: "absent", lockState: "absent",
+    })) throw new ReconciliationLostRace();
+    this._auditRecovery("run", run.run_id, { status: "running", processState: "absent", containmentState: "proven" }, { status: "failed" });
+  }
+
+  private _auditRecovery(kind: "lock" | "run", subjectId: string, before: unknown, after: unknown): void {
+    const now = new Date().toISOString();
+    this.raw.prepare(`INSERT INTO reconciliation_audit
+      (id, kind, subject_id, status, reason, before_json, after_json, created_at, completed_at)
+      VALUES (?, ?, ?, 'completed', 'interrupted_owner', ?, ?, ?, ?)`)
+      .run(randomUUID(), kind, subjectId, JSON.stringify(before), JSON.stringify(after), now, now);
   }
 
   heartbeatLock(handle: ExecutionLaneHandle): boolean {
@@ -535,7 +599,7 @@ export class BridgeDb {
       ).get(surface, chatKey);
       if (reservation && lock) return null;
       if (reservation) this.raw.prepare("DELETE FROM settings WHERE key = ?").run(reservationSettingKey);
-      const lane = this.locks.acquire(surface, chatKey, false);
+      const lane = this.locks.acquire(surface, chatKey);
       if (!lane) return null;
       this.setSetting(reservationSettingKey, token);
       return lane;
@@ -651,97 +715,6 @@ export class BridgeDb {
     this.eventReceipts.recordResult(id, input);
   }
 
-  async reconcileOrphanedRuns(options: OrphanReconciliationOptions): Promise<Array<RunningRun & { ended_at: string }>> {
-    if (!Number.isFinite(options.minAgeMs) || options.minAgeMs < 0) {
-      throw new Error("minAgeMs must be a finite non-negative number");
-    }
-    const nowMs = options.nowMs ?? Date.now();
-    const reconciled: Array<RunningRun & { ended_at: string }> = [];
-    for (const run of options.candidateRuns ?? this.runs.listRunningRuns()) {
-      const startedMs = Date.parse(run.started_at);
-      if (!Number.isFinite(startedMs) || nowMs - startedMs < options.minAgeMs) continue;
-      const processState = options.processState(run);
-      const containmentState = options.containmentState?.(run, processState) ?? "ambiguous";
-      if (processState !== "absent" || containmentState !== "proven") continue;
-      const lockState = this.locks.hasRunLock(run.run_id) || (run.surface_identity
-        ? this.locks.hasLaneLock(run.surface_identity, run.chat_id)
-        : this.locks.hasChatLock(run.chat_id)) ? "live" : "absent" as const;
-      const claimed = this.raw.prepare(`
-        SELECT id, state, claim_run_id, claim_acquisition_id
-        FROM pending_messages WHERE claim_run_id = ? ORDER BY id
-      `).all(run.run_id) as Array<Record<string, unknown>>;
-      if (lockState !== "absent" || claimed.length > 0) continue;
-      const endedAt = new Date(nowMs).toISOString();
-      const evidence = {
-        reason: "stale_after_cutoff",
-        errorMessage: "Process interrupted by bridge restart",
-        reconciledAt: endedAt,
-        processState,
-        containmentState,
-        lockState,
-        claimedMessages: claimed,
-        cutoffMs: options.minAgeMs,
-      };
-      const auditId = randomUUID();
-      const before = { status: "running", processState, containmentState, lockState, claimedMessages: claimed };
-      let transitioned = false;
-      try {
-        transitioned = this.runInTransaction(() => {
-          this.raw.prepare(`INSERT INTO reconciliation_audit
-            (id, kind, subject_id, status, reason, cutoff_ms, before_json, created_at)
-            VALUES (?, 'run', ?, 'started', ?, ?, ?, ?)`)
-            .run(auditId, run.run_id, evidence.reason, options.minAgeMs, JSON.stringify(before), endedAt);
-          options.beforeMutation?.(run);
-          const changed = this.runs.reconcileOrphanedRun(run.run_id, endedAt, evidence);
-          if (!changed) throw new ReconciliationLostRace();
-          const after = { status: "failed", endedAt };
-          this.raw.prepare(`UPDATE reconciliation_audit SET status = 'completed', after_json = ?, completed_at = ? WHERE id = ?`)
-            .run(JSON.stringify(after), endedAt, auditId);
-          return true;
-        });
-      } catch (error) {
-        if (!(error instanceof ReconciliationLostRace)) throw error;
-      }
-      if (!transitioned) continue;
-      const result = { ...run, ended_at: endedAt };
-      reconciled.push(result);
-      try {
-        await options.onReconciled?.(result);
-      } catch (error) {
-        console.error(`Failed to handle reconciled run ${run.run_id}`, error);
-      }
-    }
-    return reconciled;
-  }
-
-  reconcileStaleExecutionLocks(options: StaleLockReconciliationOptions): ExecutionLockRecord[] {
-    if (!options.reason.trim()) throw new Error("reconciliation reason is required");
-    const now = new Date(options.nowMs ?? Date.now()).toISOString();
-    const released: ExecutionLockRecord[] = [];
-    for (const lock of options.candidateLocks ?? this.locks.listLocks()) {
-      if (options.containmentState(lock) !== "proven" || options.lockState(lock) !== "stale") continue;
-      const auditId = randomUUID();
-      let changed = false;
-      try {
-        changed = this.runInTransaction(() => {
-          this.raw.prepare(`INSERT INTO reconciliation_audit
-            (id, kind, subject_id, status, reason, before_json, created_at)
-            VALUES (?, 'lock', ?, 'started', ?, ?, ?)`)
-            .run(auditId, `${lock.surface}:${lock.chat_key}`, options.reason, JSON.stringify(lock), now);
-          const removed = this.locks.releaseExact(lock);
-          if (!removed) throw new ReconciliationLostRace();
-          this.raw.prepare(`UPDATE reconciliation_audit SET status = 'completed', after_json = ?, completed_at = ? WHERE id = ?`)
-            .run(JSON.stringify({ released: true, releasedAt: now }), now, auditId);
-          return true;
-        });
-      } catch (error) {
-        if (!(error instanceof ReconciliationLostRace)) throw error;
-      }
-      if (changed) released.push(lock);
-    }
-    return released;
-  }
-
   reconcileControlledRollout(options: ControlledRolloutReconciliationOptions): {
     reconciledRunIds: string[];
     releasedLockCount: number;
@@ -796,7 +769,7 @@ export class BridgeDb {
           continue;
         }
         if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
-          reason: options.reason, reconciledAt: now, processState: "absent", lockState: "absent", cutoffMs: 0,
+          reason: options.reason, reconciledAt: now, processState: "absent", lockState: "absent",
         })) throw new ReconciliationLostRace();
         reconciled.push(run.run_id);
         // Reconciliation executes while the all-role idle fence is held.
@@ -962,6 +935,10 @@ export class BridgeDb {
         AND claim_run_id = ? AND claim_acquisition_id = ?
     `).get(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId) as { runId: string | null } | undefined;
     return row?.runId ?? null;
+  }
+
+  hasPendingMsgForRun(runId: string): boolean {
+    return Boolean(this.raw.prepare("SELECT 1 FROM pending_messages WHERE admitted_run_id = ? LIMIT 1").get(runId));
   }
 
   /** Only an explicit, fenced successor disposition may release an admission.

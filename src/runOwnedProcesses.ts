@@ -30,6 +30,23 @@ export function isProcessInstanceAbsent(pid: number, startTicks: string): boolea
   return ticks !== null && ticks !== startTicks;
 }
 
+/** One durable owner format for every lane lock and capacity slot: the exact
+ * kernel process incarnation, so a paused or reused PID is never mistaken for
+ * a dead owner. Null only where the kernel cannot identify this process. */
+export function currentProcessOwner(): string | null {
+  const boot = currentBootId();
+  const ticks = readProcessStartTicks(process.pid);
+  return boot && ticks ? `${boot}/${process.pid}/${ticks}` : null;
+}
+
+/** `ownedId` is `<boot>/<pid>/<startTicks>/<uuid>`. Any other format is an
+ * unknown owner and is never reported absent. */
+export function isOwnerProcessAbsent(ownedId: string): boolean {
+  const match = /^([0-9a-f-]{36})\/([1-9][0-9]*)\/([0-9]+)\/([0-9a-f-]{36})$/.exec(ownedId);
+  const boot = currentBootId();
+  if (!match || !boot) return false;
+  return boot !== match[1] || isProcessInstanceAbsent(Number(match[2]), match[3]);
+}
 
 const RUN_MARKER_ENV = "AGENT_BRIDGE_RUN_ID";
 const PROCESS_POLL_MS = 25;
@@ -41,8 +58,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function listRunOwnedPids(runId: string, excludePid = process.pid): number[] | null {
-  if (!runId) return [];
+/** True only when one process-table read proves that no listed Run has a live process. */
+export function areRunProcessesAbsent(runIds: readonly string[]): boolean {
+  const pids = runIds.length ? listRunOwnedPids(runIds) : [];
+  return pids !== null && pids.length === 0;
+}
+
+function listRunOwnedPids(runIds: string | readonly string[], excludePid = process.pid): number[] | null {
+  const markers = new Set((typeof runIds === "string" ? [runIds] : runIds).filter(Boolean)
+    .map((runId) => `${RUN_MARKER_ENV}=${runId}`));
+  if (markers.size === 0) return [];
   let processTable: string;
   try {
     processTable = execFileSync("/usr/bin/ps", ["eww", "-eo", "pid=,args="], {
@@ -53,7 +78,6 @@ function listRunOwnedPids(runId: string, excludePid = process.pid): number[] | n
     return null;
   }
 
-  const marker = `${RUN_MARKER_ENV}=${runId}`;
   const pids: number[] = [];
   for (const line of processTable.split("\n")) {
     const match = line.match(/^\s*(\d+)\s+(.*)$/);
@@ -61,7 +85,7 @@ function listRunOwnedPids(runId: string, excludePid = process.pid): number[] | n
     const pid = Number(match[1]);
     if (!Number.isInteger(pid) || pid <= 0 || pid === excludePid) continue;
     const fields = match[2].split(/\s+/);
-    if (fields.includes(marker)) pids.push(pid);
+    if (fields.some((field) => markers.has(field))) pids.push(pid);
   }
   return pids;
 }

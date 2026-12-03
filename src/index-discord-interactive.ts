@@ -20,7 +20,7 @@
 import dotenv from "dotenv";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
-import { getExecutionProcessState, shutdownCliProcesses } from "./cliSupervisor.js";
+import { shutdownCliProcesses } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
 import { DiscordClient, type DiscordUpdate } from "./discord.js";
@@ -116,40 +116,20 @@ let scheduledRoutineRunner: ScheduledRoutineRunner | null = null;
 let runContinuationRunner: RunContinuationRunner | null = null;
 // ── DiscordClient ─────────────────────────────────────────────────────────────
 
-let reconciliationReady: Promise<void> = new Promise(() => {});
 const client = new DiscordClient({
   token,
   applicationId,
   guildId: process.env.DISCORD_GUILD_ID,
   onUpdate: (update: DiscordUpdate) => {
-    reconciliationReady
-      .then(() => handleDiscordUpdate(update))
-      .catch((err) => console.error("[discord-interactive] update blocked during startup recovery", err));
+    handleDiscordUpdate(update).catch((err) => console.error("[discord-interactive] update handling failed", err));
   },
   onReady: () => {
     console.log("[discord-interactive] gateway ready");
     registerCommands().catch((err) =>
       console.warn("[discord-interactive] command registration failed", err),
     );
-    reconciliationReady = db.reconcileOrphanedRuns({
-      candidateRuns: db.listRunningRuns("discord:interactive"),
-      minAgeMs: Number(process.env.ORPHAN_RECONCILIATION_MIN_AGE_MS || 10 * 60 * 1000),
-      processState: (run) => getExecutionProcessState(run.run_id),
-      containmentState: (_run, processState) => processState === "absent" ? "proven" : "ambiguous",
-      onReconciled: async (run) => {
-        await client.sendMessage({
-          chat_id: run.chat_id,
-          text: "⚠️ **Agent bridge restarted.** The active task was interrupted. You can reply with `provide update` or `continue` to resume.",
-        }).catch((err) => console.error(`Failed to send restart notification to Discord channel ${run.chat_id}`, err));
-      },
-     }).then(() => undefined).catch((err) => {
-       console.error("[discord-interactive] orphan reconciliation failed", err);
-       throw err;
-     });
-    void reconciliationReady.then(() => {
-      scheduledRoutineRunner?.start();
-      runContinuationRunner?.start();
-    });
+    scheduledRoutineRunner?.start();
+    runContinuationRunner?.start();
   },
   onError: (err) => console.error("[discord-interactive] gateway error", err),
 });
@@ -175,6 +155,10 @@ const engines = Object.fromEntries(
         maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
         executionCapacityDb: executionCapacityDb ?? undefined,
         hooks: {
+          onRunInterrupted: async (run) => { await client.sendMessage({
+            chat_id: run.chat_id,
+            text: "⚠️ **Agent bridge restarted.** The active task was interrupted. You can reply with `provide update` or `continue` to resume.",
+          }); },
         },
       },
       db,
