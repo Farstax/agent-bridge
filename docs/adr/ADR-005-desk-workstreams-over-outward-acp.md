@@ -134,7 +134,10 @@ should resend with the same `request-id` instead.
 `queue` for outward). `queue` stores the message. `interrupt` stores it, then
 stops the active Run, wherever its owner process is, and the stored message
 runs next. `augment` steers a live turn only when the owner is this process and
-the provider qualified for steering; otherwise it falls back to `queue`.
+the provider qualified for steering; otherwise it falls back to `queue`. The row is
+marked before submission, on every surface: only the provider's explicit
+non-injection answer returns it to the queue, and a lost or ambiguous
+acknowledgement settles `uncertain` without a retry.
 
 **Ownership and recovery.** Any ACP process, or the supervised workspace
 worker, may run queued work: the lane lock and a per-row claim give exactly one

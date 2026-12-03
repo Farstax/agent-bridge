@@ -75,7 +75,13 @@ Next == Fence \/ Unfence \/ Reclaim \/ Stop \/ Expire
         \/ (\E t \in Tokens: Claim(t) \/ ConfigurationBlocked(t) \/ CapacityRejected(t)
              \/ (\E p \in Providers: Admit(t, p))
              \/ (\E r \in Dispositions: Settle(t, r)))
-Spec == Init /\ [][Next]_vars
+\* Progress assumes that stale claims are reclaimed, admitted successors end and
+\* the role fence is not held for ever. It does not assume that any dispatcher
+\* callback returns: the durable successor alone settles the wake.
+Fairness == /\ SF_vars(Reclaim)
+            /\ SF_vars(\E t \in Tokens, r \in Dispositions : Settle(t, r))
+            /\ WF_vars(Unfence)
+Spec == Init /\ [][Next]_vars /\ Fairness
 TypeOK == /\ state \in {"pending", "claimed", "completed", "failed", "expired", "cancelled"}
           /\ token \in Tokens \cup {NoToken} /\ successor \in BOOLEAN
           /\ fenced \in BOOLEAN /\ stopped \in BOOLEAN
@@ -90,6 +96,8 @@ NoRetiredClaim == state = "claimed" => token \notin retired
 StopIsTerminal == stopped => state = "cancelled"
 NoUnauthorisedAdmission == successor => executionProvider \in Providers /\ Allowed(executionProvider)
 ProviderSelectionRespected == successor => executionProvider = DesiredProvider
+\* A claimed wake never stays claimed for ever, whatever its dispatcher reported.
+ClaimSettles == (state = "claimed") ~> (state # "claimed")
 \* Enabledness, not eventual execution: a valid claimed wake must have an
 \* admission transition even after a deliberate switch away from its origin.
 ValidAdmissionEnabled == (token \in Tokens /\ Eligible(token) /\ Allowed(DesiredProvider))

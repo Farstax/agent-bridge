@@ -1,65 +1,144 @@
 ---------------------------- MODULE QueueStop ----------------------------
-EXTENDS Naturals, TLC
-\* One accepted item, one admission epoch, distinct lane acquisitions.
-\* Explicit capacity/augmentation successor transfer is outside this epoch.
-\* Atomic actions abstract SQLite transactions; external effects and process
-\* containment are not proved here. InterruptContained assumes containment.
-CONSTANT Owners, None
-VARIABLES queue, lane, claim, stop, run, link, starts, startsAfterStop, cancelRequested, staleAdmission
-vars == <<queue, lane, claim, stop, run, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-Init == /\ queue = "queued" /\ lane = None /\ claim = None /\ stop = FALSE
-        /\ run = "none" /\ link = FALSE /\ starts = 0 /\ startsAfterStop = FALSE
-        /\ cancelRequested = FALSE /\ staleAdmission = FALSE
-Acquire(o) == /\ lane = None /\ o \in Owners /\ lane' = o
-              /\ UNCHANGED <<queue, claim, stop, run, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-Claim(o) == /\ lane = o /\ queue = "queued" /\ ~stop
-            /\ queue' = "claimed" /\ claim' = o
-            /\ UNCHANGED <<lane, stop, run, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-LoseLane == /\ lane # None /\ lane' = None
-            /\ UNCHANGED <<queue, claim, stop, run, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-Recover(o) == /\ lane = o /\ queue = "claimed" /\ claim # o /\ ~stop
-              /\ queue' = "queued" /\ claim' = None
-              /\ UNCHANGED <<lane, stop, run, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-AdmissionRollback(o) == /\ lane = o /\ queue = "claimed" /\ claim = o /\ ~stop /\ ~link
-                        /\ queue' = "queued" /\ claim' = None
-                        /\ UNCHANGED <<lane, stop, run, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-\* Link is committed in the same transaction as the Run, before dispatch.
-Admit(o) == /\ lane = o /\ queue = "claimed" /\ claim = o /\ ~stop /\ ~link
-            /\ run' = "running" /\ link' = TRUE
-            /\ starts' = starts + 1 /\ startsAfterStop' = (startsAfterStop \/ stop)
-            /\ staleAdmission' = (lane # claim)
-            /\ UNCHANGED <<queue, lane, claim, stop, cancelRequested>>
-Stop == /\ ~stop /\ stop' = TRUE /\ queue' = "discarded" /\ claim' = None
-        /\ cancelRequested' = (run = "running")
-        /\ UNCHANGED <<lane, run, link, starts, startsAfterStop, staleAdmission>>
-\* A contained interruption can settle a Run while its receipt survives.
-InterruptContained == /\ lane = None /\ run = "running"
-                      /\ run' = "failed"
-                      /\ UNCHANGED <<queue, lane, claim, stop, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-Finish(o, s) == /\ lane = o /\ queue = "claimed" /\ claim = o /\ link /\ run = "running" /\ ~stop
-                /\ s \in {"done", "failed", "cancelled"}
-                /\ run' = s /\ queue' = "retired" /\ claim' = None
-                /\ UNCHANGED <<lane, stop, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-FinishStopped == /\ stop /\ run = "running" /\ run' = "cancelled"
-                 /\ UNCHANGED <<queue, lane, claim, stop, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-\* The replacement claimant consumes terminal evidence, not the original prompt.
-Retire(o) == /\ lane = o /\ queue = "claimed" /\ claim = o /\ link /\ ~stop
-             /\ run \in {"done", "failed", "cancelled"}
-             /\ queue' = "retired" /\ claim' = None
-             /\ UNCHANGED <<lane, stop, run, link, starts, startsAfterStop, cancelRequested, staleAdmission>>
-Next == (\E o \in Owners: Acquire(o) \/ Claim(o) \/ Recover(o) \/ AdmissionRollback(o)
-                          \/ Admit(o) \/ Retire(o) \/ (\E s \in {"done", "failed", "cancelled"}: Finish(o,s)))
-        \/ LoseLane \/ Stop \/ InterruptContained \/ FinishStopped
-Spec == Init /\ [][Next]_vars
-TypeOK == /\ queue \in {"queued", "claimed", "discarded", "retired"}
-          /\ lane \in Owners \cup {None} /\ claim \in Owners \cup {None}
-          /\ stop \in BOOLEAN /\ run \in {"none", "running", "done", "failed", "cancelled"}
-          /\ link \in BOOLEAN /\ starts \in Nat /\ startsAfterStop \in BOOLEAN
-          /\ cancelRequested \in BOOLEAN /\ staleAdmission \in BOOLEAN
-NoStaleAdmission == ~staleAdmission
-AtMostOneRun == starts <= 1
-NoAdmissionAfterStop == ~startsAfterStop
-StopSignalsActive == stop /\ run = "running" => cancelRequested
-AdmissionLinked == link <=> (run # "none")
-NoUnadmittedRetirement == queue = "retired" => link /\ run \in {"done", "failed", "cancelled"}
+EXTENDS Naturals, FiniteSets, TLC
+\* One conversation lane, its accepted queue and the owner processes that may
+\* serve it. Every surface uses this one policy (BridgeDb.recoverLane,
+\* EventStore.settleAcceptedRun, queueDisposition.ts).
+\* Atomic actions abstract SQLite transactions. An owner is one process
+\* incarnation: it never returns from the dead. A lapsed lease says nothing
+\* about whether its owner or the owner's provider process is alive.
+\* Capacity deferral and augmentation transfer are separate successor epochs.
+CONSTANTS Owners, None, Items
+VARIABLES
+  alive,       \* owner process incarnations that still exist
+  lane,        \* current lane owner
+  lapsed,      \* the lane lease has expired
+  queue,       \* queued | claimed | retired | discarded, per item
+  claim,       \* claiming owner, per item
+  run,         \* the item's own Run
+  mark,        \* steered_run_id: submitted into another item's running turn
+  effects,     \* how often a provider received the item's instruction
+  provider,    \* a provider process of this lane exists
+  stop,
+  hiccups,     \* bounded transient failures: admission rollback, promptRequired
+  stalls,      \* bounded stalls of a live owner past its lease
+  overlap      \* history: a Run started beside a live provider
+vars == <<alive, lane, lapsed, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
+Terminal == {"done", "failed", "cancelled"}
+Open(i) == queue[i] \in {"queued", "claimed"}
+Running == {i \in Items : run[i] = "running"}
+Holds(o) == lane = o /\ o \in alive
+
+Init == /\ alive = Owners /\ lane = None /\ lapsed = FALSE
+        /\ queue = [i \in Items |-> "queued"] /\ claim = [i \in Items |-> None]
+        /\ run = [i \in Items |-> "none"] /\ mark = [i \in Items |-> FALSE]
+        /\ effects = [i \in Items |-> 0] /\ provider = FALSE
+        /\ stop = FALSE /\ hiccups = 0 /\ stalls = 0 /\ overlap = FALSE
+
+Acquire(o) == /\ o \in alive /\ lane = None /\ \E i \in Items : Open(i)
+              /\ lane' = o /\ lapsed' = FALSE
+              /\ UNCHANGED <<alive, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
+\* A live owner may be paused or stalled past its lease, then renew it.
+Lapse == /\ lane # None /\ ~lapsed /\ lapsed' = TRUE
+         /\ IF lane \in alive THEN stalls < 2 /\ stalls' = stalls + 1 ELSE stalls' = stalls
+         /\ UNCHANGED <<alive, lane, queue, claim, run, mark, effects, provider, stop, hiccups, overlap>>
+Renew(o) == /\ Holds(o) /\ lapsed /\ lapsed' = FALSE
+            /\ UNCHANGED <<alive, lane, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
+\* A supervised owner always remains or restarts; the provider may outlive its owner.
+Crash(o) == /\ o \in alive /\ Cardinality(alive) > 1 /\ alive' = alive \ {o}
+            /\ UNCHANGED <<lane, lapsed, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
+OrphanExit == /\ provider /\ lane \notin alive /\ provider' = FALSE
+              /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, stop, hiccups, stalls, overlap>>
+\* recoverLane: expiry is necessary, never sufficient while a Run is running.
+\* Settles the Run, releases the dead claims and frees the lane atomically.
+Contained == Running = {} \/ (lane \notin alive /\ ~provider)
+Recover(o) == /\ o \in alive /\ lane # None /\ lane # o /\ lapsed /\ Contained
+              /\ lane' = None /\ lapsed' = FALSE
+              /\ run' = [i \in Items |-> IF run[i] = "running" THEN "failed" ELSE run[i]]
+              /\ queue' = [i \in Items |-> IF queue[i] = "claimed" /\ claim[i] = lane THEN "queued" ELSE queue[i]]
+              /\ claim' = [i \in Items |-> IF claim[i] = lane THEN None ELSE claim[i]]
+              /\ UNCHANGED <<alive, mark, effects, provider, stop, hiccups, stalls, overlap>>
+Claim(o, i) == /\ Holds(o) /\ queue[i] = "queued" /\ Running = {}
+               /\ \A j \in Items : j < i => ~Open(j)
+               /\ queue' = [queue EXCEPT ![i] = "claimed"] /\ claim' = [claim EXCEPT ![i] = o]
+               /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
+Owned(o, i) == Holds(o) /\ queue[i] = "claimed" /\ claim[i] = o
+\* The Run and its queue link commit together, before the provider starts.
+Admit(o, i) == /\ Owned(o, i) /\ run[i] = "none" /\ ~mark[i]
+               /\ run' = [run EXCEPT ![i] = "running"] /\ effects' = [effects EXCEPT ![i] = @ + 1]
+               /\ overlap' = (overlap \/ provider) /\ provider' = TRUE /\ lapsed' = FALSE
+               /\ UNCHANGED <<alive, lane, queue, claim, mark, stop, hiccups, stalls>>
+AdmissionRollback(o, i) == /\ Owned(o, i) /\ run[i] = "none" /\ ~mark[i] /\ hiccups < 1
+                           /\ queue' = [queue EXCEPT ![i] = "queued"] /\ claim' = [claim EXCEPT ![i] = None]
+                           /\ hiccups' = hiccups + 1
+                           /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, stop, stalls, overlap>>
+\* Steering: the mark commits before the provider boundary. The provider may or
+\* may not have read the text by the time the acknowledgement arrives or is lost.
+Steer(o, i) == /\ Holds(o) /\ Running # {} /\ queue[i] = "queued" /\ run[i] = "none" /\ ~mark[i]
+               /\ queue' = [queue EXCEPT ![i] = "claimed"] /\ claim' = [claim EXCEPT ![i] = o]
+               /\ mark' = [mark EXCEPT ![i] = TRUE]
+               /\ \E read \in {0, 1} : effects' = [effects EXCEPT ![i] = @ + read]
+               /\ UNCHANGED <<alive, lane, lapsed, run, provider, stop, hiccups, stalls, overlap>>
+\* Injected or uncertain: the row retires. It never returns to the queue.
+SteerSettled(o, i) == /\ Owned(o, i) /\ mark[i]
+                      /\ queue' = [queue EXCEPT ![i] = "retired"] /\ claim' = [claim EXCEPT ![i] = None]
+                      /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
+\* promptRequired is the provider's proof that it did not read the text.
+NotInjected(o, i) == /\ Owned(o, i) /\ mark[i] /\ effects[i] = 0 /\ hiccups < 1
+                     /\ mark' = [mark EXCEPT ![i] = FALSE] /\ hiccups' = hiccups + 1
+                     /\ queue' = [queue EXCEPT ![i] = "queued"] /\ claim' = [claim EXCEPT ![i] = None]
+                     /\ UNCHANGED <<alive, lane, lapsed, run, effects, provider, stop, stalls, overlap>>
+\* settleAcceptedRun: terminal Run and row retirement are one transaction.
+Finish(o, i, s) == /\ Owned(o, i) /\ run[i] = "running" /\ s \in Terminal /\ (stop => s = "cancelled")
+                   /\ run' = [run EXCEPT ![i] = s] /\ provider' = FALSE
+                   /\ queue' = [queue EXCEPT ![i] = "retired"] /\ claim' = [claim EXCEPT ![i] = None]
+                   /\ UNCHANGED <<alive, lane, lapsed, mark, effects, stop, hiccups, stalls, overlap>>
+\* retireAdmittedMessages: the next claimant reads evidence, never the prompt.
+Retire(o, i) == /\ Owned(o, i) /\ (run[i] \in Terminal \/ (mark[i] /\ Running = {}))
+                /\ queue' = [queue EXCEPT ![i] = "retired"] /\ claim' = [claim EXCEPT ![i] = None]
+                /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
+Unlock(o) == /\ Holds(o) /\ Running = {} /\ \A i \in Items : ~Open(i)
+             /\ lane' = None /\ lapsed' = FALSE
+             /\ UNCHANGED <<alive, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
+\* User Stop discards accepted work and requires the running Run to end cancelled.
+Stop == /\ ~stop /\ stop' = TRUE
+        /\ queue' = [i \in Items |-> IF Open(i) THEN "discarded" ELSE queue[i]]
+        /\ claim' = [i \in Items |-> None]
+        /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, hiccups, stalls, overlap>>
+FinishStopped(o) == /\ Holds(o) /\ stop /\ \E i \in Running :
+                         run' = [run EXCEPT ![i] = "cancelled"]
+                    /\ provider' = FALSE
+                    /\ UNCHANGED <<alive, lane, lapsed, queue, claim, mark, effects, stop, hiccups, stalls, overlap>>
+
+Serve(o) == \/ Acquire(o) \/ Recover(o) \/ Unlock(o) \/ FinishStopped(o)
+            \/ \E i \in Items : Claim(o, i) \/ Admit(o, i) \/ SteerSettled(o, i) \/ Retire(o, i)
+                                \/ \E s \in Terminal : Finish(o, i, s)
+Next == \/ Lapse \/ OrphanExit \/ Stop
+        \/ \E o \in Owners : \/ Serve(o) \/ Renew(o) \/ Crash(o)
+                             \/ \E i \in Items : AdmissionRollback(o, i) \/ Steer(o, i) \/ NotInjected(o, i)
+\* A live process keeps serving, an orphaned provider eventually exits and an
+\* unrenewed lease eventually lapses. A live owner stalls finitely often; nothing
+\* assumes that a given owner lives.
+Fairness == /\ WF_vars(OrphanExit)
+            /\ WF_vars(lane \notin alive /\ Lapse)
+            /\ \A o \in Owners : SF_vars(Serve(o))
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+TypeOK == /\ alive \subseteq Owners /\ lane \in Owners \cup {None} /\ lapsed \in BOOLEAN
+          /\ queue \in [Items -> {"queued", "claimed", "retired", "discarded"}]
+          /\ claim \in [Items -> Owners \cup {None}] /\ run \in [Items -> {"none", "running"} \cup Terminal]
+          /\ mark \in [Items -> BOOLEAN] /\ effects \in [Items -> 0..2] /\ provider \in BOOLEAN
+          /\ stop \in BOOLEAN /\ hiccups \in 0..1 /\ stalls \in 0..2 /\ overlap \in BOOLEAN
+\* Admission and steering together deliver an instruction at most once.
+AtMostOneEffect == \A i \in Items : effects[i] <= 1
+\* Lease expiry never puts a second Run beside a live provider.
+NoSecondProvider == ~overlap
+OneRunningRun == Cardinality(Running) <= 1
+RunningRunHasLane == Running # {} => lane # None
+NoRetirementWithoutEvidence == \A i \in Items : queue[i] = "retired" => run[i] \in Terminal \/ mark[i]
+MarkedNeverAdmitted == \A i \in Items : ~(mark[i] /\ run[i] # "none")
+\* Recovery progress: every accepted item reaches a disposition, every Run ends
+\* and the lane is freed, whichever owner dies at whichever step.
+EveryItemSettles == \A i \in Items : <>(~Open(i))
+EveryRunEnds == \A i \in Items : (run[i] = "running") ~> (run[i] \in Terminal)
+LaneIsFreed == []<>(lane = None \/ \E i \in Items : Open(i))
 =============================================================================

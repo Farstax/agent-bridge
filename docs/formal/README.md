@@ -21,9 +21,28 @@ For changes to critical durable or concurrent lifecycle behaviour—Run/Stop, cl
 4. Map **model action → actual guard/SQL or OS boundary → executable regression → limitation** in [TRANSITION-MAP.md](TRANSITION-MAP.md). Keep real-process, SQLite/WAL, provider, Stop, rollback, restart and delivery tests when a model cannot prove those boundaries.
 5. Existing [TDD and release-readiness guidance](../../AGENTS.md) owns implementation and review. Bounded TLC does **not** prove implementation refinement, liveness, continuous OS exclusion or exactly-once external effects. Do not create a second state manager, approval gate or verification framework.
 
-## #1169 model revisions (TLC pending)
+## #1169 model revisions
 
-The revised QueueStop and RunTerminal models include durable admission correlation, pre-admission rollback, claim recovery without replay and terminal retirement. OrdinaryContinuation and CapacityWait represent a distinct proven pre-submission capacity rejection that may rotate the claim. All historical TLC counts and mutation results below apply only to their stated earlier revisions; run the affected configurations against the final reviewed head before merge.
+Checked with TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), Temurin 21.0.13.1. Each configuration completed with exit code 0 and no violation:
+
+| Model | Generated | Distinct | Depth | Properties |
+| --- | ---: | ---: | ---: | --- |
+| `QueueStop` (2 owners, 2 items) | 19,846 | 7,361 | 16 | 7 invariants; every item settles, every Run ends, the lane is freed |
+| `OrdinaryContinuation` | 18,480 | 5,888 | 9 | 8 invariants; a claimed wake never stays claimed |
+| `CapacityWait` | 66 | 44 | 6 | configured invariants |
+| `RunTerminal` | 5 | 5 | 3 | configured invariants |
+
+`QueueStop` now separates lease expiry, owner death and provider survival, adds steering and checks recovery progress. Guard mutations give the expected counterexamples, then the specification was restored:
+
+| Mutation | TLC result |
+| --- | --- |
+| Expiry alone replaces a live owner | `NoSecondProvider` violated |
+| A lane is not released while its queue has input | progress violated (the #1330 dead-owner deadlock) |
+| An uncertain steering acknowledgement returns to the queue | `AtMostOneEffect` violated |
+| Recovery drops the row's Run link | `AtMostOneEffect` violated |
+| Recovery frees the lane without settling its Run | `RunningRunHasLane` violated |
+
+Progress assumes that a live owner stalls past its lease finitely often, an orphaned provider process exits and one supervised owner exists. Without the first assumption two live owners that stall before every admission can exchange an empty lane for ever; no Run starts in that behaviour. Historical counts below apply only to their stated revisions.
 
 ## Historical investigation and model notes
 
