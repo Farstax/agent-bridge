@@ -11,7 +11,7 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { LockRepository, type ExecutionLaneHandle, type ExecutionLockRecord } from "./repositories/lockRepository.js";
+import { LockRepository, type ExecutionLaneHandle } from "./repositories/lockRepository.js";
 import { ExecutionCapacityRepository, type ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 /** Occurrence key marking a /btw side question held for execution capacity. */
@@ -26,7 +26,6 @@ import { SettingsRepository } from "./repositories/settingsRepository.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
 import { areRunProcessesAbsent, getRunOwnedProcessState, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
 
-type OrphanProcessState = "live" | "absent" | "ambiguous";
 export type ReconciliationContainment = "proven" | "unproven" | "ambiguous";
 export type ReconciliationLockState = "absent" | "live" | "stale" | "ambiguous";
 
@@ -275,12 +274,10 @@ export class BridgeDb {
     this.conversations = new ConversationRepository(raw);
   }
 
+  /** Every durable transition reads before it writes. A deferred transaction
+   * would fail at once with SQLITE_BUSY_SNAPSHOT when another surface process
+   * commits in between, which the busy timeout cannot retry. */
   runInTransaction<T>(operation: () => T): T {
-    return this.raw.transaction(operation)();
-  }
-
-  /** Serialize a short read/modify/write transaction before observing shared execution state. */
-  runInImmediateTransaction<T>(operation: () => T): T {
     return this.raw.transaction(operation).immediate();
   }
 
@@ -355,7 +352,7 @@ export class BridgeDb {
     if (runs.length && !(isOwnerProcessAbsent(lock.acquisition_id)
       && areRunProcessesAbsent(runs.map((run) => run.run_id)))) return [];
     try {
-      return this.runInImmediateTransaction(() => {
+      return this.runInTransaction(() => {
         const current = abandoned();
         if (current.length !== runs.length || current.some((run, index) => run.run_id !== runs[index].run_id)
           || !this.locks.releaseExact(lock)) throw new ReconciliationLostRace();
@@ -380,7 +377,7 @@ export class BridgeDb {
     const recovered = this.locks.listLocks(surface).flatMap((lock) => this.recoverLane(surface, lock.chat_key));
     for (const run of this.runs.listRunningRuns(surface)) {
       if (this.locks.hasLaneLock(surface, run.chat_id) || !areRunProcessesAbsent([run.run_id])) continue;
-      const settled = this.runInImmediateTransaction(() => {
+      const settled = this.runInTransaction(() => {
         if (this.locks.hasLaneLock(surface, run.chat_id) || this.getRun(run.run_id)?.status !== "running") return false;
         this._settleInterruptedRun(run);
         return true;
@@ -590,7 +587,7 @@ export class BridgeDb {
     token: string,
   ): ExecutionLaneHandle | null {
     assertExecutionScope(surface, chatKey);
-    return this.runInImmediateTransaction(() => {
+    return this.runInTransaction(() => {
       const pending = this.raw.prepare(
         "SELECT 1 FROM pending_messages WHERE surface = ? AND scheduled_occurrence_key = ? LIMIT 1",
       ).get(surface, requestKey);
@@ -632,7 +629,7 @@ export class BridgeDb {
     | { kind: "blocked" }
     | { kind: "full" } {
     assertExecutionScope(surface, chatKey);
-    return this.runInImmediateTransaction(() => {
+    return this.runInTransaction(() => {
       const existing = this.raw.prepare(
         "SELECT id FROM pending_messages WHERE surface = ? AND scheduled_occurrence_key = ? ORDER BY id LIMIT 1",
       ).get(surface, msg.scheduledOccurrenceKey) as { id: number } | undefined;

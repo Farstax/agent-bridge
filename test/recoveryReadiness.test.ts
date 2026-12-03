@@ -30,7 +30,7 @@ describe("abandoned-lane recovery guards", () => {
     const lane = db.acquireLock(SURFACE, "chat-1")!;
     const admitted = db.enqueueMsg(SURFACE, "chat-1", { prompt: "admitted", chatId: 1, chatType: "private" });
     db.claimNextPendingMsg(lane);
-    db.runInImmediateTransaction(() => {
+    db.runInTransaction(() => {
       db.insertRun("run-a", identity, "codex");
       db.linkPendingMsgsToRun(lane, [admitted], "run-a");
     });
@@ -113,7 +113,7 @@ describe("abandoned-lane recovery guards", () => {
     expect(next).not.toBeNull();
     // Run admission is lane-fenced, so the late owner can no longer start work.
     expect(() => db.runWithLockFence(stale, () => db.insertRun("late", identity, "codex"))).toThrow("ownership lost");
-    expect(() => db.runInImmediateTransaction(() => db.linkPendingMsgsToRun(stale, [row], "late"))).toThrow();
+    expect(() => db.runInTransaction(() => db.linkPendingMsgsToRun(stale, [row], "late"))).toThrow();
     expect(db.claimNextPendingMsg(next)?.id).toBe(row);
     expect(db.listRunningRuns(SURFACE)).toEqual([]);
   });

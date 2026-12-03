@@ -75,7 +75,7 @@ import { BTW_PENDING_OCCURRENCE_KEY, ExecutionLockLostError, type BridgeDb, type
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity, type RunExecutionCapacity } from "./executionCapacity.js";
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
-import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
+import { linkScheduledOccurrenceRun, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
 import { SCRATCHPAD_GUIDANCE, prependHandoffModel, prependProviderFallbackContinuation } from "./promptWrapping.js";
 import {
@@ -88,8 +88,8 @@ import {
   type FinalDeliveryPhase,
 } from "./executionLaneCoordinator.js";
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
-import { cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinarySuccessorDisposition, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice, type RunContinuation } from "./runContinuation.js";
-import { capacityRetryAfterSeconds, capacityWaitNotice, combineCapacityRetryOpportunities, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
+import { cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice, type RunContinuation } from "./runContinuation.js";
+import { capacityWaitNotice, combineCapacityRetryOpportunities, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
 export interface HookContext {
   chatId: number | string;
@@ -849,7 +849,7 @@ export class BridgeEngine {
       // the claim fail; after the claim, the ordinary durable lane owns stop.
       if (preProviderScope && !this.laneCoordinator.claimPreProviderIngress(this._executionLane(chatKey), preProviderScope)) return "fenced";
       this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
-      const admission = this.db.runInImmediateTransaction(() => {
+      const admission = this.db.runInTransaction(() => {
         if (ordinaryId && !ordinaryContinuationAdmission(this.db, identity, ordinaryId, ordinaryClaimToken)) return null;
         const result = this.db.admitMessage(this.surfaceIdentity, chatKey, {
           prompt, chatId, threadId, chatType, userId, attachments,
@@ -966,7 +966,7 @@ export class BridgeEngine {
       });
       // Establish the successor before the first provider instruction can run.
       // Admission and correlation either both commit or both roll back.
-      this._runWithFence(laneHandle, () => this.db.runInImmediateTransaction(() => {
+      this._runWithFence(laneHandle, () => this.db.runInTransaction(() => {
         if (claimedPendingIds.some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
         for (const key of scheduledOccurrenceKeys) {
@@ -1366,7 +1366,7 @@ export class BridgeEngine {
     beforeDiscard?: () => void,
     afterDiscard?: (pending: DiscardedPendingMessage[]) => void,
   ): DiscardedPendingMessage[] {
-    const pending = db.runInImmediateTransaction(() => {
+    const pending = db.runInTransaction(() => {
       beforeDiscard?.();
       const rows = db.discardPendingMsgs(surfaceIdentity, chatKey);
       for (const queued of rows) {

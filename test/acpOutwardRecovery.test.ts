@@ -50,7 +50,7 @@ describe("outward ACP crash recovery", () => {
         prompt: "interrupted objective", chatId: identity.chatKey, chatType: "acp",
       });
       expect(db.claimNextPendingMsg(lane)?.id).toBe(admitted);
-      db.runInImmediateTransaction(() => {
+      db.runInTransaction(() => {
         db!.insertRun("interrupted-provider", identity, "codex");
         db!.linkPendingMsgsToRun(lane, [admitted], "interrupted-provider");
       });

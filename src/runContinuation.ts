@@ -1164,7 +1164,7 @@ export function deferCapacityBeforeAdmission(
   db: BridgeDb, identity: { surfaceIdentity: string; chatKey: string },
   id: string, claimantToken: string, nowMs = Date.now(),
 ): boolean {
-  return db.runInImmediateTransaction(() => {
+  return db.runInTransaction(() => {
     const current = parse(db.getSetting(key(id)) ?? "");
     if (!current?.capacityWait || current.state !== "claimed" || !claimantToken
         || current.claimToken !== claimantToken || current.surfaceIdentity !== identity.surfaceIdentity
@@ -1221,7 +1221,7 @@ export async function scanRunContinuations(
       // Reconcile a linked successor even beyond the wait's original expiry.
       // Never convert an admitted successor into an expiry notice or a retry.
       if (candidate.successorRunId) {
-        db.runInImmediateTransaction(() => {
+        db.runInTransaction(() => {
           const current = parse(db.getSetting(key(candidate.id)) ?? "");
           if (current?.capacityWait && (current.state === "pending" || current.state === "claimed")) {
             reconcileLinkedCapacitySuccessor(db, current, nowMs);

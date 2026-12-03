@@ -184,7 +184,7 @@ export class EventStore {
    */
   static settleAcceptedRun(db: BridgeDb, input: AcceptedRunSettlement): AcceptedRunResult {
     const { lane, runId } = input;
-    return db.runWithLockFence(lane, () => db.runInImmediateTransaction((): AcceptedRunResult => {
+    return db.runWithLockFence(lane, (): AcceptedRunResult => {
       const run = db.getRun(runId);
       if (!run) return { kind: "retained" };
       if (run.surface_identity !== lane.surface || run.chat_id !== lane.chatKey) throw new Error("settlement Run authority lost");
@@ -221,7 +221,7 @@ export class EventStore {
       }
       if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
       return { kind: "terminal", status };
-    }));
+    });
   }
 
   /** The lane was lost without a recovery that settled this Run. Its own owner

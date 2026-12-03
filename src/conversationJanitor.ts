@@ -292,7 +292,7 @@ export function reapManagedConversationArtifacts(db: BridgeDb, workspaceRoot: st
   const releaseCommit = installedReleaseCommit();
   const script = fileURLToPath(new URL("../scripts/reap-tmp-artifacts.sh", import.meta.url));
   for (const directory of directories) {
-    if (!db.runInImmediateTransaction(() => canReapConversationArtifacts(db.raw, directory.key))) {
+    if (!db.runInTransaction(() => canReapConversationArtifacts(db.raw, directory.key))) {
       console.log("[reap-tmp-artifacts] managed conversation cleanup deferred (execution or pending work): " + directory.root);
       continue;
     }
@@ -309,7 +309,7 @@ export function reapManagedConversationArtifacts(db: BridgeDb, workspaceRoot: st
       // checkout. Revalidate persisted ownership under that same transaction.
       // One candidate per transaction; no persistent maintenance fence.
       const started = Date.now();
-      const admitted = db.runInImmediateTransaction(() => {
+      const admitted = db.runInTransaction(() => {
         if (!directory.stillOwned() || !safeDirectory(directory.root)
           || !checkout.startsWith(directory.root + sep) || !safeDirectory(checkout, lstatSync(directory.root).dev)
           || !canReapConversationArtifacts(db.raw, directory.key)) return false;

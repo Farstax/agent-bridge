@@ -157,7 +157,7 @@ describe("cross-engine queue recovery", () => {
       const id = db.enqueueMsg(SURFACE, chatKey, { prompt: "interrupted objective", chatId: 100, chatType: "private" });
       const handle = db.acquireLock(SURFACE, chatKey)!;
       db.claimPendingMsgs(handle);
-      db.runInImmediateTransaction(() => {
+      db.runInTransaction(() => {
         db.insertRun("interrupted", { surfaceIdentity: SURFACE, chatKey }, "codex");
         db.linkPendingMsgsToRun(handle, [id], "interrupted");
         db.releasePendingClaim(handle, id);

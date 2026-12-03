@@ -63,7 +63,7 @@ export function refuseQueuedMessage(
   db: BridgeDb, lane: ExecutionLaneHandle, row: QueueRow, disposition: QueueDisposition,
   project?: QueueProjection, claimToken?: string, detail?: string,
 ): boolean {
-  return db.runInImmediateTransaction(() => {
+  return db.runInTransaction(() => {
     const admission = db.getPendingAdmission(lane, row.id);
     if (!admission || admission.admittedRunId || admission.steeredRunId) return false;
     if (!db.completePendingMsg(lane, row.id)) return false;
@@ -98,7 +98,7 @@ export function retireAdmittedMessages<T extends QueueRow>(
     // This lane is owned now, so a Run still marked running lost its settlement.
     const abandoned = ownRun()?.status === "running";
     if (abandoned && !areRunProcessesAbsent([admittedRunId!])) { waiting = true; continue; }
-    const disposition = db.runInImmediateTransaction(() => {
+    const disposition = db.runInTransaction(() => {
       if (abandoned) db.settleInterruptedRun(lane, admittedRunId!);
       const run = ownRun();
       const key = row.scheduledOccurrenceKey;
@@ -163,7 +163,7 @@ export async function steerClaimedMessages(db: BridgeDb, input: {
 }): Promise<{ verdict: SteerVerdict; owned: boolean; detachedTurn: boolean }> {
   const { lane, rows } = input;
   const ids = rows.map((row) => row.id);
-  const begun = db.runInImmediateTransaction(() => input.mayBegin?.() !== false && db.markPendingSteered(lane, ids));
+  const begun = db.runInTransaction(() => input.mayBegin?.() !== false && db.markPendingSteered(lane, ids));
   if (!begun) {
     for (const id of ids) db.releasePendingClaim(lane, id);
     return { verdict: "not_injected", owned: false, detachedTurn: false };
@@ -172,7 +172,7 @@ export async function steerClaimedMessages(db: BridgeDb, input: {
   try { outcome = (await input.steer(rows.map((row) => row.prompt).join("\n\n"))).outcome; }
   catch (error) { console.warn(`[steering] acknowledgement lost surface=${lane.surface} chatKey=${lane.chatKey}`, error); }
   const verdict: SteerVerdict = outcome === "injected" ? "injected" : outcome === "promptRequired" ? "not_injected" : "uncertain";
-  const owned = db.runInImmediateTransaction(() => {
+  const owned = db.runInTransaction(() => {
     const stillOwned = ids.every((id) => db.ownsPendingClaim(lane, id));
     input.project(verdict, stillOwned);
     if (verdict === "not_injected") db.clearPendingSteered(lane, ids);

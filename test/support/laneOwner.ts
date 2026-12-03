@@ -13,7 +13,7 @@ if (shape === "direct") {
 } else {
   const admitted = db.enqueueMsg(surface, chatKey, message("admitted before crash"));
   db.claimNextPendingMsg(lane);
-  db.runInImmediateTransaction(() => {
+  db.runInTransaction(() => {
     db.insertRun("interrupted-run", { surfaceIdentity: surface, chatKey }, "codex");
     db.linkPendingMsgsToRun(lane, [admitted], "interrupted-run");
   });

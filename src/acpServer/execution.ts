@@ -31,17 +31,17 @@ import { lookupProviderSession, persistProviderSession } from "../providers/sess
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
-import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
+import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { fetchCodexCapacityResetAt } from "../codexUsage.js";
 import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
-import type { BotKind, BridgeConfig, CliResult, RouteableBotKind } from "../types.js";
+import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
 import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, ordinarySuccessorDisposition, deferCapacityBeforeAdmission, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
@@ -548,7 +548,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   async manageSchedule(session: OutwardAcpSessionRecord, kind: "continuation" | "routine", id: string, action: string): Promise<void> {
     const { db, lookupSession } = this.options;
     const unknown = () => acp.RequestError.invalidParams({ field: "id" }, "unknown schedule in this Workstream");
-    const capacity = db.runInImmediateTransaction(() => {
+    const capacity = db.runInTransaction(() => {
       const current = lookupSession?.(session.sessionId);
       if (!current || current.conversationId !== session.conversationId || current.cwd !== session.cwd) throw unknown();
       if (kind === "continuation") {
@@ -842,7 +842,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         lane = null;
       }
       if (!lane) {
-        if (input.capacityResume && db.runInImmediateTransaction(() =>
+        if (input.capacityResume && db.runInTransaction(() =>
           !db.getSetting(stopFenceKey(conversationId)) &&
           deferCapacityBeforeAdmission(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: conversationId },
             input.capacityResume!.id, input.capacityResume!.claimToken))) {
@@ -867,7 +867,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   private replayRequest(session: OutwardAcpSessionRecord, requestId: string): acp.PromptResponse | null {
     const { db } = this.options;
     const key = requestKey(session, requestId);
-    return db.runInImmediateTransaction(() => {
+    return db.runInTransaction(() => {
       const settled = db.getSetting(queueReceiptKey(key));
       if (settled) return this.storedQueueReceipt(settled, requestId);
       // A durable Run is stronger evidence than a surviving queue row.
@@ -1612,7 +1612,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     try {
       // Authorisation for a queued Run commits with its single queue admission;
       // an independent worker cannot drain it between enqueue and consent.
-      admission = db.runInImmediateTransaction(() => {
+      admission = db.runInTransaction(() => {
         if (input.ordinaryResume) {
           const wake = ordinaryContinuationAdmission(db, this.identity(session), input.ordinaryResume.id, input.ordinaryResume.claimToken);
           if (!wake || wake.outwardSessionId !== session.sessionId || wake.provider !== input.ordinaryResume.provider) {
@@ -1756,7 +1756,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
 
   private writeQueueReceipt(key: string, receipt: Record<string, unknown>): void {
     const { db } = this.options;
-    db.runInImmediateTransaction(() => {
+    db.runInTransaction(() => {
       // Stop's terminal receipt is authoritative, including across ACP processes.
       const prior = db.getSetting(queueReceiptKey(key));
       if (receipt.status !== "cancelled") {
@@ -1837,7 +1837,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         typeof sessionId !== "string" || routine.ownerKey !== outwardRoutineOwnerKey(sessionId) ||
         (key !== scheduledOccurrenceKey(routine.id, intendedAt) &&
          key !== scheduledOccurrenceKey(routine.id, intendedAt, "manual"))) return "failed";
-    return db.runInImmediateTransaction(() => {
+    return db.runInTransaction(() => {
       const session = lookupSession?.(sessionId);
       if (!session || session.archivedAt || session.conversationId !== routine.chatKey ||
           !isAbsolute(session.cwd)) return "failed";
@@ -1954,7 +1954,7 @@ function clearSetting(db: BridgeDb, key: string): void {
 }
 
 function clearSettledStopFence(db: BridgeDb, conversationId: string): boolean {
-  return db.runInImmediateTransaction(() => {
+  return db.runInTransaction(() => {
     const running = db.listRunningRuns(OUTWARD_ACP_SURFACE).some((run) => run.chat_id === conversationId);
     // Queue rows admitted after Stop belong to the next Run, not the stopped
     // one. They must not prevent this execution fence from clearing.

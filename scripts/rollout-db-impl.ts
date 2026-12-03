@@ -1260,7 +1260,7 @@ async function main(): Promise<void> {
       const db = new BridgeDb(raw, { serviceId: "rollout:controlled-reconciliation", runId: "rollout:controlled-reconciliation", leaseMs: 90_000 });
       const auditIdsBefore = new Set((raw.prepare("SELECT id FROM reconciliation_audit").all() as Array<{ id: string }>).map((row) => row.id));
       try {
-        db.runInImmediateTransaction(() => {
+        db.runInTransaction(() => {
           reconcileContainedLegacyCapacityClaims(raw, options.reason!);
           db.reconcileControlledRollout({
             reason: options.reason!,

@@ -646,7 +646,7 @@ describe("outward ACP durable queue ownership", () => {
           input.onProviderRecoveryDecision?.("capacity", true);
           // Model the Stop transaction winning immediately before retry receipt
           // settlement: the queue row is gone and the cancelled receipt is durable.
-          f.db.runInImmediateTransaction(() => {
+          f.db.runInTransaction(() => {
             f.db.deletePendingMsg(rowId);
             f.db.setSetting(`outward-queue-receipt:${key}`, JSON.stringify({ outcome: "settled", status: "cancelled", reason: "stopped" }));
           });
@@ -726,7 +726,7 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.claimNextPendingMsg(lane)?.id).toBe(rowId);
       f.db.insertRun("completed-before-stop-settlement", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
       f.db.updateRunCompleted("completed-before-stop-settlement", "done", null);
-      f.db.runInImmediateTransaction(() => {
+      f.db.runInTransaction(() => {
         f.db.deletePendingMsg(rowId);
         f.db.setSetting(`outward-queue-receipt:${key}`, JSON.stringify({ outcome: "settled", status: "cancelled", reason: "stopped" }));
       });
