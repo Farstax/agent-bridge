@@ -537,6 +537,28 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
       .toEqual([["user", "original work"], ["user", "added instruction"], ["assistant", "answer"]]);
   });
 
+  it("keeps the conversation moving when the write that records a steering result fails", async () => {
+    const finish = gate(); const started = gate();
+    const executed: string[] = []; const steered: string[] = [];
+    const h = harness(surface, async (prompt, opts) => {
+      executed.push(prompt);
+      opts.onSteerReady?.(async (text: string) => { steered.push(text); return { outcome: "injected" }; });
+      if (executed.length === 1) { started.open(); await finish.wait; }
+      return { text: "answer", sessionId: "native" };
+    }, { busy: "augment" });
+    const first = h.submit("1", "original work"); await started.wait;
+    vi.spyOn(h.db, "retireSteeredMsgs").mockImplementationOnce(() => { throw new Error("database is locked"); });
+    await h.submit("1", "added instruction").catch(() => undefined);
+    finish.open(); await first;
+    await vi.waitFor(() => expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(false), { timeout: 3_000 });
+    await h.submit("1", "next task"); await h.drain("1");
+    // The submitted instruction is retired as uncertain; it never runs a second time.
+    await vi.waitFor(() => expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0));
+    expect(steered).toEqual(["added instruction"]);
+    expect(executed).toHaveLength(2);
+    expect(executed[1]).toContain("next task");
+  }, 10_000);
+
   // An augmentation in flight is never abort authority for the original Run.
   it.each([
     ["none", "quota"], ["rpc", "quota"], ["none", "outcome"], ["rpc", "outcome"], ["stop", "quota"], ["stop", "outcome"],

@@ -27,7 +27,7 @@ Checked with TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543b
 
 | Model | Generated | Distinct | Depth | Properties |
 | --- | ---: | ---: | ---: | --- |
-| `QueueStop` (2 owners, 2 items) | 19,846 | 7,361 | 16 | 7 invariants; every item settles, every Run ends, the lane is freed |
+| `QueueStop` (2 owners, 2 items) | 28,478 | 10,305 | 16 | 8 invariants; every item settles, every Run ends, the lane is freed |
 | `OrdinaryContinuation` | 18,480 | 5,888 | 9 | 8 invariants; a claimed wake never stays claimed |
 | `CapacityWait` | 66 | 44 | 6 | configured invariants |
 | `RunTerminal` | 5 | 5 | 3 | configured invariants |
@@ -286,7 +286,9 @@ failed with "execution lane ownership lost".
 
 TLC 2.19: QueueStop 28,478 generated / 10,305 distinct states, depth 16;
 QueueStopLegacy 4,166 / 1,542, depth 15. Eight invariants and three progress
-properties passed on both. Removing the fence guard from `Claim` violates
+properties passed on both. `Retire` already covers a steered row whose result was not
+recorded; `claimNextPendingMsg` now returns such a row to its own drainer, and the
+cross-surface test injects that write failure. Removing the fence guard from `Claim` violates
 `NoStaleAbort` (1,864 generated, 990 distinct, depth 8). These counts supersede
 the QueueStop counts above. Blocked acknowledgements, notices, kernel processes
 and capacity-release writes are outside the model.

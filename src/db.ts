@@ -1070,21 +1070,24 @@ export class BridgeDb {
         UPDATE pending_messages SET state = 'queued', claim_run_id = NULL, claim_acquisition_id = NULL, claimed_at = NULL
         WHERE surface = ? AND chat_key = ? AND state = 'claimed' AND (claim_run_id IS NOT ? OR claim_acquisition_id IS NOT ?)
       `).run(surface, chatKey, handle.runId, handle.acquisitionId);
+      // No Run is active when the drainer claims. A steered row that this owner
+      // still holds lost its disposition: return it, so that it can be retired.
       const active = this.raw.prepare(`
         SELECT 1 FROM pending_messages
-        WHERE surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ? LIMIT 1
+        WHERE surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ?
+          AND steered_run_id IS NULL LIMIT 1
       `).get(surface, chatKey, handle.runId, handle.acquisitionId);
       if (active) return null;
       const row = this.raw.prepare(`
         SELECT id, chat_key AS chatKey, prompt, chat_id AS chatId, thread_id AS threadId, chat_type AS chatType, user_id AS userId,
                state, claim_run_id AS claimRunId, claim_acquisition_id AS claimAcquisitionId, attachments_json AS attachmentsJson,
                scheduled_occurrence_key AS scheduledOccurrenceKey
-        FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' ORDER BY id ASC LIMIT 1
+        FROM pending_messages WHERE surface = ? AND chat_key = ? AND (state = 'queued' OR steered_run_id IS NOT NULL) ORDER BY id ASC LIMIT 1
       `).get(surface, chatKey) as any;
       if (!row) return null;
       const changed = this.raw.prepare(`
         UPDATE pending_messages SET state = 'claimed', claim_run_id = ?, claim_acquisition_id = ?, claimed_at = ?
-        WHERE id = ? AND state = 'queued'
+        WHERE id = ? AND (state = 'queued' OR steered_run_id IS NOT NULL)
       `).run(handle.runId, handle.acquisitionId, new Date().toISOString(), row.id).changes;
       if (changed !== 1) return null;
       const { attachmentsJson, state: _state, claimRunId: _claimRunId, claimAcquisitionId: _claimAcquisitionId, ...claimed } = row;
