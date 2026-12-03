@@ -872,36 +872,28 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   private replayRequest(session: OutwardAcpSessionRecord, requestId: string): acp.PromptResponse | null {
     const { db } = this.options;
     const key = requestKey(session, requestId);
-    const settled = db.getSetting(queueReceiptKey(key));
-    if (settled) return this.storedQueueReceipt(settled, requestId);
-    const queuedId = db.getPendingMessageIdByCorrelationKey(OUTWARD_ACP_SURFACE, key);
-    if (queuedId !== null) {
-      const position = db.pendingMessagePosition(OUTWARD_ACP_SURFACE, session.conversationId, queuedId);
-      if (position === 0) {
-        const runId = db.getSetting(queueRunLinkKey(key));
-        const run = runId ? db.getRun(runId) : null;
-        if (run?.status === "running") return this.queueReceipt("running", { requestId, runId });
-        // A claimed queue row without a persisted Run has not started.
-        return this.queueReceipt("queued", { requestId, queueId: queuedId, position: 0, mode: this.busyMode(session) });
-      }
-      return this.queueReceipt("queued", {
-        queueId: queuedId, mode: this.busyMode(session), requestId,
-        position,
-      });
-    }
     return db.runInImmediateTransaction(() => {
+      const settled = db.getSetting(queueReceiptKey(key));
+      if (settled) return this.storedQueueReceipt(settled, requestId);
+      // A durable Run is stronger evidence than a surviving queue row.
       const linkedRun = db.getSetting(queueRunLinkKey(key));
-      if (!linkedRun) return null;
-      const run = db.getRun(linkedRun);
-      if (run && run.surface_identity === OUTWARD_ACP_SURFACE && run.chat_id === session.conversationId) {
-        if (run.status === "running") return this.queueReceipt("running", { requestId, runId: linkedRun });
-        this.writeQueueReceipt(key, { status: run.status, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}), runId: linkedRun });
+      if (linkedRun) {
+        const run = db.getRun(linkedRun);
+        if (run && run.surface_identity === OUTWARD_ACP_SURFACE && run.chat_id === session.conversationId) {
+          if (run.status === "running") return this.queueReceipt("running", { requestId, runId: linkedRun });
+          this.writeQueueReceipt(key, { status: run.status, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}), runId: linkedRun });
+        } else {
+          this.writeQueueReceipt(key, { status: "failed", reason: run ? "run_authority_lost" : "interrupted" });
+        }
         clearSetting(db, queueRunLinkKey(key));
-        return this.queueReceipt("settled", { requestId, status: run.status, runId: linkedRun });
+        return this.storedQueueReceipt(db.getSetting(queueReceiptKey(key))!, requestId);
       }
-      this.writeQueueReceipt(key, { status: "failed", reason: run ? "run_authority_lost" : "interrupted" });
-      clearSetting(db, queueRunLinkKey(key));
-      return this.queueReceipt("settled", { requestId, status: "failed" });
+      const queuedId = db.getPendingMessageIdByCorrelationKey(OUTWARD_ACP_SURFACE, key);
+      if (queuedId === null) return null;
+      return this.queueReceipt("queued", {
+        requestId, queueId: queuedId, mode: this.busyMode(session),
+        position: db.pendingMessagePosition(OUTWARD_ACP_SURFACE, session.conversationId, queuedId),
+      });
     });
   }
 
@@ -999,6 +991,22 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let exhaustedReason: string | null = null;
     let clearLivePreview: (() => void) | null = null;
     let settleLiveUpdates: (() => Promise<void>) | null = null;
+    // Project the terminal disposition inside the same fenced SQLite write
+    // as the Run, transcript and native session. Only filesystem cleanup
+    // remains after the commit. Capacity handoff has its own atomic transfer.
+    const settleReceipt = (): "committed" | "settled" | undefined => {
+      if (routineKey) linkScheduledOccurrenceRun(db, routineKey, runId);
+      if (queued) return this.settleQueuedThroughCore(input.session, queued, runId);
+      if (idempotencyKey) this.settleDirect(idempotencyKey, runId);
+      return undefined;
+    };
+    const settleAccepted = (operation: () => void): void => {
+      const disposition = db.runWithLockFence(lane, () => db.runInTransaction(() => {
+        operation();
+        return settleReceipt();
+      }));
+      if (queued) queued.coreOutcome = disposition;
+    };
     try {
       const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.session.conversationId };
       // Validate actual lane ownership inside the same transaction as Run
@@ -1163,8 +1171,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
 
       if (active.cancelRequested) {
-        eventStore.collect(cancelledEvent(runId, provider, input.session, active.cancelReason ?? "shutdown"));
-        eventStore.finalizeRun(runId);
+        settleAccepted(() => {
+          eventStore!.collect(cancelledEvent(runId, provider, input.session, active!.cancelReason ?? "shutdown"));
+          eventStore!.finalizeRun(runId, { status: "cancelled", reason: active!.cancelReason ?? "shutdown" });
+        });
         return { stopReason: "cancelled" };
       }
 
@@ -1298,7 +1308,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       cancelled = cancelled || active.cancelRequested || Boolean(db.getSetting(stopFenceKey(input.session.conversationId)));
       if (cancelled) { resetCommentary(); resetPreview(); }
 
-      db.runWithLockFence(lane, () => db.runInTransaction(() => {
+      settleAccepted(() => {
         // Stop admission and terminal settlement serialize in SQLite. The
         // fence must be re-read inside this transaction, including for Stop
         // requests from a different process.
@@ -1347,7 +1357,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           (wake.state === "pending" || wake.state === "claimed"))) {
           db.raw.prepare("DELETE FROM settings WHERE key = ?").run(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + runId);
         }
-      }));
+      });
       if (cancelled) {
         resetCommentary(); resetPreview();
         await discardDeskRunArtifacts(input.session.conversationId, runId).catch(() => {
@@ -1383,9 +1393,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       if (active?.cancelRequested || (eventStore && db.getSetting(stopFenceKey(input.session.conversationId)))) {
         if (eventStore && db.getRun(runId)?.status === "running") {
-          db.runWithLockFence(lane, () => {
-            eventStore!.collect(cancelledEvent(runId, activeProvider, input.session, active?.cancelReason ?? "user"));
-            eventStore!.finalizeRun(runId);
+          settleAccepted(() => {
+            const store = new EventStore(db, this.identity(input.session), runId);
+            store.collect(cancelledEvent(runId, activeProvider, input.session, active?.cancelReason ?? "user"));
+            store.finalizeRun(runId, { status: "cancelled", reason: active?.cancelReason ?? "user" });
           });
         }
         return { stopReason: "cancelled" };
@@ -1429,7 +1440,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         store.collect(cancelledEvent(runId, activeProvider, input.session, active?.cancelReason ?? "user"));
         store.finalizeRun(runId, { status: "cancelled", reason: active?.cancelReason ?? "user" });
       };
-      if (!capacityWillDefer) db.runWithLockFence(lane, () => db.runInTransaction(() => settleFailure(explanation)));
+      if (!capacityWillDefer && eventStore && db.getRun(runId)?.status === "running") {
+        settleAccepted(() => settleFailure(explanation));
+      }
       // An idempotent contender can lose the race before its own Run is
       // persisted while another process commits the same request ID. Report
       // that durable winner, not an execution error for an unstarted attempt.
@@ -1471,7 +1484,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           return { stopReason: "end_turn", _meta: { "agent-bridge": { outcome: "deferred", runId } } };
         }
         if (active?.cancelRequested || db.getSetting(stopFenceKey(input.session.conversationId))) {
-          db.runWithLockFence(lane, () => db.runInTransaction(settleCancelled));
+          settleAccepted(settleCancelled);
           return { stopReason: "cancelled" };
         }
         throw new Error("outward continuation capacity retry lost its claim");
@@ -1518,7 +1531,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             return true;
           }));
           if (!accepted) {
-            db.runWithLockFence(lane, () => db.runInTransaction(settleCancelled));
+            settleAccepted(settleCancelled);
             await releaseRetainedOutwardAcpAttachments(input.session.cwd, continuationId).catch(() => undefined);
             return { stopReason: "cancelled" };
           }
@@ -1528,9 +1541,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // request is terminal: retain its explanation instead of leaving a
           // failed Run without an assistant history turn. A queued Run whose
           // wait could not be persisted also has a terminal failure.
-          db.runWithLockFence(lane, () => db.runInTransaction(() => settleFailure(
+          settleAccepted(() => settleFailure(
             "The agent could not schedule a provider-capacity retry. Existing work may be incomplete; inspect it before continuing.",
-          )));
+          ));
           // Leave a short-lived orphan for the bounded owner-marker cleanup;
           // never signal deferred admission if its durable record was not made.
           throw persistError;
@@ -1553,16 +1566,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         this.active.delete(input.session.conversationId);
       }
       try {
-        // Core owns queued claim/retirement. Direct requests still release their own lane.
-        if (routineKey && db.getRun(runId)?.status && db.getRun(runId)?.status !== "running") {
-          linkScheduledOccurrenceRun(db, routineKey, runId);
-        }
         if (queued) {
-          queued.coreOutcome = await this.settleQueuedThroughCore(input.session, queued, runId);
+          if (queued.settled) queued.coreOutcome = "settled";
+          // Pre-admission refusal has no Run terminal transaction.
+          else if (!eventStore && !queued.coreOutcome) {
+            queued.coreOutcome = this.settleQueuedThroughCore(input.session, queued, runId);
+          }
           if ((queued.coreOutcome === "committed" || queued.settled) && queued.retainedId) {
             await releaseRetainedOutwardAcpAttachments(input.session.cwd, queued.retainedId).catch(() => undefined);
           }
-        } else if (idempotencyKey) this.settleDirect(idempotencyKey, runId);
+        }
       } catch (error) {
         console.error("[acp:outward] queued message settlement failed", error);
       }
@@ -1585,12 +1598,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
   }
 
-  /** BridgeEngine owns the queue claim and retirement; ACP only settles its receipt. */
-  private async settleQueuedThroughCore(
+  /** Project the receipt and retire its exact Core claim in the terminal transaction. */
+  private settleQueuedThroughCore(
     session: OutwardAcpSessionRecord,
     queued: QueuedExecution,
     runId: string,
-  ): Promise<"committed" | "deferred" | "settled"> {
+  ): "committed" | "settled" {
     const { db } = this.options;
     if (queued.settled) return "settled"; // durable continuation handoff retired it atomically
     const run = db.getRun(runId);
@@ -1605,6 +1618,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (!wake || wake.state !== "claimed" || wake.claimToken !== queued.ordinaryClaimToken || wake.successorRunId ||
             wake.outwardSessionId !== session.sessionId || wake.chatKey !== session.conversationId) return false;
         settleRunContinuation(db, wake.id, "failed", reason, Date.now(), wake.claimToken);
+        if (!db.completePendingMsg(queued.laneHandle, queued.id)) throw new Error("queued refusal lost its claim");
         this.writeQueueReceipt(queued.key, { status: "failed",
           reason: /not configured/.test(reason) ? "provider_not_configured" : "ordinary_continuation_admission_refused" });
         return true;
@@ -1625,6 +1639,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         settleRunContinuation(db, wake.id, disposition.outcome, disposition.error, Date.now(), wake.claimToken);
         if (disposition.outcome === "failed") receiptStatus = "failed";
       }
+      if (!db.completePendingMsg(queued.laneHandle, queued.id)) throw new Error("terminal queue settlement lost its claim");
       this.writeQueueReceipt(queued.key, { status: receiptStatus, runId });
       clearSetting(db, queueRunLinkKey(queued.key));
       clearSetting(db, `outward-queue-attempts:${queued.key}`);
