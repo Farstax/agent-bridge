@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDb } from "../src/db.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
+import { readProcessStartTicks } from "../src/runOwnedProcesses.js";
 
 async function until(test: () => boolean, message: string, ms = 14000) {
   const end = Date.now() + ms;
@@ -36,6 +37,8 @@ describe("resident outward worker", () => {
     });
     let errors = ""; child.stdout.on("data", (data) => { errors += String(data); }); child.stderr.on("data", (data) => { errors += String(data); });
     let peak = 0;
+    let detachedPid = 0;
+    let detachedStart: string | null = null;
     let lostFence = false;
     let checkFence = false;
     const monitor = setInterval(() => {
@@ -44,6 +47,9 @@ describe("resident outward worker", () => {
     }, 20);
     try {
       await until(() => existsSync(started), `A did not start`);
+      detachedPid = Number(readFileSync(started, "utf8"));
+      detachedStart = readProcessStartTicks(detachedPid);
+      expect(detachedStart).not.toBeNull();
       checkFence = true;
       await until(() => db.pendingMsgCount("acp:outward", "acp:b") === 0, `B was starved: ${errors}`);
       enqueue("c", "work C");
@@ -52,7 +58,8 @@ describe("resident outward worker", () => {
       expect(db.executionCapacityCount()).toBe(1);
       expect(peak).toBeLessThanOrEqual(2);
       expect(lostFence).toBe(false);
-      expect(() => process.kill(Number(readFileSync(started, "utf8")), 0)).not.toThrow();
+      expect(readProcessStartTicks(detachedPid)).toBe(detachedStart);
+      expect(() => process.kill(detachedPid, 0)).not.toThrow();
       const runs = db.raw.prepare("SELECT chat_id, status FROM bridge_runs WHERE surface_identity = ? ORDER BY chat_id").all("acp:outward");
       expect(runs).toHaveLength(3);
       expect(runs).toEqual(expect.arrayContaining([{ chat_id: "acp:b", status: "done" }, { chat_id: "acp:c", status: "done" }, expect.objectContaining({ chat_id: "acp:a" })]));
@@ -71,7 +78,9 @@ describe("resident outward worker", () => {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
       if (child.exitCode === null && child.signalCode === null) await Promise.race([new Promise<void>((resolve) => child.once("exit", () => resolve())), new Promise<void>((resolve) => setTimeout(resolve, 5000))]);
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-      if (existsSync(started)) { try { process.kill(Number(readFileSync(started, "utf8")), "SIGKILL"); } catch {} }
+      if (detachedStart && readProcessStartTicks(detachedPid) === detachedStart) {
+        try { process.kill(detachedPid, "SIGKILL"); } catch {}
+      }
       db.close(); rmSync(root, { recursive: true, force: true });
     }
   }, 40000);
