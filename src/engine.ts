@@ -36,6 +36,7 @@ import {
   ProviderStallError,
 } from "./cli.js";
 import { MissingAcpAnswerError, supportsProvisionalAnswers } from "./providers/acpRuntime.js";
+import { buildAcpFailureDiagnosticEvent, hasAcpFailureDiagnostic } from "./providers/acpFailureDiagnostic.js";
 import { isAcpBackedBot, providerIdForBotName, supportsReadOnlyBtw } from "./providers/registry.js";
 import { decideProviderRecovery, type ProviderFallbackReason } from "./providers/recoveryVerdict.js";
 import {
@@ -919,6 +920,27 @@ export class BridgeEngine {
     let encounteredAuthRequired = false;
     let exhaustedReason: ProviderFallbackReason | null = null;
     let lease: ReturnType<typeof acquireRunExecutionCapacity> | undefined;
+    let deliverySettlementError: unknown;
+    // A consumed queue receipt is retired at the same SQLite boundary as its
+    // Run and transport history. The drainer handles only rows not yet retired.
+    const settleTerminal = (
+      fallback?: { status: "failed" | "cancelled"; reason: string },
+      commitResult?: () => void,
+      expectedStatus?: "done" | "cancelled",
+    ): void => {
+      this._runWithFence(laneHandle!, () => this.db.runInImmediateTransaction(() => {
+        const ids = [...new Set([...activePendingIds, ...claimedPendingIds])];
+        if (ids.length && !this.db.completePendingMsgs(laneHandle!, ids)) throw new LostExecutionLeaseError();
+        commitResult?.();
+        finalizeRun(fallback);
+        const status = this.db.getRun(runId)?.status;
+        if (status === "running" || (expectedStatus && status !== expectedStatus)) {
+          throw new Error("terminal Run settlement unavailable");
+        }
+        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
+      }));
+      activeTaskCommitted = true;
+    };
     try {
       lease = acquireRunExecutionCapacity(this.opts, runId, laneHandle.acquisitionId, () => {
         this.laneCoordinator.markAborted(executionLane);
@@ -959,6 +981,14 @@ export class BridgeEngine {
         providerPrompt: capacityContinuation ? prependProviderFallbackContinuation(prompt) : undefined,
         requireBoundProviderSession: Boolean(ordinaryId && !verificationOnly),
         routing: verificationOnly ? undefined : routing,
+        commitDeliveredResult: (result, provider) => {
+          try {
+            settleTerminal(undefined, () => this._commitResultState(laneHandle!, prompt, result, runId, provider), "done");
+          } catch (error) {
+            deliverySettlementError = error;
+            throw error;
+          }
+        },
         onProviderCapacity: async (opportunity, provider) => {
           if (provider === "codex" && opportunity.retryAfterSeconds === undefined && routing?.fetchCodexCapacityResetAt) {
             const reset = await routing.fetchCodexCapacityResetAt().catch(() => null);
@@ -981,14 +1011,17 @@ export class BridgeEngine {
         outcome = "fenced";
         return "fenced";
       }
-      finalize();
-      if (capacityContinuation && !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
-        throw new LostExecutionLeaseError();
+      if (!activeTaskCommitted) {
+        if (result.stopReason === "cancelled") {
+          settleTerminal({ status: "cancelled", reason: "provider" }, undefined, "cancelled");
+        } else {
+          // Delivery recovery deliberately does not replay provider execution
+          // after a post-delivery commit failure. Do not acknowledge a result
+          // whose durable terminal transaction was not established.
+          throw deliverySettlementError ?? new Error("delivery result was not durably settled");
+        }
       }
-      this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
       await this._deliverContinuationLimitNotice(chatKey, chatId, threadId);
-      if (activePendingIds.length && !this.db.completePendingMsgs(laneHandle, activePendingIds)) throw new LostExecutionLeaseError();
-      activeTaskCommitted = true;
       outcome = "committed";
       return "committed";
     } catch (error) {
@@ -1164,12 +1197,7 @@ export class BridgeEngine {
       }
       // A consumed provider attempt is terminal even when its objective failed.
       // Do not release claimed input for a blind generic queue retry.
-      this._runWithFence(laneHandle, () => this.db.runInImmediateTransaction(() => {
-        finalizeRun({ status: "failed", reason: toUserMessage(providerError) });
-        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
-        if (activePendingIds.length && !this.db.completePendingMsgs(laneHandle!, activePendingIds)) throw new LostExecutionLeaseError();
-      }));
-      activeTaskCommitted = true;
+      settleTerminal({ status: "failed", reason: toUserMessage(providerError) });
       if (recoveryChainExhausted && exhaustedReason) {
         if (routing) {
           const notice = exhaustedReason === "auth_required"
@@ -1259,6 +1287,7 @@ export class BridgeEngine {
     routing?: InteractiveProviderRouting;
     onProviderCapacity?: SurfaceNeutralTurnInput["onProviderCapacity"];
     onProviderRecoveryDecision?: SurfaceNeutralTurnInput["onProviderRecoveryDecision"];
+    commitDeliveredResult: (result: StagedCliResult, provider: RouteableBotKind) => void;
   }): Promise<StagedCliResult | null> {
     let result: StagedCliResult | null = null;
     let actualProvider = this._executionKind();
@@ -1331,7 +1360,7 @@ export class BridgeEngine {
         },
         afterFinalDelivery: () => {
           if (!result) throw new Error("missing staged CLI result at final delivery");
-          this._commitResultState(input.laneHandle, input.prompt, result, input.runId, actualProvider);
+          input.commitDeliveredResult(result, actualProvider);
         },
       });
       const staged = result as StagedCliResult | null;
@@ -1859,7 +1888,12 @@ export class BridgeEngine {
           this._scheduleQueueRecovery(chatKey, recoveryAttempt + 1);
           return;
         }
-        if (!(next.pendingIds ? this.db.completePendingMsgs(handle, next.pendingIds) : this.db.completePendingMsg(handle, next.id))) {
+        // Core execution may have retired these exact receipts in the
+        // terminal transaction. A transport-only handler still returns
+        // committed with its claim intact for the drainer to retire.
+        if (!this.db.ownsLock(handle) || this.laneCoordinator.isAborted(executionLane)) return;
+        if (this.db.hasAnyPendingMessageId(this.surfaceIdentity, chatKey, next.pendingIds ?? [next.id]) &&
+            !(next.pendingIds ? this.db.completePendingMsgs(handle, next.pendingIds) : this.db.completePendingMsg(handle, next.id))) {
           if (this.db.ownsLock(handle)) this.db.unlock(handle);
           return;
         }
@@ -2054,7 +2088,8 @@ export class BridgeEngine {
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      console.warn(`[${this.kind}] dropped a conversation-turn write chatKey=${chatKey}: ${reason}`);
+      console.warn(`[${this.kind}] conversation-turn write failed chatKey=${chatKey}: ${reason}`);
+      throw error;
     }
   }
 
@@ -2793,6 +2828,15 @@ export class BridgeEngine {
         const fallbackModel = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
         if (fallbackModel) {
           this._discardAbandonedAttemptOutcome(laneHandle, runId);
+          // Preserve the failed attempt as reducer-inert audit evidence. The
+          // ACP runtime normally emits its own diagnostic; injected/legacy
+          // invocation paths must retain the same evidence without duplicates.
+          const providerId = providerIdForBotName(executionKind);
+          if (eventContext && collect && providerId && isAcpBackedBot(executionKind) && !hasAcpFailureDiagnostic(error)) {
+            collect(buildAcpFailureDiagnosticEvent(providerId, error, eventContext, process.env, {
+              retryEligible: true, promptSubmitted: readProviderFailureEvidence(error)?.promptSubmitted,
+            }));
+          }
           return this._executeProviderAttempt(
             recoveryPrompt(), null, chatId, body, onProgress, attachments, eventContext, runId, collect, chatKey, laneHandle,
             { model: fallbackModel, from: model },

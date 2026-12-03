@@ -237,7 +237,15 @@ describe("durable Run terminal authority", () => {
     expect(runs[0].status).toBe("done");
     const events = db.getEventsForRun(runs[0].run_id);
     expect(events.filter((event) => event.type === "run.completed")).toHaveLength(1);
-    expect(events.some((event) => event.type === "run.failed")).toBe(true);
+    // A recovered model attempt is audit evidence, not a logical Run failure.
+    // Preserve the failure's classification and submission evidence while
+    // requiring exactly one authoritative terminal event.
+    expect(events.filter((event) => event.type === "run.failed" || event.type === "run.cancelled")).toHaveLength(0);
+    expect(events.filter((event) => event.type === "run.diagnostic").map((event) => JSON.parse(event.payload_json)))
+      .toEqual(expect.arrayContaining([expect.objectContaining({
+        boundary: "provider_execution", classification: "capacity_exhausted",
+        promptSubmitted: true, message: expect.stringContaining("rate limit capacity exhausted"),
+      })]));
     expect(runCliAsync).toHaveBeenCalledTimes(2);
     db.close();
   });

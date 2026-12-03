@@ -94,3 +94,7 @@ To maintain this map, update the affected row and relevant `.tla` / `.cfg` as wa
 ### Retained capacity receipt reconciliation
 
 The CapacityWait model permits a terminal successor to leave its receipt behind (crash before retirement). ReconcileReceipt abstracts the exact linked-successor check and retirement in `reconcileLinkedCapacitySuccessor` in `src/runContinuation.ts`: the existing lane lock and process-absence evidence guard retirement of the retained IDs; terminal disposition is reconciled before claiming another wake, including at expiry. Completion requires a done successor and retired receipt; failed/cancelled successors are not replayed. `test/runContinuation.test.ts` exercises all three terminal outcomes and preservation of unrelated receipts. The model abstracts the lock, process evidence, filesystem cleanup and retry telemetry; it does not prove those runtime mechanisms. TLC is not yet run on this revision.
+
+### Messaging terminal receipt transaction
+
+The existing BridgeEngine terminal settlement transaction couples the consumed pending IDs, transport history/session binding, EventStore terminal CAS and scheduled/event/ordinary correlations. The queue drainer retires only remaining claims for transport-only handlers. `test/engine.test.ts` observes the committed Run and conversation from a separate SQLite connection at the actual receipt DELETE boundary across Telegram, Discord and Slack. This verifies atomic SQLite visibility, not exactly-once external delivery or provider effects. Model and runtime qualification remain separate.
