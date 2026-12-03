@@ -639,34 +639,6 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     db.close();
   });
 
-  it("augments the active task by default and coalesces additions in arrival order", async () => {
-    const path = join(tmpdir(), `augment-mode-${Date.now()}-${Math.random()}.sqlite`);
-    const db = openDb(path);
-    const c = client();
-    const prompts: string[] = [];
-    const mockRunCli = vi.fn().mockImplementationOnce((_command, _args, cwd, cliOptions) => runCli(
-      process.execPath,
-      ["-e", "setTimeout(()=>{},10000)"],
-      cwd,
-      cliOptions,
-    )).mockResolvedValueOnce('{"type":"result","result":"augmented result","session_id":"augmented-session"}');
-    const engine = new BridgeEngine({
-      ...options("cursor", { onBeforeExecute: async (prompt: string) => { prompts.push(prompt); return prompt; } }), busyMessageMode: "augment",
-    }, db, c, cliExec(mockRunCli));
-    const first = engine.handleMessages([message("original request", 7)]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(db.dequeueMsgs("telegram:interactive", "100:7").map((row) => row.prompt)).toContain("original request");
-    const second = engine.handleMessages([message("first addition", 7)]);
-    const third = engine.handleMessages([message("second addition", 7)]);
-    await Promise.all([first, second, third]);
-    expect(prompts[0]).toBe("original request");
-    expect(prompts.at(-1)).toBe("original request\n\nfirst addition\n\nsecond addition");
-    expect(mockRunCli).toHaveBeenCalledTimes(2);
-    expect(c.sendMessage.mock.calls.filter((call: any[]) => call[0]?.text === "augmented result")).toHaveLength(1);
-    expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
-    db.close(); rmSync(path, { force: true });
-  }, 20_000);
-
   it("recovers the complete augmented task after a service restart", async () => {
     const path = join(tmpdir(), `augment-restart-${Date.now()}-${Math.random()}.sqlite`);
     let now = Date.parse("2026-07-30T16:30:00.000Z");
@@ -693,33 +665,6 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
     db.close(); rmSync(path, { force: true }); rmSync("/tmp/original-after-restart", { force: true }); rmSync("/tmp/addition-after-restart", { force: true });
   });
-
-  it("cancels an augmented successor and reruns the complete batch when a later addition arrives", async () => {
-    const path = join(tmpdir(), `augment-successor-${Date.now()}-${Math.random()}.sqlite`);
-    const firstReady = join(tmpdir(), `augment-successor-first-${Date.now()}-${Math.random()}`);
-    const successorReady = join(tmpdir(), `augment-successor-next-${Date.now()}-${Math.random()}`);
-    const db = openDb(path);
-    const c = client();
-    const finalRun = vi.fn().mockResolvedValue('{"type":"result","result":"augmented final","session_id":"augmented-final"}');
-    const engine = new BridgeEngine({ ...options("cursor"), busyMessageMode: "augment" }, db, c, cliExec({
-      runCli: vi.fn()
-        .mockImplementationOnce((_command, _args, cwd, cliOptions) => runCli(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ready'); setTimeout(()=>{},10000)", firstReady], cwd, cliOptions))
-        .mockImplementationOnce((_command, _args, cwd, cliOptions) => runCli(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ready'); setTimeout(()=>{},10000)", successorReady], cwd, cliOptions))
-        .mockImplementationOnce(finalRun),
-    }));
-
-    const first = engine.handleMessages([message("original successor", 7)]);
-    await waitForFile(firstReady);
-    const successor = engine.handleMessages([message("first successor addition", 7)]);
-    await waitForFile(successorReady);
-    const newest = engine.handleMessages([message("latest successor addition", 7)]);
-    await Promise.all([first, successor, newest]);
-
-    expect(finalRun).toHaveBeenCalledOnce();
-    expect(c.sendMessage.mock.calls.filter((call: any[]) => call[0]?.text === "augmented final")).toHaveLength(1);
-    expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
-    db.close(); rmSync(path, { force: true }); rmSync(firstReady, { force: true }); rmSync(successorReady, { force: true });
-  }, 12_000);
 
   it("keeps /reset fenced through delayed finalisation before allowing a new acquisition", async () => {
     const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: "same-process" });

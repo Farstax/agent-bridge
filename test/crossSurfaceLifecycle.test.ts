@@ -492,6 +492,20 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(h.db.executionCapacityCount()).toBe(0);
   }, 10_000);
 
+  it("releases the final slot before a slow quota-reset telemetry lookup", async () => {
+    const lookup = gate(); const lookupStarted = gate();
+    let calls = 0;
+    const h = harness(surface, async () => {
+      if (++calls === 1) throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+      return { text: "answer second", sessionId: "native" };
+    }, { cap: 1, codexReset: async () => { lookupStarted.open(); await lookup.wait; return null; } });
+    const first = h.submit("1", "quota-first"); await lookupStarted.wait;
+    const second = h.submit("2", "second");
+    try { await vi.waitFor(() => expect(calls).toBe(2)); }
+    finally { lookup.open(); await Promise.all([first, second]); }
+    expect(h.db.executionCapacityCount()).toBe(0);
+  }, 10_000);
+
   // Finding 5 (P2): host capacity slot released before slow failure or cancellation presentation
   it("frees the host slot on terminal failure before slow error presentation", async () => {
     const presentation = gate();

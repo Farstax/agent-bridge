@@ -220,6 +220,9 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           // Both routes use the same finite untried-provider selection; a
           // concurrent read-only status peek cannot shift this Run's budget.
           const next = fallback.nextUntriedAvailable(input.chatKey, tried) as P | null;
+          // No remaining provider can run. Release before quota telemetry or
+          // terminal presentation; a real fallback keeps the exact claim.
+          if (!next) input.onProviderExecutionSettled?.();
           if (possiblyExecuted && !next) {
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);
