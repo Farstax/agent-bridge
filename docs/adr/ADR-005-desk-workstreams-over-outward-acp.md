@@ -142,7 +142,7 @@ owner. A Run is linked to its queue row in the transaction that creates the
 Run. A restart that finds a row whose Run may already have started settles it
 as failed (`interrupted`) and never replays it. A verified capacity rejection can transfer the retained request to a durable
 capacity wait, subject to its existing expiry and authority; other terminal Runs settle it.
-Failure after outcome reconciliation is terminal and does not trigger another provider. Queued
+The Core shares a single inspection-first reconciliation allowance per logical Run across provider, model, session and missing-outcome recovery. Exhaustion or uncertainty is terminal; only positively proven pre-submission failures may use ordinary availability fallback or defer on capacity. Queued
 progress needs a live ACP process or the worker; accepted work is never lost,
 but it does not run until one exists.
 
