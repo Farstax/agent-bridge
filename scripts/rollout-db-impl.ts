@@ -99,7 +99,7 @@ const LEGACY_PENDING_COLUMNS = new Set([
 const CURRENT_PENDING_COLUMNS = new Set([
   ...LEGACY_PENDING_COLUMNS,
   "surface", "state", "claim_run_id", "claim_acquisition_id", "claimed_at", "attachments_json",
-  "scheduled_occurrence_key", "execution_capacity_notified",
+  "scheduled_occurrence_key", "execution_capacity_notified", "admitted_run_id",
 ]);
 const CURRENT_LOCK_COLUMNS = new Set([
   "surface", "chat_key", "service_id", "run_id", "acquisition_id", "acquired_at", "lease_expires_at",
