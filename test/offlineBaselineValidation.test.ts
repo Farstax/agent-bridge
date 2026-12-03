@@ -235,7 +235,9 @@ afterAll(() => {
     createLegacyFixture(fixture);
     execFileSync(process.execPath, ["--import", "tsx", "scripts/rollout-db.ts", "migrate", "--db", fixture, "--evidence", "-"], { encoding: "utf8" });
     const database = new Database(fixture);
-    database.exec("DROP TABLE reconciliation_audit; DROP TABLE event_receipts; DROP TABLE autonomous_goals; PRAGMA user_version = 3;");
+    // A supported legacy source has no v28 admission columns. Keep the
+    // preservation validator strict for every column actually in that source.
+    database.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; DROP TABLE reconciliation_audit; DROP TABLE event_receipts; DROP TABLE autonomous_goals; PRAGMA user_version = 3;");
     database.exec(`
       INSERT INTO pending_messages
         (surface, chat_key, prompt, chat_id, thread_id, chat_type, user_id, state, claim_run_id, claim_acquisition_id, claimed_at, attachments_json)

@@ -3,7 +3,7 @@ import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
 import { busyMessageModeSettingKey } from "../src/busyMessageMode.js";
 import { runCli as realRunCli, shutdownCliProcessesAndWait } from "../src/cli.js";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { acpEngineExec } from "./support/acpEngineExec.js";
@@ -87,11 +87,11 @@ describe("queue mode callback acceptance", () => {
     db.close(); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
   }, 8_000);
 
-  it("leaves the active run alone until the next augment-mode message follows the augment path", async () => {
+  it("queues an unsteerable augment without cancelling or replaying the active instruction", async () => {
     const db = openDb(":memory:"); const c = client(); const ready = join(tmpdir(), `queue-mode-augment-${Date.now()}`);
     const successor = vi.fn().mockResolvedValue([JSON.stringify({ type: "text", data: "combined complete" }), JSON.stringify({ type: "end", sessionId: "cursor-combined", stopReason: "end_turn" })].join("\n") + "\n");
     const run = vi.fn().mockImplementationOnce((_command, _args, cwd, options) => realRunCli(process.execPath,
-      ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ready'); setTimeout(()=>{},10000)", ready], cwd, options)).mockImplementationOnce(successor);
+      ["-e", "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ready');setTimeout(()=>process.exit(71),5000);setInterval(()=>{if(fs.existsSync(process.argv[1]+'.finish')){console.log(JSON.stringify({type:'text',data:'first complete'}));console.log(JSON.stringify({type:'end',sessionId:'cursor-first',stopReason:'end_turn'}));process.exit(0)}},10)", ready], cwd, options)).mockImplementationOnce(successor);
     const subject = engine(db, c, run, "queue");
     await subject.handleCallback(callback("queue_mode:queue"));
     expect(db.getSetting(busyMessageModeSettingKey("telegram:interactive", "100:7"))).toBe("queue");
@@ -100,9 +100,12 @@ describe("queue mode callback acceptance", () => {
     await subject.handleCallback(callback("queue_mode:augment"));
     expect(run).toHaveBeenCalledOnce();
     await subject.handleMessages([{ message_id: 2, chat: { id: 100, type: "private" }, from: { id: 42 }, message_thread_id: 7, text: "second" } as any]);
+    expect(run).toHaveBeenCalledOnce();
+    writeFileSync(`${ready}.finish`, "finish");
     await first;
     expect(successor).toHaveBeenCalledOnce();
     expect(successor.mock.calls[0][1][1]).toContain("second");
-    db.close(); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
+    expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY started_at").all()).toEqual([{ status: "done" }, { status: "done" }]);
+    db.close(); rmSync(`${ready}.finish`, { force: true }); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
   }, 8_000);
 });
