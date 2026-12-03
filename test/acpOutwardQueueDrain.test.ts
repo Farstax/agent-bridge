@@ -640,6 +640,9 @@ describe("outward ACP durable queue ownership", () => {
       f.db.updateRunCompleted("crash-completed", "verified", "native");
       f.db.addConvTurn(f.session.conversationId, "assistant", "verified", "codex", { surfaceIdentity: OUTWARD_ACP_SURFACE });
       f.db.setSetting(`outward-queue-run:${key}`, "crash-completed");
+      const beforeDrain = await f.executor.execute(base(f.session, "already executed", { busyMessages: true, requestId: "crash-after-completion" }));
+      expect(beforeDrain._meta).toMatchObject({ "agent-bridge": { outcome: "settled", status: "done", runId: "crash-completed" } });
+      expect(f.ran).toEqual([]);
       await f.executor.drainQueued(f.session);
       expect(f.ran).toEqual([]);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
@@ -648,6 +651,37 @@ describe("outward ACP durable queue ownership", () => {
       const replay = await f.executor.execute(base(f.session, "already executed", { busyMessages: true, requestId: "crash-after-completion" }));
       expect((replay._meta as any)["agent-bridge"]).toMatchObject({ outcome: "settled", status: "done", runId: "crash-completed" });
     } finally { f.cleanup(); }
+  });
+
+  it("commits terminal Run, history, receipt and queue retirement in one SQLite transaction", async () => {
+    const f = fixture();
+    const reader = openDb(join(f.root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+      const key = "acp-request:s1:atomic-settlement";
+      const rowId = f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "settle atomically", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
+      });
+      const observed: unknown[] = [];
+      f.db.raw.function("observe_outward_terminal_queue", () => {
+        observed.push({
+          status: reader.getLatestRunForConversation(identity)?.status,
+          turns: reader.getRecentConvTurns(identity.chatKey, 10, undefined, identity.surfaceIdentity).length,
+          receipt: reader.getSetting(`outward-queue-receipt:${key}`) ?? null,
+        });
+        return 0;
+      });
+      f.db.raw.exec(`CREATE TEMP TRIGGER observe_outward_retirement AFTER DELETE ON pending_messages
+        WHEN OLD.id = ${rowId} BEGIN SELECT observe_outward_terminal_queue(); END`);
+      await f.executor.drainQueued(f.session);
+      expect(observed).toEqual([{ status: "running", turns: 1, receipt: null }]);
+      const run = reader.getLatestRunForConversation(identity);
+      expect(run?.status).toBe("done");
+      expect(reader.getRecentConvTurns(identity.chatKey, 10, undefined, identity.surfaceIdentity)).toHaveLength(2);
+      expect(JSON.parse(reader.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ status: "done", runId: run?.run_id });
+      expect(reader.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
+      expect(f.ran).toEqual(["settle atomically"]);
+    } finally { reader.close(); f.cleanup(); }
   });
 
   it("preserves Stop's receipt when a completed Run settles its retired queue claim", async () => {

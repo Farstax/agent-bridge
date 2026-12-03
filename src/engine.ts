@@ -1093,15 +1093,7 @@ export class BridgeEngine {
         // Provider execution has already settled, but final delivery cannot be
         // established. Retire only the rows owned by this lane as terminally
         // uncertain: releasing them would blindly replay side effects.
-        const terminalPendingIds = [...new Set([...activePendingIds, ...claimedPendingIds])];
-        if (terminalPendingIds.length > 0) {
-          const retired = this.db.completePendingMsgs(laneHandle, terminalPendingIds);
-          if (!retired && !this.db.retireQueuedPendingMsgs(this.surfaceIdentity, chatKey, terminalPendingIds)) {
-            outcome = "fenced";
-            return "fenced";
-          }
-          activeTaskCommitted = true;
-        }
+        settleTerminal({ status: "failed", reason: "abandoned preview cleanup failed" }, undefined, "failed", true);
         await sendSurfaceMessage({
           client: this.client,
           kind: this._deliveryKind(),
@@ -1109,7 +1101,7 @@ export class BridgeEngine {
           body: { text: "Error: Completion could not be verified safely. Please retry this request.", message_thread_id: threadId },
         }).catch((sendError) => console.error(`[${this.kind}] preview-cleanup failure notification failed`, sendError));
         outcome = "failed";
-        return "failed";
+        return claimedPendingIds.length ? "committed" : "failed";
       }
       if (error instanceof PostExecutionHookError) {
         try {
@@ -1147,13 +1139,7 @@ export class BridgeEngine {
           return "fenced";
         }
         const recorded = readRunOutcome(this.db, runId)!;
-        finalize();
-        this._linkScheduledOccurrences(scheduledOccurrenceKeys, runId, ordinaryClaimToken);
-        if (activePendingIds.length && !this.db.completePendingMsgs(laneHandle, activePendingIds)) {
-          outcome = "fenced";
-          return "fenced";
-        }
-        activeTaskCommitted = true;
+        settleTerminal({ status: "failed", reason: "recorded outcome final settlement could not be verified" }, undefined, "failed", true);
         await sendSurfaceMessage({
           client: this.client, kind: this._deliveryKind(), chatId,
           body: { text: "The agent recorded " + recorded.status + ": " + recorded.detail
@@ -1162,7 +1148,7 @@ export class BridgeEngine {
               : " Inspect the recorded result before repeating any work."), message_thread_id: threadId },
         }).catch((sendError) => console.error(`[${this.kind}] recorded outcome notification failed`, sendError));
         outcome = "failed";
-        return "failed";
+        return claimedPendingIds.length ? "committed" : "failed";
       };
       if (hasAuthoritativeRunOutcome(this.db, runId)) {
         return await reportRecordedOutcomeFailure();
