@@ -35,6 +35,49 @@ describe("outward ACP crash recovery", () => {
     }
   });
 
+  it("recovers a contained dead owner with linked and unadmitted queued work without losing either receipt", async () => {
+    const owner = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    let db: ReturnType<typeof openDb> | undefined;
+    try {
+      await once(owner, "spawn");
+      const ticks = readProcessStartTicks(owner.pid)!;
+      expect(ticks).toBeTruthy();
+      db = openDb(":memory:", { serviceId: `acp:outward/${owner.pid}/${ticks}`, runId: "dead-owner" });
+      const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:queued-crash" };
+      const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      const admitted = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, {
+        prompt: "interrupted objective", chatId: identity.chatKey, chatType: "acp",
+      });
+      expect(db.claimNextPendingMsg(lane)?.id).toBe(admitted);
+      db.runInImmediateTransaction(() => {
+        db!.insertRun("interrupted-provider", identity, "codex");
+        db!.linkPendingMsgsToRun(lane, [admitted], "interrupted-provider");
+      });
+      const unadmitted = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, {
+        prompt: "later objective", chatId: identity.chatKey, chatType: "acp",
+      });
+      db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ?").run(new Date(0).toISOString());
+      // Expiry is not containment: the live owner still fences the receipts.
+      await recoverOutwardLanes(db);
+      expect(db.hasChatLock(identity.chatKey)).toBe(true);
+      expect(db.getRun("interrupted-provider")?.status).toBe("running");
+      expect(db.getPendingRunLink(lane, admitted)).toBe("interrupted-provider");
+      owner.kill("SIGKILL");
+      await once(owner, "exit");
+      await recoverOutwardLanes(db);
+      expect(db.hasChatLock(identity.chatKey)).toBe(false);
+      expect(db.getRun("interrupted-provider")?.status).toBe("failed");
+      // Recovery preserves the admitted link and the unrelated new input.
+      expect(db.raw.prepare("SELECT id, state, admitted_run_id FROM pending_messages ORDER BY id").all()).toEqual([
+        { id: admitted, state: "queued", admitted_run_id: "interrupted-provider" },
+        { id: unadmitted, state: "queued", admitted_run_id: null },
+      ]);
+    } finally {
+      if (owner.exitCode === null && owner.signalCode === null) { owner.kill("SIGKILL"); await once(owner, "exit"); }
+      db?.close();
+    }
+  });
+
   it("finishes a safely released lane when recovery was interrupted before the Run transition", async () => {
     const owner = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     let db: ReturnType<typeof openDb> | undefined;
