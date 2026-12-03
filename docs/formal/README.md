@@ -21,6 +21,10 @@ For changes to critical durable or concurrent lifecycle behaviour—Run/Stop, cl
 4. Map **model action → actual guard/SQL or OS boundary → executable regression → limitation** in [TRANSITION-MAP.md](TRANSITION-MAP.md). Keep real-process, SQLite/WAL, provider, Stop, rollback, restart and delivery tests when a model cannot prove those boundaries.
 5. Existing [TDD and release-readiness guidance](../../AGENTS.md) owns implementation and review. Bounded TLC does **not** prove implementation refinement, liveness, continuous OS exclusion or exactly-once external effects. Do not create a second state manager, approval gate or verification framework.
 
+## #1169 model revisions (TLC pending)
+
+The revised QueueStop and RunTerminal models include durable admission correlation, pre-admission rollback, claim recovery without replay and terminal retirement. OrdinaryContinuation and CapacityWait represent a distinct proven pre-submission capacity rejection that may rotate the claim. All historical TLC counts and mutation results below apply only to their stated earlier revisions; run the affected configurations against the final reviewed head before merge.
+
 ## Historical investigation and model notes
 
 For the maintained model → production-owner → executable-test mapping, see

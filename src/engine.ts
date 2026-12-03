@@ -115,7 +115,6 @@ export interface PendingMessage {
   id: number; chatKey: string; prompt: string; chatId: number | string; threadId: number | string | null; chatType: string; userId: number | string | null; attachments: string[]; scheduledOccurrenceKey: string | null;
   scheduledOccurrenceKeys?: string[];
   pendingIds?: number[];
-  queueRecoveryAttempt?: number;
   laneHandle?: ExecutionLaneHandle;
   laneLifecycleManaged?: boolean;
   capacityContinuation?: { id: string; claimToken: string };
@@ -132,7 +131,6 @@ type StagedCliResult = CliResult & {
 
 type InvocationContextMode = "fresh" | "resume" | "fresh_without_history";
 
-const MAX_QUEUE_RECOVERY_ATTEMPTS = 3;
 
 class LostExecutionLeaseError extends Error {
   constructor() { super("execution lane ownership lost"); }
@@ -546,7 +544,13 @@ export class BridgeEngine {
             catch (error) { await this.sendText(initialChatId, { text: `Error: ${toUserMessage(error instanceof Error ? error : new Error(String(error)))}`, message_thread_id: initialThreadId }); }
             return "committed";
           }
-          if (commandResponse.kind === "execute") { return await this._executeAndSend(commandResponse.prompt, initialChatId, chatKey, primaryMessage.delivery.chatType, initialThreadId, initialUserId, initialHookCtx, [], null, null, true, true, false, false, true, [], [], null, undefined, false, undefined, undefined, routing); }
+          if (commandResponse.kind === "execute") {
+            return await this._executeAndSend({
+              rawPrompt: commandResponse.prompt, chatId: initialChatId, chatKey,
+              chatType: primaryMessage.delivery.chatType, threadId: initialThreadId,
+              userId: initialUserId, hookCtx: initialHookCtx, attachments: [], routing,
+            });
+          }
           if (commandResponse.kind === "btw") { await this._executeBtw(commandResponse.prompt, initialChatId, chatKey, initialThreadId, initialUserId); return "committed"; }
         }
         return "committed";
@@ -620,7 +624,6 @@ export class BridgeEngine {
         await this.sendText(chatId, { text: "Could not download all attachments. Please upload the album again.", message_thread_id: threadId });
         return "failed";
       }
-      const attachmentLocalPath = attachments[0] ?? null;
       let executionOutcome: ExecutionOutcome = "failed";
       const finalDeliveryActive = this.laneCoordinator.hasFinalDelivery(executionLane);
       const queueOnly = primaryMessage.queueOnly === true;
@@ -630,11 +633,12 @@ export class BridgeEngine {
       const ownsAugmentedTask = augmentMode && !finalDeliveryActive && !this.laneCoordinator.hasAugmentedTask(executionLane);
       if (ownsAugmentedTask) this.laneCoordinator.setAugmentedTask(executionLane, { prompt, attachments: [...attachments] });
       try {
-        executionOutcome = await this._executeAndSend(
-          prompt, chatId, chatKey, primaryMessage.delivery.chatType, threadId, userId, hookCtx,
-          attachments, attachmentLocalPath, null, true, true, !finalDeliveryActive && !queueOnly, ownsAugmentedTask, true,
-          [], scheduledOccurrenceKeys, preProviderScope, turnExecutionMode, turnVerificationOnly, undefined, primaryMessage.continuationClaimToken, routing,
-        );
+        executionOutcome = await this._executeAndSend({
+          rawPrompt: prompt, chatId, chatKey, chatType: primaryMessage.delivery.chatType, threadId, userId, hookCtx,
+          attachments, honorBusyMode: !finalDeliveryActive && !queueOnly, ownsActiveTask: ownsAugmentedTask,
+          scheduledOccurrenceKeys, preProviderScope, executionMode: turnExecutionMode, verificationOnly: turnVerificationOnly,
+          ordinaryClaimToken: primaryMessage.continuationClaimToken, routing,
+        });
       } finally {
         const transferred = this.laneCoordinator.isAugmentTransferred(executionLane);
         const retainedByCancellation = this.laneCoordinator.hasCancellation(executionLane);
@@ -751,32 +755,36 @@ export class BridgeEngine {
     return result.text;
   }
 
-  private async _executeAndSend(
-    rawPrompt: string,
-    chatId: number | string,
-    chatKey: string,
-    chatType: string,
-    threadId: number | string | undefined,
-    userId: number | string | undefined,
-    hookCtx: HookContext,
-    attachments: string[],
-    attachmentLocalPath: string | null = null,
-    laneHandle: ExecutionLaneHandle | null = null,
-    drainOnCompletion = true,
-    manageLifecycle = true,
-    honorBusyMode = false,
-    ownsActiveTask = false,
-    notifyCapacityFailure = true,
-    claimedPendingIds: number[] = [],
-    scheduledOccurrenceKeys: string[] = [],
-    preProviderScope: PreProviderIngressScope | null = null,
-    executionMode?: "safe" | "trusted",
-    verificationOnly = false,
-    capacityContinuation?: { id: string; claimToken: string },
-    ordinaryClaimToken?: string,
-    routing?: InteractiveProviderRouting,
-  ): Promise<ExecutionOutcome> {
-    void attachmentLocalPath;
+  private async _executeAndSend(input: {
+    rawPrompt: string;
+    chatId: number | string;
+    chatKey: string;
+    chatType: string;
+    threadId?: number | string;
+    userId?: number | string;
+    hookCtx: HookContext;
+    attachments: string[];
+    laneHandle?: ExecutionLaneHandle | null;
+    drainOnCompletion?: boolean;
+    manageLifecycle?: boolean;
+    honorBusyMode?: boolean;
+    ownsActiveTask?: boolean;
+    claimedPendingIds?: number[];
+    scheduledOccurrenceKeys?: string[];
+    preProviderScope?: PreProviderIngressScope | null;
+    executionMode?: "safe" | "trusted";
+    verificationOnly?: boolean;
+    capacityContinuation?: { id: string; claimToken: string };
+    ordinaryClaimToken?: string;
+    routing?: InteractiveProviderRouting;
+  }): Promise<ExecutionOutcome> {
+    const {
+      rawPrompt, chatId, chatKey, chatType, threadId, userId, hookCtx, attachments,
+      drainOnCompletion = true, manageLifecycle = true, honorBusyMode = false, ownsActiveTask = false,
+      claimedPendingIds = [], scheduledOccurrenceKeys = [], preProviderScope = null,
+      executionMode, verificationOnly = false, capacityContinuation, ordinaryClaimToken, routing,
+    } = input;
+    let laneHandle = input.laneHandle ?? null;
     const identity = { surfaceIdentity: this.surfaceIdentity, chatKey };
     const ordinaryKeys = scheduledOccurrenceKeys.filter(key => key.startsWith(RUN_CONTINUATION_PREFIX));
     const ordinaryId = ordinaryKeys[0]?.slice(RUN_CONTINUATION_PREFIX.length);
@@ -948,34 +956,32 @@ export class BridgeEngine {
         this.laneCoordinator.markAborted(executionLane);
         abortCliProcess(executionLane);
       });
-      {
-        // Establish the successor before the first provider instruction can run.
-        // Admission and correlation either both commit or both roll back.
-        this._runWithFence(laneHandle, () => this.db.runInImmediateTransaction(() => {
-          if (claimedPendingIds.some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
-          admitRun([...activePendingIds, ...claimedPendingIds]);
-          if (routineOccurrenceKeys.length) {
-            this._linkScheduledOccurrences(routineOccurrenceKeys, runId);
+      // Establish the successor before the first provider instruction can run.
+      // Admission and correlation either both commit or both roll back.
+      this._runWithFence(laneHandle, () => this.db.runInImmediateTransaction(() => {
+        if (claimedPendingIds.some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
+        admitRun([...activePendingIds, ...claimedPendingIds]);
+        if (routineOccurrenceKeys.length) {
+          this._linkScheduledOccurrences(routineOccurrenceKeys, runId);
+        }
+        if (receiptKeys.length) {
+          this._correlateEventReceipts(receiptKeys, runId);
+        }
+        for (const key of continuationKeys) {
+          const id = key.slice(RUN_CONTINUATION_PREFIX.length);
+          const queuedId = claimedPendingIds[0];
+          const wake = ordinaryContinuationAdmission(this.db, identity, id, ordinaryClaimToken, queuedId);
+          if (!wake || wake.provider !== this._executionKind() ||
+              (queuedId !== undefined && !this.db.ownsPendingClaim(laneHandle!, queuedId)) ||
+              !linkRunContinuationRun(this.db, id, runId, ordinaryClaimToken, undefined, laneHandle)) {
+            throw new Error("ordinary continuation correlation unavailable before Run admission");
           }
-          if (receiptKeys.length) {
-            this._correlateEventReceipts(receiptKeys, runId);
-          }
-          for (const key of continuationKeys) {
-            const id = key.slice(RUN_CONTINUATION_PREFIX.length);
-            const queuedId = claimedPendingIds[0];
-            const wake = ordinaryContinuationAdmission(this.db, identity, id, ordinaryClaimToken, queuedId);
-            if (!wake || wake.provider !== this._executionKind() ||
-                (queuedId !== undefined && !this.db.ownsPendingClaim(laneHandle!, queuedId)) ||
-                !linkRunContinuationRun(this.db, id, runId, ordinaryClaimToken, undefined, laneHandle)) {
-              throw new Error("ordinary continuation correlation unavailable before Run admission");
-            }
-          }
-          if (capacityContinuation && !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
-            throw new Error("capacity continuation claim lost before Run admission");
-          }
-        }));
-        admissionCommitted = true;
-      }
+        }
+        if (capacityContinuation && !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
+          throw new Error("capacity continuation claim lost before Run admission");
+        }
+      }));
+      admissionCommitted = true;
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
         executionCapacityClaim: lease.claim, executionMode, verificationOnly,
@@ -1876,20 +1882,19 @@ export class BridgeEngine {
             for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
             if (this.db.ownsLock(handle)) this.db.unlock(handle);
             console.error(`[${this.kind}] admitted queue recovery failed`, error);
+            this._scheduleQueueRecovery(chatKey, recoveryAttempt + 1);
             return;
           }
         }
       }
       const next = claimed.length === 0 ? null : claimed.length === 1 && !augmentation ? {
         ...claimed[0],
-        queueRecoveryAttempt: recoveryAttempt,
       } : {
         ...claimed[0],
         prompt: [...(augmentation ? [augmentation.prompt] : []), ...claimed.map((row) => row.prompt)].join("\n\n"),
         attachments: [...(augmentation?.attachments ?? []), ...claimed.flatMap((row) => row.attachments)],
         pendingIds: claimed.map((row) => row.id),
         scheduledOccurrenceKeys: [...new Set(claimed.map((row) => row.scheduledOccurrenceKey).filter((key): key is string => Boolean(key)))],
-        queueRecoveryAttempt: recoveryAttempt,
       };
       nextPending = undefined;
       if (!next) {
@@ -2068,15 +2073,15 @@ export class BridgeEngine {
         return "committed";
       }
     }
-    return this._executeAndSend(
-      next.prompt, next.chatId, chatKey, next.chatType, next.threadId ?? undefined,
-      next.userId ?? undefined, hookCtx, next.attachments, null, next.laneHandle,
-      false, !next.laneLifecycleManaged, false, false,
-      next.queueRecoveryAttempt == null || next.queueRecoveryAttempt >= MAX_QUEUE_RECOVERY_ATTEMPTS,
-      next.pendingIds ?? [next.id],
-      next.scheduledOccurrenceKeys ?? (next.scheduledOccurrenceKey ? [next.scheduledOccurrenceKey] : []),
-      null, wake?.rolloutProvenance ? "safe" : undefined, Boolean(wake?.rolloutProvenance), next.capacityContinuation, token, routing,
-    );
+    return this._executeAndSend({
+      rawPrompt: next.prompt, chatId: next.chatId, chatKey, chatType: next.chatType,
+      threadId: next.threadId ?? undefined, userId: next.userId ?? undefined, hookCtx, attachments: next.attachments,
+      laneHandle: next.laneHandle, drainOnCompletion: false, manageLifecycle: !next.laneLifecycleManaged,
+      claimedPendingIds: next.pendingIds ?? [next.id],
+      scheduledOccurrenceKeys: next.scheduledOccurrenceKeys ?? (next.scheduledOccurrenceKey ? [next.scheduledOccurrenceKey] : []),
+      executionMode: wake?.rolloutProvenance ? "safe" : undefined, verificationOnly: Boolean(wake?.rolloutProvenance),
+      capacityContinuation: next.capacityContinuation, ordinaryClaimToken: token, routing,
+    });
   }
 
   private _assertLaneOwned(handle: ExecutionLaneHandle): void {

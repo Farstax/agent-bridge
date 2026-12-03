@@ -160,7 +160,8 @@ describe("provider stall fallback", () => {
       }, "858", deps);
 
       expect(sourceRun).toHaveBeenCalledTimes(1);
-      expect(notices).toEqual(["No remaining configured fallback provider is available. Please try again later."]);
+      expect(notices).toEqual([]);
+      expect(telegram.sendMessage.mock.calls.at(-1)?.[0]?.text).toMatch(/original intent remains unresolved/i);
     } finally {
       db.close();
     }

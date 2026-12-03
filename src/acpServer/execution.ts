@@ -1020,23 +1020,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (input.ordinaryResume) {
           const current = this.options.lookupSession?.(input.session.sessionId);
           const boundProvider = lookupProviderSession(db, identity, input.ordinaryResume.provider);
-          const claimed = listRunContinuations(db, OUTWARD_ACP_SURFACE)
-            .find((wake) => wake.id === input.ordinaryResume!.id && wake.state === "claimed"
-              && wake.claimToken === input.ordinaryResume!.claimToken);
-          if (!ordinaryContinuationAdmission(db, identity, input.ordinaryResume.id, input.ordinaryResume.claimToken, queued?.id) ||
-              !claimed || claimed.outwardSessionId !== input.session.sessionId ||
-              claimed.chatKey !== identity.chatKey || claimed.provider !== input.ordinaryResume.provider ||
-              !Number.isFinite(Date.parse(claimed.expiresAt)) || Date.parse(claimed.expiresAt) <= Date.now() ||
-              !claimed.claimExpiresAt || !Number.isFinite(Date.parse(claimed.claimExpiresAt)) ||
-              (Date.parse(claimed.claimExpiresAt) <= Date.now() &&
-                !(queued && queued.key === `${RUN_CONTINUATION_PREFIX}${claimed.id}` &&
-                  db.ownsPendingClaim(lane, queued.id) && !claimed.successorRunId))) {
+          const claimed = ordinaryContinuationAdmission(db, identity, input.ordinaryResume.id, input.ordinaryResume.claimToken, queued?.id);
+          if (!claimed || claimed.outwardSessionId !== input.session.sessionId ||
+              claimed.provider !== input.ordinaryResume.provider ||
+              (queued && !db.ownsPendingClaim(lane, queued.id))) {
             throw new Error("outward ordinary continuation claim or identity changed");
           }
-          const origin = db.getRun(claimed.originRunId);
-          if (!origin || origin.surface_identity !== claimed.surfaceIdentity ||
-              origin.chat_id !== claimed.chatKey || origin.bot !== claimed.provider ||
-              (!claimed.rolloutRecoveryOnly && (origin.status !== "done" || !origin.session_id))) {
+          const origin = db.getRun(claimed.originRunId)!;
+          if (!claimed.rolloutRecoveryOnly && (origin.status !== "done" || !origin.session_id)) {
             throw new Error("outward ordinary continuation origin changed");
           }
           const recovery = input.ordinaryResume.rolloutRecovery
@@ -1469,7 +1460,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           }
           disposition = settleFailure(true);
         } catch (persistError) {
-          disposition = settleFailure(false, "The agent could not durably settle this Run. Existing work may be incomplete; inspect it before continuing.");
+          disposition = settleFailure(false, EventStore.mayDeferCapacity(db, runId, capacity)
+            ? "The agent could not schedule a provider-capacity retry. Inspect prior results before continuing."
+            : "The agent could not durably settle this Run. Existing work may be incomplete; inspect it before continuing.");
           if (queued && disposition.kind === "terminal") queued.coreOutcome = disposition.retired ? "committed" : "settled";
           throw persistError;
         }
@@ -1793,14 +1786,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // an independent worker cannot drain it between enqueue and consent.
       admission = db.runInImmediateTransaction(() => {
         if (input.ordinaryResume) {
-          const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === input.ordinaryResume!.id);
-          if (!ordinaryContinuationAdmission(db, this.identity(session), input.ordinaryResume.id, input.ordinaryResume.claimToken) ||
-              !wake || wake.state !== "claimed" || wake.claimToken !== input.ordinaryResume.claimToken ||
-              wake.outwardSessionId !== session.sessionId || wake.chatKey !== session.conversationId ||
-              wake.provider !== input.ordinaryResume.provider || wake.successorRunId ||
-              !wake.claimExpiresAt || !Number.isFinite(Date.parse(wake.claimExpiresAt)) ||
-              Date.parse(wake.claimExpiresAt) <= Date.now() ||
-              !Number.isFinite(Date.parse(wake.expiresAt)) || Date.parse(wake.expiresAt) <= Date.now()) {
+          const wake = ordinaryContinuationAdmission(db, this.identity(session), input.ordinaryResume.id, input.ordinaryResume.claimToken);
+          if (!wake || wake.outwardSessionId !== session.sessionId || wake.provider !== input.ordinaryResume.provider) {
             throw new Error("outward ordinary continuation claim was cancelled or changed");
           }
         }

@@ -23,6 +23,26 @@ describe("EventStore", () => {
     try { rmSync(dbPath); } catch {}
   });
 
+  it.each(["telegram:interactive", "acp:outward"])("retains an unadmitted receipt and rolls back failed terminal projection on %s", async (surfaceIdentity) => {
+    const { EventStore } = await import("../src/events/store.js");
+    const identity = { surfaceIdentity, chatKey: "failure-transaction" };
+    const id = db.enqueueMsg(surfaceIdentity, identity.chatKey, { prompt: "accepted work", chatId: "failure-transaction", chatType: "private" });
+    const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
+    expect(db.claimNextPendingMsg(lane)?.id).toBe(id);
+    const input = { lane, runId: "failure-run", pendingIds: [id], reason: "provider failed" };
+    expect(EventStore.settleAcceptedFailure(db, input)).toEqual({ kind: "retained" });
+    expect(db.getPendingRunLink(lane, id)).toBeNull();
+    expect(db.ownsPendingClaim(lane, id)).toBe(true);
+    new EventStore(db, identity).admitRun(input.runId, identity.chatKey, "codex", { handle: lane, ids: [id] });
+    expect(db.getPendingRunLink(lane, id)).toBe(input.runId);
+    expect(() => EventStore.settleAcceptedFailure(db, { ...input, projectTerminal: () => { throw new Error("projection failed"); } })).toThrow("projection failed");
+    expect(db.getRun(input.runId)?.status).toBe("running");
+    expect(db.getPendingRunLink(lane, id)).toBe(input.runId);
+    expect(EventStore.settleAcceptedFailure(db, input)).toEqual({ kind: "terminal", retired: true });
+    expect(db.getRun(input.runId)?.status).toBe("failed");
+    expect(db.hasAnyPendingMessageId(surfaceIdentity, identity.chatKey, [id])).toBe(false);
+  });
+
   it("collect(run.started) inserts the run row and start event", async () => {
     const { EventStore } = await import("../src/events/store.js");
     const store = new EventStore(db);
