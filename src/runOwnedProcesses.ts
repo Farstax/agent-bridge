@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { accessSync, constants, readdirSync, readFileSync, statSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, resolve } from "node:path";
 
 /** Kernel start time (clock ticks since boot); with the PID it names one process instance. */
 export function readProcessStartTicks(pid: number | undefined): string | null {
@@ -90,9 +90,10 @@ export function withOwnerLimit(
   if (owner?.runId && !executable(PRLIMIT)) {
     throw new Error(`Run process attribution requires executable ${PRLIMIT} (util-linux prlimit)`);
   }
-  // A missing executable keeps its native spawn error.
-  if (!owner?.runId || !(command.includes("/") ? executable(resolve(cwd, command))
-    : (env.PATH ?? "").split(delimiter).some((directory) => executable(join(directory, command))))) return invocation;
+  if (!owner?.runId) return invocation;
+  const found = command.includes("/") ? executable(resolve(cwd, command))
+    : (env.PATH ?? "/usr/bin:/bin").split(delimiter).some((directory) => executable(resolve(cwd, directory || ".", command)));
+  if (!found) throw Object.assign(new Error(`spawn ${command} ENOENT`), { code: "ENOENT" });
   const limit = ((digest(owner.acquisitionId ?? "") >> 1n) << 32n) | digest(owner.runId);
   return { command: PRLIMIT, args: [`--locks=${limit}:`, "--", command, ...invocation.args] };
 }
