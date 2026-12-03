@@ -1129,10 +1129,8 @@ export class BridgeEngine {
         outcome = "failed";
         return claimedPendingIds.length ? "committed" : "failed";
       }
-      // A provider-origin failure may be wrapped by outcome reconciliation.
-      // Only validation-only outcome failures remain terminal here.
-      if ((error instanceof MissingRunOutcomeError || error instanceof RunOutcomeReconciliationError)
-        && decideProviderRecovery(providerIdForBotName(this._executionKind()), error).reason === null) {
+      // Missing or failed outcome reconciliation is terminal for this logical execution.
+      if (error instanceof MissingRunOutcomeError || error instanceof RunOutcomeReconciliationError) {
         settleTerminal({ status: "failed", reason: error.message }, undefined, "failed", true);
         await sendSurfaceMessage({
           client: this.client, kind: this._deliveryKind(), chatId,
@@ -2659,6 +2657,7 @@ export class BridgeEngine {
                 chatId: executionLane,
                 stdin: followupInvocation.stdin,
                 contextEnv: followup.contextEnv,
+                suppressTransientRetry: true,
                 eventContext,
                 onEvent: collect ?? undefined,
                 onProviderRetry: () => {
@@ -2714,7 +2713,7 @@ export class BridgeEngine {
           throw new MissingRunOutcomeError("The provider refused outcome reconciliation; original intent remains unresolved.");
         }
         if (!reported) {
-          // An inspection-first successor may reconcile the existing work. Do not replay it.
+          // The reconciliation budget is exhausted; do not route another provider.
           throw attachProviderFailureEvidence(new MissingRunOutcomeError(
             "The provider did not report an objective outcome after the single reconciliation attempt.",
           ), { promptSubmitted: true });

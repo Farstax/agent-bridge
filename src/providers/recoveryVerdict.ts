@@ -64,11 +64,12 @@ export function decideProviderRecovery(
   const localFailure = [error, providerError].some(failure =>
     ["ProviderExecutionCapacityError", "WorkspaceLockBusyError", "LostExecutionLeaseError",
       "ExecutionLockLostError", "PostExecutionHookError", "PreviewCleanupError",
-      "AcpTransientRetryCancelledError"].includes(failure.name),
+      "AcpTransientRetryCancelledError", "MissingRunOutcomeError", "RunOutcomeReconciliationError"].includes(failure.name),
   );
   if (localFailure || (!currentEvidence && !(providerError instanceof ProviderStallError))) {
-    // Host-wide capacity, lock ownership, and Bridge callbacks remain local
-    // even through an outcome-reconciliation wrapper.
+    // Host-wide capacity, lock ownership, and Bridge callbacks remain local.
+    // Outcome reconciliation is terminal: the original work may have executed
+    // and the logical execution must not be restarted across providers.
     return {
       classification,
       reason: null,

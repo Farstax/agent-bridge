@@ -140,8 +140,9 @@ the provider qualified for steering; otherwise it falls back to `queue`.
 worker, may run queued work: the lane lock and a per-row claim give exactly one
 owner. A Run is linked to its queue row in the transaction that creates the
 Run. A restart that finds a row whose Run may already have started settles it
-as failed (`interrupted`) and never replays it. A verified capacity rejection
-requeues the row (bounded retries); other terminal Runs settle it. Queued
+as failed (`interrupted`) and never replays it. A verified capacity rejection can transfer the retained request to a durable
+capacity wait, subject to its existing expiry and authority; other terminal Runs settle it.
+Failure after outcome reconciliation is terminal and does not trigger another provider. Queued
 progress needs a live ACP process or the worker; accepted work is never lost,
 but it does not run until one exists.
 
@@ -189,9 +190,9 @@ cancels only the active Run and preserves the replacement message.
 
 Outward provider execution participates in the configured shared execution
 capacity coordinator through `BridgeEngine`. The supervised outward worker
-continues to own capacity-wait recovery. Ordinary unattended continuations
-are not exposed to outward ACP: the existing ACP worker has no delivery and
-recovery contract for ordinary continuations.
+processes capacity-wait recovery and authorised ordinary unattended Workstream
+continuations. Ordinary admission validates the persisted claim and Workstream
+selection policy before creating a successor Run.
 
 ## Provider selection
 
