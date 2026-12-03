@@ -1101,7 +1101,7 @@ export class BridgeEngine {
           body: { text: "Error: Completion could not be verified safely. Please retry this request.", message_thread_id: threadId },
         }).catch((sendError) => console.error(`[${this.kind}] preview-cleanup failure notification failed`, sendError));
         outcome = "failed";
-        return claimedPendingIds.length ? "committed" : "failed";
+        return "failed";
       }
       if (error instanceof PostExecutionHookError) {
         try {
