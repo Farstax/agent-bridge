@@ -1,6 +1,8 @@
 ---------------------- MODULE OrdinaryContinuation ----------------------
 EXTENDS Naturals, TLC
-\* Abstraction of one ordinary outward continuation, not capacity waits.
+\* One ordinary continuation, including proven pre-submission capacity rejection.
+\* Provider evidence is abstracted by the distinct rejection action; an
+\* ambiguous/submitted failure can only settle unresolved, never rotate.
 CONSTANT Tokens, NoToken, Providers, NoProvider
 VARIABLES state, token, successor, fenced, stopped, outcome, used, retired,
           origin, selected, switched, authorised, lock, executionProvider
@@ -47,6 +49,12 @@ Admit(t, p) == /\ Eligible(t)
 ConfigurationBlocked(t) == /\ Eligible(t) /\ ~Allowed(DesiredProvider)
                            /\ state' = "failed" /\ outcome' = "unresolved"
                            /\ UNCHANGED <<token, successor, fenced, stopped, used, retired, policy, executionProvider>>
+\* Only a provider-capacity refusal proven not to have executed the
+\* admitted objective authorises rotating the successor and claim.
+CapacityRejected(t) == /\ state = "claimed" /\ token = t /\ successor /\ ~fenced /\ ~stopped
+                       /\ state' = "pending" /\ token' = NoToken /\ successor' = FALSE
+                       /\ retired' = retired \cup {token} /\ executionProvider' = NoProvider
+                       /\ UNCHANGED <<fenced, stopped, outcome, used, policy>>
 Reclaim == /\ state = "claimed" /\ ~successor /\ ~fenced
            /\ state' = "pending" /\ token' = NoToken /\ retired' = retired \cup {token}
            /\ UNCHANGED <<successor, fenced, stopped, outcome, used, policy, executionProvider>>
@@ -64,7 +72,7 @@ Settle(t, result) == /\ state = "claimed" /\ token = t /\ successor /\ ~fenced
 Next == Fence \/ Unfence \/ Reclaim \/ Stop \/ Expire
         \/ (\E p \in Providers: Select(p))
         \/ (\E a \in SUBSET Providers, l \in Providers \cup {NoProvider}: Configure(a, l))
-        \/ (\E t \in Tokens: Claim(t) \/ ConfigurationBlocked(t)
+        \/ (\E t \in Tokens: Claim(t) \/ ConfigurationBlocked(t) \/ CapacityRejected(t)
              \/ (\E p \in Providers: Admit(t, p))
              \/ (\E r \in Dispositions: Settle(t, r)))
 Spec == Init /\ [][Next]_vars
