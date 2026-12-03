@@ -926,13 +926,20 @@ export class BridgeEngine {
     const settleTerminal = (
       fallback?: { status: "failed" | "cancelled"; reason: string },
       commitResult?: () => void,
-      expectedStatus?: "done" | "cancelled",
+      expectedStatus?: "done" | "cancelled" | "failed",
+      discardUncommittedCompletion = false,
     ): void => {
       this._runWithFence(laneHandle!, () => this.db.runInImmediateTransaction(() => {
         const ids = [...new Set([...activePendingIds, ...claimedPendingIds])];
         if (ids.length && !this.db.completePendingMsgs(laneHandle!, ids)) throw new LostExecutionLeaseError();
         commitResult?.();
-        finalizeRun(fallback);
+        if (discardUncommittedCompletion) {
+          // The previous transaction rolled back; its EventStore flags and
+          // staged completion are not durable authority.
+          new EventStore(this.db, identity, runId).finalizeRun(runId, fallback, true);
+        } else {
+          finalizeRun(fallback);
+        }
         const status = this.db.getRun(runId)?.status;
         if (status === "running" || (expectedStatus && status !== expectedStatus)) {
           throw new Error("terminal Run settlement unavailable");
@@ -1071,6 +1078,16 @@ export class BridgeEngine {
         return "queued";
       }
       console.error(`[${this.kind}] prompt execution failed`, error);
+      if (deliverySettlementError !== undefined) {
+        // Delivery already crossed its external boundary. A failed history or
+        // session transaction is not a provider failure and must never produce
+        // a second answer/error or trigger provider recovery. Retire the exact
+        // accepted rows with a truthful terminal failure instead.
+        settleTerminal({ status: "failed", reason: "final result persistence failed" },
+          undefined, "failed", true);
+        outcome = "failed";
+        return claimedPendingIds.length ? "committed" : "failed";
+      }
       if (error instanceof PreviewCleanupError) {
         console.error(`[${this.kind}] abandoned preview cleanup failed; suppressing terminal output`, error.cause);
         // Provider execution has already settled, but final delivery cannot be
@@ -1232,10 +1249,12 @@ export class BridgeEngine {
       catch (error) { console.error(`[${this.kind}] execution capacity release failed`, error); }
       const cancelled = this.laneCoordinator.hasCancellation(executionLane);
       if (outcome == null) outcome = cancelled ? "fenced" : "failed";
-      finalizeRun(cancelled || outcome === "fenced"
-        ? { status: "cancelled", reason: cancelled ? "user" : "fenced" }
-        : outcome === "failed" ? { status: "failed", reason: "prompt execution failed" } : undefined,
-        cancelled);
+      if (!activeTaskCommitted && deliverySettlementError === undefined) {
+        finalizeRun(cancelled || outcome === "fenced"
+          ? { status: "cancelled", reason: cancelled ? "user" : "fenced" }
+          : outcome === "failed" ? { status: "failed", reason: "prompt execution failed" } : undefined,
+          cancelled);
+      }
       if (cancelled || outcome === "fenced" || outcome === "failed") {
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(RUN_CONTINUATION_PREFIX)) {
