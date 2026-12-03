@@ -8,7 +8,7 @@ import type { BridgeDb } from "./db.js";
 import type { TelegramUpdate } from "./types.js";
 import { buildTelegramCommands } from "./commands.js";
 import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
-import type { BridgeEngine, ExecutionOutcome, InteractiveProviderRouting, PendingMessage, ProviderFallbackReason } from "./engine.js";
+import type { BridgeEngine, ExecutionOutcome, InteractiveProviderRouting, PendingMessage } from "./engine.js";
 import { adaptTelegramUpdate, EVENT_RECEIPT_CORRELATION_PREFIX, type InteractiveSurroundingContextMessage, type InteractiveTurnInput } from "./interactiveIngress.js";
 import { surfaceCapabilities, type MessagingPlatform } from "./platform.js";
 import { withPassiveSurroundingContext } from "./workspaceContext.js";
@@ -295,11 +295,6 @@ export interface InteractiveDispatchDeps {
   fallbackChain: ProviderFallbackChain;
   deferCapacity?: boolean;
   fetchCodexCapacityResetAt?: () => Promise<string | null>;
-  fallbackRequests?: Map<string, ProviderFallbackReason>;
-  capacityFallbackAttempts?: Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>;
-  /** Legacy test/embedding compatibility; production uses fallbackRequests. */
-  exhaustedChats?: Set<string>;
-  authRequiredChats?: Set<string>;
   db: BridgeDb;
   notify: (msg: string) => Promise<void> | void;
   onCliSwitched?: (newCli: CliKind) => Promise<void> | void;
@@ -376,7 +371,7 @@ function interactiveRoute(
   const provider = wake?.provider ?? fallbackChain.getActiveCli(chatKey) as CliKind;
   const engine = engines[provider];
   if (!engine) throw new Error(`No engine configured for CLI ${provider}`);
-  const deferCapacity = deps.deferCapacity ?? Boolean(deps.capacityFallbackAttempts);
+  const deferCapacity = deps.deferCapacity === true;
   return { engine, routing: {
     providers: fallbackChain.configuredChain().filter((candidate): candidate is CliKind => isValidCliKind(candidate) && !!engines[candidate]),
     available: candidate => fallbackChain.getChain().includes(candidate),

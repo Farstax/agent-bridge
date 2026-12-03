@@ -1110,7 +1110,7 @@ export class BridgeEngine {
           client: this.client,
           kind: this._deliveryKind(),
           chatId,
-          body: { text: "Error: Completion could not be verified safely. Please retry this request.", message_thread_id: threadId },
+          body: { text: "Error: Completion could not be verified safely. Inspect prior results before repeating work.", message_thread_id: threadId },
         }).catch((sendError) => console.error(`[${this.kind}] preview-cleanup failure notification failed`, sendError));
         outcome = "failed";
         return "failed";
@@ -1875,6 +1875,9 @@ export class BridgeEngine {
             }
             if (retired.length !== linked.length || activeContinuationId) {
               if (this.db.ownsLock(handle)) this.db.unlock(handle);
+              // A linked Run still awaits containment/terminal reconciliation.
+              // Recheck on the existing durable recovery cadence, not by replay.
+              if (!activeContinuationId && retired.length !== linked.length) this._scheduleDurableQueueRecovery(chatKey);
               return;
             }
             continue;

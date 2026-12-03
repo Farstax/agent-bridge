@@ -146,6 +146,35 @@ describe("cross-engine queue recovery", () => {
     }
   }, 25_000);
 
+  it("waits for the linked Run to settle and resumes later queued work without replay", async () => {
+    const db = openDb(":memory:", { lockLeaseMs: 300 });
+    const run = vi.fn().mockResolvedValue(claudeResult("new work", "new-session"));
+    const engine = makeEngine("codex", db, makeMockClient(), run);
+    try {
+      const chatKey = "100";
+      const id = db.enqueueMsg(SURFACE, chatKey, { prompt: "interrupted objective", chatId: 100, chatType: "private" });
+      const handle = db.acquireLock(SURFACE, chatKey)!;
+      db.claimPendingMsgs(handle);
+      db.runInImmediateTransaction(() => {
+        db.insertRun("interrupted", { surfaceIdentity: SURFACE, chatKey }, "codex");
+        db.linkPendingMsgsToRun(handle, [id], "interrupted");
+        db.releasePendingClaim(handle, id);
+        db.unlock(handle);
+      });
+      db.enqueueMsg(SURFACE, chatKey, { prompt: "new objective", chatId: 100, chatType: "private" });
+      await engine.recoverPendingQueue(chatKey);
+      expect(run).not.toHaveBeenCalled();
+      expect(db.pendingMsgCount(SURFACE, chatKey)).toBe(2);
+      db.updateRunFailed("interrupted", "contained orphan");
+      await vi.waitFor(() => expect(db.pendingMsgCount(SURFACE, chatKey)).toBe(0));
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0][1][1]).toContain("new objective");
+      expect(run.mock.calls[0][1][1]).not.toContain("interrupted objective");
+    } finally {
+      db.close();
+    }
+  });
+
   it("retains accepted work when Run admission rolls back and retries without losing the request", async () => {
     const root = mkdtempSync(join(tmpdir(), "queue-admission-"));
     const db = openDb(join(root, "bridge.sqlite"));

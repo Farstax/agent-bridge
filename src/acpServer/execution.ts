@@ -1691,6 +1691,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           if (run.status === "running") return "settled";
           this.writeQueueReceipt(key, { status: run.status, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}), runId: linkedRun });
         }
+        if (!this.options.db.completePendingMsg(message.laneHandle!, message.id)) throw new Error("linked queue receipt authority lost");
         clearSetting(this.options.db, queueRunLinkKey(key));
         return "committed";
       }));
