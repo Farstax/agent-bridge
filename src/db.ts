@@ -952,9 +952,10 @@ export class BridgeDb {
 
   /** Only the provider's explicit proof of non-injection may clear the mark. */
   clearPendingSteered(handle: ExecutionLaneHandle, ids: readonly number[]): void {
-    const clear = this.raw.prepare("UPDATE pending_messages SET steered_run_id = NULL WHERE id = ? AND surface = ? AND chat_key = ?");
+    const clear = this.raw.prepare(`UPDATE pending_messages SET steered_run_id = NULL
+      WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ?`);
     for (const id of ids) {
-      clear.run(id, handle.surface, handle.chatKey);
+      clear.run(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId);
       this.releasePendingClaim(handle, id);
     }
   }
