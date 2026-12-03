@@ -61,6 +61,7 @@ import { resolveAcpTelegramConfigCallback } from "./acp/telegramConfigCallback.j
 import { getCodexUsageText } from "./codexUsage.js";
 import { clearHandoffRequired, isProviderFallbackHandoffRequired } from "./handoffState.js";
 import { createSurfaceNeutralProviderRouter } from "./surfaceNeutralProviderRouter.js";
+import { containRunProcesses } from "./runOwnedProcesses.js";
 import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { contextSourcesSignpost, prependWorkspaceContext } from "./workspaceContext.js";
 import { OutwardAcpSessionRepository } from "./repositories/outwardAcpSessionRepository.js";
@@ -446,8 +447,16 @@ export class BridgeEngine {
     return true;
   }
 
+  /** This process still executes, contains, cancels or drains the lane. Its lease
+   * may lapse meanwhile, but its own recovery must not start a successor there. */
+  private _ownedLocally(chatKey: string): boolean {
+    const lane = this._executionLane(chatKey);
+    return Boolean(getActiveLaneHandle(lane) || this.laneCoordinator.getDrainer(lane)) || this._isCancelling(lane);
+  }
+
   /** BridgeDb owns the recovery decision; the engine only reports what it settled. */
   private _acquireLane(chatKey: string): ExecutionLaneHandle | null {
+    if (this._ownedLocally(chatKey)) return null;
     this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
     return this.db.acquireLock(this.surfaceIdentity, chatKey);
   }
@@ -495,15 +504,16 @@ export class BridgeEngine {
       const stopping = this._cancelLane(turn.chatKey, "stop");
       void stopping.promise.catch((error) => console.error(`[${this.kind}] stop cleanup failed`, error));
       const say = (text: string) => this.sendText(turn.delivery.chatId, { text, message_thread_id: turn.threadId });
-      // Containment is already running. Claim it only once the provider is gone.
+      // Containment is already running. Claim it only once the Run's processes are gone.
+      const contained = stopping.contained.then(() => this._foreignLaneReleased(turn.chatKey));
       let timer: NodeJS.Timeout | undefined;
       const confirmed = await Promise.race([
-        stopping.contained.then(() => true),
+        contained.then(() => true),
         new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), STOP_CONFIRMATION_MS); }),
       ]).finally(() => clearTimeout(timer));
       if (!confirmed) {
         await say("🛑 Stop requested. The running provider has not confirmed that it ended yet. New messages wait until it does.");
-        void stopping.contained.then(() => say("🛑 Execution aborted by user."))
+        void contained.then(() => say("🛑 Execution aborted by user."))
           .catch((error) => console.error(`[${this.kind}] stop confirmation failed`, error));
         return "fenced";
       }
@@ -558,7 +568,11 @@ export class BridgeEngine {
         if (isReset) {
           this.laneCoordinator.markResetting(executionLane);
           this.laneCoordinator.markAborted(executionLane);
-          resetHandle = await abortExecutionAndWait(executionLane);
+          const unconfirmed = setTimeout(() => {
+            void this.sendText(initialChatId, { text: "Reset requested. The running provider has not confirmed that it ended yet. The reset completes when it does.", message_thread_id: initialThreadId }).catch(() => undefined);
+          }, STOP_CONFIRMATION_MS);
+          try { resetHandle = await abortExecutionAndWait(executionLane); }
+          finally { clearTimeout(unconfirmed); }
           this._discardPendingMessages(chatKey);
         }
         const commandResponse = handleCommand(this.kind, commandText, { db: this.db, chatId: chatKey, config: this._effectiveConfig(), surfaceIdentity: this.surfaceIdentity, defaultBusyMessageMode: this.opts.busyMessageMode ?? "augment" });
@@ -757,7 +771,7 @@ export class BridgeEngine {
       outputDir: null,
       toolMode: "default",
     });
-    const sideExecutionId = `${this._executionLane(chatKey)}:btw:${randomUUID()}`;
+    const sideExecutionId = randomUUID();
 
     const invoked = await this._withExecutionCapacity(sideExecutionId, sideExecutionId, () => abortCliProcess(sideExecutionId), () => this._runNativeOrAcp(
         executionKind,
@@ -768,6 +782,8 @@ export class BridgeEngine {
           chatId: sideExecutionId,
           stdin: invocation.stdin,
           bypassWorkspaceLock: true,
+          // Marks the side execution's processes, so that its slot can prove containment.
+          eventContext: { runId: sideExecutionId, bot: executionKind, chatId: sideExecutionId, chatKey },
         },
         {
           prompt: btwPrompt,
@@ -853,7 +869,7 @@ export class BridgeEngine {
       // admission. A stop accepted before the claim aborts the scope and makes
       // the claim fail; after the claim, the ordinary durable lane owns stop.
       if (preProviderScope && !this.laneCoordinator.claimPreProviderIngress(this._executionLane(chatKey), preProviderScope)) return "fenced";
-      this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
+      if (!this._ownedLocally(chatKey)) this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
       const admission = this.db.runInTransaction(() => {
         if (ordinaryId && !ordinaryContinuationAdmission(this.db, identity, ordinaryId, ordinaryClaimToken)) return null;
         const result = this.db.admitMessage(this.surfaceIdentity, chatKey, {
@@ -1140,6 +1156,8 @@ export class BridgeEngine {
       }
       if (lockHeartbeat) clearInterval(lockHeartbeat);
       try {
+        // Neither a drained successor nor another owner may use this lane while a process of the Run survives.
+        if (admissionCommitted) await containRunProcesses(runId);
         if (!capacityPendingHeld && drainOnCompletion && !this.laneCoordinator.isResetting(executionLane)) {
           await this._drainQueueAndUnlock(laneHandle, undefined, 0, true);
         }
@@ -1428,6 +1446,15 @@ export class BridgeEngine {
     return this.laneCoordinator.hasCancellation(executionLane) || this.laneCoordinator.isAborted(executionLane);
   }
 
+  /** A lane that an earlier or foreign owner still holds has no local execution
+   * to abort. Its release by the lane's recovery policy is the only proof. */
+  private async _foreignLaneReleased(chatKey: string): Promise<void> {
+    while (this.db.raw.open && this.db.heldLaneKeys(this.surfaceIdentity).includes(chatKey)) {
+      this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
+      await new Promise((resolve) => { setTimeout(resolve, this.db.lockHeartbeatMs).unref(); });
+    }
+  }
+
   /** Contain the lane's current execution. Starts at once: no steering call,
    * notice or (for Stop) delivery is awaited before the provider is aborted. */
   private _cancelLane(chatKey: string, mode: "interrupt" | "stop"): LaneCancellation {
@@ -1683,7 +1710,7 @@ export class BridgeEngine {
       this.queueRecoveryTimers.delete(chatKey);
       try {
         const handle = this._acquireLane(chatKey);
-        if (!handle) return;
+        if (!handle) { this._scheduleDurableQueueRecovery(chatKey); return; }
         void this._drainQueueAndUnlock(handle, undefined, attempt).catch((error) =>
           console.error(`[${this.kind}] queue recovery failed chatKey=${chatKey}`, error)
         );

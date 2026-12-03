@@ -27,7 +27,7 @@ Checked with TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543b
 
 | Model | Generated | Distinct | Depth | Properties |
 | --- | ---: | ---: | ---: | --- |
-| `QueueStop` (2 owners, 2 items) | 28,478 | 10,305 | 16 | 8 invariants; every item settles, every Run ends, the lane is freed |
+| `QueueStop` (2 owners, 2 items) | 43,086 | 15,425 | 17 | 9 invariants; every item settles, every Run ends, the lane is freed |
 | `OrdinaryContinuation` | 18,480 | 5,888 | 9 | 8 invariants; a claimed wake never stays claimed |
 | `CapacityWait` | 66 | 44 | 6 | configured invariants |
 | `RunTerminal` | 5 | 5 | 3 | configured invariants |
@@ -292,3 +292,22 @@ cross-surface test injects that write failure. Removing the fence guard from `Cl
 `NoStaleAbort` (1,864 generated, 990 distinct, depth 8). These counts supersede
 the QueueStop counts above. Blocked acknowledgements, notices, kernel processes
 and capacity-release writes are outside the model.
+
+## Review 6178697940 correction evidence
+
+QueueStop no longer ends the provider with the Run. `Finish` writes the terminal
+row only; `EndProcesses` is the separate proof that no process of the Run is left.
+`Claim`, `Unlock`, `Contain` and `Recover` all require it. The new invariant
+`LaneCoversProcesses` states that a lane is never free beside a live process.
+
+TLC 2.19: QueueStop 43,086 generated / 15,425 distinct states, depth 17;
+QueueStopLegacy 5,902 / 2,182, depth 16. Nine invariants and three progress
+properties passed on both. Guard mutations on separate copies: without the proof
+in `Claim`, `NoSecondProvider` is violated; without it in `Recover` or `Unlock`,
+`LaneCoversProcesses` is violated. These counts supersede the earlier ones.
+
+The model assumes that a process eventually ends and that an owner can observe it.
+Host slots, signals, the process table and processes that drop their markers or
+run as another user are outside it. `test/crossSurfaceLifecycle.test.ts` uses a
+real detached tool, withheld signals and an unreadable process table;
+`test/laneRecovery.test.ts` covers an expired lane under a terminal Run row.

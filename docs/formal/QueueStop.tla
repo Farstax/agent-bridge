@@ -18,7 +18,7 @@ VARIABLES
   run,         \* the item's own Run
   mark,        \* steered_run_id: submitted into another item's running turn
   effects,     \* how often a provider received the item's instruction
-  provider,    \* a provider process of this lane exists
+  provider,    \* a process started by one of this lane's Runs exists, tracked or detached
   stop,
   hiccups,     \* bounded transient failures: admission rollback, promptRequired
   stalls,      \* bounded stalls of a live owner past its lease
@@ -52,7 +52,8 @@ OrphanExit == /\ provider /\ lane \notin alive /\ provider' = FALSE
               /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, stop, hiccups, stalls, overlap, fence>>
 \* recoverLane: expiry is necessary, never sufficient while a Run is running.
 \* Settles the Run, releases the dead claims and frees the lane atomically.
-Contained == Running = {} \/ (lane \notin alive /\ ~provider)
+\* A terminal Run row is not containment: the processes must be gone in every case.
+Contained == ~provider /\ (Running = {} \/ lane \notin alive)
 Recover(o) == /\ o \in alive /\ lane # None /\ lane # o /\ lapsed /\ Contained
               /\ lane' = None /\ lapsed' = FALSE
               /\ run' = [i \in Items |-> IF run[i] = "running" THEN "failed" ELSE run[i]]
@@ -60,7 +61,7 @@ Recover(o) == /\ o \in alive /\ lane # None /\ lane # o /\ lapsed /\ Contained
               /\ claim' = [i \in Items |-> IF claim[i] = lane THEN None ELSE claim[i]]
               /\ fence' = 0 \* in-memory fence of the dead owner
               /\ UNCHANGED <<alive, mark, effects, provider, stop, hiccups, stalls, overlap>>
-Claim(o, i) == /\ Holds(o) /\ queue[i] = "queued" /\ Running = {} /\ fence = 0
+Claim(o, i) == /\ Holds(o) /\ queue[i] = "queued" /\ Running = {} /\ fence = 0 /\ ~provider
                /\ \A j \in Items : j < i => ~Open(j)
                /\ queue' = [queue EXCEPT ![i] = "claimed"] /\ claim' = [claim EXCEPT ![i] = o]
                /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
@@ -92,14 +93,18 @@ NotInjected(o, i) == /\ Owned(o, i) /\ mark[i] /\ effects[i] = 0 /\ hiccups < 1
                      /\ UNCHANGED <<alive, lane, lapsed, run, effects, provider, stop, stalls, overlap, fence>>
 \* settleAcceptedRun: terminal Run and row retirement are one transaction.
 Finish(o, i, s) == /\ Owned(o, i) /\ run[i] = "running" /\ s \in Terminal /\ ((stop \/ fence = i) => s = "cancelled")
-                   /\ run' = [run EXCEPT ![i] = s] /\ provider' = FALSE
+                   /\ run' = [run EXCEPT ![i] = s]
                    /\ queue' = [queue EXCEPT ![i] = "retired"] /\ claim' = [claim EXCEPT ![i] = None]
-                   /\ UNCHANGED <<alive, lane, lapsed, mark, effects, stop, hiccups, stalls, overlap, fence>>
+                   /\ UNCHANGED <<alive, lane, lapsed, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
+\* containRunProcesses: the owner ends what a settled Run left running. It may
+\* need any number of attempts; no other step treats the Run as contained.
+EndProcesses(o) == /\ Holds(o) /\ provider /\ Running = {} /\ provider' = FALSE
+                   /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, stop, hiccups, stalls, overlap, fence>>
 \* retireAdmittedMessages: the next claimant reads evidence, never the prompt.
 Retire(o, i) == /\ Owned(o, i) /\ (run[i] \in Terminal \/ (mark[i] /\ Running = {}))
                 /\ queue' = [queue EXCEPT ![i] = "retired"] /\ claim' = [claim EXCEPT ![i] = None]
                 /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
-Unlock(o) == /\ Holds(o) /\ Running = {} /\ fence = 0 /\ \A i \in Items : ~Open(i)
+Unlock(o) == /\ Holds(o) /\ Running = {} /\ fence = 0 /\ ~provider /\ \A i \in Items : ~Open(i)
              /\ lane' = None /\ lapsed' = FALSE
              /\ UNCHANGED <<alive, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
 \* Interrupt contains the running Run at any step, whatever steering is in
@@ -107,7 +112,7 @@ Unlock(o) == /\ Holds(o) /\ Running = {} /\ fence = 0 /\ \A i \in Items : ~Open(
 \* serves nothing else until the containment has ended.
 Interrupt(o) == /\ Holds(o) /\ fence = 0 /\ \E i \in Running : fence' = i
                 /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
-Contain(o) == /\ Holds(o) /\ fence # 0 /\ run[fence] \in Terminal /\ fence' = 0
+Contain(o) == /\ Holds(o) /\ fence # 0 /\ run[fence] \in Terminal /\ ~provider /\ fence' = 0
               /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap>>
 \* User Stop discards accepted work and requires the running Run to end cancelled.
 Stop == /\ ~stop /\ stop' = TRUE
@@ -116,10 +121,9 @@ Stop == /\ ~stop /\ stop' = TRUE
         /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, hiccups, stalls, overlap, fence>>
 FinishStopped(o) == /\ Holds(o) /\ stop /\ \E i \in Running :
                          run' = [run EXCEPT ![i] = "cancelled"]
-                    /\ provider' = FALSE
-                    /\ UNCHANGED <<alive, lane, lapsed, queue, claim, mark, effects, stop, hiccups, stalls, overlap, fence>>
+                    /\ UNCHANGED <<alive, lane, lapsed, queue, claim, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
 
-Serve(o) == \/ Acquire(o) \/ Recover(o) \/ Unlock(o) \/ FinishStopped(o) \/ Contain(o)
+Serve(o) == \/ Acquire(o) \/ Recover(o) \/ Unlock(o) \/ FinishStopped(o) \/ Contain(o) \/ EndProcesses(o)
             \/ \E i \in Items : Claim(o, i) \/ Admit(o, i) \/ SteerSettled(o, i) \/ Retire(o, i)
                                 \/ \E s \in Terminal : Finish(o, i, s)
 Next == \/ Lapse \/ OrphanExit \/ Stop
@@ -144,6 +148,8 @@ AtMostOneEffect == \A i \in Items : effects[i] <= 1
 NoSecondProvider == ~overlap
 \* An abort never reaches a Run other than the one it was issued for.
 NoStaleAbort == fence # 0 => Running \subseteq {fence}
+\* The lane is never free, and Stop has nothing to confirm, beside a live process.
+LaneCoversProcesses == provider => lane # None
 OneRunningRun == Cardinality(Running) <= 1
 RunningRunHasLane == Running # {} => lane # None
 NoRetirementWithoutEvidence == \A i \in Items : queue[i] = "retired" => run[i] \in Terminal \/ mark[i]

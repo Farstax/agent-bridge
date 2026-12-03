@@ -12,9 +12,8 @@
  * cancellation/timeout/registry guarantee they previously provided.
  */
 
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
 import type { CliOptions } from "./types.js";
 import { type as evtType } from "./events/types.js";
 import type { BridgeEvent } from "./events/types.js";
@@ -39,6 +38,8 @@ import type { ProviderId } from "./providers/types.js";
 
 interface ActiveExecution {
   child: ChildProcess | null;
+  /** Admitted Run of the latest provider process. It outlives the tracked child. */
+  runId: string | null;
   abortRequested: boolean;
   lifecycleToken: string | null;
   lifecycleHandle: ExecutionLaneHandle | null;
@@ -49,8 +50,6 @@ interface ActiveExecution {
 
 const activeExecutions = new Map<number | string, ActiveExecution>();
 const abortedChildren = new WeakSet<ChildProcess>();
-/** Run that owns each supervised provider process, so Stop can reap its detached descendants. */
-const childRunIds = new WeakMap<ChildProcess, string>();
 
 const STRIPPED_ENV_KEYS = /^TELEGRAM_BOT_TOKEN|^TELEGRAM_ALLOWED_USER_IDS/;
 
@@ -64,15 +63,6 @@ function buildChildEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
   return { ...buildSafeChildEnv(), ...(extraEnv ?? {}) };
 }
 
-function defaultKillGraceMs(env: NodeJS.ProcessEnv = process.env): number {
-  const envVal = env.AGENT_BRIDGE_KILL_GRACE_MS;
-  if (envVal) {
-    const parsed = parseInt(envVal, 10);
-    if (!Number.isNaN(parsed) && parsed >= 0) return parsed;
-  }
-  return 5_000;
-}
-
 const KILL_GRACE_MS = 5_000;
 const GROUP_EXIT_POLL_INTERVAL_MS = 25;
 const GROUP_EXIT_POLL_BOUND_MS = 1_000;
@@ -81,14 +71,12 @@ const GROUP_EXIT_POLL_BOUND_MS = 1_000;
 export function killChildTreeWaitBoundMs(env: NodeJS.ProcessEnv = process.env): number {
   return defaultKillGraceMs(env) + GROUP_EXIT_POLL_BOUND_MS;
 }
-const RUN_MARKER_ENV = "AGENT_BRIDGE_RUN_ID";
 const SERVICE_MARKER_ENV = "AGENT_BRIDGE_SERVICE_ID";
-const ACQUISITION_MARKER_ENV = "AGENT_BRIDGE_ACQUISITION_ID";
 
 export type ExecutionProcessState = "live" | "absent" | "ambiguous";
 
 export { readProcessStartTicks } from "./runOwnedProcesses.js";
-import { readProcessStartTicks } from "./runOwnedProcesses.js";
+import { ACQUISITION_MARKER_ENV, RUN_MARKER_ENV, containRunProcesses, defaultKillGraceMs, getRunOwnedProcessState, readProcessStartTicks } from "./runOwnedProcesses.js";
 
 function spawnedProcess(pid: number | undefined): { pid: number; startTicks: string } | null {
   const startTicks = readProcessStartTicks(pid);
@@ -141,72 +129,6 @@ export function killChildTree(child: ChildProcess, graceMs: number = defaultKill
   });
 }
 
-/**
- * Provider tools may run in their own session, outside the provider's process
- * group (Agy's shell tool does), so a group kill cannot reach them. Every
- * descendant still carries the Run's ownership marker, which is the same proof
- * getExecutionProcessState uses. Processes owned by another user are not
- * readable or signalable here and stay out of scope.
- */
-function runOwnedProcesses(runId: string): Array<{ pid: number; startTicks: string }> {
-  const marker = `${RUN_MARKER_ENV}=${runId}`;
-  const owned: Array<{ pid: number; startTicks: string }> = [];
-  let entries: string[];
-  try { entries = readdirSync("/proc"); } catch { throw new Error("Stop cannot inspect Run-owned processes"); }
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    const pid = Number(entry);
-    if (pid === process.pid) continue;
-    try {
-      const environment = readFileSync(`/proc/${pid}/environ`, "utf8");
-      if (!environment.split("\0").includes(marker)) continue;
-    } catch { continue; }
-    const startTicks = readProcessStartTicks(pid);
-    if (startTicks) owned.push({ pid, startTicks });
-  }
-  return owned;
-}
-
-/** SIGTERM then bounded SIGKILL for processes that still carry the Run marker. */
-async function reapRunOwnedProcesses(runId: string, graceMs: number): Promise<void> {
-  let remaining = runOwnedProcesses(runId);
-  if (remaining.length === 0) return;
-  const signalAll = (sig: NodeJS.Signals) => {
-    for (const { pid, startTicks } of remaining) {
-      // Guard against PID reuse: only signal the process instance we observed.
-      if (readProcessStartTicks(pid) !== startTicks) continue;
-      try { process.kill(pid, sig); } catch { /* already gone */ }
-    }
-  };
-  // A killed tool that nobody has reaped yet is a zombie: still listed in /proc, but dead.
-  const live = ({ pid, startTicks }: { pid: number; startTicks: string }) => {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      return fields[19] === startTicks && fields[0] !== "Z" && fields[0] !== "X";
-    } catch {
-      return false;
-    }
-  };
-  const prune = () => {
-    remaining = remaining.filter(live);
-  };
-  signalAll("SIGTERM");
-  const escalateAt = Date.now() + graceMs;
-  const giveUpAt = escalateAt + GROUP_EXIT_POLL_BOUND_MS;
-  let escalated = false;
-  for (;;) {
-    prune();
-    if (remaining.length === 0) return;
-    const now = Date.now();
-    if (!escalated && now >= escalateAt) { escalated = true; signalAll("SIGKILL"); }
-    else if (escalated && now >= giveUpAt) {
-      throw new Error(`Stop cannot confirm termination of ${remaining.length} Run-owned processes`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, GROUP_EXIT_POLL_INTERVAL_MS));
-  }
-}
-
 export class CliTimeoutError extends Error {
   public readonly category = "timeout";
   constructor(message: string, public readonly timeoutKind: "hard" | "idle") {
@@ -246,15 +168,16 @@ function deregisterProcess(chatId: number | string, child: ChildProcess): void {
   }
 }
 
-function registerProcess(chatId: number | string, child: ChildProcess): void {
+function registerProcess(chatId: number | string, child: ChildProcess, runId: string | null): void {
   const active = activeExecutions.get(chatId);
   if (active) {
     active.child = child;
+    active.runId = runId;
     if (active.abortRequested) {
       void killChild(child);
     }
   } else {
-    activeExecutions.set(chatId, { child, abortRequested: false, lifecycleToken: null, lifecycleHandle: null, lifecycleDone: null, finishLifecycle: null, stdioAbort: null });
+    activeExecutions.set(chatId, { child, runId, abortRequested: false, lifecycleToken: null, lifecycleHandle: null, lifecycleDone: null, finishLifecycle: null, stdioAbort: null });
   }
 }
 
@@ -265,6 +188,7 @@ export function beginExecutionLifecycle(chatId: number | string, handle: Executi
   const active = activeExecutions.get(chatId);
   activeExecutions.set(chatId, {
     child: active?.child ?? null,
+    runId: active?.child ? active.runId : null,
     abortRequested: active?.abortRequested ?? false,
     lifecycleToken: token,
     lifecycleHandle: handle,
@@ -291,15 +215,7 @@ export function getExecutionProcessState(runId: string): ExecutionProcessState {
     if (active.lifecycleHandle?.runId === runId) return "live";
   }
 
-  try {
-    const processTable = execFileSync("/usr/bin/ps", ["eww", "-eo", "pid=,args="], {
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    return processTable.includes(RUN_MARKER_ENV + "=" + runId) ? "live" : "absent";
-  } catch {
-    return "ambiguous";
-  }
+  return getRunOwnedProcessState(runId);
 }
 
 export function isExecutionActive(runId: string): boolean {
@@ -319,6 +235,7 @@ export function abortCliProcess(chatId: number | string): boolean {
   return abortedSomething;
 }
 
+/** Resolves only once the aborted Run is contained; see containRunProcesses. */
 export async function abortCliProcessAndWait(chatId: number | string): Promise<boolean> {
   const active = activeExecutions.get(chatId);
   if (!active) return false;
@@ -326,8 +243,6 @@ export async function abortCliProcessAndWait(chatId: number | string): Promise<b
   active.stdioAbort?.abort();
   let abortedSomething = true;
   const closedPromises: Promise<void>[] = [];
-  // Read before waiting: the child's close handler clears active.child.
-  const runId = (active.child ? childRunIds.get(active.child) : undefined) ?? active.lifecycleHandle?.runId;
 
   if (active?.child) {
     const child = active.child;
@@ -344,7 +259,8 @@ export async function abortCliProcessAndWait(chatId: number | string): Promise<b
   if (closedPromises.length > 0) {
     await Promise.all(closedPromises);
   }
-  if (runId) await reapRunOwnedProcesses(runId, defaultKillGraceMs());
+  // The tracked child is not the whole Run: a tool may have left its process group.
+  if (active.runId) await containRunProcesses(active.runId);
   return abortedSomething;
 }
 
@@ -375,11 +291,7 @@ export async function abortExecutionAndWait(chatId: number | string, onContained
   const active = activeExecutions.get(chatId);
   if (!active) { onContained?.(); return null; }
   const handle = active.lifecycleHandle;
-  if (active.child) {
-    await abortCliProcessAndWait(chatId);
-  } else {
-    active.abortRequested = true;
-  }
+  await abortCliProcessAndWait(chatId);
   onContained?.();
   await active.lifecycleDone;
   return handle;
@@ -495,6 +407,8 @@ export async function runSupervisedProcess(
     if (evtCtx) emit(evtType.textDelta({ ...evtCtx, text: safeChunk, source: "stdout" }));
   };
 
+  // A further attempt of a Run never starts beside what the last one left running.
+  if (options.eventContext?.runId) await containRunProcesses(options.eventContext.runId);
   return new Promise((resolve, reject) => {
     if (options.chatId != null && activeExecutions.get(options.chatId)?.abortRequested) {
       reject(new Error(`Execution already aborted for chatId=${String(options.chatId)}`));
@@ -509,10 +423,9 @@ export async function runSupervisedProcess(
     if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
     if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
     const child = spawn(spawnInvocation.command, spawnInvocation.args, { cwd, shell: false, detached: true, env: childEnv });
-    if (options.eventContext?.runId) childRunIds.set(child, options.eventContext.runId);
-    if (options.stdin) child.stdin?.write(options.stdin);
+      if (options.stdin) child.stdin?.write(options.stdin);
     child.stdin?.end();
-    if (options.chatId != null) registerProcess(options.chatId, child);
+    if (options.chatId != null) registerProcess(options.chatId, child, options.eventContext?.runId ?? null);
     const pid = child.pid;
     let stdout = "";
     let stderr = "";
@@ -702,6 +615,8 @@ export async function runSupervisedStdioSession<T>(
   const redact = (text: string): string => redactProviderApiKeySecrets(text, redactionEnv);
   const stderrRedactor = createStreamingSecretRedactor(getProviderApiKeySecretValues(redactionEnv));
   const stdioAbort = new AbortController();
+  // A further attempt of a Run never starts beside what the last one left running.
+  if (options.eventContext?.runId) await containRunProcesses(options.eventContext.runId);
   if (options.chatId != null && activeExecutions.get(options.chatId)?.abortRequested) {
     throw new Error(`Execution already aborted for chatId=${String(options.chatId)}`);
   }
@@ -723,13 +638,12 @@ export async function runSupervisedStdioSession<T>(
   if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
   if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
   const child = spawn(spawnInvocation.command, spawnInvocation.args, { cwd, shell: false, detached: true, env: childEnv });
-  if (options.eventContext?.runId) childRunIds.set(child, options.eventContext.runId);
   if (!child.stdin || !child.stdout || !child.stderr) {
     child.kill();
     throw new Error("ACP child is missing stdio pipes");
   }
   if (options.chatId != null) {
-    registerProcess(options.chatId, child);
+    registerProcess(options.chatId, child, options.eventContext?.runId ?? null);
     const active = activeExecutions.get(options.chatId);
     if (active) active.stdioAbort = stdioAbort;
   }

@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 
 /** Kernel start time (clock ticks since boot); with the PID it names one process instance. */
 export function readProcessStartTicks(pid: number | undefined): string | null {
@@ -48,84 +47,124 @@ export function isOwnerProcessAbsent(ownedId: string): boolean {
   return boot !== match[1] || isProcessInstanceAbsent(Number(match[2]), match[3]);
 }
 
-const RUN_MARKER_ENV = "AGENT_BRIDGE_RUN_ID";
+/** Every supervised provider child, and whatever it starts, inherits these. */
+export const RUN_MARKER_ENV = "AGENT_BRIDGE_RUN_ID";
+export const ACQUISITION_MARKER_ENV = "AGENT_BRIDGE_ACQUISITION_ID";
 const PROCESS_POLL_MS = 25;
 const FINAL_KILL_POLL_MS = 1_000;
+const CONTAINMENT_RETRY_MS = 1_000;
 
 export type RunOwnedProcessState = "live" | "absent" | "ambiguous";
+interface OwnedProcess { pid: number; startTicks: string }
+
+export function defaultKillGraceMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = parseInt(env.AGENT_BRIDGE_KILL_GRACE_MS ?? "", 10);
+  return !Number.isNaN(parsed) && parsed >= 0 ? parsed : 5_000;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** True only when one process-table read proves that no listed Run has a live process. */
-export function areRunProcessesAbsent(runIds: readonly string[]): boolean {
-  const pids = runIds.length ? listRunOwnedPids(runIds) : [];
-  return pids !== null && pids.length === 0;
+/** Live processes that carry one of the markers; null when the process table
+ * cannot be read. Another user's processes are neither readable nor signalable
+ * here and stay out of scope, and so does a process that dropped its markers. */
+function listOwnedProcesses(markers: ReadonlySet<string>, excludePid = process.pid): OwnedProcess[] | null {
+  for (let scan = 1; ; scan += 1) {
+    const owned: OwnedProcess[] = [];
+    let vanished = false;
+    let entries: string[];
+    try { entries = readdirSync("/proc"); } catch { return null; }
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry) || Number(entry) === excludePid) continue;
+      try {
+        if (!readFileSync(`/proc/${entry}/environ`, "utf8").split("\0").some((item) => markers.has(item))) continue;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ESRCH") vanished = true;
+        else if (code !== "EACCES" && code !== "EPERM") return null;
+        continue;
+      }
+      const startTicks = readProcessStartTicks(Number(entry));
+      if (startTicks) owned.push({ pid: Number(entry), startTicks });
+    }
+    // A process that exited during the scan may have left a child that the scan did not list.
+    if (owned.length || !vanished || scan === 3) return owned;
+  }
 }
 
-function listRunOwnedPids(runIds: string | readonly string[], excludePid = process.pid): number[] | null {
-  const markers = new Set((typeof runIds === "string" ? [runIds] : runIds).filter(Boolean)
-    .map((runId) => `${RUN_MARKER_ENV}=${runId}`));
-  if (markers.size === 0) return [];
-  let processTable: string;
-  try {
-    processTable = execFileSync("/usr/bin/ps", ["eww", "-eo", "pid=,args="], {
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  } catch {
-    return null;
-  }
+const runMarkers = (runIds: readonly string[]) => new Set(runIds.filter(Boolean).map((id) => `${RUN_MARKER_ENV}=${id}`));
 
-  const pids: number[] = [];
-  for (const line of processTable.split("\n")) {
-    const match = line.match(/^\s*(\d+)\s+(.*)$/);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    if (!Number.isInteger(pid) || pid <= 0 || pid === excludePid) continue;
-    const fields = match[2].split(/\s+/);
-    if (fields.some((field) => markers.has(field))) pids.push(pid);
-  }
-  return pids;
+/** True only when the process table proves that no listed Run has a live process. */
+export function areRunProcessesAbsent(runIds: readonly string[]): boolean {
+  const markers = runMarkers(runIds);
+  return markers.size === 0 || listOwnedProcesses(markers)?.length === 0;
+}
+
+/** The same proof for everything started under one lane acquisition, whatever
+ * its Runs' rows say. */
+export function areAcquisitionProcessesAbsent(acquisitionId: string): boolean {
+  return listOwnedProcesses(new Set([`${ACQUISITION_MARKER_ENV}=${acquisitionId}`]))?.length === 0;
 }
 
 export function getRunOwnedProcessState(runId: string, excludePid = process.pid): RunOwnedProcessState {
-  const pids = listRunOwnedPids(runId, excludePid);
-  if (pids === null) return "ambiguous";
-  return pids.length > 0 ? "live" : "absent";
+  const owned = runId ? listOwnedProcesses(runMarkers([runId]), excludePid) : [];
+  return owned === null ? "ambiguous" : owned.length ? "live" : "absent";
 }
 
-export function hasLiveRunOwnedDescendants(runId: string, excludePid = process.pid): boolean {
-  return getRunOwnedProcessState(runId, excludePid) === "live";
+/** A dead process that nobody has reaped yet is still listed, as a zombie. */
+function isExecuting({ pid, startTicks }: OwnedProcess): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return fields[19] === startTicks && fields[0] !== "Z" && fields[0] !== "X";
+  } catch { return false; }
 }
 
-function signalRunOwned(runId: string, signal: NodeJS.Signals, excludePid = process.pid): void {
-  const pids = listRunOwnedPids(runId, excludePid);
-  if (!pids) return;
-  for (const pid of pids) {
-    try { process.kill(pid, signal); } catch { /* process may have exited between scan and signal */ }
-  }
-}
-
+/** One bounded attempt: SIGTERM, then SIGKILL after the grace. Only the process
+ * instances observed with this Run's marker are signalled. Returns the last proof. */
 export async function killRunOwnedDescendants(
-  runId: string,
-  graceMs = 5_000,
-  excludePid = process.pid,
-): Promise<void> {
-  if (!runId || getRunOwnedProcessState(runId, excludePid) !== "live") return;
-
-  signalRunOwned(runId, "SIGTERM", excludePid);
-  const graceDeadline = Date.now() + Math.max(0, graceMs);
-  while (Date.now() < graceDeadline) {
-    if (getRunOwnedProcessState(runId, excludePid) !== "live") return;
-    await sleep(PROCESS_POLL_MS);
+  runId: string, graceMs = defaultKillGraceMs(), excludePid = process.pid,
+): Promise<RunOwnedProcessState> {
+  if (!runId) return "absent";
+  const markers = runMarkers([runId]);
+  const killAt = Date.now() + Math.max(0, graceMs);
+  const endAt = killAt + FINAL_KILL_POLL_MS;
+  for (;;) {
+    const owned = listOwnedProcesses(markers, excludePid);
+    if (owned === null) return "ambiguous";
+    if (owned.length === 0) return "absent";
+    const now = Date.now();
+    if (now >= endAt) return "live";
+    for (const { pid, startTicks } of owned) {
+      if (readProcessStartTicks(pid) !== startTicks) continue;
+      try { process.kill(pid, now >= killAt ? "SIGKILL" : "SIGTERM"); } catch { /* already gone */ }
+    }
+    const until = now >= killAt ? endAt : killAt;
+    do await sleep(PROCESS_POLL_MS); while (Date.now() < until && owned.some(isExecuting));
   }
+}
 
-  signalRunOwned(runId, "SIGKILL", excludePid);
-  const finalDeadline = Date.now() + FINAL_KILL_POLL_MS;
-  while (Date.now() < finalDeadline) {
-    if (getRunOwnedProcessState(runId, excludePid) !== "live") return;
-    await sleep(PROCESS_POLL_MS);
-  }
+const containments = new Map<string, Promise<void>>();
+
+/**
+ * The containment boundary of a Run that may start no further process. Resolves
+ * only when no process of the Run is left, and never rejects: a surviving
+ * process or an unreadable process table is retried for as long as it takes.
+ * Stop confirmation, the host slot and the lane all wait for this one proof.
+ */
+export function containRunProcesses(runId: string): Promise<void> {
+  const current = containments.get(runId);
+  if (current) return current;
+  if (getRunOwnedProcessState(runId) === "absent") return Promise.resolve();
+  const work = (async () => {
+    for (let attempt = 1; ; attempt += 1) {
+      const state = await killRunOwnedDescendants(runId, attempt === 1 ? undefined : 0);
+      if (state === "absent") return;
+      if (attempt === 1) console.error(`[containment] Run processes are ${state}; keeping its fences runId=${runId}`);
+      await sleep(CONTAINMENT_RETRY_MS);
+    }
+  })().finally(() => { containments.delete(runId); });
+  containments.set(runId, work);
+  return work;
 }

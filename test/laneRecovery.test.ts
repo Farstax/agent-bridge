@@ -139,3 +139,23 @@ describe.each(["telegram:interactive", "discord:interactive", "slack:T1:A1", OUT
       } else expect(h.notices().filter((text) => text.includes("interrupted"))).toHaveLength(1);
     }, 40_000);
   });
+
+describe("abandoned lane whose Run already has a terminal row", () => {
+  it("stays fenced while a process of that exact acquisition survives, then recovers", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "lane-survivor-")));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const db = openDb(join(root, "bridge.sqlite"), { serviceId: "telegram:interactive", lockLeaseMs: LEASE_MS });
+    cleanups.push(() => db.close());
+    const lane = db.acquireLock("telegram:interactive", "1")!;
+    db.insertRun("settled-run", { surfaceIdentity: "telegram:interactive", chatKey: "1" }, "codex");
+    db.updateRunCancelled("settled-run", "user");
+    const tool = spawn(process.execPath, ["-e", "setTimeout(()=>{},20000)"], { stdio: "ignore", env: { AGENT_BRIDGE_ACQUISITION_ID: lane.acquisitionId } });
+    cleanups.push(() => { tool.kill("SIGKILL"); });
+    await once(tool, "spawn");
+    await settle(LEASE_MS + 100);
+    expect(db.acquireLock("telegram:interactive", "1")).toBeNull();
+    expect(db.ownsLock(lane)).toBe(true);
+    tool.kill("SIGKILL"); await once(tool, "exit");
+    expect(db.acquireLock("telegram:interactive", "1")).not.toBeNull();
+  });
+});

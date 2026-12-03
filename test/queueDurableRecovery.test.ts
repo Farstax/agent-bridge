@@ -140,8 +140,11 @@ describe("durable queue recovery", () => {
     await engine.handleMessages([message(1, "discard me")], CHAT_KEY);
     expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(1);
 
-    await engine.handleUpdate(update(2, "/stop"), CHAT_KEY);
+    // The lane still belongs to another owner, so Stop discards at once but cannot confirm yet.
+    const stopping = engine.handleUpdate(update(2, "/stop"), CHAT_KEY);
     expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(0);
+    await vi.advanceTimersByTimeAsync(6_000);
+    await stopping;
 
     setNow(START + 90_001);
     await vi.advanceTimersByTimeAsync(current.lockHeartbeatMs + 1);

@@ -23,6 +23,7 @@ import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessa
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
 import { EventStore } from "../events/store.js";
 import { type as eventType, type BridgeEvent, type RunCompletedEvent } from "../events/types.js";
+import { containRunProcesses } from "../runOwnedProcesses.js";
 import { executionLaneCoordinator } from "../executionLaneCoordinator.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../platform.js";
 import { interactiveChainKinds, parseCliChain } from "../providers/selection.js";
@@ -831,9 +832,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         queueRunLinkKey(requestKey(input.session, input.requestId)), requestToken,
       )
       : db.acquireLock(OUTWARD_ACP_SURFACE, conversationId);
+    const locallyOwned = () => this.active.has(conversationId);
     try {
-      let lane = acquire();
-      if (!lane && !this.hasRunningRun(conversationId) &&
+      // This process may still be containing the previous Run past its lane lease.
+      let lane = locallyOwned() ? null : acquire();
+      if (!lane && !locallyOwned() && !this.hasRunningRun(conversationId) &&
           !(reservationKey && db.getSetting(reservationKey))) {
         db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
         lane = acquire();
@@ -1451,8 +1454,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         try { clearSetting(db, remoteStopKey(runId)); } catch { /* expiry sweep removes it */ }
       }
       if (active) {
-        // Containment belongs to this Run's lane. The lane is not free for a
-        // replacement until the abort has ended and its fence is cleared.
+        // The lane is not free for a replacement until every process of this
+        // Run is gone, the abort has ended and its fence is cleared.
+        await containRunProcesses(runId);
         active.settled = true;
         while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
       }
@@ -1920,14 +1924,17 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   private async requestRemoteStop(session: OutwardAcpSessionRecord): Promise<OutwardStopResult> {
     const { db } = this.options;
     const running = db.listRunningRuns(OUTWARD_ACP_SURFACE).filter((run) => run.chat_id === session.conversationId);
-    if (running.length === 0) return "confirmed";
+    // A terminal Run row is not containment: its owner keeps the lane until the processes are gone.
+    const contained = () => running.every((run) => db.getRun(run.run_id)?.status !== "running")
+      && !db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, session.conversationId);
+    if (contained()) return "confirmed";
     for (const run of running) db.setSetting(remoteStopKey(run.run_id), new Date().toISOString());
     // Requests for Runs whose owner died never get consumed; bound their lifetime.
     db.raw.prepare("DELETE FROM settings WHERE key LIKE 'outward-cancel:%' AND (value IS NULL OR value < ?)")
       .run(new Date(Date.now() - 60 * 60 * 1000).toISOString());
     const deadline = Date.now() + (this.options.remoteStopWaitMs ?? REMOTE_STOP_WAIT_MS);
     while (Date.now() < deadline) {
-      if (running.every((run) => db.getRun(run.run_id)?.status !== "running")) return "confirmed";
+      if (contained()) return "confirmed";
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     // An unresponsive or vanished owner leaves the Run durably `running`. That

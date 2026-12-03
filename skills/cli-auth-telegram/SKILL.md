@@ -23,6 +23,8 @@ Use this skill whenever a user chatting over Telegram asks to connect, sign in, 
 
 ## Running the login
 
+Remove the Run markers (`env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID`) only from a login that must outlive its Run. You then own its timeout and cleanup; Bridge no longer does. Never use this for ordinary task work.
+
 Each CLI behaves differently. Do not send the same instructions for all four.
 
 ### Claude
@@ -33,7 +35,7 @@ If the current owning Run is itself Claude, do not launch Claude re-authenticati
 DISPLAY= <resolved-claude-bin> auth login
 ```
 
-Prints an OAuth URL, then may prompt for a pasted code. The login must survive the shell and Run that started it. A shell background job alone may be terminated when the Run ends. On the Linux host, detach it with `setsid`, capture output in a private log, and keep stdin open through a named pipe:
+Prints an OAuth URL, then may prompt for a pasted code. The login must survive the shell and Run that started it. Bridge ends every process that still carries the Run's markers when the Run ends, including detached ones. On the Linux host, detach the login with `setsid` and remove both Run markers from its environment, capture output in a private log, and keep stdin open through a named pipe:
 
 ```bash
 umask 077
@@ -59,7 +61,7 @@ chmod 700 "$RUNTIME_DIR"
 test ! -e "$AUTH_PIPE" || test -p "$AUTH_PIPE" || { echo "Auth pipe path is occupied" >&2; exit 1; }
 if ! test -p "$AUTH_PIPE"; then mkfifo -m 600 "$AUTH_PIPE"; fi
 CLAUDE_CREDENTIAL_LOCK="$HOME/.agent-bridge/locks/claude-credentials.lock"
-"$SETSID_BIN" -f bash -c '
+"$SETSID_BIN" -f env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
   pipe="$1"; flock_bin="$2"; timeout_bin="$3"; lock_file="$4"; claude_bin="$5"; log_file="$6"; pid_file="$7"; session_pid_file="$8"
   printf "%s\n" "$$" > "$session_pid_file"
   exec 3<>"$pipe"
@@ -106,7 +108,7 @@ Starts Agy's own provider-owned browser OAuth flow and prints a temporary browse
 
 ```bash
 mkdir -p "$RUNTIME_DIR"
-( "$GROK_BIN" login --device-auth >"$RUNTIME_DIR/grok-auth.log" 2>&1 & echo $! >"$RUNTIME_DIR/grok-auth.pid" )
+( env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID "$GROK_BIN" login --device-auth >"$RUNTIME_DIR/grok-auth.log" 2>&1 & echo $! >"$RUNTIME_DIR/grok-auth.pid" )
 ```
 
 Poll the log briefly for the verification URL and code, reply with them as a Markdown link + code, and tell the user no further reply is needed. Then poll for either supported Grok credential path before confirming. On timeout, kill the PID recorded in `grok-auth.pid` if it is still running, then remove the Grok auth log/PID files.

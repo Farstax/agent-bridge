@@ -24,7 +24,7 @@ import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
 import type { AcpSessionBinding } from "./acp/sessionMap.js";
 import { SettingsRepository } from "./repositories/settingsRepository.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
-import { areRunProcessesAbsent, getRunOwnedProcessState, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
+import { areAcquisitionProcessesAbsent, areRunProcessesAbsent, getRunOwnedProcessState, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
 
 export type ReconciliationContainment = "proven" | "unproven" | "ambiguous";
 export type ReconciliationLockState = "absent" | "live" | "stale" | "ambiguous";
@@ -332,11 +332,11 @@ export class BridgeDb {
   /**
    * The one abandoned-lane policy for every surface and every acquirer.
    *
-   * An expired lease is necessary and never sufficient. Run admission is fenced
-   * by lane ownership, so a lane without a running Run authorises no provider
-   * execution and may be reclaimed once expired. A lane with a running Run also
-   * needs proof that its exact owner process is dead and that no process of
-   * those Runs survives. Otherwise the lane stays fenced.
+   * An expired lease is necessary and never sufficient. No process started under
+   * this exact acquisition may survive, even if its Run already has a terminal
+   * row. A lane with a running Run also needs proof that its exact owner process
+   * is dead and that no process of those Runs survives. Otherwise the lane stays
+   * fenced.
    *
    * Interrupted Runs, the dead generation's queue claims and the lock settle in
    * one transaction. An admitted row keeps its Run link, so the drainer reads
@@ -349,6 +349,7 @@ export class BridgeDb {
     if (!lock) return [];
     const abandoned = () => this.runs.listRunningRuns(surface).filter((run) => run.chat_id === chatKey);
     const runs = abandoned();
+    if (!areAcquisitionProcessesAbsent(lock.acquisition_id)) return [];
     if (runs.length && !(isOwnerProcessAbsent(lock.acquisition_id)
       && areRunProcessesAbsent(runs.map((run) => run.run_id)))) return [];
     try {

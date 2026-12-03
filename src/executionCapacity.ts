@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { openProductionDb, type BridgeDb, type OpenDbOptions } from "./db.js";
 import type { ExecutionCapacityConfig } from "./config.js";
+import { containRunProcesses, getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 
 /**
@@ -15,8 +16,9 @@ export class ProviderExecutionCapacityError extends Error {
 }
 
 /** `release` is idempotent and never throws, so it cannot change the Run's
- * settlement. Once requested, this owner repeats a failed write on the claim's
- * own timer until the exact claim is gone; callers have nothing to retry. */
+ * settlement. The claim is deleted only after every process of the execution is
+ * proven gone, and a failed write is repeated on the claim's own timer until the
+ * exact claim is absent; callers have nothing to wait for or retry. */
 export interface RunExecutionCapacity { readonly claim?: ExecutionCapacityClaim; readonly release: () => void }
 
 type ExecutionCapacityOptions = { maxConcurrentExecutions?: number; executionCapacityDb?: BridgeDb };
@@ -33,9 +35,8 @@ export function acquireRunExecutionCapacity(
   if (!coordinator || limit <= 0) throw new Error("execution capacity coordinator is required");
   const claim = coordinator.acquireExecutionCapacity(limit, executionId, acquisitionId);
   if (!claim) throw new ProviderExecutionCapacityError();
-  let state: "held" | "releasing" | "released" = "held";
-  const release = (): void => {
-    if (state === "released") return;
+  let state: "held" | "containing" | "releasing" | "released" = "held";
+  const remove = (): void => {
     state = "releasing";
     try {
       // Exact-claim delete: false means that the claim is already absent.
@@ -48,10 +49,18 @@ export function acquireRunExecutionCapacity(
       console.error(`[execution-capacity] release failed execution=${executionId}`, error);
     }
   };
+  const release = (): void => {
+    if (state === "containing" || state === "released") return;
+    // The slot counts live provider work, so a finished turn alone does not free it.
+    if (state === "held" && getRunOwnedProcessState(executionId) !== "absent") {
+      state = "containing";
+      void containRunProcesses(executionId).then(remove);
+    } else remove();
+  };
   const timer = setInterval(() => {
-    if (state !== "held") { release(); return; }
+    if (state === "releasing") { remove(); return; }
     try {
-      if (!coordinator.heartbeatExecutionCapacity(claim)) {
+      if (!coordinator.heartbeatExecutionCapacity(claim) && state === "held") {
         console.error(`[execution-capacity] claim lost execution=${executionId}`);
         onLost();
       }
