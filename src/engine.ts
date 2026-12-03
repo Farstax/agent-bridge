@@ -1472,6 +1472,8 @@ export class BridgeEngine {
       if (mode === "stop" && existing.mode !== "stop") {
         existing.mode = "stop";
         this._installStopFence(chatKey, executionLane);
+      } else if (mode === "interrupt" && existing.mode === "augment") {
+        existing.mode = "interrupt";
       }
       return existing.promise;
     }

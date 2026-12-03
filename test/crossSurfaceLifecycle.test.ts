@@ -450,7 +450,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(h.db.executionCapacityCount()).toBe(0);
   }, 10_000);
 
-  if (surface !== OUTWARD_ACP_SURFACE) it("contains Stop escalation while an uncertain steering notice is pending", async () => {
+  if (surface !== OUTWARD_ACP_SURFACE) it.each(["stop", "interrupt"] as const)("contains %s escalation while an uncertain steering notice is pending", async (mode) => {
     const finish = gate(); const notice = gate(); const noticeStarted = gate(); const started = gate();
     const h = harness(surface, async (_prompt, opts) => {
       opts.onSteerReady?.(async () => { throw new Error("ambiguous acknowledgement"); });
@@ -462,7 +462,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     const abort = vi.spyOn(cli, "abortExecutionAndWait");
     const first = h.submit("1", "original"); await started.wait;
     const second = h.submit("1", "addition"); await noticeStarted.wait;
-    const stop = (h.engine as any)._cancelLane("1", "stop");
+    const stop = (h.engine as any)._cancelLane("1", mode);
     notice.open();
     try { await vi.waitFor(() => expect(abort).toHaveBeenCalledWith(JSON.stringify([surface, "1"]))); }
     finally { finish.open(); await Promise.all([first, second, stop]); }
