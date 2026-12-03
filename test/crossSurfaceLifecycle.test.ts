@@ -20,7 +20,7 @@ afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 
 const gate = () => { let open!: () => void; const wait = new Promise<void>((resolve) => { open = resolve; }); return { open, wait }; };
 
-interface Options { cap?: number; busy?: "queue" | "augment"; deliver?: (chat: string) => Promise<void>; codexReset?: () => Promise<string | null> }
+interface Options { afterExecute?: () => Promise<void>; cap?: number; busy?: "queue" | "augment"; deliver?: (chat: string) => Promise<void>; codexReset?: () => Promise<string | null> }
 
 function harness(surface: string, provider: (prompt: string, options: any) => Promise<{ text: string; sessionId: string }>, options: Options = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "cross-surface-")));
@@ -42,7 +42,7 @@ function harness(surface: string, provider: (prompt: string, options: any) => Pr
         return { ok: true, result: { message_id: notices.length } };
       }),
     } as any;
-    const engine: BridgeEngine = new BridgeEngine({ ...common, allowedUserIds: new Set(["42"]), busyMessageMode: options.busy ?? "queue" }, db, client, exec);
+    const engine: BridgeEngine = new BridgeEngine({ ...common, allowedUserIds: new Set(["42"]), busyMessageMode: options.busy ?? "queue", hooks: { onAfterExecute: options.afterExecute } }, db, client, exec);
     const routing = {
       providers: ["codex" as const], available: () => true, engineForProvider: () => engine, deferCapacity: true,
       notify: async (text: string) => { notices.push(text); }, onFallback: async () => undefined, fetchCodexCapacityResetAt: options.codexReset,
@@ -60,6 +60,7 @@ function harness(surface: string, provider: (prompt: string, options: any) => Pr
   const sessionOf = (chat: string) => sessions.get(`s${chat}`) ?? sessions.create({ sessionId: `s${chat}`, conversationId: `acp:${chat}`, cwd: root });
   let executor!: BridgeOutwardAcpPromptExecutor;
   const engine = new BridgeEngine({ ...common, allowedUserIds: new Set(), hooks: {
+    onAfterExecute: options.afterExecute,
     onQueuedMessage: (message: any) => executor.executeQueuedMessage(sessions.get(String(message.chatId))!, message) as any,
     onQueueDisposition: (key: string, disposition: any) => (executor as any).projectQueueDisposition(key, disposition),
   } as any }, db, { capabilities: SAFE_SURFACE_CAPABILITIES, async sendMessage() { return {}; } } as any, exec);
@@ -103,6 +104,24 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
       expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
       expect(peak).toBe(1);
     } finally { delivery.open(); await Promise.all([first, second]); }
+    expect(h.db.executionCapacityCount()).toBe(0);
+  }, 10_000);
+
+  it("frees host capacity before a slow post-execution hook while keeping the lane", async () => {
+    const hook = gate();
+    let hooks = 0;
+    const started: string[] = [];
+    const h = harness(surface, async (prompt) => {
+      started.push(prompt);
+      return { text: "answer", sessionId: "native" };
+    }, { cap: 1, afterExecute: async () => { if (++hooks === 1) await hook.wait; } });
+    const first = h.submit("1", "first task");
+    await vi.waitFor(() => expect(hooks).toBe(1));
+    const second = h.submit("2", "second task");
+    try {
+      await vi.waitFor(() => expect(started).toHaveLength(2), { timeout: 3_000 });
+      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
+    } finally { hook.open(); await Promise.all([first, second]); }
     expect(h.db.executionCapacityCount()).toBe(0);
   }, 10_000);
 

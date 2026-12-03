@@ -2110,6 +2110,7 @@ export class BridgeEngine {
         // Surface-neutral runs never use messaging delivery. Outward ACP can
         // supply a fenced, durable artifact owner instead of discarding output.
         { onProviderExecutionStarted: input.onProviderExecutionStarted,
+          onProviderExecutionSettled: input.onProviderExecutionSettled,
           onAnswerDelta: input.onAnswerDelta, onInterimCommentary: input.onInterimCommentary, publishArtifacts: false,
           onOutputArtifacts: input.onOutputArtifacts,
           ordinaryWorkstreamId: input.ordinaryWorkstreamId,
