@@ -152,19 +152,19 @@ describe("cross-engine queue recovery", () => {
     const client = makeMockClient();
     const run = vi.fn().mockResolvedValue(claudeResult("recovered", "session-recovered"));
     const engine = makeEngine("codex", db, client, run);
-    const insert = vi.spyOn(db, "insertRun").mockImplementationOnce(() => {
-      throw new Error("database is locked");
-    });
+    db.raw.exec(`CREATE TEMP TRIGGER fail_admitted_link BEFORE UPDATE OF admitted_run_id ON pending_messages
+      BEGIN SELECT RAISE(ABORT, 'injected admission rollback'); END`);
     try {
       db.enqueueMsg(SURFACE, "100", { prompt: "accepted work", chatId: 100, chatType: "private", userId: 42 });
       await engine.recoverPendingQueue("100");
       expect(run).not.toHaveBeenCalled();
       expect(db.pendingMsgCount(SURFACE, "100")).toBe(1);
+      expect(db.raw.prepare("SELECT run_id FROM bridge_runs").all()).toEqual([]);
+      db.raw.exec("DROP TRIGGER fail_admitted_link");
       await engine.recoverPendingQueue("100");
       expect(run).toHaveBeenCalledTimes(1);
       expect(db.pendingMsgCount(SURFACE, "100")).toBe(0);
     } finally {
-      insert.mockRestore();
       db.close();
       rmSync(root, { recursive: true, force: true });
     }

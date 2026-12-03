@@ -80,15 +80,17 @@ describe("outward ACP durable queue ownership", () => {
       const input = base(f.session, "accepted work", { busyMessages: true, requestId: "admission-retry" });
       const accepted = await f.executor.execute(input);
       expect(accepted._meta).toMatchObject({ "agent-bridge": { outcome: "queued" } });
-      const insert = vi.spyOn(f.db, "insertRun").mockImplementationOnce(() => {
-        throw new Error("database is locked");
-      });
+      f.db.raw.exec(`CREATE TEMP TRIGGER fail_admitted_link BEFORE UPDATE OF admitted_run_id ON pending_messages
+        BEGIN SELECT RAISE(ABORT, 'injected admission rollback'); END`);
       f.db.unlock(lane);
       await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(0);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(f.db.raw.prepare("SELECT run_id FROM bridge_runs").all()).toEqual([]);
+      f.db.raw.exec("DROP TRIGGER fail_admitted_link");
       await f.executor.drainAllQueued();
       expect(f.ran).toHaveLength(1);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
-      insert.mockRestore();
     } finally { f.cleanup(); }
   });
 
