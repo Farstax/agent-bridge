@@ -15,7 +15,7 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { currentBootId, readProcessStartTicks } from "./runOwnedProcesses.js";
-import { hasUncontainedCapacityClaims, isCapacityClaimContained } from "./repositories/executionCapacityRepository.js";
+import { hasUncontainedCapacityClaims, isCapacityClaimContained, isLegacyCapacityContainmentCandidate } from "./repositories/executionCapacityRepository.js";
 import { parseRunContinuation, OUTWARD_RUN_ACCEPTED_TURN_PREFIX } from "./runContinuation.js";
 import { ConversationRepository } from "./repositories/conversationRepository.js";
 import { conversationDirectorySettingKey } from "./conversationDirectory.js";
@@ -175,7 +175,7 @@ function armInterruptedWorkstreamRecovery(db: Database.Database, nowMs: number):
 function idleState(db: Database.Database, options: IdleUpgradeAdmissionOptions = {}): IdleUpgradeState {
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "deferred_busy" : "unknown";
-  if (hasUncontainedCapacityClaims(db)) return "deferred_busy";
+  if (hasUncontainedCapacityClaims(db, options.interruptActive === true)) return "deferred_busy";
   for (const sql of options.interruptActive ? TRANSIENT_QUERIES : ACTIVE_QUERIES) if (db.prepare(sql).get()) return "deferred_busy";
   const continuationRows = db.prepare(
     "SELECT value FROM settings WHERE key LIKE 'run-continuation:v1:%'",
@@ -249,7 +249,7 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
 function interruptibleDeferralReason(db: Database.Database): IdleUpgradeDeferralReason {
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "existing_fence" : "unknown";
-  if (hasUncontainedCapacityClaims(db)) return "capacity_claim";
+  if (hasUncontainedCapacityClaims(db, true)) return "capacity_claim";
   const reasons = ["outward_reservation", "event_dispatch"] as const;
   for (let i = 0; i < TRANSIENT_QUERIES.length; i++) {
     if (db.prepare(TRANSIENT_QUERIES[i]).get()) return reasons[i];
@@ -320,6 +320,43 @@ export function tryAdmitIdleUpgrade(dbPath: string, ownerPid = process.pid, opti
     });
   } catch { return { state: "unknown" }; }
   finally { db?.close(); }
+}
+
+/** Called only by the guarded rollout's offline reconciliation phase, after
+ * all cohort services and SQLite writers have been stopped and verified.
+ * An active fence identifies the still-live rollout owner; expiry alone
+ * cannot authorize this cleanup. The outer rollout rechecks containment
+ * after the offline command and rolls back on failure. */
+export function reconcileContainedLegacyCapacityClaims(db: Database.Database, reason: string): void {
+  const rows = db.prepare("SELECT * FROM execution_capacity_claims WHERE length(claim_id) = 36").all() as Array<{
+    claim_id: string; execution_id: string; lease_expires_at: string; service_id: string; run_id: string; acquisition_id: string;
+  }>;
+  if (!rows.length) return;
+  const { fence } = storedFence(db);
+  if (!fence || fence.bootId !== currentBootId() || readProcessStartTicks(fence.pid) !== fence.startTicks) {
+    throw new Error("legacy capacity reconciliation requires the live guarded rollout owner");
+  }
+  const now = Date.now();
+  // Do not let a survivor of the old cohort or an unreadable process table
+  // become a reclaimed slot, even under the rollout fence.
+  if (rows.some(row => !isLegacyCapacityContainmentCandidate(row, now))) {
+    throw new Error("legacy capacity claim containment is unproven");
+  }
+  const at = new Date(now).toISOString();
+  db.transaction(() => {
+    if (storedFence(db).fence?.token !== fence.token) throw new Error("rollout fence changed");
+    for (const row of rows) {
+      const removed = db.prepare(`DELETE FROM execution_capacity_claims WHERE claim_id = ? AND service_id = ?
+        AND run_id = ? AND acquisition_id = ? AND execution_id = ? AND lease_expires_at = ?`)
+        .run(row.claim_id, row.service_id, row.run_id, row.acquisition_id, row.execution_id, row.lease_expires_at);
+      if (removed.changes !== 1) throw new Error("legacy capacity claim changed during containment");
+      db.prepare(`INSERT INTO reconciliation_audit
+        (id, kind, subject_id, status, reason, before_json, after_json, created_at, completed_at)
+        VALUES (?, 'capacity_claim', ?, 'completed', ?, ?, ?, ?, ?)`)
+        .run(randomUUID(), row.claim_id, reason, JSON.stringify(row),
+          JSON.stringify({ processState: "absent", containmentState: "proven", retired: true }), at, at);
+    }
+  }).immediate();
 }
 
 /** Exact owner token is required, including for rollback and pre-stop failure. */

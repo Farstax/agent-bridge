@@ -17,6 +17,7 @@ import { assertDatabaseForeignKeyIntegrity } from "../src/db/roleAssignmentsMigr
 import { applyRoleSchema, canonicalSchemaTablesForRole, type DatabaseRole } from "../src/db/schemaContract.js";
 import { isolateRecoveryCopyDatabase } from "../src/db/recoveryCopyIsolation.js";
 import { sha256File } from "../src/fileDigest.js";
+import { reconcileContainedLegacyCapacityClaims } from "../src/idleUpgradeAdmission.js";
 
 /** The active database roles. */
 const VALID_ROLES = new Set(["shared", "discord", "health", "interactive", "slack"]);
@@ -1259,8 +1260,11 @@ async function main(): Promise<void> {
       const db = new BridgeDb(raw, { serviceId: "rollout:controlled-reconciliation", runId: "rollout:controlled-reconciliation", leaseMs: 90_000 });
       const auditIdsBefore = new Set((raw.prepare("SELECT id FROM reconciliation_audit").all() as Array<{ id: string }>).map((row) => row.id));
       try {
-        db.reconcileControlledRollout({
-          reason: options.reason!,
+        db.runInImmediateTransaction(() => {
+          reconcileContainedLegacyCapacityClaims(raw, options.reason!);
+          db.reconcileControlledRollout({
+            reason: options.reason!,
+          });
         });
       } finally {
         db.close();
