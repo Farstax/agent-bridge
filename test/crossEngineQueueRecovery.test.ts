@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.js";
@@ -91,6 +92,60 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 describe("cross-engine queue recovery", () => {
+  it("does not replay an admitted queued prompt after its process dies and the Run is reconciled", async () => {
+    const root = mkdtempSync(join(tmpdir(), "queue-owner-death-"));
+    const dbPath = join(root, "bridge.sqlite");
+    let db: ReturnType<typeof openDb> | undefined;
+    try {
+      // A real process exits at provider entry, bypassing all engine finally
+      // blocks. The new owner sees only durable SQLite evidence.
+      const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+        import { openDb } from "./src/db.ts";
+        import { BridgeEngine } from "./src/engine.ts";
+        import { TELEGRAM_SURFACE_CAPABILITIES } from "./src/platform.ts";
+        import { acpEngineExec } from "./test/support/acpEngineExec.ts";
+        const db = openDb(process.argv[1]);
+        const send = async () => ({ ok: true, result: { message_id: 1 } });
+        const client = { capabilities: TELEGRAM_SURFACE_CAPABILITIES, sendMessage: send,
+          sendChatAction: send, editMessageText: send, sendPhoto: send, sendDocument: send };
+        const engine = new BridgeEngine({
+          kind: "codex", surfaceIdentity: "telegram:interactive",
+          botConfig: { command: "codex", modelPreference: ["test-model"] },
+          allowedUserIds: new Set(["42"]), executionMode: "safe",
+          busyMessageMode: "augment", pollIntervalMs: 1000, workingDir: process.cwd(),
+        }, db, client, acpEngineExec(async () => process.exit(73)));
+        db.enqueueMsg("telegram:interactive", "100", {
+          prompt: "interrupted objective", chatId: 100, chatType: "private", userId: 42,
+        });
+        await engine.recoverPendingQueue("100");
+      `, dbPath], { cwd: process.cwd(), encoding: "utf8", timeout: 15_000 });
+      expect(child.status, child.stderr).toBe(73);
+      db = openDb(dbPath);
+      const [interrupted] = db.listRunningRuns(SURFACE);
+      expect(interrupted).toBeDefined();
+      expect(db.pendingMsgCount(SURFACE, "100")).toBe(1);
+      // The child has exited and was the only writer. Exercise the existing
+      // controlled recovery boundary before starting the replacement owner.
+      const recovered = db.reconcileControlledRollout({ reason: "interrupted test owner" });
+      expect(recovered.reconciledRunIds).toContain(interrupted.run_id);
+      const client = makeMockClient();
+      const run = vi.fn().mockResolvedValue(claudeResult("new work", "new-session"));
+      const engine = makeEngine("codex", db, client, run);
+      await engine.recoverPendingQueue("100");
+      expect(run).not.toHaveBeenCalled();
+      expect(db.pendingMsgCount(SURFACE, "100")).toBe(0);
+      expect(db.getRun(interrupted.run_id)?.status).toBe("failed");
+      db.enqueueMsg(SURFACE, "100", { prompt: "new objective", chatId: 100, chatType: "private", userId: 42 });
+      await engine.recoverPendingQueue("100");
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0][1][1]).toContain("new objective");
+      expect(run.mock.calls[0][1][1]).not.toContain("interrupted objective");
+    } finally {
+      db?.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 25_000);
+
   it("retains accepted work when Run admission rolls back and retries without losing the request", async () => {
     const root = mkdtempSync(join(tmpdir(), "queue-admission-"));
     const db = openDb(join(root, "bridge.sqlite"));
