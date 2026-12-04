@@ -11,6 +11,7 @@ import { type as eventType } from "../src/events/types.js";
 import { SAFE_SURFACE_CAPABILITIES, TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
+import { withOwnerLimit } from "../src/runOwnedProcesses.js";
 
 const LEASE_MS = 400;
 const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -149,9 +150,11 @@ describe("abandoned lane whose Run already has a terminal row", () => {
     const lane = db.acquireLock("telegram:interactive", "1")!;
     db.insertRun("settled-run", { surfaceIdentity: "telegram:interactive", chatKey: "1" }, "codex");
     db.updateRunCancelled("settled-run", "user");
-    const tool = spawn(process.execPath, ["-e", "setTimeout(()=>{},20000)"], { stdio: "ignore", env: { AGENT_BRIDGE_ACQUISITION_ID: lane.acquisitionId } });
+    const owned = withOwnerLimit({ command: process.execPath, args: ["-e", "console.log('ready');setTimeout(()=>{},20000)"] },
+      { runId: "settled-run", acquisitionId: lane.acquisitionId }, root, {});
+    const tool = spawn(owned.command, owned.args, { stdio: ["ignore", "pipe", "ignore"], env: {} });
     cleanups.push(() => { tool.kill("SIGKILL"); });
-    await once(tool, "spawn");
+    await once(tool.stdout!, "data");
     await settle(LEASE_MS + 100);
     expect(db.acquireLock("telegram:interactive", "1")).toBeNull();
     expect(db.ownsLock(lane)).toBe(true);

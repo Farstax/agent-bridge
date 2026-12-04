@@ -102,9 +102,13 @@ A process that must keep running needs an owner other than the Run:
   `cli-auth-telegram` Skill, which carry their own time limit and cleanup.
 
 This is a lifecycle rule, not a sandbox. Bridge recognises a Run's processes by
-the marker in their environment, or by an inherited resource limit if they hide
-their environment. A process of another user (for example through `sudo`) and a
-process that deliberately removes its Run identity are outside it.
+either the marker in their environment or the inherited resource limit. Clearing
+the environment alone does not remove Run ownership. A process of another user
+(for example through `sudo`) and a process that deliberately removes both forms
+of Run identity are outside it.
+If `/proc` cannot establish a potentially matching process's identity or user,
+Bridge keeps the affected lane and capacity claim until a later scan succeeds.
+Persistent process-table restrictions can therefore require operator repair.
 
 ## Bounded helpers do not reduce authority
 

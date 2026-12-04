@@ -23,6 +23,8 @@ For changes to critical durable or concurrent lifecycle behaviour—Run/Stop, cl
 
 ## #1169 model revisions
 
+`ProcessProof` models the two inherited ownership representations and incomplete observation after the provider turn. TLC 2.19 found 8 distinct states (14 generated, depth 5), with `NoFalseRelease` and `EventuallyReleased` passing under fair observation and eventual exit. A temporary mutation that ignored the resource limit violated `NoFalseRelease` after the environment was cleared. This is a one-process abstraction; it does not prove `/proc` observation or OS signalling.
+
 `ResidentDiscovery` checks independent discovery with A held in containment, a two-slot host, B queued and C arriving later. TLC 2.19 explored 22 generated and 16 distinct states at depth 7, with `TypeOK`, `Safety` and `Progress` passing. A temporary guard that prevented discovery while A was active violated `Progress`. Weak fairness assumes discovery and eligible admissions eventually run, and B and C finish. The model abstracts process attribution, SQLite and shutdown; the resident-worker process test covers those concrete boundaries separately.
 
 Checked with TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), Temurin 21.0.13.1. Each configuration completed with exit code 0 and no violation:

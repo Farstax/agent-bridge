@@ -573,7 +573,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
   // Review 6178697940: the end of a provider turn does not prove that its
   // processes ended. The tool leaves the provider's process group, ignores
   // SIGTERM and has its own effect counter; its tracked parent exits first.
-  const escapedTool = (root: string, environment: "readable" | "unreadable" = "readable") => {
+  const escapedTool = (root: string, environment: "readable" | "unreadable" | "clean" = "readable") => {
     const name = "tool";
     const effects = join(root, `${name}.effects`); const pidFile = join(root, `${name}.pid`);
     const alive = () => {
@@ -585,8 +585,8 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     // PR_SET_DUMPABLE=0 hides /proc/<pid>/environ from its own user, as ssh-agent and hardened CLIs do.
     const hidden = `import ctypes,os,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nctypes.CDLL(None).prctl(4,0,0,0,0)\n`
       + `open(${JSON.stringify(pidFile)},'w').write(str(os.getpid()))\nfor _ in range(2000):\n  open(${JSON.stringify(effects)},'a').write('x')\n  time.sleep(0.01)\n`;
-    const [toolCommand, toolArgs] = environment === "readable" ? [process.execPath, ["-e", tool]] : ["python3", ["-c", hidden]];
-    const leader = (stay: boolean) => `const fs=require('node:fs');require('node:child_process').spawn(${JSON.stringify(toolCommand)},${JSON.stringify(toolArgs)},{detached:true,stdio:'ignore'}).unref();`
+    const [toolCommand, toolArgs] = environment !== "unreadable" ? [process.execPath, ["-e", tool]] : ["python3", ["-c", hidden]];
+    const leader = (stay: boolean) => `const fs=require('node:fs');require('node:child_process').spawn(${JSON.stringify(toolCommand)},${JSON.stringify(toolArgs)},{detached:true,stdio:'ignore'${environment === "clean" ? ",env:{}" : ""}}).unref();`
       + `const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(effects)})){clearInterval(t);${stay ? "setTimeout(()=>{},20000)" : "process.exit(0)"}}},5);`;
     return {
       alive,
@@ -605,7 +605,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
   };
   const settleFor = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  it.each([["running", "readable"], ["delivering", "readable"], ["running", "unreadable"], ["delivering", "unreadable"]] as const)("keeps Stop, the lane and the only slot fenced while an escaped tool survives (provider %s, environment %s)", async (phase, environment) => {
+  it.each([["running", "readable"], ["delivering", "readable"], ["running", "unreadable"], ["delivering", "unreadable"], ["running", "clean"], ["delivering", "clean"]] as const)("keeps Stop, the lane and the only slot fenced while an escaped tool survives (provider %s, environment %s)", async (phase, environment) => {
     vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
     const delivery = gate(); const delivering = gate();
     const executed: string[] = [];
@@ -672,6 +672,65 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     await next;
     expect(aliveAtStart).toEqual([false, false]);
     await vi.waitFor(() => expect(h.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "done" }, { status: "done" }]));
+  }, 20_000);
+
+  it.each([0, 1])("contains a clean-environment detached tool on normal completion with cap %i", async (cap) => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const executed: string[] = [];
+    let tool!: ReturnType<typeof escapedTool>;
+    const h = harness(surface, async (prompt, opts) => {
+      executed.push(prompt);
+      if (executed.length === 1) await tool.run(opts);
+      else expect(tool.alive()).toBe(false);
+      return { text: "answer", sessionId: "native" };
+    }, { cap, leaseMs: 300 });
+    tool = escapedTool(h.root, "clean");
+    const release = tool.survive();
+    const first = h.submit("1", "original work").catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0), { timeout: 5_000 });
+      const next = h.submit("1", "next task").catch(() => undefined);
+      await settleFor(1_800);
+      expect(tool.alive()).toBe(true);
+      expect(executed).toHaveLength(1);
+      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
+      expect(h.db.executionCapacityCount()).toBe(cap);
+      release();
+      await Promise.all([first, next]);
+      await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 8_000 });
+      expect(tool.alive()).toBe(false);
+    } finally { release(); }
+  }, 20_000);
+
+  it("keeps Stop pending for a clean-environment detached tool with unrestricted capacity", async () => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const executed: string[] = [];
+    let tool!: ReturnType<typeof escapedTool>;
+    const h = harness(surface, async (prompt, opts) => {
+      executed.push(prompt);
+      if (executed.length === 1) await tool.run(opts, true);
+      else expect(tool.alive()).toBe(false);
+      return { text: "answer", sessionId: "native" };
+    }, { cap: 0, busy: "queue", leaseMs: 300 });
+    tool = escapedTool(h.root, "clean");
+    const release = tool.survive();
+    const first = h.submit("1", "original work").catch(() => undefined);
+    await vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0), { timeout: 5_000 });
+    let confirmed = false;
+    const stop = Promise.resolve(h.userStop("1")).then((result) => { if (surface === OUTWARD_ACP_SURFACE) confirmed = result === "confirmed"; });
+    const next = h.submit("1", "replacement work").catch(() => undefined);
+    try {
+      await settleFor(1_800);
+      expect(tool.alive()).toBe(true);
+      expect(confirmed || h.notices.some((text) => text.includes("Execution aborted"))).toBe(false);
+      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
+      expect(h.db.executionCapacityCount()).toBe(0);
+      expect(executed).toHaveLength(1);
+      release();
+      await Promise.all([first, stop, next]);
+      await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 8_000 });
+      expect(tool.alive()).toBe(false);
+    } finally { release(); }
   }, 20_000);
 
   it("retains the lane and the slot while the process table cannot be read, then resumes", async () => {

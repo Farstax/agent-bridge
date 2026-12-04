@@ -98,17 +98,26 @@ export function withOwnerLimit(
   return { command: PRLIMIT, args: [`--locks=${limit}:`, "--", command, ...invocation.args] };
 }
 
-/** Whether a process that hides its environment belongs to one of the owners;
- * null when that cannot be read. Another user's process is out of scope. */
-function ownsByLimit(pid: string, owners: Owners): boolean | null {
+function sameUser(pid: string): boolean | null {
   const status = readFileSync(`/proc/${pid}/status`, "utf8").match(/^Uid:\s+(\d+)\s+\d+\s+(\d+)/m);
-  if (!status) return null;
-  if (!status.slice(1).includes(String(process.getuid?.()))) return false;
-  const limit = readFileSync(`/proc/${pid}/limits`, "utf8").match(/^Max file locks\s+(\S+)/m)?.[1];
-  if (!limit) return null;
-  if (!/^\d+$/.test(limit)) return false;
-  return owners.ids.some((id) => owners.marker === RUN_MARKER_ENV
-    ? (BigInt(limit) & 0xffffffffn) === digest(id) : BigInt(limit) >> 32n === digest(id) >> 1n);
+  return status ? status.slice(1).includes(String(process.getuid?.())) : null;
+}
+
+/** Whether a process belongs to one of the owners by its inherited limit;
+ * null when that cannot be read. Another user's process is out of scope. */
+function ownsByLimit(pid: string, owners: Owners, hashes: readonly bigint[]): boolean | null {
+  let limit: string | undefined;
+  try { limit = readFileSync(`/proc/${pid}/limits`, "utf8").match(/^Max file locks\s+(\S+)/m)?.[1]; }
+  catch (error) {
+    if (sameUser(pid) === false) return false;
+    throw error;
+  }
+  if (limit === "unlimited") return false;
+  if (!limit || !/^\d+$/.test(limit)) return sameUser(pid) === false ? false : null;
+  const value = BigInt(limit);
+  const matched = hashes.some((hash) => owners.marker === RUN_MARKER_ENV
+    ? (value & 0xffffffffn) === hash : value >> 32n === hash >> 1n);
+  return matched ? sameUser(pid) : false;
 }
 
 interface Owners { marker: string; ids: readonly string[] }
@@ -118,6 +127,7 @@ interface Owners { marker: string; ids: readonly string[] }
  * the markers, is out of scope. */
 function listOwnedProcesses(owners: Owners, excludePid = process.pid): OwnedProcess[] | null {
   const markers = new Set(owners.ids.map((id) => `${owners.marker}=${id}`));
+  const hashes = owners.ids.map(digest);
   for (let scan = 1; ; scan += 1) {
     const owned: OwnedProcess[] = [];
     let vanished = false;
@@ -126,22 +136,34 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid): OwnedProc
     for (const entry of entries) {
       if (!/^\d+$/.test(entry) || Number(entry) === excludePid) continue;
       try {
-        let environment: string | null = null;
-        try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
-        catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
-        const ours = environment === null ? ownsByLimit(entry, owners) : environment.split("\0").some((item) => markers.has(item));
+        const matches = (): boolean | null => {
+          let environment: string | null = null;
+          try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
+          catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+          if (environment !== null && environment.split("\0").some((item) => markers.has(item))) return sameUser(entry);
+          return ownsByLimit(entry, owners, hashes);
+        };
+        const ours = matches();
         if (ours === null) return null;
         if (!ours) continue;
+        const pid = Number(entry);
+        const startTicks = readProcessStartTicks(pid);
+        if (!startTicks) { vanished = true; continue; }
+        // Attribution and the PID incarnation must agree on both sides of the
+        // read: a recycled PID must never be signalled as the old process.
+        const stillOurs = matches();
+        if (stillOurs === null) return null;
+        if (!stillOurs || readProcessStartTicks(pid) !== startTicks) { vanished = true; continue; }
+        owned.push({ pid, startTicks });
       } catch (error) {
         if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
         vanished = true;
         continue;
       }
-      const startTicks = readProcessStartTicks(Number(entry));
-      if (startTicks) owned.push({ pid: Number(entry), startTicks });
     }
     // A process that exited during the scan may have left a child that the scan did not list.
-    if (owned.length || !vanished || scan === 3) return owned;
+    if (owned.length || !vanished) return owned;
+    if (scan === 3) return null;
   }
 }
 

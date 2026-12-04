@@ -499,6 +499,44 @@ describe("13. ownership of processes that hide their environment", () => {
   const unreadable = (pid: number) => { try { readFileSync(`/proc/${pid}/environ`); return false; } catch { return true; } };
   const running = (pid: number) => { try { return !readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; } };
 
+  it("recognises a detached child with a clean readable environment by both inherited identities", async () => {
+    const runId = `clean-${Date.now()}-${Math.random()}`; const acquisitionId = `acquisition-${runId}`;
+    const pidFile = join(cliTestCwd, `clean-${Math.random()}.pid`);
+    const otherPidFile = `${pidFile}.other`;
+    const bystander = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore", env: {} });
+    bystander.unref();
+    let pid = 0;
+    let otherPid = 0;
+    try {
+      const otherId = `${runId}-other`; const otherAcquisition = `${acquisitionId}-other`;
+      await runCliAsync(process.execPath, ["-e",
+        `const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore',env:{}});`
+        + `require('node:fs').writeFileSync(${JSON.stringify(otherPidFile)},String(c.pid));c.unref();`],
+      cliTestCwd, { chatId: "clean-other", eventContext: { runId: otherId, bot: "codex", chatId: "2", chatKey: "2", acquisitionId: otherAcquisition } });
+      otherPid = Number(readFileSync(otherPidFile, "utf8"));
+      await runCliAsync(process.execPath, ["-e",
+        `const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore',env:{}});`
+        + `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref();`],
+      cliTestCwd, { chatId: "clean-owner", eventContext: { runId, bot: "codex", chatId: "1", chatKey: "1", acquisitionId } });
+      pid = Number(readFileSync(pidFile, "utf8"));
+      expect(readFileSync(`/proc/${pid}/environ`, "utf8")).toBe("");
+      expect(running(pid)).toBe(true);
+      expect(getRunOwnedProcessState(runId)).toBe("live");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(false);
+      await containRunProcesses(runId);
+      expect(running(pid)).toBe(false);
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(true);
+      expect(running(bystander.pid!)).toBe(true);
+      expect(running(otherPid)).toBe(true);
+      expect(getRunOwnedProcessState(otherId)).toBe("live");
+      expect(areAcquisitionProcessesAbsent(otherAcquisition)).toBe(false);
+      await containRunProcesses(otherId);
+    } finally {
+      bystander.kill("SIGKILL");
+      for (const id of [pid, otherPid]) if (id && running(id)) { try { process.kill(id, "SIGKILL"); } catch {} }
+    }
+  }, 15_000);
+
   it("contains the Run's own one, and neither touches nor waits for unrelated ones", async () => {
     const runId = `hidden-${Date.now()}-${Math.random()}`; const acquisitionId = `acquisition-${runId}`;
     const pidFile = join(cliTestCwd, `hidden-${Math.random()}.pid`);
