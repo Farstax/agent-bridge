@@ -32,6 +32,30 @@ describe("canonical production schema contract", () => {
     expect(canonicalSchemaTablesForRole("health")).not.toContain("outward_acp_sessions");
   });
 
+  it("preserves pre-upgrade acquisition evidence and validates the admitted Run column after migration", () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-lock-schema-"));
+    const path = join(root, "bridge.sqlite");
+    try {
+      const db = openDb(path);
+      const lane = db.acquireLock("telegram:interactive", "100")!;
+      db.close();
+      const raw = new Database(path);
+      raw.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; ALTER TABLE execution_locks DROP COLUMN admitted_run_id; PRAGMA user_version = 27");
+      raw.close();
+      const run = (mode: string) => JSON.parse(execFileSync(process.execPath, ["--import", "tsx", rolloutScript, mode, "--db", path, "--evidence", "-"], { encoding: "utf8" })).databases[0];
+      const before = run("inspect");
+      expect(before.schema).toBe("migratable");
+      expect(before.runLockCorrelation.locks).toEqual([expect.objectContaining({ acquisition_id: lane.acquisitionId })]);
+      run("migrate");
+      const after = run("validate");
+      expect(after.schema).toBe("current");
+      expect(after.lockColumns).toContain("admitted_run_id");
+      expect(after.runLockCorrelation.locks).toEqual(before.runLockCorrelation.locks);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps unmanaged tables outside the canonical contract", () => {
     expect(canonicalSchemaTablesForRole("health")).not.toContain("unmanaged_table");
   });
