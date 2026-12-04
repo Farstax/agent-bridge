@@ -8,6 +8,7 @@ import { providerIdForBotName } from "./providers/registry.js";
 import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
 import { providerCapacityOpportunity } from "./providers/capacityRetryTiming.js";
 import { toUserMessage } from "./cli.js";
+import { containRunProcesses } from "./runOwnedProcesses.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 import { persistProviderSession } from "./providers/sessionRuntime.js";
 import { prependProviderFallbackContinuation } from "./promptWrapping.js";
@@ -102,6 +103,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         tried.add(provider);
         const engine = options.engineForProvider(provider);
         let attemptEvents: BridgeEvent[] = [];
+        let attemptStarted = false;
         const providerInput: SurfaceNeutralTurnInput = {
           ...input,
           prompt: failures.length === 0 ? input.prompt : (attemptMode === "fallback" ? prependProviderFallbackContinuation : (prompt: string) => prompt)([
@@ -134,6 +136,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
               return;
             }
             if (event.type === "run.started") {
+              attemptStarted = true;
               input.onProviderExecutionStarted?.();
               // Persist actual process evidence immediately for containment.
               // Keep non-terminal attempt diagnostics, not an abandoned attempt's
@@ -205,10 +208,18 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
               prepareProviderHandoff(options.db, identity, target, reason, undefined, true);
             }
           };
+          // A provider engine may end and recreate its supervisor lifecycle
+          // between attempts (outward ACP). Only the logical Run owns retry
+          // admission. A genuinely pre-launch failure has nothing to contain.
+          const beforeRecovery = async () => {
+            if (attemptStarted) await containRunProcesses(input.runId);
+            if (input.mayContinueRecovery?.() === false) throw error;
+            await input.beforeProviderRecovery?.();
+          };
           if (attemptMode !== "recovery" && decision.freshSessionRetry && probe(provider)) {
             if (possiblyExecuted) reconciliation.used = true;
             priorEvidence = readProviderFailureEvidence(failure) ?? { promptSubmitted: true };
-            await input.beforeProviderRecovery?.();
+            await beforeRecovery();
             if (input.mayContinueRecovery?.() === false) throw error;
             handoff(provider, "provider_recovery");
             for (const event of attemptEvents) {
@@ -233,7 +244,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           }
           if (possiblyExecuted) reconciliation.used = true;
           if (next) {
-            await input.beforeProviderRecovery?.();
+            await beforeRecovery();
             if (input.mayContinueRecovery?.() === false) throw error;
           }
           await input.onProviderRecoveryDecision?.(decision.reason, next === null, next && next !== provider

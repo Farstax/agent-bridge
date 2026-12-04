@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beginExecutionLifecycle, completeExecutionLifecycle, runSupervisedProcess } from "../src/cliSupervisor.js";
 import { openDb } from "../src/db.js";
 import { createSurfaceNeutralProviderRouter } from "../src/surfaceNeutralProviderRouter.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
@@ -40,6 +45,67 @@ function turnInput(collect: (event: any) => void, onProviderExecutionStarted = v
 }
 
 describe("surface-neutral provider attempt isolation", () => {
+  it.each(["provider fallback", "fresh session"] as const)("contains a prior detached tool across a recreated supervisor lifecycle on %s", async (mode) => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const root = mkdtempSync(join(tmpdir(), "router-containment-"));
+    const db = openDb(":memory:");
+    const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:retry-contained" };
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    const runId = randomUUID();
+    db.insertRun(runId, identity, "claude", lane);
+    let pid = 0; let observed = false; let hold = true; let attempts = 0;
+    const realKill = process.kill.bind(process);
+    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: any) => {
+      if (hold && target === pid && signal !== 0) { observed = true; return true; }
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const alive = () => {
+      try { return !/^[ZX]/.test(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]); }
+      catch { return false; }
+    };
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: identity.surfaceIdentity, initialProvider: "claude",
+      providerChain: mode === "provider fallback" ? ["claude", "codex"] : ["claude"],
+      engineForProvider: () => ({
+        executeSurfaceNeutralTurn: async (input: any) => {
+          const token = beginExecutionLifecycle(identity.chatKey, lane);
+          try {
+            attempts += 1;
+            const options = { chatId: identity.chatKey, eventContext: input.eventContext, onEvent: input.collect, bypassWorkspaceLock: true };
+            if (attempts === 1) {
+              const command = "const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore',env:{}});console.log(c.pid);c.unref()";
+              pid = Number((await runSupervisedProcess(process.execPath, ["-e", command], root, options)).stdout);
+              throw attachProviderFailureEvidence(new Error(mode === "provider fallback" ? "rate limit capacity exhausted" : "ECONNRESET"), { promptSubmitted: true });
+            }
+            expect(alive()).toBe(false);
+            await runSupervisedProcess(process.execPath, ["-e", "console.log('next')"], root, options);
+            return { text: "done", sessionId: "native" };
+          } finally { completeExecutionLifecycle(identity.chatKey, token); }
+        },
+      }) as any,
+    });
+    const work = router.executeSurfaceNeutralTurn({
+      ...turnInput(vi.fn()), runId, chatId: "s", chatKey: identity.chatKey, laneHandle: lane,
+      eventContext: { runId, bot: "claude", chatId: "s", chatKey: identity.chatKey, acquisitionId: lane.acquisitionId },
+    });
+    void work.catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(observed || attempts > 1).toBe(true), { timeout: 5_000 });
+      expect(observed).toBe(true);
+      expect(attempts).toBe(1);
+      expect(alive()).toBe(true);
+      hold = false;
+      await expect(work).resolves.toMatchObject({ text: "done" });
+      expect(attempts).toBe(2);
+      expect(alive()).toBe(false);
+    } finally {
+      hold = false; spy.mockRestore();
+      if (pid && alive()) { try { realKill(pid, "SIGKILL"); } catch {} }
+      await work.catch(() => undefined);
+      vi.unstubAllEnvs(); db.close(); rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it("keeps only the final same-provider attempt and publishes its parsed completion", async () => {
     const db = openDb(":memory:");
     const collected: any[] = [];
