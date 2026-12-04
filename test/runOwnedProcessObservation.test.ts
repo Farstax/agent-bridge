@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 
-const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, badLimitPid: 0, foreignPid: 0, foreignReads: 0, reads: 0, vanished: false, remaining: 0, hideOnScan: 0, scanCount: 0, tableUnavailable: false, omitOnce: 0 }));
+const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, badLimitPid: 0, foreignPid: 0, foreignReads: 0, reads: 0, vanished: false, remaining: 0, hideOnScan: 0, scanCount: 0, tableUnavailable: false, omitOnce: 0, environmentPid: 0, environmentError: "" }));
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
@@ -24,6 +24,9 @@ vi.mock("node:fs", async (original) => {
       if (fault.foreignPid && (path === `/proc/${fault.foreignPid}/environ` || path === `/proc/${fault.foreignPid}/limits`)) fault.foreignReads += 1;
       if ((fault.statPid && path === `/proc/${fault.statPid}/stat`) || (fault.vanished && path === "/proc/2147483647/environ")) {
         throw Object.assign(new Error("injected observation loss"), { code: "ENOENT" });
+      }
+      if (fault.environmentPid && path === `/proc/${fault.environmentPid}/environ`) {
+        throw Object.assign(new Error("injected environment observation loss"), { code: fault.environmentError });
       }
       if (fault.badLimitPid && path === `/proc/${fault.badLimitPid}/limits`) return "Max file locks            corrupt              unlimited            locks\n";
       if (fault.foreignPid && path === `/proc/${fault.foreignPid}/status`) return "Uid:\t4294967294\t4294967294\t4294967294\t4294967294\n";
@@ -265,6 +268,28 @@ describe("incomplete process observation", () => {
       fault.vanished = false;
     } finally { fault.vanished = false; db.close(); }
   }, 8000);
+
+  it.each(["EIO", "ENOENT"])("retains inherited Run and acquisition identity after an environment read fails with %s", async (code) => {
+    const runId = `environment-read-${code}-${process.pid}`;
+    const acquisitionId = `acquisition-${runId}`;
+    const command = withOwnerLimit({ command: process.execPath, args: ["-e", "console.log('ready');setInterval(()=>{},1000)"] },
+      { runId, acquisitionId }, process.cwd(), {});
+    const child = spawn(command.command, command.args, { env: {}, stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+      fault.environmentPid = child.pid!; fault.environmentError = code;
+      expect(getRunOwnedProcessState(runId)).toBe("live");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(false);
+      await containRunProcesses(runId);
+      await vi.waitFor(() => expect(child.signalCode).not.toBeNull());
+    } finally {
+      fault.environmentPid = 0; fault.environmentError = "";
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      }
+    }
+  });
 
   it("does not claim a process with no observable ownership marker", async () => {
     const runId = `invalid-limit-${process.pid}`;

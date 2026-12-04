@@ -146,7 +146,7 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid, known = ne
       if (!user) { known.delete(pid); continue; }
       let environment: string | null = null;
       try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
-      catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+      catch { /* The inherited limit may still identify this process. */ }
       const environmentMatch = environment !== null && environment.split("\0").some((item) => markers.has(item));
       const limitMatch = environmentMatch ? false : ownsByLimit(entry, owners, hashes);
       if (environmentMatch || limitMatch) known.set(pid, startTicks);
