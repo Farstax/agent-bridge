@@ -216,6 +216,7 @@ export function schemaTablesForRole(databaseRole = "shared"): readonly string[] 
  * Version 25 adds Workstream title/archive metadata to outward ACP sessions (#1101).
  * Version 26 separates outward ACP workspace scope and per-conversation execution cwd (#1179).
  * Version 27 extends the existing event receipt source constraint to Telegram polling (#1221).
+ * Version 28 correlates accepted queue rows and the existing lane acquisition to admitted Runs (#1169).
  * Each step is transactional and user_version remains authoritative.
  */
 const DEFAULT_MIGRATIONS: readonly Migration[] = [

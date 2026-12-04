@@ -66,8 +66,9 @@ describe("EventStore", () => {
     const { type } = await import("../src/events/types.js");
     const identity = { surfaceIdentity: "acp:outward", chatKey: "workstream-conversation" };
     const store = new EventStore(db, identity);
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
     db.runInTransaction(() => {
-      store.admitRun("r-acp", identity.chatKey, "claude");
+      store.admitRun("r-acp", identity.chatKey, "claude", { handle: lane, ids: [] });
       expect(db.getRun("r-acp")).toMatchObject({
         run_id: "r-acp", surface_identity: "acp:outward", chat_id: identity.chatKey,
       });
@@ -87,7 +88,8 @@ describe("EventStore", () => {
     const { requestRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
     const identity = { surfaceIdentity, chatKey: "conversation" };
     const store = new EventStore(db, identity);
-    store.admitRun("r-stop", identity.chatKey, "codex");
+    const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
+    store.admitRun("r-stop", identity.chatKey, "codex", { handle: lane, ids: [] });
     requestRunContinuation(db, {
       originRunId: "r-stop", surfaceIdentity, chatKey: identity.chatKey, provider: "codex",
       afterSeconds: 60, reason: "continue",
@@ -97,7 +99,6 @@ describe("EventStore", () => {
       runId: "r-stop", bot: "codex", chatId: "conversation", chatKey: identity.chatKey,
       text: "late answer", sessionId: "native",
     }));
-    const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
     const settle = (runId: string, terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"], stopped?: () => string) =>
       EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: [], correlationKeys: [], terminal, stopped });
     // Stop observed inside the settlement transaction outranks a staged completion.
@@ -106,8 +107,9 @@ describe("EventStore", () => {
     expect(db.getRun("r-stop")).toMatchObject({ status: "cancelled" });
     expect(db.getEventsForRun("r-stop").some((event) => event.type === "run.completed")).toBe(false);
     expect(listRunContinuations(db, surfaceIdentity)[0]).toMatchObject({ state: "cancelled" });
+    await db.containLaneRun(lane, "r-stop");
     const capacity = new EventStore(db, identity);
-    capacity.admitRun("r-capacity", identity.chatKey, "codex");
+    capacity.admitRun("r-capacity", identity.chatKey, "codex", { handle: lane, ids: [] });
     requestRunContinuation(db, { originRunId: "r-capacity", surfaceIdentity, chatKey: identity.chatKey,
       provider: "codex", afterSeconds: 60, reason: "quota", capacityWait: true,
       ...(surfaceIdentity === "acp:outward" ? { outward: { sessionId: "workstream", prompt: "original task", attachmentCount: 0 } }

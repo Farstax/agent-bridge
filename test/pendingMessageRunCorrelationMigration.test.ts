@@ -25,11 +25,12 @@ it("carries pre-upgrade admission and steering evidence onto the queue row (sche
     before.setSetting("run-continuation:v1:w", JSON.stringify({ successorRunId: "run-2" }));
     before.close();
     const old = new Database(path);
-    old.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; PRAGMA user_version = 27");
+    old.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; ALTER TABLE execution_locks DROP COLUMN admitted_run_id; PRAGMA user_version = 27");
     old.close();
 
     const migrated = openDb(path, { databaseRole: "interactive" });
     expect(migrated.raw.pragma("user_version", { simple: true })).toBe(CURRENT_SCHEMA_VERSION);
+    expect(migrated.raw.prepare("PRAGMA table_info(execution_locks)").all()).toEqual(expect.arrayContaining([expect.objectContaining({ name: "admitted_run_id" })]));
     expect(migrated.raw.prepare("SELECT id, admitted_run_id AS run, steered_run_id IS NOT NULL AS steered FROM pending_messages ORDER BY id").all()).toEqual([
       { id: ids.linked, run: "run-1", steered: 0 }, { id: ids.steering, run: null, steered: 1 },
       { id: ids.fresh, run: null, steered: 0 }, { id: ids.wake, run: "run-2", steered: 0 }, { id: ids.plain, run: null, steered: 0 },
@@ -85,7 +86,7 @@ it("protects legacy v27 claimed messaging work from replay across controlled rol
 
     // Downgrade schema to exact v27 state (no admitted_run_id or steered_run_id columns).
     const v27 = new Database(path);
-    v27.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; PRAGMA user_version = 27");
+    v27.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; ALTER TABLE execution_locks DROP COLUMN admitted_run_id; PRAGMA user_version = 27");
     v27.close();
 
     // Simulate v27 having already executed the active task's side effect before rollout containment.

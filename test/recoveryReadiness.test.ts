@@ -118,6 +118,39 @@ describe("abandoned-lane recovery guards", () => {
     expect(db.listRunningRuns(SURFACE)).toEqual([]);
   });
 
+  it("does not release a terminal admission until its exact containment fence clears, including a failed clearance write", async () => {
+    const db = openDb(":memory:", { lockLeaseMs: 300 });
+    open.push(db);
+    const lane = db.acquireLock(SURFACE, identity.chatKey)!;
+    db.insertRun("terminal-fence", identity, "codex", lane);
+    db.updateRunCompleted("terminal-fence", "done", null);
+    expire(db);
+    expect(db.unlock(lane)).toBe(false);
+    expect(db.acquireLock(SURFACE, identity.chatKey)).toBeNull();
+    db.raw.exec("CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF admitted_run_id ON execution_locks WHEN NEW.admitted_run_id IS NULL BEGIN SELECT RAISE(ABORT, 'injected fence clearance failure'); END");
+    const clearing = db.containLaneRun(lane, "terminal-fence");
+    try {
+      // The first exact clearance fails; neither a normal unlock nor an
+      // expired-lease recovery can bypass the still-linked admission.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(db.unlock(lane)).toBe(false);
+      expect(db.acquireLock(SURFACE, identity.chatKey)).toBeNull();
+    } finally {
+      db.raw.exec("DROP TRIGGER fail_clear");
+      await clearing;
+    }
+    // After proven containment a lapsed owner is recoverable without restart.
+    const next = db.acquireLock(SURFACE, identity.chatKey)!;
+    expect(next).not.toBeNull();
+    expect(db.ownsLock(lane)).toBe(false);
+    db.insertRun("next-fence", identity, "codex", next);
+    db.updateRunCompleted("next-fence", "done", null);
+    await db.containLaneRun(lane, "terminal-fence");
+    expect(db.unlock(next)).toBe(false);
+    await db.containLaneRun(next, "next-fence");
+    expect(db.unlock(next)).toBe(true);
+  }, 40_000);
+
   it("keeps a lease that its owner renewed before the recovery transaction", () => {
     const root = mkdtempSync(join(tmpdir(), "lane-renew-"));
     roots.push(root);

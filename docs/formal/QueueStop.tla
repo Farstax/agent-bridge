@@ -18,7 +18,7 @@ VARIABLES
   run,         \* the item's own Run
   mark,        \* steered_run_id: submitted into another item's running turn
   effects,     \* how often a provider received the item's instruction
-  provider,    \* a process started by one of this lane's Runs exists, tracked or detached
+  provider,    \* outstanding admitted-Run containment fence (not a current marker read)
   stop,
   hiccups,     \* bounded transient failures: admission rollback, promptRequired
   stalls,      \* bounded stalls of a live owner past its lease
@@ -50,9 +50,10 @@ Crash(o) == /\ o \in alive /\ Cardinality(alive) > 1 /\ alive' = alive \ {o}
             /\ UNCHANGED <<lane, lapsed, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
 OrphanExit == /\ provider /\ lane \notin alive /\ provider' = FALSE
               /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, stop, hiccups, stalls, overlap, fence>>
-\* recoverLane: expiry is necessary, never sufficient while a Run is running.
+\* recoverLane: expiry cannot displace a live admitted owner before containment.
 \* Settles the Run, releases the dead claims and frees the lane atomically.
-\* A terminal Run row is not containment: the processes must be gone in every case.
+\* provider abstracts the unresolved admitted containment link; after owner
+\* exit OrphanExit abstracts its resolution within the observable boundary.
 Contained == ~provider /\ (Running = {} \/ lane \notin alive)
 Recover(o) == /\ o \in alive /\ lane # None /\ lane # o /\ lapsed /\ Contained
               /\ lane' = None /\ lapsed' = FALSE
@@ -96,8 +97,9 @@ Finish(o, i, s) == /\ Owned(o, i) /\ run[i] = "running" /\ s \in Terminal /\ ((s
                    /\ run' = [run EXCEPT ![i] = s]
                    /\ queue' = [queue EXCEPT ![i] = "retired"] /\ claim' = [claim EXCEPT ![i] = None]
                    /\ UNCHANGED <<alive, lane, lapsed, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
-\* containRunProcesses: the owner ends what a settled Run left running. It may
-\* need any number of attempts; no other step treats the Run as contained.
+\* containLaneRun: the owner resolves attributed processes, then clears the
+\* existing exact admitted acquisition link. It may need any number of attempts;
+\* terminal settlement alone cannot clear this abstract fence.
 EndProcesses(o) == /\ Holds(o) /\ provider /\ Running = {} /\ provider' = FALSE
                    /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, stop, hiccups, stalls, overlap, fence>>
 \* retireAdmittedMessages: the next claimant reads evidence, never the prompt.

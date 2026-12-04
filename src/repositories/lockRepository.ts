@@ -151,6 +151,7 @@ export class LockRepository {
     return this.db.prepare(`
       DELETE FROM execution_locks
       WHERE surface = ? AND chat_key = ? AND service_id = ? AND run_id = ? AND acquisition_id = ?
+        AND admitted_run_id IS NULL
     `).run(handle.surface, handle.chatKey, handle.serviceId, handle.runId, handle.acquisitionId).changes === 1;
   }
 

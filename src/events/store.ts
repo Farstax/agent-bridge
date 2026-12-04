@@ -89,11 +89,11 @@ export class EventStore {
 
   /** Admit before provider dispatch; claimed input and the Run share one
    * durable transaction on both interactive surfaces. */
-  admitRun(runId: string, chatKey: string, bot: string, pending?: { handle: ExecutionLaneHandle; ids: readonly number[] }): void {
+  admitRun(runId: string, chatKey: string, bot: string, pending: { handle: ExecutionLaneHandle; ids: readonly number[] }): void {
     if (this.runInserted) throw new Error("Run already admitted");
     this.db.runInTransaction(() => {
-      this.db.insertRun(runId, this._identityFor(chatKey), bot, pending?.handle);
-      if (pending?.ids.length) this.db.linkPendingMsgsToRun(pending.handle, pending.ids, runId);
+      this.db.insertRun(runId, this._identityFor(chatKey), bot, pending.handle);
+      if (pending.ids.length) this.db.linkPendingMsgsToRun(pending.handle, pending.ids, runId);
     });
     this.runInserted = true;
   }
