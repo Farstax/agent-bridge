@@ -15,6 +15,12 @@ export const LEGACY_AMBIGUOUS_CLAIM_RUN_ID = "legacy-claim:ambiguous";
  * recovery settles them without replay. Unrelated queued input stays unmarked.
  */
 export function applyPendingMessageRunCorrelationMigration(db: Database.Database): void {
+  // v28 also binds an admitted Run to its existing lane acquisition until
+  // containment completes. Old locks are handled by guarded rollout recovery.
+  const lockColumns = db.prepare("PRAGMA table_info(execution_locks)").all() as Array<{ name: string }>;
+  if (lockColumns.length && !lockColumns.some(column => column.name === "admitted_run_id")) {
+    db.exec("ALTER TABLE execution_locks ADD COLUMN admitted_run_id TEXT");
+  }
   const columns = new Set((db.prepare("PRAGMA table_info(pending_messages)").all() as Array<{ name: string }>).map((column) => column.name));
   for (const name of ["admitted_run_id", "steered_run_id"]) {
     if (!columns.has(name)) db.exec(`ALTER TABLE pending_messages ADD COLUMN ${name} TEXT`);

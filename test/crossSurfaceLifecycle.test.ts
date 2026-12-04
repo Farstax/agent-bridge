@@ -20,20 +20,25 @@ import { recordRunOutcome } from "../src/runOutcome.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 
 // Process-table observation can fail; containment must then stay unproven.
-const processTable = vi.hoisted(() => ({ unreadable: false }));
+const processTable = vi.hoisted(() => ({ unreadable: false, hiddenPid: 0 }));
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return { ...fs, readdirSync: ((path: any, ...rest: any[]) => {
     if (path === "/proc" && processTable.unreadable) throw new Error("EMFILE: too many open files");
     return (fs.readdirSync as any)(path, ...rest);
-  }) as typeof fs.readdirSync };
+  }) as typeof fs.readdirSync, readFileSync: ((path: any, ...rest: any[]) => {
+    if (processTable.hiddenPid && [`/proc/${processTable.hiddenPid}/environ`, `/proc/${processTable.hiddenPid}/limits`].includes(path)) {
+      throw Object.assign(new Error("injected owned-marker observation loss"), { code: "EACCES" });
+    }
+    return (fs.readFileSync as any)(path, ...rest);
+  }) as typeof fs.readFileSync };
 });
 
 // The same failure on every surface, through its production admission path and
 // a real BridgeEngine. Only the provider invocation and the wire are fakes.
 const SURFACES = ["telegram:interactive", "discord:interactive", "slack:T1:A1", OUTWARD_ACP_SURFACE] as const;
 const cleanups: Array<() => void> = [];
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); processTable.unreadable = false; for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); processTable.unreadable = false; processTable.hiddenPid = 0; for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 
 const gate = () => { let open!: () => void; const wait = new Promise<void>((resolve) => { open = resolve; }); return { open, wait }; };
 
@@ -594,11 +599,16 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
       size: () => existsSync(effects) ? statSync(effects).size : 0,
       run: (opts: any, stay = false) => cli.runCli(process.execPath, ["-e", leader(stay)], root, opts),
       /** A process that outlives the bounded SIGKILL wait cannot be made safely: withhold the signals instead. */
-      survive: () => {
+      survive: (onObserved?: (pid: number) => void) => {
         const kill = process.kill.bind(process);
         let immune = true;
-        vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: any) =>
-          immune && signal !== 0 && existsSync(pidFile) && pid === Number(readFileSync(pidFile, "utf8")) ? true : kill(pid, signal)) as any);
+        vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: any) => {
+          if (immune && signal !== 0 && existsSync(pidFile) && pid === Number(readFileSync(pidFile, "utf8"))) {
+            onObserved?.(pid);
+            return true;
+          }
+          return kill(pid, signal);
+        }) as any);
         return () => { immune = false; };
       },
     };
@@ -685,21 +695,30 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
       return { text: "answer", sessionId: "native" };
     }, { cap, leaseMs: 300 });
     tool = escapedTool(h.root, "clean");
-    const release = tool.survive();
+    const release = tool.survive(pid => { processTable.hiddenPid = pid; });
     const first = h.submit("1", "original work").catch(() => undefined);
+    const contender = openDb(h.dbPath, { serviceId: surface, databaseRole: "interactive" });
     try {
-      await vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0), { timeout: 5_000 });
+      await vi.waitFor(() => expect(processTable.hiddenPid).toBeGreaterThan(0), { timeout: 5_000 });
+      // A real observed child now has neither readable marker. Settlement may
+      // finish, but another connection must not reclaim its exact acquisition.
+      await vi.waitFor(() => expect(h.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "done" }]), { timeout: 5_000 });
+      contender.raw.prepare("UPDATE execution_locks SET lease_expires_at = ? WHERE surface = ? AND chat_key = ?")
+        .run(new Date(0).toISOString(), surface, h.chatKey("1"));
+      const stolen = contender.acquireLock(surface, h.chatKey("1"));
+      if (stolen) contender.unlock(stolen);
+      expect(stolen).toBeNull();
       const next = h.submit("1", "next task").catch(() => undefined);
-      await settleFor(1_800);
       expect(tool.alive()).toBe(true);
       expect(executed).toHaveLength(1);
       expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
       expect(h.db.executionCapacityCount()).toBe(cap);
+      processTable.hiddenPid = 0;
       release();
       await Promise.all([first, next]);
       await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 8_000 });
       expect(tool.alive()).toBe(false);
-    } finally { release(); }
+    } finally { processTable.hiddenPid = 0; release(); contender.close(); await first; }
   }, 20_000);
 
   it("keeps Stop pending for a clean-environment detached tool with unrestricted capacity", async () => {

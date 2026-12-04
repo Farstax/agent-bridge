@@ -61,7 +61,6 @@ import { resolveAcpTelegramConfigCallback } from "./acp/telegramConfigCallback.j
 import { getCodexUsageText } from "./codexUsage.js";
 import { clearHandoffRequired, isProviderFallbackHandoffRequired } from "./handoffState.js";
 import { createSurfaceNeutralProviderRouter } from "./surfaceNeutralProviderRouter.js";
-import { containRunProcesses } from "./runOwnedProcesses.js";
 import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { contextSourcesSignpost, prependWorkspaceContext } from "./workspaceContext.js";
 import { OutwardAcpSessionRepository } from "./repositories/outwardAcpSessionRepository.js";
@@ -1169,9 +1168,10 @@ export class BridgeEngine {
             cancellation ? "Run cancelled by user" : outcome === "fenced" ? "Run lost execution ownership" : "Run failed",
             Date.now(), ordinaryClaimToken);
         }
+        // The admitted acquisition stays fenced through containment even
+        // after terminal settlement or lease expiry.
+        if (admissionCommitted) await this.db.containLaneRun(laneHandle, runId);
         if (lockHeartbeat) clearInterval(lockHeartbeat);
-        // Neither a drained successor nor another owner may use this lane while a process of the Run survives.
-        if (admissionCommitted) await containRunProcesses(runId);
         if (!capacityPendingHeld && drainOnCompletion && !this.laneCoordinator.isResetting(executionLane)) {
           await this._drainQueueAndUnlock(laneHandle, undefined, 0, true);
         }

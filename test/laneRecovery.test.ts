@@ -108,6 +108,28 @@ describe.each(["telegram:interactive", "discord:interactive", "slack:T1:A1", OUT
       expect(h.db.getRun("interrupted-run").status).toBe("failed");
     }, 40_000);
 
+    it("keeps a terminal Run's acquisition fenced while its exact owner is paused, then recovers after owner exit", async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "lane-terminal-owner-")));
+      cleanups.unshift(() => rmSync(root, { recursive: true, force: true }));
+      const dbPath = join(root, "bridge.sqlite");
+      const owner = await startOwner(dbPath, surface, chatKey, "terminal");
+      const h = surfaceHarness(surface, chatKey, root, dbPath);
+      owner.kill("SIGSTOP");
+      try {
+        await settle(LEASE_MS * 2);
+        expect(h.db.getRun("interrupted-run").status).toBe("done");
+        expect(h.db.acquireLock(surface, chatKey)).toBeNull();
+        await h.submit();
+        expect(h.prompts).toEqual([]);
+      } finally {
+        owner.kill("SIGKILL");
+        await once(owner, "exit");
+      }
+      await h.recover();
+      await vi.waitFor(() => expect(h.prompts).toEqual(["new request"]), { timeout: 8_000 });
+      expect(h.db.getRun("interrupted-run").status).toBe("done");
+    }, 40_000);
+
     it("keeps a paused live owner's lane, then recovers the dead owner without replay or loss", async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "lane-recovery-")));
       cleanups.unshift(() => rmSync(root, { recursive: true, force: true }));

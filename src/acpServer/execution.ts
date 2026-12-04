@@ -23,7 +23,6 @@ import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessa
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
 import { EventStore } from "../events/store.js";
 import { type as eventType, type BridgeEvent, type RunCompletedEvent } from "../events/types.js";
-import { containRunProcesses } from "../runOwnedProcesses.js";
 import { executionLaneCoordinator } from "../executionLaneCoordinator.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../platform.js";
 import { interactiveChainKinds, parseCliChain } from "../providers/selection.js";
@@ -1062,7 +1061,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             throw new Error("scheduled ACP routine Workstream authority changed");
           }
         }
-        admittedStore.admitRun(runId, input.session.conversationId, provider, queued ? { handle: lane, ids: [queued.id] } : undefined);
+        admittedStore.admitRun(runId, input.session.conversationId, provider, { handle: lane, ids: queued ? [queued.id] : [] });
         if (routineKey && !linkScheduledOccurrenceRun(db, routineKey, runId)) {
           throw new Error("scheduled ACP routine occurrence correlation unavailable");
         }
@@ -1478,7 +1477,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (active) {
         // The lane is not free for a replacement until every process of this
         // Run is gone, the abort has ended and its fence is cleared.
-        await containRunProcesses(runId);
+        await db.containLaneRun(lane, runId);
         active.settled = true;
         while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
       }

@@ -92,7 +92,7 @@ export class EventStore {
   admitRun(runId: string, chatKey: string, bot: string, pending?: { handle: ExecutionLaneHandle; ids: readonly number[] }): void {
     if (this.runInserted) throw new Error("Run already admitted");
     this.db.runInTransaction(() => {
-      this.db.insertRun(runId, this._identityFor(chatKey), bot);
+      this.db.insertRun(runId, this._identityFor(chatKey), bot, pending?.handle);
       if (pending?.ids.length) this.db.linkPendingMsgsToRun(pending.handle, pending.ids, runId);
     });
     this.runInserted = true;

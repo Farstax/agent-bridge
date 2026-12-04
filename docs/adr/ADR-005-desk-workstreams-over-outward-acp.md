@@ -158,6 +158,8 @@ progress needs a live ACP process or the worker; accepted work is never lost,
 but it does not run until one exists.
 The resident worker discovers work on later ticks while other Workstreams are
 active, and starts independent lane drains concurrently under the host limit.
+An admitted Run stays linked to its exact acquisition through containment, including after terminal settlement. Recovery cannot replace that acquisition while its exact owner lives; after owner exit, observable Run and acquisition ownership still govern recovery.
+
 A lane remains fenced while terminal settlement writes fail; the live owner
 retries them before it admits the next queued request.
 
