@@ -832,6 +832,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       )
       : db.acquireLock(OUTWARD_ACP_SURFACE, conversationId);
     const locallyOwned = () => this.active.has(conversationId);
+    const authorisedCapacitySuccessor = input.capacityResume && listRunContinuations(db, OUTWARD_ACP_SURFACE).some((wait) =>
+      wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
+      wait.state === "claimed" && wait.capacityWait && wait.chatKey === conversationId &&
+      wait.outward?.sessionId === input.session.sessionId);
     try {
       // This process may still be containing the previous Run past its lane lease.
       let lane = locallyOwned() ? null : acquire();
@@ -842,8 +846,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       if (lane && (this.hasRunningRun(conversationId) ||
           // Accepted earlier messages keep their order ahead of every new
-          // submission, including legacy clients that still fail fast.
-          db.pendingMsgCount(OUTWARD_ACP_SURFACE, conversationId) > 0)) {
+          // submission, including legacy clients that still fail fast. Only
+          // the exact claimed capacity successor may resume ahead of them.
+          (db.pendingMsgCount(OUTWARD_ACP_SURFACE, conversationId) > 0 && !authorisedCapacitySuccessor))) {
         db.unlock(lane);
         lane = null;
       }
@@ -981,6 +986,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
     let clearLivePreview: (() => void) | null = null;
+    const disarmCancellation = () => {
+      if (signalAbort) input.signal.removeEventListener("abort", signalAbort);
+      signalAbort = null;
+      if (stopPoll) clearInterval(stopPoll);
+      stopPoll = null;
+      try { clearSetting(db, remoteStopKey(runId)); } catch { /* expiry sweep removes it */ }
+    };
     const correlationKeys = [...new Set([idempotencyKey, capacityReceiptKey,
       input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}` : undefined].filter((key): key is string => Boolean(key)))];
     const stopped = () => active?.cancelRequested ? active.cancelReason ?? "shutdown"
@@ -1116,11 +1128,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         finishDone,
       };
       this.active.set(input.session.conversationId, active);
+      const owner = active;
       signalAbort = () => {
         // The SDK aborts request signals on both explicit JSON-RPC cancellation
         // and transport loss. Only the former means the caller asked to stop;
         // a closed Desk connection must not cancel an already accepted Run.
-        if (!isAcpRequestCancelled(input.signal)) return;
+        if (!isAcpRequestCancelled(input.signal) || !owner || this.active.get(input.session.conversationId) !== owner) return;
         void this.cancelRun(input.session, "shutdown").catch(() => {
           console.warn("[acp:outward] cancellation cleanup failed");
         });
@@ -1130,7 +1143,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // leaves a durable request keyed by this exact Run, observed here.
       stopPoll = setInterval(() => {
         try {
-          if (db.getSetting(remoteStopKey(runId))) {
+          if (owner && this.active.get(input.session.conversationId) === owner && db.getSetting(remoteStopKey(runId))) {
             void this.cancelRun(input.session).catch(() => console.warn("[acp:outward] remote stop cleanup failed"));
           }
         } catch { /* a transient read failure is retried on the next tick */ }
@@ -1328,6 +1341,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         });
       }
       if (active) {
+        disarmCancellation();
         await db.containLaneRun(lane, runId);
         active.settled = true;
         while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
@@ -1474,11 +1488,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         Math.min(db.lockHeartbeatMs, 1000),
         (attempt, error) => console.error(`[acp:outward] final Run settlement failed runId=${runId} attempt=${attempt}`, error),
       );
-      if (signalAbort) input.signal.removeEventListener("abort", signalAbort);
-      if (stopPoll) {
-        clearInterval(stopPoll);
-        try { clearSetting(db, remoteStopKey(runId)); } catch { /* expiry sweep removes it */ }
-      }
+      disarmCancellation();
       if (active && !laneReleased) {
         // The lane is not free for a replacement until every process of this
         // Run is gone, the abort has ended and its fence is cleared.

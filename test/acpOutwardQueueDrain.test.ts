@@ -9,9 +9,9 @@ import { openDb } from "../src/db.js";
 import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
 import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
-import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations } from "../src/runContinuation.js";
+import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
-import { resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
+import { outwardCapacityCompletionProven, resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
 import { claimScheduledRoutineOccurrence, createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines, updateScheduledRoutine, deleteScheduledRoutine } from "../src/scheduledRoutines.js";
 import { parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
@@ -30,6 +30,7 @@ function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0) {
   const session = sessions.create({ sessionId: "s1", conversationId: "acp:c1", cwd: root });
   const ran: string[] = [];
   let gate: Promise<void> = Promise.resolve();
+  const promptGates = new Map<string, Promise<void>>();
   let executor!: BridgeOutwardAcpPromptExecutor;
   const core = coreQueueOwner(db, (message) => executor.executeQueuedMessage(session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
   executor = new BridgeOutwardAcpPromptExecutor({
@@ -46,15 +47,18 @@ function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0) {
         }
         ran.push(input.prompt);
         input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, command: "fake", cwd: root, model: null }));
-        await gate;
+        const providerGate = promptGates.get(input.prompt) ?? gate;
+        await providerGate;
         input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, text: "ok", sessionId: "p" }));
         return { text: "ok", sessionId: "p", stopReason: "end_turn" };
       },
       recoverPendingQueue: (chatKey) => core.recoverPendingQueue(chatKey),
     }),
   });
-  return { root, db, session, executor, ran, hold: (promise: Promise<void>) => { gate = promise; },
-    execute: (onUpdate: (update: any) => Promise<void>) => executor.execute({ session, prompt: "direct gated delivery", signal: new AbortController().signal, onUpdate }),
+  return { root, db, session, executor, ran, hold: (promise: Promise<void>, prompt?: string) => {
+      if (prompt) promptGates.set(prompt, promise); else gate = promise;
+    },
+    execute: (onUpdate: (update: any) => Promise<void>, signal = new AbortController().signal) => executor.execute({ session, prompt: "direct gated delivery", signal, onUpdate }),
     cleanup: () => { db.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 const base = (session: ReturnType<typeof fixture>["session"], prompt: string, extra = {}) => ({
@@ -87,13 +91,77 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it("drains accepted work while final ACP notification is gated", async () => {
+  it("lets only the claimed capacity successor resume ahead of younger queued input", async () => {
     const f = fixture();
-    let releaseProvider!: () => void; let releaseNotification!: () => void;
+    let rejectFirst!: () => void;
+    const firstAttempt = new Promise<void>((resolve) => { rejectFirst = resolve; });
+    const ran: string[] = [];
+    const completed: string[] = [];
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    // Begin A while its provider is capacity-blocked, then accept B behind it.
+    const worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], enableDeferredCapacity: true,
+      lookupSession: (id) => new OutwardAcpSessionRepository(f.db.raw).get(id),
+      createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
+        ran.push(input.prompt);
+        input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+          chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+        if (ran.length === 1) {
+          await firstAttempt;
+          throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+        }
+        completed.push(input.prompt);
+        recordRunOutcome(f.db, { runId: input.runId, ...identity, provider: "codex", status: "complete", detail: "verified",
+          lock: { serviceId: input.laneHandle.serviceId, runId: input.laneHandle.runId, acquisitionId: input.laneHandle.acquisitionId } });
+        input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+          chatKey: input.chatKey, text: "done", sessionId: "provider" }));
+        return { text: "done", sessionId: "provider", stopReason: "end_turn" as const };
+      },
+        recoverPendingQueue: () => undefined,
+      }),
+    });
+    const a = worker.execute({ session: f.session, prompt: "A accepted task", busyMessages: true, requestId: "A",
+      deferCapacity: true, signal: new AbortController().signal, onUpdate: () => undefined });
+    try {
+      await vi.waitFor(() => expect(ran).toHaveLength(1));
+      await worker.execute({ session: f.session, prompt: "B younger queued task", busyMessages: true, requestId: "B",
+        signal: new AbortController().signal, onUpdate: () => undefined });
+      rejectFirst();
+      await a;
+      const wait = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
+      expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)).toMatchObject([{ id: wait.id, state: "pending", capacityWait: true }]);
+      const claimed = claimDueRunContinuation(f.db, wait.id, Date.parse(wait.dueAt) + 1, { runId: "capacity-worker" })!;
+      const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
+      expect(await resumeOutwardCapacityWait(f.db, lookup, worker, claimed)).toBe(true);
+      expect(outwardCapacityCompletionProven(f.db, claimed)).toBe(true);
+      settleRunContinuation(f.db, wait.id, "completed", undefined, Date.now(), claimed.claimToken);
+      const core = coreQueueOwner(f.db, (message) => worker.executeQueuedMessage(f.session, message),
+        (key, disposition) => worker.projectQueueDisposition(key, disposition));
+      await core.recoverPendingQueue(identity.chatKey);
+      expect(completed.map((prompt) => prompt.endsWith("A accepted task") ? "A" : "B"))
+        .toEqual(["A", "B"]);
+      expect(ran.map((prompt) => prompt.endsWith("A accepted task") ? "A" : "B")).toEqual(["A", "A", "B"]);
+
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId,
+        { prompt: "C younger queued task", chatId: f.session.sessionId, chatType: "acp" });
+      await expect(worker.execute({ session: f.session, prompt: "not authorised",
+        capacityResume: { id: "invalid-claim", claimToken: "wrong-token" },
+        signal: new AbortController().signal, onUpdate: () => undefined })).rejects.toMatchObject({ code: -32002 });
+      expect(completed.map((prompt) => prompt.endsWith("A accepted task") ? "A" : "B")).toEqual(["A", "B"]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+    } finally { rejectFirst(); await worker.shutdown(); f.cleanup(); }
+  });
+
+  it("drains accepted work while final notification is gated without stale cancellation authority", async () => {
+    const f = fixture();
+    const request = new AbortController();
+    let releaseProvider!: () => void; let releaseSuccessor!: () => void; let releaseNotification!: () => void;
     const provider = new Promise<void>((resolve) => { releaseProvider = resolve; });
+    const successorProvider = new Promise<void>((resolve) => { releaseSuccessor = resolve; });
     const notification = new Promise<void>((resolve) => { releaseNotification = resolve; });
     f.hold(provider);
-    const direct = f.execute(async (update) => { if (update.sessionUpdate === "agent_message_chunk") await notification; });
+    f.hold(successorProvider, "queued successor");
+    const direct = f.execute(async (update) => { if (update.sessionUpdate === "agent_message_chunk") await notification; }, request.signal);
     try {
       await vi.waitFor(() => expect(f.ran).toContain("direct gated delivery"));
       f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
@@ -103,7 +171,21 @@ describe("outward ACP durable queue ownership", () => {
       await vi.waitFor(() => expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
         .some((turn) => turn.role === "assistant" && turn.text === "ok")).toBe(true));
       await vi.waitFor(() => expect(f.ran).toContain("queued successor"), { timeout: 1500 });
-    } finally { releaseProvider(); releaseNotification(); await direct; f.cleanup(); }
+      const runs = f.db.raw.prepare("SELECT run_id, status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at ASC")
+        .all(f.session.conversationId) as Array<{ run_id: string; status: string }>;
+      expect(runs).toHaveLength(2);
+      expect(runs[1].status).toBe("running");
+      request.abort();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      f.db.setSetting(`outward-cancel:${runs[0].run_id}`, new Date().toISOString());
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(f.db.getRun(runs[1].run_id)?.status).toBe("running");
+      releaseSuccessor();
+      await vi.waitFor(() => expect(f.db.getRun(runs[1].run_id)?.status).toBe("done"));
+      await vi.waitFor(() => expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+        .filter((turn) => turn.role === "assistant")).toHaveLength(2));
+      expect(f.ran.filter((prompt) => prompt === "queued successor")).toHaveLength(1);
+    } finally { releaseProvider(); releaseSuccessor(); releaseNotification(); await direct; f.cleanup(); }
   }, 10_000);
 
   it("keeps durable success when final ACP notification is rejected", async () => {
