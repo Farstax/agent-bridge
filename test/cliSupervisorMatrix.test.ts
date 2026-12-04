@@ -1,5 +1,5 @@
 import { areAcquisitionProcessesAbsent, containRunProcesses, getRunOwnedProcessState } from "../src/runOwnedProcesses.js";
-import { execFileSync, spawn } from "node:child_process";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +21,7 @@ import {
 } from "../src/cli.js";
 import type { BridgeEvent } from "../src/events/types.js";
 import type { CliOptions } from "../src/types.js";
+import { runSupervisedStdioSession } from "../src/cliSupervisor.js";
 
 // Issue #135 Phase 2 — CLI supervisor consolidation.
 // Locks in sync/async (runCli/runCliAsync) behavioural parity and the
@@ -208,6 +209,71 @@ describe("5. cancellation classification — no success event on abort", () => {
 });
 
 describe("6. single-shot close/error settlement under races", () => {
+  it("keeps ACP and Stop pending after repeated signal errors until the child closes", async () => {
+    let pid = 0;
+    let finished = false;
+    let stopped = false;
+    const execution = runSupervisedStdioSession(process.execPath, ["-e", "setInterval(()=>{},1000)"], cliTestCwd, {
+      chatId: "stdio-signal-error", killGraceMs: 50,
+      eventContext: { runId: "stdio-signal-error-run", bot: "codex", chatId: "stdio-signal-error" },
+      onEvent: (event) => { if (event.type === "run.started") pid = event.process?.pid ?? 0; },
+    }, async ({ signal }) => new Promise<void>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    })).catch(() => undefined).finally(() => { finished = true; });
+    await vi.waitFor(() => expect(pid).toBeGreaterThan(0));
+    const realKill = process.kill.bind(process);
+    const originalChildKill = ChildProcess.prototype.kill;
+    const groupKill = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (target === -pid) throw Object.assign(new Error("signal denied"), { code: "EPERM" });
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const childKill = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
+      if (this.pid === pid) { this.emit("error", Object.assign(new Error("signal denied"), { code: "EPERM" })); return false; }
+      return originalChildKill.call(this, signal);
+    });
+    let stop: Promise<unknown> | undefined;
+    try {
+      stop = abortCliProcessAndWait("stdio-signal-error").then(() => { stopped = true; });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(finished).toBe(false);
+      expect(stopped).toBe(false);
+      expect(isChildRunning("stdio-signal-error")).toBe(true);
+    } finally {
+      groupKill.mockRestore(); childKill.mockRestore();
+      try { realKill(-pid, "SIGKILL"); } catch { /* already exited */ }
+      await Promise.all([execution, stop]);
+    }
+  });
+  it("retains a live child after a signalling error until its close", async () => {
+    let pid = 0;
+    let finished = false;
+    const execution = runCliAsync(process.execPath, ["-e", "setInterval(()=>{},1000)"], cliTestCwd, {
+      chatId: "signal-error", killGraceMs: 50,
+      eventContext: { runId: "signal-error-run", bot: "codex", chatId: "signal-error" },
+      onEvent: (event) => { if (event.type === "run.started") pid = event.process?.pid ?? 0; },
+    }).catch(() => undefined).finally(() => { finished = true; });
+    await vi.waitFor(() => expect(pid).toBeGreaterThan(0));
+    const realKill = process.kill.bind(process);
+    const originalChildKill = ChildProcess.prototype.kill;
+    const groupKill = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (target === -pid) throw Object.assign(new Error("signal denied"), { code: "EPERM" });
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const childKill = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
+      if (this.pid === pid) { this.emit("error", Object.assign(new Error("signal denied"), { code: "EPERM" })); return false; }
+      return originalChildKill.call(this, signal);
+    });
+    try {
+      abortCliProcess("signal-error");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(finished).toBe(false);
+      expect(isChildRunning("signal-error")).toBe(true);
+    } finally {
+      groupKill.mockRestore(); childKill.mockRestore();
+      try { realKill(-pid, "SIGKILL"); } catch { /* already exited */ }
+      await execution;
+    }
+  });
   it("emits exactly one terminal lifecycle event when the hard timeout fires and the killed child closes shortly after, with no unhandled errors", async () => {
     // Promise.allSettled always reports "fulfilled" or "rejected" no matter
     // what happens internally — it cannot prove single settlement, and a

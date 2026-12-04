@@ -249,7 +249,7 @@ export async function abortCliProcessAndWait(chatId: number | string): Promise<b
     const closed = new Promise<void>((resolve) => {
       const done = () => resolve();
       child.once("close", done);
-      child.once("error", done);
+      child.once("error", () => { if (!child.pid) done(); });
     });
     closedPromises.push(closed);
     closedPromises.push(killChild(child));
@@ -579,11 +579,18 @@ export async function runSupervisedProcess(
     });
 
     child.on("error", (error) => {
+      error.message = redact(error.message);
+      // An error after spawn can be a failed signal, not process exit. Keep
+      // the registered child and wait for close before ending this attempt.
+      if (child.pid) {
+        if (!pendingError && evtCtx) emit(evtType.runFailed({ ...evtCtx, error: error.message, category: "cli" }));
+        pendingError ??= error;
+        return;
+      }
       if (timer) clearTimeout(timer);
       if (processWatchTimer) clearInterval(processWatchTimer);
       if (idleTimer) clearTimeout(idleTimer);
       if (options.chatId != null) deregisterProcess(options.chatId, child);
-      error.message = redact(error.message);
       if (evtCtx) emit(evtType.runFailed({ ...evtCtx, error: error.message, category: "cli" }));
       doReject(error);
     });
@@ -725,10 +732,10 @@ export async function runSupervisedStdioSession<T>(
   // failure from the ACP protocol trying to use an unusable stdin pipe.
   let spawnError: Error | null = null;
   const closed = new Promise<void>((resolve, reject) => {
-    child.once("error", (error) => {
+    child.on("error", (error) => {
       error.message = redact(error.message);
       spawnError = error;
-      reject(error);
+      if (!child.pid) reject(error);
     });
     child.once("close", () => resolve());
   });
