@@ -38,7 +38,7 @@ vi.mock("node:fs", async (original) => {
     },
   };
 });
-import { getRunOwnedProcessState, areAcquisitionProcessesAbsent, withOwnerLimit, containRunProcesses } from "../src/runOwnedProcesses.js";
+import { getRunOwnedProcessState, areRunProcessesAbsent, areAcquisitionProcessesAbsent, withOwnerLimit, containRunProcesses } from "../src/runOwnedProcesses.js";
 import { runSupervisedProcess, runSupervisedStdioSession, beginExecutionLifecycle, completeExecutionLifecycle } from "../src/cliSupervisor.js";
 import { openDb } from "../src/db.js";
 import { acquireRunExecutionCapacity } from "../src/executionCapacity.js";
@@ -172,6 +172,8 @@ describe("incomplete process observation", () => {
       const containment = containRunProcesses(runId).then(() => { completed = true; });
       await new Promise((resolve) => setTimeout(resolve, 1400));
       expect(completed).toBe(false);
+      expect(getRunOwnedProcessState(runId)).not.toBe("absent");
+      expect(areRunProcessesAbsent([runId])).toBe(false);
       fault.statPid = 0; kill.mockRestore();
       await containment;
       expect(completed).toBe(true);

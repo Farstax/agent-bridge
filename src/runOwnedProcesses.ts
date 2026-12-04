@@ -189,7 +189,7 @@ const runOwners = (runIds: readonly string[]): Owners => ({ marker: RUN_MARKER_E
 /** Whether this scan found no attributable process for the listed Runs. */
 export function areRunProcessesAbsent(runIds: readonly string[]): boolean {
   const owners = runOwners(runIds);
-  return owners.ids.length === 0 || listOwnedProcesses(owners)?.length === 0;
+  return owners.ids.length === 0 || (!owners.ids.some((id) => containments.has(id)) && listOwnedProcesses(owners)?.length === 0);
 }
 
 /** The same proof for everything started under one lane acquisition, whatever
@@ -199,6 +199,7 @@ export function areAcquisitionProcessesAbsent(acquisitionId: string): boolean {
 }
 
 export function getRunOwnedProcessState(runId: string, excludePid = process.pid): RunOwnedProcessState {
+  if (containments.has(runId)) return "ambiguous";
   const owned = runId ? listOwnedProcesses(runOwners([runId]), excludePid) : [];
   return owned === null ? "ambiguous" : owned.length ? "live" : "absent";
 }
