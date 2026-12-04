@@ -66,6 +66,17 @@ describe("incomplete process observation", () => {
     } finally { fault.unstablePid = 0; child.kill("SIGKILL"); await new Promise<void>((resolve) => child.once("exit", () => resolve())); }
   });
 
+  it("does not prove absence when an unrelated PID changes during the scan", async () => {
+    const child = spawn(process.execPath, ["-e", "console.log('ready');setInterval(()=>{},1000)"], {
+      env: {}, stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+      fault.unstablePid = child.pid!; fault.reads = 0;
+      expect(getRunOwnedProcessState(`unrelated-${process.pid}`)).toBe("ambiguous");
+    } finally { fault.unstablePid = 0; child.kill("SIGKILL"); await new Promise<void>((resolve) => child.once("exit", () => resolve())); }
+  });
+
   it("retains the capacity claim on repeated observation loss and releases it after recovery", async () => {
     const db = openDb(":memory:", { lockLeaseMs: 300 });
     const lease = acquireRunExecutionCapacity({ maxConcurrentExecutions: 1, executionCapacityDb: db }, `capacity-${process.pid}`, "acquisition", () => undefined);

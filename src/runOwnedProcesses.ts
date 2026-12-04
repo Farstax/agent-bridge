@@ -135,26 +135,20 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid): OwnedProc
     try { entries = readdirSync("/proc"); } catch { return null; }
     for (const entry of entries) {
       if (!/^\d+$/.test(entry) || Number(entry) === excludePid) continue;
+      const pid = Number(entry);
+      const startTicks = readProcessStartTicks(pid);
+      if (!startTicks) { vanished = true; continue; }
       try {
-        const matches = (): boolean | null => {
-          let environment: string | null = null;
-          try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
-          catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
-          if (environment !== null && environment.split("\0").some((item) => markers.has(item))) return sameUser(entry);
-          return ownsByLimit(entry, owners, hashes);
-        };
-        const ours = matches();
+        let environment: string | null = null;
+        try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
+        catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+        const ours = environment !== null && environment.split("\0").some((item) => markers.has(item))
+          ? sameUser(entry) : ownsByLimit(entry, owners, hashes);
         if (ours === null) return null;
-        if (!ours) continue;
-        const pid = Number(entry);
-        const startTicks = readProcessStartTicks(pid);
-        if (!startTicks) { vanished = true; continue; }
-        // Attribution and the PID incarnation must agree on both sides of the
-        // read: a recycled PID must never be signalled as the old process.
-        const stillOurs = matches();
-        if (stillOurs === null) return null;
-        if (!stillOurs || readProcessStartTicks(pid) !== startTicks) { vanished = true; continue; }
-        owned.push({ pid, startTicks });
+        // An identity read from a recycled PID cannot prove either ownership
+        // or non-ownership of the process in the original snapshot.
+        if (readProcessStartTicks(pid) !== startTicks) { vanished = true; continue; }
+        if (ours) owned.push({ pid, startTicks });
       } catch (error) {
         if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
         vanished = true;
