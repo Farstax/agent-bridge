@@ -20,7 +20,7 @@
 import dotenv from "dotenv";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
-import { shutdownCliProcesses } from "./cliSupervisor.js";
+import { shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
 import { DiscordClient, type DiscordUpdate } from "./discord.js";
@@ -520,7 +520,7 @@ const shutdown = async (signal: string) => {
   scheduledRoutineRunner?.stop();
   runContinuationRunner?.stop();
   client.destroy();
-  shutdownCliProcesses();
+  await shutdownCliProcessesAndWait();
   db.close();
   process.exit(0);
 };

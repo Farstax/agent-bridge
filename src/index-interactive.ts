@@ -45,6 +45,7 @@ import {
 import { isAcpConfigControlCommand, prepareInteractiveAcpConfigControl } from "./interactiveAcpConfig.js";
 import { targetTelegramAbortUpdate } from "./telegramCommandTarget.js";
 import { toUserMessage } from "./cli.js";
+import { shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
 import type { BridgeConfig, BotKind, TelegramUpdate } from "./types.js";
 import { SensorRegistry } from "./sensors/registry.js";
@@ -261,17 +262,21 @@ if (runIngress) {
   console.log(`[interactive] run ingress listening on ${runIngressSocket}`);
 }
 
-let shuttingDown = false;
-const shutdownInteractive = () => {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  void Promise.allSettled([
-    ownerNotificationIngress?.stop() ?? Promise.resolve(),
-    runIngress?.close() ?? Promise.resolve(),
-  ]).finally(() => process.exit(0));
+let shutdownPromise: Promise<void> | null = null;
+const shutdownInteractive = (): Promise<void> => {
+  if (!shutdownPromise) {
+    shutdownPromise = Promise.all([
+      shutdownCliProcessesAndWait(),
+      Promise.allSettled([ownerNotificationIngress?.stop(), runIngress?.close()]),
+    ]).then(() => undefined);
+  }
+  return shutdownPromise;
 };
-process.once("SIGINT", shutdownInteractive);
-process.once("SIGTERM", shutdownInteractive);
+const onShutdownSignal = () => {
+  void shutdownInteractive().then(() => process.exit(0)).catch((error) => console.error("[interactive] shutdown failed", error));
+};
+process.once("SIGINT", onShutdownSignal);
+process.once("SIGTERM", onShutdownSignal);
 
 const AUTONOMY_CLI_KINDS: CliKind[] = ["codex", "claude", "antigravity"];
 const autonomyWorkspaceContext = autonomyDir
@@ -767,10 +772,13 @@ if (uncertainPollReceipts.length > 0) {
 }
 
 for (;;) {
+  if (shutdownPromise) return;
   try {
-    const updates = await client.getUpdates({ offset: offset + 1, timeout: 30, allowed_updates: ["message", "callback_query"] });
+    const updates = await client.getUpdates({ offset: offset + 1, timeout: 30, allowed_updates: ["message", "callback_query"] }, { onShutdown: shutdownInteractive });
+    if (shutdownPromise) return;
 
     for (const update of (updates.result as TelegramUpdate[]) ?? []) {
+      if (shutdownPromise) return;
       const updateId = update.update_id;
       if (!isAuthorizedInteractiveUpdate(update, allowedUserIds)) {
         // An unauthorized/no-actor update has no effect to recover; preserving
@@ -791,6 +799,7 @@ for (;;) {
       }
     }
   } catch (err) {
+    if (shutdownPromise) return;
     console.error("[interactive] poll error", err);
     await new Promise(r => setTimeout(r, 5000));
   }

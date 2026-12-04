@@ -1,4 +1,5 @@
 import * as cli from "../src/cli.js";
+import { ChildProcess } from "node:child_process";
 import Database from "better-sqlite3";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -663,6 +664,71 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
         : [{ status: "cancelled", n: 1 }, { status: "done", n: 2 }]));
     expect(h.db.executionCapacityCount()).toBe(0);
   }, 30_000);
+
+  it("preserves queued work when shutdown fences an admitted Run", async () => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const started = join(tmpdir(), `bridge-shutdown-${process.pid}-${Math.random()}`);
+    cleanups.push(() => rmSync(started, { force: true }));
+    const executed: string[] = [];
+    const h = harness(surface, async (prompt, opts) => {
+      executed.push(prompt);
+      if (executed.length === 1) await cli.runCli(process.execPath, ["-e", `require('node:fs').writeFileSync(${JSON.stringify(started)},'1');setInterval(()=>{},1000)`], h.root, opts);
+      return { text: "answer", sessionId: "native" };
+    }, { cap: 1, busy: "queue", leaseMs: 300 });
+    const first = h.submit("1", "shutdown-original").catch(() => undefined);
+    await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 5000 });
+    const queued = h.submit("1", "shutdown-successor").catch(() => undefined);
+    await vi.waitFor(() => expect(h.db.raw.prepare("SELECT COUNT(*) AS n FROM pending_messages").get()).toEqual({ n: 1 }));
+    if (surface === OUTWARD_ACP_SURFACE) await h.executor!.shutdown();
+    else await cli.shutdownCliProcessesAndWait();
+    await Promise.all([first, queued]);
+    expect(executed).toHaveLength(1);
+    expect(h.db.raw.prepare("SELECT COUNT(*) AS n FROM pending_messages").get()).toEqual({ n: 1 });
+  }, 15_000);
+
+  it("keeps the lane and slot until a supervised child recovers from signal denial", async () => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const executed: string[] = [];
+    const pidFile = join(tmpdir(), `bridge-signal-${process.pid}-${Math.random()}`);
+    cleanups.push(() => { try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* gone */ } rmSync(pidFile, { force: true }); });
+    const h = harness(surface, async (prompt, opts) => {
+      executed.push(prompt);
+      if (executed.length === 1) await cli.runCli(process.execPath, ["-e", `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`], h.root, opts);
+      return { text: "answer", sessionId: "native" };
+    }, { cap: 1, busy: "queue", leaseMs: 300 });
+    const first = h.submit("1", "original work").catch(() => undefined);
+    await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 5000 });
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const realKill = process.kill.bind(process);
+    const originalChildKill = ChildProcess.prototype.kill;
+    let denied = true;
+    vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (denied && target === -pid) throw Object.assign(new Error("denied"), { code: "EPERM" });
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
+      if (denied && this.pid === pid) { this.emit("error", Object.assign(new Error("denied"), { code: "EPERM" })); return false; }
+      return originalChildKill.call(this, signal);
+    });
+    const stop = Promise.resolve(h.userStop("1"));
+    const replacement = h.submit("1", "replacement work").catch(() => undefined);
+    const other = h.submit("2", "other lane").catch(() => undefined);
+    try {
+      await settleFor(1600);
+      expect(executed).toHaveLength(1);
+      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
+      expect(h.db.executionCapacityCount()).toBe(1);
+      denied = false;
+      await vi.waitFor(() => expect(executed).toHaveLength(3), { timeout: 10_000 });
+      await Promise.all([first, stop, replacement, other]);
+      expect(executed.filter((p) => p.includes("original work"))).toHaveLength(1);
+      expect(executed.filter((p) => p.includes("replacement work"))).toHaveLength(1);
+      expect(executed.filter((p) => p.includes("other lane"))).toHaveLength(1);
+      await vi.waitFor(() => expect(h.db.executionCapacityCount()).toBe(0), { timeout: 5000 });
+      await vi.waitFor(() => expect(h.db.raw.prepare("SELECT status, COUNT(*) AS n FROM bridge_runs GROUP BY status ORDER BY status").all())
+        .toEqual([{ status: "cancelled", n: 1 }, { status: "done", n: 2 }]), { timeout: 5000 });
+    } finally { denied = false; try { realKill(-pid, "SIGKILL"); } catch { /* gone */ } await Promise.all([first, stop, replacement, other]); }
+  }, 25_000);
 
   it("ends an escaped tool after a normal turn before the slot or the lane is reused", async () => {
     vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "500");

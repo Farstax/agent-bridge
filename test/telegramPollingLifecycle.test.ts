@@ -50,6 +50,28 @@ describe("Telegram polling lifecycle", () => {
     expect(lifecycle.exits).toEqual([1]);
   });
 
+  it("waits for the runtime shutdown before exiting an interrupted poll", async () => {
+    let started = false; let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const fakeFetch = (async (_url: string, options: RequestInit) => {
+      started = true;
+      const signal = options.signal as AbortSignal;
+      return new Promise<Response>((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }) as any;
+    const client = new TelegramClient("token", fakeFetch);
+    const lifecycle = testLifecycle();
+    const polling = client.getUpdates({ timeout: 30 }, { signalSource: lifecycle.signals, exit: lifecycle.exit, onShutdown: () => gate } as any);
+    const settled = polling.catch((error) => error);
+    await vi.waitFor(() => expect(started).toBe(true));
+    lifecycle.signals.emit("SIGTERM");
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(lifecycle.exits).toEqual([]);
+    } finally { release(); }
+    await settled;
+    expect(lifecycle.exits).toEqual([0]);
+  });
+
   it("cancels an in-flight long poll and exits promptly on SIGINT", async () => {
     let fetchStarted = false;
     const fakeFetch = (async (_url: string, options: RequestInit) => {

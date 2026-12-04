@@ -14,7 +14,7 @@ import dotenv from "dotenv";
 import { WebClient } from "@slack/web-api";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
-import { shutdownCliProcesses } from "./cliSupervisor.js";
+import { shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
 import { BridgeEngine } from "./engine.js";
@@ -277,9 +277,11 @@ const socket = new VerifiedSocketModeClient(
       socketRejected = true;
       scheduledRoutineRunner?.stop();
       runContinuationRunner?.stop();
-      shutdownCliProcesses();
-      try { db.close(); } catch { /* best effort */ }
-      fail(code, "the app-level token does not belong to the verified app; refusing to serve events", status);
+      void (async () => {
+        await shutdownCliProcessesAndWait();
+        try { db.close(); } catch { /* best effort */ }
+        fail(code, "the app-level token does not belong to the verified app; refusing to serve events", status);
+      })();
     },
   },
 );
@@ -299,7 +301,7 @@ const shutdown = async (signal: string) => {
   runContinuationRunner?.stop();
   await socket.disconnect().catch(() => undefined);
   status.stop("disconnected");
-  shutdownCliProcesses();
+  await shutdownCliProcessesAndWait();
   db.close();
   process.exit(0);
 };

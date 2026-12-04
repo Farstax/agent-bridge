@@ -41,6 +41,7 @@ export interface TelegramPollingSignalSource {
 export interface TelegramPollingLifecycleOptions {
   signalSource?: TelegramPollingSignalSource;
   exit?: (code: number) => never;
+  onShutdown?: () => Promise<void>;
 }
 
 export function isTelegramUnauthorizedError(error: unknown): boolean {
@@ -162,6 +163,7 @@ export class TelegramClient implements MessagingPlatform {
     let shutdownRequested = false;
     const requestShutdown = () => {
       shutdownRequested = true;
+      clearTimeout(watchdog);
       shutdown.abort(new DOMException("Telegram polling shutdown", "AbortError"));
     };
     signalSource.once("SIGINT", requestShutdown);
@@ -178,6 +180,7 @@ export class TelegramClient implements MessagingPlatform {
         );
       } catch (error) {
         if (shutdownRequested) {
+          await lifecycle.onShutdown?.();
           exit(0);
         }
         if (isTelegramUnauthorizedError(error)) {

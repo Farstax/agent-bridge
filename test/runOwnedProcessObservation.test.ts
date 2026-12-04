@@ -159,6 +159,27 @@ describe("incomplete process observation", () => {
     }
   }, 8000);
 
+  it("finishes a first ACP turn after its child closed while the process table is unavailable", async () => {
+    const runId = `first-closed-acp-${process.pid}`;
+    const context = { runId, bot: "codex" as const, chatId: "first-closed-acp", chatKey: "first-closed-acp" };
+    const token = beginExecutionLifecycle("first-closed-acp-lane", { surface: "test", chatKey: "first-closed-acp", serviceId: "test", runId, acquisitionId: "first-closed-acp-acquisition" });
+    fault.tableUnavailable = true;
+    const execution = runSupervisedStdioSession(process.execPath, ["-e", "process.stdout.write('ready')"], process.cwd(), { chatId: "first-closed-acp-lane", eventContext: context }, async (io) => {
+      let output = "";
+      for await (const chunk of io.stdout) output += chunk.toString();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      return output;
+    });
+    try {
+      const result = await Promise.race([execution, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))]);
+      expect(result).toBe("ready");
+    } finally {
+      fault.tableUnavailable = false;
+      await execution;
+      completeExecutionLifecycle("first-closed-acp-lane", token);
+    }
+  }, 8000);
+
   it("retains capacity when an observed process becomes unreadable between containment scans", async () => {
     const runId = `capacity-known-${process.pid}`;
     const child = spawn(process.execPath, ["-e", "console.log('ready');setInterval(()=>{},1000)"], {

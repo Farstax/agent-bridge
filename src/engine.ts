@@ -35,6 +35,7 @@ import {
   CliTimeoutError,
   ProviderStallError,
 } from "./cli.js";
+import { isShutdownRequested } from "./cliSupervisor.js";
 import { MissingAcpAnswerError, supportsProvisionalAnswers } from "./providers/acpRuntime.js";
 import { buildAcpFailureDiagnosticEvent, hasAcpFailureDiagnostic } from "./providers/acpFailureDiagnostic.js";
 import { isAcpBackedBot, providerIdForBotName, supportsReadOnlyBtw } from "./providers/registry.js";
@@ -1172,7 +1173,7 @@ export class BridgeEngine {
         // after terminal settlement or lease expiry.
         if (admissionCommitted) await this.db.containLaneRun(laneHandle, runId);
         if (lockHeartbeat) clearInterval(lockHeartbeat);
-        if (!capacityPendingHeld && drainOnCompletion && !this.laneCoordinator.isResetting(executionLane)) {
+        if (!capacityPendingHeld && drainOnCompletion && !this.laneCoordinator.isResetting(executionLane) && !isShutdownRequested(executionLane)) {
           await this._drainQueueAndUnlock(laneHandle, undefined, 0, true);
         }
         if (capacityPendingHeld && !this.laneCoordinator.hasCancellation(executionLane) && this.db.ownsLock(laneHandle)) {
