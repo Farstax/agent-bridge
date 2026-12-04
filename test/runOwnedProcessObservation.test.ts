@@ -1,14 +1,18 @@
 import { spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 
-const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, badLimitPid: 0, foreignPid: 0, reads: 0, vanished: false }));
+const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, badLimitPid: 0, foreignPid: 0, reads: 0, vanished: false, remaining: 0 }));
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
     ...fs,
     readdirSync: (path: Parameters<typeof fs.readdirSync>[0], ...args: any[]) => {
       const result = (fs.readdirSync as any)(path, ...args);
-      return path === "/proc" && fault.vanished ? [...result, "2147483647"] : result;
+      if (path === "/proc" && (fault.vanished || fault.remaining > 0)) {
+        if (fault.remaining > 0) fault.remaining -= 1;
+        return [...result, "2147483647"];
+      }
+      return result;
     },
     readFileSync: (path: Parameters<typeof fs.readFileSync>[0], ...args: any[]) => {
       if ((fault.statPid && path === `/proc/${fault.statPid}/stat`) || (fault.vanished && path === "/proc/2147483647/environ")) {
@@ -52,6 +56,14 @@ describe("incomplete process observation", () => {
     try { fault.vanished = true; expect(getRunOwnedProcessState(runId)).toBe("ambiguous"); }
     finally { fault.vanished = false; }
     expect(getRunOwnedProcessState(runId)).toBe("absent");
+  });
+
+  it("recovers in the same bounded check after several transient disappearances", () => {
+    try {
+      fault.remaining = 3;
+      expect(getRunOwnedProcessState(`retry-scan-${process.pid}`)).toBe("absent");
+      expect(fault.remaining).toBe(0);
+    } finally { fault.remaining = 0; }
   });
 
   it("does not signal a PID whose process identity changes during attribution", async () => {

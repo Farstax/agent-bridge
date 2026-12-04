@@ -537,6 +537,37 @@ describe("13. ownership of processes that hide their environment", () => {
     }
   }, 15_000);
 
+  it("contains a clean-environment tool before another attempt of the same Run starts", async () => {
+    const runId = `retry-clean-${Date.now()}-${Math.random()}`;
+    const pidFile = join(cliTestCwd, `${runId}.pid`); const nextFile = `${pidFile}.next`;
+    const context = { runId, bot: "codex" as const, chatId: "1", chatKey: "1", acquisitionId: `lane-${runId}` };
+    let pid = 0; let release = false; let second: Promise<unknown> | undefined;
+    const kill = process.kill.bind(process);
+    const signal = vi.spyOn(process, "kill").mockImplementation(((target: number, value?: any) =>
+      !release && target === pid && value !== 0 ? true : kill(target, value)) as any);
+    try {
+      await runCliAsync(process.execPath, ["-e",
+        `const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore',env:{}});`
+        + `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref();`],
+      cliTestCwd, { chatId: "clean-retry", eventContext: context });
+      pid = Number(readFileSync(pidFile, "utf8"));
+      second = runCliAsync(process.execPath, ["-e", `require('node:fs').writeFileSync(${JSON.stringify(nextFile)},'started')`],
+        cliTestCwd, { chatId: "clean-retry", eventContext: context });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(running(pid)).toBe(true);
+      expect(existsSync(nextFile)).toBe(false);
+      release = true;
+      await second;
+      expect(running(pid)).toBe(false);
+      expect(existsSync(nextFile)).toBe(true);
+    } finally {
+      release = true;
+      await second?.catch(() => undefined);
+      signal.mockRestore();
+      if (pid && running(pid)) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    }
+  }, 15_000);
+
   it("contains the Run's own one, and neither touches nor waits for unrelated ones", async () => {
     const runId = `hidden-${Date.now()}-${Math.random()}`; const acquisitionId = `acquisition-${runId}`;
     const pidFile = join(cliTestCwd, `hidden-${Math.random()}.pid`);

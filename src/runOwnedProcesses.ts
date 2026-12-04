@@ -55,6 +55,7 @@ export const ACQUISITION_MARKER_ENV = "AGENT_BRIDGE_ACQUISITION_ID";
 const PROCESS_POLL_MS = 25;
 const FINAL_KILL_POLL_MS = 1_000;
 const CONTAINMENT_RETRY_MS = 1_000;
+const MAX_PROCESS_SCANS = 8;
 
 export type RunOwnedProcessState = "live" | "absent" | "ambiguous";
 interface OwnedProcess { pid: number; startTicks: string }
@@ -157,7 +158,7 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid): OwnedProc
     }
     // A process that exited during the scan may have left a child that the scan did not list.
     if (owned.length || !vanished) return owned;
-    if (scan === 3) return null;
+    if (scan === MAX_PROCESS_SCANS) return null;
   }
 }
 
