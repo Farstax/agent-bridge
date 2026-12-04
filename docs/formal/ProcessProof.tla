@@ -21,11 +21,16 @@ Observe == /\ fenced /\ ~proof
                  THEN /\ known' = TRUE /\ proof' = FALSE
                  ELSE /\ known' = known /\ proof' = (~alive \/ ~known)
            /\ UNCHANGED <<alive, environment, readable, limit, fenced, churn>>
+\* Both observable markers can be absent after independent handoff. Their
+\* absence alone does not prove intent or an independent lifecycle.
+MarkersRemoved == /\ alive /\ known /\ readable /\ ~environment /\ ~limit
+                  /\ known' = FALSE
+                  /\ UNCHANGED <<alive, environment, readable, limit, proof, fenced, churn>>
 UnrelatedChurn == /\ churn' = ~churn
                   /\ UNCHANGED <<alive, environment, readable, limit, known, proof, fenced>>
 Release == /\ fenced /\ proof /\ fenced' = FALSE
            /\ UNCHANGED <<alive, environment, readable, limit, known, proof, churn>>
-Next == CleanEnvironment \/ HideEnvironment \/ ResetLimit \/ Exit \/ Observe \/ UnrelatedChurn \/ Release
+Next == CleanEnvironment \/ HideEnvironment \/ ResetLimit \/ Exit \/ Observe \/ MarkersRemoved \/ UnrelatedChurn \/ Release
 Spec == Init /\ [][Next]_vars /\ WF_vars(Exit) /\ WF_vars(Observe) /\ WF_vars(Release)
 KnownOwnerFenced == (known /\ alive) => fenced
 EventuallyReleased == <> (~fenced)
