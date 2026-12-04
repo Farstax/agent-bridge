@@ -116,9 +116,9 @@ function ownsByLimit(pid: string, owners: Owners, hashes: readonly bigint[]): bo
 
 interface Owners { marker: string; ids: readonly string[] }
 
-/** Live processes of the owners; null when their absence cannot be proven. A
- * process that another user runs, or that deliberately left its Run by dropping
- * the markers, is out of scope. */
+/** Attributable live processes; null for unavailable process-table or
+ * established ownership evidence. Previously unobserved processes without
+ * observable ownership markers cannot be attributed. Other users are out of scope. */
 function listOwnedProcesses(owners: Owners, excludePid = process.pid, known = new Map<number, string>(), rescanned = false): OwnedProcess[] | null {
   const markers = new Set(owners.ids.map((id) => `${owners.marker}=${id}`));
   const hashes = owners.ids.map(digest);
@@ -136,10 +136,8 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid, known = ne
       if (previous && !isProcessInstanceAbsent(pid, previous)) return null;
       if (previous) known.delete(pid);
       vanished = true;
-      continue;
-    }
-    if (previous && previous !== startTicks) known.delete(pid);
-    const established = known.get(pid) === startTicks;
+    } else if (previous && previous !== startTicks) known.delete(pid);
+    const established = startTicks !== null && known.get(pid) === startTicks;
     try {
       const user = sameUser(entry);
       if (user === null) { if (established) return null; continue; }
@@ -149,6 +147,12 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid, known = ne
       catch { /* The inherited limit may still identify this process. */ }
       const environmentMatch = environment !== null && environment.split("\0").some((item) => markers.has(item));
       const limitMatch = environmentMatch ? false : ownsByLimit(entry, owners, hashes);
+      // An observable marker establishes ownership, even when stat cannot
+      // supply the process instance needed to safely signal it.
+      if (!startTicks) {
+        if (environmentMatch || limitMatch) return null;
+        continue;
+      }
       if (environmentMatch || limitMatch) known.set(pid, startTicks);
       if (readProcessStartTicks(pid) !== startTicks) {
         if (environmentMatch || limitMatch || (established && !isProcessInstanceAbsent(pid, startTicks))) return null;

@@ -205,19 +205,46 @@ describe("incomplete process observation", () => {
     } finally { fault.statPid = 0; vi.restoreAllMocks(); if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }
   }, 10000);
 
-  it("does not hold for a process whose identity was never observed", async () => {
-    const runId = `observation-${process.pid}`; const acquisition = `acquisition-${runId}`;
-    const child = spawn(process.execPath, ["-e", "console.log('ready');setInterval(()=>{},1000)"], {
-      env: { ...process.env, AGENT_BRIDGE_RUN_ID: runId, AGENT_BRIDGE_ACQUISITION_ID: acquisition }, stdio: ["ignore", "pipe", "ignore"],
-    });
+  it.each(["environment", "limit"])("retains the fence when a readable %s marker lacks a process-instance observation", async (marker) => {
+    const runId = `instance-observation-${marker}-${process.pid}`;
+    const acquisitionId = `acquisition-${runId}`;
+    const invocation = { command: process.execPath, args: ["-e", "console.log('ready');setInterval(()=>{},1000)"] };
+    const command = marker === "limit" ? withOwnerLimit(invocation, { runId, acquisitionId }, process.cwd(), {}) : invocation;
+    const env = marker === "environment" ? { ...process.env, AGENT_BRIDGE_RUN_ID: runId, AGENT_BRIDGE_ACQUISITION_ID: acquisitionId } : {};
+    const child = spawn(command.command, command.args, { env, stdio: ["ignore", "pipe", "ignore"] });
     try {
       await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
       fault.statPid = child.pid!;
-      expect(getRunOwnedProcessState(runId)).toBe("absent");
-      expect(areAcquisitionProcessesAbsent(acquisition)).toBe(true);
+      expect(getRunOwnedProcessState(runId)).toBe("ambiguous");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(false);
       fault.statPid = 0;
       expect(getRunOwnedProcessState(runId)).toBe("live");
     } finally { fault.statPid = 0; child.kill("SIGKILL"); await new Promise<void>((resolve) => child.once("exit", () => resolve())); }
+  });
+
+  it("does not infer ownership or independence for an unobserved hidden process with a reset limit", async () => {
+    const runId = `unobservable-${process.pid}`;
+    const acquisitionId = `acquisition-${runId}`;
+    const command = withOwnerLimit({ command: "/usr/bin/prlimit", args: ["--locks=unlimited:", "--", "python3", "-c",
+      "import ctypes,time;ctypes.CDLL(None).prctl(4,0,0,0,0);print('ready',flush=True);time.sleep(30)"] },
+      { runId, acquisitionId }, process.cwd(), process.env);
+    const child = spawn(command.command, command.args, { env: { ...process.env, AGENT_BRIDGE_RUN_ID: runId, AGENT_BRIDGE_ACQUISITION_ID: acquisitionId }, stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+      // Keep the observation deterministic even under a privileged test runner.
+      fault.environmentPid = child.pid!; fault.environmentError = "EACCES";
+      expect(getRunOwnedProcessState(runId)).toBe("absent");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(true);
+      await containRunProcesses(runId);
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      fault.environmentPid = 0; fault.environmentError = "";
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      }
+    }
   });
 
   it("allows progress when unrelated processes disappear during every scan", () => {
