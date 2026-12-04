@@ -1144,25 +1144,16 @@ export class BridgeEngine {
         if (outcome == null) outcome = cancellation ? "fenced" : "failed";
         // Keep the lane until this live owner settles its admitted Run. A write
         // outage may exceed any fixed retry budget and is not proof of completion.
-        for (let attempt = 1; admissionCommitted && !runSettled && outcome !== "deferred"; attempt += 1) {
-          try {
-            if (!this.db.ownsLock(laneHandle)) EventStore.settleFencedRun(this.db, runId);
-            else {
-              try {
-                settle(cancellation || outcome === "fenced"
-                  ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
-                  : { status: "failed", reason: "prompt execution failed" });
-              } catch (error) {
-                if (!(error instanceof LostExecutionLeaseError)) throw error;
-                EventStore.settleFencedRun(this.db, runId);
-              }
-            }
-            break;
-          } catch (error) {
-            console.error(`[${this.kind}] final Run settlement failed runId=${runId} attempt=${attempt}`, error);
-            if (!this.db.raw.open) break;
-            await new Promise((resolve) => setTimeout(resolve, this.db.lockHeartbeatMs));
-          }
+        if (admissionCommitted && !runSettled && outcome !== "deferred") {
+          await EventStore.settleAcceptedRunToTerminal(
+            this.db, runId, () => this.db.ownsLock(laneHandle),
+            () => settle(cancellation || outcome === "fenced"
+              ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
+              : { status: "failed", reason: "prompt execution failed" }),
+            (error) => error instanceof LostExecutionLeaseError,
+            this.db.lockHeartbeatMs,
+            (attempt, error) => console.error(`[${this.kind}] final Run settlement failed runId=${runId} attempt=${attempt}`, error),
+          );
         }
         if (!admissionCommitted && ordinaryId && (cancellation || outcome === "fenced" || outcome === "failed")) {
           settleRunContinuation(this.db, ordinaryId, cancellation || outcome === "fenced" ? "cancelled" : "failed",
@@ -1604,6 +1595,7 @@ export class BridgeEngine {
   ): Promise<void> {
     const chatKey = handle.chatKey;
     const executionLane = this._executionLane(chatKey);
+    const shutdownRequested = () => isShutdownRequested(executionLane);
     if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey, activeContinuationId)) {
       if (this.db.ownsLock(handle)) this.db.unlock(handle);
       return;
@@ -1615,6 +1607,13 @@ export class BridgeEngine {
     }
     let nextPending = initial;
     for (;;) {
+      // Service shutdown contains the admitted Run but leaves all accepted,
+      // not-yet-started queue rows durable for the next process.
+      if (shutdownRequested()) {
+        if (nextPending) this.db.releasePendingClaim(handle, nextPending.id);
+        if (this.db.ownsLock(handle)) this.db.unlock(handle);
+        return;
+      }
       const capacityWait = activeContinuationId
         ? listRunContinuations(this.db, this.surfaceIdentity).find((item) => item.id === activeContinuationId)
         : undefined;
@@ -1633,6 +1632,11 @@ export class BridgeEngine {
       // A recovered claim is not execution authority for an admitted receipt.
       // Record its disposition before combining it with new queued work.
       nextPending = undefined;
+      if (shutdownRequested()) {
+        for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
+        if (this.db.ownsLock(handle)) this.db.unlock(handle);
+        return;
+      }
       try {
         const admitted = retireAdmittedMessages(this.db, handle, claimed, this.hooks.onQueueDisposition);
         if (admitted.marked) {
@@ -1682,6 +1686,13 @@ export class BridgeEngine {
         continue;
       }
       const ids = next.pendingIds ?? [next.id];
+      // Keep this immediately adjacent to admission: shutdown may begin while
+      // queue reconciliation is inspecting a claimed row.
+      if (shutdownRequested()) {
+        for (const id of ids) this.db.releasePendingClaim(handle, id);
+        if (this.db.ownsLock(handle)) this.db.unlock(handle);
+        return;
+      }
       let outcome: ExecutionOutcome;
       try {
         const message: PendingMessage = {
@@ -1715,6 +1726,12 @@ export class BridgeEngine {
       deleteQueuedAttachments(next.attachments);
       if (activeContinuationId || hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey)) {
         this.db.unlock(handle);
+        return;
+      }
+      // The just-admitted Run is truthfully settled above; leave any later
+      // accepted rows untouched once shutdown has begun.
+      if (shutdownRequested()) {
+        if (this.db.ownsLock(handle)) this.db.unlock(handle);
         return;
       }
     }

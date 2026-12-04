@@ -12,7 +12,7 @@
  * cancellation/timeout/registry guarantee they previously provided.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { CliOptions } from "./types.js";
@@ -97,25 +97,49 @@ export function resolveSupervisorTimeouts(options: Pick<CliOptions, "timeoutMs" 
 }
 
 const CHILD_START_TICKS = Symbol("supervised-child-start-ticks");
-type IdentifiedChild = ChildProcess & { [CHILD_START_TICKS]?: string | null };
+const CHILD_TERMINATION = Symbol("supervised-child-termination");
+type ChildTermination = { promise: Promise<void>; escalateAt: number };
+type IdentifiedChild = ChildProcess & { [CHILD_START_TICKS]?: string | null; [CHILD_TERMINATION]?: ChildTermination };
+
+/** One owner-marker, inherited-limit and child-identity boundary for both CLI transports. */
+function spawnOwnedChild(
+  invocation: { command: string; args: string[] },
+  cwd: string,
+  options: Pick<CliOptions, "bot" | "eventContext">,
+  redactionEnv: NodeJS.ProcessEnv,
+): { child: ChildProcessWithoutNullStreams; processRunId: string | null } {
+  const childEnv = filterProviderCredentialEnv(options.bot, redactionEnv);
+  const processRunId = options.eventContext?.runId ?? (canAssignTemporaryOwner(childEnv) ? randomUUID() : null);
+  if (processRunId) childEnv[RUN_MARKER_ENV] = processRunId;
+  if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
+  if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
+  const owned = withOwnerLimit(invocation, processRunId ? { ...options.eventContext, runId: processRunId } : undefined, cwd, childEnv);
+  const child = spawn(owned.command, owned.args, { cwd, shell: false, detached: true, env: childEnv });
+  (child as IdentifiedChild)[CHILD_START_TICKS] = readProcessStartTicks(child.pid);
+  return { child, processRunId };
+}
 
 export function killChildTree(child: ChildProcess, graceMs: number = defaultKillGraceMs(), runId?: string | null): Promise<void> {
   const pid = child.pid;
   const running = child.exitCode === null && child.signalCode === null;
   const streamsClosed = !running && child.stdio.every((stream) => !stream || stream.closed);
+  const identity = child as IdentifiedChild;
+  if (running && identity[CHILD_TERMINATION]) {
+    identity[CHILD_TERMINATION]!.escalateAt = Math.min(identity[CHILD_TERMINATION]!.escalateAt, Date.now() + graceMs);
+    return identity[CHILD_TERMINATION]!.promise;
+  }
   const closed = streamsClosed ? Promise.resolve() : new Promise<void>((resolve) => child.once("close", () => resolve()));
   const afterExit = () => runId ? Promise.race([closed, containRunProcesses(runId)]) : Promise.resolve();
   // A departed leader's PID can have been reused. Contain the Run's
   // attributable descendants without signalling that process group.
   if (!running) return afterExit();
-  let startTicks = (child as IdentifiedChild)[CHILD_START_TICKS] ?? readProcessStartTicks(pid);
+  let startTicks = identity[CHILD_START_TICKS] ?? readProcessStartTicks(pid);
   const signal = (sig: NodeJS.Signals) => {
     if (child.exitCode !== null || child.signalCode !== null) return false;
     // Check the leader instance before signalling; the OS can still race this check.
     const observedTicks = readProcessStartTicks(pid);
     if (pid && !observedTicks) return false;
     if (startTicks && observedTicks && observedTicks !== startTicks) return false;
-    if (pid && !startTicks && !observedTicks) return false;
     startTicks ??= observedTicks;
     if (pid) {
       try { process.kill(-pid, sig); return true; } catch { /* try the known child */ }
@@ -128,18 +152,21 @@ export function killChildTree(child: ChildProcess, graceMs: number = defaultKill
   let termSent = signal("SIGTERM");
   if (!pid) return Promise.resolve();
 
-  return new Promise((resolve) => {
-    const escalateAt = Date.now() + graceMs;
+  const termination: ChildTermination = { promise: Promise.resolve(), escalateAt: Date.now() + graceMs };
+  termination.promise = new Promise((resolve) => {
+    let finished = false;
     const finish = () => { void afterExit().then(resolve); };
     const poll = () => {
+      if (finished) return;
       const now = Date.now();
       const observedTicks = readProcessStartTicks(pid);
       const live = child.exitCode === null && child.signalCode === null
         && (!startTicks || !observedTicks || observedTicks === startTicks);
       if (live) {
-        if (now >= escalateAt) signal("SIGKILL");
+        if (now >= termination.escalateAt) signal("SIGKILL");
         else if (!termSent) termSent = signal("SIGTERM");
       } else {
+        finished = true;
         finish();
         return;
       }
@@ -147,6 +174,8 @@ export function killChildTree(child: ChildProcess, graceMs: number = defaultKill
     };
     poll();
   });
+  identity[CHILD_TERMINATION] = termination;
+  return termination.promise;
 }
 
 export class CliTimeoutError extends Error {
@@ -247,12 +276,8 @@ export function abortCliProcess(chatId: number | string): boolean {
   if (!active) return false;
   active.abortRequested ||= "cancel";
   active.stdioAbort?.abort();
-  let abortedSomething = true;
-  if (active?.child) {
-    killChild(active.child, undefined, active.runId);
-    abortedSomething = true;
-  }
-  return abortedSomething;
+  if (active.child) killChild(active.child, undefined, active.runId);
+  return true;
 }
 
 /** Resolves only once the aborted Run is contained; see containRunProcesses. */
@@ -261,7 +286,6 @@ export async function abortCliProcessAndWait(chatId: number | string, graceMs?: 
   if (!active) return false;
   active.abortRequested ||= "cancel";
   active.stdioAbort?.abort();
-  let abortedSomething = true;
   const closedPromises: Promise<void>[] = [];
 
   if (active?.child) {
@@ -273,7 +297,6 @@ export async function abortCliProcessAndWait(chatId: number | string, graceMs?: 
     });
     closedPromises.push(closed);
     closedPromises.push(killChild(child, graceMs, active.runId));
-    abortedSomething = true;
   }
 
   if (closedPromises.length > 0) {
@@ -281,7 +304,7 @@ export async function abortCliProcessAndWait(chatId: number | string, graceMs?: 
   }
   // The tracked child is not the whole Run: a tool may have left its process group.
   if (active.runId) await containRunProcesses(active.runId);
-  return abortedSomething;
+  return true;
 }
 
 /** A newly owned lane has not started a provider for its first Run yet. */
@@ -445,14 +468,7 @@ export async function runSupervisedProcess(
       bypassWorkspaceLock: options.bypassWorkspaceLock,
     });
     console.log(formatSpawnLog(command, args, cwd, options.chatId, options.stdin, redactionEnv));
-    const childEnv = filterProviderCredentialEnv(options.bot, redactionEnv);
-    const processRunId = options.eventContext?.runId ?? (canAssignTemporaryOwner(childEnv) ? randomUUID() : null);
-    if (processRunId) childEnv[RUN_MARKER_ENV] = processRunId;
-    if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
-    if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
-    const owned = withOwnerLimit(spawnInvocation, processRunId ? { ...options.eventContext, runId: processRunId } : undefined, cwd, childEnv);
-    const child = spawn(owned.command, owned.args, { cwd, shell: false, detached: true, env: childEnv });
-    (child as IdentifiedChild)[CHILD_START_TICKS] = readProcessStartTicks(child.pid);
+    const { child, processRunId } = spawnOwnedChild(spawnInvocation, cwd, options, redactionEnv);
     if (options.stdin) child.stdin?.write(options.stdin);
     child.stdin?.end();
     if (options.chatId != null) registerProcess(options.chatId, child, processRunId);
@@ -670,14 +686,7 @@ export async function runSupervisedStdioSession<T>(
     waitSeconds: resolveWorkspaceLockWaitSeconds(),
   });
   console.log(formatSpawnLog(command, args, cwd, options.chatId, undefined, redactionEnv));
-  const childEnv = filterProviderCredentialEnv(options.bot, redactionEnv);
-  const processRunId = options.eventContext?.runId ?? (canAssignTemporaryOwner(childEnv) ? randomUUID() : null);
-  if (processRunId) childEnv[RUN_MARKER_ENV] = processRunId;
-  if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
-  if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
-  const owned = withOwnerLimit(spawnInvocation, processRunId ? { ...options.eventContext, runId: processRunId } : undefined, cwd, childEnv);
-  const child = spawn(owned.command, owned.args, { cwd, shell: false, detached: true, env: childEnv });
-  (child as IdentifiedChild)[CHILD_START_TICKS] = readProcessStartTicks(child.pid);
+  const { child, processRunId } = spawnOwnedChild(spawnInvocation, cwd, options, redactionEnv);
   if (!child.stdin || !child.stdout || !child.stderr) {
     child.kill();
     throw new Error("ACP child is missing stdio pipes");

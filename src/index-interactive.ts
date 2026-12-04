@@ -263,12 +263,15 @@ if (runIngress) {
 }
 
 let shutdownPromise: Promise<void> | null = null;
+let scheduledRoutineRunner: ScheduledRoutineRunner | null = null;
+let runContinuationRunner: RunContinuationRunner | null = null;
 const shutdownInteractive = (): Promise<void> => {
   if (!shutdownPromise) {
-    shutdownPromise = Promise.all([
-      shutdownCliProcessesAndWait(),
-      Promise.allSettled([ownerNotificationIngress?.stop(), runIngress?.close()]),
-    ]).then(() => undefined);
+    scheduledRoutineRunner?.stop();
+    runContinuationRunner?.stop();
+    shutdownPromise = Promise.allSettled([ownerNotificationIngress?.stop(), runIngress?.close()])
+      .then(() => shutdownCliProcessesAndWait())
+      .then(() => undefined);
   }
   return shutdownPromise;
 };
@@ -373,7 +376,7 @@ await runUnifiedTelegramIngress({
 async function runInteractiveIngress(): Promise<void> {
 const scheduledOwnerKey = deriveConversationOwnerKey(surfaceIdentity, allowedUserIds);
 const scheduledActorId = allowedUserIds.values().next().value;
-const scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new ScheduledRoutineRunner(
+scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new ScheduledRoutineRunner(
   db,
   surfaceIdentity,
   async (routine, intendedAt, occurrenceKey) => {
@@ -443,7 +446,7 @@ const scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new Sched
 ) : null;
 scheduledRoutineRunner?.start();
 
-const runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
+runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
   db,
   surfaceIdentity,
   async (continuation) => {

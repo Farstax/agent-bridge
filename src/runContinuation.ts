@@ -405,6 +405,8 @@ export interface ClaimRunContinuationOptions {
   onCapacityExpired?: (continuation: RunContinuation) => Promise<void> | void;
   /** Test/embedding override; production uses a fresh token for each acquisition. */
   claimToken?: string;
+  /** A stopping owner may return only work that never reached successor admission. */
+  shouldStop?: () => boolean;
 }
 
 function capacitySuccessorFailure(db: BridgeDb, wait: RunContinuation): "failed" | "cancelled" | null {
@@ -1154,6 +1156,26 @@ export function requeueClaimedCapacityWait(
   });
 }
 
+/** Return a shutdown-interrupted ordinary wake only when no successor or
+ * correlated queue receipt proves that admission already took ownership. */
+function requeueClaimedOrdinaryWake(db: BridgeDb, id: string, token: string | undefined, nowMs: number): void {
+  if (!token) return;
+  db.runInTransaction(() => {
+    const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
+    const current = row ? parse(row.value) : null;
+    if (!current || current.capacityWait || current.state !== "claimed" || current.claimToken !== token ||
+        current.successorRunId || db.hasPendingMessageForCorrelationKey(current.surfaceIdentity, key(current.id))) return;
+    if (Date.parse(current.expiresAt) <= nowMs) {
+      settleRunContinuation(db, current.id, "expired", undefined, nowMs, token);
+      return;
+    }
+    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
+      ...current, state: "pending", claimedAt: undefined, claimRunId: undefined,
+      claimToken: undefined, claimExpiresAt: undefined, queuedClaim: undefined,
+    }), key(current.id));
+  });
+}
+
 /** Called only by the live execution owner while the exact lane is fenced.
  * Host refusal proves no successor exists. Provider refusal requires the
  * exact failed successor with no recorded objective disposition. Its next
@@ -1303,6 +1325,11 @@ export async function scanRunContinuations(
       failure = error;
       console.error(`[run-continuation] dispatch failed id=${claimed.id}`, error);
     }
+    if (options?.shouldStop?.()) {
+      if (claimed.capacityWait) requeueClaimedCapacityWait(db, claimed.id, Date.now(), claimed.claimToken);
+      else requeueClaimedOrdinaryWake(db, claimed.id, claimed.claimToken, Date.now());
+      continue;
+    }
     settleDispatchedContinuation(db, claimed, failure, nowMs + Date.now() - dispatchedAt);
   }
 }
@@ -1338,6 +1365,8 @@ function settleDispatchedContinuation(db: BridgeDb, claimed: RunContinuation, fa
 export class RunContinuationRunner {
   private timer: NodeJS.Timeout | null = null;
   private scanning = false;
+  private stopping = false;
+  private inFlight: Promise<void> | null = null;
 
   constructor(
     private readonly db: BridgeDb,
@@ -1349,12 +1378,16 @@ export class RunContinuationRunner {
 
   start(): void {
     if (this.timer) return;
+    this.stopping = false;
     const tick = () => {
-      if (this.scanning) return;
+      if (this.scanning || this.stopping) return;
       this.scanning = true;
-      void scanRunContinuations(this.db, this.surfaceIdentity, this.dispatch, Date.now(), this.options)
+      this.inFlight = scanRunContinuations(this.db, this.surfaceIdentity, this.dispatch, Date.now(), {
+        ...this.options, shouldStop: () => this.stopping || this.options?.shouldStop?.() === true,
+      })
         .catch((error) => console.error("[run-continuation] scan failed", error))
-        .finally(() => { this.scanning = false; });
+        .finally(() => { this.scanning = false; this.inFlight = null; });
+      void this.inFlight;
     };
     tick();
     this.timer = setInterval(tick, this.scanMs);
@@ -1362,9 +1395,14 @@ export class RunContinuationRunner {
   }
 
   stop(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
+    this.stopping = true;
+    if (this.timer) clearInterval(this.timer);
     this.timer = null;
+  }
+
+  async stopAndWait(): Promise<void> {
+    this.stop();
+    await this.inFlight;
   }
 }
 

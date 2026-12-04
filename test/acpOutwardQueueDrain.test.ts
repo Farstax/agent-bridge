@@ -9,7 +9,7 @@ import { openDb } from "../src/db.js";
 import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
 import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
-import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, scanRunContinuations } from "../src/runContinuation.js";
+import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations } from "../src/runContinuation.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
@@ -54,6 +54,7 @@ function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0) {
     }),
   });
   return { root, db, session, executor, ran, hold: (promise: Promise<void>) => { gate = promise; },
+    execute: (onUpdate: (update: any) => Promise<void>) => executor.execute({ session, prompt: "direct gated delivery", signal: new AbortController().signal, onUpdate }),
     cleanup: () => { db.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 const base = (session: ReturnType<typeof fixture>["session"], prompt: string, extra = {}) => ({
@@ -74,6 +75,51 @@ function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: Pendin
 }
 
 describe("outward ACP durable queue ownership", () => {
+  it("does not let a legacy ACP prompt overtake an earlier durable queue row", async () => {
+    const f = fixture();
+    try {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "earlier accepted row", chatId: f.session.sessionId, chatType: "acp",
+      });
+      await expect(f.execute(async () => undefined)).rejects.toMatchObject({ code: -32002 });
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+    } finally { await f.executor.shutdown(); f.cleanup(); }
+  });
+
+  it("drains accepted work while final ACP notification is gated", async () => {
+    const f = fixture();
+    let releaseProvider!: () => void; let releaseNotification!: () => void;
+    const provider = new Promise<void>((resolve) => { releaseProvider = resolve; });
+    const notification = new Promise<void>((resolve) => { releaseNotification = resolve; });
+    f.hold(provider);
+    const direct = f.execute(async (update) => { if (update.sessionUpdate === "agent_message_chunk") await notification; });
+    try {
+      await vi.waitFor(() => expect(f.ran).toContain("direct gated delivery"));
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "queued successor", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:gated-successor",
+      });
+      releaseProvider();
+      await vi.waitFor(() => expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+        .some((turn) => turn.role === "assistant" && turn.text === "ok")).toBe(true));
+      await vi.waitFor(() => expect(f.ran).toContain("queued successor"), { timeout: 1500 });
+    } finally { releaseProvider(); releaseNotification(); await direct; f.cleanup(); }
+  }, 10_000);
+
+  it("keeps durable success when final ACP notification is rejected", async () => {
+    const f = fixture();
+    try {
+      const response = await f.execute(async (update) => {
+        if (update.sessionUpdate === "agent_message_chunk") throw new Error("transport write rejected");
+      });
+      expect(response.stopReason).toBe("end_turn");
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+        .some((turn) => turn.role === "assistant" && turn.text === "ok")).toBe(true);
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE surface_identity = ? AND chat_id = ?")
+        .all(OUTWARD_ACP_SURFACE, f.session.conversationId)).toEqual([{ status: "done" }]);
+    } finally { f.cleanup(); }
+  });
+
   it("does not admit queued input after shutdown starts during attachment loading", async () => {
     const f = fixture();
     let entered!: () => void;
@@ -96,6 +142,41 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
     } finally { resume(); read.mockRestore(); f.cleanup(); }
   });
+
+  it("returns a due wake to pending when shutdown races inbound stdio queueing before admission", async () => {
+    const f = fixture();
+    let entered!: () => void;
+    let release!: () => void;
+    const dispatchEntered = new Promise<void>((resolve) => { entered = resolve; });
+    const dispatchGate = new Promise<void>((resolve) => { release = resolve; });
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    try {
+      f.db.insertRun("shutdown-wake-origin", identity, "codex");
+      persistProviderSession(f.db, identity, "codex", "native-session", "shutdown-wake-origin");
+      const wake = requestRunContinuation(f.db, {
+        originRunId: "shutdown-wake-origin", ...identity, provider: "codex",
+        afterSeconds: 5, reason: "resume accepted work", outwardSessionId: f.session.sessionId,
+      }, Date.now() - 60_000);
+      expect(f.db.updateRunCompleted("shutdown-wake-origin", "accepted objective", "native-session")).toBe(true);
+      const runner = new RunContinuationRunner(f.db, OUTWARD_ACP_SURFACE, async () => {
+        entered(); await dispatchGate; throw new Error("executor closed during shutdown");
+      }, 60_000);
+      runner.start();
+      await dispatchEntered;
+      runner.stop();
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "stdio ingress during shutdown", chatId: f.session.sessionId, chatType: "acp",
+      });
+      release();
+      await runner.stopAndWait();
+
+      const [recovered] = listRunContinuations(f.db, OUTWARD_ACP_SURFACE);
+      expect(recovered).toMatchObject({ id: wake.id, state: "pending" });
+      expect(recovered.claimToken).toBeUndefined();
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(f.ran).toEqual([]);
+    } finally { release(); await f.executor.shutdown(); f.cleanup(); }
+  }, 10_000);
 
   it("keeps an admitted Run fenced until failed settlement writes recover", async () => {
     const f = fixture();

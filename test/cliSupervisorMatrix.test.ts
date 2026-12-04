@@ -2,6 +2,7 @@ import { areAcquisitionProcessesAbsent, containRunProcesses, getRunOwnedProcessS
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { once } from "node:events";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -23,7 +24,7 @@ import {
 } from "../src/cli.js";
 import type { BridgeEvent } from "../src/events/types.js";
 import type { CliOptions } from "../src/types.js";
-import { runSupervisedStdioSession } from "../src/cliSupervisor.js";
+import { killChildTree, runSupervisedStdioSession } from "../src/cliSupervisor.js";
 
 // Issue #135 Phase 2 — CLI supervisor consolidation.
 // Locks in sync/async (runCli/runCliAsync) behavioural parity and the
@@ -37,6 +38,29 @@ describe("supervisor timeout defaults", () => {
   it("disables hard and idle timeouts when callers omit options", () => {
     expect(resolveSupervisorTimeouts({})).toEqual({ timeoutMs: 0, idleTimeoutMs: null });
   });
+});
+
+describe("shared child termination", () => {
+  it("coalesces concurrent callers and honors the shorter escalation deadline", async () => {
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},1000)"], {
+      detached: true, stdio: ["ignore", "pipe", "ignore"],
+    });
+    await once(child.stdout!, "data");
+    try {
+      const first = killChildTree(child, 10_000);
+      const second = killChildTree(child, 50);
+      expect(second).toBe(first);
+      await Promise.race([
+        first,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("shared termination did not escalate")), 2_000)),
+      ]);
+      expect(child.signalCode).toBe("SIGKILL");
+    } finally {
+      if (child.exitCode === null && child.signalCode === null && child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    }
+  }, 5_000);
 });
 
 describe("durable execution liveness", () => {

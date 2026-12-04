@@ -841,8 +841,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         lane = acquire();
       }
       if (lane && (this.hasRunningRun(conversationId) ||
-          // Accepted earlier messages keep their order ahead of a new submission.
-          (optedIn && db.pendingMsgCount(OUTWARD_ACP_SURFACE, conversationId) > 0))) {
+          // Accepted earlier messages keep their order ahead of every new
+          // submission, including legacy clients that still fail fast.
+          db.pendingMsgCount(OUTWARD_ACP_SURFACE, conversationId) > 0)) {
         db.unlock(lane);
         lane = null;
       }
@@ -974,12 +975,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let signalAbort: (() => void) | null = null;
     let stopPoll: NodeJS.Timeout | null = null;
     let activeProvider: RouteableBotKind = provider;
+    let laneReleased = false;
     let capacityOpportunity: CapacityRetryOpportunity | undefined;
     let encounteredAuthRequired = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
     let clearLivePreview: (() => void) | null = null;
-    let settleLiveUpdates: (() => Promise<void>) | null = null;
     const correlationKeys = [...new Set([idempotencyKey, capacityReceiptKey,
       input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}` : undefined].filter((key): key is string => Boolean(key)))];
     const stopped = () => active?.cancelRequested ? active.cancelReason ?? "shutdown"
@@ -1187,7 +1188,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         resetCommentary();
       };
       clearLivePreview = resetAttemptPresentation;
-      settleLiveUpdates = () => updateChain;
       const collect = (event: BridgeEvent): void => {
         if (event.type === "run.started") activeProvider = event.bot;
         if (event.type === "run.completed") completed = event;
@@ -1281,7 +1281,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const terminalBot = (event: { bot: RouteableBotKind } | null): RouteableBotKind | undefined => event?.bot;
       const actualProvider: RouteableBotKind = terminalBot(completed) ?? terminalBot(providerCancelled) ?? activeProvider;
       if (cancelled || !result.text) resetPreview();
-      await updateChain;
       // Stop may win while an ACP transport update is still draining.
       cancelled = cancelled || stopped() !== null;
       if (cancelled) { resetCommentary(); resetPreview(); }
@@ -1328,19 +1327,32 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           console.warn("[acp:outward] could not reclaim cancelled Desk artifacts");
         });
       }
+      if (active) {
+        await db.containLaneRun(lane, runId);
+        active.settled = true;
+        while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
+        if (this.active.get(input.session.conversationId) === active) this.active.delete(input.session.conversationId);
+        if (!queued) {
+          db.unlock(lane);
+          active.finishDone();
+          if (!this.closing) this.scheduleDrain(input.session);
+        } else active.finishDone();
+        active = null;
+        laneReleased = true;
+      }
       if (!cancelled && result.text && !previewEmitted) {
-        await sendUpdate({
+        updateChain = updateChain.then(() => sendUpdate({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: result.text },
-        });
+        }));
       }
+      await updateChain.catch(() => undefined);
       return { stopReason: cancelled ? "cancelled" : normalizeStopReason(result.stopReason) };
     } catch (error) {
       // Provider execution has ended for this attempt. Free the host slot
       // before slow presentation, artifact cleanup or transport errors.
       executionCapacity.release();
       clearLivePreview?.();
-      await settleLiveUpdates?.().catch(() => undefined);
       await discardDeskRunArtifacts(input.session.conversationId, runId).catch(() => {
         console.warn("[acp:outward] could not reclaim failed Desk artifacts");
       });
@@ -1448,33 +1460,26 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       executionCapacity.release();
       // A failed terminal transaction cannot release an admitted Run's lane.
       // Keep its exact owner alive and retry until durable settlement succeeds.
-      if (eventStore) {
-        for (let attempt = 1; db.raw.open; attempt += 1) {
-          try {
-            if (db.getRun(runId)?.status !== "running") break;
-            if (!db.ownsLock(lane)) EventStore.settleFencedRun(db, runId);
-            else {
-              const result = settle({ status: "failed", reason: "Run settlement could not be completed" }, (status, store) => {
-                if (status === "cancelled") store.collect(cancelledEvent(runId, activeProvider, input.session, stopped() === "user" ? "user" : "shutdown"));
-                else store.collect(failedEvent(runId, activeProvider, input.session, new Error("Run settlement could not be completed")));
-              });
-              if (result.kind === "fenced") EventStore.settleFencedRun(db, runId);
-              else if (result.kind !== "terminal") throw new Error("Run settlement remains unresolved");
-            }
-            break;
-          } catch (error) {
-            console.error(`[acp:outward] final Run settlement failed runId=${runId} attempt=${attempt}`, error);
-            if (!db.raw.open) break;
-            await new Promise((resolve) => setTimeout(resolve, Math.min(db.lockHeartbeatMs, 1000)));
-          }
-        }
-      }
+      if (eventStore) await EventStore.settleAcceptedRunToTerminal(
+        db, runId, () => db.ownsLock(lane),
+        () => {
+          const result = settle({ status: "failed", reason: "Run settlement could not be completed" }, (status, store) => {
+            if (status === "cancelled") store.collect(cancelledEvent(runId, activeProvider, input.session, stopped() === "user" ? "user" : "shutdown"));
+            else store.collect(failedEvent(runId, activeProvider, input.session, new Error("Run settlement could not be completed")));
+          });
+          if (result.kind === "fenced") throw new Error("Run settlement lost execution ownership");
+          if (result.kind !== "terminal") throw new Error("Run settlement remains unresolved");
+        },
+        (error) => error instanceof Error && error.message === "Run settlement lost execution ownership",
+        Math.min(db.lockHeartbeatMs, 1000),
+        (attempt, error) => console.error(`[acp:outward] final Run settlement failed runId=${runId} attempt=${attempt}`, error),
+      );
       if (signalAbort) input.signal.removeEventListener("abort", signalAbort);
       if (stopPoll) {
         clearInterval(stopPoll);
         try { clearSetting(db, remoteStopKey(runId)); } catch { /* expiry sweep removes it */ }
       }
-      if (active) {
+      if (active && !laneReleased) {
         // The lane is not free for a replacement until every process of this
         // Run is gone, the abort has ended and its fence is cleared.
         await db.containLaneRun(lane, runId);
@@ -1487,7 +1492,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (queued?.retainedId && !db.ownsPendingClaim(lane, queued.id)) {
         await releaseRetainedOutwardAcpAttachments(input.session.cwd, queued.retainedId).catch(() => undefined);
       }
-      if (!queued) {
+      if (!queued && !laneReleased) {
         try {
           db.unlock(lane);
         } finally {

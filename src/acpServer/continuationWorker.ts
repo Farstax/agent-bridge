@@ -209,6 +209,11 @@ async function main(): Promise<void> {
     runner.stop();
     routineRunner.stop();
     await executor.shutdown();
+    // A continuation scan can be between claiming a due wake and ACP admission
+    // when shutdown fences the executor. Let its shutdown path return an
+    // unadmitted claim to the durable pending state before closing SQLite.
+    await runner.stopAndWait();
+    await routineRunner.stopAndWait();
     await Promise.allSettled(drains);
     db.close();
   };

@@ -241,6 +241,43 @@ export class EventStore {
     if (db.getRun(runId)?.status === "running") new EventStore(db, undefined, runId).finalizeRun(runId, { status: "cancelled", reason: "fenced" });
   }
 
+  /**
+   * Retry the terminal disposition of one already-admitted Run after its
+   * provider attempt has ended. Re-read durable status and lane ownership on
+   * every retry so a failed write can never replay provider execution or
+   * overwrite a terminal result committed by another owner.
+   */
+  static async settleAcceptedRunToTerminal(
+    db: BridgeDb,
+    runId: string,
+    ownsLane: () => boolean,
+    settle: () => void,
+    isFenced: (error: unknown) => boolean,
+    retryDelayMs: number,
+    onRetry: (attempt: number, error: unknown) => void,
+  ): Promise<void> {
+    for (let attempt = 1; db.raw.open; attempt += 1) {
+      try {
+        if (db.getRun(runId)?.status !== "running") return;
+        if (!ownsLane()) {
+          EventStore.settleFencedRun(db, runId);
+          return;
+        }
+        try { settle(); }
+        catch (error) {
+          if (!isFenced(error)) throw error;
+          EventStore.settleFencedRun(db, runId);
+          return;
+        }
+        return;
+      } catch (error) {
+        onRetry(attempt, error);
+        if (!db.raw.open) return;
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      }
+    }
+  }
+
   private static transferToCapacityWait(
     db: BridgeDb, input: AcceptedRunSettlement, capacity: CapacityFailureDisposition, bot: string, ids: readonly number[],
   ): RunContinuation | null {

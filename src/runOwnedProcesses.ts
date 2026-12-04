@@ -161,7 +161,6 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid, known = ne
         continue;
       }
       if (environmentMatch || limitMatch) {
-        known.set(pid, startTicks);
         observed.add(pid);
         owned.push({ pid, startTicks });
       } else if (established && (environment === null || limitMatch === null)) {

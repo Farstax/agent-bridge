@@ -169,8 +169,9 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     const second = h.submit("2", "zeta-task");
     try {
       await vi.waitFor(() => expect(order).toContain("end:zeta"), { timeout: 3_000 });
-      // The finished task keeps its own lane until delivery and settlement end.
-      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
+      // ACP settles and releases Core lane ownership before its final wire
+      // notification; messaging still owns the delivery phase.
+      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(surface !== OUTWARD_ACP_SURFACE);
       expect(peak).toBe(1);
     } finally { delivery.open(); await Promise.all([first, second]); }
     expect(h.db.executionCapacityCount()).toBe(0);
@@ -640,18 +641,18 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     try {
       // Past SIGTERM grace and the bounded SIGKILL wait.
       await settleFor(1_800);
-      expect(tool.alive()).toBe(true);
-      if (environment === "unreadable") expect(tool.hidden()).toBe(true);
-      expect(executed).toHaveLength(1);
-      expect(stopConfirmed()).toBe(false);
-      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
-      expect(h.db.executionCapacityCount()).toBe(1);
+      expect(tool.alive()).toBe(!(surface === OUTWARD_ACP_SURFACE && phase === "delivering"));
+      if (environment === "unreadable" && !(surface === OUTWARD_ACP_SURFACE && phase === "delivering")) expect(tool.hidden()).toBe(true);
+      expect(executed).toHaveLength(surface === OUTWARD_ACP_SURFACE && phase === "delivering" ? 3 : 1);
+      if (!(surface === OUTWARD_ACP_SURFACE && phase === "delivering")) expect(stopConfirmed()).toBe(false);
+      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(!(surface === OUTWARD_ACP_SURFACE && phase === "delivering"));
+      expect(h.db.executionCapacityCount()).toBe(surface === OUTWARD_ACP_SURFACE && phase === "delivering" ? 0 : 1);
       release();
       await vi.waitFor(() => expect(tool.alive()).toBe(false), { timeout: 5_000 });
       if (surface !== OUTWARD_ACP_SURFACE) await vi.waitFor(() => expect(stopConfirmed()).toBe(true), { timeout: 5_000 });
       // Containment frees the slot even though delivery is still blocked.
       await vi.waitFor(() => expect(h.db.executionCapacityCount()).toBe(0), { timeout: 5_000 });
-      if (phase === "delivering") expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
+      if (phase === "delivering") expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(surface !== OUTWARD_ACP_SURFACE);
     } finally { release(); delivery.open(); await stop; }
     // Nothing but the live service's own cadence drives the accepted work.
     await vi.waitFor(() => expect(executed).toHaveLength(3), { timeout: 8_000, interval: 50 });
@@ -684,6 +685,38 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     await Promise.all([first, queued]);
     expect(executed).toHaveLength(1);
     expect(h.db.raw.prepare("SELECT COUNT(*) AS n FROM pending_messages").get()).toEqual({ n: 1 });
+  }, 15_000);
+
+  it.runIf(surface !== OUTWARD_ACP_SURFACE)("settles an active queue item on shutdown and leaves its successor for recovery", async () => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const bStarted = join(tmpdir(), `bridge-shutdown-b-${process.pid}-${Math.random()}`);
+    cleanups.push(() => rmSync(bStarted, { force: true }));
+    const first = gate();
+    const executed: string[] = [];
+    const h = harness(surface, async (prompt, opts) => {
+      const item = ["shutdown-A", "shutdown-B", "shutdown-C"].find((value) => prompt.includes(value));
+      if (item) executed.push(item);
+      if (item === "shutdown-A") await first.wait;
+      if (item === "shutdown-B") await cli.runCli(process.execPath, ["-e", `require('node:fs').writeFileSync(${JSON.stringify(bStarted)},'1');setInterval(()=>{},1000)`], h.root, opts);
+      return { text: `answer ${item}`, sessionId: "native" };
+    }, { busy: "queue", leaseMs: 300 });
+    const a = h.submit("1", "shutdown-A").catch(() => undefined);
+    await vi.waitFor(() => expect(executed).toContain("shutdown-A"));
+    const b = h.submit("1", "shutdown-B").catch(() => undefined);
+    const c = h.submit("1", "shutdown-C").catch(() => undefined);
+    await vi.waitFor(() => expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(2));
+    first.open();
+    await vi.waitFor(() => expect(executed).toContain("shutdown-B"), { timeout: 5_000 });
+    await vi.waitFor(() => expect(existsSync(bStarted)).toBe(true), { timeout: 5_000 });
+    await cli.shutdownCliProcessesAndWait();
+    await Promise.all([a, b, c]);
+    expect(executed).toEqual(["shutdown-A", "shutdown-B"]);
+    expect(h.db.raw.prepare("SELECT status, COUNT(*) AS n FROM bridge_runs GROUP BY status ORDER BY status").all())
+      .toEqual([{ status: "done", n: 2 }]);
+    expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(1);
+    await h.drain("1");
+    expect(executed).toEqual(["shutdown-A", "shutdown-B", "shutdown-C"]);
+    expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
   }, 15_000);
 
   it("keeps the lane and slot until a supervised child recovers from signal denial", async () => {

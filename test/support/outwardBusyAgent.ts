@@ -22,6 +22,7 @@ console.log = (...args: unknown[]) => console.error(...args);
 const [dbPath, workspaceRoot, controlDir] = process.argv.slice(2);
 const db = openDb(dbPath, { serviceId: OUTWARD_ACP_SURFACE, databaseRole: "interactive" });
 db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
+const testExecutionCap = Number(process.env.BRIDGE_TEST_EXECUTION_CAP ?? 0);
 const sessions = new OutwardAcpSessionRepository(db.raw);
 
 let executor!: BridgeOutwardAcpPromptExecutor;
@@ -33,6 +34,7 @@ const noDelivery: MessagingPlatform = {
 const queueCore = new BridgeEngine({
   kind: "codex", surfaceIdentity: OUTWARD_ACP_SURFACE, botConfig: { command: "", modelPreference: [] },
   allowedUserIds: new Set(), executionMode: "safe", pollIntervalMs: 1000,
+  maxConcurrentExecutions: testExecutionCap, executionCapacityDb: testExecutionCap ? db : null,
   hooks: { onQueuedMessage: (message: PendingMessage): Promise<ExecutionOutcome> => executor.executeQueuedMessage(sessions.get(message.chatId as string)!, message),
     onQueueDisposition: (key, disposition) => executor.projectQueueDisposition(key, disposition) },
 }, db, noDelivery);
@@ -41,6 +43,8 @@ executor = new BridgeOutwardAcpPromptExecutor({
   db,
   providerChain: ["codex"] as const,
   lookupSession: (id) => sessions.get(id),
+  maxConcurrentExecutions: testExecutionCap,
+  executionCapacityDb: testExecutionCap ? db : null,
   discardPendingMessages: (session, before, after) => queueCore.discardPendingMessages(session.conversationId, before, after),
   createEngine: () => ({
     executeSurfaceNeutralTurn: async (input) => {
@@ -81,6 +85,13 @@ executor = new BridgeOutwardAcpPromptExecutor({
     recoverPendingQueue: (chatKey) => queueCore.recoverPendingQueue(chatKey),
   }),
 });
+if (testExecutionCap) {
+  const drain = executor.drainQueued.bind(executor);
+  executor.drainQueued = async (session) => {
+    while (existsSync(join(controlDir, "pause-drain"))) await new Promise((resolve) => setTimeout(resolve, 10));
+    return drain(session);
+  };
+}
 
 const commands = new AcpCommands({ db, config: outwardCommandConfig(dbPath, { INTERACTIVE_CLI_CHAIN: "codex" } as NodeJS.ProcessEnv), control: executor });
 const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>);

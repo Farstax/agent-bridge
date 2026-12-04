@@ -1,11 +1,16 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDb } from "../src/db.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
+import { persistProviderSession } from "../src/providers/sessionRuntime.js";
+import { resolveRuntimeForBotName } from "../src/providers/acpRuntime.js";
+import { listRunContinuations, ordinaryWakeBindingAuthorised, requestRunContinuation } from "../src/runContinuation.js";
+import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { readProcessStartTicks } from "../src/runOwnedProcesses.js";
+import { recordFixtureOutcome } from "./support/fakeAcpOutcome.js";
 
 async function until(test: () => boolean, message: string, ms = 14000) {
   const end = Date.now() + ms;
@@ -16,6 +21,106 @@ async function until(test: () => boolean, message: string, ms = 14000) {
 }
 
 describe("resident outward worker", () => {
+  it("records fake provider outcomes through the isolated fixture command", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "resident-outcome-")));
+    const dbPath = join(root, "bridge.sqlite");
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:outcome-fixture" };
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    try {
+      db.insertRun("fixture-outcome-run", identity, "codex", lane);
+      recordFixtureOutcome({
+        AGENT_BRIDGE_CONTEXT_DB: dbPath, AGENT_BRIDGE_RUN_ID: "fixture-outcome-run",
+        AGENT_BRIDGE_SURFACE_IDENTITY: identity.surfaceIdentity, AGENT_BRIDGE_CHAT_KEY: identity.chatKey,
+        AGENT_BRIDGE_PROVIDER: "codex", AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId,
+        AGENT_BRIDGE_LOCK_RUN_ID: lane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId,
+      });
+      expect(db.getRun("fixture-outcome-run")).toMatchObject({ outcome_status: "complete", outcome_detail: "fixture provider completed" });
+    } finally {
+      if (db.ownsLock(lane)) db.unlock(lane);
+      db.close(); rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("settles an admitted due wake and preserves inbound queueing during shutdown", async () => {
+    const repo = realpathSync(process.cwd());
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "resident-wake-shutdown-")));
+    const dbPath = join(root, "bridge.sqlite");
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const sessionId = "wake-workstream";
+    const chatKey = `acp:${sessionId}`;
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    sessions.create({ sessionId, conversationId: chatKey, cwd: root });
+    const identity = { surfaceIdentity: "acp:outward", chatKey };
+    const workerEnv = { ...process.env, CODEX_ACP_COMMAND: process.execPath,
+      CODEX_ACP_ARGS: `${join(repo, "node_modules/tsx/dist/cli.mjs")} ${join(repo, "test/support/fakeAcpAgent.ts")}` };
+    const resolveWorkerRuntime = (provider: string) => resolveRuntimeForBotName(provider, workerEnv);
+    db.insertRun("wake-origin", identity, "codex");
+    persistProviderSession(db, identity, "codex", "native-session", "wake-origin", resolveWorkerRuntime);
+    const wake = requestRunContinuation(db, {
+      originRunId: "wake-origin", ...identity, provider: "codex", afterSeconds: 5,
+      reason: "WAIT_FOR_RELEASE shutdown race fixture", outwardSessionId: sessionId,
+    }, Date.now() - 60_000);
+    expect(db.updateRunCompleted("wake-origin", "accepted fixture objective", "native-session")).toBe(true);
+    expect(Date.parse(wake.dueAt)).toBeLessThan(Date.now());
+    expect(ordinaryWakeBindingAuthorised(db, wake, db.getRun("wake-origin")?.session_id,
+      lookupProviderSession(db, identity, "codex", resolveWorkerRuntime))).toBe(true);
+
+    const home = join(root, "home"); mkdirSync(join(home, ".codex"), { recursive: true });
+    writeFileSync(join(home, ".codex", "auth.json"), "{}");
+    const bin = join(root, "bin"); mkdirSync(bin);
+    const outcomeCommand = join(bin, "agent-bridge-outcome");
+    const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    writeFileSync(outcomeCommand, `#!/bin/sh\nexec ${shellQuote(process.execPath)} --import ${shellQuote(join(repo, "node_modules/tsx/dist/loader.mjs"))} ${shellQuote(join(repo, "test/support/fakeAcpOutcome.ts"))} "$@"\n`);
+    chmodSync(outcomeCommand, 0o755);
+    const started = join(root, "provider-started");
+    const release = join(root, "provider-release");
+    const executionLog = join(root, "execution.log");
+    const store = join(root, "acp-store.json");
+    writeFileSync(store, JSON.stringify([["native-session", { history: [] }]]));
+    const worker = spawn(process.execPath, ["--import", join(repo, "node_modules/tsx/dist/loader.mjs"),
+      "--import", join(repo, "test/support/denyDetachedSignal.mjs"), join(repo, "src/acpServer/continuationWorker.ts")], {
+      cwd: root,
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("AGENT_BRIDGE_"))),
+        HOME: home, DB_PATH: dbPath, NODE_ENV: "test", AGENT_BRIDGE_INSTALLATION_ID: "", AGENT_BRIDGE_OUTCOME_COMMAND: outcomeCommand,
+        BRIDGE_PROJECT_DIR: root, BRIDGE_PROVIDER_LOCK: "codex", INTERACTIVE_CLI_CHAIN: "codex",
+        CODEX_ACP_COMMAND: process.execPath,
+        CODEX_ACP_ARGS: `${join(repo, "node_modules/tsx/dist/cli.mjs")} ${join(repo, "test/support/fakeAcpAgent.ts")}`,
+        AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS: "1", AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH: dbPath,
+        FAKE_ACP_REPORT_OUTCOME: "1", FAKE_ACP_STARTED_FILE: started, FAKE_ACP_RELEASE_FILE: release,
+        FAKE_ACP_EXECUTION_LOG: executionLog, FAKE_ACP_STORE: store }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    worker.stdout.on("data", (data) => { output += String(data); });
+    worker.stderr.on("data", (data) => { output += String(data); });
+    try {
+      await until(() => existsSync(started), `due wake did not reach the real provider child: ${output}`);
+      worker.kill("SIGTERM");
+      db.enqueueMsg("acp:outward", chatKey, { prompt: "inbound while worker shuts down", chatId: sessionId, chatType: "acp" });
+      await until(() => worker.exitCode !== null || worker.signalCode !== null, `worker did not finish shutdown: ${output}`, 10_000);
+      expect(worker.exitCode).toBe(0);
+      const [settledWake] = listRunContinuations(db, "acp:outward");
+      expect(settledWake).toMatchObject({ id: wake.id, state: "cancelled" });
+      expect(settledWake.successorRunId).toBeTruthy();
+      expect(db.getRun(settledWake.successorRunId!)).toMatchObject({ status: "cancelled" });
+      expect(db.pendingMsgCount("acp:outward", chatKey)).toBe(1);
+      expect(readFileSync(executionLog, "utf8").trim().split("\n").filter((line) =>
+        (JSON.parse(line) as string).includes("WAIT_FOR_RELEASE shutdown race fixture"))).toHaveLength(1);
+      expect(output).not.toContain("fatal");
+    } catch (error) {
+      throw new Error(`${String(error)} output=${output} continuations=${JSON.stringify(listRunContinuations(db, "acp:outward"))} pending=${JSON.stringify(db.raw.prepare("SELECT * FROM pending_messages").all())} runs=${JSON.stringify(db.listRunningRuns("acp:outward"))} exit=${worker.exitCode} signal=${worker.signalCode}`);
+    } finally {
+      writeFileSync(release, "release");
+      if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGTERM");
+      if (worker.exitCode === null && worker.signalCode === null) await Promise.race([
+        new Promise<void>((resolve) => worker.once("exit", () => resolve())),
+        new Promise<void>((resolve) => setTimeout(resolve, 12_000)),
+      ]);
+      if (worker.exitCode === null && worker.signalCode === null) worker.kill("SIGKILL");
+      db.close(); rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("discovers independent work while a lane is busy", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "resident-progress-")));
     const dbPath = join(root, "bridge.sqlite");

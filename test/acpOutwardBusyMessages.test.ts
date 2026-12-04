@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openDb } from "../src/db.js";
 import { cleanupStaleOutwardAcpAttachments } from "../src/acpServer/attachments.js";
+import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
 // Issue #1130 slice 1: outward ACP shares Bridge's durable admission, queue,
@@ -17,8 +18,8 @@ let control: string;
 let dbPath: string;
 const clients: StdioRpc[] = [];
 
-function agent(): StdioRpc {
-  const client = new StdioRpc(dbPath, root, control);
+function agent(extraEnv: NodeJS.ProcessEnv = {}): StdioRpc {
+  const client = new StdioRpc(dbPath, root, control, extraEnv);
   clients.push(client);
   return client;
 }
@@ -63,6 +64,52 @@ describe("outward ACP busy-message admission over real stdio", () => {
     release("one");
     expect((await first).result.stopReason).toBe("end_turn");
     expect(executions().map((e) => e.prompt)).toEqual(["hold:one"]);
+  }, 60000);
+
+  it("keeps a legacy stdio prompt behind an earlier durable accepted row", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    const store = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const record = new OutwardAcpSessionRepository(store.raw).get(sid);
+      expect(record).not.toBeNull();
+      store.enqueueMsg("acp:outward", record!.conversationId, {
+        prompt: "earlier accepted capacity-resume row", chatId: sid, chatType: "acp",
+        scheduledOccurrenceKey: "acp-queue:earlier-capacity-resume",
+      });
+    } finally { store.close(); }
+
+    const b = agent(); await b.initialize();
+    const legacy = await prompt(b, sid, "later legacy prompt");
+    expect(legacy.error.code).toBe(-32002);
+    expect(executions().map((entry) => entry.prompt)).not.toContain("later legacy prompt");
+  }, 60000);
+
+  it("keeps a legacy prompt behind the accepted FIFO row after shared capacity release and before draining", async () => {
+    const capEnv = { BRIDGE_TEST_EXECUTION_CAP: "1" };
+    const a = agent(capEnv); await a.initialize();
+    const sid = await session(a);
+    const first = prompt(a, sid, "hold:capacity-fifo");
+    await waitFor(() => executions().length === 1);
+
+    const b = agent(capEnv); await b.initialize();
+    const accepted = await prompt(b, sid, "earlier-capacity-fifo-row", OPT_IN);
+    expect(accepted.result._meta["agent-bridge"]).toMatchObject({ outcome: "queued", position: 1 });
+    writeFileSync(join(control, "pause-drain"), "1");
+    release("capacity-fifo");
+    expect((await first).result.stopReason).toBe("end_turn");
+    await waitFor(async () => {
+      const current = await status(b, sid);
+      return current.state === "idle" && current.queued === 1;
+    });
+
+    const legacy = await prompt(b, sid, "later-legacy-capacity-fifo");
+    expect(legacy.error.code).toBe(-32002);
+    expect(executions().map((entry) => entry.prompt)).toEqual(["hold:capacity-fifo"]);
+
+    rmSync(join(control, "pause-drain"), { force: true });
+    await waitFor(() => executions().length === 2);
+    expect(executions().map((entry) => entry.prompt)).toEqual(["hold:capacity-fifo", "earlier-capacity-fifo-row"]);
   }, 60000);
 
   it("requires a stable request ID when a client opts into busy-message admission", async () => {
