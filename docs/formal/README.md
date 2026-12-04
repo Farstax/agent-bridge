@@ -300,7 +300,7 @@ and capacity-release writes are outside the model.
 ## Review 6178697940 correction evidence
 
 QueueStop no longer ends the provider with the Run. `Finish` writes the terminal
-row only; `EndProcesses` is the separate proof that no process of the Run is left.
+row only; `EndProcesses` is the model’s separate abstraction of resolved process ownership; it does not prove absence of unobservable processes.
 `Claim`, `Unlock`, `Contain` and `Recover` all require it. The new invariant
 `LaneCoversProcesses` states that a lane is never free beside a live process.
 

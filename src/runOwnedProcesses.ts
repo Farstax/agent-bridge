@@ -75,7 +75,7 @@ const PRLIMIT = "/usr/bin/prlimit";
  * Give a provider child the second form of its identity. A process can hide its
  * environment from its own user (PR_SET_DUMPABLE=0: ssh-agent, hardened CLIs),
  * but not its resource limits. The kernel ignores RLIMIT_LOCKS since Linux 2.4,
- * and every descendant inherits it, so its soft value can name the Run (low 32
+ * and descendants initially inherit it, so its soft value can name the Run (low 32
  * bits) and the lane acquisition (high 31 bits) without any other effect.
  * prlimit execs in place: PID, signals and stdio stay those of the command.
  */
