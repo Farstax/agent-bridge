@@ -40,6 +40,8 @@ vi.mock("node:fs", async (original) => {
 });
 import { getRunOwnedProcessState, areRunProcessesAbsent, areAcquisitionProcessesAbsent, withOwnerLimit, containRunProcesses } from "../src/runOwnedProcesses.js";
 import { runSupervisedProcess, runSupervisedStdioSession, beginExecutionLifecycle, completeExecutionLifecycle } from "../src/cliSupervisor.js";
+import { BridgeEngine } from "../src/engine.js";
+import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import { openDb } from "../src/db.js";
 import { acquireRunExecutionCapacity } from "../src/executionCapacity.js";
 
@@ -77,6 +79,26 @@ describe("incomplete process observation", () => {
       completeExecutionLifecycle(lane, token);
     } finally {
       if (hardened.exitCode === null && hardened.signalCode === null) hardened.kill("SIGKILL");
+      db.close();
+    }
+  }, 8000);
+
+  it("allows a fresh /btw first launch during process-table outage", async () => {
+    const db = openDb(":memory:");
+    const engine = new BridgeEngine({ surfaceIdentity: "test:btw", kind: "codex", botConfig: { command: "codex", modelPreference: [] }, allowedUserIds: new Set(["42"]), executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd() }, db, { capabilities: TELEGRAM_SURFACE_CAPABILITIES } as any, {
+      runProviderInvocation: async (_provider: unknown, _invocation: unknown, cwd: string, options: any) => {
+        const result = await runSupervisedProcess(process.execPath, ["-e", "process.stdout.write('side-ready')"], cwd, options);
+        return { text: result.stdout, sessionId: null, stopReason: "end_turn" };
+      },
+    } as any);
+    fault.tableUnavailable = true;
+    const execution = engine.executeSurfaceNeutralBtw("inspect", "chat1");
+    try {
+      const result = await Promise.race([execution, new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))]);
+      expect(result).toBe("side-ready");
+    } finally {
+      fault.tableUnavailable = false;
+      await execution;
       db.close();
     }
   }, 8000);

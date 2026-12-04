@@ -772,35 +772,39 @@ export class BridgeEngine {
       toolMode: "default",
     });
     const sideExecutionId = randomUUID();
-
-    const invoked = await this._withExecutionCapacity(sideExecutionId, sideExecutionId, () => abortCliProcess(sideExecutionId), () => this._runNativeOrAcp(
-        executionKind,
-        invocation,
-        cwd,
-        {
-          ...buildExecutionOptions(executionKind),
-          chatId: sideExecutionId,
-          stdin: invocation.stdin,
-          bypassWorkspaceLock: true,
-          // Marks the side execution's processes, so that its slot can prove containment.
-          eventContext: { runId: sideExecutionId, bot: executionKind, chatId: sideExecutionId, chatKey },
-        },
-        {
-          prompt: btwPrompt,
-          sessionId: null,
-          model,
-          executionMode: "safe",
-          soulContext: this.opts.soulContext ?? null,
-          attachments: [],
-          outputDir: null,
-          effort: resolveEffort(executionKind, this.db),
-          toolMode: "default",
-          readOnlySideQuestion: true,
-        },
-        { conversationId: `${chatKey}:btw`, runId: sideExecutionId },
-    ));
-    const result = invoked.parsed ?? parseCliResult({ bot: executionKind, stdout: invoked.stdout });
-    return result.text;
+    const lifecycleToken = beginExecutionLifecycle(sideExecutionId, null);
+    try {
+      const invoked = await this._withExecutionCapacity(sideExecutionId, sideExecutionId, () => abortCliProcess(sideExecutionId), () => this._runNativeOrAcp(
+          executionKind,
+          invocation,
+          cwd,
+          {
+            ...buildExecutionOptions(executionKind),
+            chatId: sideExecutionId,
+            stdin: invocation.stdin,
+            bypassWorkspaceLock: true,
+            // Marks the side execution's processes, so that its slot can prove containment.
+            eventContext: { runId: sideExecutionId, bot: executionKind, chatId: sideExecutionId, chatKey },
+          },
+          {
+            prompt: btwPrompt,
+            sessionId: null,
+            model,
+            executionMode: "safe",
+            soulContext: this.opts.soulContext ?? null,
+            attachments: [],
+            outputDir: null,
+            effort: resolveEffort(executionKind, this.db),
+            toolMode: "default",
+            readOnlySideQuestion: true,
+          },
+          { conversationId: `${chatKey}:btw`, runId: sideExecutionId },
+      ));
+      const result = invoked.parsed ?? parseCliResult({ bot: executionKind, stdout: invoked.stdout });
+      return result.text;
+    } finally {
+      completeExecutionLifecycle(sideExecutionId, lifecycleToken);
+    }
   }
 
   private async _executeAndSend(input: {

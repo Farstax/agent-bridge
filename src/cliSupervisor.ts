@@ -181,7 +181,7 @@ function registerProcess(chatId: number | string, child: ChildProcess, runId: st
   }
 }
 
-export function beginExecutionLifecycle(chatId: number | string, handle: ExecutionLaneHandle): string {
+export function beginExecutionLifecycle(chatId: number | string, handle: ExecutionLaneHandle | null): string {
   const token = randomUUID();
   let finishLifecycle!: () => void;
   const lifecycleDone = new Promise<void>((resolve) => { finishLifecycle = resolve; });
