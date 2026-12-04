@@ -23,7 +23,7 @@ Use this skill whenever a user chatting over Telegram asks to connect, sign in, 
 
 ## Running the login
 
-Bridge ends what a Run started when the Run ends. A login that waits for the user must therefore leave the Run: a new session (`setsid`), its own time limit and cleanup, and no inherited output (otherwise the starting command waits for the login), no Run identity (`prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID`). The recipes below do all of this. All parts are needed; a plain `&` job ends with the Run. Use it for logins only, never for ordinary task work or applications.
+Bridge ends what a Run started when the Run ends. A login that waits for the user must therefore leave the Run: a new session (`setsid`), its own time limit and cleanup, and no inherited output (otherwise the starting command waits for the login), no Run identity (`prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID`). The recipes wait for the detached wrapper to confirm it has cleared the Run identity before the starting command returns. All parts are needed; a plain `&` job ends with the Run. Use it for logins only, never for ordinary task work or applications.
 
 Each CLI behaves differently. Do not send the same instructions for all four.
 
@@ -57,6 +57,7 @@ if test -s "$AUTH_PID" && test -s "$AUTH_SESSION_PID"; then
     exit 1
   fi
 fi
+rm -f -- "$AUTH_PID" "$AUTH_SESSION_PID"
 chmod 700 "$RUNTIME_DIR"
 test ! -e "$AUTH_PIPE" || test -p "$AUTH_PIPE" || { echo "Auth pipe path is occupied" >&2; exit 1; }
 if ! test -p "$AUTH_PIPE"; then mkfifo -m 600 "$AUTH_PIPE"; fi
@@ -74,6 +75,11 @@ CLAUDE_CREDENTIAL_LOCK="$HOME/.agent-bridge/locks/claude-credentials.lock"
   case "$result" in 124|137) rm -f -- "$log_file" "$pipe" "$pid_file" "$session_pid_file" ;; esac
   exit "$result"
 ' claude-auth "$AUTH_PIPE" "$FLOCK_BIN" "$TIMEOUT_BIN" "$CLAUDE_CREDENTIAL_LOCK" "$CLAUDE_BIN" "$AUTH_LOG" "$AUTH_PID" "$AUTH_SESSION_PID" </dev/null >/dev/null 2>&1
+for ((attempt=0; attempt<100; attempt++)); do
+  test -s "$AUTH_SESSION_PID" && break
+  sleep 0.05
+done
+test -s "$AUTH_SESSION_PID" || { echo "Claude login did not detach" >&2; exit 1; }
 ```
 
 The login command runs under the exclusive credential lock. `timeout` terminates the attempt after 15 minutes, including time spent waiting for the lock, and the detached wrapper removes its log, pipe, and PID files on timeout. Poll the log briefly for the URL line. Before sharing the URL, use a separate shell invocation to confirm both recorded PIDs are alive, `claude-auth.pid` still runs the resolved `claude auth login` command, and the log contains the URL. With `setsid -f`, the session PID is also its session and process-group ID. If `setsid` or `timeout` is unavailable, do not fall back to a plain `&` job; use a supported persistent process manager or stop and explain the limitation.
@@ -98,6 +104,7 @@ if test -s "$AUTH_PID" && ps -p "$(cat "$AUTH_PID")" -o args= 2>/dev/null | grep
   echo "A $LOGIN_NAME login is already running; do not start another one" >&2
   exit 1
 fi
+rm -f -- "$AUTH_PID"
 setsid -f prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
   log_file="$1"; pid_file="$2"; shift 2
   printf "%s\n" "$$" > "$pid_file"
@@ -106,6 +113,11 @@ setsid -f prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_
   case "$result" in 0|124|137) rm -f -- "$log_file" "$pid_file" ;; esac
   exit "$result"
 ' device-login "$AUTH_LOG" "$AUTH_PID" "$LOGIN_BIN" login --device-auth </dev/null >/dev/null 2>&1
+for ((attempt=0; attempt<100; attempt++)); do
+  test -s "$AUTH_PID" && break
+  sleep 0.05
+done
+test -s "$AUTH_PID" || { echo "$LOGIN_NAME login did not detach" >&2; exit 1; }
 ```
 
 Poll the log briefly for the URL and code. The login ends by itself after 15 minutes. It removes its log and PID file on success and on expiry; after any other failure, read the log and then remove both files. To cancel an attempt, run `pkill -TERM -s "$(cat "$AUTH_PID")"` and remove both files. `setsid`, `prlimit` and `timeout` are part of the supported Linux host; if one is missing, stop and explain the limitation instead of using a plain `&` job.

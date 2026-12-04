@@ -55,7 +55,7 @@ export const ACQUISITION_MARKER_ENV = "AGENT_BRIDGE_ACQUISITION_ID";
 const PROCESS_POLL_MS = 25;
 const FINAL_KILL_POLL_MS = 1_000;
 const CONTAINMENT_RETRY_MS = 1_000;
-const MAX_PROCESS_SCANS = 8;
+const MAX_PROCESS_SCANS = 24;
 
 export type RunOwnedProcessState = "live" | "absent" | "ambiguous";
 interface OwnedProcess { pid: number; startTicks: string }
@@ -107,18 +107,12 @@ function sameUser(pid: string): boolean | null {
 /** Whether a process belongs to one of the owners by its inherited limit;
  * null when that cannot be read. Another user's process is out of scope. */
 function ownsByLimit(pid: string, owners: Owners, hashes: readonly bigint[]): boolean | null {
-  let limit: string | undefined;
-  try { limit = readFileSync(`/proc/${pid}/limits`, "utf8").match(/^Max file locks\s+(\S+)/m)?.[1]; }
-  catch (error) {
-    if (sameUser(pid) === false) return false;
-    throw error;
-  }
+  const limit = readFileSync(`/proc/${pid}/limits`, "utf8").match(/^Max file locks\s+(\S+)/m)?.[1];
   if (limit === "unlimited") return false;
-  if (!limit || !/^\d+$/.test(limit)) return sameUser(pid) === false ? false : null;
+  if (!limit || !/^\d+$/.test(limit)) return null;
   const value = BigInt(limit);
-  const matched = hashes.some((hash) => owners.marker === RUN_MARKER_ENV
+  return hashes.some((hash) => owners.marker === RUN_MARKER_ENV
     ? (value & 0xffffffffn) === hash : value >> 32n === hash >> 1n);
-  return matched ? sameUser(pid) : false;
 }
 
 interface Owners { marker: string; ids: readonly string[] }
@@ -140,11 +134,15 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid): OwnedProc
       const startTicks = readProcessStartTicks(pid);
       if (!startTicks) { vanished = true; continue; }
       try {
+        const user = sameUser(entry);
+        if (user === null) return null;
         let environment: string | null = null;
-        try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
-        catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
-        const ours = environment !== null && environment.split("\0").some((item) => markers.has(item))
-          ? sameUser(entry) : ownsByLimit(entry, owners, hashes);
+        if (user) {
+          try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
+          catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+        }
+        const ours = user && ((environment !== null && environment.split("\0").some((item) => markers.has(item)))
+          || ownsByLimit(entry, owners, hashes));
         if (ours === null) return null;
         // An identity read from a recycled PID cannot prove either ownership
         // or non-ownership of the process in the original snapshot.

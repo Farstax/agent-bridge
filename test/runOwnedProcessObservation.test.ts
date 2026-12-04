@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 
-const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, badLimitPid: 0, foreignPid: 0, reads: 0, vanished: false, remaining: 0 }));
+const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, badLimitPid: 0, foreignPid: 0, foreignReads: 0, reads: 0, vanished: false, remaining: 0 }));
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
@@ -15,6 +15,7 @@ vi.mock("node:fs", async (original) => {
       return result;
     },
     readFileSync: (path: Parameters<typeof fs.readFileSync>[0], ...args: any[]) => {
+      if (fault.foreignPid && (path === `/proc/${fault.foreignPid}/environ` || path === `/proc/${fault.foreignPid}/limits`)) fault.foreignReads += 1;
       if ((fault.statPid && path === `/proc/${fault.statPid}/stat`) || (fault.vanished && path === "/proc/2147483647/environ")) {
         throw Object.assign(new Error("injected observation loss"), { code: "ENOENT" });
       }
@@ -60,7 +61,7 @@ describe("incomplete process observation", () => {
 
   it("recovers in the same bounded check after several transient disappearances", () => {
     try {
-      fault.remaining = 3;
+      fault.remaining = 8;
       expect(getRunOwnedProcessState(`retry-scan-${process.pid}`)).toBe("absent");
       expect(fault.remaining).toBe(0);
     } finally { fault.remaining = 0; }
@@ -121,8 +122,9 @@ describe("incomplete process observation", () => {
     });
     try {
       await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
-      fault.foreignPid = child.pid!;
+      fault.foreignPid = child.pid!; fault.foreignReads = 0;
       expect(getRunOwnedProcessState(runId)).toBe("absent");
+      expect(fault.foreignReads).toBe(0);
       expect(child.exitCode).toBeNull();
     } finally { fault.foreignPid = 0; child.kill("SIGKILL"); await new Promise<void>((resolve) => child.once("exit", () => resolve())); }
   });

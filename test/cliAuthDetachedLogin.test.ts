@@ -16,7 +16,7 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 const alive = (pid: number) => { try { return !readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; } };
 
-function fixture(provider: "claude" | "codex" | "grok", seconds: number) {
+function fixture(provider: "claude" | "codex" | "grok", seconds: number, delayDetach = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "detached-login-")));
   const bin = join(root, "bin"); const home = join(root, "home"); const login = join(root, "login.pid");
   mkdirSync(bin); mkdirSync(home);
@@ -31,9 +31,17 @@ print('https://login.invalid/device '+' '.join(sys.argv[1:]),flush=True)
 while not os.path.exists(${JSON.stringify(join(root, "approved"))}): time.sleep(0.02)
 `);
   chmodSync(join(bin, provider), 0o755);
+  if (delayDetach) {
+    writeFileSync(join(bin, "prlimit"), "#!/bin/sh\n/bin/sleep 0.5\nexec /usr/bin/prlimit \"$@\"\n", { mode: 0o755 });
+  }
   const script = recipe(provider === "claude" ? "Claude" : "Detached device login").replace("LOGIN_NAME=grok", `LOGIN_NAME=${provider}`);
   expect(script).toContain(" 900 ");
   const runtime = join(home, ".agent-bridge/runtime", `${provider}-auth`);
+  if (delayDetach) {
+    mkdirSync(runtime, { recursive: true });
+    writeFileSync(join(runtime, `${provider}-auth.pid`), "2147483647\n");
+    if (provider === "claude") writeFileSync(join(runtime, "claude-auth.session.pid"), "2147483647\n");
+  }
   return {
     files: () => ["log", "pid", "pipe", "session.pid"].map((name) => join(runtime, `${provider}-auth.${name}`)).filter(existsSync),
     loginPid: () => Number(readFileSync(login, "utf8")), started: () => existsSync(login),
@@ -80,3 +88,14 @@ describe.each(["claude", "codex", "grok"] as const)("detached %s login", (provid
     await vi.waitFor(() => expect(login.files()).toEqual([]), { timeout: 3_000 });
   }, 20_000);
 });
+
+it.each(["claude", "codex", "grok"] as const)("waits for %s login to leave Run ownership before the starting Run ends", async (provider) => {
+  const login = fixture(provider, 60, true); const runId = `detach-race-${provider}-${Date.now()}`;
+  await login.run(runId);
+  await containRunProcesses(runId);
+  await vi.waitFor(() => expect(login.started()).toBe(true), { timeout: 5000 });
+  const pid = login.loginPid();
+  expect(alive(pid)).toBe(true);
+  login.approve();
+  await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 5000 });
+}, 15000);
