@@ -78,7 +78,7 @@ correct and free of unnecessary transient state introduced by that operation.
 
 ## Temporary and persistent processes
 
-Bridge ends every process that a Run started when the Run ends, after a normal
+Bridge ends positively attributed Run-owned processes when the Run ends, after a normal
 answer as well as after Stop. This includes processes detached with `setsid`,
 `nohup` or `&`. Provider-native background work is complete only if the provider
 waits for it before it ends its turn; a task it leaves running ends with the Run.
@@ -103,12 +103,13 @@ A process that must keep running needs an owner other than the Run:
 
 This is a lifecycle rule, not a sandbox. Bridge recognises a Run's processes by
 either the marker in their environment or the inherited resource limit. Clearing
-the environment alone does not remove Run ownership. A process of another user
-(for example through `sudo`) and a process that deliberately removes both forms
-of Run identity are outside it.
-If `/proc` cannot establish a potentially matching process's identity or user,
-Bridge keeps the affected lane and capacity claim until a later scan succeeds.
-Persistent process-table restrictions can therefore require operator repair.
+the environment alone does not remove Run ownership. A previously unobserved process with an unreadable environment and no matching
+resource limit cannot be reliably attributed. It can survive Run cleanup; this
+is not proof of independent ownership or an intentional opt-out. Processes of
+another user and deliberate identity removal are also outside this proof.
+When established ownership becomes uncertain, the affected fence must remain
+until the process instance is resolved. An unavailable process table can
+require operator repair.
 
 ## Bounded helpers do not reduce authority
 

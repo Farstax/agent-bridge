@@ -264,6 +264,15 @@ export async function abortCliProcessAndWait(chatId: number | string): Promise<b
   return abortedSomething;
 }
 
+/** A newly owned lane has not started a provider for its first Run yet. */
+function firstLifecycleAttempt(options: CliOptions): boolean {
+  if (options.chatId == null || !options.eventContext?.runId) return false;
+  const active = activeExecutions.get(options.chatId);
+  if (!active?.lifecycleToken || active.child || active.runId !== null) return false;
+  active.runId = options.eventContext.runId;
+  return true;
+}
+
 export function isAbortRequested(chatId: string | number): boolean {
   const active = activeExecutions.get(chatId);
   return active?.abortRequested ?? false;
@@ -408,7 +417,7 @@ export async function runSupervisedProcess(
   };
 
   // A further attempt of a Run never starts beside what the last one left running.
-  if (options.eventContext?.runId) await containRunProcesses(options.eventContext.runId);
+  if (options.eventContext?.runId && !firstLifecycleAttempt(options)) await containRunProcesses(options.eventContext.runId);
   return new Promise((resolve, reject) => {
     if (options.chatId != null && activeExecutions.get(options.chatId)?.abortRequested) {
       reject(new Error(`Execution already aborted for chatId=${String(options.chatId)}`));
@@ -617,7 +626,7 @@ export async function runSupervisedStdioSession<T>(
   const stderrRedactor = createStreamingSecretRedactor(getProviderApiKeySecretValues(redactionEnv));
   const stdioAbort = new AbortController();
   // A further attempt of a Run never starts beside what the last one left running.
-  if (options.eventContext?.runId) await containRunProcesses(options.eventContext.runId);
+  if (options.eventContext?.runId && !firstLifecycleAttempt(options)) await containRunProcesses(options.eventContext.runId);
   if (options.chatId != null && activeExecutions.get(options.chatId)?.abortRequested) {
     throw new Error(`Execution already aborted for chatId=${String(options.chatId)}`);
   }

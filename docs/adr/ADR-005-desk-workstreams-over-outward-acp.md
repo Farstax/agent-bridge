@@ -141,8 +141,10 @@ acknowledgement settles `uncertain` without a retry. Messages are steered one at
 a time in arrival order. An acknowledgement still missing when the provider turn
 ends is lost; it cannot reach the next Run. Stop and `interrupt` start
 containment at once, without waiting for a steering answer. Every Run
-keeps the Workstream until no process that carries its marker is left, including
-detached tools. Stop answers `pending` until then, and the stored message starts
+keeps the Workstream until its positively attributed processes are contained,
+including detached tools. A previously unobserved process whose environment is
+unreadable and whose resource limit does not match cannot reliably be attributed;
+this limitation is not proof of independent ownership. Stop answers `pending` until then, and the stored message starts
 by itself afterwards.
 
 **Ownership and recovery.** Any ACP process, or the supervised workspace

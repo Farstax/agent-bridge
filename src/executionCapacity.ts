@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { openProductionDb, type BridgeDb, type OpenDbOptions } from "./db.js";
 import type { ExecutionCapacityConfig } from "./config.js";
-import { containRunProcesses, getRunOwnedProcessState } from "./runOwnedProcesses.js";
+import { containRunProcesses } from "./runOwnedProcesses.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 
 /**
@@ -52,10 +52,10 @@ export function acquireRunExecutionCapacity(
   };
   const release = (): void => {
     if (state === "containing" || state === "released") return;
-    // The slot counts live provider work, so a finished turn alone does not free it.
-    if (state === "held" && getRunOwnedProcessState(executionId) !== "absent") {
+    // Keep the same observation evidence through containment and claim release.
+    if (state === "held") {
       state = "containing";
-      void containRunProcesses(executionId).then(remove);
+      void containRunProcesses(executionId, remove);
     } else remove();
   };
   const timer = setInterval(() => {

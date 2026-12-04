@@ -1,26 +1,33 @@
 ----------------------------- MODULE ProcessProof -----------------------------
 EXTENDS TLC
-\* One Run-owned process after the provider turn has ended. A process may clear
-\* its environment, but keeps the inherited limit until it exits. Observation
-\* loss is not evidence of absence. Deliberately dropping both markers is out
-\* of scope, as are PID reuse between the last check and signal and other users.
-VARIABLES alive, environment, limit, proof, fenced
-vars == <<alive, environment, limit, proof, fenced>>
-Init == /\ alive = TRUE /\ environment = TRUE /\ limit = TRUE
-        /\ proof = FALSE /\ fenced = TRUE
+\* A single process and an unrelated process-table entry. An unobserved process
+\* whose environment cannot be read and whose limit no longer matches cannot be
+\* attributed. Once observed, uncertainty retains the fence until exit.
+VARIABLES alive, environment, readable, limit, known, proof, fenced, churn
+vars == <<alive, environment, readable, limit, known, proof, fenced, churn>>
+Init == /\ alive = TRUE /\ environment = TRUE /\ readable = TRUE
+        /\ limit = TRUE /\ known = FALSE /\ proof = FALSE
+        /\ fenced = TRUE /\ churn = FALSE
 CleanEnvironment == /\ alive /\ environment /\ environment' = FALSE
-                    /\ UNCHANGED <<alive, limit, proof, fenced>>
-Exit == /\ alive /\ alive' = FALSE /\ proof' = FALSE
-        /\ UNCHANGED <<environment, limit, fenced>>
+                    /\ UNCHANGED <<alive, readable, limit, known, proof, fenced, churn>>
+HideEnvironment == /\ alive /\ readable /\ readable' = FALSE
+                   /\ UNCHANGED <<alive, environment, limit, known, proof, fenced, churn>>
+ResetLimit == /\ alive /\ limit /\ limit' = FALSE
+              /\ UNCHANGED <<alive, environment, readable, known, proof, fenced, churn>>
+Exit == /\ alive /\ alive' = FALSE
+        /\ UNCHANGED <<environment, readable, limit, known, proof, fenced, churn>>
 Observe == /\ fenced /\ ~proof
-           /\ proof' = ~(alive /\ (environment \/ limit))
-           /\ UNCHANGED <<alive, environment, limit, fenced>>
-LoseObservation == /\ fenced /\ ~proof
-                   /\ UNCHANGED vars
+           /\ IF alive /\ ((environment /\ readable) \/ limit)
+                 THEN /\ known' = TRUE /\ proof' = FALSE
+                 ELSE /\ known' = known /\ proof' = (~alive \/ ~known)
+           /\ UNCHANGED <<alive, environment, readable, limit, fenced, churn>>
+UnrelatedChurn == /\ churn' = ~churn
+                  /\ UNCHANGED <<alive, environment, readable, limit, known, proof, fenced>>
 Release == /\ fenced /\ proof /\ fenced' = FALSE
-           /\ UNCHANGED <<alive, environment, limit, proof>>
-Next == CleanEnvironment \/ Exit \/ Observe \/ LoseObservation \/ Release
+           /\ UNCHANGED <<alive, environment, readable, limit, known, proof, churn>>
+Next == CleanEnvironment \/ HideEnvironment \/ ResetLimit \/ Exit \/ Observe \/ UnrelatedChurn \/ Release
 Spec == Init /\ [][Next]_vars /\ WF_vars(Exit) /\ WF_vars(Observe) /\ WF_vars(Release)
-NoFalseRelease == alive => fenced
+KnownOwnerFenced == (known /\ alive) => fenced
 EventuallyReleased == <> (~fenced)
+UnknownDoesNotBlock == []((fenced /\ ~known /\ ~readable /\ ~limit) => <> (~fenced))
 =============================================================================

@@ -55,7 +55,6 @@ export const ACQUISITION_MARKER_ENV = "AGENT_BRIDGE_ACQUISITION_ID";
 const PROCESS_POLL_MS = 25;
 const FINAL_KILL_POLL_MS = 1_000;
 const CONTAINMENT_RETRY_MS = 1_000;
-const MAX_PROCESS_SCANS = 24;
 
 export type RunOwnedProcessState = "live" | "absent" | "ambiguous";
 interface OwnedProcess { pid: number; startTicks: string }
@@ -120,49 +119,74 @@ interface Owners { marker: string; ids: readonly string[] }
 /** Live processes of the owners; null when their absence cannot be proven. A
  * process that another user runs, or that deliberately left its Run by dropping
  * the markers, is out of scope. */
-function listOwnedProcesses(owners: Owners, excludePid = process.pid): OwnedProcess[] | null {
+function listOwnedProcesses(owners: Owners, excludePid = process.pid, known = new Map<number, string>(), rescanned = false): OwnedProcess[] | null {
   const markers = new Set(owners.ids.map((id) => `${owners.marker}=${id}`));
   const hashes = owners.ids.map(digest);
-  for (let scan = 1; ; scan += 1) {
-    const owned: OwnedProcess[] = [];
-    let vanished = false;
-    let entries: string[];
-    try { entries = readdirSync("/proc"); } catch { return null; }
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry) || Number(entry) === excludePid) continue;
-      const pid = Number(entry);
-      const startTicks = readProcessStartTicks(pid);
-      if (!startTicks) { vanished = true; continue; }
-      try {
-        const user = sameUser(entry);
-        if (user === null) return null;
-        let environment: string | null = null;
-        if (user) {
-          try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
-          catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
-        }
-        const ours = user && ((environment !== null && environment.split("\0").some((item) => markers.has(item)))
-          || ownsByLimit(entry, owners, hashes));
-        if (ours === null) return null;
-        // An identity read from a recycled PID cannot prove either ownership
-        // or non-ownership of the process in the original snapshot.
-        if (readProcessStartTicks(pid) !== startTicks) { vanished = true; continue; }
-        if (ours) owned.push({ pid, startTicks });
-      } catch (error) {
-        if (!["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return null;
+  let entries: string[];
+  try { entries = readdirSync("/proc"); } catch { return null; }
+  const owned: OwnedProcess[] = [];
+  const observed = new Set<number>();
+  let vanished = false;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry) || Number(entry) === excludePid) continue;
+    const pid = Number(entry);
+    const previous = known.get(pid);
+    const startTicks = readProcessStartTicks(pid);
+    if (!startTicks) {
+      if (previous && !isProcessInstanceAbsent(pid, previous)) return null;
+      if (previous) known.delete(pid);
+      vanished = true;
+      continue;
+    }
+    if (previous && previous !== startTicks) known.delete(pid);
+    const established = known.get(pid) === startTicks;
+    try {
+      const user = sameUser(entry);
+      if (user === null) { if (established) return null; continue; }
+      if (!user) { known.delete(pid); continue; }
+      let environment: string | null = null;
+      try { environment = readFileSync(`/proc/${entry}/environ`, "utf8"); }
+      catch (error) { if (!["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; }
+      const environmentMatch = environment !== null && environment.split("\0").some((item) => markers.has(item));
+      const limitMatch = environmentMatch ? false : ownsByLimit(entry, owners, hashes);
+      if (environmentMatch || limitMatch) known.set(pid, startTicks);
+      if (readProcessStartTicks(pid) !== startTicks) {
+        if (environmentMatch || limitMatch || (established && !isProcessInstanceAbsent(pid, startTicks))) return null;
+        known.delete(pid);
         vanished = true;
         continue;
       }
+      if (environmentMatch || limitMatch) {
+        known.set(pid, startTicks);
+        observed.add(pid);
+        owned.push({ pid, startTicks });
+      } else if (established && (environment === null || limitMatch === null)) {
+        return null;
+      } else {
+        known.delete(pid);
+      }
+    } catch (error) {
+      if (established && !isProcessInstanceAbsent(pid, startTicks)) return null;
+      if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) vanished = true;
+      known.delete(pid);
     }
-    // A process that exited during the scan may have left a child that the scan did not list.
-    if (owned.length || !vanished) return owned;
-    if (scan === MAX_PROCESS_SCANS) return null;
   }
+  for (const [pid, startTicks] of known) {
+    if (!observed.has(pid)) {
+      if (!isProcessInstanceAbsent(pid, startTicks)) return null;
+      known.delete(pid);
+      vanished = true;
+    }
+  }
+  // A disappearing process may have forked after the first snapshot. Bound
+  // the retry so unrelated process churn cannot hold a lane indefinitely.
+  if (!owned.length && vanished && !rescanned) return listOwnedProcesses(owners, excludePid, known, true);
+  return owned;
 }
 
 const runOwners = (runIds: readonly string[]): Owners => ({ marker: RUN_MARKER_ENV, ids: runIds.filter(Boolean) });
 
-/** True only when the process table proves that no listed Run has a live process. */
+/** Whether this scan found no attributable process for the listed Runs. */
 export function areRunProcessesAbsent(runIds: readonly string[]): boolean {
   const owners = runOwners(runIds);
   return owners.ids.length === 0 || listOwnedProcesses(owners)?.length === 0;
@@ -191,13 +215,13 @@ function isExecuting({ pid, startTicks }: OwnedProcess): boolean {
 /** One bounded attempt: SIGTERM, then SIGKILL after the grace. Only the process
  * instances observed with this Run's identity are signalled. Returns the last proof. */
 export async function killRunOwnedDescendants(
-  runId: string, graceMs = defaultKillGraceMs(), excludePid = process.pid,
+  runId: string, graceMs = defaultKillGraceMs(), excludePid = process.pid, known = new Map<number, string>(),
 ): Promise<RunOwnedProcessState> {
   if (!runId) return "absent";
   const killAt = Date.now() + Math.max(0, graceMs);
   const endAt = killAt + FINAL_KILL_POLL_MS;
   for (;;) {
-    const owned = listOwnedProcesses(runOwners([runId]), excludePid);
+    const owned = listOwnedProcesses(runOwners([runId]), excludePid, known);
     if (owned === null) return "ambiguous";
     if (owned.length === 0) return "absent";
     const now = Date.now();
@@ -215,22 +239,25 @@ const containments = new Map<string, Promise<void>>();
 
 /**
  * The containment boundary of a Run that may start no further process. Resolves
- * only when no process of the Run is left, and never rejects: a surviving
- * process or an unreadable process table is retried for as long as it takes.
- * Stop confirmation, the host slot and the lane all wait for this one proof.
+ * when no observable or previously established owned process is left, and never
+ * rejects. A surviving known process or an unreadable process table is retried.
+ * Previously unobserved processes with no readable marker cannot be attributed.
+ * Stop confirmation, host capacity and the lane wait for this boundary.
  */
-export function containRunProcesses(runId: string): Promise<void> {
+export function containRunProcesses(runId: string, onContained?: () => void): Promise<void> {
   const current = containments.get(runId);
-  if (current) return current;
-  if (getRunOwnedProcessState(runId) === "absent") return Promise.resolve();
+  if (current) return onContained ? current.then(onContained) : current;
+  const known = new Map<number, string>();
+  const initial = listOwnedProcesses(runOwners([runId]), process.pid, known);
+  if (initial?.length === 0) { onContained?.(); return Promise.resolve(); }
   const work = (async () => {
     for (let attempt = 1; ; attempt += 1) {
-      const state = await killRunOwnedDescendants(runId, attempt === 1 ? undefined : 0);
+      const state = await killRunOwnedDescendants(runId, attempt === 1 ? undefined : 0, process.pid, known);
       if (state === "absent") return;
       if (attempt === 1) console.error(`[containment] Run processes are ${state}; keeping its fences runId=${runId}`);
       await sleep(CONTAINMENT_RETRY_MS);
     }
   })().finally(() => { containments.delete(runId); });
   containments.set(runId, work);
-  return work;
+  return onContained ? work.then(onContained) : work;
 }
