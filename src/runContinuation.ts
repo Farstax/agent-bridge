@@ -1384,9 +1384,8 @@ function settleDispatchedContinuation(db: BridgeDb, claimed: RunContinuation, fa
 
 export class RunContinuationRunner {
   private timer: NodeJS.Timeout | null = null;
-  private scanning = false;
   private stopping = false;
-  private inFlight: Promise<void> | null = null;
+  private readonly inFlight = new Set<Promise<void>>();
 
   constructor(
     private readonly db: BridgeDb,
@@ -1400,14 +1399,13 @@ export class RunContinuationRunner {
     if (this.timer) return;
     this.stopping = false;
     const tick = () => {
-      if (this.scanning || this.stopping) return;
-      this.scanning = true;
-      this.inFlight = scanRunContinuations(this.db, this.surfaceIdentity, this.dispatch, Date.now(), {
+      if (this.stopping) return;
+      const operation = scanRunContinuations(this.db, this.surfaceIdentity, this.dispatch, Date.now(), {
         ...this.options, shouldStop: () => this.stopping || this.options?.shouldStop?.() === true,
       })
-        .catch((error) => console.error("[run-continuation] scan failed", error))
-        .finally(() => { this.scanning = false; this.inFlight = null; });
-      void this.inFlight;
+        .catch((error) => console.error("[run-continuation] scan failed", error));
+      this.inFlight.add(operation);
+      void operation.finally(() => this.inFlight.delete(operation));
     };
     tick();
     this.timer = setInterval(tick, this.scanMs);
@@ -1422,7 +1420,7 @@ export class RunContinuationRunner {
 
   async stopAndWait(): Promise<void> {
     this.stop();
-    await this.inFlight;
+    while (this.inFlight.size) await Promise.all([...this.inFlight]);
   }
 }
 

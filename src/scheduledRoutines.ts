@@ -532,9 +532,8 @@ export async function scanScheduledRoutines(
 
 export class ScheduledRoutineRunner {
   private timer: NodeJS.Timeout | null = null;
-  private scanning = false;
   private stopping = false;
-  private inFlight: Promise<void> | null = null;
+  private readonly inFlight = new Set<Promise<void>>();
 
   constructor(
     private readonly db: BridgeDb,
@@ -547,12 +546,11 @@ export class ScheduledRoutineRunner {
     if (this.timer) return;
     this.stopping = false;
     const tick = () => {
-      if (this.scanning || this.stopping) return;
-      this.scanning = true;
-      this.inFlight = scanScheduledRoutines(this.db, this.surfaceIdentity, this.dispatch, Date.now(), () => this.stopping)
-        .catch((error) => console.error("[scheduled-routines] scan failed", error))
-        .finally(() => { this.scanning = false; this.inFlight = null; });
-      void this.inFlight;
+      if (this.stopping) return;
+      const operation = scanScheduledRoutines(this.db, this.surfaceIdentity, this.dispatch, Date.now(), () => this.stopping)
+        .catch((error) => console.error("[scheduled-routines] scan failed", error));
+      this.inFlight.add(operation);
+      void operation.finally(() => this.inFlight.delete(operation));
     };
     tick();
     this.timer = setInterval(tick, this.scanMs);
@@ -567,7 +565,7 @@ export class ScheduledRoutineRunner {
 
   async stopAndWait(): Promise<void> {
     this.stop();
-    await this.inFlight;
+    while (this.inFlight.size) await Promise.all([...this.inFlight]);
   }
 }
 

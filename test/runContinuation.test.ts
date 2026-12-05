@@ -16,6 +16,7 @@ import {
   listRunContinuations,
   requestRunContinuation,
   scanRunContinuations,
+  RunContinuationRunner,
   settleRunContinuation,
   requeueClaimedCapacityWait,
   deferCapacityBeforeAdmission,
@@ -192,6 +193,81 @@ describe("outward ACP durable capacity continuations (#1114)", () => {
 });
 
 describe("ordinary Run continuation", () => {
+  it("discovers a newly due Workstream on a later runner tick while the prior dispatch is active and joins on shutdown", async () => {
+    const { db } = setup();
+    const first = { originRunId: "periodic-held", surfaceIdentity: "acp:outward", chatKey: "periodic-held-chat", provider: "codex", reason: "capacity", afterSeconds: 5, capacityWait: true as const, outward: { sessionId: "held", prompt: "held", attachmentCount: 0 } };
+    db.insertRun(first.originRunId, { surfaceIdentity: first.surfaceIdentity, chatKey: first.chatKey }, first.provider);
+    db.updateRunFailed(first.originRunId, "MODEL_CAPACITY_EXHAUSTED");
+    requestRunContinuation(db, first, 1_000);
+    vi.useFakeTimers({ now: 6_000 });
+    try {
+      let release!: () => void;
+      let started!: () => void;
+      let stopped!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const began = new Promise<void>((resolve) => { started = resolve; });
+      const joined = new Promise<void>((resolve) => { stopped = resolve; });
+      const calls: string[] = [];
+      let runner!: RunContinuationRunner;
+      runner = new RunContinuationRunner(db, "acp:outward", async (wake) => {
+        calls.push(wake.chatKey);
+        if (wake.chatKey === first.chatKey) { started(); await held; }
+      }, 1_000);
+      runner.start();
+      await began;
+
+      const second = { ...first, originRunId: "periodic-new", chatKey: "periodic-new-chat", outward: { sessionId: "new", prompt: "new", attachmentCount: 0 } };
+      db.insertRun(second.originRunId, { surfaceIdentity: second.surfaceIdentity, chatKey: second.chatKey }, second.provider);
+      db.updateRunFailed(second.originRunId, "MODEL_CAPACITY_EXHAUSTED");
+      requestRunContinuation(db, second, Date.now());
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(calls).toEqual([first.chatKey, second.chatKey]);
+
+      runner.stop();
+      let didJoin = false;
+      const joining = runner.stopAndWait().then(() => { didJoin = true; });
+      await Promise.resolve();
+      expect(didJoin).toBe(false);
+      release();
+      await joining;
+      expect(didJoin).toBe(true);
+      expect(calls.filter((chatKey) => chatKey === second.chatKey)).toHaveLength(1);
+    } finally { db.close(); vi.useRealTimers(); }
+  });
+
+  it("discovers another Workstream during a stalled capacity-expiry callback and joins it on shutdown", async () => {
+    const { db } = setup();
+    vi.useFakeTimers({ now: 100_000 });
+    try {
+      const first = { originRunId: "expiry-held", surfaceIdentity: "acp:outward", chatKey: "expiry-held-chat", provider: "codex", reason: "capacity", afterSeconds: 5, capacityWait: true as const, outward: { sessionId: "held", prompt: "held", attachmentCount: 0 } };
+      db.insertRun(first.originRunId, { surfaceIdentity: first.surfaceIdentity, chatKey: first.chatKey }, first.provider);
+      db.updateRunFailed(first.originRunId, "MODEL_CAPACITY_EXHAUSTED");
+      const expired = requestRunContinuation(db, first, 1_000);
+      vi.setSystemTime(Date.parse(expired.expiresAt) + 1);
+      let release!: () => void;
+      let started!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const began = new Promise<void>((resolve) => { started = resolve; });
+      const calls: string[] = [];
+      const runner = new RunContinuationRunner(db, first.surfaceIdentity, async (wake) => { calls.push(wake.chatKey); }, 1_000, {
+        onCapacityExpired: async (wake) => { expect(wake.id).toBe(expired.id); started(); await held; },
+      });
+      runner.start();
+      await began;
+      const second = { originRunId: "expiry-new", surfaceIdentity: "acp:outward", chatKey: "expiry-new-chat", provider: "codex", reason: "capacity", afterSeconds: 5, capacityWait: true as const, outward: { sessionId: "new", prompt: "new", attachmentCount: 0 } };
+      db.insertRun(second.originRunId, { surfaceIdentity: second.surfaceIdentity, chatKey: second.chatKey }, second.provider);
+      db.updateRunFailed(second.originRunId, "MODEL_CAPACITY_EXHAUSTED");
+      requestRunContinuation(db, second, Date.now());
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(calls).toEqual([second.chatKey]);
+      runner.stop();
+      const joining = runner.stopAndWait();
+      release();
+      await joining;
+      expect(calls).toEqual([second.chatKey]);
+    } finally { db.close(); vi.useRealTimers(); }
+  });
+
   it("dispatches a due continuation in another Workstream while one dispatch is still running", async () => {
     const { db } = setup();
     const identities = ["held-chat", "free-chat"].map((chatKey, index) => ({

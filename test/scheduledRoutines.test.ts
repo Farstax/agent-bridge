@@ -144,6 +144,45 @@ describe("scheduled companion routines", () => {
     db.close();
   });
 
+  it("discovers a newly due Workstream on a later runner tick and joins outstanding dispatch on shutdown", async () => {
+    const db = setup();
+    const now = Date.parse("2026-08-30T08:01:00.000Z");
+    vi.useFakeTimers({ now });
+    const firstDispatch = (() => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => { release = resolve; });
+      return { release, promise };
+    })();
+    let started!: () => void;
+    const began = new Promise<void>((resolve) => { started = resolve; });
+    const calls: string[] = [];
+    const runner = new ScheduledRoutineRunner(db, "telegram:interactive", async (routine) => {
+      calls.push(routine.id);
+      if (routine.id === "periodic-a") { started(); await firstDispatch.promise; }
+      return "queued";
+    }, 60_000);
+    createScheduledRoutine(db, weekly({ id: "periodic-a", schedule: { type: "once", localDateTime: "2026-08-30T10:00" } }));
+    runner.start();
+    await began;
+    createScheduledRoutine(db, weekly({ id: "periodic-b", chatKey: "new-chat", schedule: { type: "once", localDateTime: "2026-08-30T10:05" } }));
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    expect(calls).toEqual(["periodic-a"]);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(calls).toEqual(["periodic-a", "periodic-b"]);
+
+    runner.stop();
+    let didJoin = false;
+    const joining = runner.stopAndWait().then(() => { didJoin = true; });
+    await Promise.resolve();
+    expect(didJoin).toBe(false);
+    firstDispatch.release();
+    await joining;
+    expect(didJoin).toBe(true);
+    expect(calls.filter((id) => id === "periodic-b")).toHaveLength(1);
+    db.close();
+    vi.useRealTimers();
+  });
+
   it("continues dispatching another Workstream after one routine dispatch fails", async () => {
     const db = setup();
     createScheduledRoutine(db, weekly({ id: "fails", chatKey: "fails-chat" }));
