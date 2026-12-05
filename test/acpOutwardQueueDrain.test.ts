@@ -225,6 +225,70 @@ describe("outward ACP durable queue ownership", () => {
     } finally { resume(); read.mockRestore(); f.cleanup(); }
   });
 
+  it("keeps queued successors durable across shutdown and drains each once after restart", async () => {
+    const f = fixture();
+    let release!: () => void;
+    f.hold(new Promise<void>((resolve) => { release = resolve; }));
+    const first = f.executor.execute(base(f.session, "A active"));
+    let recovered: BridgeOutwardAcpPromptExecutor;
+    const restarted: string[] = [];
+    const core = coreQueueOwner(f.db, (message) => recovered.executeQueuedMessage(f.session, message),
+      (key, disposition) => recovered.projectQueueDisposition(key, disposition));
+    try {
+      await vi.waitFor(() => expect(f.ran).toContain("A active"));
+      await f.executor.execute(base(f.session, "B queued", { busyMessages: true, requestId: "B" }));
+      await f.executor.execute(base(f.session, "C queued", { busyMessages: true, requestId: "C" }));
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(2);
+      const stopping = f.executor.shutdown();
+      release();
+      await stopping;
+      await first.catch(() => undefined);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(2);
+
+      recovered = new BridgeOutwardAcpPromptExecutor({
+        db: f.db, providerChain: ["codex"], lookupSession: (id) => new OutwardAcpSessionRepository(f.db.raw).get(id),
+        createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
+          restarted.push(input.prompt);
+          input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+            chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+          input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+            chatKey: input.chatKey, text: "ok", sessionId: "p" }));
+          return { text: "ok", sessionId: "p", stopReason: "end_turn" as const };
+        }, recoverPendingQueue: (chatKey) => core.recoverPendingQueue(chatKey) }),
+      });
+      await core.recoverPendingQueue(f.session.conversationId);
+      expect(restarted).toEqual(["B queued", "C queued"]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+    } finally { release(); await f.executor.shutdown(); if (recovered!) await recovered.shutdown(); f.cleanup(); }
+  }, 10_000);
+
+  it("rejects a second-lane request that reaches fenced admission after shutdown starts", async () => {
+    const f = fixture();
+    let release!: () => void;
+    f.hold(new Promise<void>((resolve) => { release = resolve; }));
+    const secondSession = new OutwardAcpSessionRepository(f.db.raw).create({
+      sessionId: "s2", conversationId: "acp:c2", cwd: f.root,
+    });
+    let shutdown: Promise<void> | undefined;
+    const original = f.db.runWithLockFence.bind(f.db);
+    const fence = vi.spyOn(f.db, "runWithLockFence").mockImplementation((...args: any[]) => {
+      if (args[0]?.chatKey === secondSession.conversationId && !shutdown) shutdown = f.executor.shutdown();
+      return (original as any)(...args);
+    });
+    const first = f.executor.execute(base(f.session, "A active"));
+    try {
+      await vi.waitFor(() => expect(f.ran).toContain("A active"));
+      await expect(f.executor.execute(base(secondSession, "late second-lane Run"))).rejects.toMatchObject({ code: -32002 });
+      expect(shutdown).toBeDefined();
+      release();
+      await shutdown;
+      await first.catch(() => undefined);
+      expect(f.db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs WHERE chat_id = ?")
+        .get(secondSession.conversationId)).toEqual({ n: 0 });
+      expect(f.ran).toEqual(["A active"]);
+    } finally { release(); fence.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
+  }, 10_000);
+
   it("returns a due wake to pending when shutdown races inbound stdio queueing before admission", async () => {
     const f = fixture();
     let entered!: () => void;

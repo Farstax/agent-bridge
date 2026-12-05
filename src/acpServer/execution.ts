@@ -1013,6 +1013,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // Validate actual lane ownership inside the same transaction as Run
       // creation; a losing client must not insert an unfenced second Run.
       eventStore = db.runWithLockFence(lane, () => {
+        if (this.closing) throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP server is closing");
         // A Stop that discarded this claimed row won: no Run may be created for it.
         if (queued && !db.ownsPendingClaim(lane, queued.id)) throw new QueuedMessageStopped();
         if (db.getSetting(stopFenceKey(input.session.conversationId))) {
@@ -1882,10 +1883,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
 
   /** The supervised scheduler submits a claimed occurrence to the existing Core queue.
    * It never steers or interrupts a user Run and does not need a connected ACP client. */
-  enqueueScheduledRoutine(routine: ScheduledRoutine, intendedAt: string, key: string): "queued" | "failed" {
+  enqueueScheduledRoutine(routine: ScheduledRoutine, intendedAt: string, key: string): "queued" | "failed" | "deferred" {
     const { db, lookupSession } = this.options;
     const sessionId = routine.delivery?.chatId;
-    if (this.closing || routine.surfaceIdentity !== OUTWARD_ACP_SURFACE || routine.kind !== "companion" ||
+    if (this.closing) return "deferred";
+    if (routine.surfaceIdentity !== OUTWARD_ACP_SURFACE || routine.kind !== "companion" ||
         typeof sessionId !== "string" || routine.ownerKey !== outwardRoutineOwnerKey(sessionId) ||
         (key !== scheduledOccurrenceKey(routine.id, intendedAt) &&
          key !== scheduledOccurrenceKey(routine.id, intendedAt, "manual"))) return "failed";
@@ -1942,6 +1944,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   /** Supervised-owner entry: give every Workstream with accepted work a chance to run. */
   async drainAllQueued(): Promise<void> {
     const { db, lookupSession } = this.options;
+    if (this.closing) return;
     this.reconcileStopFences();
     if (!lookupSession) return;
     const rows = db.raw.prepare("SELECT DISTINCT chat_id AS chatId FROM pending_messages WHERE surface = ?")

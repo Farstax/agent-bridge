@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import type { BridgeDb } from "./db.js";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
-import { encodeScheduledOccurrenceEvidence, markScheduledOccurrenceFailed, scheduledOccurrenceKey, type ScheduledOccurrenceKind } from "./scheduledRunCorrelation.js";
+import { encodeScheduledOccurrenceEvidence, markScheduledOccurrenceFailed, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey, type ScheduledOccurrenceKind } from "./scheduledRunCorrelation.js";
 import type { ExecutionOutcome } from "./engine.js";
 
 export type ScheduledRoutineKind = "companion" | "autonomous";
@@ -370,6 +370,21 @@ function claimScheduledRoutineForDispatch(
   });
 }
 
+function releaseDeferredScheduledOccurrence(db: BridgeDb, routine: ScheduledRoutine, key: string): void {
+  db.runInTransaction(() => {
+    const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value?: string } | undefined;
+    const evidence = parseScheduledOccurrenceEvidence(row?.value);
+    if (!row?.value || !evidence || evidence.runId) return;
+    if (db.raw.prepare("DELETE FROM settings WHERE key = ? AND value = ?").run(key, row.value).changes !== 1) return;
+    if (routine.schedule.type !== "once") return;
+    const currentRow = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(routineKey(routine.id)) as { value?: string } | undefined;
+    const current = currentRow ? parseRoutine(currentRow.value) : null;
+    if (current && !current.enabled && JSON.stringify(current) === JSON.stringify({ ...routine, enabled: false })) {
+      replaceRoutine(db, routine);
+    }
+  });
+}
+
 export function latestDueScheduledOccurrence(
   routine: ScheduledRoutine,
   nowMs = Date.now(),
@@ -486,7 +501,9 @@ export async function scanScheduledRoutines(
     if (occurrence.stale) continue;
     try {
       const outcome = await dispatch(routine, occurrence.intendedAt, occurrenceKey);
-      if (outcome === "failed" || outcome === "fenced") {
+      if (outcome === "deferred") {
+        releaseDeferredScheduledOccurrence(db, routine, occurrenceKey);
+      } else if (outcome === "failed" || outcome === "fenced") {
         markScheduledOccurrenceFailed(db, occurrenceKey, `dispatch_${outcome}`);
       }
     } catch (error) {

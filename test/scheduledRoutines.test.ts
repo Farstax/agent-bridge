@@ -164,6 +164,25 @@ describe("scheduled companion routines", () => {
     db.close();
   });
 
+  it("releases a shutdown-deferred one-shot occurrence for restart dispatch", async () => {
+    const db = setup();
+    let shuttingDown = false;
+    const dispatch = vi.fn(async () => {
+      if (dispatch.mock.calls.length === 1) shuttingDown = true;
+      return shuttingDown ? "deferred" as const : "queued" as const;
+    });
+    createScheduledRoutine(db, weekly({ schedule: { type: "once", localDateTime: "2026-08-30T10:00" } }));
+    createScheduledRoutine(db, weekly({ id: "routine-2", schedule: { type: "once", localDateTime: "2026-08-30T10:00" } }));
+    const now = Date.parse("2026-08-30T08:01:00.000Z");
+    await scanScheduledRoutines(db, "telegram:interactive", dispatch, now);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    shuttingDown = false;
+    await scanScheduledRoutines(db, "telegram:interactive", dispatch, now + 1000);
+    expect(dispatch).toHaveBeenCalledTimes(4);
+    expect(listScheduledRoutines(db, "telegram:interactive", "-100:42").every((routine) => !routine.enabled)).toBe(true);
+    db.close();
+  });
+
   it("atomically rolls back a one-shot claim when disabling cannot commit", async () => {
     const db = setup();
     createScheduledRoutine(db, weekly({
