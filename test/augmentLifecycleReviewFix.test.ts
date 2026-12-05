@@ -107,7 +107,7 @@ describe("augment lifecycle review regressions", () => {
     rmSync(ready, { force: true });
   }, 8_000);
 
-  it("clears cancellation ownership when augment admission races final delivery", async () => {
+  it("creates no cancellation when augment admission races final delivery", async () => {
     const db = openDb(":memory:");
     const c = client();
     const noticeEntered = signal();
@@ -141,17 +141,13 @@ describe("augment lifecycle review regressions", () => {
       acpEngineExec(mockRunCli),
     );
 
-    // The augment notice message is gone (Issue #229 — silent augment), but the
-    // race this test proves still needs a synchronization point at the same
-    // spot: the moment admission decides to fold into the active task and
-    // calls _cancelLane, before the active turn's own final delivery lands.
-    const originalCancelLane = (engine as any)._cancelLane.bind(engine);
-    vi.spyOn(engine as any, "_cancelLane").mockImplementation(async (...args: any[]) => {
-      if (args[1] === "augment") {
-        noticeEntered.release();
-        await noticeGate.promise;
-      }
-      return originalCancelLane(...args);
+    // Hold the augment between its admission and its steering attempt until the
+    // active turn has reached final delivery.
+    const steerQueued = (engine as any)._steerQueued.bind(engine);
+    vi.spyOn(engine as any, "_steerQueued").mockImplementation(async (...args: any[]) => {
+      noticeEntered.release();
+      await noticeGate.promise;
+      return steerQueued(...args);
     });
 
     const first = engine.handleMessages([message("first request")]);
@@ -161,13 +157,13 @@ describe("augment lifecycle review regressions", () => {
     resolveFirstCli('{"type":"result","result":"first final","session_id":"first-session"}');
     await finalEntered.promise;
     noticeGate.release();
-    await waitForCondition(() => (engine as any).laneCoordinator.cancellationCount() === 1);
+    await second;
+    expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
     finalGate.release();
     await Promise.all([first, second]);
 
     expect(prompts).toEqual(["first request", "second request", "second request"]);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
-    expect((engine as any).laneCoordinator.augmentedTaskCount()).toBe(0);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "🔄 Updating the active task...")).toBe(false);
 
     await engine.handleMessages([message("third request")]);

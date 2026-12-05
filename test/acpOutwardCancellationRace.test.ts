@@ -55,7 +55,7 @@ describe("outward ACP cancellation ownership", () => {
     }
   });
 
-  it("honours Stop while a provider result waits for an update to be delivered", async () => {
+  it("settles a provider result before update delivery and ignores a later Stop", async () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-cancel-update-"));
     const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
     const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "update-ws", conversationId: "acp:update-ws", cwd: root });
@@ -72,14 +72,13 @@ describe("outward ACP cancellation ownership", () => {
       const execution = executor.execute({ session, prompt: "work", interimCommentary: true, signal: new AbortController().signal,
         onUpdate: async () => { entered(); await gate; } });
       await ready;
-      await new Promise<void>((resolve) => setImmediate(resolve));
+      await vi.waitFor(() => expect(db.getRun("update-run")?.status).toBe("done"));
       const cancellation = executor.cancel(session);
-      await new Promise<void>((resolve) => setImmediate(resolve));
       release();
       const [response] = await Promise.all([execution, cancellation]);
-      expect(response.stopReason).toBe("cancelled");
-      expect(db.getRun("update-run").status).toBe("cancelled");
-      expect(lookupProviderSession(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId }, "codex")).toBeNull();
+      expect(response.stopReason).toBe("end_turn");
+      expect(db.getRun("update-run").status).toBe("done");
+      expect(lookupProviderSession(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId }, "codex")).toBe("late-session");
     } finally { release(); await executor.shutdown(); db.close(); rmSync(root, { recursive: true, force: true }); }
   });
 

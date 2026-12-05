@@ -17,6 +17,7 @@ import { assertDatabaseForeignKeyIntegrity } from "../src/db/roleAssignmentsMigr
 import { applyRoleSchema, canonicalSchemaTablesForRole, type DatabaseRole } from "../src/db/schemaContract.js";
 import { isolateRecoveryCopyDatabase } from "../src/db/recoveryCopyIsolation.js";
 import { sha256File } from "../src/fileDigest.js";
+import { reconcileContainedLegacyCapacityClaims } from "../src/idleUpgradeAdmission.js";
 
 /** The active database roles. */
 const VALID_ROLES = new Set(["shared", "discord", "health", "interactive", "slack"]);
@@ -99,11 +100,12 @@ const LEGACY_PENDING_COLUMNS = new Set([
 const CURRENT_PENDING_COLUMNS = new Set([
   ...LEGACY_PENDING_COLUMNS,
   "surface", "state", "claim_run_id", "claim_acquisition_id", "claimed_at", "attachments_json",
-  "scheduled_occurrence_key", "execution_capacity_notified",
+  "scheduled_occurrence_key", "execution_capacity_notified", "admitted_run_id", "steered_run_id",
 ]);
-const CURRENT_LOCK_COLUMNS = new Set([
+const PRE_ADMISSION_LOCK_COLUMNS = new Set([
   "surface", "chat_key", "service_id", "run_id", "acquisition_id", "acquired_at", "lease_expires_at",
 ]);
+const CURRENT_LOCK_COLUMNS = new Set([...PRE_ADMISSION_LOCK_COLUMNS, "admitted_run_id"]);
 
 function parseArgs(argv: string[]): Options {
   const mode = argv.shift() as Mode | undefined;
@@ -399,7 +401,8 @@ function inspectDatabase(path: string, requireCurrent: boolean, resolvingUnits: 
     const claimStateCounts = pendingColumns.includes("state")
       ? countBy((queueRows as Array<{ state: string }>).filter((row) => row.state === "claimed").map((row) => row.state))
       : {};
-    const lockRows = currentLocks
+    // Preserve the same acquisition identity projection across v27 -> v28.
+    const lockRows = (currentLocks || sameSet(lockColumns, PRE_ADMISSION_LOCK_COLUMNS))
       ? db.prepare("SELECT surface, chat_key, service_id, run_id, acquisition_id, acquired_at, lease_expires_at FROM execution_locks ORDER BY surface, chat_key, service_id, run_id, acquisition_id").all()
       : [];
     const executionLockState = { total: lockRows.length, active: lockRows.filter((row) => new Date(String((row as { lease_expires_at: string }).lease_expires_at)).getTime() > Date.now()).length };
@@ -1259,8 +1262,11 @@ async function main(): Promise<void> {
       const db = new BridgeDb(raw, { serviceId: "rollout:controlled-reconciliation", runId: "rollout:controlled-reconciliation", leaseMs: 90_000 });
       const auditIdsBefore = new Set((raw.prepare("SELECT id FROM reconciliation_audit").all() as Array<{ id: string }>).map((row) => row.id));
       try {
-        db.reconcileControlledRollout({
-          reason: options.reason!,
+        db.runInTransaction(() => {
+          reconcileContainedLegacyCapacityClaims(raw, options.reason!);
+          db.reconcileControlledRollout({
+            reason: options.reason!,
+          });
         });
       } finally {
         db.close();

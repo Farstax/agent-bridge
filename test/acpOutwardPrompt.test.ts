@@ -230,6 +230,34 @@ describe("outward ACP prompt execution", () => {
   });
 
 
+  it("continues admitted provider fallback after transport loss, without a connected client", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-detached-fallback-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "detached-fallback", conversationId: "acp:detached-fallback", cwd: root });
+      const controller = new AbortController();
+      const attempted: string[] = [];
+      const executor = new BridgeOutwardAcpPromptExecutor({ db, providerChain: ["codex", "claude"], createEngine: (_session, provider) => ({
+        executeSurfaceNeutralTurn: async () => {
+          attempted.push(provider);
+          if (provider === "codex") {
+            controller.abort(new Error("transport closed"));
+            throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: true });
+          }
+          return { text: "verified after reconnect", sessionId: "claude-native", stopReason: "end_turn" as const };
+        },
+      }) });
+      try {
+        await expect(executor.execute({ session, prompt: "accepted objective", busyMessages: true, requestId: "detached",
+          signal: controller.signal, onUpdate: () => { if (controller.signal.aborted) throw new Error("transport closed"); } }))
+          .resolves.toMatchObject({ stopReason: "end_turn" });
+        expect(attempted).toEqual(["codex", "claude"]);
+        expect(db.getRecentConvTurns(session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+          .filter((turn) => turn.role === "assistant").map((turn) => turn.text)).toEqual(["verified after reconnect"]);
+      } finally { await executor.shutdown(); }
+    } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("emits ordered, metadata-only fallback transitions without provider error text or transcript contamination", async () => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-fallback-notices-"));
     const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
@@ -741,16 +769,17 @@ describe("outward ACP prompt execution", () => {
         cwd: root,
       });
       let attempts = 0;
+      const held = db.acquireExecutionCapacity(1, "other-work", "other-lane")!;
+      expect(held).not.toBeNull();
       const executor = new BridgeOutwardAcpPromptExecutor({
         db,
         providerChain: ["codex", "claude"] as const,
+        maxConcurrentExecutions: 1, executionCapacityDb: db,
         runId: () => "run-host-capacity",
         createEngine: () => ({
           executeSurfaceNeutralTurn: async () => {
             attempts += 1;
-            const error = new Error("all provider execution slots are occupied");
-            error.name = "ProviderExecutionCapacityError";
-            throw error;
+            throw new Error("provider must not execute before host admission");
           },
         }),
       });
@@ -762,15 +791,13 @@ describe("outward ACP prompt execution", () => {
       })).rejects.toMatchObject({
         code: -32002,
         message: "outward ACP execution capacity is occupied",
-        data: expect.objectContaining({ reason: "execution_capacity", runId: "run-host-capacity" }),
+        data: expect.objectContaining({ reason: "execution_capacity" }),
       });
-      expect(attempts).toBe(1);
-      expect(db.getRun("run-host-capacity")).toMatchObject({ status: "failed" });
-      // A reconnect/history read must retain a truthful failure even when
-      // the ACP request itself ended in an error instead of an assistant chunk.
-      const history = db.getRecentConvTurns("acp:host-capacity", 5, undefined, OUTWARD_ACP_SURFACE);
-      expect(history.filter((turn) => turn.role === "assistant")).toHaveLength(1);
-      expect(history.find((turn) => turn.role === "assistant")?.text).toContain("could not finish");
+      expect(attempts).toBe(0);
+      expect(db.getRun("run-host-capacity")).toBeFalsy();
+      expect(db.pendingMsgCount(OUTWARD_ACP_SURFACE, session.conversationId)).toBe(0);
+      expect(db.getRecentConvTurns(session.conversationId, 5, undefined, OUTWARD_ACP_SURFACE)).toEqual([]);
+      expect(db.releaseExecutionCapacity(held)).toBe(true);
 
     } finally {
       db.close();

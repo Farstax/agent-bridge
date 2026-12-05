@@ -134,16 +134,34 @@ should resend with the same `request-id` instead.
 `queue` for outward). `queue` stores the message. `interrupt` stores it, then
 stops the active Run, wherever its owner process is, and the stored message
 runs next. `augment` steers a live turn only when the owner is this process and
-the provider qualified for steering; otherwise it falls back to `queue`.
+the provider qualified for steering; otherwise it falls back to `queue` on every surface. The active Run finishes without replaying its original instruction. The row is
+marked before submission, on every surface: only the provider's explicit
+non-injection answer returns it to the queue, and a lost or ambiguous
+acknowledgement settles `uncertain` without a retry. Messages are steered one at
+a time in arrival order. An acknowledgement still missing when the provider turn
+ends is lost; it cannot reach the next Run. Stop and `interrupt` start
+containment at once, without waiting for a steering answer. Every Run
+keeps the Workstream until its positively attributed processes are contained,
+including detached tools. A previously unobserved process whose environment is
+unreadable and whose resource limit does not match cannot reliably be attributed;
+this limitation is not proof of independent ownership. Stop answers `pending` until then, and the stored message starts
+by itself afterwards.
 
 **Ownership and recovery.** Any ACP process, or the supervised workspace
 worker, may run queued work: the lane lock and a per-row claim give exactly one
 owner. A Run is linked to its queue row in the transaction that creates the
 Run. A restart that finds a row whose Run may already have started settles it
-as failed (`interrupted`) and never replays it. A verified capacity rejection
-requeues the row (bounded retries); other terminal Runs settle it. Queued
+as failed (`interrupted`) and never replays it. The v27 upgrade preserves existing receipt and successor links, marks previously claimed input as possibly executed, and leaves unrelated queued input available. Provider cancellation is staged and committed with queue and continuation settlement in Core. A verified capacity rejection can transfer the retained request to a durable
+capacity wait, subject to its existing expiry and authority; other terminal Runs settle it.
+The Core shares a single inspection-first reconciliation allowance per logical Run across provider, model, session and missing-outcome recovery. Exhaustion or uncertainty is terminal; only positively proven pre-submission failures may use ordinary availability fallback or defer on capacity. Queued
 progress needs a live ACP process or the worker; accepted work is never lost,
 but it does not run until one exists.
+The resident worker discovers work on later ticks while other Workstreams are
+active, and starts independent lane drains concurrently under the host limit.
+An admitted Run stays linked to its exact acquisition through containment, including after terminal settlement. Recovery cannot replace that acquisition while its exact owner lives; after owner exit, observable Run and acquisition ownership still govern recovery.
+
+A lane remains fenced while terminal settlement writes fail; the live owner
+retries them before it admits the next queued request.
 
 `BridgeEngine.recoverPendingQueue()` owns the queue claim, ordered drain and
 row retirement for every surface, including ACP. ACP supplies the claimed
@@ -189,9 +207,9 @@ cancels only the active Run and preserves the replacement message.
 
 Outward provider execution participates in the configured shared execution
 capacity coordinator through `BridgeEngine`. The supervised outward worker
-continues to own capacity-wait recovery. Ordinary unattended continuations
-are not exposed to outward ACP: the existing ACP worker has no delivery and
-recovery contract for ordinary continuations.
+processes capacity-wait recovery and authorised ordinary unattended Workstream
+continuations. Ordinary admission validates the persisted claim and Workstream
+selection policy before creating a successor Run.
 
 ## Provider selection
 

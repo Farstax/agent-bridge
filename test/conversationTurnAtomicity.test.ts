@@ -125,6 +125,9 @@ describe("conversation-turn post-delivery atomicity", () => {
       "SELECT role, text FROM conversation_turns WHERE chat_key = ? ORDER BY id ASC",
     ).all("100");
     expect(turns).toEqual([]);
+    expect(db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ?").all("100"))
+      .toEqual([{ status: "failed" }]);
+    expect(runCli).toHaveBeenCalledTimes(1);
 
     const warnings = warn.mock.calls.filter(([msg]) => String(msg).includes("conversation-turn write"));
     expect(warnings).toHaveLength(1);

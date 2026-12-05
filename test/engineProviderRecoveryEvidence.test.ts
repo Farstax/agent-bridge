@@ -28,13 +28,12 @@ function client() {
 const submitted = (message: string, promptSubmitted: boolean) =>
   attachProviderFailureEvidence(new Error(message), { promptSubmitted });
 
-async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKind: "codex" | "claude" = "codex", locked = false, db = openDb(":memory:")) {
+async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKind: "codex" | "claude" = "codex", locked = false, db = openDb(":memory:"), notify = async (_message: string) => {}, onCliSwitched?: () => Promise<void>) {
   const targetKind = sourceKind === "codex" ? "claude" : "codex";
   const chatKey = "946";
-  const fallbackRequests = new Map<string, ProviderFallbackReason>();
   const fallbackChain = new ProviderFallbackChain(locked ? [sourceKind] : [sourceKind, targetKind], db, "telegram:interactive", () => true);
   const telegram = client();
-  const targetRun = vi.fn(async () => ({ text: "answer from fallback", sessionId: "claude-fresh", stopReason: "end_turn" }));
+  const targetRun = vi.fn(async (..._args: unknown[]) => ({ text: "answer from fallback", sessionId: "claude-fresh", stopReason: "end_turn" }));
   const make = (kind: "codex" | "claude", runProviderInvocation: any) => new BridgeEngine({
     surfaceIdentity: "telegram:interactive",
     kind,
@@ -44,13 +43,10 @@ async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKin
     busyMessageMode: "augment",
     pollIntervalMs: 1000,
     workingDir: process.cwd(),
-    hooks: {
-      onProviderFallbackRequested: async (key, reason) => { fallbackRequests.set(key, reason); },
-    },
   }, db, telegram, { runProviderInvocation } as any);
   const engines = { [sourceKind]: make(sourceKind, sourceRun), [targetKind]: make(targetKind, targetRun) } as Record<"codex" | "claude", BridgeEngine>;
   const notices: string[] = [];
-  const deps = { engines, fallbackChain, fallbackRequests, db, notify: async (m: string) => { notices.push(m); } };
+  const deps = { engines, fallbackChain, db, notify: async (m: string) => { notices.push(m); await notify(m); }, onCliSwitched };
   for (const engine of Object.values(engines)) {
     engine.setQueuedMessageHandler(async (queued) => dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, deps));
   }
@@ -64,6 +60,31 @@ async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKin
 }
 
 describe("evidence-based provider recovery through the interactive route owner", () => {
+  it("continues provider fallback while an informational notice is still pending", async () => {
+    let releaseNotice!: () => void;
+    const stalledNotice = new Promise<void>((resolve) => { releaseNotice = resolve; });
+    const sourceRun = vi.fn(async () => { throw submitted("provider unavailable", false); });
+    const { db, targetRun, texts } = await runCodexThenClaude(sourceRun, "codex", false, openDb(":memory:"), () => stalledNotice);
+    try {
+      expect(sourceRun).toHaveBeenCalledTimes(2);
+      expect(targetRun).toHaveBeenCalledTimes(1);
+      expect(texts.filter((text: string) => text === "answer from fallback")).toHaveLength(1);
+    } finally { releaseNotice(); db.close(); }
+  });
+
+  it("continues provider fallback while command-menu refresh is still pending", async () => {
+    let releaseMenu!: () => void;
+    const stalledMenu = new Promise<void>((resolve) => { releaseMenu = resolve; });
+    const sourceRun = vi.fn(async () => { throw submitted("provider unavailable", false); });
+    const { db, targetRun } = await runCodexThenClaude(
+      sourceRun, "codex", false, openDb(":memory:"), undefined, () => stalledMenu,
+    );
+    try {
+      expect(sourceRun).toHaveBeenCalledTimes(2);
+      expect(targetRun).toHaveBeenCalledTimes(1);
+    } finally { releaseMenu(); db.close(); }
+  });
+
   it("settles a committed continue outcome after transport loss with the actual submitted native session", async () => {
     const db = openDb(":memory:");
     const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:committed-native-wake" };
@@ -141,6 +162,25 @@ describe("evidence-based provider recovery through the interactive route owner",
     } finally { db.close(); }
   });
 
+  it("retains one admitted Run and one logical provider route across messaging fallback", async () => {
+    const db = openDb(":memory:");
+    let firstRunId: string | undefined;
+    const sourceRun = vi.fn(async (_bot: unknown, _invocation: unknown, _cwd: unknown, options: any) => {
+      firstRunId = options.eventContext.runId;
+      expect(db.getRun(firstRunId!)?.status).toBe("running");
+      throw submitted("MODEL_CAPACITY_EXHAUSTED", false);
+    });
+    try {
+      const result = await runCodexThenClaude(sourceRun, "codex", false, db);
+      expect(sourceRun).toHaveBeenCalledTimes(1);
+      expect(result.targetRun).toHaveBeenCalledTimes(1);
+      const options = result.targetRun.mock.calls[0][3] as { eventContext: { runId: string } };
+      expect(options.eventContext.runId).toBe(firstRunId);
+      expect(db.getRun(firstRunId!)).toMatchObject({ status: "done", bot: "claude" });
+      expect(result.texts.filter(t => t === "answer from fallback")).toHaveLength(1);
+    } finally { db.close(); }
+  });
+
   it("attempts same-provider recovery before fallback for evidenced unclassified failure", async () => {
     const sourceRun = vi.fn(async () => { throw submitted("Internal error: could not initialise", false); });
     const { db, targetRun, texts } = await runCodexThenClaude(sourceRun);
@@ -169,10 +209,9 @@ describe("evidence-based provider recovery through the interactive route owner",
     } finally { db.close(); }
   });
 
-  it("proves the authorised successor inspects seeded partial work, receives handoff context, and completes remaining work", async () => {
+  it("proves the sole authorised successor inspects seeded partial work and completes remaining work", async () => {
     const db = openDb(":memory:");
     const chatKey = "946";
-    const fallbackRequests = new Map<string, ProviderFallbackReason>();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
     const telegram = client();
 
@@ -185,7 +224,7 @@ describe("evidence-based provider recovery through the interactive route owner",
         throw submitted("Internal error: provider unavailable after reconciliation", true);
       }
       partialWork.step1Executed = true;
-      throw submitted("Internal error: connection lost mid-task", true);
+      throw submitted("MODEL_CAPACITY_EXHAUSTED", true);
     });
 
     const claudeRun = vi.fn(async (_cmd: string, _args: string[], _cwd: string, _opts: any, acpRequest: any) => {
@@ -208,16 +247,13 @@ describe("evidence-based provider recovery through the interactive route owner",
       busyMessageMode: "augment",
       pollIntervalMs: 1000,
       workingDir: process.cwd(),
-      hooks: {
-        onProviderFallbackRequested: async (key, reason) => { fallbackRequests.set(key, reason); },
-      },
     }, db, telegram, { runProviderInvocation } as any);
 
     const engines = {
       codex: make("codex", codexRun),
       claude: make("claude", claudeRun),
     };
-    const deps = { engines, fallbackChain, fallbackRequests, db, notify: async () => {} };
+    const deps = { engines, fallbackChain, db, notify: async () => {} };
     for (const engine of Object.values(engines)) {
       engine.setQueuedMessageHandler(async (queued) => dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, deps));
     }
@@ -228,7 +264,7 @@ describe("evidence-based provider recovery through the interactive route owner",
       message: { message_id: 1, chat: { id: 946, type: "private" }, from: { id: 42, first_name: "T" }, text: "Execute two-step migration" },
     }, chatKey, deps);
 
-    expect(codexRun).toHaveBeenCalledTimes(2);
+    expect(codexRun).toHaveBeenCalledTimes(1);
     expect(claudeRun).toHaveBeenCalledTimes(1);
     expect(partialWork.step1Executed).toBe(true);
     expect(partialWork.step2Executed).toBe(true);
@@ -240,26 +276,27 @@ describe("evidence-based provider recovery through the interactive route owner",
     db.close();
   });
 
-  it("hands an evidenced post-submission failure to the authorised successor", async () => {
+  it("reports an unresolved post-submission failure after one recovery", async () => {
     const sourceRun = vi.fn(async () => { throw submitted("Internal error: connection lost mid-task", true); });
     const { db, targetRun, texts } = await runCodexThenClaude(sourceRun);
     try {
       expect(sourceRun).toHaveBeenCalledTimes(2);
-      expect(targetRun).toHaveBeenCalledTimes(1);
-      expect(texts).toContain("answer from fallback");
+      expect(targetRun).not.toHaveBeenCalled();
+      expect(texts.join("\n")).toMatch(/intent remains unresolved/i);
     } finally { db.close(); }
   });
 
-  it("does not terminate a wrapped, evidenced provider failure during outcome reconciliation", async () => {
+  it("stops after failed outcome reconciliation instead of routing the objective again", async () => {
     const sourceRun = vi.fn(async () => {
       throw new RunOutcomeReconciliationError("provider failed during outcome reconciliation", {
         cause: submitted("AcpSystemError: provider disconnected after tools", true),
       });
     });
-    const { db, targetRun } = await runCodexThenClaude(sourceRun);
+    const { db, targetRun, texts } = await runCodexThenClaude(sourceRun);
     try {
-      expect(sourceRun).toHaveBeenCalledTimes(2);
-      expect(targetRun).toHaveBeenCalledTimes(1);
+      expect(sourceRun).toHaveBeenCalledTimes(1);
+      expect(targetRun).not.toHaveBeenCalled();
+      expect(texts.some(text => text.includes("original intent remains unresolved"))).toBe(true);
     } finally { db.close(); }
   });
 
@@ -271,7 +308,7 @@ describe("evidence-based provider recovery through the interactive route owner",
     } finally { db.close(); }
   });
 
-  it("keeps evidence monotonic across a fresh-session retry and hands off", async () => {
+  it("keeps evidence monotonic across a fresh-session retry and stops even if the inspection attempt failed before submission", async () => {
     let calls = 0;
     const sourceRun = vi.fn(async () => {
       calls += 1;
@@ -281,7 +318,7 @@ describe("evidence-based provider recovery through the interactive route owner",
     const { db, targetRun } = await runCodexThenClaude(sourceRun);
     try {
       expect(sourceRun).toHaveBeenCalledTimes(2);
-      expect(targetRun).toHaveBeenCalledTimes(1);
+      expect(targetRun).not.toHaveBeenCalled();
     } finally { db.close(); }
   });
 
@@ -373,7 +410,6 @@ describe("the surface-neutral route owner consumes the same verdict", () => {
       submitted("usage limit reached", true),
       submitted("Failed to authenticate", false),
       submitted("socket hang up", false),
-      submitted("socket hang up", true),
       attachProviderFailureEvidence(new CliTimeoutError("pre-prompt timeout", "hard"), { promptSubmitted: false }),
     ];
     for (const error of advancing) {

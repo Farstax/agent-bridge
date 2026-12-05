@@ -14,7 +14,8 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
-import { readProcessStartTicks } from "./cliSupervisor.js";
+import { currentBootId, readProcessStartTicks } from "./runOwnedProcesses.js";
+import { hasUncontainedCapacityClaims, isCapacityClaimContained, isLegacyCapacityContainmentCandidate } from "./repositories/executionCapacityRepository.js";
 import { parseRunContinuation, OUTWARD_RUN_ACCEPTED_TURN_PREFIX } from "./runContinuation.js";
 import { ConversationRepository } from "./repositories/conversationRepository.js";
 import { conversationDirectorySettingKey } from "./conversationDirectory.js";
@@ -45,12 +46,6 @@ export type IdleUpgradeAdmission =
   | { state: "admitted"; fence: IdleUpgradeFence }
   | { state: IdleUpgradeState; reason?: IdleUpgradeDeferralReason };
 
-function currentBootId(): string | null {
-  try {
-    const value = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim().toLowerCase();
-    return /^[0-9a-f-]{36}$/.test(value) ? value : null;
-  } catch { return null; }
-}
 
 const TRIGGER_PREFIX = "ab_idle_maintenance_";
 /**
@@ -86,9 +81,6 @@ const TRANSIENT_QUERIES = [
   // Durable queued messages are retained across the release transaction. The
   // fence's UPDATE trigger prevents a queued message becoming claimed after
   // admission, and the INSERT trigger prevents fresh submissions.
-  // An expired claim is relinquished under the existing lease contract;
-  // the capacity owner deletes it on its next acquisition.
-  "SELECT 1 FROM execution_capacity_claims WHERE lease_expires_at IS NULL OR lease_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now') OR strftime('%Y-%m-%dT%H:%M:%fZ', lease_expires_at) IS NULL OR strftime('%Y-%m-%dT%H:%M:%fZ', lease_expires_at) != lease_expires_at LIMIT 1",
   "SELECT 1 FROM settings WHERE key LIKE 'outward-queue-reservation:%' LIMIT 1",
   // Ambiguous is already a terminal receipt state, not an active dispatch.
   // A received receipt is persisted but not dispatching. The update trigger
@@ -183,6 +175,7 @@ function armInterruptedWorkstreamRecovery(db: Database.Database, nowMs: number):
 function idleState(db: Database.Database, options: IdleUpgradeAdmissionOptions = {}): IdleUpgradeState {
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "deferred_busy" : "unknown";
+  if (hasUncontainedCapacityClaims(db, options.interruptActive === true)) return "deferred_busy";
   for (const sql of options.interruptActive ? TRANSIENT_QUERIES : ACTIVE_QUERIES) if (db.prepare(sql).get()) return "deferred_busy";
   const continuationRows = db.prepare(
     "SELECT value FROM settings WHERE key LIKE 'run-continuation:v1:%'",
@@ -224,15 +217,11 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
     SELECT r.surface_identity AS surfaceIdentity, r.chat_id AS chatKey
       FROM event_receipts e LEFT JOIN bridge_runs r ON r.run_id = e.run_id
       WHERE e.status IN ('dispatching', 'run_created')
-    UNION
-    SELECT r.surface_identity, r.chat_id
-      -- run_id identifies the capacity service incarnation, not the Bridge Run.
-      FROM execution_capacity_claims c LEFT JOIN bridge_runs r ON r.run_id = c.execution_id
-      WHERE c.lease_expires_at IS NULL OR c.lease_expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-        OR strftime('%Y-%m-%dT%H:%M:%fZ', c.lease_expires_at) IS NULL
-        OR strftime('%Y-%m-%dT%H:%M:%fZ', c.lease_expires_at) != c.lease_expires_at
+
   `).all() as Array<{ surfaceIdentity: string | null; chatKey: string | null }>;
-  for (const lane of ingress) {
+  const capacity = db.prepare(`SELECT c.claim_id, c.execution_id, c.lease_expires_at, r.surface_identity AS surfaceIdentity, r.chat_id AS chatKey
+    FROM execution_capacity_claims c LEFT JOIN bridge_runs r ON r.run_id = c.execution_id`).all() as Array<{ claim_id: string; execution_id: string; lease_expires_at: string; surfaceIdentity: string | null; chatKey: string | null }>;
+  for (const lane of [...ingress, ...capacity.filter(row => !isCapacityClaimContained(row))]) {
     if (!lane.surfaceIdentity || !lane.chatKey) return false;
     if (conversationDirectorySettingKey({ surfaceIdentity: lane.surfaceIdentity, chatKey: lane.chatKey }) === directoryKey) return false;
   }
@@ -260,7 +249,8 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
 function interruptibleDeferralReason(db: Database.Database): IdleUpgradeDeferralReason {
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "existing_fence" : "unknown";
-  const reasons = ["capacity_claim", "outward_reservation", "event_dispatch"] as const;
+  if (hasUncontainedCapacityClaims(db, true)) return "capacity_claim";
+  const reasons = ["outward_reservation", "event_dispatch"] as const;
   for (let i = 0; i < TRANSIENT_QUERIES.length; i++) {
     if (db.prepare(TRANSIENT_QUERIES[i]).get()) return reasons[i];
   }
@@ -330,6 +320,43 @@ export function tryAdmitIdleUpgrade(dbPath: string, ownerPid = process.pid, opti
     });
   } catch { return { state: "unknown" }; }
   finally { db?.close(); }
+}
+
+/** Called only by the guarded rollout's offline reconciliation phase, after
+ * all cohort services and SQLite writers have been stopped and verified.
+ * An active fence identifies the still-live rollout owner; expiry alone
+ * cannot authorize this cleanup. The outer rollout rechecks containment
+ * after the offline command and rolls back on failure. */
+export function reconcileContainedLegacyCapacityClaims(db: Database.Database, reason: string): void {
+  const rows = db.prepare("SELECT * FROM execution_capacity_claims WHERE length(claim_id) = 36").all() as Array<{
+    claim_id: string; execution_id: string; lease_expires_at: string; service_id: string; run_id: string; acquisition_id: string;
+  }>;
+  if (!rows.length) return;
+  const { fence } = storedFence(db);
+  if (!fence || fence.bootId !== currentBootId() || readProcessStartTicks(fence.pid) !== fence.startTicks) {
+    throw new Error("legacy capacity reconciliation requires the live guarded rollout owner");
+  }
+  const now = Date.now();
+  // Do not let a survivor of the old cohort or an unreadable process table
+  // become a reclaimed slot, even under the rollout fence.
+  if (rows.some(row => !isLegacyCapacityContainmentCandidate(row, now))) {
+    throw new Error("legacy capacity claim containment is unproven");
+  }
+  const at = new Date(now).toISOString();
+  db.transaction(() => {
+    if (storedFence(db).fence?.token !== fence.token) throw new Error("rollout fence changed");
+    for (const row of rows) {
+      const removed = db.prepare(`DELETE FROM execution_capacity_claims WHERE claim_id = ? AND service_id = ?
+        AND run_id = ? AND acquisition_id = ? AND execution_id = ? AND lease_expires_at = ?`)
+        .run(row.claim_id, row.service_id, row.run_id, row.acquisition_id, row.execution_id, row.lease_expires_at);
+      if (removed.changes !== 1) throw new Error("legacy capacity claim changed during containment");
+      db.prepare(`INSERT INTO reconciliation_audit
+        (id, kind, subject_id, status, reason, before_json, after_json, created_at, completed_at)
+        VALUES (?, 'capacity_claim', ?, 'completed', ?, ?, ?, ?, ?)`)
+        .run(randomUUID(), row.claim_id, reason, JSON.stringify(row),
+          JSON.stringify({ processState: "absent", containmentState: "proven", retired: true }), at, at);
+    }
+  }).immediate();
 }
 
 /** Exact owner token is required, including for rollback and pre-stop failure. */

@@ -131,6 +131,100 @@ describe("BridgeEngine", () => {
     } as any, db, makeMockClient(), {})).toThrow("BridgeEngine surfaceIdentity is required");
   });
 
+  describe("claimed message durable terminal settlement", () => {
+    it("passes an owned-lane fenced settlement result through without retrying or replaying the provider", async () => {
+      const { BridgeEngine } = await import("../src/engine.js");
+      const { EventStore } = await import("../src/events/store.js");
+      const runCli = vi.fn().mockResolvedValue(cursorResult("finished", "s1"));
+      const engine = new BridgeEngine({ surfaceIdentity: "test", kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["42"]), executionMode: "safe", busyMessageMode: "queue", pollIntervalMs: 1000,
+        workingDir: process.cwd() }, db, makeMockClient(), acpEngineExec(runCli));
+      const original = EventStore.settleAcceptedRun;
+      let settlements = 0;
+      const fault = vi.spyOn(EventStore, "settleAcceptedRun").mockImplementation((...args) => {
+        settlements += 1;
+        return settlements <= 2 ? { kind: "fenced" } : original(...args);
+      });
+      try {
+        await engine.handleMessages([makeMessage("never replay settlement-fenced work")]);
+        expect(settlements).toBe(2);
+        expect(runCli).toHaveBeenCalledTimes(1);
+        expect(db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "cancelled" }]);
+      } finally { fault.mockRestore(); }
+    });
+
+    it("keeps the lane fenced and recovers after settlement writes fail beyond the short retry budget", async () => {
+      const { BridgeEngine } = await import("../src/engine.js");
+      const { EventStore } = await import("../src/events/store.js");
+      db.close();
+      db = openDb(dbPath, { lockLeaseMs: 300 });
+      let unblock!: () => void;
+      const providerGate = new Promise<void>((resolve) => { unblock = resolve; });
+      const runCli = vi.fn().mockImplementationOnce(async () => { await providerGate; return cursorResult("first", "s1"); })
+        .mockResolvedValue(cursorResult("second", "s2"));
+      const engine = new BridgeEngine({ surfaceIdentity: "test", kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["42"]), executionMode: "safe", busyMessageMode: "queue", pollIntervalMs: 1000, workingDir: process.cwd() }, db, makeMockClient(), acpEngineExec(runCli));
+      const original = EventStore.settleAcceptedRun;
+      let failures = 0;
+      const fault = vi.spyOn(EventStore, "settleAcceptedRun").mockImplementation((...args) => {
+        if (failures++ < 12) throw new Error("injected settlement failure");
+        return original(...args);
+      });
+      try {
+        const first = engine.handleMessages([makeMessage("first")]);
+        await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(1));
+        await engine.handleMessages([makeMessage("second")]);
+        unblock();
+        await first.catch(() => undefined);
+        await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(2), { timeout: 5000 });
+        await vi.waitFor(() => expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "failed" }, { status: "done" }]));
+        expect(failures).toBeGreaterThan(12);
+      } finally { unblock(); fault.mockRestore(); }
+    }, 10000);
+    it.each(["telegram:interactive", "discord:interactive", "slack:interactive"])(
+      "commits Run, history and exact queue retirement together on %s",
+      async (surfaceIdentity) => {
+        const { BridgeEngine } = await import("../src/engine.js");
+        const runCli = vi.fn().mockResolvedValue(cursorResult("finished", "settlement-session"));
+        const engine = new BridgeEngine({
+          surfaceIdentity, kind: "grok",
+          botConfig: { command: "grok", modelPreference: [] },
+          allowedUserIds: new Set(["42"]), executionMode: "safe",
+          busyMessageMode: "queue", pollIntervalMs: 1000, workingDir: process.cwd(),
+        }, db, makeMockClient(), acpEngineExec(runCli));
+        const identity = { surfaceIdentity, chatKey: "100" };
+        const id = db.enqueueMsg(surfaceIdentity, "100", {
+          prompt: "complete this objective", chatId: 100, chatType: "private", userId: 42,
+        });
+        // A second SQLite connection observes the durable state at the exact
+        // receipt-retirement boundary. In-flight transaction writes must not
+        // yet be visible; this is the state a restart could actually read.
+        const reader = openDb(dbPath);
+        const observed: Array<{ status: unknown; turns: number }> = [];
+        db.raw.function("observe_terminal_receipt_boundary", () => {
+          observed.push({
+            status: reader.getLatestRunForConversation(identity)?.status,
+            turns: reader.getConvStatus("100", surfaceIdentity).turnCount,
+          });
+          return 0;
+        });
+        db.raw.exec(`CREATE TEMP TRIGGER observe_terminal_receipt AFTER DELETE ON pending_messages
+          WHEN OLD.id = ${id}
+          BEGIN SELECT observe_terminal_receipt_boundary(); END;`);
+        try {
+          await engine.recoverPendingQueue("100");
+          expect(runCli).toHaveBeenCalledTimes(1);
+          expect(observed).toEqual([{ status: "running", turns: 0 }]);
+          expect(reader.getLatestRunForConversation(identity)?.status).toBe("done");
+          expect(reader.getConvStatus("100", surfaceIdentity).turnCount).toBe(2);
+          expect(reader.hasAnyPendingMessageId(surfaceIdentity, "100", [id])).toBe(false);
+        } finally {
+          reader.close();
+        }
+      },
+    );
+  });
+
   describe("handoff consumption", () => {
     it("clears a pending handoff mark after the first turn for that chat+CLI", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
@@ -1058,8 +1152,8 @@ describe("BridgeEngine", () => {
     });
   });
 
-  describe("onCapacityExhausted hook", () => {
-    it("defers the queued capacity message until the final recovery attempt", async () => {
+  describe("exhausted provider capacity", () => {
+    it("rejects a fabricated queue claim and settles an actual exhausted admission once", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const runCli = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
       const client = makeMockClient();
@@ -1093,10 +1187,14 @@ describe("BridgeEngine", () => {
         queueRecoveryAttempt: 2,
       } as any);
 
+      expect(runCli).not.toHaveBeenCalled();
       expect(client.sendMessage).not.toHaveBeenCalled();
+      const id = db.enqueueMsg("test", "100", { prompt: "hello", chatId: 100, chatType: "private", userId: 42 });
+      const claimed = db.claimNextPendingMsg(laneHandle!);
+      expect(claimed?.id).toBe(id);
 
       await engine.executeClaimedMessage({
-        id: 1,
+        id,
         chatKey: "100",
         prompt: "hello",
         chatId: 100,
@@ -1109,14 +1207,14 @@ describe("BridgeEngine", () => {
         queueRecoveryAttempt: 3,
       } as any);
 
+      expect(runCli).toHaveBeenCalledTimes(1);
       expect(client.sendMessage).toHaveBeenCalledTimes(1);
     });
 
-    it("calls onCapacityExhausted when CLI throws a capacity error", async () => {
+    it("reports an exhausted capacity rejection once to the user", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const runCli = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
       const client = makeMockClient();
-      const exhaustedChats: string[] = [];
       const engine = new BridgeEngine(
         {
           surfaceIdentity: "test",
@@ -1125,7 +1223,6 @@ describe("BridgeEngine", () => {
           allowedUserIds: new Set(["42"]),
           executionMode: "safe",
           pollIntervalMs: 1000, workingDir: process.cwd(),
-          hooks: { onCapacityExhausted: async (chatKey) => { exhaustedChats.push(chatKey); } },
         },
         db,
         client,
@@ -1133,17 +1230,16 @@ describe("BridgeEngine", () => {
       );
 
       await engine.handleMessages([makeMessage("hello")]);
-      expect(exhaustedChats).toHaveLength(1);
-      expect(exhaustedChats[0]).toBe("100");
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+      expect(db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "failed" }]);
     });
 
-    it("signals auth-required fallback without sending the masked provider error", async () => {
+    it("never sends the masked provider error", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const runCli = vi.fn().mockRejectedValue(
         attachProviderFailureEvidence(new Error("Internal error: Failed to authenticate: OAuth session expired and could not be refreshed"), { promptSubmitted: false }),
       );
       const client = makeMockClient();
-      const authRequired = vi.fn();
       const engine = new BridgeEngine(
         {
           surfaceIdentity: "test",
@@ -1152,7 +1248,6 @@ describe("BridgeEngine", () => {
           allowedUserIds: new Set(["42"]),
           executionMode: "safe",
           pollIntervalMs: 1000, workingDir: process.cwd(),
-          hooks: { onAuthRequired: authRequired },
         },
         db,
         client,
@@ -1161,35 +1256,10 @@ describe("BridgeEngine", () => {
 
       await engine.handleMessages([makeMessage("hello")]);
 
-      expect(authRequired).toHaveBeenCalledOnce();
-      expect(authRequired).toHaveBeenCalledWith("100");
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
       expect(client.sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({
         text: expect.stringContaining("Internal error"),
       }));
-    });
-
-    it("does not call onCapacityExhausted for non-capacity errors", async () => {
-      const { BridgeEngine } = await import("../src/engine.js");
-      const runCli = vi.fn().mockRejectedValue(new Error("some other error"));
-      const client = makeMockClient();
-      const exhaustedCalled = vi.fn();
-      const engine = new BridgeEngine(
-        {
-          surfaceIdentity: "test",
-          kind: "codex",
-          botConfig: { command: "codex", modelPreference: [] },
-          allowedUserIds: new Set(["42"]),
-          executionMode: "safe",
-          pollIntervalMs: 1000, workingDir: process.cwd(),
-          hooks: { onCapacityExhausted: exhaustedCalled },
-        },
-        db,
-        client,
-        acpEngineExec(runCli),
-      );
-
-      await engine.handleMessages([makeMessage("hello")]);
-      expect(exhaustedCalled).not.toHaveBeenCalled();
     });
 
     it("clears session ID, remembers recent turns, and retries with context on invalid session error", async () => {
@@ -2175,7 +2245,7 @@ describe("BridgeEngine", () => {
       expect(sentText).not.toContain("model-2");
     });
 
-    it("settles Run as failed and does not strand running state when onProviderFallbackRequested rejects", async () => {
+    it("settles Run as failed and does not strand running state when the failure notice rejects", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const client = makeMockClient();
       const runCli = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("rate limit reached"), { promptSubmitted: false }));
@@ -2188,17 +2258,13 @@ describe("BridgeEngine", () => {
           executionMode: "safe",
           pollIntervalMs: 1000,
           workingDir: process.cwd(),
-          hooks: {
-            onProviderFallbackRequested: async () => {
-              throw new Error("network partition during fallback notification");
-            },
-          },
         },
         db,
         client,
         acpEngineExec(runCli),
       );
 
+      client.sendMessage.mockRejectedValue(new Error("network partition during failure notice"));
       await engine.handleMessages([makeMessage("do work")]);
       const runs = db.raw.prepare("SELECT * FROM bridge_runs").all() as any[];
       expect(runs).toHaveLength(1);

@@ -1,4 +1,5 @@
 import type { TelegramMessage, TelegramUpdate } from "./types.js";
+import type { InteractiveProviderRouting } from "./engine.js";
 
 export interface InteractiveAttachment {
   fileId: string;
@@ -36,6 +37,10 @@ export interface InteractiveTurnInput {
   surroundingContext?: InteractiveSurroundingContextMessage[];
   /** Internal authoritative correlation for a previously claimed scheduled occurrence. */
   scheduledOccurrenceKey?: string;
+  /** Original supervised ordinary wake claimant; never populated from transport input. */
+  continuationClaimToken?: string;
+  /** Trusted in-process route configuration, carried through media batching. */
+  providerRouting?: InteractiveProviderRouting;
   /** Internal work that may run immediately on an idle lane but must never interrupt or augment an active lane. */
   queueOnly?: boolean;
   /** Mechanical execution mode override for the turn. */

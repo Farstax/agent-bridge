@@ -14,7 +14,7 @@ import dotenv from "dotenv";
 import { WebClient } from "@slack/web-api";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
-import { getExecutionProcessState, shutdownCliProcesses } from "./cliSupervisor.js";
+import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
 import { BridgeEngine } from "./engine.js";
@@ -34,7 +34,6 @@ import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { ScheduledRoutineRunner, buildScheduledInteractiveTurn } from "./scheduledRoutines.js";
 import { RunContinuationRunner, buildTelegramRunContinuationTurn } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
-import { createCapacityFallbackRequestedHook } from "./providers/capacityFallbackHook.js";
 import { SlackClient } from "./slack.js";
 import { loadSlackConfig, SlackConfigError } from "./slackConfig.js";
 import {
@@ -171,8 +170,6 @@ const executionCapacityDb = openExecutionCapacityCoordinator(executionCapacity, 
 const client = new SlackClient(web as unknown as import("./slack.js").SlackPostingClient);
 const cliChain = parseCliChain(process.env.INTERACTIVE_CLI_CHAIN, { allowed: interactiveChainKinds(), fallback: ["codex", "claude", "antigravity", "grok", "cursor"] });
 const fallbackChain = new ProviderFallbackChain(cliChain, db, surfaceIdentity, (cli) => getAvailableCliKinds().has(cli as CliKind));
-const fallbackRequests = new Map<string, import("./engine.js").ProviderFallbackReason>();
-const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>();
 
 const CLI_KINDS: CliKind[] = interactiveChainKinds();
 const engines = Object.fromEntries(CLI_KINDS.map((kind) => [kind, new BridgeEngine({
@@ -189,11 +186,10 @@ const engines = Object.fromEntries(CLI_KINDS.map((kind) => [kind, new BridgeEngi
   maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
   executionCapacityDb: executionCapacityDb ?? undefined,
   hooks: {
-    onProviderFallbackRequested: createCapacityFallbackRequestedHook(kind, {
-      fallbackRequests,
-      capacityFallbackAttempts,
-      fetchCodexCapacityResetAt,
-    }),
+    onRunInterrupted: async (run) => {
+      const { channel, thread } = nativeCoordinates(run.chat_id);
+      await notifyNative(channel, thread, "Agent Bridge restarted. The active task was interrupted. Reply `provide update` or `continue` to resume.");
+    },
   },
 }, db, client)])) as Record<CliKind, BridgeEngine>;
 
@@ -207,7 +203,7 @@ async function notifyNative(channel: string, thread: string | undefined, text: s
     .catch((error) => console.warn(`${TAG} notice delivery failed`, safeSlackErrorCode(error)));
 }
 const dispatchDeps = (channel: string, thread: string | undefined, chatKey: string) => ({
-  surfaceIdentity, engines, fallbackChain, fallbackRequests, capacityFallbackAttempts, db,
+  surfaceIdentity, engines, fallbackChain, deferCapacity: true, fetchCodexCapacityResetAt, db,
   notify: async (msg: string) => { await notifyNative(channel, thread, msg); },
 });
 
@@ -236,23 +232,6 @@ const receiptRuntime = createSlackReceiptRuntime({
   onAdmissionDegraded: (reason) => status.transition("connected", reason === "storage" ? "database_unavailable" : "socket_error"),
   onAdmissionRecovered: () => status.clearDegraded(),
 });
-let reconciliationReady: Promise<void> = Promise.resolve();
-
-reconciliationReady = db.reconcileOrphanedRuns({
-  candidateRuns: db.listRunningRuns(surfaceIdentity),
-  minAgeMs: Number(process.env.ORPHAN_RECONCILIATION_MIN_AGE_MS || 10 * 60 * 1000),
-  processState: (run) => getExecutionProcessState(run.run_id),
-  containmentState: (_run, processState) => processState === "absent" ? "proven" : "ambiguous",
-  onReconciled: async (run) => {
-    const { channel, thread } = nativeCoordinates(run.chat_id);
-    await notifyNative(channel, thread, "Agent Bridge restarted. The active task was interrupted. Reply `provide update` or `continue` to resume.");
-  },
-}).then(() => undefined).catch((error) => {
-  console.error(`${TAG} orphan reconciliation failed`, error);
-  throw error;
-});
-receiptRuntime.gateOn(reconciliationReady);
-
 await engines.codex.recoverPendingQueues();
 
 // ── Scheduled routines and continuations (previously established coordinates only) ──
@@ -276,7 +255,7 @@ runContinuationRunner = new RunContinuationRunner(db, surfaceIdentity, async (co
   if (!engines[provider]) throw new Error(`continuation provider is unavailable: ${provider}`);
   fallbackChain.setActiveCli(continuation.chatKey, provider);
   const turn = buildTelegramRunContinuationTurn(continuation, scheduledActorId);
-  return dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId, continuation.chatKey), new Set([provider]));
+  return dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId, continuation.chatKey));
 }, undefined, {
   onCapacityExpired: async (continuation) => {
     const { channel, thread } = nativeCoordinates(continuation.chatKey);
@@ -296,11 +275,15 @@ const socket = new VerifiedSocketModeClient(
       // A token that belongs to another app is a permanent misconfiguration:
       // record it, stop serving and exit without a restart loop.
       socketRejected = true;
+      requestServiceShutdown();
       scheduledRoutineRunner?.stop();
       runContinuationRunner?.stop();
-      shutdownCliProcesses();
-      try { db.close(); } catch { /* best effort */ }
-      fail(code, "the app-level token does not belong to the verified app; refusing to serve events", status);
+      void (async () => {
+        const containment = shutdownCliProcessesAndWait();
+        await Promise.all([containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
+        try { db.close(); } catch { /* best effort */ }
+        fail(code, "the app-level token does not belong to the verified app; refusing to serve events", status);
+      })();
     },
   },
 );
@@ -316,11 +299,13 @@ for (const eventType of ["message", "app_mention"]) {
 
 const shutdown = async (signal: string) => {
   console.log(`${TAG} ${signal} received, shutting down...`);
+  requestServiceShutdown();
   scheduledRoutineRunner?.stop();
   runContinuationRunner?.stop();
-  await socket.disconnect().catch(() => undefined);
+  const disconnected = socket.disconnect().catch(() => undefined);
   status.stop("disconnected");
-  shutdownCliProcesses();
+  const containment = shutdownCliProcessesAndWait();
+  await Promise.all([disconnected, containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   db.close();
   process.exit(0);
 };
@@ -351,11 +336,12 @@ try {
   // Transient: exit so the service manager restarts with fresh state.
   fail("socket_error", "socket could not be established", status, 1);
 }
-reconciliationReady
-  .then(async () => {
-    await receiptRuntime.recoverReceipts();
-    scheduledRoutineRunner?.start();
-    runContinuationRunner?.start();
+receiptRuntime.recoverReceipts()
+  .then(() => {
+    if (!isShutdownRequested()) {
+      scheduledRoutineRunner?.start();
+      runContinuationRunner?.start();
+    }
   })
   .catch((error) => {
     console.error(`${TAG} startup recovery failed`, safeSlackErrorCode(error));

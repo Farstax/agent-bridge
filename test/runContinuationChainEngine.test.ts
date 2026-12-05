@@ -7,7 +7,9 @@ import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { BridgeEngine } from "../src/engine.js";
 import {
   buildTelegramRunContinuationTurn,
+  claimDueRunContinuation,
   linkRunContinuationRun,
+  settleRunContinuation,
   listRunContinuations,
   requestRunContinuation,
   scanRunContinuations,
@@ -25,22 +27,20 @@ describe("engine integration of the continuation chain limit (#1084)", () => {
     const scope = { surfaceIdentity: "telegram:interactive", chatKey };
     // Build 19 completed hops, then a pending 20th continuation (depth 20).
     let previous: string | null = null;
+    let now = Date.now() - 100_000;
     for (let i = 0; i < 20; i += 1) {
       const runId = `hop-${i}`;
+      const claim = previous ? claimDueRunContinuation(db, previous, now) : null;
+      if (previous) expect(claim).not.toBeNull();
       db.insertRun(runId, scope, "claude");
-      if (previous) linkRunContinuationRun(db, previous, runId);
-      requestRunContinuation(db, { originRunId: runId, ...scope, provider: "claude", reason: "CI pending", afterSeconds: 5 }, 1_000);
+      if (previous) expect(linkRunContinuationRun(db, previous, runId, claim?.claimToken)).toBe(true);
+      requestRunContinuation(db, { originRunId: runId, ...scope, provider: "claude", reason: "CI pending", afterSeconds: 5 }, now);
+      persistProviderSession(db, scope, "claude", `session-${runId}`, runId);
+      expect(db.updateRunCompleted(runId, "done", `session-${runId}`)).toBe(true);
+      if (previous) settleRunContinuation(db, previous, "completed", undefined, now, claim?.claimToken);
       previous = runId;
+      now += 5_000;
     }
-    const lastRun = db.getRun("hop-19");
-    persistProviderSession(db, scope, "claude", "session-hop-19", "hop-19");
-    expect(db.updateRunCompleted("hop-19", "done", "session-hop-19")).toBe(true);
-    for (let i = 0; i < 19; i += 1) {
-      persistProviderSession(db, scope, "claude", `session-hop-${i}`, `hop-${i}`);
-      db.updateRunCompleted(`hop-${i}`, "done", `session-hop-${i}`);
-    }
-    persistProviderSession(db, scope, "claude", "session-hop-19", "hop-19");
-    void lastRun;
 
     const sendMessage = vi.fn().mockResolvedValue({ ok: true, result: { message_id: 1 } });
     let observed: { successor?: string; threw?: string; outcome?: string | null } = {};
@@ -85,7 +85,7 @@ describe("engine integration of the continuation chain limit (#1084)", () => {
       sendDocument: vi.fn().mockResolvedValue({ ok: true }),
     } as any, { runProviderInvocation: provider } as any);
 
-    await scanRunContinuations(db, "telegram:interactive", async (c) => engine.handleInteractiveTurn(buildTelegramRunContinuationTurn(c, "42")), 6_000);
+    await scanRunContinuations(db, "telegram:interactive", async (c) => engine.handleInteractiveTurn(buildTelegramRunContinuationTurn(c, "42")), now);
 
     expect(provider).toHaveBeenCalled();
     expect(observed.threw).toMatch(/continuation limit/i);

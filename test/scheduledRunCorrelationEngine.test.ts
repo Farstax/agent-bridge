@@ -191,7 +191,6 @@ describe("authoritative scheduled Run correlation", () => {
       const intendedAt = "2026-09-01T20:05:00.000Z";
       expect(claimScheduledRoutineOccurrence(db, routine.id, intendedAt)).toBe(true);
       const occurrenceKey = scheduledOccurrenceKey(routine.id, intendedAt);
-      const exhaustedChats = new Set<string>();
       const claudeCli = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
       const codexCli = vi.fn().mockResolvedValue({ text: "ROUTINE_TEST_OK", sessionId: "11111111-2222-4333-8444-555555555555", stopReason: "end_turn" as const });
       const claude = new BridgeEngine({
@@ -201,7 +200,6 @@ describe("authoritative scheduled Run correlation", () => {
         allowedUserIds: new Set(["42"]),
         executionMode: "safe",
         pollIntervalMs: 1000, workingDir: process.cwd(),
-        hooks: { onCapacityExhausted: async (chatKey) => { exhaustedChats.add(chatKey); } },
       }, db, mockClient(), acpEngineExec(claudeCli));
       const codex = new BridgeEngine({
         surfaceIdentity: "telegram:interactive",
@@ -215,7 +213,6 @@ describe("authoritative scheduled Run correlation", () => {
         engines: { cursor: claude, antigravity: codex },
         fallbackChain: new ProviderFallbackChain(["cursor", "antigravity"], db, "telegram:interactive",
          () => true),
-        exhaustedChats,
         db,
         notify: async () => undefined,
       };

@@ -20,7 +20,7 @@
 import dotenv from "dotenv";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
-import { getExecutionProcessState, shutdownCliProcesses } from "./cliSupervisor.js";
+import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
 import { DiscordClient, type DiscordUpdate } from "./discord.js";
@@ -49,7 +49,6 @@ import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { ScheduledRoutineRunner, buildScheduledInteractiveTurn } from "./scheduledRoutines.js";
 import { RunContinuationRunner, buildDiscordRunContinuationTurn, cancelPendingRunContinuationsForChat } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
-import { createCapacityFallbackRequestedHook } from "./providers/capacityFallbackHook.js";
 
 dotenv.config({
   path: process.env.BRIDGE_ENV_FILE || ".env.discord-interactive",
@@ -113,46 +112,26 @@ const cliChain = parseCliChain(
   { allowed: interactiveChainKinds(), fallback: ["codex", "claude", "antigravity", "grok", "cursor"] },
 );
 const fallbackChain = new ProviderFallbackChain(cliChain, db, "discord:interactive", (cli) => getAvailableCliKinds().has(cli as CliKind));
-const fallbackRequests = new Map<string, import("./engine.js").ProviderFallbackReason>();
-const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>();
 let scheduledRoutineRunner: ScheduledRoutineRunner | null = null;
 let runContinuationRunner: RunContinuationRunner | null = null;
 // ── DiscordClient ─────────────────────────────────────────────────────────────
 
-let reconciliationReady: Promise<void> = new Promise(() => {});
 const client = new DiscordClient({
   token,
   applicationId,
   guildId: process.env.DISCORD_GUILD_ID,
   onUpdate: (update: DiscordUpdate) => {
-    reconciliationReady
-      .then(() => handleDiscordUpdate(update))
-      .catch((err) => console.error("[discord-interactive] update blocked during startup recovery", err));
+    handleDiscordUpdate(update).catch((err) => console.error("[discord-interactive] update handling failed", err));
   },
   onReady: () => {
+    if (isShutdownRequested()) return;
     console.log("[discord-interactive] gateway ready");
     registerCommands().catch((err) =>
       console.warn("[discord-interactive] command registration failed", err),
     );
-    reconciliationReady = db.reconcileOrphanedRuns({
-      candidateRuns: db.listRunningRuns("discord:interactive"),
-      minAgeMs: Number(process.env.ORPHAN_RECONCILIATION_MIN_AGE_MS || 10 * 60 * 1000),
-      processState: (run) => getExecutionProcessState(run.run_id),
-      containmentState: (_run, processState) => processState === "absent" ? "proven" : "ambiguous",
-      onReconciled: async (run) => {
-        await client.sendMessage({
-          chat_id: run.chat_id,
-          text: "⚠️ **Agent bridge restarted.** The active task was interrupted. You can reply with `provide update` or `continue` to resume.",
-        }).catch((err) => console.error(`Failed to send restart notification to Discord channel ${run.chat_id}`, err));
-      },
-     }).then(() => undefined).catch((err) => {
-       console.error("[discord-interactive] orphan reconciliation failed", err);
-       throw err;
-     });
-    void reconciliationReady.then(() => {
-      scheduledRoutineRunner?.start();
-      runContinuationRunner?.start();
-    });
+    if (isShutdownRequested()) return;
+    scheduledRoutineRunner?.start();
+    runContinuationRunner?.start();
   },
   onError: (err) => console.error("[discord-interactive] gateway error", err),
 });
@@ -178,11 +157,10 @@ const engines = Object.fromEntries(
         maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
         executionCapacityDb: executionCapacityDb ?? undefined,
         hooks: {
-          onProviderFallbackRequested: createCapacityFallbackRequestedHook(kind, {
-            fallbackRequests,
-            capacityFallbackAttempts,
-            fetchCodexCapacityResetAt,
-          }),
+          onRunInterrupted: async (run) => { await client.sendMessage({
+            chat_id: run.chat_id,
+            text: "⚠️ **Agent bridge restarted.** The active task was interrupted. You can reply with `provide update` or `continue` to resume.",
+          }); },
         },
       },
       db,
@@ -194,7 +172,7 @@ const engines = Object.fromEntries(
 for (const engine of Object.values(engines)) {
   engine.setQueuedMessageHandler(async (queued) => {
     return dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, {
-      surfaceIdentity: "discord:interactive", engines, fallbackChain, fallbackRequests, capacityFallbackAttempts, db,
+      surfaceIdentity: "discord:interactive", engines, fallbackChain, deferCapacity: true, fetchCodexCapacityResetAt, db,
       notify: async (msg) => { await client.sendMessage({ chat_id: queued.chatKey, text: msg }); },
     });
   });
@@ -224,8 +202,8 @@ if (scheduledOwnerKey && scheduledActorId) {
       return await dispatchInteractiveTurnWithFallback(turn, {
         engines,
         fallbackChain,
-        fallbackRequests,
-        capacityFallbackAttempts,
+        deferCapacity: true,
+        fetchCodexCapacityResetAt,
         db,
         notify: async (msg) => { await client.sendMessage({ chat_id: routine.chatKey, text: msg }); },
       });
@@ -248,11 +226,11 @@ if (scheduledActorId) {
       return dispatchInteractiveTurnWithFallback(turn, {
         engines,
         fallbackChain,
-        fallbackRequests,
-        capacityFallbackAttempts,
+        deferCapacity: true,
+        fetchCodexCapacityResetAt,
         db,
         notify: async (msg) => { await client.sendMessage({ chat_id: continuation.chatKey, text: msg }); },
-      }, new Set([provider]));
+      });
     },
     undefined,
     {
@@ -390,8 +368,8 @@ async function handleMessage(d: any): Promise<void> {
   await dispatchInteractiveTurnWithFallback(turn, {
     engines,
     fallbackChain,
-    fallbackRequests,
-    capacityFallbackAttempts,
+    deferCapacity: true,
+    fetchCodexCapacityResetAt,
     db,
     notify: async (msg) => {
       await client.sendMessage({ chat_id: channelId, text: msg });
@@ -496,7 +474,8 @@ async function handleInteraction(d: any): Promise<void> {
       await dispatchInteractiveTurnWithFallback(resolution.turn, {
         engines,
         fallbackChain,
-        fallbackRequests,
+        deferCapacity: true,
+        fetchCodexCapacityResetAt,
         db,
         notify: async (text) => { await client.sendMessage({ chat_id: channelId, text }); },
       });
@@ -528,7 +507,8 @@ async function handleInteraction(d: any): Promise<void> {
     await dispatchInteractiveTurnWithFallback(turn, {
       engines,
       fallbackChain,
-      fallbackRequests,
+      deferCapacity: true,
+      fetchCodexCapacityResetAt,
       db,
       notify: async (text) => { await client.sendMessage({ chat_id: channelId, text }); },
     });
@@ -539,10 +519,12 @@ async function handleInteraction(d: any): Promise<void> {
 
 const shutdown = async (signal: string) => {
   console.log(`[discord-interactive] ${signal} received, shutting down...`);
+  requestServiceShutdown();
   scheduledRoutineRunner?.stop();
   runContinuationRunner?.stop();
   client.destroy();
-  shutdownCliProcesses();
+  const containment = shutdownCliProcessesAndWait();
+  await Promise.all([containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   db.close();
   process.exit(0);
 };

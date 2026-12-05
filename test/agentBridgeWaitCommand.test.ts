@@ -1,3 +1,4 @@
+import { admitSuccessor } from "./support/admitSuccessor.js";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,7 +60,7 @@ describe("agent-bridge-wait executable", () => {
     persistProviderSession(reopened, { surfaceIdentity: "telegram:interactive", chatKey: "123" }, "codex", "resumable-session", originRunId);
     expect(reopened.updateRunCompleted(originRunId, "done", "resumable-session")).toBe(true);
     let dispatchCount = 0;
-    const dispatch = async () => { dispatchCount += 1; };
+    const dispatch = async (wake: Parameters<typeof admitSuccessor>[1]) => { dispatchCount += 1; admitSuccessor(reopened, wake); };
     await scanRunContinuations(reopened, "telegram:interactive", dispatch, Date.now() + 6_000);
     await scanRunContinuations(reopened, "telegram:interactive", dispatch, Date.now() + 7_000);
     expect(dispatchCount).toBe(1);

@@ -81,8 +81,6 @@ describe("interactive capacity fallback durable admission", () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
-    const fallbackRequests = new Map<string, import("../src/engine.js").ProviderFallbackReason>();
-    const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string }>();
     const notifications: string[] = [];
     const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
     const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
@@ -95,12 +93,6 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey, reason, context) => {
-            fallbackRequests.set(chatKey, reason);
-            if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-          },
-        },
       },
       db,
       client,
@@ -110,8 +102,7 @@ describe("interactive capacity fallback durable admission", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: async (message: string) => { notifications.push(message); },
     };
@@ -174,14 +165,13 @@ describe("interactive capacity fallback durable admission", () => {
       expect(db.pendingMsgCount("telegram:interactive", "100")).toBe(0);
       await new Promise((resolve) => setTimeout(resolve, 150));
       expect(run).toHaveBeenCalledOnce();
-      expect(client.sendMessage.mock.calls.map(([body]: [any]) => body.text)).toContain("Error: Completion could not be verified safely. Please retry this request.");
+      expect(client.sendMessage.mock.calls.map(([body]: [any]) => body.text)).toContain("Error: Completion could not be verified safely. Inspect prior results before repeating work.");
     } finally { db.close(); }
   });
 
   it("reports completion as unverified without replaying when an abandoned Claude preview cannot be deleted", async () => {
 
     const db = openDb(":memory:");
-    const exhaustedChats = new Set<string>();
     const client = makeMockClient();
     client.deleteMessage.mockRejectedValue(new Error("Telegram delete failed"));
     const fallbackChain = new ProviderFallbackChain(["claude", "antigravity"], db, "telegram:interactive",
@@ -204,14 +194,13 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1000,
-        hooks: { onCapacityExhausted: async (chatKey: string) => { exhaustedChats.add(chatKey); } },
       },
       db,
       client,
       { runCli, runProviderInvocation: asAcpAdapter(runCli) },
     );
     const engines = { claude: makeEngine("claude", claudeRun), codex: makeEngine("codex", codexRun) };
-    const deps = { engines, fallbackChain, exhaustedChats, db, notify: async (message: string) => { notifications.push(message); } };
+    const deps = { engines, fallbackChain, db, notify: async (message: string) => { notifications.push(message); } };
 
     try {
       setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, "claude");
@@ -241,7 +230,6 @@ describe("interactive capacity fallback durable admission", () => {
 
   it("removes an abandoned Claude answer preview before publishing the fallback answer", async () => {
     const db = openDb(":memory:");
-    const exhaustedChats = new Set<string>();
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["claude", "antigravity"], db, "telegram:interactive",
          () => true);
@@ -260,14 +248,13 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1000,
-        hooks: { onCapacityExhausted: async (chatKey: string) => { exhaustedChats.add(chatKey); } },
       },
       db,
       client,
       { runCli, runProviderInvocation: asAcpAdapter(runCli) },
     );
     const engines = { claude: makeEngine("claude", claudeRun), antigravity: makeEngine("antigravity", codexRun) };
-    const deps = { engines, fallbackChain, exhaustedChats, db, notify: async (message: string) => { notifications.push(message); } };
+    const deps = { engines, fallbackChain, db, notify: async (message: string) => { notifications.push(message); } };
 
     try {
       setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, "claude");
@@ -296,36 +283,28 @@ describe("interactive capacity fallback durable admission", () => {
 
   it("continues one admitted turn across exhausted CLIs without replaying the Telegram update", async () => {
     const db = openDb(":memory:");
-    const exhaustedChats = new Set<string>();
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude", "antigravity"], db, "telegram:interactive",
          () => true);
     const notifications: string[] = [];
 
-    const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
-    const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
+    const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
+    const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
     const antigravityRun = vi.fn().mockResolvedValue(JSON.stringify({
       type: "result",
       session_id: "fallback-success-session",
       result: "opened the PR",
     }));
 
-    const makeEngine = (runCli: typeof codexRun) => new BridgeEngine(
+    const makeEngine = (kind: "codex" | "claude" | "antigravity", runCli: typeof codexRun) => new BridgeEngine(
       {
         surfaceIdentity: "telegram:interactive",
-        // Use one parser contract for all three keyed engines; this test is about
-        // interactive admission/fallback ownership, not provider output parsing.
-        kind: "claude",
-        botConfig: { command: "claude", modelPreference: ["test-model"] },
+        kind,
+        botConfig: { command: kind, modelPreference: ["test-model"] },
         allowedUserIds: new Set(["42"]),
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1000,
-        hooks: {
-          onCapacityExhausted: async (chatKey: string) => {
-            exhaustedChats.add(chatKey);
-          },
-        },
       },
       db,
       client,
@@ -333,14 +312,13 @@ describe("interactive capacity fallback durable admission", () => {
     );
 
     const engines = {
-      codex: makeEngine(codexRun),
-      claude: makeEngine(claudeRun),
-      antigravity: makeEngine(antigravityRun as any),
+      codex: makeEngine("codex", codexRun),
+      claude: makeEngine("claude", claudeRun),
+      antigravity: makeEngine("antigravity", antigravityRun as any),
     };
     const deps = {
       engines,
       fallbackChain,
-      exhaustedChats,
       db,
       notify: async (message: string) => { notifications.push(message); },
     };
@@ -399,30 +377,24 @@ describe("interactive capacity fallback durable admission", () => {
 
   it("terminally handles one admitted turn when every CLI is exhausted", async () => {
     const db = openDb(":memory:");
-    const exhaustedChats = new Set<string>();
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude", "antigravity"], db, "telegram:interactive",
          () => true);
     const notifications: string[] = [];
 
-    const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
-    const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
-    const antigravityRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("session limit reached"), { promptSubmitted: false }));
+    const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
+    const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
+    const antigravityRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
 
-    const makeEngine = (runCli: typeof codexRun) => new BridgeEngine(
+    const makeEngine = (kind: "codex" | "claude" | "antigravity", runCli: typeof codexRun) => new BridgeEngine(
       {
         surfaceIdentity: "telegram:interactive",
-        kind: "claude",
-        botConfig: { command: "claude", modelPreference: ["test-model"] },
+        kind,
+        botConfig: { command: kind, modelPreference: ["test-model"] },
         allowedUserIds: new Set(["42"]),
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1000,
-        hooks: {
-          onCapacityExhausted: async (chatKey: string) => {
-            exhaustedChats.add(chatKey);
-          },
-        },
       },
       db,
       client,
@@ -430,14 +402,13 @@ describe("interactive capacity fallback durable admission", () => {
     );
 
     const engines = {
-      codex: makeEngine(codexRun),
-      claude: makeEngine(claudeRun),
-      antigravity: makeEngine(antigravityRun),
+      codex: makeEngine("codex", codexRun),
+      claude: makeEngine("claude", claudeRun),
+      antigravity: makeEngine("antigravity", antigravityRun),
     };
     const deps = {
       engines,
       fallbackChain,
-      exhaustedChats,
       db,
       notify: async (message: string) => { notifications.push(message); },
     };
@@ -482,8 +453,6 @@ describe("interactive capacity fallback durable admission", () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
-    const fallbackRequests = new Map<string, import("../src/engine.js").ProviderFallbackReason>();
-    const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string }>();
     const notifications: string[] = [];
     const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
     const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
@@ -497,12 +466,6 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey, reason, context) => {
-            fallbackRequests.set(chatKey, reason);
-            if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-          },
-        },
       },
       db,
       client,
@@ -512,8 +475,7 @@ describe("interactive capacity fallback durable admission", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: async (message: string) => { notifications.push(message); },
     };
@@ -586,8 +548,6 @@ describe("interactive capacity fallback durable admission", () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
-    const fallbackRequests = new Map<string, import("../src/engine.js").ProviderFallbackReason>();
-    const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string }>();
     const notifications: string[] = [];
     const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
     const claudeRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
@@ -601,12 +561,6 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey, reason, context) => {
-            fallbackRequests.set(chatKey, reason);
-            if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-          },
-        },
       },
       db,
       client,
@@ -616,8 +570,7 @@ describe("interactive capacity fallback durable admission", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: async (message: string) => { notifications.push(message); },
     };
@@ -671,8 +624,6 @@ describe("interactive capacity fallback durable admission", () => {
       const db = openDb(":memory:");
       const client = makeMockClient();
       const fallbackChain = new ProviderFallbackChain([...order], db, "telegram:interactive", () => true);
-      const fallbackRequests = new Map<string, any>();
-      const capacityFallbackAttempts = new Map<string, any>();
       const notifications: string[] = [];
 
       const makeEngine = (kind: "codex" | "claude", error: Error) => new BridgeEngine(
@@ -684,25 +635,6 @@ describe("interactive capacity fallback durable admission", () => {
           executionMode: "safe",
           busyMessageMode: "augment",
           pollIntervalMs: 1_000,
-          hooks: {
-            onProviderFallbackRequested: async (chatKey, reason, context) => {
-              fallbackRequests.set(chatKey, reason);
-              if (reason === "capacity" && context) {
-                const previous = capacityFallbackAttempts.get(chatKey);
-                const retryAfter = kind === "codex" ? 7200 : undefined;
-                const combined = combineCapacityRetryOpportunities(previous, {
-                  ...(retryAfter !== undefined ? { retryAfterSeconds: retryAfter } : {}),
-                  ...(retryAfter === undefined ? { hasUnknownCapacityTiming: true } : {}),
-                });
-                capacityFallbackAttempts.set(chatKey, {
-                  ...context,
-                  provider: kind,
-                  retryAfterSeconds: combined.retryAfterSeconds,
-                  ...(combined.hasUnknownCapacityTiming ? { hasUnknownCapacityTiming: true as const } : {}),
-                });
-              }
-            },
-          },
         },
         db,
         client,
@@ -722,8 +654,7 @@ describe("interactive capacity fallback durable admission", () => {
       const deps = {
         engines,
         fallbackChain,
-        fallbackRequests,
-        capacityFallbackAttempts,
+        deferCapacity: true,
         db,
         notify: async (msg: string) => { notifications.push(msg); },
         onCliSwitched: async (cli: any) => setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, cli),
@@ -764,8 +695,6 @@ describe("interactive capacity fallback durable admission", () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
-    const fallbackRequests = new Map<string, any>();
-    const capacityFallbackAttempts = new Map<string, any>();
     const notifications: string[] = [];
 
     let codexCalls = 0;
@@ -788,12 +717,6 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "queue",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey, reason, context) => {
-            fallbackRequests.set(chatKey, reason);
-            if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-          },
-        },
       },
       db,
       client,
@@ -804,8 +727,7 @@ describe("interactive capacity fallback durable admission", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: async (msg: string) => { notifications.push(msg); },
       onCliSwitched: async (cli: any) => setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, cli),
@@ -872,8 +794,6 @@ describe("interactive capacity fallback durable admission", () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
-    const fallbackRequests = new Map<string, any>();
-    const capacityFallbackAttempts = new Map<string, any>();
 
     let codexCalls = 0;
     const codexRun = vi.fn().mockImplementation(async (cmd: any, args: any) => {
@@ -892,12 +812,6 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey, reason, context) => {
-            fallbackRequests.set(chatKey, reason);
-            if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-          },
-        },
       },
       db,
       client,
@@ -908,8 +822,7 @@ describe("interactive capacity fallback durable admission", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: vi.fn(),
       onCliSwitched: vi.fn(),
@@ -968,8 +881,6 @@ describe("interactive capacity fallback durable admission", () => {
       const db = openDb(":memory:");
       const client = makeMockClient();
       const fallbackChain = new ProviderFallbackChain([...order], db, "telegram:interactive", () => true);
-      const fallbackRequests = new Map<string, any>();
-      const capacityFallbackAttempts = new Map<string, any>();
       const notifications: string[] = [];
 
       // One provider fails with capacity, the other fails with auth required:
@@ -982,12 +893,6 @@ describe("interactive capacity fallback durable admission", () => {
           executionMode: "safe",
           busyMessageMode: "augment",
           pollIntervalMs: 1_000,
-          hooks: {
-            onProviderFallbackRequested: async (chatKey, reason, context) => {
-              fallbackRequests.set(chatKey, reason);
-              if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-            },
-          },
         },
         db,
         client,
@@ -1007,8 +912,7 @@ describe("interactive capacity fallback durable admission", () => {
       const deps = {
         engines,
         fallbackChain,
-        fallbackRequests,
-        capacityFallbackAttempts,
+        deferCapacity: true,
         db,
         notify: async (msg: string) => { notifications.push(msg); },
         onCliSwitched: async (cli: any) => setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, cli),
@@ -1042,8 +946,6 @@ describe("interactive capacity fallback durable admission", () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
-    const fallbackRequests = new Map<string, any>();
-    const capacityFallbackAttempts = new Map<string, any>();
     const notifications: string[] = [];
 
     let wakePhase = false;
@@ -1065,12 +967,6 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey, reason, context) => {
-            fallbackRequests.set(chatKey, reason);
-            if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-          },
-        },
       },
       db,
       client,
@@ -1080,8 +976,7 @@ describe("interactive capacity fallback durable admission", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: async (msg: string) => { notifications.push(msg); },
       onCliSwitched: vi.fn(),
@@ -1146,8 +1041,6 @@ describe("interactive capacity fallback durable admission", () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "discord:interactive", () => true);
-    const fallbackRequests = new Map<string, any>();
-    const capacityFallbackAttempts = new Map<string, any>();
     const notifications: string[] = [];
 
     let wakePhase = false;
@@ -1169,12 +1062,6 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey, reason, context) => {
-            fallbackRequests.set(chatKey, reason);
-            if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-          },
-        },
       },
       db,
       client,
@@ -1185,8 +1072,7 @@ describe("interactive capacity fallback durable admission", () => {
       surfaceIdentity: "discord:interactive",
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: async (msg: string) => { notifications.push(msg); },
       onCliSwitched: vi.fn(),
@@ -1241,8 +1127,6 @@ describe("interactive capacity fallback durable admission", () => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex"], db, "telegram:interactive", () => true);
-    const fallbackRequests = new Map<string, any>();
-    const capacityFallbackAttempts = new Map<string, any>();
     const notifications: string[] = [];
 
     let wakePhase = false;
@@ -1260,12 +1144,6 @@ describe("interactive capacity fallback durable admission", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey, reason, context) => {
-            fallbackRequests.set(chatKey, reason);
-            if (reason === "capacity" && context) capacityFallbackAttempts.set(chatKey, context);
-          },
-        },
       },
       db,
       client,
@@ -1275,8 +1153,7 @@ describe("interactive capacity fallback durable admission", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: async (msg: string) => { notifications.push(msg); },
       onCliSwitched: vi.fn(),

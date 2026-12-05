@@ -172,7 +172,6 @@ describe("final-answer delivery failure through BridgeEngine", () => {
     try {
       const sendMessage = vi.fn(async () => { throw new Error("socket hang up"); });
       const runProviderInvocation = vi.fn(async () => ({ text: ANSWER, sessionId: "s1", stopReason: "end_turn" }));
-      const fallbackRequests = new Map<string, ProviderFallbackReason>();
       const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
       const telegram = client(sendMessage);
       const engine = new BridgeEngine({
@@ -184,12 +183,10 @@ describe("final-answer delivery failure through BridgeEngine", () => {
         busyMessageMode: "augment",
         pollIntervalMs: 1000,
         workingDir: process.cwd(),
-        hooks: { onProviderFallbackRequested: async (key, reason) => { fallbackRequests.set(key, reason); } },
       }, db, telegram, { runProviderInvocation } as any);
       const deps = {
         engines: { codex: engine },
         fallbackChain,
-        fallbackRequests,
         db,
         notify: async () => {},
       } as any;
@@ -200,7 +197,6 @@ describe("final-answer delivery failure through BridgeEngine", () => {
         message: { message_id: 1, chat: { id: 948, type: "private" }, from: { id: 42, first_name: "T" }, text: "do it" },
       }, "948", deps);
       expect(runProviderInvocation).toHaveBeenCalledTimes(1);
-      expect(fallbackRequests.size).toBe(0);
       expect(db.pendingMsgCount("telegram:interactive", "948")).toBe(0);
       // The executed turn is committed even though nothing could be delivered.
       expect(lookupProviderSession(db, { surfaceIdentity: "telegram:interactive", chatKey: "948" }, "codex")).toBe("s1");

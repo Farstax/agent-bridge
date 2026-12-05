@@ -63,4 +63,20 @@ describe("isolated read-only /btw invocation (#1159)", () => {
       db.close();
     }
   });
+
+  it("does not admit a surface-neutral side Run after service shutdown", async () => {
+    const db = openDb(":memory:");
+    const invocation = vi.fn();
+    const engine = new BridgeEngine({
+      surfaceIdentity: "test:btw", kind: "codex",
+      botConfig: { command: "codex", modelPreference: [] },
+      allowedUserIds: new Set(["42"]), executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+    }, db, { capabilities: TELEGRAM_SURFACE_CAPABILITIES } as any, { runProviderInvocation: invocation } as any);
+    try {
+      const supervisor = await import("../src/cliSupervisor.js");
+      supervisor.requestServiceShutdown();
+      await expect(engine.executeSurfaceNeutralBtw("inspect", "chat1")).rejects.toThrow(/shutdown/);
+      expect(invocation).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
 });

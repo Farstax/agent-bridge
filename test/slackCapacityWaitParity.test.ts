@@ -3,20 +3,18 @@ import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.
  * Slack capacity-wait parity (#1114 Phase 3): Telegram and Discord already
  * hold the original admission and durably wait when every configured
  * provider is at capacity (#1010). Slack's entrypoint omitted
- * capacityFallbackAttempts wiring and the capacityWait continuation branch
+ * durable capacity deferral and the capacityWait continuation branch
  * entirely, so a Slack chat whose providers were all at capacity would fail
  * outright instead of waiting. This exercises the exact same durable-wait
  * cycle through Slack-shaped identifiers (channel:thread-ts chatKey,
- * chatType "channel") using the shared onProviderFallbackRequested hook
- * factory Slack's entrypoint now wires in place of a bespoke handler.
+ * chatType "channel") using the shared admission and settlement lifecycle.
  */
 import { describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
 import { ProviderFallbackChain } from "../src/providerFallback.js";
-import { dispatchClaimedInteractiveWithFallback, dispatchInteractiveTurnWithFallback, resumeCapacityHeldQueue, type CliKind } from "../src/interactiveBot.js";
+import { dispatchClaimedInteractiveWithFallback, dispatchInteractiveTurnWithFallback, resumeCapacityHeldQueue } from "../src/interactiveBot.js";
 import { listRunContinuations, scanRunContinuations } from "../src/runContinuation.js";
-import { createCapacityFallbackRequestedHook } from "../src/providers/capacityFallbackHook.js";
 
 // Claude (and, by shared ACP transport, Codex) resolve to ACP-stdio by
 // default; adapt the injected runCli fakes so each engine's simulated CLI
@@ -68,8 +66,6 @@ describe("Slack capacity-wait parity (#1114)", () => {
     const surfaceIdentity = "slack:interactive";
     const chatKey = "C100:1700000000.000100"; // channel:thread-ts, as Slack threads are keyed
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, surfaceIdentity, () => true);
-    const fallbackRequests = new Map<string, import("../src/engine.js").ProviderFallbackReason>();
-    const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>();
     const notifications: string[] = [];
 
     const codexRun = vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false }));
@@ -85,12 +81,6 @@ describe("Slack capacity-wait parity (#1114)", () => {
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1_000,
-        hooks: {
-          onProviderFallbackRequested: createCapacityFallbackRequestedHook(kind, {
-            fallbackRequests,
-            capacityFallbackAttempts,
-          }),
-        },
       },
       db,
       client,
@@ -101,8 +91,7 @@ describe("Slack capacity-wait parity (#1114)", () => {
       surfaceIdentity,
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
       db,
       notify: async (message: string) => { notifications.push(message); },
     };

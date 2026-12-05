@@ -1,6 +1,8 @@
-import { execFileSync, spawn } from "node:child_process";
+import { areAcquisitionProcessesAbsent, containRunProcesses, getRunOwnedProcessState } from "../src/runOwnedProcesses.js";
+import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { once } from "node:events";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -11,15 +13,18 @@ import {
   runCliAsync,
   resolveSupervisorTimeouts,
   shutdownCliProcessesAndWait,
+  shutdownCliProcesses,
   abortExecutionAndWait,
   beginExecutionLifecycle,
   completeExecutionLifecycle,
   buildCliInvocation,
   buildExecutionOptions,
   isChildRunning,
+  isAbortRequested,
 } from "../src/cli.js";
 import type { BridgeEvent } from "../src/events/types.js";
 import type { CliOptions } from "../src/types.js";
+import { killChildTree, runSupervisedStdioSession } from "../src/cliSupervisor.js";
 
 // Issue #135 Phase 2 — CLI supervisor consolidation.
 // Locks in sync/async (runCli/runCliAsync) behavioural parity and the
@@ -33,6 +38,29 @@ describe("supervisor timeout defaults", () => {
   it("disables hard and idle timeouts when callers omit options", () => {
     expect(resolveSupervisorTimeouts({})).toEqual({ timeoutMs: 0, idleTimeoutMs: null });
   });
+});
+
+describe("shared child termination", () => {
+  it("coalesces concurrent callers and honors the shorter escalation deadline", async () => {
+    const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},1000)"], {
+      detached: true, stdio: ["ignore", "pipe", "ignore"],
+    });
+    await once(child.stdout!, "data");
+    try {
+      const first = killChildTree(child, 10_000);
+      const second = killChildTree(child, 50);
+      expect(second).toBe(first);
+      await Promise.race([
+        first,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("shared termination did not escalate")), 2_000)),
+      ]);
+      expect(child.signalCode).toBe("SIGKILL");
+    } finally {
+      if (child.exitCode === null && child.signalCode === null && child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    }
+  }, 5_000);
 });
 
 describe("durable execution liveness", () => {
@@ -81,6 +109,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   if (previousLockMode === undefined) delete process.env.BRIDGE_WORKSPACE_LOCK_MODE;
   else process.env.BRIDGE_WORKSPACE_LOCK_MODE = previousLockMode;
   await shutdownCliProcessesAndWait();
@@ -207,6 +236,256 @@ describe("5. cancellation classification — no success event on abort", () => {
 });
 
 describe("6. single-shot close/error settlement under races", () => {
+  it.each(["stop", "timeout", "shutdown"] as const)("keeps ACP %s pending after signal errors until the child closes", async (mode) => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    let pid = 0;
+    let finished = false;
+    let stopped = false;
+    const execution = runSupervisedStdioSession(process.execPath, ["-e", "setInterval(()=>{},1000)"], cliTestCwd, {
+      chatId: "stdio-signal-error", killGraceMs: 50, timeoutMs: mode === "timeout" ? 500 : 0,
+      eventContext: { runId: "stdio-signal-error-run", bot: "codex", chatId: "stdio-signal-error" },
+      onEvent: (event) => { if (event.type === "run.started") pid = event.process?.pid ?? 0; },
+    }, async ({ signal }) => new Promise<void>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    })).catch(() => undefined).finally(() => { finished = true; });
+    await vi.waitFor(() => expect(pid).toBeGreaterThan(0));
+    const realKill = process.kill.bind(process);
+    const originalChildKill = ChildProcess.prototype.kill;
+    const groupKill = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (target === -pid) throw Object.assign(new Error("signal denied"), { code: "EPERM" });
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const childKill = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
+      if (this.pid === pid) { this.emit("error", Object.assign(new Error("signal denied"), { code: "EPERM" })); return false; }
+      return originalChildKill.call(this, signal);
+    });
+    let stop: Promise<unknown> | undefined;
+    try {
+      stop = (mode === "stop" ? abortCliProcessAndWait("stdio-signal-error")
+        : mode === "shutdown" ? shutdownCliProcessesAndWait() : execution).then(() => { stopped = true; });
+      await new Promise((resolve) => setTimeout(resolve, 1700));
+      expect(finished).toBe(false);
+      expect(stopped).toBe(false);
+      expect(isChildRunning("stdio-signal-error")).toBe(true);
+      groupKill.mockRestore(); childKill.mockRestore();
+      await vi.waitFor(() => expect(stopped).toBe(true), { timeout: 2000 });
+      await execution;
+    } finally {
+      groupKill.mockRestore(); childKill.mockRestore();
+      try { realKill(-pid, "SIGKILL"); } catch { /* already exited */ }
+      await Promise.all([execution, stop]);
+    }
+  });
+  it.each(["stop", "timeout", "shutdown"] as const)("retries native %s after signalling becomes available", async (mode) => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    let pid = 0;
+    let finished = false;
+    let operationDone = false;
+    const chatId = `signal-retry-${mode}`;
+    const execution = runCliAsync(process.execPath, ["-e", "setInterval(()=>{},1000)"], cliTestCwd, {
+      chatId, killGraceMs: 50, timeoutMs: mode === "timeout" ? 500 : 0,
+      eventContext: { runId: `${chatId}-run`, bot: "codex", chatId },
+      onEvent: (event) => { if (event.type === "run.started") pid = event.process?.pid ?? 0; },
+    }).catch(() => undefined).finally(() => { finished = true; });
+    await vi.waitFor(() => expect(pid).toBeGreaterThan(0));
+    const realKill = process.kill.bind(process);
+    const originalChildKill = ChildProcess.prototype.kill;
+    const groupKill = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (target === -pid) throw Object.assign(new Error("signal denied"), { code: "EPERM" });
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const childKill = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
+      if (this.pid === pid) { this.emit("error", Object.assign(new Error("signal denied"), { code: "EPERM" })); return false; }
+      return originalChildKill.call(this, signal);
+    });
+    let operation: Promise<unknown> | undefined;
+    try {
+      operation = (mode === "stop" ? abortCliProcessAndWait(chatId)
+        : mode === "shutdown" ? shutdownCliProcessesAndWait() : execution).then(() => { operationDone = true; });
+      await new Promise((resolve) => setTimeout(resolve, 1700));
+      expect(finished).toBe(false);
+      expect(operationDone).toBe(false);
+      expect(isChildRunning(chatId)).toBe(true);
+      groupKill.mockRestore(); childKill.mockRestore();
+      await vi.waitFor(() => expect(operationDone).toBe(true), { timeout: 2500 });
+      await execution;
+    } finally {
+      groupKill.mockRestore(); childKill.mockRestore();
+      try { realKill(-pid, "SIGKILL"); } catch { /* fixture already exited */ }
+      await Promise.all([execution, operation]);
+    }
+  }, 7000);
+  it("terminates a group whose leader exits while a tool holds its pipes", async () => {
+    const pidFile = join(cliTestCwd, "exit-leader-held-pipe.pid");
+    const parent = `const p=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(p.pid));process.exit(0)`;
+    let settled = false;
+    const execution = runCliAsync(process.execPath, ["-e", parent], cliTestCwd, { timeoutMs: 500, killGraceMs: 50,
+      chatId: "exit-leader-pipe", eventContext: { runId: "exit-leader-pipe-run", bot: "codex", chatId: "exit-leader-pipe" },
+    }).catch(() => undefined).finally(() => { settled = true; });
+    await waitForFile(pidFile);
+    const toolPid = Number(readFileSync(pidFile, "utf8"));
+    try { await vi.waitFor(() => expect(settled).toBe(true), { timeout: 2500 }); }
+    finally { try { process.kill(toolPid, "SIGKILL"); } catch { /* gone */ } await execution; }
+  }, 5000);
+  it("preserves an inherited Run identity on a standalone supervisor call", async () => {
+    vi.stubEnv("AGENT_BRIDGE_RUN_ID", "parent-run-identity");
+    const limits = readFileSync("/proc/self/limits", "utf8").match(/^Max file locks\s+(\S+)\s+(\S+)/m)?.slice(1);
+    const script = `const fs=require('node:fs');process.stdout.write(JSON.stringify({id:process.env.AGENT_BRIDGE_RUN_ID,limits:fs.readFileSync('/proc/self/limits','utf8').match(/^Max file locks\\s+(\\S+)\\s+(\\S+)/m).slice(1)}))`;
+    const result = await runCliAsync(process.execPath, ["-e", script], cliTestCwd, {});
+    expect(JSON.parse(result.text)).toEqual({ id: "parent-run-identity", limits });
+  });
+  it("preserves an inherited ownership limit when the environment marker is absent", () => {
+    const script = "process.stdout.write(require('node:fs').readFileSync('/proc/self/limits','utf8').split(String.fromCharCode(10)).find(x=>x.startsWith('Max file locks')).trim().split(/ +/)[3])";
+    const nested = `import {runCliAsync} from './src/cli.ts';const r=await runCliAsync(process.execPath,['-e',${JSON.stringify(script)}],process.cwd(),{});process.stdout.write('RESULT:'+r.text)`;
+    const output = execFileSync("/usr/bin/prlimit", ["--locks=123:", "--", process.execPath, "--import", "tsx", "--input-type=module", "-e", nested], {
+      cwd: process.cwd(), env: { ...process.env, AGENT_BRIDGE_RUN_ID: "", AGENT_BRIDGE_ACQUISITION_ID: "" }, encoding: "utf8",
+    });
+    expect(output).toContain("RESULT:123");
+  }, 10_000);
+  it("times out a supervisor call without a Run when a tool holds its pipes", async () => {
+    vi.stubEnv("AGENT_BRIDGE_RUN_ID", "");
+    vi.stubEnv("AGENT_BRIDGE_ACQUISITION_ID", "");
+    const pidFile = join(cliTestCwd, "unowned-exit-leader-held-pipe.pid");
+    const parent = `const p=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(p.pid));process.exit(0)`;
+    let settled = false;
+    const execution = runCliAsync(process.execPath, ["-e", parent], cliTestCwd, { timeoutMs: 500, killGraceMs: 50 })
+      .catch(() => undefined).finally(() => { settled = true; });
+    await waitForFile(pidFile);
+    const toolPid = Number(readFileSync(pidFile, "utf8"));
+    try { await vi.waitFor(() => expect(settled).toBe(true), { timeout: 2500 }); }
+    finally { try { process.kill(toolPid, "SIGKILL"); } catch { /* gone */ } await execution; }
+  }, 5000);
+  it("recovers when an exited leader's tool holds its pipes through a denied kill", async () => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const pidFile = join(cliTestCwd, "exit-leader-denied-pipe.pid");
+    const parent = `const p=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(p.pid));process.exit(0)`;
+    let leader = 0; let settled = false;
+    const execution = runCliAsync(process.execPath, ["-e", parent], cliTestCwd, { timeoutMs: 500, killGraceMs: 50,
+      chatId: "exit-leader-denied", eventContext: { runId: "exit-leader-denied-run", bot: "codex", chatId: "exit-leader-denied" },
+      onEvent: (event) => { if (event.type === "run.started") leader = event.process?.pid ?? 0; },
+    }).catch(() => undefined).finally(() => { settled = true; });
+    await waitForFile(pidFile);
+    const toolPid = Number(readFileSync(pidFile, "utf8")); const realKill = process.kill.bind(process);
+    let denied = true;
+    const kill = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (denied && signal !== 0 && (target === -leader || target === toolPid)) throw Object.assign(new Error("denied"), { code: "EPERM" });
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 1800));
+      expect(settled).toBe(false);
+      denied = false;
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 4000 });
+    } finally { denied = false; kill.mockRestore(); try { realKill(toolPid, "SIGKILL"); } catch { /* gone */ } await execution; }
+  }, 8000);
+  it("keeps shutdown open for a child admitted after shutdown begins", async () => {
+    const chatId = "shutdown-late-child";
+    const token = beginExecutionLifecycle(chatId, null);
+    let finished = false;
+    const shutdown = shutdownCliProcessesAndWait().then(() => { finished = true; });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const wasPending = !finished;
+    const execution = runCliAsync(process.execPath, ["-e", "setInterval(()=>{},1000)"], cliTestCwd, {
+      chatId, eventContext: { runId: "shutdown-late-child-run", bot: "codex", chatId }, killGraceMs: 50,
+    }).catch(() => undefined).finally(() => completeExecutionLifecycle(chatId, token));
+    try {
+      expect(wasPending).toBe(true);
+      await Promise.all([execution, shutdown]);
+    } finally {
+      await abortCliProcessAndWait(chatId);
+      await execution;
+      completeExecutionLifecycle(chatId, token);
+      await shutdown;
+    }
+  }, 10_000);
+  it("keeps the known child registered after a non-waiting shutdown request", async () => {
+    let pid = 0;
+    const execution = runCliAsync(process.execPath, ["-e", "setInterval(()=>{},1000)"], cliTestCwd, {
+      chatId: "shutdown-nowait", eventContext: { runId: "shutdown-nowait-run", bot: "codex", chatId: "shutdown-nowait" },
+      onEvent: (event) => { if (event.type === "run.started") pid = event.process?.pid ?? 0; },
+    }).catch(() => undefined);
+    await vi.waitFor(() => expect(pid).toBeGreaterThan(0));
+    const realKill = process.kill.bind(process); const childKill = ChildProcess.prototype.kill;
+    const group = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (target === -pid) throw Object.assign(new Error("denied"), { code: "EPERM" });
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const child = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
+      if (this.pid === pid) { this.emit("error", Object.assign(new Error("denied"), { code: "EPERM" })); return false; }
+      return childKill.call(this, signal);
+    });
+    try {
+      expect(shutdownCliProcesses()).toBe(1);
+      expect(isChildRunning("shutdown-nowait")).toBe(true);
+      group.mockRestore(); child.mockRestore();
+      await vi.waitFor(() => expect(isChildRunning("shutdown-nowait")).toBe(false), { timeout: 7000 });
+      await execution;
+      await vi.waitFor(() => expect(isAbortRequested("shutdown-nowait")).toBe(false), { timeout: 3000 });
+    } finally {
+      group.mockRestore(); child.mockRestore();
+      try { realKill(-pid, "SIGKILL"); } catch { /* gone */ }
+      await execution;
+    }
+  }, 10_000);
+  it("keeps shutdown pending while an attributed detached tool survives", async () => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const pidFile = join(cliTestCwd, "shutdown-detached.pid");
+    const tool = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`;
+    const parent = `require('node:child_process').spawn(${JSON.stringify(process.execPath)},['-e',${JSON.stringify(tool)}],{detached:true,stdio:'ignore'}).unref();setInterval(()=>{},1000)`;
+    const execution = runCliAsync(process.execPath, ["-e", parent], cliTestCwd, {
+      chatId: "shutdown-detached", eventContext: { runId: "shutdown-detached-run", bot: "codex", chatId: "shutdown-detached" },
+    }).catch(() => undefined);
+    await waitForFile(pidFile);
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    const realKill = process.kill.bind(process);
+    let denied = true; let finished = false;
+    const kill = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (denied && target === pid && signal !== 0) return true;
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const shutdown = shutdownCliProcessesAndWait().then(() => { finished = true; });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 1800));
+      expect(finished).toBe(false);
+      denied = false;
+      await vi.waitFor(() => expect(finished).toBe(true), { timeout: 5000 });
+      await execution;
+    } finally {
+      denied = false; kill.mockRestore();
+      try { realKill(pid, "SIGKILL"); } catch { /* gone */ }
+      await Promise.all([shutdown, execution]);
+    }
+  }, 10_000);
+  it("retains a live child after a signalling error until its close", async () => {
+    let pid = 0;
+    let finished = false;
+    const execution = runCliAsync(process.execPath, ["-e", "setInterval(()=>{},1000)"], cliTestCwd, {
+      chatId: "signal-error", killGraceMs: 50,
+      eventContext: { runId: "signal-error-run", bot: "codex", chatId: "signal-error" },
+      onEvent: (event) => { if (event.type === "run.started") pid = event.process?.pid ?? 0; },
+    }).catch(() => undefined).finally(() => { finished = true; });
+    await vi.waitFor(() => expect(pid).toBeGreaterThan(0));
+    const realKill = process.kill.bind(process);
+    const originalChildKill = ChildProcess.prototype.kill;
+    const groupKill = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
+      if (target === -pid) throw Object.assign(new Error("signal denied"), { code: "EPERM" });
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const childKill = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess, signal) {
+      if (this.pid === pid) { this.emit("error", Object.assign(new Error("signal denied"), { code: "EPERM" })); return false; }
+      return originalChildKill.call(this, signal);
+    });
+    try {
+      abortCliProcess("signal-error");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(finished).toBe(false);
+      expect(isChildRunning("signal-error")).toBe(true);
+    } finally {
+      groupKill.mockRestore(); childKill.mockRestore();
+      try { realKill(-pid, "SIGKILL"); } catch { /* already exited */ }
+      await execution;
+    }
+  });
   it("emits exactly one terminal lifecycle event when the hard timeout fires and the killed child closes shortly after, with no unhandled errors", async () => {
     // Promise.allSettled always reports "fulfilled" or "rejected" no matter
     // what happens internally — it cannot prove single settlement, and a
@@ -492,3 +771,111 @@ describe("12. abort and shutdown wait for the full process tree, not just the le
   }, 8_000);
 });
 
+
+describe("13. ownership of processes that hide their environment", () => {
+  const hide = "import ctypes,time;ctypes.CDLL(None).prctl(4,0,0,0,0);print('hidden',flush=True);time.sleep(20)";
+  const unreadable = (pid: number) => { try { readFileSync(`/proc/${pid}/environ`); return false; } catch { return true; } };
+  const running = (pid: number) => { try { return !readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; } };
+
+  it("recognises a detached child with a clean readable environment by both inherited identities", async () => {
+    const runId = `clean-${Date.now()}-${Math.random()}`; const acquisitionId = `acquisition-${runId}`;
+    const pidFile = join(cliTestCwd, `clean-${Math.random()}.pid`);
+    const otherPidFile = `${pidFile}.other`;
+    const bystander = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore", env: {} });
+    bystander.unref();
+    let pid = 0;
+    let otherPid = 0;
+    try {
+      const otherId = `${runId}-other`; const otherAcquisition = `${acquisitionId}-other`;
+      await runCliAsync(process.execPath, ["-e",
+        `const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore',env:{}});`
+        + `require('node:fs').writeFileSync(${JSON.stringify(otherPidFile)},String(c.pid));c.unref();`],
+      cliTestCwd, { chatId: "clean-other", eventContext: { runId: otherId, bot: "codex", chatId: "2", chatKey: "2", acquisitionId: otherAcquisition } });
+      otherPid = Number(readFileSync(otherPidFile, "utf8"));
+      await runCliAsync(process.execPath, ["-e",
+        `const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore',env:{}});`
+        + `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref();`],
+      cliTestCwd, { chatId: "clean-owner", eventContext: { runId, bot: "codex", chatId: "1", chatKey: "1", acquisitionId } });
+      pid = Number(readFileSync(pidFile, "utf8"));
+      expect(readFileSync(`/proc/${pid}/environ`, "utf8")).toBe("");
+      expect(running(pid)).toBe(true);
+      expect(getRunOwnedProcessState(runId)).toBe("live");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(false);
+      await containRunProcesses(runId);
+      expect(running(pid)).toBe(false);
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(true);
+      expect(running(bystander.pid!)).toBe(true);
+      expect(running(otherPid)).toBe(true);
+      expect(getRunOwnedProcessState(otherId)).toBe("live");
+      expect(areAcquisitionProcessesAbsent(otherAcquisition)).toBe(false);
+      await containRunProcesses(otherId);
+    } finally {
+      bystander.kill("SIGKILL");
+      for (const id of [pid, otherPid]) if (id && running(id)) { try { process.kill(id, "SIGKILL"); } catch {} }
+    }
+  }, 15_000);
+
+  it("contains a clean-environment tool before another attempt of the same Run starts", async () => {
+    const runId = `retry-clean-${Date.now()}-${Math.random()}`;
+    const pidFile = join(cliTestCwd, `${runId}.pid`); const nextFile = `${pidFile}.next`;
+    const context = { runId, bot: "codex" as const, chatId: "1", chatKey: "1", acquisitionId: `lane-${runId}` };
+    let pid = 0; let release = false; let second: Promise<unknown> | undefined;
+    const kill = process.kill.bind(process);
+    const signal = vi.spyOn(process, "kill").mockImplementation(((target: number, value?: any) =>
+      !release && target === pid && value !== 0 ? true : kill(target, value)) as any);
+    try {
+      await runCliAsync(process.execPath, ["-e",
+        `const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore',env:{}});`
+        + `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));c.unref();`],
+      cliTestCwd, { chatId: "clean-retry", eventContext: context });
+      pid = Number(readFileSync(pidFile, "utf8"));
+      second = runCliAsync(process.execPath, ["-e", `require('node:fs').writeFileSync(${JSON.stringify(nextFile)},'started')`],
+        cliTestCwd, { chatId: "clean-retry", eventContext: context });
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(running(pid)).toBe(true);
+      expect(existsSync(nextFile)).toBe(false);
+      release = true;
+      await second;
+      expect(running(pid)).toBe(false);
+      expect(existsSync(nextFile)).toBe(true);
+    } finally {
+      release = true;
+      await second?.catch(() => undefined);
+      signal.mockRestore();
+      if (pid && running(pid)) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    }
+  }, 15_000);
+
+  it("contains the Run's own one, and neither touches nor waits for unrelated ones", async () => {
+    const runId = `hidden-${Date.now()}-${Math.random()}`; const acquisitionId = `acquisition-${runId}`;
+    const pidFile = join(cliTestCwd, `hidden-${Math.random()}.pid`);
+    // Same user, unreadable, live for the whole test: one outside every Run, one of another live Run.
+    const bystander = spawn("python3", ["-c", hide], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    await new Promise((resolve) => bystander.stdout!.once("data", resolve));
+    const other = runCliAsync("python3", ["-c", hide], cliTestCwd, { chatId: "hidden-other", eventContext: { runId: `${runId}-other`, bot: "codex", chatId: "2", chatKey: "2", acquisitionId: `${acquisitionId}-other` } });
+    try {
+      await runCliAsync(process.execPath, ["-e",
+        `const c=require('node:child_process').spawn('python3',['-c',${JSON.stringify(hide)}],{detached:true,stdio:['ignore','pipe','ignore']});`
+        + `c.stdout.once('data',()=>{require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));process.exit(0)})`],
+      cliTestCwd, { chatId: "hidden-owner", eventContext: { runId, bot: "codex", chatId: "1", chatKey: "1", acquisitionId } });
+      const tool = Number(readFileSync(pidFile, "utf8"));
+      expect([unreadable(tool), unreadable(bystander.pid!), running(tool)]).toEqual([true, true, true]);
+      expect(getRunOwnedProcessState(runId)).toBe("live");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(false);
+      await containRunProcesses(runId);
+      expect(running(tool)).toBe(false);
+      expect(getRunOwnedProcessState(runId)).toBe("absent");
+      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(true);
+      expect(running(bystander.pid!)).toBe(true);
+      expect(getRunOwnedProcessState(`${runId}-other`)).toBe("live");
+    } finally {
+      bystander.kill("SIGKILL");
+      await abortCliProcessAndWait("hidden-other"); await other.catch(() => undefined);
+    }
+  }, 15_000);
+
+  it("still reports a missing provider executable as a spawn failure", async () => {
+    await expect(runCliAsync("agent-bridge-no-such-provider", [], cliTestCwd, { eventContext: { runId: "missing-binary", bot: "codex", chatId: "1", chatKey: "1" } }))
+      .rejects.toMatchObject({ code: "ENOENT" });
+  });
+});

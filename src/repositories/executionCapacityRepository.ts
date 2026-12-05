@@ -1,5 +1,35 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
+import { currentProcessOwner, isOwnerProcessAbsent, getRunOwnedProcessState } from "../runOwnedProcesses.js";
+
+interface CapacityClaimRow { claim_id: string; execution_id: string; lease_expires_at: string }
+
+function expired(row: CapacityClaimRow, now: number): boolean {
+  const expiry = Date.parse(row.lease_expires_at);
+  return Number.isFinite(expiry) && new Date(expiry).toISOString() === row.lease_expires_at && expiry <= now;
+}
+
+/** Only the guarded, interruptible rollout may contain old UUID owners.
+ * Before containment this is eligibility to stop the cohort, NOT to reclaim. */
+export function isLegacyCapacityContainmentCandidate(row: CapacityClaimRow, now = Date.now()): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(row.claim_id)
+    && expired(row, now) && Boolean(row.execution_id)
+    && getRunOwnedProcessState(row.execution_id) === "absent";
+}
+
+/** Lease expiry is necessary, never sufficient. The existing claim identity
+ * includes the kernel process incarnation so an expired paused owner cannot
+ * be replaced; descendants must also be proven absent. Unknown old-format
+ * claims remain fenced rather than guessing ownership. */
+export function isCapacityClaimContained(row: CapacityClaimRow, now = Date.now()): boolean {
+  return expired(row, now) && isOwnerProcessAbsent(row.claim_id)
+    && getRunOwnedProcessState(row.execution_id) === "absent";
+}
+
+export function hasUncontainedCapacityClaims(db: Database.Database, allowLegacyContainment = false): boolean {
+  return (db.prepare("SELECT claim_id, execution_id, lease_expires_at FROM execution_capacity_claims").all() as CapacityClaimRow[])
+    .some(row => !isCapacityClaimContained(row) && !(allowLegacyContainment && isLegacyCapacityContainmentCandidate(row)));
+}
 
 export interface ExecutionCapacityClaim {
   readonly claimId: string;
@@ -31,18 +61,18 @@ export class ExecutionCapacityRepository {
     if (!Number.isInteger(limit) || limit <= 0) throw new Error("execution capacity limit must be a positive integer");
     const now = this.now();
     const acquiredAt = new Date(now).toISOString();
+    const owner = currentProcessOwner();
+    if (!owner) throw new Error("execution capacity owner identity unavailable");
     const claim: ExecutionCapacityClaim = Object.freeze({
-      claimId: randomUUID(),
+      claimId: `${owner}/${randomUUID()}`,
       serviceId: this.options.serviceId,
       runId: this.options.runId,
       acquisitionId,
       executionId,
     });
+    const contained = this.containedExpired(now);
     return this.db.transaction(() => {
-      // Expiry is the existing durable execution-fence boundary. The owning
-      // invocation renews this claim while it is live; a process that loses
-      // that fence must not retain capacity.
-      this.db.prepare("DELETE FROM execution_capacity_claims WHERE lease_expires_at <= ?").run(acquiredAt);
+      this.reclaimContained(contained);
       const active = this.db.prepare("SELECT COUNT(*) AS n FROM execution_capacity_claims").get() as { n: number };
       if (active.n >= limit) return null;
       this.db.prepare(`
@@ -54,7 +84,7 @@ export class ExecutionCapacityRepository {
         acquiredAt, new Date(now + this.options.leaseMs).toISOString(),
       );
       return claim;
-    })();
+    }).immediate();
   }
 
   heartbeat(claim: ExecutionCapacityClaim): boolean {
@@ -76,11 +106,22 @@ export class ExecutionCapacityRepository {
     `).run(claim.claimId, claim.serviceId, claim.runId, claim.acquisitionId, claim.executionId).changes === 1;
   }
 
+  private containedExpired(now: number): CapacityClaimRow[] {
+    const candidates = this.db.prepare("SELECT claim_id, execution_id, lease_expires_at FROM execution_capacity_claims WHERE lease_expires_at <= ?")
+      .all(new Date(now).toISOString()) as CapacityClaimRow[];
+    return candidates.filter(row => isCapacityClaimContained(row, now));
+  }
+
+  private reclaimContained(contained: readonly CapacityClaimRow[]): void {
+    const remove = this.db.prepare("DELETE FROM execution_capacity_claims WHERE claim_id = ? AND execution_id = ? AND lease_expires_at = ?");
+    for (const row of contained) remove.run(row.claim_id, row.execution_id, row.lease_expires_at);
+  }
+
   count(): number {
-    const now = new Date(this.now()).toISOString();
+    const contained = this.containedExpired(this.now());
     return this.db.transaction(() => {
-      this.db.prepare("DELETE FROM execution_capacity_claims WHERE lease_expires_at <= ?").run(now);
+      this.reclaimContained(contained);
       return (this.db.prepare("SELECT COUNT(*) AS n FROM execution_capacity_claims").get() as { n: number }).n;
-    })();
+    }).immediate();
   }
 }

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
-import { acceptedContinuationObjective, claimDueRunContinuation, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, requestRunContinuation, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
+import { acceptedContinuationObjective, cancelPendingRunContinuation, claimDueRunContinuation, listRunContinuations, reconcileRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, requestRunContinuation, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
 import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { getStoredCliPreference, setUserCliPreference } from "../src/interactiveBot.js";
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
@@ -22,6 +22,296 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe("outward ACP durable capacity worker (#1114)", () => {
+  it("rechecks a competing capacity wait after ordinary wake acquires the lane", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-ordinary-capacity-admission-race-")); roots.push(root);
+    const dbPath = join(root, "state.sqlite");
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const competingDb = openDb(dbPath, { databaseRole: "interactive" });
+    const repo = new OutwardAcpSessionRepository(db.raw);
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:ordinary-capacity-admission-race" };
+    const session = repo.create({ sessionId: "ordinary-capacity-admission-race", conversationId: identity.chatKey, cwd: root });
+    const now = Date.now();
+    db.insertRun("ordinary-race-origin", identity, "codex");
+    persistProviderSession(db, identity, "codex", "ordinary-race-native", "ordinary-race-origin");
+    const ordinary = requestRunContinuation(db, {
+      originRunId: "ordinary-race-origin", ...identity, provider: "codex", reason: "continue ordinary task",
+      afterSeconds: 5, outwardSessionId: session.sessionId,
+    }, now);
+    expect(db.updateRunCompleted("ordinary-race-origin", "partial", "ordinary-race-native")).toBe(true);
+    db.insertRun("racing-capacity-origin", identity, "codex");
+    expect(db.updateRunFailed("racing-capacity-origin", "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
+    let capacity: ReturnType<typeof requestRunContinuation> | undefined;
+    let invocations = 0;
+    const executor = new BridgeOutwardAcpPromptExecutor({
+      db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: (id) => repo.get(id),
+      runId: () => "ordinary-race-successor",
+      createEngine: () => ({ executeSurfaceNeutralTurn: async (turn) => {
+        invocations++;
+        turn.collect(eventType.runStarted({ runId: turn.runId, bot: "codex", chatId: String(turn.chatId),
+          chatKey: turn.chatKey, command: "fake", cwd: root, model: null }));
+        recordRunOutcome(db, { runId: turn.runId, ...identity, provider: "codex", status: "complete", detail: "continued",
+          lock: { serviceId: turn.laneHandle.serviceId, runId: turn.laneHandle.runId,
+            acquisitionId: turn.laneHandle.acquisitionId } });
+        return { text: "continued", sessionId: "ordinary-race-native-2", stopReason: "end_turn" as const };
+      } }),
+    });
+    const originalAcquire = db.acquireLock.bind(db);
+    let interleaved = false;
+    const acquire = vi.spyOn(db, "acquireLock").mockImplementation((surface, chatKey) => {
+      if (!interleaved && surface === OUTWARD_ACP_SURFACE && chatKey === identity.chatKey) {
+        interleaved = true;
+        capacity = requestRunContinuation(competingDb, {
+          originRunId: "racing-capacity-origin", ...identity, provider: "codex", capacityWait: true,
+          reason: "capacity", afterSeconds: 60,
+          outward: { sessionId: session.sessionId, prompt: "accepted capacity task", attachmentCount: 0 },
+        }, now);
+      }
+      return originalAcquire(surface, chatKey);
+    });
+    const dispatch = (wake: any) => resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), executor, wake);
+    try {
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, now + 6_000);
+      expect(interleaved).toBe(true);
+      expect(capacity).toBeDefined();
+      expect(invocations).toBe(0);
+      expect(db.getRun("ordinary-race-successor")).toBeUndefined();
+      const deferred = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((wake) => wake.id === ordinary.id)!;
+      expect(deferred).toMatchObject({ id: ordinary.id, state: "pending", expiresAt: ordinary.expiresAt });
+
+      expect(cancelPendingRunContinuation(competingDb, capacity!.id, "capacity recovered")).toBe(true);
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(deferred.dueAt) + 1);
+      expect(invocations).toBe(1);
+      expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((wake) => wake.id === ordinary.id))
+        .toMatchObject({ state: "completed", successorRunId: "ordinary-race-successor" });
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, Date.now() + 60_000);
+      expect(invocations).toBe(1);
+    } finally { acquire.mockRestore(); await executor.shutdown(); competingDb.close(); db.close(); }
+  });
+
+  it("keeps a due ordinary wake pending while its Workstream awaits provider capacity", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-ordinary-capacity-owner-")); roots.push(root);
+    const db = openDb(join(root, "state.sqlite"), { databaseRole: "interactive" });
+    const repo = new OutwardAcpSessionRepository(db.raw);
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:ordinary-capacity-owner" };
+    const session = repo.create({ sessionId: "ordinary-capacity-owner", conversationId: identity.chatKey, cwd: root });
+    const now = Date.now();
+    db.insertRun("capacity-origin", identity, "codex");
+    db.updateRunFailed("capacity-origin", "MODEL_CAPACITY_EXHAUSTED");
+    const capacity = requestRunContinuation(db, {
+      originRunId: "capacity-origin", ...identity, provider: "codex", capacityWait: true,
+      reason: "capacity", afterSeconds: 60,
+      outward: { sessionId: session.sessionId, prompt: "accepted capacity task", attachmentCount: 0 },
+    }, now);
+    db.insertRun("ordinary-origin", identity, "codex");
+    persistProviderSession(db, identity, "codex", "ordinary-native", "ordinary-origin");
+    const ordinary = requestRunContinuation(db, {
+      originRunId: "ordinary-origin", ...identity, provider: "codex", reason: "continue ordinary task",
+      afterSeconds: 5, outwardSessionId: session.sessionId,
+    }, now);
+    expect(db.updateRunCompleted("ordinary-origin", "partial", "ordinary-native")).toBe(true);
+    let invocations = 0;
+    const executor = new BridgeOutwardAcpPromptExecutor({
+      db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: (id) => repo.get(id),
+      runId: () => "ordinary-capacity-successor",
+      createEngine: () => ({ executeSurfaceNeutralTurn: async (turn) => {
+        invocations++;
+        turn.collect(eventType.runStarted({ runId: turn.runId, bot: "codex", chatId: String(turn.chatId),
+          chatKey: turn.chatKey, command: "fake", cwd: root, model: null }));
+        recordRunOutcome(db, { runId: turn.runId, ...identity, provider: "codex", status: "complete", detail: "continued",
+          lock: { serviceId: turn.laneHandle.serviceId, runId: turn.laneHandle.runId,
+            acquisitionId: turn.laneHandle.acquisitionId } });
+        return { text: "continued", sessionId: "ordinary-native-2", stopReason: "end_turn" as const };
+      } }),
+    });
+    const dispatch = (wake: any) => resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), executor, wake);
+    try {
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, now + 6_000);
+      const deferred = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((wake) => wake.id === ordinary.id)!;
+      expect(deferred).toMatchObject({ id: ordinary.id, state: "pending", expiresAt: ordinary.expiresAt });
+      expect(Date.parse(deferred.dueAt)).toBeGreaterThan(now + 6_000);
+      expect(invocations).toBe(0);
+
+      expect(cancelPendingRunContinuation(db, capacity.id, "capacity wait retired after recovery")).toBe(true);
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(deferred.dueAt) + 1);
+      expect(invocations).toBe(1);
+      expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((wake) => wake.id === ordinary.id))
+        .toMatchObject({ state: "completed", successorRunId: "ordinary-capacity-successor" });
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, Date.now() + 60_000);
+      expect(invocations).toBe(1);
+    } finally { await executor.shutdown(); db.close(); }
+  });
+
+  it("tries the authorized originating provider before cached availability fallback", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-bound-provider-authority-")); roots.push(root);
+    const db = openDb(join(root, "state.sqlite"), { databaseRole: "interactive" });
+    const repo = new OutwardAcpSessionRepository(db.raw);
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:bound-provider-authority" };
+    const session = repo.create({ sessionId: "bound-provider-authority", conversationId: identity.chatKey, cwd: root });
+    setUserCliPreference(db, identity, "codex");
+    db.insertRun("claude-origin", identity, "claude");
+    persistProviderSession(db, identity, "claude", "claude-native", "claude-origin");
+    const wake = requestRunContinuation(db, {
+      originRunId: "claude-origin", ...identity, provider: "claude", reason: "continue bound work",
+      afterSeconds: 5, outwardSessionId: session.sessionId,
+    });
+    expect(db.updateRunCompleted("claude-origin", "partial", "claude-native")).toBe(true);
+    const claimed = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1, { runId: "bound-provider-worker" })!;
+    const attempts: string[] = [];
+    const executor = new BridgeOutwardAcpPromptExecutor({
+      db, providerChain: ["codex", "claude"], isProviderAvailable: (provider) => provider !== "claude",
+      enableDeferredCapacity: true, lookupSession: (id) => repo.get(id), runId: () => "bound-provider-successor",
+      createEngine: (_session, provider) => ({ executeSurfaceNeutralTurn: async (turn) => {
+        attempts.push(provider);
+        turn.collect(eventType.runStarted({ runId: turn.runId, bot: provider, chatId: String(turn.chatId),
+          chatKey: turn.chatKey, command: "fake", cwd: root, model: null }));
+        recordRunOutcome(db, { runId: turn.runId, ...identity, provider, status: "complete", detail: "continued",
+          lock: { serviceId: turn.laneHandle.serviceId, runId: turn.laneHandle.runId,
+            acquisitionId: turn.laneHandle.acquisitionId } });
+        return { text: "continued", sessionId: "claude-native-2", stopReason: "end_turn" as const };
+      } }),
+    });
+    try {
+      await resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), executor, claimed);
+      expect(attempts).toEqual(["claude"]);
+      expect(db.getRun("bound-provider-successor")).toMatchObject({ bot: "claude", status: "done" });
+    } finally { await executor.shutdown(); db.close(); }
+  });
+
+  it.each(["provider selection", "capacity-resume lookup"] as const)(
+    "releases admission resources when %s fails after capacity acquisition",
+    async (failurePoint) => {
+      const root = mkdtempSync(join(tmpdir(), "bridge-acp-admission-cleanup-")); roots.push(root);
+      const db = openDb(join(root, "state.sqlite"), { databaseRole: "interactive" });
+      const repo = new OutwardAcpSessionRepository(db.raw);
+      const session = repo.create({ sessionId: "failed-setup", conversationId: "acp:failed-setup", cwd: root });
+      const next = repo.create({ sessionId: "next-workstream", conversationId: "acp:next-workstream", cwd: root });
+      if (failurePoint === "capacity-resume lookup") {
+        db.insertRun("capacity-origin", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId }, "codex");
+        db.updateRunFailed("capacity-origin", "MODEL_CAPACITY_EXHAUSTED");
+        const wait = requestRunContinuation(db, {
+          originRunId: "capacity-origin", ...{ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId },
+          provider: "codex", capacityWait: true, afterSeconds: 5, reason: "capacity",
+          outward: { sessionId: session.sessionId, prompt: "accepted", attachmentCount: 0 },
+        });
+        const claimed = claimDueRunContinuation(db, wait.id, Date.parse(wait.dueAt) + 1, { runId: "capacity-worker" })!;
+        const prepare = db.raw.prepare.bind(db.raw);
+        let continuationReads = 0;
+        const injected = vi.spyOn(db.raw, "prepare").mockImplementation(((sql: string) => {
+          if (sql.includes("SELECT value FROM settings WHERE key LIKE ?")) {
+            continuationReads++;
+            if (continuationReads === 3) {
+              injected.mockRestore();
+              throw new Error("injected continuation lookup failure");
+            }
+          }
+          return prepare(sql);
+        }) as typeof db.raw.prepare);
+        const executor = new BridgeOutwardAcpPromptExecutor({
+          db, providerChain: ["codex"], maxConcurrentExecutions: 1, executionCapacityDb: db,
+          enableDeferredCapacity: true, lookupSession: (id) => repo.get(id), runId: () => "resume-setup-failed",
+          createEngine: () => ({ executeSurfaceNeutralTurn: async (turn) => {
+            turn.collect(eventType.runStarted({ runId: turn.runId, bot: "codex", chatId: String(turn.chatId),
+              chatKey: turn.chatKey, command: "fake", cwd: root, model: null }));
+            return { text: "done", sessionId: "native", stopReason: "end_turn" as const };
+          } }),
+        });
+        try {
+          await expect(executor.execute({ session, prompt: "accepted", capacityResume: {
+            id: claimed.id, claimToken: claimed.claimToken!,
+          }, signal: new AbortController().signal, onUpdate: () => undefined }))
+            .rejects.toThrow("injected continuation lookup failure");
+          expect(continuationReads).toBe(3);
+          expect(db.executionCapacityCount()).toBe(0);
+          expect(db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, session.conversationId)).toBe(false);
+          expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)).toEqual([expect.objectContaining({ id: wait.id, state: "claimed" })]);
+          await executor.execute({ session: next, prompt: "unrelated workstream", signal: new AbortController().signal, onUpdate: () => undefined });
+          expect(db.executionCapacityCount()).toBe(0);
+          expect(db.getLatestRunForConversation({ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: next.conversationId })?.status).toBe("done");
+        } finally { await executor.shutdown(); db.close(); }
+        return;
+      }
+
+      const prepare = db.raw.prepare.bind(db.raw);
+      const injected = vi.spyOn(db.raw, "prepare").mockImplementation(((sql: string) => {
+        if (sql.includes("SELECT interactive_cli_preference AS pref FROM bridge_state")) {
+          injected.mockRestore();
+          throw new Error("injected provider selection failure");
+        }
+        return prepare(sql);
+      }) as typeof db.raw.prepare);
+      let invocations = 0;
+      const executor = new BridgeOutwardAcpPromptExecutor({
+        db, providerChain: ["codex"], maxConcurrentExecutions: 1, executionCapacityDb: db,
+        lookupSession: (id) => repo.get(id), runId: (() => { let id = 0; return () => `setup-${++id}`; })(),
+        createEngine: () => ({ executeSurfaceNeutralTurn: async (turn) => {
+          invocations++;
+          turn.collect(eventType.runStarted({ runId: turn.runId, bot: "codex", chatId: String(turn.chatId),
+            chatKey: turn.chatKey, command: "fake", cwd: root, model: null }));
+          return { text: "done", sessionId: "native", stopReason: "end_turn" as const };
+        } }),
+      });
+      try {
+        await expect(executor.execute({ session, prompt: "failed before invoke", signal: new AbortController().signal,
+          onUpdate: () => undefined })).rejects.toThrow("injected provider selection failure");
+        expect(invocations).toBe(0);
+        expect(db.executionCapacityCount()).toBe(0);
+        expect(db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, session.conversationId)).toBe(false);
+        await executor.execute({ session: next, prompt: "unrelated workstream", signal: new AbortController().signal,
+          onUpdate: () => undefined });
+        expect(invocations).toBe(1);
+        expect(db.executionCapacityCount()).toBe(0);
+        expect(db.getLatestRunForConversation({ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: next.conversationId })?.status).toBe("done");
+      } finally { await executor.shutdown(); db.close(); }
+    },
+  );
+
+  it("keeps a real engine's bound continuation session across repeated quota failures", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-bound-quota-")); roots.push(root);
+    const db = openDb(join(root, "state.sqlite"), { databaseRole: "interactive" });
+    const repo = new OutwardAcpSessionRepository(db.raw);
+    const session = repo.create({ sessionId: "bound-quota", conversationId: "acp:bound-quota", cwd: root });
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+    const lookup = (id: string) => repo.get(id);
+    let calls = 0;
+    const engine = new BridgeEngine({
+      ...{ surfaceIdentity: OUTWARD_ACP_SURFACE }, kind: "codex",
+      botConfig: { command: "codex", modelPreference: [] }, allowedUserIds: new Set(),
+      executionMode: "safe", pollIntervalMs: 1000, workingDir: root,
+    }, db, {} as any, { runProviderInvocation: vi.fn(async (_provider, _invocation, _cwd, _options, request) => {
+      calls++;
+      expect(request.sessionId).toBe("bound-native");
+      throw attachProviderFailureEvidence(Object.assign(new Error("MODEL_CAPACITY_EXHAUSTED"), {
+        data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },
+      }), { promptSubmitted: false });
+    }) } as any);
+    const executor = new BridgeOutwardAcpPromptExecutor({ db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: lookup,
+      createEngine: () => ({
+        executeSurfaceNeutralTurn: (input) => engine.executeSurfaceNeutralTurn({
+          ...input, sessionId: lookupProviderSession(db, identity, "codex"),
+        }),
+      }),
+    });
+    try {
+      db.insertRun("bound-quota-origin", identity, "codex");
+      persistProviderSession(db, identity, "codex", "bound-native", "bound-quota-origin");
+      const wake = requestRunContinuation(db, { originRunId: "bound-quota-origin", ...identity, provider: "codex",
+        reason: "verify remaining work", afterSeconds: 5, outwardSessionId: session.sessionId });
+      db.updateRunCompleted(wake.originRunId, "pending", "bound-native");
+      for (let i = 0; i < 3; i++) {
+        const current = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
+        await scanRunContinuations(db, OUTWARD_ACP_SURFACE,
+          (claimed) => resumeOutwardOrdinaryContinuation(db, lookup, executor, claimed), Date.parse(current.dueAt) + 1);
+        expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)).toEqual([expect.objectContaining({
+          id: wake.id, state: "pending", expiresAt: wake.expiresAt, originRunId: wake.originRunId,
+        })]);
+        expect(lookupProviderSession(db, identity, "codex")).toBe("bound-native");
+      }
+      expect(calls).toBe(3);
+      expect(await executor.cancel(session)).toBe("confirmed");
+      expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ state: "cancelled" });
+    } finally { await executor.shutdown(); db.close(); }
+  });
+
   it("resumes an ordinary bound objective after database restart with no ACP client", async () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-acp-ordinary-wake-"));
     roots.push(root);
@@ -66,8 +356,8 @@ describe("outward ACP durable capacity worker (#1114)", () => {
         db.updateRunCompleted("ordinary-successor", "verified result", "provider-session");
         return { stopReason: "end_turn" as const };
       });
-      expect(await resumeOutwardOrdinaryContinuation(db, (id) => new OutwardAcpSessionRepository(db.raw).get(id),
-        { execute } as unknown as OutwardAcpPromptExecutor, claimed)).toBe(true);
+      await resumeOutwardOrdinaryContinuation(db, (id) => new OutwardAcpSessionRepository(db.raw).get(id),
+        { execute } as unknown as OutwardAcpPromptExecutor, claimed);
       settleRunContinuation(db, wake.id, "completed", undefined, Date.now(), claimed.claimToken);
       expect(db.getRun("ordinary-successor").status).toBe("done");
       expect(db.getRun("ordinary-successor").outcome_status).toBe("complete");
@@ -141,7 +431,8 @@ describe("outward ACP durable capacity worker (#1114)", () => {
         } finally { await intermediate.shutdown(); }
         const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1,
           { runId: "worker", claimToken: "objective-claim" })!;
-        expect(await resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), worker, claim)).toBe(true);
+        await resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), worker, claim);
+        expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === claim.id)?.state).toBe("completed");
         expect(calls).toEqual(["claude"]);
         expect(db.getRun("objective-successor")).toMatchObject({ bot: "claude", status: "done", outcome_status: "complete" });
       } finally { await worker.shutdown(); }
@@ -312,14 +603,14 @@ describe("outward ACP durable capacity worker (#1114)", () => {
             chatKey: turn.chatKey, command: "fake", cwd: root, model: null,
           }));
           if (provider === "codex") {
-            if (attempts.length === 1) priorToolEffects = 9; // simulated prior tool activity
+            if (attempts.length === 1 && failureMode === "quota") priorToolEffects = 9; // simulated prior tool activity
             const error = failureMode === "quota"
               ? new Error("RequestError: Codex usage limit reached; try again after quota reset")
-              : new Error("AcpSystemError: resumed Codex session stopped after tool activity");
+              : new Error("AcpSystemError: Codex session setup failed before submission");
             error.name = failureMode === "quota" ? "RequestError" : "AcpSystemError";
-            throw attachProviderFailureEvidence(error, { promptSubmitted: true });
+            throw attachProviderFailureEvidence(error, { promptSubmitted: failureMode === "quota" });
           }
-          expect(priorToolEffects).toBe(9); // no earlier operation was replayed
+          expect(priorToolEffects).toBe(failureMode === "quota" ? 9 : 0); // no earlier operation was replayed
           expect(turn.prompt).toContain("Inspect previous tool actions");
           recordRunOutcome(db, {
             runId: turn.runId, ...identity, chatKey: identity.chatKey, provider,
@@ -339,10 +630,10 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       }),
     });
     try {
-      const ok = await resumeOutwardOrdinaryContinuation(
+      await resumeOutwardOrdinaryContinuation(
         db, (id) => new OutwardAcpSessionRepository(db.raw).get(id), executor, claimed,
       );
-      expect(ok).toBe(true);
+      expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === claimed.id)?.state).toBe("completed");
       expect(attempts.map((item) => item.provider)).toEqual(
         failureMode === "quota" ? ["codex", "claude"] : ["codex", "codex", "claude"]);
       expect(attempts.map((item) => item.session)).toEqual(
@@ -359,7 +650,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       expect(getStoredCliPreference(db, identity)).toBe("codex");
       const continuations = listRunContinuations(db, OUTWARD_ACP_SURFACE);
       expect(continuations.find((item) => item.id === wake.id)).toMatchObject({
-        state: "claimed", successorRunId: "portable-successor",
+        state: "completed", successorRunId: "portable-successor",
       });
       expect(continuations.find((item) => item.originRunId === "portable-successor")).toMatchObject({
         provider: "claude", state: "pending", outwardSessionId: session.sessionId,
@@ -384,8 +675,9 @@ describe("outward ACP durable capacity worker (#1114)", () => {
         } }),
       });
       try {
-        expect(await resumeOutwardOrdinaryContinuation(db,
-          (id) => new OutwardAcpSessionRepository(db.raw).get(id), later, nextClaim)).toBe(true);
+        await resumeOutwardOrdinaryContinuation(db,
+          (id) => new OutwardAcpSessionRepository(db.raw).get(id), later, nextClaim);
+        expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === nextClaim.id)?.state).toBe("completed");
         expect(laterCalls).toEqual(["claude"]);
         expect(db.getRun("fallback-followup")).toMatchObject({ bot: "claude", status: "done", outcome_status: "complete" });
       } finally { await later.shutdown(); }
@@ -443,6 +735,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
     try {
       await expect(resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), executor, claim)).rejects.toThrow();
       expect(invoke).not.toHaveBeenCalled();
+      reconcileRunContinuations(db, OUTWARD_ACP_SURFACE, Date.parse(claim.claimExpiresAt!) + 1);
       expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ state: "expired" });
       expect(listRunContinuations(db, OUTWARD_ACP_SURFACE)[0].successorRunId).toBeUndefined();
     } finally { await executor.shutdown(); db.close(); }
@@ -617,9 +910,13 @@ describe("outward ACP durable capacity worker (#1114)", () => {
             runId: turn.runId, bot: provider, chatId: String(turn.chatId),
             chatKey: turn.chatKey, command: "fake", cwd: root, model: null,
           }));
+          if (attempted.length > 2) expect(turn.prompt).toContain("never blindly repeat side effects");
           if (!recovered || provider !== "codex") {
-            throw attachProviderFailureEvidence(new Error(provider === "codex" && failure === "auth"
-              ? "Authentication required" : "MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+            const failureError = new Error(provider === "codex" && failure === "auth"
+              ? "Authentication required" : "MODEL_CAPACITY_EXHAUSTED");
+            throw attachProviderFailureEvidence(Object.assign(failureError, {
+              data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },
+            }), { promptSubmitted: false });
           }
           return { text: "recovered result", sessionId: "codex-native", stopReason: "end_turn" };
         },
@@ -639,6 +936,9 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       expect(attempted).toEqual(["codex", "claude"]);
       const original = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
       expect(original).toMatchObject({ state: "pending", capacityWait: true, outward: { attachmentCount: 1 } });
+      const delay = Date.parse(original.dueAt) - Date.parse(original.requestedAt);
+      expect(delay).toBeGreaterThanOrEqual(55_000);
+      expect(delay).toBeLessThanOrEqual(65_000);
       const receiptKey = "outward-queue-receipt:acp-request:reconsider:retry";
       const receipt = db.getSetting(receiptKey);
       expect(JSON.parse(receipt!)).toMatchObject({ outcome: "deferred", continuationId: original.id });
@@ -657,6 +957,8 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       const pending = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
       expect(pending).toMatchObject({ id: original.id, state: "pending" });
       expect(pending.successorRunId).toBeUndefined();
+      expect(Date.parse(pending.dueAt) - Date.parse(original.dueAt)).toBeGreaterThan(55_000);
+      expect(Date.parse(pending.dueAt) - Date.parse(original.dueAt)).toBeLessThanOrEqual(66_000);
       expect(getStoredCliPreference(db, identity)).toBe("codex");
       expect(readdirSync(root).some((name) => name.startsWith(".agent-bridge-attachments-wait-"))).toBe(true);
 

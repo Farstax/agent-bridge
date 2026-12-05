@@ -63,11 +63,11 @@ describe("Discord run continuation wiring", () => {
 });
 
 describe("Discord executable slash recovery wiring", () => {
-  it("passes the shared fallback request owner to /start and generic slash dispatch", () => {
+  it("opts /start and generic slash dispatch into the same Core capacity policy", () => {
     const source = readFileSync(join(process.cwd(), "src", "index-discord-interactive.ts"), "utf8");
     const start = source.match(/dispatchInteractiveTurnWithFallback\(resolution\.turn, \{([\s\S]*?)\}\);/);
     const generic = source.match(/dispatchInteractiveTurnWithFallback\(turn, \{([\s\S]*?)\}\);\n  \}/);
-    expect(start?.[1]).toContain("fallbackRequests,");
-    expect(generic?.[1]).toContain("fallbackRequests,");
+    expect(start?.[1]).toContain("deferCapacity: true,");
+    expect(generic?.[1]).toContain("deferCapacity: true,");
   });
 });

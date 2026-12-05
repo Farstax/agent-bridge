@@ -9,7 +9,6 @@ import { listQueuedDisplay } from "./queuedDisplay.js";
 import { createOutwardAcpAgent, type OutwardAcpSessionStore } from "./app.js";
 import { prepareInteractiveCliAuth } from "../interactiveCliAuth.js";
 import { getCodexUsageText } from "../codexUsage.js";
-import { outwardServiceId, recoverOutwardLanes } from "./recovery.js";
 import { AcpCommands } from "./commands.js";
 import { SensorRegistry } from "../sensors/registry.js";
 import { prepareInteractiveAcpConfigControl } from "../interactiveAcpConfig.js";
@@ -35,7 +34,7 @@ const bridgeProjectDir = process.env.BRIDGE_PROJECT_DIR || process.cwd();
 const workspaceRoot = realpathSync(process.env.BRIDGE_ACP_WORKSPACE_ROOT || bridgeProjectDir);
 const dbPath = process.env.DB_PATH || `${bridgeProjectDir}/.data/bridge.sqlite`;
 const db = openProductionDb(dbPath, {
-  serviceId: outwardServiceId(),
+  serviceId: OUTWARD_ACP_SURFACE,
   installationId: process.env.AGENT_BRIDGE_INSTALLATION_ID,
   requireInstallationIdentity:
     process.env.NODE_ENV === "production" && Boolean(process.env.AGENT_BRIDGE_INSTALLATION_ID?.trim()),
@@ -48,7 +47,7 @@ const db = openProductionDb(dbPath, {
 });
 
 // Reconcile only when process ownership and provider containment are proven.
-await recoverOutwardLanes(db);
+db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
 
 let promptExecutor: BridgeOutwardAcpPromptExecutor | null = null;
 try {

@@ -62,20 +62,19 @@ function makeMockClient() {
   } as any;
 }
 
-describe("Codex in-band systemError capacity wording falls back instead of dead-ending", () => {
-  it("falls back to the next CLI when Codex reports 'Selected model is at capacity'", async () => {
+describe("Codex in-band systemError capacity wording", () => {
+  it.each([false, true])("uses normal fallback only with pre-submission proof (submitted=%s)", async (submitted) => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive",
          () => true);
     const notifications: string[] = [];
-    const fallbackRequests = new Map<string, import("../src/engine.js").ProviderFallbackReason>();
 
     // The exact in-band system-error wording observed in production
     // (src/acp/client.ts's AcpSystemError, thrown from a `threadStatus.type
     // === "systemError"` notification -- not an HTTP 429/quota response).
     const codexRun = vi.fn().mockRejectedValue(
-      attachProviderFailureEvidence(new Error("Selected model is at capacity. Please try a different model."), { promptSubmitted: true }),
+      attachProviderFailureEvidence(new Error("Selected model is at capacity. Please try a different model."), { promptSubmitted: submitted }),
     );
     const claudeRun = vi.fn().mockResolvedValue(
       JSON.stringify({ event: "result", result: { conversation_id: "11111111-2222-4333-8444-555555555555", status: "SUCCESS", response: "authoritative Claude fallback" } }),
@@ -90,18 +89,13 @@ describe("Codex in-band systemError capacity wording falls back instead of dead-
         executionMode: "safe",
         busyMessageMode: "augment",
         pollIntervalMs: 1000,
-        hooks: {
-          onProviderFallbackRequested: async (chatKey: string, reason: import("../src/engine.js").ProviderFallbackReason) => {
-            fallbackRequests.set(chatKey, reason);
-          },
-        },
       },
       db,
       client,
       { runCli, runProviderInvocation: asAcpAdapter(runCli) },
     );
     const engines = { codex: makeEngine("codex", codexRun), claude: makeEngine("claude", claudeRun) };
-    const deps = { engines, fallbackChain, fallbackRequests, db, notify: async (message: string) => { notifications.push(message); } };
+    const deps = { engines, fallbackChain, db, notify: async (message: string) => { notifications.push(message); } };
 
     try {
       setUserCliPreference(db, { surfaceIdentity: "telegram:interactive", chatKey: "100" }, "codex");
@@ -114,13 +108,19 @@ describe("Codex in-band systemError capacity wording falls back instead of dead-
         message: { message_id: 88, chat: { id: 100, type: "private" }, from: { id: 42, first_name: "Test" }, text: "answer this" },
       }, "100", deps);
 
-      // Tier 2 (#877) retries codex once on a fresh session before falling
-      // back to the next CLI; both codex attempts fail here (the mock always
-      // rejects), so it still ends up on claude.
+      // The same in-band wording is not evidence that work never started.
+      // With pre-submission proof, retain the availability ladder; otherwise
+      // the fresh-session attempt consumes the sole reconciliation allowance.
       expect(codexRun).toHaveBeenCalledTimes(2);
-      expect(claudeRun).toHaveBeenCalledTimes(1);
-      expect(client.sendMessage.mock.calls.at(-1)?.[0]?.text).toContain("authoritative Claude fallback");
-      expect(notifications).toEqual(["Switching to claude after codex became unavailable."]);
+      if (submitted) {
+        expect(claudeRun).not.toHaveBeenCalled();
+        expect(client.sendMessage.mock.calls.at(-1)?.[0]?.text).toMatch(/original intent remains unresolved/i);
+        expect(notifications).toEqual([]);
+      } else {
+        expect(claudeRun).toHaveBeenCalledTimes(1);
+        expect(client.sendMessage.mock.calls.at(-1)?.[0]?.text).toContain("authoritative Claude fallback");
+        expect(notifications).toEqual(["Switching to claude after codex became unavailable."]);
+      }
     } finally {
       db.close();
     }

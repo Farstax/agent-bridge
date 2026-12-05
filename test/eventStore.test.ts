@@ -23,6 +23,26 @@ describe("EventStore", () => {
     try { rmSync(dbPath); } catch {}
   });
 
+  it.each(["telegram:interactive", "acp:outward"])("retains an unadmitted receipt and rolls back failed terminal projection on %s", async (surfaceIdentity) => {
+    const { EventStore } = await import("../src/events/store.js");
+    const identity = { surfaceIdentity, chatKey: "failure-transaction" };
+    const id = db.enqueueMsg(surfaceIdentity, identity.chatKey, { prompt: "accepted work", chatId: "failure-transaction", chatType: "private" });
+    const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
+    expect(db.claimNextPendingMsg(lane)?.id).toBe(id);
+    const input = { lane, runId: "failure-run", pendingIds: [id], correlationKeys: [], terminal: { status: "failed" as const, reason: "provider failed" } };
+    expect(EventStore.settleAcceptedRun(db, input)).toEqual({ kind: "retained" });
+    expect(db.getPendingAdmission(lane, id)?.admittedRunId ?? null).toBeNull();
+    expect(db.ownsPendingClaim(lane, id)).toBe(true);
+    new EventStore(db, identity).admitRun(input.runId, identity.chatKey, "codex", { handle: lane, ids: [id] });
+    expect(db.getPendingAdmission(lane, id)?.admittedRunId ?? null).toBe(input.runId);
+    expect(() => EventStore.settleAcceptedRun(db, { ...input, project: () => { throw new Error("projection failed"); } })).toThrow("projection failed");
+    expect(db.getRun(input.runId)?.status).toBe("running");
+    expect(db.getPendingAdmission(lane, id)?.admittedRunId ?? null).toBe(input.runId);
+    expect(EventStore.settleAcceptedRun(db, input)).toEqual({ kind: "terminal", status: "failed" });
+    expect(db.getRun(input.runId)?.status).toBe("failed");
+    expect(db.hasAnyPendingMessageId(surfaceIdentity, identity.chatKey, [id])).toBe(false);
+  });
+
   it("collect(run.started) inserts the run row and start event", async () => {
     const { EventStore } = await import("../src/events/store.js");
     const store = new EventStore(db);
@@ -46,8 +66,9 @@ describe("EventStore", () => {
     const { type } = await import("../src/events/types.js");
     const identity = { surfaceIdentity: "acp:outward", chatKey: "workstream-conversation" };
     const store = new EventStore(db, identity);
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
     db.runInTransaction(() => {
-      store.admitRun("r-acp", identity.chatKey, "claude");
+      store.admitRun("r-acp", identity.chatKey, "claude", { handle: lane, ids: [] });
       expect(db.getRun("r-acp")).toMatchObject({
         run_id: "r-acp", surface_identity: "acp:outward", chat_id: identity.chatKey,
       });
@@ -56,7 +77,46 @@ describe("EventStore", () => {
     store.queueCompleted(type.runCompleted({ runId: "r-acp", bot: "claude", chatId: "workstream-id", chatKey: identity.chatKey, text: "done", sessionId: "native-session" }));
     store.finalize();
     expect(db.getRun("r-acp")).toMatchObject({ status: "done", session_id: "native-session" });
-    expect(db.getEventsForRun("r-acp").map((event) => event.type)).toEqual(["run.completed"]);
+    // A pre-admitted Run still records its first provider start for durable
+    // attempt attribution and process-containment evidence.
+    expect(db.getEventsForRun("r-acp").map((event) => event.type)).toEqual(["run.started", "run.completed"]);
+  });
+
+  it.each(["telegram:interactive", "acp:outward"])("fences final settlement and retires only ordinary wakes on %s", async (surfaceIdentity) => {
+    const { EventStore } = await import("../src/events/store.js");
+    const { type } = await import("../src/events/types.js");
+    const { requestRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
+    const identity = { surfaceIdentity, chatKey: "conversation" };
+    const store = new EventStore(db, identity);
+    const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
+    store.admitRun("r-stop", identity.chatKey, "codex", { handle: lane, ids: [] });
+    requestRunContinuation(db, {
+      originRunId: "r-stop", surfaceIdentity, chatKey: identity.chatKey, provider: "codex",
+      afterSeconds: 60, reason: "continue",
+      ...(surfaceIdentity === "acp:outward" ? { outwardSessionId: "workstream" } : { delivery: { chatId: "conversation", chatType: "private" } }),
+    });
+    store.queueCompleted(type.runCompleted({
+      runId: "r-stop", bot: "codex", chatId: "conversation", chatKey: identity.chatKey,
+      text: "late answer", sessionId: "native",
+    }));
+    const settle = (runId: string, terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"], stopped?: () => string) =>
+      EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: [], correlationKeys: [], terminal, stopped });
+    // Stop observed inside the settlement transaction outranks a staged completion.
+    expect(settle("r-stop", { status: "done", store }, () => "user")).toEqual({ kind: "terminal", status: "cancelled" });
+    expect(() => settle("r-stop", { status: "done", store })).toThrow("already settled");
+    expect(db.getRun("r-stop")).toMatchObject({ status: "cancelled" });
+    expect(db.getEventsForRun("r-stop").some((event) => event.type === "run.completed")).toBe(false);
+    expect(listRunContinuations(db, surfaceIdentity)[0]).toMatchObject({ state: "cancelled" });
+    await db.containLaneRun(lane, "r-stop");
+    const capacity = new EventStore(db, identity);
+    capacity.admitRun("r-capacity", identity.chatKey, "codex", { handle: lane, ids: [] });
+    requestRunContinuation(db, { originRunId: "r-capacity", surfaceIdentity, chatKey: identity.chatKey,
+      provider: "codex", afterSeconds: 60, reason: "quota", capacityWait: true,
+      ...(surfaceIdentity === "acp:outward" ? { outward: { sessionId: "workstream", prompt: "original task", attachmentCount: 0 } }
+        : { delivery: { chatId: "conversation", chatType: "private" } }) });
+    settle("r-capacity", { status: "failed", reason: "capacity" });
+    expect(listRunContinuations(db, surfaceIdentity).find((wait) => wait.id === "r-capacity"))
+      .toMatchObject({ state: "pending", capacityWait: true });
   });
 
   it("keeps each spawned provider process attributable after the run row exists", async () => {
@@ -128,7 +188,7 @@ describe("EventStore", () => {
     expect(db.getRun("r-2")).toMatchObject({ status: "failed", error: "timeout" });
   });
 
-  it("collect(run.cancelled) updates status to cancelled", async () => {
+  it("collect(run.cancelled) stages until finalize settles the Run", async () => {
     const { EventStore } = await import("../src/events/store.js");
     const store = new EventStore(db);
     const { type } = await import("../src/events/types.js");
@@ -136,7 +196,10 @@ describe("EventStore", () => {
     store.collect(type.runStarted({ runId: "r-3", bot: "claude", chatId: "100", chatKey: "100", command: "claude", cwd: "/", model: null }));
     store.collect(type.runCancelled({ runId: "r-3", bot: "claude", chatId: "100", chatKey: "100", reason: "user" }));
 
+    expect(db.getRun("r-3").status).toBe("running");
+    store.finalize();
     expect(db.getRun("r-3").status).toBe("cancelled");
+    expect(db.getEventsForRun("r-3").some((event) => event.type === "run.cancelled")).toBe(true);
   });
 
   it("finalize() persists a deferred run.completed event", async () => {

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { BridgeEngine } from "../src/engine.js";
+import { createSurfaceNeutralProviderRouter } from "../src/surfaceNeutralProviderRouter.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 import { attachProviderFailureEvidence, readProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { openDb } from "../src/db.js";
@@ -110,6 +111,24 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
 }
 
 describe("ordinary Run objective settlement", () => {
+  it("does not start a successor provider after the one missing-outcome reconciliation", async () => {
+    const { db, engine, handle, invocation } = fixture("missing-twice", "acp:outward");
+    const successor = vi.fn(async () => ({ text: "must not run", sessionId: "other" }));
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude", "codex", "grok"],
+      engineForProvider: provider => provider === "claude" ? engine : { executeSurfaceNeutralTurn: successor },
+    });
+    try {
+      await expect(router.executeSurfaceNeutralTurn({
+        prompt: "Perform the original work", sessionId: null, chatId: 0, chatKey: "chat",
+        runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect: vi.fn(),
+        eventContext: { runId: "run-one", bot: "claude", chatId: "chat", serviceId: handle.serviceId, acquisitionId: handle.acquisitionId },
+      })).rejects.toThrow("single reconciliation attempt");
+      expect(invocation).toHaveBeenCalledTimes(2);
+      expect(successor).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
   it("performs one same-session reconciliation without losing the original answer", async () => {
     const { db, engine, handle, invocation } = fixture("complete-after-retry");
     const result = await engine.executePromptAsync(

@@ -3,10 +3,11 @@ import type { BridgeDb, ExecutionLaneHandle } from "./db.js";
 import { openProductionDb } from "./db.js";
 import { BridgeEngine, type SurfaceNeutralTurnInput } from "./engine.js";
 import { EventStore } from "./events/store.js";
-import { killRunOwnedDescendants } from "./runOwnedProcesses.js";
+import { containRunProcesses, killRunOwnedDescendants } from "./runOwnedProcesses.js";
 import { loadBotsConfig, resolveExecutionMode } from "./config.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "./soul.js";
 import { createAutonomyDispositionChannel, type AutonomyDisposition, type AutonomyDispositionRecord } from "./autonomyDisposition.js";
+import { isShutdownRequested } from "./cliSupervisor.js";
 import type { BotConfig, BotKind, BridgeConfig } from "./types.js";
 
 export const AUTONOMOUS_EVENT_SOURCE = "autonomous" as const;
@@ -548,6 +549,7 @@ export async function runNextAutonomousGoal(
   engine: Pick<BridgeEngine, "executeSurfaceNeutralTurn">,
   onCycleReconciled?: (event: CycleReconciledEvent) => void,
 ): Promise<boolean> {
+  if (isShutdownRequested()) return false;
   const goal = getAutonomousGoal(db, goalId);
   if (goal.status !== "active") return false;
   const wake = pendingWake(db, goalId);
@@ -627,6 +629,8 @@ export async function runNextAutonomousGoal(
       }
     } finally {
       dispositionChannel.cleanup();
+      // The next cycle never starts beside what this one left running.
+      await containRunProcesses(runId);
     }
     const outcome = reconcile(db, current, currentWake, runId, responseText, disposition, error);
     if (onCycleReconciled) {
@@ -686,7 +690,7 @@ export async function cancelAutonomousGoal(
   db: BridgeDb,
   goalId: string,
   reason: string,
-  options?: { killRunOwnedDescendants?: (runId: string) => Promise<void> },
+  options?: { killRunOwnedDescendants?: (runId: string) => Promise<unknown> },
 ): Promise<AutonomousGoal> {
   const goal = getAutonomousGoal(db, goalId);
   if (goal.status !== "active") return goal;

@@ -2,52 +2,68 @@ import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.
 import { mkdtempSync, realpathSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { EventStore } from "../src/events/store.js";
+import type { QueueProjection } from "../src/queueDisposition.js";
 import { openDb } from "../src/db.js";
 import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
 import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
-import { claimDueRunContinuation, listRunContinuations, requestRunContinuation } from "../src/runContinuation.js";
+import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
-import { resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
+import { outwardCapacityCompletionProven, resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
 import { claimScheduledRoutineOccurrence, createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines, updateScheduledRoutine, deleteScheduledRoutine } from "../src/scheduledRoutines.js";
 import { parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
-import { BridgeEngine, type PendingMessage, type QueuedMessageOutcome } from "../src/engine.js";
+import { BridgeEngine, type PendingMessage, type ExecutionOutcome } from "../src/engine.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../src/platform.js";
-import { QUEUED_ATTACHMENT_MARKER, retainOutwardAcpAttachmentsForWait, stageOutwardAcpAttachments } from "../src/acpServer/attachments.js";
+import { QUEUED_ATTACHMENT_MARKER, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments, stageOutwardAcpAttachments } from "../src/acpServer/attachments.js";
+import { beginExecutionLifecycle, completeExecutionLifecycle, isAbortRequested } from "../src/cli.js";
 
 // Issue #1130: durable queue drained by a supervised owner, and augment steering.
 
-function fixture(stopWaitMs?: number) {
+function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0, emitLiveUpdate = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "outward-queue-drain-")));
   const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
   const sessions = new OutwardAcpSessionRepository(db.raw);
   const session = sessions.create({ sessionId: "s1", conversationId: "acp:c1", cwd: root });
   const ran: string[] = [];
   let gate: Promise<void> = Promise.resolve();
+  const promptGates = new Map<string, Promise<void>>();
   let executor!: BridgeOutwardAcpPromptExecutor;
-  const core = coreQueueOwner(db, (message) => executor.executeQueuedMessage(session, message));
+  const core = coreQueueOwner(db, (message) => executor.executeQueuedMessage(session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
   executor = new BridgeOutwardAcpPromptExecutor({
     db,
     providerChain: ["codex"] as const,
+    maxConcurrentExecutions, executionCapacityDb: db,
     ...(stopWaitMs === undefined ? {} : { remoteStopWaitMs: stopWaitMs }),
     lookupSession: (id) => sessions.get(id),
-    discardPendingMessages: (owner, before, after) => core.discardPendingMessages(owner.conversationId, before, after),
     createEngine: () => ({
       executeSurfaceNeutralTurn: async (input) => {
+        if (maxConcurrentExecutions > 0) {
+          expect(input.executionCapacityClaim).toMatchObject({ executionId: input.runId, acquisitionId: input.laneHandle.acquisitionId });
+          expect(db.executionCapacityCount()).toBeLessThanOrEqual(maxConcurrentExecutions);
+        }
         ran.push(input.prompt);
         input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, command: "fake", cwd: root, model: null }));
-        await gate;
+        if (emitLiveUpdate) {
+          input.onAnswerDelta?.("live preview");
+          input.onAnswerDelta?.("stale later delta");
+        }
+        const providerGate = promptGates.get(input.prompt) ?? gate;
+        await providerGate;
         input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, text: "ok", sessionId: "p" }));
         return { text: "ok", sessionId: "p", stopReason: "end_turn" };
       },
       recoverPendingQueue: (chatKey) => core.recoverPendingQueue(chatKey),
     }),
   });
-  return { root, db, session, executor, ran, hold: (promise: Promise<void>) => { gate = promise; },
+  return { root, db, session, executor, ran, hold: (promise: Promise<void>, prompt?: string) => {
+      if (prompt) promptGates.set(prompt, promise); else gate = promise;
+    },
+    execute: (onUpdate: (update: any) => Promise<void>, signal = new AbortController().signal) => executor.execute({ session, prompt: "direct gated delivery", signal, onUpdate }),
     cleanup: () => { db.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 const base = (session: ReturnType<typeof fixture>["session"], prompt: string, extra = {}) => ({
@@ -60,14 +76,399 @@ const NO_DELIVERY: MessagingPlatform = {
   async answerCallbackQuery() { return {}; }, async setMyCommands() { return {}; }, async sendDocument() {}, async sendPhoto() {},
 };
 
-function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: PendingMessage) => Promise<QueuedMessageOutcome>) {
+function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: PendingMessage) => Promise<ExecutionOutcome>, project: QueueProjection) {
   return new BridgeEngine({
     kind: "codex", surfaceIdentity: OUTWARD_ACP_SURFACE, botConfig: { command: "", modelPreference: [] },
-    allowedUserIds: new Set(), executionMode: "safe", pollIntervalMs: 1000, hooks: { onQueuedMessage: handler },
+    allowedUserIds: new Set(), executionMode: "safe", pollIntervalMs: 1000, hooks: { onQueuedMessage: handler, onQueueDisposition: project },
   }, db, NO_DELIVERY);
 }
 
 describe("outward ACP durable queue ownership", () => {
+  it("does not let a legacy ACP prompt overtake an earlier durable queue row", async () => {
+    const f = fixture();
+    try {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "earlier accepted row", chatId: f.session.sessionId, chatType: "acp",
+      });
+      await expect(f.execute(async () => undefined)).rejects.toMatchObject({ code: -32002 });
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+    } finally { await f.executor.shutdown(); f.cleanup(); }
+  });
+
+  it("lets only the claimed capacity successor resume ahead of younger queued input", async () => {
+    const f = fixture();
+    let rejectFirst!: () => void;
+    const firstAttempt = new Promise<void>((resolve) => { rejectFirst = resolve; });
+    const ran: string[] = [];
+    const completed: string[] = [];
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    // Begin A while its provider is capacity-blocked, then accept B behind it.
+    const worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], enableDeferredCapacity: true,
+      lookupSession: (id) => new OutwardAcpSessionRepository(f.db.raw).get(id),
+      createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
+        ran.push(input.prompt);
+        input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+          chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+        if (ran.length === 1) {
+          await firstAttempt;
+          throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+        }
+        completed.push(input.prompt);
+        recordRunOutcome(f.db, { runId: input.runId, ...identity, provider: "codex", status: "complete", detail: "verified",
+          lock: { serviceId: input.laneHandle.serviceId, runId: input.laneHandle.runId, acquisitionId: input.laneHandle.acquisitionId } });
+        input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+          chatKey: input.chatKey, text: "done", sessionId: "provider" }));
+        return { text: "done", sessionId: "provider", stopReason: "end_turn" as const };
+      },
+        recoverPendingQueue: () => undefined,
+      }),
+    });
+    const a = worker.execute({ session: f.session, prompt: "A accepted task", busyMessages: true, requestId: "A",
+      deferCapacity: true, signal: new AbortController().signal, onUpdate: () => undefined });
+    try {
+      await vi.waitFor(() => expect(ran).toHaveLength(1));
+      await worker.execute({ session: f.session, prompt: "B younger queued task", busyMessages: true, requestId: "B",
+        signal: new AbortController().signal, onUpdate: () => undefined });
+      rejectFirst();
+      await a;
+      const wait = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
+      expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)).toMatchObject([{ id: wait.id, state: "pending", capacityWait: true }]);
+      const claimed = claimDueRunContinuation(f.db, wait.id, Date.parse(wait.dueAt) + 1, { runId: "capacity-worker" })!;
+      const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
+      expect(await resumeOutwardCapacityWait(f.db, lookup, worker, claimed)).toBe(true);
+      expect(outwardCapacityCompletionProven(f.db, claimed)).toBe(true);
+      settleRunContinuation(f.db, wait.id, "completed", undefined, Date.now(), claimed.claimToken);
+      const core = coreQueueOwner(f.db, (message) => worker.executeQueuedMessage(f.session, message),
+        (key, disposition) => worker.projectQueueDisposition(key, disposition));
+      await core.recoverPendingQueue(identity.chatKey);
+      expect(completed.map((prompt) => prompt.endsWith("A accepted task") ? "A" : "B"))
+        .toEqual(["A", "B"]);
+      expect(ran.map((prompt) => prompt.endsWith("A accepted task") ? "A" : "B")).toEqual(["A", "A", "B"]);
+
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId,
+        { prompt: "C younger queued task", chatId: f.session.sessionId, chatType: "acp" });
+      await expect(worker.execute({ session: f.session, prompt: "not authorised",
+        capacityResume: { id: "invalid-claim", claimToken: "wrong-token" },
+        signal: new AbortController().signal, onUpdate: () => undefined })).rejects.toMatchObject({ code: -32002 });
+      expect(completed.map((prompt) => prompt.endsWith("A accepted task") ? "A" : "B")).toEqual(["A", "B"]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+    } finally { rejectFirst(); await worker.shutdown(); f.cleanup(); }
+  });
+
+  it("drains accepted work while final notification is gated without stale cancellation authority", async () => {
+    const f = fixture();
+    const request = new AbortController();
+    let releaseProvider!: () => void; let releaseSuccessor!: () => void; let releaseNotification!: () => void;
+    const provider = new Promise<void>((resolve) => { releaseProvider = resolve; });
+    const successorProvider = new Promise<void>((resolve) => { releaseSuccessor = resolve; });
+    const notification = new Promise<void>((resolve) => { releaseNotification = resolve; });
+    f.hold(provider);
+    f.hold(successorProvider, "queued successor");
+    const direct = f.execute(async (update) => { if (update.sessionUpdate === "agent_message_chunk") await notification; }, request.signal);
+    try {
+      await vi.waitFor(() => expect(f.ran).toContain("direct gated delivery"));
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "queued successor", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:gated-successor",
+      });
+      releaseProvider();
+      await vi.waitFor(() => expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+        .some((turn) => turn.role === "assistant" && turn.text === "ok")).toBe(true));
+      await vi.waitFor(() => expect(f.ran).toContain("queued successor"), { timeout: 1500 });
+      const runs = f.db.raw.prepare("SELECT run_id, status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at ASC")
+        .all(f.session.conversationId) as Array<{ run_id: string; status: string }>;
+      expect(runs).toHaveLength(2);
+      expect(runs[1].status).toBe("running");
+      request.abort();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      f.db.setSetting(`outward-cancel:${runs[0].run_id}`, new Date().toISOString());
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(f.db.getRun(runs[1].run_id)?.status).toBe("running");
+      releaseSuccessor();
+      await vi.waitFor(() => expect(f.db.getRun(runs[1].run_id)?.status).toBe("done"));
+      await vi.waitFor(() => expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+        .filter((turn) => turn.role === "assistant")).toHaveLength(2));
+      expect(f.ran.filter((prompt) => prompt === "queued successor")).toHaveLength(1);
+    } finally { releaseProvider(); releaseSuccessor(); releaseNotification(); await direct; f.cleanup(); }
+  }, 10_000);
+
+  it("keeps durable success when final ACP notification is rejected", async () => {
+    const f = fixture();
+    try {
+      const response = await f.execute(async (update) => {
+        if (update.sessionUpdate === "agent_message_chunk") throw new Error("transport write rejected");
+      });
+      expect(response.stopReason).toBe("end_turn");
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+        .some((turn) => turn.role === "assistant" && turn.text === "ok")).toBe(true);
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE surface_identity = ? AND chat_id = ?")
+        .all(OUTWARD_ACP_SURFACE, f.session.conversationId)).toEqual([{ status: "done" }]);
+    } finally { f.cleanup(); }
+  });
+
+  it("observes a rejected live notification while provider execution remains active", async () => {
+    const f = fixture(undefined, 0, true);
+    let release!: () => void;
+    const provider = new Promise<void>((resolve) => { release = resolve; });
+    f.hold(provider);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (error: unknown) => unhandled.push(error);
+    process.on("unhandledRejection", onUnhandled);
+    const request = f.executor.execute({ session: f.session, prompt: "direct gated delivery", signal: new AbortController().signal,
+      answerPreview: true, onUpdate: async () => { throw new Error("live notification rejected"); } });
+    try {
+      await vi.waitFor(() => expect(f.ran).toContain("direct gated delivery"));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ?")
+        .get(f.session.conversationId)).toEqual({ status: "running" });
+      expect(unhandled).toEqual([]);
+    } finally {
+      release();
+      await request;
+      process.removeListener("unhandledRejection", onUnhandled);
+      f.cleanup();
+    }
+  });
+
+  it("admits legacy B while A delivery is blocked and drops A's stale unsent updates", async () => {
+    const f = fixture(undefined, 0, true);
+    let releaseProvider!: () => void; let releaseNotification!: () => void; let enteredNotification!: () => void;
+    const provider = new Promise<void>((resolve) => { releaseProvider = resolve; });
+    const notificationGate = new Promise<void>((resolve) => { releaseNotification = resolve; });
+    const entered = new Promise<void>((resolve) => { enteredNotification = resolve; });
+    f.hold(provider);
+    const updates: string[] = [];
+    const first = f.executor.execute({ session: f.session, prompt: "A", signal: new AbortController().signal, answerPreview: true,
+      onUpdate: async (update) => {
+        updates.push(update.content?.text ?? "");
+        if (updates.length === 1) { enteredNotification(); await notificationGate; }
+      } });
+    try {
+      await entered;
+      releaseProvider();
+      await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at ASC LIMIT 1")
+        .get(f.session.conversationId)).toEqual({ status: "done" }));
+      const second = f.executor.execute({ session: f.session, prompt: "B", signal: new AbortController().signal,
+        onUpdate: async () => undefined });
+      await second;
+      expect(f.ran.filter((prompt) => prompt === "B")).toHaveLength(1);
+      releaseNotification();
+      await first;
+      expect(updates).toEqual(["live preview"]);
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+        .filter((turn) => turn.role === "assistant")).toHaveLength(2);
+    } finally { releaseProvider(); releaseNotification(); await first; f.cleanup(); }
+  }, 10_000);
+
+  it("cancels B through its owner while A's completed notification remains blocked", async () => {
+    const f = fixture(2_000);
+    let releaseA!: () => void; let enteredA!: () => void;
+    const aNotification = new Promise<void>((resolve) => { releaseA = resolve; });
+    const aEntered = new Promise<void>((resolve) => { enteredA = resolve; });
+    let observedCancel = false;
+    const lane = JSON.stringify([OUTWARD_ACP_SURFACE, f.session.conversationId]);
+    const other = new BridgeOutwardAcpPromptExecutor({ db: f.db, providerChain: ["codex"], runId: () => "other-owner-B",
+      remoteStopWaitMs: 2_000,
+      createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
+        const lifecycle = beginExecutionLifecycle(lane, input.laneHandle);
+        input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+          chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+        try {
+          const deadline = Date.now() + 3_000;
+          while (!isAbortRequested(lane) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+          observedCancel = isAbortRequested(lane);
+          input.collect(eventType.runCancelled({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+            chatKey: input.chatKey, reason: "user" }));
+          return { text: "", sessionId: null, stopReason: "cancelled" };
+        } finally { completeExecutionLifecycle(lane, lifecycle); }
+      } }) });
+    try {
+      const a = f.executor.execute({ session: f.session, prompt: "A", signal: new AbortController().signal,
+        onUpdate: async (update) => { if (update.content?.text === "ok") { enteredA(); await aNotification; } } });
+      await aEntered;
+      await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at DESC LIMIT 1")
+        .get(f.session.conversationId)).toEqual({ status: "done" }));
+      await vi.waitFor(() => expect(f.db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(false));
+      const b = other.execute({ session: f.session, prompt: "B", signal: new AbortController().signal, onUpdate: () => undefined });
+      await vi.waitFor(() => expect(f.db.getRun("other-owner-B")?.status).toBe("running"));
+      expect(await f.executor.cancelActive(f.session)).toBe("confirmed");
+      await b;
+      expect(observedCancel).toBe(true);
+      expect(f.db.getRun("other-owner-B")?.status).toBe("cancelled");
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at ASC LIMIT 1")
+        .get(f.session.conversationId)).toEqual({ status: "done" });
+      releaseA();
+      await a;
+    } finally { releaseA(); await other.shutdown(); f.cleanup(); }
+  }, 10_000);
+
+  it("does not admit queued input after shutdown starts during attachment loading", async () => {
+    const f = fixture();
+    let entered!: () => void;
+    let resume!: () => void;
+    const enteredRead = new Promise<void>((resolve) => { entered = resolve; });
+    const continueRead = new Promise<void>((resolve) => { resume = resolve; });
+    const attachments = await import("../src/acpServer/attachments.js");
+    const read = vi.spyOn(attachments, "readRetainedOutwardAcpAttachments").mockImplementation(async () => {
+      entered(); await continueRead; return [];
+    });
+    try {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, { prompt: "queued", chatId: f.session.sessionId,
+        chatType: "acp", scheduledOccurrenceKey: "acp-queue:shutdown-loading", attachments: [`${QUEUED_ATTACHMENT_MARKER}fixture`] });
+      const drain = f.executor.drainQueued(f.session);
+      await enteredRead;
+      await f.executor.shutdown();
+      resume();
+      await drain;
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+    } finally { resume(); read.mockRestore(); f.cleanup(); }
+  });
+
+  it("keeps queued successors durable across shutdown and drains each once after restart", async () => {
+    const f = fixture();
+    let release!: () => void;
+    f.hold(new Promise<void>((resolve) => { release = resolve; }));
+    const first = f.executor.execute(base(f.session, "A active"));
+    let recovered: BridgeOutwardAcpPromptExecutor;
+    const restarted: string[] = [];
+    const core = coreQueueOwner(f.db, (message) => recovered.executeQueuedMessage(f.session, message),
+      (key, disposition) => recovered.projectQueueDisposition(key, disposition));
+    try {
+      await vi.waitFor(() => expect(f.ran).toContain("A active"));
+      await f.executor.execute(base(f.session, "B queued", { busyMessages: true, requestId: "B" }));
+      await f.executor.execute(base(f.session, "C queued", { busyMessages: true, requestId: "C" }));
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(2);
+      const stopping = f.executor.shutdown();
+      release();
+      await stopping;
+      await first.catch(() => undefined);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(2);
+
+      recovered = new BridgeOutwardAcpPromptExecutor({
+        db: f.db, providerChain: ["codex"], lookupSession: (id) => new OutwardAcpSessionRepository(f.db.raw).get(id),
+        createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
+          restarted.push(input.prompt);
+          input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+            chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+          input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+            chatKey: input.chatKey, text: "ok", sessionId: "p" }));
+          return { text: "ok", sessionId: "p", stopReason: "end_turn" as const };
+        }, recoverPendingQueue: (chatKey) => core.recoverPendingQueue(chatKey) }),
+      });
+      await core.recoverPendingQueue(f.session.conversationId);
+      expect(restarted).toEqual(["B queued", "C queued"]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+    } finally { release(); await f.executor.shutdown(); if (recovered!) await recovered.shutdown(); f.cleanup(); }
+  }, 10_000);
+
+  it("rejects a second-lane request that reaches fenced admission after shutdown starts", async () => {
+    const f = fixture();
+    let release!: () => void;
+    f.hold(new Promise<void>((resolve) => { release = resolve; }));
+    const secondSession = new OutwardAcpSessionRepository(f.db.raw).create({
+      sessionId: "s2", conversationId: "acp:c2", cwd: f.root,
+    });
+    let shutdown: Promise<void> | undefined;
+    const original = f.db.runWithLockFence.bind(f.db);
+    const fence = vi.spyOn(f.db, "runWithLockFence").mockImplementation((...args: any[]) => {
+      if (args[0]?.chatKey === secondSession.conversationId && !shutdown) shutdown = f.executor.shutdown();
+      return (original as any)(...args);
+    });
+    const first = f.executor.execute(base(f.session, "A active"));
+    try {
+      await vi.waitFor(() => expect(f.ran).toContain("A active"));
+      await expect(f.executor.execute(base(secondSession, "late second-lane Run"))).rejects.toMatchObject({ code: -32002 });
+      expect(shutdown).toBeDefined();
+      release();
+      await shutdown;
+      await first.catch(() => undefined);
+      expect(f.db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs WHERE chat_id = ?")
+        .get(secondSession.conversationId)).toEqual({ n: 0 });
+      expect(f.ran).toEqual(["A active"]);
+    } finally { release(); fence.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
+  }, 10_000);
+
+  it("returns a due wake to pending when shutdown races inbound stdio queueing before admission", async () => {
+    const f = fixture();
+    let entered!: () => void;
+    let release!: () => void;
+    const dispatchEntered = new Promise<void>((resolve) => { entered = resolve; });
+    const dispatchGate = new Promise<void>((resolve) => { release = resolve; });
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    try {
+      f.db.insertRun("shutdown-wake-origin", identity, "codex");
+      persistProviderSession(f.db, identity, "codex", "native-session", "shutdown-wake-origin");
+      const wake = requestRunContinuation(f.db, {
+        originRunId: "shutdown-wake-origin", ...identity, provider: "codex",
+        afterSeconds: 5, reason: "resume accepted work", outwardSessionId: f.session.sessionId,
+      }, Date.now() - 60_000);
+      expect(f.db.updateRunCompleted("shutdown-wake-origin", "accepted objective", "native-session")).toBe(true);
+      const runner = new RunContinuationRunner(f.db, OUTWARD_ACP_SURFACE, async () => {
+        entered(); await dispatchGate; throw new Error("executor closed during shutdown");
+      }, 60_000);
+      runner.start();
+      await dispatchEntered;
+      runner.stop();
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "stdio ingress during shutdown", chatId: f.session.sessionId, chatType: "acp",
+      });
+      release();
+      await runner.stopAndWait();
+
+      const [recovered] = listRunContinuations(f.db, OUTWARD_ACP_SURFACE);
+      expect(recovered).toMatchObject({ id: wake.id, state: "pending" });
+      expect(recovered.claimToken).toBeUndefined();
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(f.ran).toEqual([]);
+    } finally { release(); await f.executor.shutdown(); f.cleanup(); }
+  }, 10_000);
+
+  it("keeps an admitted Run fenced until failed settlement writes recover", async () => {
+    const f = fixture();
+    let release!: () => void;
+    f.hold(new Promise<void>((resolve) => { release = resolve; }));
+    const original = EventStore.settleAcceptedRun;
+    let failures = 0;
+    const fault = vi.spyOn(EventStore, "settleAcceptedRun").mockImplementation((...args) => {
+      if (failures++ < 4) throw new Error("injected settlement failure");
+      return original(...args);
+    });
+    try {
+      const first = f.executor.execute(base(f.session, "first"));
+      await vi.waitFor(() => expect(f.ran).toEqual(["first"]));
+      await f.executor.execute(base(f.session, "second", { busyMessages: true, requestId: "next" }));
+      release();
+      await first.catch(() => undefined);
+      await vi.waitFor(() => expect(f.ran).toEqual(["first", "second"]), { timeout: 5000 });
+      await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all()).toEqual([{ status: "failed" }, { status: "done" }]));
+      expect(failures).toBeGreaterThan(4);
+    } finally { release(); fault.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
+  }, 10000);
+
+  it("retains accepted work when Run admission rolls back and retries without losing the request", async () => {
+    const f = fixture();
+    try {
+      const lane = f.db.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId)!;
+      setLaneBusyMessageMode(f.db, OUTWARD_ACP_SURFACE, f.session.conversationId, "queue", "queue");
+      const input = base(f.session, "accepted work", { busyMessages: true, requestId: "admission-retry" });
+      const accepted = await f.executor.execute(input);
+      expect(accepted._meta).toMatchObject({ "agent-bridge": { outcome: "queued" } });
+      f.db.raw.exec(`CREATE TEMP TRIGGER fail_admitted_link BEFORE UPDATE OF admitted_run_id ON pending_messages
+        BEGIN SELECT RAISE(ABORT, 'injected admission rollback'); END`);
+      f.db.unlock(lane);
+      await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(0);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(f.db.raw.prepare("SELECT run_id FROM bridge_runs").all()).toEqual([]);
+      f.db.raw.exec("DROP TRIGGER fail_admitted_link");
+      await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(1);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+    } finally { f.cleanup(); }
+  });
+
   it("admits a claimed ACP routine once, waits behind the existing lane and links its real Run", async () => {
     const f = fixture();
     try {
@@ -100,6 +501,99 @@ describe("outward ACP durable queue ownership", () => {
       expect(evidence).toMatchObject({ status: "completed", runId: expect.any(String) });
       expect(f.db.getRun(evidence!.runId!)?.chat_id).toBe(f.session.conversationId);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+    } finally { f.cleanup(); }
+  });
+
+  it("retains a due routine on a free lane until a host execution slot is released", async () => {
+    const f = fixture(undefined, 2);
+    try {
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = createScheduledRoutine(f.db, {
+        id: "host-capacity-routine", name: "Morning check", instruction: "Check the build.", kind: "companion",
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "once", localDateTime: "2026-08-30T08:00" },
+        enabled: true, createdAt: "2026-08-30T00:00:00.000Z",
+        delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      });
+      const first = f.db.acquireExecutionCapacity(2, "other-work-1", "lane-1")!;
+      const second = f.db.acquireExecutionCapacity(2, "other-work-2", "lane-2")!;
+      expect(first).not.toBeNull();
+      expect(second).not.toBeNull();
+      const scan = () => scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE,
+        async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
+      const key = scheduledOccurrenceKey(routine.id, due);
+      await scan();
+      for (let i = 0; i < 2; i++) {
+        await f.executor.drainAllQueued();
+        await scan();
+        expect(f.ran).toEqual([]);
+        expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+        expect(parseScheduledOccurrenceEvidence(f.db.getSetting(key))).toMatchObject({ runId: null });
+        expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)).toEqual([]);
+      }
+      expect(f.db.releaseExecutionCapacity(first)).toBe(true);
+      await f.executor.drainAllQueued();
+      await scan();
+      await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(1);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(parseScheduledOccurrenceEvidence(f.db.getSetting(key))).toMatchObject({ status: "completed", runId: expect.any(String) });
+      const history = f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE);
+      expect(history.filter((turn) => turn.role === "user")).toHaveLength(1);
+      expect(history.filter((turn) => turn.role === "assistant")).toHaveLength(1);
+      expect(f.db.executionCapacityCount()).toBe(1);
+      expect(f.db.releaseExecutionCapacity(second)).toBe(true);
+    } finally { f.cleanup(); }
+  });
+
+  it("durably queues an opted-in direct request on host congestion without duplicate history", async () => {
+    const f = fixture(undefined, 1);
+    try {
+      const held = f.db.acquireExecutionCapacity(1, "other-work", "other-lane")!;
+      expect(held).not.toBeNull();
+      const input = base(f.session, "Check the build.", { busyMessages: true, requestId: "host-wait" });
+      const response = await f.executor.execute(input);
+      expect(response._meta).toMatchObject({ "agent-bridge": { outcome: "queued" } });
+      await f.executor.execute(input);
+      await f.executor.drainAllQueued();
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)).toEqual([]);
+      expect(f.db.releaseExecutionCapacity(held)).toBe(true);
+      await f.executor.drainAllQueued();
+      await f.executor.drainAllQueued();
+      expect(f.ran).toEqual(["Check the build."]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE).filter((turn) => turn.role === "user")).toHaveLength(1);
+      expect(f.db.executionCapacityCount()).toBe(0);
+    } finally { f.cleanup(); }
+  });
+
+  it("Stop retires a routine waiting for host capacity without starting it after release", async () => {
+    const f = fixture(undefined, 1);
+    try {
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = createScheduledRoutine(f.db, {
+        id: "stop-host-wait", name: "Morning check", instruction: "Never start.", kind: "companion",
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "once", localDateTime: "2026-08-30T08:00" }, enabled: true,
+        createdAt: "2026-08-30T00:00:00.000Z", delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      });
+      const held = f.db.acquireExecutionCapacity(1, "other", "other-lane")!;
+      expect(held).not.toBeNull();
+      await scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE,
+        async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
+      await f.executor.drainAllQueued();
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(await f.executor.cancel(f.session)).toBe("confirmed");
+      expect(f.db.releaseExecutionCapacity(held)).toBe(true);
+      await f.executor.drainAllQueued();
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(parseScheduledOccurrenceEvidence(f.db.getSetting(scheduledOccurrenceKey(routine.id, due))))
+        .toMatchObject({ runId: null, status: "failed", error: "stopped" });
     } finally { f.cleanup(); }
   });
 
@@ -208,12 +702,12 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.listRunningRuns(OUTWARD_ACP_SURFACE)).toHaveLength(1);
       f.db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ? WHERE surface = ? AND chat_key = ?")
         .run(new Date(0).toISOString(), OUTWARD_ACP_SURFACE, f.session.conversationId);
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "must wait for live owner", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:expired-live-owner",
-      }, 5, true);
+      });
       const ran: string[] = [];
       const core = coreQueueOwner(f.db, async (message) => { ran.push(message.prompt); return "committed"; });
-      expect(await core.recoverPendingQueue(f.session.conversationId, undefined, undefined, false)).toBe(true);
+      expect(await core.recoverPendingQueue(f.session.conversationId)).toBe(true);
       expect(ran).toEqual([]);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
       release();
@@ -230,7 +724,7 @@ describe("outward ACP durable queue ownership", () => {
     const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
     const calls: string[] = [];
     let executor!: BridgeOutwardAcpPromptExecutor;
-    const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message));
+    const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
     executor = new BridgeOutwardAcpPromptExecutor({
       db: f.db, providerChain: ["codex", "claude"], enableDeferredCapacity: true,
       lookupSession: lookup, isProviderAvailable: () => true,
@@ -263,7 +757,8 @@ describe("outward ACP durable queue ownership", () => {
       f.db.updateRunCompleted("queued-origin", "pending", "source-session");
       const claimed = claimDueRunContinuation(f.db, wake.id, now + 5001, { runId: "worker", claimToken: "claim" })!;
       const lane = f.db.acquireLock(OUTWARD_ACP_SURFACE, identity.chatKey)!;
-      expect(await resumeOutwardOrdinaryContinuation(f.db, lookup, executor, claimed)).toBe("queued");
+      await resumeOutwardOrdinaryContinuation(f.db, lookup, executor, claimed);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(1);
       f.db.unlock(lane);
       if (!legacyMissing && !staleWorker) expect(executor.selectProvider(f.session, "claude").selectedProvider).toBe("claude");
       const queuedWake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
@@ -278,13 +773,13 @@ describe("outward ACP durable queue ownership", () => {
       }
       if (stop) {
         expect(await executor.cancel(f.session)).toBe("confirmed");
-        await core.recoverPendingQueue(identity.chatKey, undefined, undefined, false);
+        await core.recoverPendingQueue(identity.chatKey);
         expect(calls).toEqual([]);
         expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ state: "cancelled" });
         expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(0);
         return;
       }
-      await core.recoverPendingQueue(identity.chatKey, undefined, undefined, false);
+      await core.recoverPendingQueue(identity.chatKey);
       if (legacyMissing || staleWorker) {
         // A worker chain missing the unchanged provider is a configuration
         // failure, settled now rather than left claimed until expiry.
@@ -301,10 +796,10 @@ describe("outward ACP durable queue ownership", () => {
         expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ state: "expired" });
         expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(0);
         const key = `run-continuation:v1:${wake.id}`;
-        f.db.admitMessage(OUTWARD_ACP_SURFACE, identity.chatKey, {
+        f.db.enqueueMsg(OUTWARD_ACP_SURFACE, identity.chatKey, {
           prompt: "duplicate after crash", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
-        }, 5, true);
-        await core.recoverPendingQueue(identity.chatKey, undefined, undefined, false);
+        });
+        await core.recoverPendingQueue(identity.chatKey);
         expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ status: "expired" });
         expect(calls).toEqual([]);
         return;
@@ -312,10 +807,12 @@ describe("outward ACP durable queue ownership", () => {
       expect(calls).toEqual(["claude"]);
       const settledWake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
       if (rotated) {
+        // The Run's own durable result retires its receipt; a stale claimant
+        // still cannot settle the wake that another claim now owns.
         expect(settledWake.state).toBe("claimed");
         expect(settledWake.claimToken).toBe("different-token");
-        expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(1);
-        expect(f.db.getSetting(`outward-queue-receipt:run-continuation:v1:${wake.id}`)).toBeNull();
+        expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(0);
+        expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:run-continuation:v1:${wake.id}`)!)).toMatchObject({ status: "done", runId: settledWake.successorRunId });
         return;
       }
       if (missing) {
@@ -327,17 +824,74 @@ describe("outward ACP durable queue ownership", () => {
       const linked = settledWake.successorRunId;
       expect(linked).toBeTruthy();
       expect(f.db.getRun(linked!)).toMatchObject({ bot: "claude", status: "done", outcome_status: continued ? "continue" : "complete" });
-      await core.recoverPendingQueue(identity.chatKey, undefined, undefined, false);
+      await core.recoverPendingQueue(identity.chatKey);
       expect(calls).toEqual(["claude"]);
+    } finally { await executor.shutdown(); f.cleanup(); }
+  });
+
+  it.each([false, true])("retains the same ordinary wake after proven pre-submission provider quota failure (queued=%s)", async (queued) => {
+    const f = fixture();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
+    let calls = 0;
+    let executor!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
+    executor = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: lookup,
+      createEngine: () => ({
+        executeSurfaceNeutralTurn: async (input) => {
+          calls++;
+          expect(input.prompt).toContain("Do not repeat completed side effects.");
+          expect(input.prompt).toContain("Do not repeat uncertain side effects without establishing their result.");
+          expect(input.requireBoundProviderSession).toBe(true);
+          if (calls === 1) throw attachProviderFailureEvidence(Object.assign(new Error("MODEL_CAPACITY_EXHAUSTED"), {
+            data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },
+          }), { promptSubmitted: false });
+          recordRunOutcome(f.db, { runId: input.runId, ...identity, provider: "codex", status: "complete", detail: "verified",
+            lock: { serviceId: input.laneHandle.serviceId, runId: input.laneHandle.runId, acquisitionId: input.laneHandle.acquisitionId } });
+          return { text: "verified", sessionId: "bound", stopReason: "end_turn" as const };
+        },
+        recoverPendingQueue: (chatKey) => core.recoverPendingQueue(chatKey),
+      }),
+    });
+    try {
+      f.db.insertRun("quota-ordinary-origin", identity, "codex");
+      persistProviderSession(f.db, identity, "codex", "bound", "quota-ordinary-origin");
+      const now = Date.now();
+      const wake = requestRunContinuation(f.db, { originRunId: "quota-ordinary-origin", ...identity, provider: "codex",
+        reason: "check result", afterSeconds: 5, outwardSessionId: f.session.sessionId }, now);
+      f.db.updateRunCompleted(wake.originRunId, "pending", "bound");
+      const dispatch = (claimed: Parameters<typeof resumeOutwardOrdinaryContinuation>[3]) =>
+        resumeOutwardOrdinaryContinuation(f.db, lookup, executor, claimed);
+      const lane = queued ? f.db.acquireLock(OUTWARD_ACP_SURFACE, identity.chatKey)! : null;
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(wake.dueAt) + 1);
+      if (lane) {
+        expect(calls).toBe(0);
+        f.db.unlock(lane);
+        await executor.drainQueued(f.session);
+      }
+      const pending = listRunContinuations(f.db, OUTWARD_ACP_SURFACE);
+      expect(pending).toEqual([expect.objectContaining({ id: wake.id, originRunId: wake.originRunId,
+        state: "pending", expiresAt: wake.expiresAt, provider: "codex", outwardSessionId: f.session.sessionId })]);
+      expect(pending[0].successorRunId).toBeUndefined();
+      expect(pending[0].capacityWait).toBeUndefined();
+      expect(Date.parse(pending[0].dueAt) - Date.parse(wake.dueAt)).toBeGreaterThan(55_000);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(0);
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(pending[0].dueAt) - 1);
+      expect(calls).toBe(1);
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(pending[0].dueAt) + 1);
+      expect(calls).toBe(2);
+      expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ id: wake.id, state: "completed" });
+      expect(f.db.getRecentConvTurns(identity.chatKey, 10, undefined, OUTWARD_ACP_SURFACE).filter((turn) => turn.role === "user")).toHaveLength(0);
     } finally { await executor.shutdown(); f.cleanup(); }
   });
 
   it("a supervised owner drains accepted work with no connected client", async () => {
     const f = fixture();
     try {
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "accepted earlier", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:k1",
-      }, 5, true);
+      });
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual(["accepted earlier"]);
@@ -352,10 +906,10 @@ describe("outward ACP durable queue ownership", () => {
   it("fails closed on a queued row whose Run already started instead of replaying it", async () => {
     const f = fixture();
     try {
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "maybe started", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:k2",
-      }, 5, true);
-      f.db.setSetting("outward-queue-run:acp-queue:k2", "earlier-run");
+      });
+      f.db.raw.prepare("UPDATE pending_messages SET admitted_run_id = 'earlier-run'").run();
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual([]);
       expect(JSON.parse(f.db.getSetting("outward-queue-receipt:acp-queue:k2")!)).toMatchObject({ status: "failed", reason: "interrupted" });
@@ -366,9 +920,12 @@ describe("outward ACP durable queue ownership", () => {
     const f = fixture();
     try {
       const key = "acp-queue:already-settled";
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "must not run twice", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
-      }, 5, true);
+      });
+      f.db.insertRun("already-done", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
+      f.db.updateRunCompleted("already-done", "ok", null);
+      f.db.raw.prepare("UPDATE pending_messages SET admitted_run_id = 'already-done'").run();
       f.db.setSetting(`outward-queue-receipt:${key}`, JSON.stringify({ status: "done" }));
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual([]);
@@ -384,25 +941,26 @@ describe("outward ACP durable queue ownership", () => {
       await stageOutwardAcpAttachments(f.root, [
         { type: "resource", resource: { uri: "file:///values.csv", mimeType: "text/csv", text: "value\n12\n7\n" } },
       ], (paths) => retainOutwardAcpAttachmentsForWait(f.root, paths, retainedId));
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "retry with attachment", chatId: f.session.sessionId, chatType: "acp",
         attachments: [`${QUEUED_ATTACHMENT_MARKER}${retainedId}`], scheduledOccurrenceKey: key,
-      }, 5, true);
+      });
       let executor!: BridgeOutwardAcpPromptExecutor;
-      const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message));
+      const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
       let attempts = 0;
       const seen: string[] = [];
       executor = new BridgeOutwardAcpPromptExecutor({
-        db: f.db, providerChain: ["codex"] as const,
+        db: f.db, providerChain: ["codex"] as const, enableDeferredCapacity: true,
+        lookupSession: (id) => new OutwardAcpSessionRepository(f.db.raw).get(id),
         createEngine: () => ({
           executeSurfaceNeutralTurn: async (input) => {
             attempts += 1;
             seen.push(...(input.attachments ?? []).map((path) => readFileSync(path, "utf8")));
             input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
             if (attempts === 1) {
-              input.onProviderRecoveryDecision?.("capacity", true);
               throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
             }
+            expect(input.prompt).toContain("never blindly repeat side effects");
             // The fake provider consumes the staged CSV and a deterministic
             // native-tool result to generate the answer; asserting only
             // attachment presence would miss a broken content path.
@@ -421,13 +979,17 @@ describe("outward ACP durable queue ownership", () => {
         }),
       });
       await executor.drainQueued(f.session);
-      expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ outcome: "queued", status: "queued" });
+      expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ outcome: "deferred", status: "waiting" });
+      const wait = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
+      expect(wait).toMatchObject({ state: "pending", capacityWait: true });
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
       const replay = await executor.execute(base(f.session, "retry with attachment", { busyMessages: true, requestId: "capacity-attachment" }));
-      expect((replay._meta as any)["agent-bridge"]).toMatchObject({ outcome: "queued", status: "queued" });
-      expect(readdirSync(f.root).some((name) => name.startsWith(".agent-bridge-queued-attachments-"))).toBe(true);
-      for (let index = 0; index < 60 && (attempts < 2 || f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId) > 0); index += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
+      expect((replay._meta as any)["agent-bridge"]).toMatchObject({ outcome: "deferred", status: "waiting" });
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, async (claimed) => {
+        const completed = await resumeOutwardCapacityWait(f.db, () => f.session, executor, claimed);
+        if (completed) await releaseRetainedOutwardAcpAttachments(f.root, claimed.id);
+        return completed;
+      }, Date.parse(wait.dueAt) + 1);
       expect(attempts).toBe(2);
       expect(seen).toEqual(["value\n12\n7\n", "value\n12\n7\n"]);
       const latest = f.db.getLatestRunForConversation({ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId });
@@ -437,7 +999,7 @@ describe("outward ACP durable queue ownership", () => {
         expect.objectContaining({ type: "acp.event" }),
       ]));
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
-      expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ status: "done" });
+      expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0]).toMatchObject({ id: wait.id, state: "completed" });
       expect(readdirSync(f.root).some((name) => name.startsWith(".agent-bridge-queued-attachments-"))).toBe(false);
     } finally { f.cleanup(); }
   });
@@ -449,7 +1011,7 @@ describe("outward ACP durable queue ownership", () => {
       const rowId = f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "capacity retry racing Stop", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
       });
-      const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message));
+      const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
       const executor = new BridgeOutwardAcpPromptExecutor({
         db: f.db, providerChain: ["codex"] as const,
         createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
@@ -457,7 +1019,7 @@ describe("outward ACP durable queue ownership", () => {
           input.onProviderRecoveryDecision?.("capacity", true);
           // Model the Stop transaction winning immediately before retry receipt
           // settlement: the queue row is gone and the cancelled receipt is durable.
-          f.db.runInImmediateTransaction(() => {
+          f.db.runInTransaction(() => {
             f.db.deletePendingMsg(rowId);
             f.db.setSetting(`outward-queue-receipt:${key}`, JSON.stringify({ outcome: "settled", status: "cancelled", reason: "stopped" }));
           });
@@ -468,6 +1030,62 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
       expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ outcome: "settled", status: "cancelled", reason: "stopped" });
     } finally { f.cleanup(); }
+  });
+
+  it("recovers the true completed receipt from a terminal linked Run after an owner dies before queue retirement", async () => {
+    const f = fixture();
+    try {
+      const key = "acp-request:s1:crash-after-completion";
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "already executed", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
+      });
+      f.db.insertRun("crash-completed", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
+      f.db.updateRunCompleted("crash-completed", "verified", "native");
+      f.db.addConvTurn(f.session.conversationId, "assistant", "verified", "codex", { surfaceIdentity: OUTWARD_ACP_SURFACE });
+      f.db.setSetting(`outward-queue-run:${key}`, "crash-completed");
+      f.db.raw.prepare("UPDATE pending_messages SET admitted_run_id = 'crash-completed'").run();
+      const beforeDrain = await f.executor.execute(base(f.session, "already executed", { busyMessages: true, requestId: "crash-after-completion" }));
+      expect(beforeDrain._meta).toMatchObject({ "agent-bridge": { outcome: "settled", status: "done", runId: "crash-completed" } });
+      expect(f.ran).toEqual([]);
+      await f.executor.drainQueued(f.session);
+      expect(f.ran).toEqual([]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!))
+        .toMatchObject({ status: "done", runId: "crash-completed" });
+      const replay = await f.executor.execute(base(f.session, "already executed", { busyMessages: true, requestId: "crash-after-completion" }));
+      expect((replay._meta as any)["agent-bridge"]).toMatchObject({ outcome: "settled", status: "done", runId: "crash-completed" });
+    } finally { f.cleanup(); }
+  });
+
+  it("commits terminal Run, history, receipt and queue retirement in one SQLite transaction", async () => {
+    const f = fixture();
+    const reader = openDb(join(f.root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+      const key = "acp-request:s1:atomic-settlement";
+      const rowId = f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+        prompt: "settle atomically", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
+      });
+      const observed: unknown[] = [];
+      f.db.raw.function("observe_outward_terminal_queue", () => {
+        observed.push({
+          status: reader.getLatestRunForConversation(identity)?.status,
+          turns: reader.getRecentConvTurns(identity.chatKey, 10, undefined, identity.surfaceIdentity).length,
+          receipt: reader.getSetting(`outward-queue-receipt:${key}`) ?? null,
+        });
+        return 0;
+      });
+      f.db.raw.exec(`CREATE TEMP TRIGGER observe_outward_retirement AFTER DELETE ON pending_messages
+        WHEN OLD.id = ${rowId} BEGIN SELECT observe_outward_terminal_queue(); END`);
+      await f.executor.drainQueued(f.session);
+      expect(observed).toEqual([{ status: "running", turns: 1, receipt: null }]);
+      const run = reader.getLatestRunForConversation(identity);
+      expect(run?.status).toBe("done");
+      expect(reader.getRecentConvTurns(identity.chatKey, 10, undefined, identity.surfaceIdentity)).toHaveLength(2);
+      expect(JSON.parse(reader.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ status: "done", runId: run?.run_id });
+      expect(reader.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
+      expect(f.ran).toEqual(["settle atomically"]);
+    } finally { reader.close(); f.cleanup(); }
   });
 
   it("preserves Stop's receipt when a completed Run settles its retired queue claim", async () => {
@@ -481,14 +1099,15 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.claimNextPendingMsg(lane)?.id).toBe(rowId);
       f.db.insertRun("completed-before-stop-settlement", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
       f.db.updateRunCompleted("completed-before-stop-settlement", "done", null);
-      const executor = f.executor as unknown as { settleQueuedThroughCore: (session: typeof f.session, queued: unknown, runId: string, capacityRequeue: boolean) => Promise<string> };
-      f.db.runInImmediateTransaction(() => {
+      f.db.runInTransaction(() => {
         f.db.deletePendingMsg(rowId);
         f.db.setSetting(`outward-queue-receipt:${key}`, JSON.stringify({ outcome: "settled", status: "cancelled", reason: "stopped" }));
       });
-      expect(await executor.settleQueuedThroughCore(f.session, {
-        id: rowId, laneHandle: lane, key, retainedId: null, requeued: false, coreManaged: true,
-      }, "completed-before-stop-settlement", false)).toBe("settled");
+      const store = new EventStore(f.db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "completed-before-stop-settlement");
+      expect(EventStore.settleAcceptedRun(f.db, {
+        lane, runId: "completed-before-stop-settlement", pendingIds: [rowId], correlationKeys: [key], terminal: { status: "done", store },
+        projectReceipt: (receipt, disposition) => f.executor.projectQueueDisposition(receipt, disposition),
+      })).toEqual({ kind: "fenced" });
       expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ outcome: "settled", status: "cancelled", reason: "stopped" });
     } finally { f.cleanup(); }
   });
@@ -497,12 +1116,12 @@ describe("outward ACP durable queue ownership", () => {
     const f = fixture();
     try {
       const queuedKey = "acp-request:s1:capacity-turn";
-      f.db.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "resume after capacity", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: queuedKey,
-      }, 5, true);
+      });
       let attempts = 0;
       let executor!: BridgeOutwardAcpPromptExecutor;
-      const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message));
+      const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
       executor = new BridgeOutwardAcpPromptExecutor({
         db: f.db,
         providerChain: ["codex"] as const,
@@ -536,33 +1155,29 @@ describe("outward ACP durable queue ownership", () => {
     } finally { f.cleanup(); }
   });
 
-  it("records one terminal explanation only after queued capacity retries exhaust their budget", async () => {
+  it("settles quota rejection once without the supervised provider-wait extension", async () => {
     const f = fixture();
     try {
       const key = "acp-request:s1:terminal-capacity";
-      const rowId = f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
         prompt: "finish queued task", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
       });
-      const lane = f.db.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId);
-      expect(lane).not.toBeNull();
-      expect(f.db.claimNextPendingMsg(lane!)?.id).toBe(rowId);
-      f.db.insertRun("terminal-capacity-run", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
-      f.db.updateRunFailed("terminal-capacity-run", "provider at capacity");
-      const executor = f.executor as unknown as { settleQueuedThroughCore: (
-        session: typeof f.session, queued: unknown, runId: string, capacityRequeue: boolean,
-      ) => Promise<string> };
-      for (let attempt = 1; attempt <= 5; attempt += 1) {
-        expect(await executor.settleQueuedThroughCore(f.session,
-          { id: rowId, laneHandle: lane!, key, retainedId: null }, "terminal-capacity-run", true))
-          .toBe(attempt === 5 ? "committed" : "deferred");
-        const answers = f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
-          .filter((turn) => turn.role === "assistant");
-        expect(answers).toHaveLength(attempt === 5 ? 1 : 0);
-        if (attempt === 5) expect(answers[0]?.text).toContain("capacity retries were exhausted");
-      }
-      expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!))
-        .toMatchObject({ outcome: "settled", status: "failed", reason: "provider_capacity" });
-      f.db.unlock(lane!);
+      let attempts = 0;
+      let executor!: BridgeOutwardAcpPromptExecutor;
+      const core = coreQueueOwner(f.db, (message) => executor.executeQueuedMessage(f.session, message), (key, disposition) => executor.projectQueueDisposition(key, disposition));
+      executor = new BridgeOutwardAcpPromptExecutor({ db: f.db, providerChain: ["codex"],
+        createEngine: () => ({
+          executeSurfaceNeutralTurn: async () => { attempts++; throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: true }); },
+          recoverPendingQueue: (chatKey) => core.recoverPendingQueue(chatKey),
+        }),
+      });
+      await executor.drainQueued(f.session);
+      await executor.drainQueued(f.session);
+      expect(attempts).toBe(1);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)).toHaveLength(0);
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE).filter((turn) => turn.role === "assistant")).toHaveLength(1);
+      expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ status: "failed" });
     } finally { f.cleanup(); }
   });
 
