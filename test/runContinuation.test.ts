@@ -203,10 +203,8 @@ describe("ordinary Run continuation", () => {
     try {
       let release!: () => void;
       let started!: () => void;
-      let stopped!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
       const began = new Promise<void>((resolve) => { started = resolve; });
-      const joined = new Promise<void>((resolve) => { stopped = resolve; });
       const calls: string[] = [];
       let runner!: RunContinuationRunner;
       runner = new RunContinuationRunner(db, "acp:outward", async (wake) => {
