@@ -45,7 +45,7 @@ import {
 import { isAcpConfigControlCommand, prepareInteractiveAcpConfigControl } from "./interactiveAcpConfig.js";
 import { targetTelegramAbortUpdate } from "./telegramCommandTarget.js";
 import { toUserMessage } from "./cli.js";
-import { shutdownCliProcessesAndWait } from "./cliSupervisor.js";
+import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
 import type { BridgeConfig, BotKind, TelegramUpdate } from "./types.js";
 import { SensorRegistry } from "./sensors/registry.js";
@@ -267,9 +267,11 @@ let scheduledRoutineRunner: ScheduledRoutineRunner | null = null;
 let runContinuationRunner: RunContinuationRunner | null = null;
 const shutdownInteractive = (): Promise<void> => {
   if (!shutdownPromise) {
+    requestServiceShutdown();
     scheduledRoutineRunner?.stop();
     runContinuationRunner?.stop();
     shutdownPromise = Promise.allSettled([ownerNotificationIngress?.stop(), runIngress?.close()])
+      .then(() => Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]))
       .then(() => shutdownCliProcessesAndWait())
       .then(() => undefined);
   }
@@ -444,7 +446,7 @@ scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new ScheduledRo
     });
   },
 ) : null;
-scheduledRoutineRunner?.start();
+if (!isShutdownRequested()) scheduledRoutineRunner?.start();
 
 runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
   db,
@@ -493,7 +495,7 @@ runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
     },
   },
 ) : null;
-runContinuationRunner?.start();
+if (!isShutdownRequested()) runContinuationRunner?.start();
 
 await registerGlobalCommands(defaultPref, "");
 const registeredGroupChats = new Set<number>();

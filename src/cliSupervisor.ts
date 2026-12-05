@@ -51,6 +51,7 @@ interface ActiveExecution {
 
 const activeExecutions = new Map<number | string, ActiveExecution>();
 const abortedChildren = new WeakSet<ChildProcess>();
+let serviceShutdownRequested = false;
 
 const STRIPPED_ENV_KEYS = /^TELEGRAM_BOT_TOKEN|^TELEGRAM_ALLOWED_USER_IDS/;
 
@@ -321,8 +322,13 @@ export function isAbortRequested(chatId: string | number): boolean {
   return Boolean(active?.abortRequested);
 }
 
-export function isShutdownRequested(chatId: string | number): boolean {
-  return activeExecutions.get(chatId)?.abortRequested === "shutdown";
+/** Close Run admission for this service before its active execution snapshot. */
+export function requestServiceShutdown(): void {
+  serviceShutdownRequested = true;
+}
+
+export function isShutdownRequested(): boolean {
+  return serviceShutdownRequested;
 }
 
 export function isChildRunning(chatId: string | number): boolean {
@@ -360,21 +366,29 @@ export function shutdownCliProcesses(): number {
 }
 
 export async function shutdownCliProcessesAndWait(): Promise<number> {
-  const entries = [...activeExecutions.entries()];
-  const children = new Set(entries.flatMap(([, active]) => active.child ? [active.child] : []));
-  await Promise.all(entries.map(async ([chatId, active]) => {
-    active.abortRequested = "shutdown";
-    const lifecycleDone = active.lifecycleDone;
-    await abortCliProcessAndWait(chatId, 100);
-    // An admitted lifecycle may launch after shutdown begins. Its abort flag
-    // remains set until it finishes, and the final scan covers that attempt.
-    await lifecycleDone;
-    if (lifecycleDone && active.runId) await containRunProcesses(active.runId);
-  }));
-  for (const [chatId, active] of entries) {
-    if (activeExecutions.get(chatId) === active && !active.child && !active.lifecycleToken) activeExecutions.delete(chatId);
+  const ownedRequest = !serviceShutdownRequested;
+  if (ownedRequest) requestServiceShutdown();
+  try {
+    const entries = [...activeExecutions.entries()];
+    const children = new Set(entries.flatMap(([, active]) => active.child ? [active.child] : []));
+    await Promise.all(entries.map(async ([chatId, active]) => {
+      active.abortRequested = "shutdown";
+      const lifecycleDone = active.lifecycleDone;
+      await abortCliProcessAndWait(chatId, 100);
+      // An admitted lifecycle may launch after shutdown begins. Its abort flag
+      // remains set until it finishes, and the final scan covers that attempt.
+      await lifecycleDone;
+      if (lifecycleDone && active.runId) await containRunProcesses(active.runId);
+    }));
+    for (const [chatId, active] of entries) {
+      if (activeExecutions.get(chatId) === active && !active.child && !active.lifecycleToken) activeExecutions.delete(chatId);
+    }
+    return children.size;
+  } finally {
+    // Service entrypoints assert process-lifetime closure before stopping their
+    // ingress and runners. Standalone containment calls own only this scope.
+    if (ownedRequest) serviceShutdownRequested = false;
   }
-  return children.size;
 }
 
 const PROMPT_REDACT_THRESHOLD = 100;

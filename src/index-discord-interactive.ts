@@ -20,7 +20,7 @@
 import dotenv from "dotenv";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
-import { shutdownCliProcessesAndWait } from "./cliSupervisor.js";
+import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
 import { DiscordClient, type DiscordUpdate } from "./discord.js";
@@ -124,10 +124,12 @@ const client = new DiscordClient({
     handleDiscordUpdate(update).catch((err) => console.error("[discord-interactive] update handling failed", err));
   },
   onReady: () => {
+    if (isShutdownRequested()) return;
     console.log("[discord-interactive] gateway ready");
     registerCommands().catch((err) =>
       console.warn("[discord-interactive] command registration failed", err),
     );
+    if (isShutdownRequested()) return;
     scheduledRoutineRunner?.start();
     runContinuationRunner?.start();
   },
@@ -517,9 +519,11 @@ async function handleInteraction(d: any): Promise<void> {
 
 const shutdown = async (signal: string) => {
   console.log(`[discord-interactive] ${signal} received, shutting down...`);
+  requestServiceShutdown();
   scheduledRoutineRunner?.stop();
   runContinuationRunner?.stop();
   client.destroy();
+  await Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   await shutdownCliProcessesAndWait();
   db.close();
   process.exit(0);

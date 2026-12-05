@@ -370,15 +370,18 @@ function claimScheduledRoutineForDispatch(
   });
 }
 
-function releaseDeferredScheduledOccurrence(db: BridgeDb, routine: ScheduledRoutine, key: string): void {
+function releaseDeferredScheduledOccurrence(db: BridgeDb, routine: ScheduledRoutine, key: string, manualTrigger?: string): void {
   db.runInTransaction(() => {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value?: string } | undefined;
     const evidence = parseScheduledOccurrenceEvidence(row?.value);
     if (!row?.value || !evidence || evidence.runId) return;
     if (db.raw.prepare("DELETE FROM settings WHERE key = ? AND value = ?").run(key, row.value).changes !== 1) return;
+    if (manualTrigger) {
+      db.raw.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)").run(triggerKey(routine.id), manualTrigger);
+    }
     if (routine.schedule.type !== "once") return;
     const currentRow = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(routineKey(routine.id)) as { value?: string } | undefined;
-    const current = currentRow ? parseRoutine(currentRow.value) : null;
+    const current = currentRow?.value ? parseRoutine(currentRow.value) : null;
     if (current && !current.enabled && JSON.stringify(current) === JSON.stringify({ ...routine, enabled: false })) {
       replaceRoutine(db, routine);
     }
@@ -476,15 +479,19 @@ export async function scanScheduledRoutines(
   surfaceIdentity: string,
   dispatch: ScheduledRoutineDispatch,
   nowMs = Date.now(),
+  shouldStop: () => boolean = () => false,
 ): Promise<void> {
   for (const routine of listScheduledRoutines(db, surfaceIdentity)) {
+    if (shouldStop()) return;
     const triggeredAt = claimPendingManualTrigger(db, routine.id);
     if (triggeredAt) {
       if (claimScheduledRoutineOccurrence(db, routine.id, triggeredAt, "manual")) {
         const key = scheduledOccurrenceKey(routine.id, triggeredAt, "manual");
         try {
           const outcome = await dispatch(routine, triggeredAt, key);
-          if (outcome === "failed" || outcome === "fenced") {
+          if (outcome === "deferred") {
+            releaseDeferredScheduledOccurrence(db, routine, key, triggeredAt);
+          } else if (outcome === "failed" || outcome === "fenced") {
             markScheduledOccurrenceFailed(db, key, `dispatch_${outcome}`);
           }
         } catch (error) {
@@ -493,6 +500,7 @@ export async function scanScheduledRoutines(
         }
       }
     }
+    if (shouldStop()) return;
     if (!routine.enabled) continue;
     const occurrence = latestDueScheduledOccurrence(routine, nowMs);
     if (!occurrence) continue;
@@ -516,6 +524,7 @@ export async function scanScheduledRoutines(
 export class ScheduledRoutineRunner {
   private timer: NodeJS.Timeout | null = null;
   private scanning = false;
+  private stopping = false;
   private inFlight: Promise<void> | null = null;
 
   constructor(
@@ -527,10 +536,11 @@ export class ScheduledRoutineRunner {
 
   start(): void {
     if (this.timer) return;
+    this.stopping = false;
     const tick = () => {
-      if (this.scanning) return;
+      if (this.scanning || this.stopping) return;
       this.scanning = true;
-      this.inFlight = scanScheduledRoutines(this.db, this.surfaceIdentity, this.dispatch)
+      this.inFlight = scanScheduledRoutines(this.db, this.surfaceIdentity, this.dispatch, Date.now(), () => this.stopping)
         .catch((error) => console.error("[scheduled-routines] scan failed", error))
         .finally(() => { this.scanning = false; this.inFlight = null; });
       void this.inFlight;
@@ -541,8 +551,8 @@ export class ScheduledRoutineRunner {
   }
 
   stop(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
+    this.stopping = true;
+    if (this.timer) clearInterval(this.timer);
     this.timer = null;
   }
 

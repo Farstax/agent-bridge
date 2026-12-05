@@ -14,7 +14,7 @@ import dotenv from "dotenv";
 import { WebClient } from "@slack/web-api";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
-import { shutdownCliProcessesAndWait } from "./cliSupervisor.js";
+import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
 import { BridgeEngine } from "./engine.js";
@@ -275,9 +275,11 @@ const socket = new VerifiedSocketModeClient(
       // A token that belongs to another app is a permanent misconfiguration:
       // record it, stop serving and exit without a restart loop.
       socketRejected = true;
+      requestServiceShutdown();
       scheduledRoutineRunner?.stop();
       runContinuationRunner?.stop();
       void (async () => {
+        await Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
         await shutdownCliProcessesAndWait();
         try { db.close(); } catch { /* best effort */ }
         fail(code, "the app-level token does not belong to the verified app; refusing to serve events", status);
@@ -297,10 +299,12 @@ for (const eventType of ["message", "app_mention"]) {
 
 const shutdown = async (signal: string) => {
   console.log(`${TAG} ${signal} received, shutting down...`);
+  requestServiceShutdown();
   scheduledRoutineRunner?.stop();
   runContinuationRunner?.stop();
   await socket.disconnect().catch(() => undefined);
   status.stop("disconnected");
+  await Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   await shutdownCliProcessesAndWait();
   db.close();
   process.exit(0);
@@ -334,8 +338,10 @@ try {
 }
 receiptRuntime.recoverReceipts()
   .then(() => {
-    scheduledRoutineRunner?.start();
-    runContinuationRunner?.start();
+    if (!isShutdownRequested()) {
+      scheduledRoutineRunner?.start();
+      runContinuationRunner?.start();
+    }
   })
   .catch((error) => {
     console.error(`${TAG} startup recovery failed`, safeSlackErrorCode(error));

@@ -421,6 +421,7 @@ export class BridgeEngine {
 
   /** Startup recovery: abandoned lanes first, then accepted input in every lane. */
   async recoverPendingQueues(): Promise<void> {
+    if (isShutdownRequested()) return;
     this._announceInterrupted(this.db.recoverSurfaceLanes(this.surfaceIdentity));
     const lanes = new Set([...this.db.getPendingLaneKeys(this.surfaceIdentity), ...this.db.heldLaneKeys(this.surfaceIdentity)]);
     await Promise.all([...lanes].map(async (chatKey) => {
@@ -435,7 +436,7 @@ export class BridgeEngine {
   }
 
   async recoverPendingQueue(chatKey: string, activeContinuationId?: string, capacityClaimToken?: string): Promise<boolean> {
-    if (!this.db.raw.open) return false;
+    if (!this.db.raw.open || isShutdownRequested()) return false;
     if (this.db.pendingMsgCount(this.surfaceIdentity, chatKey) === 0) return false;
     if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey, activeContinuationId)) return true;
     const handle = this._acquireLane(chatKey);
@@ -456,7 +457,7 @@ export class BridgeEngine {
 
   /** BridgeDb owns the recovery decision; the engine only reports what it settled. */
   private _acquireLane(chatKey: string): ExecutionLaneHandle | null {
-    if (this._ownedLocally(chatKey)) return null;
+    if (isShutdownRequested() || this._ownedLocally(chatKey)) return null;
     this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
     return this.db.acquireLock(this.surfaceIdentity, chatKey);
   }
@@ -862,6 +863,18 @@ export class BridgeEngine {
       return "failed";
     }
 
+    // Requests already accepted by ingress remain durable, but no Run may be
+    // admitted after this process starts closing. Occurrence and continuation
+    // claims are released by their owning scanner/worker on a deferred result.
+    if (isShutdownRequested()) {
+      if (!laneHandle && !claimedPendingIds.length && !scheduledOccurrenceKeys.length && !capacityContinuation && !ordinaryId) {
+        this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
+          prompt, chatId, threadId, chatType, userId, attachments,
+        });
+      }
+      return "deferred";
+    }
+
     const sessionId = isRouteableKind(this.kind) ? lookupEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, this.kind) : null;
     let runSettled = false;
     // Direct capacity failures have no durable receipt yet. Preserve the
@@ -1164,7 +1177,7 @@ export class BridgeEngine {
         // after terminal settlement or lease expiry.
         if (admissionCommitted) await this.db.containLaneRun(laneHandle, runId);
         if (lockHeartbeat) clearInterval(lockHeartbeat);
-        if (!capacityPendingHeld && drainOnCompletion && !this.laneCoordinator.isResetting(executionLane) && !isShutdownRequested(executionLane)) {
+        if (!capacityPendingHeld && drainOnCompletion && !this.laneCoordinator.isResetting(executionLane) && !isShutdownRequested()) {
           await this._drainQueueAndUnlock(laneHandle, undefined, 0, true);
         }
         if (capacityPendingHeld && !this.laneCoordinator.hasCancellation(executionLane) && this.db.ownsLock(laneHandle)) {
@@ -1595,7 +1608,7 @@ export class BridgeEngine {
   ): Promise<void> {
     const chatKey = handle.chatKey;
     const executionLane = this._executionLane(chatKey);
-    const shutdownRequested = () => isShutdownRequested(executionLane);
+    const shutdownRequested = () => isShutdownRequested();
     if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey, activeContinuationId)) {
       if (this.db.ownsLock(handle)) this.db.unlock(handle);
       return;
@@ -1765,6 +1778,7 @@ export class BridgeEngine {
       chatKey,
       this.db.lockHeartbeatMs,
       async () => {
+        if (isShutdownRequested()) return true;
         if (!this.db.raw.open) return true;
         if (this.db.pendingMsgCount(this.surfaceIdentity, chatKey) === 0) {
           this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));

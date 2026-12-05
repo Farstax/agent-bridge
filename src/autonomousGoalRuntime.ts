@@ -7,6 +7,7 @@ import { containRunProcesses, killRunOwnedDescendants } from "./runOwnedProcesse
 import { loadBotsConfig, resolveExecutionMode } from "./config.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "./soul.js";
 import { createAutonomyDispositionChannel, type AutonomyDisposition, type AutonomyDispositionRecord } from "./autonomyDisposition.js";
+import { isShutdownRequested } from "./cliSupervisor.js";
 import type { BotConfig, BotKind, BridgeConfig } from "./types.js";
 
 export const AUTONOMOUS_EVENT_SOURCE = "autonomous" as const;
@@ -548,6 +549,7 @@ export async function runNextAutonomousGoal(
   engine: Pick<BridgeEngine, "executeSurfaceNeutralTurn">,
   onCycleReconciled?: (event: CycleReconciledEvent) => void,
 ): Promise<boolean> {
+  if (isShutdownRequested()) return false;
   const goal = getAutonomousGoal(db, goalId);
   if (goal.status !== "active") return false;
   const wake = pendingWake(db, goalId);

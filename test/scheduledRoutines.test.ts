@@ -16,6 +16,7 @@ import {
   listScheduledRoutines,
   requestScheduledRoutineRun,
   scanScheduledRoutines,
+  ScheduledRoutineRunner,
   updateScheduledRoutine,
   type ScheduledRoutine,
 } from "../src/scheduledRoutines.js";
@@ -180,6 +181,68 @@ describe("scheduled companion routines", () => {
     await scanScheduledRoutines(db, "telegram:interactive", dispatch, now + 1000);
     expect(dispatch).toHaveBeenCalledTimes(4);
     expect(listScheduledRoutines(db, "telegram:interactive", "-100:42").every((routine) => !routine.enabled)).toBe(true);
+    db.close();
+  });
+
+  it("stops an in-flight scan before claiming the next due routine during shutdown", async () => {
+    const db = setup();
+    const firstDispatch = (() => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => { release = resolve; });
+      return { release, promise };
+    })();
+    let runner!: ScheduledRoutineRunner;
+    const calls: string[] = [];
+    runner = new ScheduledRoutineRunner(db, "telegram:interactive", async (routine) => {
+      calls.push(routine.id);
+      if (calls.length === 1) {
+        runner.stop();
+        await firstDispatch.promise;
+        return "deferred";
+      }
+      return "queued";
+    }, 60_000);
+    const now = Date.parse("2026-08-30T08:01:00.000Z");
+    createScheduledRoutine(db, weekly({ id: "first", schedule: { type: "once", localDateTime: "2026-08-30T10:00" } }));
+    createScheduledRoutine(db, weekly({ id: "second", schedule: { type: "once", localDateTime: "2026-08-30T10:00" } }));
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    runner.start();
+    await vi.waitFor(() => expect(calls).toEqual(["first"]));
+    firstDispatch.release();
+    await runner.stopAndWait();
+    expect(calls).toEqual(["first"]);
+    expect(listScheduledRoutines(db, "telegram:interactive").find((routine) => routine.id === "second")?.enabled).toBe(true);
+    db.close();
+  });
+
+  it("restores a deferred manual wake when shutdown interrupts its routine scan", async () => {
+    const db = setup();
+    const runnerStopped = (() => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => { release = resolve; });
+      return { release, promise };
+    })();
+    let runner!: ScheduledRoutineRunner;
+    let dispatches = 0;
+    createScheduledRoutine(db, weekly({ schedule: { type: "weekly", weekdays: [1], time: "23:59" } }));
+    requestScheduledRoutineRun(db, "routine-1", "telegram:interactive", "-100:42", "owner:test", "2026-08-30T08:00:00.000Z");
+    runner = new ScheduledRoutineRunner(db, "telegram:interactive", async () => {
+      dispatches += 1;
+      if (dispatches === 1) {
+        runner.stop();
+        await runnerStopped.promise;
+        return "deferred";
+      }
+      return "queued";
+    }, 60_000);
+    runner.start();
+    await vi.waitFor(() => expect(dispatches).toBe(1));
+    runnerStopped.release();
+    await runner.stopAndWait();
+    expect(db.getSetting("scheduled-routine-trigger:v1:routine-1")).toBe("2026-08-30T08:00:00.000Z");
+    await scanScheduledRoutines(db, "telegram:interactive", async () => { dispatches += 1; return "queued"; }, Date.parse("2026-08-30T08:01:00.000Z"));
+    expect(dispatches).toBe(2);
+    expect(db.getSetting("scheduled-routine-trigger:v1:routine-1")).toBeNull();
     db.close();
   });
 
