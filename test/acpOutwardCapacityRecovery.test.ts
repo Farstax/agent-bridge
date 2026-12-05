@@ -22,6 +22,72 @@ const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 describe("outward ACP durable capacity worker (#1114)", () => {
+  it("rechecks a competing capacity wait after ordinary wake acquires the lane", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-ordinary-capacity-admission-race-")); roots.push(root);
+    const dbPath = join(root, "state.sqlite");
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const competingDb = openDb(dbPath, { databaseRole: "interactive" });
+    const repo = new OutwardAcpSessionRepository(db.raw);
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:ordinary-capacity-admission-race" };
+    const session = repo.create({ sessionId: "ordinary-capacity-admission-race", conversationId: identity.chatKey, cwd: root });
+    const now = Date.now();
+    db.insertRun("ordinary-race-origin", identity, "codex");
+    persistProviderSession(db, identity, "codex", "ordinary-race-native", "ordinary-race-origin");
+    const ordinary = requestRunContinuation(db, {
+      originRunId: "ordinary-race-origin", ...identity, provider: "codex", reason: "continue ordinary task",
+      afterSeconds: 5, outwardSessionId: session.sessionId,
+    }, now);
+    expect(db.updateRunCompleted("ordinary-race-origin", "partial", "ordinary-race-native")).toBe(true);
+    db.insertRun("racing-capacity-origin", identity, "codex");
+    expect(db.updateRunFailed("racing-capacity-origin", "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
+    let capacity: ReturnType<typeof requestRunContinuation> | undefined;
+    let invocations = 0;
+    const executor = new BridgeOutwardAcpPromptExecutor({
+      db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: (id) => repo.get(id),
+      runId: () => "ordinary-race-successor",
+      createEngine: () => ({ executeSurfaceNeutralTurn: async (turn) => {
+        invocations++;
+        turn.collect(eventType.runStarted({ runId: turn.runId, bot: "codex", chatId: String(turn.chatId),
+          chatKey: turn.chatKey, command: "fake", cwd: root, model: null }));
+        recordRunOutcome(db, { runId: turn.runId, ...identity, provider: "codex", status: "complete", detail: "continued",
+          lock: { serviceId: turn.laneHandle.serviceId, runId: turn.laneHandle.runId,
+            acquisitionId: turn.laneHandle.acquisitionId } });
+        return { text: "continued", sessionId: "ordinary-race-native-2", stopReason: "end_turn" as const };
+      } }),
+    });
+    const originalAcquire = db.acquireLock.bind(db);
+    let interleaved = false;
+    const acquire = vi.spyOn(db, "acquireLock").mockImplementation((surface, chatKey) => {
+      if (!interleaved && surface === OUTWARD_ACP_SURFACE && chatKey === identity.chatKey) {
+        interleaved = true;
+        capacity = requestRunContinuation(competingDb, {
+          originRunId: "racing-capacity-origin", ...identity, provider: "codex", capacityWait: true,
+          reason: "capacity", afterSeconds: 60,
+          outward: { sessionId: session.sessionId, prompt: "accepted capacity task", attachmentCount: 0 },
+        }, now);
+      }
+      return originalAcquire(surface, chatKey);
+    });
+    const dispatch = (wake: any) => resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), executor, wake);
+    try {
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, now + 6_000);
+      expect(interleaved).toBe(true);
+      expect(capacity).toBeDefined();
+      expect(invocations).toBe(0);
+      expect(db.getRun("ordinary-race-successor")).toBeUndefined();
+      const deferred = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((wake) => wake.id === ordinary.id)!;
+      expect(deferred).toMatchObject({ id: ordinary.id, state: "pending", expiresAt: ordinary.expiresAt });
+
+      expect(cancelPendingRunContinuation(competingDb, capacity!.id, "capacity recovered")).toBe(true);
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(deferred.dueAt) + 1);
+      expect(invocations).toBe(1);
+      expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((wake) => wake.id === ordinary.id))
+        .toMatchObject({ state: "completed", successorRunId: "ordinary-race-successor" });
+      await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, Date.now() + 60_000);
+      expect(invocations).toBe(1);
+    } finally { acquire.mockRestore(); await executor.shutdown(); competingDb.close(); db.close(); }
+  });
+
   it("keeps a due ordinary wake pending while its Workstream awaits provider capacity", async () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-ordinary-capacity-owner-")); roots.push(root);
     const db = openDb(join(root, "state.sqlite"), { databaseRole: "interactive" });

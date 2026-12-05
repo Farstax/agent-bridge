@@ -1024,13 +1024,29 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.session.conversationId };
       // Validate actual lane ownership inside the same transaction as Run
       // creation; a losing client must not insert an unfenced second Run.
-      eventStore = db.runWithLockFence(lane, () => {
+      const admittedStore = db.runWithLockFence(lane, () => {
         if (this.closing) throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP server is closing");
         // A Stop that discarded this claimed row won: no Run may be created for it.
         if (queued && !db.ownsPendingClaim(lane, queued.id)) throw new QueuedMessageStopped();
         if (db.getSetting(stopFenceKey(input.session.conversationId))) {
           if (queued) throw new QueuedMessageStopped();
           throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Stop is still pending", { sessionId: input.session.sessionId });
+        }
+        // Another process may have committed a capacity wait after the early
+        // busy check but before this lane acquisition. Re-read it under the
+        // lane fence so an ordinary continuation cannot overtake its owner.
+        if (input.ordinaryResume && hasPendingCapacityWait(db, OUTWARD_ACP_SURFACE,
+            input.session.conversationId, input.capacityResume?.id)) {
+          const requeued = requeueClaimedOrdinaryWake(db, input.ordinaryResume.id,
+            input.ordinaryResume.claimToken, Date.now(), HOST_CAPACITY_RETRY_SECONDS);
+          const linkedQueue = db.hasPendingMessageForCorrelationKey(OUTWARD_ACP_SURFACE,
+            `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}`);
+          if (!requeued && !linkedQueue) {
+            throw new OrdinaryWakeRefused("outward ordinary continuation lost capacity deferral authority");
+          }
+          // A linked row remains Core-owned and queued; only an unqueued wake
+          // needs its claim rotated back to pending here.
+          return null;
         }
         if (input.ordinaryResume) {
           const current = this.options.lookupSession?.(input.session.sessionId);
@@ -1126,6 +1142,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         return admittedStore;
       });
+      if (!admittedStore) throw new OutwardCapacityRetry();
+      eventStore = admittedStore;
 
       let finishDone!: () => void;
       const done = new Promise<void>((resolve) => { finishDone = resolve; });
@@ -1387,6 +1405,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         console.warn("[acp:outward] could not reclaim failed Desk artifacts");
       });
       if (error instanceof QueuedMessageStopped) return { stopReason: "cancelled" };
+      if (error instanceof OutwardCapacityRetry) throw error;
       if (!eventStore && queued && error instanceof OrdinaryWakeRefused && db.ownsLock(lane)) {
         // Core validated the claim; the Workstream's own authority refused it.
         refuseQueuedMessage(db, lane, { id: queued.id, chatKey: lane.chatKey, scheduledOccurrenceKey: queued.key }, {

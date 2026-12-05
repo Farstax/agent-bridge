@@ -32,7 +32,7 @@ Checked with TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543b
 | Model | Generated | Distinct | Depth | Properties |
 | --- | ---: | ---: | ---: | --- |
 | `QueueStop` (2 owners, 2 items) | 43,086 | 15,425 | 17 | 9 invariants; every item settles, every Run ends, the lane is freed |
-| `OrdinaryContinuation` | 18,480 | 5,888 | 9 | 8 invariants; a claimed wake never stays claimed |
+| `OrdinaryContinuation` | 40,800 | 10,240 | 9 | 9 invariants; a claimed wake never stays claimed; no admission while capacity is owned |
 | `CapacityWait` | 66 | 44 | 6 | configured invariants |
 | `RunTerminal` | 5 | 5 | 3 | configured invariants |
 
@@ -78,7 +78,7 @@ The model is a bounded specification of one ordinary outward continuation, an ab
 
 The existing token, Stop, fence and no-false-completion invariants remain. `NoUnauthorisedAdmission` and `ProviderSelectionRespected` check the admission-time provider. `ValidAdmissionEnabled` requires a legal admission transition for an otherwise eligible authorised claim, including after a provider switch. This is enabledness, not unconditional eventual execution.
 
-The model also represents a same-Workstream capacity wait that is already pending when an ordinary wake is claimed. `CapacityWaitBeforeAdmission` rotates that exact claim back to pending before successor admission; expiry remains an invariant input outside the timed abstraction. With this transition, TLC 2.19 checked 37,344 generated and 11,776 distinct states (depth 9) and all configured properties passed using Temurin/OpenJDK 21.0.13.1. This remains an abstraction of the Core claim transition, not an implementation-refinement proof; `test/acpOutwardCapacityRecovery.test.ts` verifies the real SQLite expiry, deferred admission and single successor behavior.
+The model includes a competing capacity wait becoming durable after an ordinary wake is claimed but before it acquires the Workstream lane. `Admit` is disabled while the wait owns the Workstream; `CapacityWaitBeforeAdmission` rotates that exact claim back to pending, and `CapacityRecovered` permits eventual admission without weakening expiry or provider authority. TLC 2.19 checked 40,800 generated and 10,240 distinct states (depth 9), including `NoAdmissionWhileCapacityWait`, and all configured properties passed using Temurin/OpenJDK 21.0.13.1. This remains an abstraction of the Core lane/claim transition, not an implementation-refinement proof; `test/acpOutwardCapacityRecovery.test.ts` verifies the interleaving with separate SQLite handles, no provider/Run admission while the competing wait is durable, and a single eventual successor after capacity recovery.
 
 Run with a trusted TLA+ tools distribution:
 

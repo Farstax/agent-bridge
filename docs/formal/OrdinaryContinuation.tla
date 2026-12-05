@@ -38,10 +38,18 @@ Configure(a, l) == /\ state \in {"pending", "claimed"} /\ ~successor /\ ~fenced 
                    /\ a \in SUBSET Providers /\ l \in Providers \cup {NoProvider}
                    /\ authorised' = a /\ lock' = l
                    /\ UNCHANGED <<lifecycle, origin, selected, switched, capacityWaiting, executionProvider>>
+\* Another accepted objective can establish a durable capacity wait after
+\* this wake is claimed but before it obtains the Workstream lane.
+CapacityWaitEstablished == /\ ~capacityWaiting /\ ~successor /\ state \in {"pending", "claimed"}
+                           /\ capacityWaiting' = TRUE
+                           /\ UNCHANGED <<lifecycle, origin, selected, switched, authorised, lock, executionProvider>>
+CapacityRecovered == /\ capacityWaiting /\ capacityWaiting' = FALSE
+                    /\ UNCHANGED <<lifecycle, origin, selected, switched, authorised, lock, executionProvider>>
 Claim(t) == /\ state = "pending" /\ ~fenced /\ ~stopped /\ t \in Tokens \ used
             /\ state' = "claimed" /\ token' = t /\ used' = used \cup {t}
             /\ UNCHANGED <<successor, fenced, stopped, outcome, retired, policy, executionProvider>>
 Admit(t, p) == /\ Eligible(t)
+               /\ ~capacityWaiting
                /\ p = DesiredProvider
                /\ Allowed(p)
                /\ successor' = TRUE /\ executionProvider' = p
@@ -81,6 +89,7 @@ Settle(t, result) == /\ state = "claimed" /\ token = t /\ successor /\ ~fenced
 Next == Fence \/ Unfence \/ Reclaim \/ Stop \/ Expire
         \/ (\E p \in Providers: Select(p))
         \/ (\E a \in SUBSET Providers, l \in Providers \cup {NoProvider}: Configure(a, l))
+        \/ CapacityWaitEstablished \/ CapacityRecovered
         \/ (\E t \in Tokens: Claim(t) \/ ConfigurationBlocked(t) \/ CapacityRejected(t)
              \/ CapacityWaitBeforeAdmission(t)
              \/ (\E p \in Providers: Admit(t, p))
@@ -107,11 +116,12 @@ NoRequeueAfterAdmission == successor => state # "pending"
 NoRetiredClaim == state = "claimed" => token \notin retired
 StopIsTerminal == stopped => state = "cancelled"
 NoUnauthorisedAdmission == successor => executionProvider \in Providers /\ Allowed(executionProvider)
+NoAdmissionWhileCapacityWait == successor => ~capacityWaiting
 ProviderSelectionRespected == successor => executionProvider = DesiredProvider
 \* A claimed wake never stays claimed for ever, whatever its dispatcher reported.
 ClaimSettles == (state = "claimed") ~> (state # "claimed")
 \* Enabledness, not eventual execution: a valid claimed wake must have an
 \* admission transition even after a deliberate switch away from its origin.
-ValidAdmissionEnabled == (token \in Tokens /\ Eligible(token) /\ Allowed(DesiredProvider))
+ValidAdmissionEnabled == (token \in Tokens /\ Eligible(token) /\ Allowed(DesiredProvider) /\ ~capacityWaiting)
                          => ENABLED Admit(token, DesiredProvider)
 =============================================================================
