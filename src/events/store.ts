@@ -46,6 +46,8 @@ type AcceptedRunResult =
   | { kind: "terminal"; status: SettledStatus }
   | { kind: "deferred"; wait: RunContinuation | null };
 
+const TERMINAL_SETTLEMENT_RETRY_DELAY_MS = 250;
+
 /**
  * A dropped bridge_runs/bridge_events write leaves a run permanently
  * unauditable, with no trace it ever happened. Warn with only run/chat
@@ -249,31 +251,29 @@ export class EventStore {
    */
   static async settleAcceptedRunToTerminal(
     db: BridgeDb,
+    lane: ExecutionLaneHandle,
     runId: string,
-    ownsLane: () => boolean,
-    settle: () => void,
-    isFenced: (error: unknown) => boolean,
-    retryDelayMs: number,
+    settle: () => AcceptedRunResult,
     onRetry: (attempt: number, error: unknown) => void,
   ): Promise<void> {
     for (let attempt = 1; db.raw.open; attempt += 1) {
       try {
         if (db.getRun(runId)?.status !== "running") return;
-        if (!ownsLane()) {
+        if (!db.ownsLock(lane)) {
           EventStore.settleFencedRun(db, runId);
           return;
         }
-        try { settle(); }
-        catch (error) {
-          if (!isFenced(error)) throw error;
+        const result = settle();
+        if (result.kind === "fenced") {
           EventStore.settleFencedRun(db, runId);
           return;
         }
+        if (result.kind === "retained") throw new Error("terminal Run settlement was not admitted");
         return;
       } catch (error) {
         onRetry(attempt, error);
         if (!db.raw.open) return;
-        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        await new Promise((resolve) => setTimeout(resolve, TERMINAL_SETTLEMENT_RETRY_DELAY_MS));
       }
     }
   }

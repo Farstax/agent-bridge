@@ -1479,17 +1479,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // A failed terminal transaction cannot release an admitted Run's lane.
       // Keep its exact owner alive and retry until durable settlement succeeds.
       if (eventStore) await EventStore.settleAcceptedRunToTerminal(
-        db, runId, () => db.ownsLock(lane),
-        () => {
-          const result = settle({ status: "failed", reason: "Run settlement could not be completed" }, (status, store) => {
+        db, lane, runId,
+        () => settle({ status: "failed", reason: "Run settlement could not be completed" }, (status, store) => {
             if (status === "cancelled") store.collect(cancelledEvent(runId, activeProvider, input.session, stopped() === "user" ? "user" : "shutdown"));
             else store.collect(failedEvent(runId, activeProvider, input.session, new Error("Run settlement could not be completed")));
-          });
-          if (result.kind === "fenced") throw new Error("Run settlement lost execution ownership");
-          if (result.kind !== "terminal") throw new Error("Run settlement remains unresolved");
-        },
-        (error) => error instanceof Error && error.message === "Run settlement lost execution ownership",
-        Math.min(db.lockHeartbeatMs, 1000),
+          }),
         (attempt, error) => console.error(`[acp:outward] final Run settlement failed runId=${runId} attempt=${attempt}`, error),
       );
       disarmCancellation();

@@ -1159,12 +1159,10 @@ export class BridgeEngine {
         // outage may exceed any fixed retry budget and is not proof of completion.
         if (admissionCommitted && !runSettled && outcome !== "deferred") {
           await EventStore.settleAcceptedRunToTerminal(
-            this.db, runId, () => this.db.ownsLock(laneHandle),
+            this.db, laneHandle, runId,
             () => settle(cancellation || outcome === "fenced"
               ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
               : { status: "failed", reason: "prompt execution failed" }),
-            (error) => error instanceof LostExecutionLeaseError,
-            this.db.lockHeartbeatMs,
             (attempt, error) => console.error(`[${this.kind}] final Run settlement failed runId=${runId} attempt=${attempt}`, error),
           );
         }
