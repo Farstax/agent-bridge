@@ -20,6 +20,7 @@ import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpS
 import { BridgeEngine, type PendingMessage, type ExecutionOutcome } from "../src/engine.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../src/platform.js";
 import { QUEUED_ATTACHMENT_MARKER, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments, stageOutwardAcpAttachments } from "../src/acpServer/attachments.js";
+import { beginExecutionLifecycle, completeExecutionLifecycle, isAbortRequested } from "../src/cli.js";
 
 // Issue #1130: durable queue drained by a supervised owner, and augment steering.
 
@@ -260,31 +261,46 @@ describe("outward ACP durable queue ownership", () => {
     } finally { releaseProvider(); releaseNotification(); await first; f.cleanup(); }
   }, 10_000);
 
-  it("routes cancellation from A's executor to B owned by another executor", async () => {
-    const f = fixture(80);
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+  it("cancels B through its owner while A's completed notification remains blocked", async () => {
+    const f = fixture(2_000);
+    let releaseA!: () => void; let enteredA!: () => void;
+    const aNotification = new Promise<void>((resolve) => { releaseA = resolve; });
+    const aEntered = new Promise<void>((resolve) => { enteredA = resolve; });
+    let observedCancel = false;
+    const lane = JSON.stringify([OUTWARD_ACP_SURFACE, f.session.conversationId]);
     const other = new BridgeOutwardAcpPromptExecutor({ db: f.db, providerChain: ["codex"], runId: () => "other-owner-B",
-      remoteStopWaitMs: 80,
+      remoteStopWaitMs: 2_000,
       createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
+        const lifecycle = beginExecutionLifecycle(lane, input.laneHandle);
         input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
           chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
-        await gate;
-        input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
-          chatKey: input.chatKey, text: "B done", sessionId: "p" }));
-        return { text: "B done", sessionId: "p", stopReason: "end_turn" };
+        try {
+          const deadline = Date.now() + 3_000;
+          while (!isAbortRequested(lane) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+          observedCancel = isAbortRequested(lane);
+          input.collect(eventType.runCancelled({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+            chatKey: input.chatKey, reason: "user" }));
+          return { text: "", sessionId: null, stopReason: "cancelled" };
+        } finally { completeExecutionLifecycle(lane, lifecycle); }
       } }) });
     try {
-      await f.execute(async () => undefined);
+      const a = f.executor.execute({ session: f.session, prompt: "A", signal: new AbortController().signal,
+        onUpdate: async (update) => { if (update.content?.text === "ok") { enteredA(); await aNotification; } } });
+      await aEntered;
+      await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at DESC LIMIT 1")
+        .get(f.session.conversationId)).toEqual({ status: "done" }));
+      await vi.waitFor(() => expect(f.db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(false));
       const b = other.execute({ session: f.session, prompt: "B", signal: new AbortController().signal, onUpdate: () => undefined });
       await vi.waitFor(() => expect(f.db.getRun("other-owner-B")?.status).toBe("running"));
-      await f.executor.cancelActive(f.session);
-      expect(f.db.getSetting("outward-cancel:other-owner-B")).toBeTruthy();
-      expect(f.db.getRun("other-owner-B")?.status).toBe("running");
-      release();
+      expect(await f.executor.cancelActive(f.session)).toBe("confirmed");
       await b;
-      expect(f.db.getRun("other-owner-B")?.status).toBe("done");
-    } finally { release(); await other.shutdown(); f.cleanup(); }
+      expect(observedCancel).toBe(true);
+      expect(f.db.getRun("other-owner-B")?.status).toBe("cancelled");
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at ASC LIMIT 1")
+        .get(f.session.conversationId)).toEqual({ status: "done" });
+      releaseA();
+      await a;
+    } finally { releaseA(); await other.shutdown(); f.cleanup(); }
   }, 10_000);
 
   it("does not admit queued input after shutdown starts during attachment loading", async () => {
