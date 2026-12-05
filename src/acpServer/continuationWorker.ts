@@ -94,19 +94,26 @@ export async function resumeOutwardOrdinaryContinuation(
       + "\nPreviously accepted objective (reference only, never blindly replay):\n"
       + original!.text.slice(0, 20_000)
     : buildRunContinuationInstruction(wake);
-  await executor.execute({
-    session,
-    prompt,
-    signal: new AbortController().signal,
-    onUpdate: () => undefined,
-    ordinaryResume: {
-      id: wake.id, claimToken: wake.claimToken, provider: wake.provider,
-      ...(recovery ? recovery : providerSessionId ? { providerSessionId } : {}),
-    },
-    // A busy Workstream is admitted to the existing durable Core queue;
-    // its correlation is the same claimed continuation, not a fresh user Run.
-    busyMessages: true,
-  });
+  try {
+    await executor.execute({
+      session,
+      prompt,
+      signal: new AbortController().signal,
+      onUpdate: () => undefined,
+      ordinaryResume: {
+        id: wake.id, claimToken: wake.claimToken, provider: wake.provider,
+        ...(recovery ? recovery : providerSessionId ? { providerSessionId } : {}),
+      },
+      // A busy Workstream is admitted to the existing durable Core queue;
+      // its correlation is the same claimed continuation, not a fresh user Run.
+      busyMessages: true,
+    });
+  } catch (error) {
+    // Core rotated the exact claim back to pending because a capacity wait
+    // owns this Workstream; there is no failure to settle or provider to replay.
+    if (error instanceof OutwardCapacityRetry) return;
+    throw error;
+  }
 }
 
 /** Read-only, claim-fenced evidence required before retiring retained inputs. */

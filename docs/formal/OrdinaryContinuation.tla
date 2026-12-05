@@ -5,9 +5,9 @@ EXTENDS Naturals, TLC
 \* ambiguous/submitted failure can only settle unresolved, never rotate.
 CONSTANT Tokens, NoToken, Providers, NoProvider
 VARIABLES state, token, successor, fenced, stopped, outcome, used, retired,
-          origin, selected, switched, authorised, lock, executionProvider
+          origin, selected, switched, authorised, lock, capacityWaiting, executionProvider
 lifecycle == <<state, token, successor, fenced, stopped, outcome, used, retired>>
-policy == <<origin, selected, switched, authorised, lock>>
+policy == <<origin, selected, switched, authorised, lock, capacityWaiting>>
 vars == <<lifecycle, policy, executionProvider>>
 
 Dispositions == {"complete", "continue", "blocked", "unresolved"}
@@ -20,6 +20,7 @@ Init == /\ state = "pending" /\ token = NoToken /\ successor = FALSE
         \* A fallback may have scheduled this wake with a different stored preference.
         /\ origin \in Providers /\ selected \in Providers /\ switched = FALSE
         /\ authorised \in SUBSET Providers /\ lock \in Providers \cup {NoProvider}
+        /\ capacityWaiting \in BOOLEAN
         /\ executionProvider = NoProvider
 Fence == /\ ~fenced /\ fenced' = TRUE
          /\ UNCHANGED <<state, token, successor, stopped, outcome, used, retired, policy, executionProvider>>
@@ -30,13 +31,13 @@ Unfence == /\ fenced /\ fenced' = FALSE
 Select(p) == /\ state \in {"pending", "claimed"} /\ ~successor /\ ~fenced /\ ~stopped
              /\ p \in Providers /\ Allowed(p) /\ p # selected
              /\ selected' = p /\ switched' = TRUE
-             /\ UNCHANGED <<lifecycle, origin, authorised, lock, executionProvider>>
+             /\ UNCHANGED <<lifecycle, origin, authorised, lock, capacityWaiting, executionProvider>>
 \* Effective configuration may differ at admission. Freeze the policy after
 \* admission in this abstraction; it represents the admission-time decision.
 Configure(a, l) == /\ state \in {"pending", "claimed"} /\ ~successor /\ ~fenced /\ ~stopped
                    /\ a \in SUBSET Providers /\ l \in Providers \cup {NoProvider}
                    /\ authorised' = a /\ lock' = l
-                   /\ UNCHANGED <<lifecycle, origin, selected, switched, executionProvider>>
+                   /\ UNCHANGED <<lifecycle, origin, selected, switched, capacityWaiting, executionProvider>>
 Claim(t) == /\ state = "pending" /\ ~fenced /\ ~stopped /\ t \in Tokens \ used
             /\ state' = "claimed" /\ token' = t /\ used' = used \cup {t}
             /\ UNCHANGED <<successor, fenced, stopped, outcome, retired, policy, executionProvider>>
@@ -55,6 +56,14 @@ CapacityRejected(t) == /\ state = "claimed" /\ token = t /\ successor /\ ~fenced
                        /\ state' = "pending" /\ token' = NoToken /\ successor' = FALSE
                        /\ retired' = retired \cup {token} /\ executionProvider' = NoProvider
                        /\ UNCHANGED <<fenced, stopped, outcome, used, policy>>
+\* A different accepted objective in the same Workstream may own a provider
+\* capacity wait when this wake is claimed. Return the exact claim to pending
+\* before admission; do not terminally fail or extend its original expiry.
+CapacityWaitBeforeAdmission(t) == /\ state = "claimed" /\ token = t /\ ~successor
+                                  /\ capacityWaiting /\ ~fenced /\ ~stopped
+                                  /\ state' = "pending" /\ token' = NoToken
+                                  /\ retired' = retired \cup {token}
+                                  /\ UNCHANGED <<successor, fenced, stopped, outcome, used, policy, executionProvider>>
 Reclaim == /\ state = "claimed" /\ ~successor /\ ~fenced
            /\ state' = "pending" /\ token' = NoToken /\ retired' = retired \cup {token}
            /\ UNCHANGED <<successor, fenced, stopped, outcome, used, policy, executionProvider>>
@@ -73,12 +82,14 @@ Next == Fence \/ Unfence \/ Reclaim \/ Stop \/ Expire
         \/ (\E p \in Providers: Select(p))
         \/ (\E a \in SUBSET Providers, l \in Providers \cup {NoProvider}: Configure(a, l))
         \/ (\E t \in Tokens: Claim(t) \/ ConfigurationBlocked(t) \/ CapacityRejected(t)
+             \/ CapacityWaitBeforeAdmission(t)
              \/ (\E p \in Providers: Admit(t, p))
              \/ (\E r \in Dispositions: Settle(t, r)))
 \* Progress assumes that stale claims are reclaimed, admitted successors end and
 \* the role fence is not held for ever. It does not assume that any dispatcher
 \* callback returns: the durable successor alone settles the wake.
 Fairness == /\ SF_vars(Reclaim)
+            /\ WF_vars(\E t \in Tokens: CapacityWaitBeforeAdmission(t))
             /\ SF_vars(\E t \in Tokens, r \in Dispositions : Settle(t, r))
             /\ WF_vars(Unfence)
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -89,6 +100,7 @@ TypeOK == /\ state \in {"pending", "claimed", "completed", "failed", "expired", 
           /\ used \subseteq Tokens /\ retired \subseteq used
           /\ origin \in Providers /\ selected \in Providers /\ switched \in BOOLEAN
           /\ authorised \subseteq Providers /\ lock \in Providers \cup {NoProvider}
+          /\ capacityWaiting \in BOOLEAN
           /\ executionProvider \in Providers \cup {NoProvider}
 NoFalseCompletion == state = "completed" => successor /\ outcome \in {"complete", "continue", "blocked"}
 NoRequeueAfterAdmission == successor => state # "pending"

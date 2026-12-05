@@ -78,6 +78,8 @@ The model is a bounded specification of one ordinary outward continuation, an ab
 
 The existing token, Stop, fence and no-false-completion invariants remain. `NoUnauthorisedAdmission` and `ProviderSelectionRespected` check the admission-time provider. `ValidAdmissionEnabled` requires a legal admission transition for an otherwise eligible authorised claim, including after a provider switch. This is enabledness, not unconditional eventual execution.
 
+The model also represents a same-Workstream capacity wait that is already pending when an ordinary wake is claimed. `CapacityWaitBeforeAdmission` rotates that exact claim back to pending before successor admission; expiry remains an invariant input outside the timed abstraction. With this transition, TLC 2.19 checked 37,344 generated and 11,776 distinct states (depth 9) and all configured properties passed using Temurin/OpenJDK 21.0.13.1. This remains an abstraction of the Core claim transition, not an implementation-refinement proof; `test/acpOutwardCapacityRecovery.test.ts` verifies the real SQLite expiry, deferred admission and single successor behavior.
+
 Run with a trusted TLA+ tools distribution:
 
 ```sh

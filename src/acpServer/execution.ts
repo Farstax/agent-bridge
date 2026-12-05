@@ -14,7 +14,7 @@ import { isAbsolute } from "node:path";
 import { abortCliProcess, abortCliProcessAndWait, toUserMessage } from "../cli.js";
 import { loadBotsConfig, resolveExecutionCapacityConfig, resolveExecutionMode } from "../config.js";
 import { acquireRunExecutionCapacity, openExecutionCapacityCoordinator, ProviderExecutionCapacityError, type RunExecutionCapacity } from "../executionCapacity.js";
-import { combineCapacityRetryOpportunities, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
+import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import { prependProviderFallbackContinuation } from "../promptWrapping.js";
 import { refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
 import type { BridgeDb, DiscardedPendingMessage } from "../db.js";
@@ -41,7 +41,7 @@ import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutw
 import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
@@ -327,15 +327,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return stored && this.options.providerChain.includes(stored as BotKind) ? stored as BotKind : this.options.providerChain[0];
   }
 
-  private routerFor(session: OutwardAcpSessionRecord, initialProvider: BotKind): SurfaceNeutralProviderRouter {
+  private routerFor(session: OutwardAcpSessionRecord, initialProvider: BotKind, boundContinuation = false): SurfaceNeutralProviderRouter {
     const { db, providerChain, createEngine, isProviderAvailable } = this.options;
     const durablySelected = getStoredCliPreference(db, this.identity(session)) === initialProvider;
     return createSurfaceNeutralProviderRouter({
       db,
-      // A durably selected provider is attempted first. Local credential
-      // observations cannot silently redirect a Connected Desk subscription;
-      // actual execution failures still use the normal fallback router.
-      isProviderAvailable: (candidate) => (durablySelected && candidate === initialProvider) || isProviderAvailable?.(candidate) !== false,
+      // The selected provider and an explicitly bound continuation are both
+      // authorized first attempts. Cached readiness cannot substitute a new
+      // native session; genuine execution failure still uses normal fallback.
+      isProviderAvailable: (candidate) => ((durablySelected || boundContinuation) && candidate === initialProvider)
+        || isProviderAvailable?.(candidate) !== false,
       surfaceIdentity: OUTWARD_ACP_SURFACE,
       initialProvider,
       providerChain,
@@ -820,6 +821,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Stop is still pending", { sessionId: input.session.sessionId });
     }
     if (hasPendingCapacityWait(db, OUTWARD_ACP_SURFACE, input.session.conversationId, input.capacityResume?.id)) {
+      if (input.ordinaryResume && requeueClaimedOrdinaryWake(db, input.ordinaryResume.id,
+          input.ordinaryResume.claimToken, Date.now(), HOST_CAPACITY_RETRY_SECONDS)) throw new OutwardCapacityRetry();
       throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Workstream is awaiting provider capacity");
     }
     const requestToken = optedIn && input.requestId ? randomUUID() : null;
@@ -967,11 +970,20 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     };
     const idempotencyKey = queued?.key
       ?? (input.busyMessages === true && input.requestId ? requestKey(input.session, input.requestId) : null);
-    const capacityReceiptKey = input.capacityResume ? listRunContinuations(db, OUTWARD_ACP_SURFACE)
-      .find((wait) => wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
-        wait.chatKey === input.session.conversationId && wait.outward?.sessionId === input.session.sessionId)?.outward?.receiptKey : undefined;
-    const routineKey = [queued?.key, capacityReceiptKey].find((key) => key?.startsWith(SCHEDULED_OCCURRENCE_PREFIX));
-    let provider = input.ordinaryResume?.provider ?? this.selectedProvider(input.session);
+    let capacityReceiptKey: string | undefined;
+    let routineKey: string | undefined;
+    let provider: BotKind;
+    try {
+      capacityReceiptKey = input.capacityResume ? listRunContinuations(db, OUTWARD_ACP_SURFACE)
+        .find((wait) => wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
+          wait.chatKey === input.session.conversationId && wait.outward?.sessionId === input.session.sessionId)?.outward?.receiptKey : undefined;
+      routineKey = [queued?.key, capacityReceiptKey].find((key) => key?.startsWith(SCHEDULED_OCCURRENCE_PREFIX));
+      provider = input.ordinaryResume?.provider ?? this.selectedProvider(input.session);
+    } catch (error) {
+      executionCapacity.release();
+      if (!queued && db.ownsLock(lane)) db.unlock(lane);
+      throw error;
+    }
     let continuationObjective: string | undefined;
     const ordinaryWorkstreamId = input.ordinaryResume || (input.ordinaryContinuations && this.supportsOrdinaryContinuations)
       ? input.session.sessionId : undefined;
@@ -1225,7 +1237,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       };
 
       activeProvider = provider;
-      const result = await this.routerFor(input.session, provider).executeSurfaceNeutralTurn({
+      const result = await this.routerFor(input.session, provider, Boolean(input.ordinaryResume)).executeSurfaceNeutralTurn({
         // Retained provider-capacity input may already have caused side effects
         // in ANY previous attempt, including old persisted waits. Re-enter
         // through the existing inspection-first contract, never raw replay.

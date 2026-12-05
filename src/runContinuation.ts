@@ -1156,23 +1156,29 @@ export function requeueClaimedCapacityWait(
   });
 }
 
-/** Return a shutdown-interrupted ordinary wake only when no successor or
- * correlated queue receipt proves that admission already took ownership. */
-function requeueClaimedOrdinaryWake(db: BridgeDb, id: string, token: string | undefined, nowMs: number): void {
-  if (!token) return;
-  db.runInTransaction(() => {
+/** Return an unadmitted ordinary wake only when no successor or correlated
+ * queue receipt proves that admission already took ownership. */
+export function requeueClaimedOrdinaryWake(
+  db: BridgeDb, id: string, token: string | undefined, nowMs: number, retryAfterSeconds?: number,
+): boolean {
+  if (!token) return false;
+  return db.runInTransaction(() => {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
     const current = row ? parse(row.value) : null;
     if (!current || current.capacityWait || current.state !== "claimed" || current.claimToken !== token ||
-        current.successorRunId || db.hasPendingMessageForCorrelationKey(current.surfaceIdentity, key(current.id))) return;
+        current.successorRunId || db.hasPendingMessageForCorrelationKey(current.surfaceIdentity, key(current.id))) return false;
     if (Date.parse(current.expiresAt) <= nowMs) {
       settleRunContinuation(db, current.id, "expired", undefined, nowMs, token);
-      return;
+      return false;
     }
+    const dueAt = retryAfterSeconds === undefined ? current.dueAt
+      : new Date(Math.min(Date.parse(current.expiresAt),
+        Math.max(nowMs, Date.parse(current.claimedAt ?? current.dueAt)) + retryAfterSeconds * 1_000)).toISOString();
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
-      ...current, state: "pending", claimedAt: undefined, claimRunId: undefined,
+      ...current, state: "pending", dueAt, claimedAt: undefined, claimRunId: undefined,
       claimToken: undefined, claimExpiresAt: undefined, queuedClaim: undefined,
     }), key(current.id));
+    return true;
   });
 }
 
