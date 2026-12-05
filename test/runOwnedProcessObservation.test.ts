@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 
-const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, badLimitPid: 0, foreignPid: 0, foreignReads: 0, reads: 0, vanished: false, remaining: 0, hideOnScan: 0, scanCount: 0, tableUnavailable: false, omitOnce: 0, environmentPid: 0, environmentError: "" }));
+const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, badLimitPid: 0, foreignPid: 0, foreignReads: 0, reads: 0, vanished: false, remaining: 0, hideOnScan: 0, scanCount: 0, procScans: 0, tableUnavailable: false, omitOnce: 0, environmentPid: 0, environmentError: "" }));
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
@@ -9,6 +9,7 @@ vi.mock("node:fs", async (original) => {
     readdirSync: (path: Parameters<typeof fs.readdirSync>[0], ...args: any[]) => {
       if (path === "/proc" && fault.tableUnavailable) throw Object.assign(new Error("process table unavailable"), { code: "EIO" });
       const result = (fs.readdirSync as any)(path, ...args);
+      if (path === "/proc") fault.procScans += 1;
       if (path === "/proc" && fault.omitOnce) {
         const pid = fault.omitOnce; fault.omitOnce = 0;
         return [...result.filter((entry: string) => entry !== String(pid)), "2147483647"];
@@ -49,6 +50,29 @@ import { openDb } from "../src/db.js";
 import { acquireRunExecutionCapacity } from "../src/executionCapacity.js";
 
 describe("incomplete process observation", () => {
+  it("reuses the positive containment observation for the first signal attempt", async () => {
+    const runId = `single-containment-scan-${process.pid}`;
+    const child = spawn(process.execPath, ["-e", "console.log('ready');setInterval(()=>{},1000)"], {
+      env: { ...process.env, AGENT_BRIDGE_RUN_ID: runId }, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const realKill = process.kill.bind(process);
+    let scansAtFirstSignal: number | undefined;
+    const kill = vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+      if (pid === child.pid && signal !== 0 && scansAtFirstSignal === undefined) scansAtFirstSignal = fault.procScans;
+      return realKill(pid, signal);
+    }) as typeof process.kill);
+    try {
+      await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
+      fault.procScans = 0;
+      await containRunProcesses(runId);
+      expect(scansAtFirstSignal).toBe(1);
+    } finally {
+      kill.mockRestore();
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null) await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    }
+  });
+
   it("rescans once when a disappearing process could have left an owned child", async () => {
     const runId = `fork-race-${process.pid}`;
     const child = spawn(process.execPath, ["-e", "console.log('ready');setInterval(()=>{},1000)"], {
@@ -180,7 +204,7 @@ describe("incomplete process observation", () => {
     }
   }, 8000);
 
-  it("retains capacity when an observed process becomes unreadable between containment scans", async () => {
+  it("releases capacity when the first containment signal ends a process before its next observation", async () => {
     const runId = `capacity-known-${process.pid}`;
     const child = spawn(process.execPath, ["-e", "console.log('ready');setInterval(()=>{},1000)"], {
       env: { ...process.env, AGENT_BRIDGE_RUN_ID: runId }, stdio: ["ignore", "pipe", "ignore"],
@@ -192,9 +216,9 @@ describe("incomplete process observation", () => {
       fault.hideOnScan = child.pid!; fault.scanCount = 0;
       lease.release();
       await new Promise((resolve) => setTimeout(resolve, 100));
-      expect(db.executionCapacityCount()).toBe(1);
+      expect(fault.statPid).toBe(child.pid);
+      expect(db.executionCapacityCount()).toBe(0);
       fault.hideOnScan = 0; fault.statPid = 0;
-      await vi.waitFor(() => expect(db.executionCapacityCount()).toBe(0), { timeout: 5000 });
     } finally {
       fault.hideOnScan = 0; fault.statPid = 0;
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");

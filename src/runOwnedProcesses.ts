@@ -220,12 +220,14 @@ function isExecuting({ pid, startTicks }: OwnedProcess): boolean {
  * instances observed with this Run's identity are signalled. Returns the last proof. */
 export async function killRunOwnedDescendants(
   runId: string, graceMs = defaultKillGraceMs(), excludePid = process.pid, known = new Map<number, string>(),
+  firstObservation?: OwnedProcess[],
 ): Promise<RunOwnedProcessState> {
   if (!runId) return "absent";
   const killAt = Date.now() + Math.max(0, graceMs);
   const endAt = killAt + FINAL_KILL_POLL_MS;
   for (;;) {
-    const owned = listOwnedProcesses(runOwners([runId]), excludePid, known);
+    const owned = firstObservation ?? listOwnedProcesses(runOwners([runId]), excludePid, known);
+    firstObservation = undefined;
     if (owned === null) return "ambiguous";
     if (owned.length === 0) return "absent";
     const now = Date.now();
@@ -256,7 +258,7 @@ export function containRunProcesses(runId: string, onContained?: () => void): Pr
   if (initial?.length === 0) { onContained?.(); return Promise.resolve(); }
   const work = (async () => {
     for (let attempt = 1; ; attempt += 1) {
-      const state = await killRunOwnedDescendants(runId, attempt === 1 ? undefined : 0, process.pid, known);
+      const state = await killRunOwnedDescendants(runId, attempt === 1 ? undefined : 0, process.pid, known, attempt === 1 ? initial ?? undefined : undefined);
       if (state === "absent") return;
       if (attempt === 1) console.error(`[containment] Run processes are ${state}; keeping its fences runId=${runId}`);
       await sleep(CONTAINMENT_RETRY_MS);
