@@ -132,6 +132,27 @@ describe("BridgeEngine", () => {
   });
 
   describe("claimed message durable terminal settlement", () => {
+    it("passes an owned-lane fenced settlement result through without retrying or replaying the provider", async () => {
+      const { BridgeEngine } = await import("../src/engine.js");
+      const { EventStore } = await import("../src/events/store.js");
+      const runCli = vi.fn().mockResolvedValue(cursorResult("finished", "s1"));
+      const engine = new BridgeEngine({ surfaceIdentity: "test", kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["42"]), executionMode: "safe", busyMessageMode: "queue", pollIntervalMs: 1000,
+        workingDir: process.cwd() }, db, makeMockClient(), acpEngineExec(runCli));
+      const original = EventStore.settleAcceptedRun;
+      let settlements = 0;
+      const fault = vi.spyOn(EventStore, "settleAcceptedRun").mockImplementation((...args) => {
+        settlements += 1;
+        return settlements <= 2 ? { kind: "fenced" } : original(...args);
+      });
+      try {
+        await engine.handleMessages([makeMessage("never replay settlement-fenced work")]);
+        expect(settlements).toBe(2);
+        expect(runCli).toHaveBeenCalledTimes(1);
+        expect(db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "cancelled" }]);
+      } finally { fault.mockRestore(); }
+    });
+
     it("keeps the lane fenced and recovers after settlement writes fail beyond the short retry budget", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const { EventStore } = await import("../src/events/store.js");

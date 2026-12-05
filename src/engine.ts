@@ -959,6 +959,7 @@ export class BridgeEngine {
     const settle = (
       terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"],
       options: { commitResult?: () => void } = {},
+      throwOnFenced = true,
     ) => {
       let settled: ReturnType<typeof EventStore.settleAcceptedRun>;
       try {
@@ -972,7 +973,7 @@ export class BridgeEngine {
         if (error instanceof ExecutionLockLostError) throw new LostExecutionLeaseError();
         throw error;
       }
-      if (settled.kind === "fenced") throw new LostExecutionLeaseError();
+      if (settled.kind === "fenced" && throwOnFenced) throw new LostExecutionLeaseError();
       if (settled.kind === "terminal") runSettled = true;
       return settled;
     };
@@ -1162,7 +1163,7 @@ export class BridgeEngine {
             this.db, laneHandle, runId,
             () => settle(cancellation || outcome === "fenced"
               ? { status: "cancelled", reason: cancellation ? "user" : "fenced" }
-              : { status: "failed", reason: "prompt execution failed" }),
+              : { status: "failed", reason: "prompt execution failed" }, {}, false),
             (attempt, error) => console.error(`[${this.kind}] final Run settlement failed runId=${runId} attempt=${attempt}`, error),
           );
         }
