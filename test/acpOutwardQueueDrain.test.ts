@@ -230,7 +230,7 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
-  it("drops A's queued final update after successor B owns the session presentation", async () => {
+  it("admits legacy B while A delivery is blocked and drops A's stale unsent updates", async () => {
     const f = fixture(undefined, 0, true);
     let releaseProvider!: () => void; let releaseNotification!: () => void; let enteredNotification!: () => void;
     const provider = new Promise<void>((resolve) => { releaseProvider = resolve; });
@@ -245,21 +245,46 @@ describe("outward ACP durable queue ownership", () => {
       } });
     try {
       await entered;
-      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId,
-        { prompt: "B", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:stale-presentation" });
       releaseProvider();
-      await vi.waitFor(() => expect(f.ran).toContain("B"));
-      expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at DESC LIMIT 1")
-        .get(f.session.conversationId)).toEqual({ status: "done" });
+      await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at ASC LIMIT 1")
+        .get(f.session.conversationId)).toEqual({ status: "done" }));
+      const second = f.executor.execute({ session: f.session, prompt: "B", signal: new AbortController().signal,
+        onUpdate: async () => undefined });
+      await second;
+      expect(f.ran.filter((prompt) => prompt === "B")).toHaveLength(1);
       releaseNotification();
       await first;
-      await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at DESC LIMIT 1")
-        .get(f.session.conversationId)).toEqual({ status: "done" }));
       expect(updates).toEqual(["live preview"]);
-      expect(f.ran.filter((prompt) => prompt === "B")).toHaveLength(1);
       expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
         .filter((turn) => turn.role === "assistant")).toHaveLength(2);
     } finally { releaseProvider(); releaseNotification(); await first; f.cleanup(); }
+  }, 10_000);
+
+  it("routes cancellation from A's executor to B owned by another executor", async () => {
+    const f = fixture(80);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const other = new BridgeOutwardAcpPromptExecutor({ db: f.db, providerChain: ["codex"], runId: () => "other-owner-B",
+      remoteStopWaitMs: 80,
+      createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
+        input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+          chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+        await gate;
+        input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+          chatKey: input.chatKey, text: "B done", sessionId: "p" }));
+        return { text: "B done", sessionId: "p", stopReason: "end_turn" };
+      } }) });
+    try {
+      await f.execute(async () => undefined);
+      const b = other.execute({ session: f.session, prompt: "B", signal: new AbortController().signal, onUpdate: () => undefined });
+      await vi.waitFor(() => expect(f.db.getRun("other-owner-B")?.status).toBe("running"));
+      await f.executor.cancelActive(f.session);
+      expect(f.db.getSetting("outward-cancel:other-owner-B")).toBeTruthy();
+      expect(f.db.getRun("other-owner-B")?.status).toBe("running");
+      release();
+      await b;
+      expect(f.db.getRun("other-owner-B")?.status).toBe("done");
+    } finally { release(); await other.shutdown(); f.cleanup(); }
   }, 10_000);
 
   it("does not admit queued input after shutdown starts during attachment loading", async () => {

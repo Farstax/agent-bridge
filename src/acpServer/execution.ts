@@ -1174,7 +1174,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       let providerCancelled: RunCancelledEvent | null = null;
       let updateChain = Promise.resolve();
       const enqueueUpdate = (update: OutwardUpdate): void => {
-        updateChain = updateChain.then(() => this.active.get(input.session.conversationId) === owner
+        updateChain = updateChain.then(() => db.getLatestRunForConversation({
+          surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.session.conversationId,
+        })?.run_id === runId
           ? sendUpdate(update) : undefined).catch(() => undefined);
       };
       let previewEmitted = false;
@@ -1347,6 +1349,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         await db.containLaneRun(lane, runId);
         active.settled = true;
         while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
+        if (this.active.get(input.session.conversationId) === active) this.active.delete(input.session.conversationId);
         if (!queued) {
           db.unlock(lane);
           active.finishDone();
@@ -1362,7 +1365,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         });
       }
       await updateChain.catch(() => undefined);
-      if (this.active.get(input.session.conversationId) === owner) this.active.delete(input.session.conversationId);
       return { stopReason: cancelled ? "cancelled" : normalizeStopReason(result.stopReason) };
     } catch (error) {
       // Provider execution has ended for this attempt. Free the host slot
