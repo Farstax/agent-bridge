@@ -1174,7 +1174,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       let providerCancelled: RunCancelledEvent | null = null;
       let updateChain = Promise.resolve();
       const enqueueUpdate = (update: OutwardUpdate): void => {
-        updateChain = updateChain.then(() => sendUpdate(update));
+        updateChain = updateChain.then(() => this.active.get(input.session.conversationId) === owner
+          ? sendUpdate(update) : undefined).catch(() => undefined);
       };
       let previewEmitted = false;
       let commentaryEmitted = false;
@@ -1346,7 +1347,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         await db.containLaneRun(lane, runId);
         active.settled = true;
         while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
-        if (this.active.get(input.session.conversationId) === active) this.active.delete(input.session.conversationId);
         if (!queued) {
           db.unlock(lane);
           active.finishDone();
@@ -1356,12 +1356,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         laneReleased = true;
       }
       if (!cancelled && result.text && !previewEmitted) {
-        updateChain = updateChain.then(() => sendUpdate({
+        enqueueUpdate({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: result.text },
-        }));
+        });
       }
       await updateChain.catch(() => undefined);
+      if (this.active.get(input.session.conversationId) === owner) this.active.delete(input.session.conversationId);
       return { stopReason: cancelled ? "cancelled" : normalizeStopReason(result.stopReason) };
     } catch (error) {
       // Provider execution has ended for this attempt. Free the host slot

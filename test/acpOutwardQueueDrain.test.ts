@@ -23,7 +23,7 @@ import { QUEUED_ATTACHMENT_MARKER, retainOutwardAcpAttachmentsForWait, releaseRe
 
 // Issue #1130: durable queue drained by a supervised owner, and augment steering.
 
-function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0) {
+function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0, emitLiveUpdate = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "outward-queue-drain-")));
   const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
   const sessions = new OutwardAcpSessionRepository(db.raw);
@@ -47,6 +47,10 @@ function fixture(stopWaitMs?: number, maxConcurrentExecutions = 0) {
         }
         ran.push(input.prompt);
         input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, command: "fake", cwd: root, model: null }));
+        if (emitLiveUpdate) {
+          input.onAnswerDelta?.("live preview");
+          input.onAnswerDelta?.("stale later delta");
+        }
         const providerGate = promptGates.get(input.prompt) ?? gate;
         await providerGate;
         input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, text: "ok", sessionId: "p" }));
@@ -201,6 +205,62 @@ describe("outward ACP durable queue ownership", () => {
         .all(OUTWARD_ACP_SURFACE, f.session.conversationId)).toEqual([{ status: "done" }]);
     } finally { f.cleanup(); }
   });
+
+  it("observes a rejected live notification while provider execution remains active", async () => {
+    const f = fixture(undefined, 0, true);
+    let release!: () => void;
+    const provider = new Promise<void>((resolve) => { release = resolve; });
+    f.hold(provider);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (error: unknown) => unhandled.push(error);
+    process.on("unhandledRejection", onUnhandled);
+    const request = f.executor.execute({ session: f.session, prompt: "direct gated delivery", signal: new AbortController().signal,
+      answerPreview: true, onUpdate: async () => { throw new Error("live notification rejected"); } });
+    try {
+      await vi.waitFor(() => expect(f.ran).toContain("direct gated delivery"));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ?")
+        .get(f.session.conversationId)).toEqual({ status: "running" });
+      expect(unhandled).toEqual([]);
+    } finally {
+      release();
+      await request;
+      process.removeListener("unhandledRejection", onUnhandled);
+      f.cleanup();
+    }
+  });
+
+  it("drops A's queued final update after successor B owns the session presentation", async () => {
+    const f = fixture(undefined, 0, true);
+    let releaseProvider!: () => void; let releaseNotification!: () => void; let enteredNotification!: () => void;
+    const provider = new Promise<void>((resolve) => { releaseProvider = resolve; });
+    const notificationGate = new Promise<void>((resolve) => { releaseNotification = resolve; });
+    const entered = new Promise<void>((resolve) => { enteredNotification = resolve; });
+    f.hold(provider);
+    const updates: string[] = [];
+    const first = f.executor.execute({ session: f.session, prompt: "A", signal: new AbortController().signal, answerPreview: true,
+      onUpdate: async (update) => {
+        updates.push(update.content?.text ?? "");
+        if (updates.length === 1) { enteredNotification(); await notificationGate; }
+      } });
+    try {
+      await entered;
+      f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId,
+        { prompt: "B", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:stale-presentation" });
+      releaseProvider();
+      await vi.waitFor(() => expect(f.ran).toContain("B"));
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at DESC LIMIT 1")
+        .get(f.session.conversationId)).toEqual({ status: "done" });
+      releaseNotification();
+      await first;
+      await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at DESC LIMIT 1")
+        .get(f.session.conversationId)).toEqual({ status: "done" }));
+      expect(updates).toEqual(["live preview"]);
+      expect(f.ran.filter((prompt) => prompt === "B")).toHaveLength(1);
+      expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
+        .filter((turn) => turn.role === "assistant")).toHaveLength(2);
+    } finally { releaseProvider(); releaseNotification(); await first; f.cleanup(); }
+  }, 10_000);
 
   it("does not admit queued input after shutdown starts during attachment loading", async () => {
     const f = fixture();
