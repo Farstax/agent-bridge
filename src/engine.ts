@@ -92,6 +92,10 @@ import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
 import { cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice, type RunContinuation } from "./runContinuation.js";
 import { capacityWaitNotice, combineCapacityRetryOpportunities, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
+class BtwAdmissionClosedError extends Error {
+  constructor() { super("service shutdown closed /btw admission"); }
+}
+
 export interface HookContext {
   chatId: number | string;
   chatKey: string;
@@ -712,6 +716,14 @@ export class BridgeEngine {
     try {
       await this._executeBtwClaimed(prompt, chatId, chatKey, threadId);
     } catch (error) {
+      if (error instanceof BtwAdmissionClosedError) {
+        // This ingress was already accepted, but shutdown closed side-run
+        // admission before its independent execution could be registered.
+        this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
+          prompt, chatId, threadId, chatType: "private", userId, scheduledOccurrenceKey: BTW_PENDING_OCCURRENCE_KEY,
+        });
+        return;
+      }
       if (error instanceof ProviderExecutionCapacityError) {
         // Only a refused capacity slot becomes a durable receipt. Otherwise
         // /btw keeps its lane-lock-free side execution.
@@ -773,6 +785,9 @@ export class BridgeEngine {
       toolMode: "default",
     });
     const sideExecutionId = randomUUID();
+    // No await may separate this check from lifecycle registration: shutdown
+    // either rejects this side Run or snapshots it for containment and join.
+    if (isShutdownRequested()) throw new BtwAdmissionClosedError();
     const lifecycleToken = beginExecutionLifecycle(sideExecutionId, null);
     try {
       const invoked = await this._withExecutionCapacity(sideExecutionId, sideExecutionId, () => abortCliProcess(sideExecutionId), () => this._runNativeOrAcp(
@@ -1811,6 +1826,7 @@ export class BridgeEngine {
         await this._executeBtwClaimed(next.prompt, next.chatId, chatKey, next.threadId ?? undefined);
         return "committed";
       } catch (error) {
+        if (error instanceof BtwAdmissionClosedError) return "deferred";
         if (error instanceof ProviderExecutionCapacityError) {
           await this._notifyExecutionCapacityOnce(next.id, next.chatId, next.threadId ?? undefined);
           this._scheduleDurableQueueRecovery(chatKey);

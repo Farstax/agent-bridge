@@ -32,15 +32,18 @@ describe("messaging service shutdown admission", () => {
     const active = gate();
     const otherAdmission = gate();
     const admissionEntered = gate();
+    const btwAdmission = gate();
+    const btwAdmissionEntered = gate();
     const calls: string[] = [];
     let engine: any;
     let activeRequest: Promise<unknown> | undefined;
     let lateRequest: Promise<unknown> | undefined;
+    let btwRequest: Promise<unknown> | undefined;
     let shutdown: Promise<unknown> | undefined;
     const exec = {
       runProviderInvocation: vi.fn(async (_bot: string, _invocation: unknown, _cwd: string, _options: unknown, request: any) => {
         const prompt = String(request.prompt);
-        const marker = ["shutdown-A", "shutdown-B", "shutdown-C", "late-D"].find((value) => prompt.includes(value));
+        const marker = ["shutdown-A", "shutdown-B", "shutdown-C", "late-D", "late-BTW"].find((value) => prompt.includes(value));
         if (marker) calls.push(marker);
         if (marker === "shutdown-A") await active.promise;
         return { text: `answer ${marker}`, sessionId: `session-${marker}` };
@@ -73,19 +76,30 @@ describe("messaging service shutdown admission", () => {
       await engine.handleInteractiveTurn(turn("1", "c", "shutdown-C"));
       const late = lateRequest = engine.handleInteractiveTurn(turn("2", "d", "late-D"));
       await admissionEntered.promise;
+      const runBtw = (engine as any)._executeBtwClaimed.bind(engine);
+      vi.spyOn(engine as any, "_executeBtwClaimed").mockImplementation(async (...args: any[]) => {
+        btwAdmissionEntered.release();
+        await btwAdmission.promise;
+        return runBtw(...args);
+      });
+      btwRequest = (engine as any)._executeBtw("late-BTW", 1, "1");
+      await btwAdmissionEntered.promise;
 
       const supervisor = await import("../src/cliSupervisor.js");
       supervisor.requestServiceShutdown();
       const stopping = shutdown = supervisor.shutdownCliProcessesAndWait();
       otherAdmission.release();
+      btwAdmission.release();
       await late;
+      await btwRequest;
       expect(calls).toEqual(["shutdown-A"]);
+      await vi.waitFor(() => expect(db.pendingMsgCount("telegram:interactive", "1")).toBe(3));
       await vi.waitFor(() => expect(db.pendingMsgCount("telegram:interactive", "2")).toBe(1));
       active.release();
       await Promise.all([a, late, stopping]);
 
       expect(calls).toEqual(["shutdown-A"]);
-      expect(db.pendingMsgCount("telegram:interactive", "1")).toBe(2);
+      expect(db.pendingMsgCount("telegram:interactive", "1")).toBe(3);
       expect(db.pendingMsgCount("telegram:interactive", "2")).toBe(1);
 
       // A fresh module context represents the next messaging service process.
@@ -104,13 +118,13 @@ describe("messaging service shutdown admission", () => {
         sendChatAction: vi.fn().mockResolvedValue({ ok: true }), editMessageText: vi.fn().mockResolvedValue({ ok: true }) } as any,
       { runProviderInvocation: vi.fn(async (_bot: string, _invocation: unknown, _cwd: string, _options: unknown, request: any) => {
         const prompt = String(request.prompt);
-        const marker = ["shutdown-B", "shutdown-C", "late-D"].find((value) => prompt.includes(value));
+        const marker = ["shutdown-B", "shutdown-C", "late-D", "late-BTW"].find((value) => prompt.includes(value));
         if (marker) calls.push(marker);
         return { text: `answer ${marker}`, sessionId: `restart-${marker}` };
       }) } as any);
       await restarted.recoverPendingQueues();
       expect(calls[0]).toBe("shutdown-A");
-      expect(calls.slice(1).sort()).toEqual(["late-D", "shutdown-B", "shutdown-C"].sort());
+      expect(calls.slice(1).sort()).toEqual(["late-D", "late-BTW", "shutdown-B", "shutdown-C"].sort());
       expect(db.pendingMsgCount("telegram:interactive", "1")).toBe(0);
       expect(db.pendingMsgCount("telegram:interactive", "2")).toBe(0);
       expect(db.raw.prepare("SELECT status, COUNT(*) AS n FROM bridge_runs GROUP BY status ORDER BY status").all())
@@ -118,7 +132,8 @@ describe("messaging service shutdown admission", () => {
     } finally {
       active.release();
       otherAdmission.release();
-      await Promise.allSettled([activeRequest, lateRequest, shutdown].filter((promise): promise is Promise<unknown> => Boolean(promise)));
+      btwAdmission.release();
+      await Promise.allSettled([activeRequest, lateRequest, btwRequest, shutdown].filter((promise): promise is Promise<unknown> => Boolean(promise)));
       try { db.close(); } finally { rmSync(root, { recursive: true, force: true }); }
     }
   }, 20_000);
