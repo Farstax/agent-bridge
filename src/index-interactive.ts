@@ -270,9 +270,10 @@ const shutdownInteractive = (): Promise<void> => {
     requestServiceShutdown();
     scheduledRoutineRunner?.stop();
     runContinuationRunner?.stop();
-    shutdownPromise = Promise.allSettled([ownerNotificationIngress?.stop(), runIngress?.close()])
+    const ingressStopped = Promise.allSettled([ownerNotificationIngress?.stop(), runIngress?.close()]);
+    const containment = shutdownCliProcessesAndWait();
+    shutdownPromise = Promise.all([ingressStopped, containment])
       .then(() => Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]))
-      .then(() => shutdownCliProcessesAndWait())
       .then(() => undefined);
   }
   return shutdownPromise;

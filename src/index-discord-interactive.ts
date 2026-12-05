@@ -523,8 +523,8 @@ const shutdown = async (signal: string) => {
   scheduledRoutineRunner?.stop();
   runContinuationRunner?.stop();
   client.destroy();
-  await Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
-  await shutdownCliProcessesAndWait();
+  const containment = shutdownCliProcessesAndWait();
+  await Promise.all([containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   db.close();
   process.exit(0);
 };

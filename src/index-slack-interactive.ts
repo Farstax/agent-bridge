@@ -279,8 +279,8 @@ const socket = new VerifiedSocketModeClient(
       scheduledRoutineRunner?.stop();
       runContinuationRunner?.stop();
       void (async () => {
-        await Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
-        await shutdownCliProcessesAndWait();
+        const containment = shutdownCliProcessesAndWait();
+        await Promise.all([containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
         try { db.close(); } catch { /* best effort */ }
         fail(code, "the app-level token does not belong to the verified app; refusing to serve events", status);
       })();
@@ -302,10 +302,10 @@ const shutdown = async (signal: string) => {
   requestServiceShutdown();
   scheduledRoutineRunner?.stop();
   runContinuationRunner?.stop();
-  await socket.disconnect().catch(() => undefined);
+  const disconnected = socket.disconnect().catch(() => undefined);
   status.stop("disconnected");
-  await Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
-  await shutdownCliProcessesAndWait();
+  const containment = shutdownCliProcessesAndWait();
+  await Promise.all([disconnected, containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   db.close();
   process.exit(0);
 };
