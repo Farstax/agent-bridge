@@ -28,7 +28,7 @@ function client() {
 const submitted = (message: string, promptSubmitted: boolean) =>
   attachProviderFailureEvidence(new Error(message), { promptSubmitted });
 
-async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKind: "codex" | "claude" = "codex", locked = false, db = openDb(":memory:")) {
+async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKind: "codex" | "claude" = "codex", locked = false, db = openDb(":memory:"), notify = async (_message: string) => {}, onCliSwitched?: () => Promise<void>) {
   const targetKind = sourceKind === "codex" ? "claude" : "codex";
   const chatKey = "946";
   const fallbackChain = new ProviderFallbackChain(locked ? [sourceKind] : [sourceKind, targetKind], db, "telegram:interactive", () => true);
@@ -46,7 +46,7 @@ async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKin
   }, db, telegram, { runProviderInvocation } as any);
   const engines = { [sourceKind]: make(sourceKind, sourceRun), [targetKind]: make(targetKind, targetRun) } as Record<"codex" | "claude", BridgeEngine>;
   const notices: string[] = [];
-  const deps = { engines, fallbackChain, db, notify: async (m: string) => { notices.push(m); } };
+  const deps = { engines, fallbackChain, db, notify: async (m: string) => { notices.push(m); await notify(m); }, onCliSwitched };
   for (const engine of Object.values(engines)) {
     engine.setQueuedMessageHandler(async (queued) => dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, deps));
   }
@@ -60,6 +60,31 @@ async function runCodexThenClaude(sourceRun: ReturnType<typeof vi.fn>, sourceKin
 }
 
 describe("evidence-based provider recovery through the interactive route owner", () => {
+  it("continues provider fallback while an informational notice is still pending", async () => {
+    let releaseNotice!: () => void;
+    const stalledNotice = new Promise<void>((resolve) => { releaseNotice = resolve; });
+    const sourceRun = vi.fn(async () => { throw submitted("provider unavailable", false); });
+    const { db, targetRun, texts } = await runCodexThenClaude(sourceRun, "codex", false, openDb(":memory:"), () => stalledNotice);
+    try {
+      expect(sourceRun).toHaveBeenCalledTimes(2);
+      expect(targetRun).toHaveBeenCalledTimes(1);
+      expect(texts.filter((text: string) => text === "answer from fallback")).toHaveLength(1);
+    } finally { releaseNotice(); db.close(); }
+  });
+
+  it("continues provider fallback while command-menu refresh is still pending", async () => {
+    let releaseMenu!: () => void;
+    const stalledMenu = new Promise<void>((resolve) => { releaseMenu = resolve; });
+    const sourceRun = vi.fn(async () => { throw submitted("provider unavailable", false); });
+    const { db, targetRun } = await runCodexThenClaude(
+      sourceRun, "codex", false, openDb(":memory:"), undefined, () => stalledMenu,
+    );
+    try {
+      expect(sourceRun).toHaveBeenCalledTimes(2);
+      expect(targetRun).toHaveBeenCalledTimes(1);
+    } finally { releaseMenu(); db.close(); }
+  });
+
   it("settles a committed continue outcome after transport loss with the actual submitted native session", async () => {
     const db = openDb(":memory:");
     const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:committed-native-wake" };

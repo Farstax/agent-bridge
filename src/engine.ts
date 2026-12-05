@@ -368,14 +368,12 @@ export class BridgeEngine {
     if (!capabilities.polling || typeof getUpdates !== "function") {
       throw new Error(`[${this.kind}] polling is not supported by this messaging surface`);
     }
-    if (isManagedBotKind(this.kind)) {
-      await this.client.setMyCommands({
-        commands: buildTelegramCommands(this.kind),
-      }).catch((err) => console.warn(`[${this.kind}] setMyCommands failed`, err));
-    }
     void this.recoverPendingQueues().catch((error) => {
       console.error(`[${this.kind}] startup queue recovery failed`, error);
     });
+    if (isManagedBotKind(this.kind)) void this.client.setMyCommands({
+      commands: buildTelegramCommands(this.kind),
+    }).catch((err) => console.warn(`[${this.kind}] setMyCommands failed`, err));
 
     let offset = isManagedBotKind(this.kind) ? this.db.getLastUpdateId(this.kind) + 1 : 0;
     console.log(`[${this.kind}] engine online (offset: ${offset})`);
@@ -730,8 +728,8 @@ export class BridgeEngine {
         const pendingId = this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
           prompt, chatId, threadId, chatType: "private", userId, scheduledOccurrenceKey: BTW_PENDING_OCCURRENCE_KEY,
         });
-        await this._notifyExecutionCapacityOnce(pendingId, chatId, threadId);
         this._scheduleDurableQueueRecovery(chatKey);
+        void this._notifyExecutionCapacityOnce(pendingId, chatId, threadId);
         return;
       }
       const userText = toUserMessage(error instanceof Error ? error : new Error(String(error)));
@@ -1055,7 +1053,8 @@ export class BridgeEngine {
         onProviderRecoveryDecision: async (reason, exhausted, transition) => {
           if (reason === "auth_required") encounteredAuthRequired = true;
           if (exhausted) { recoveryChainExhausted = true; exhaustedReason = reason; }
-          if (reason && transition) await routing?.onFallback(reason, transition.fromProvider, transition.toProvider);
+          if (reason && transition) void Promise.resolve(routing?.onFallback(reason, transition.fromProvider, transition.toProvider))
+            .catch(error => console.warn("[bridge] fallback notice failed", error));
         },
       });
       if (!result) {
@@ -1151,19 +1150,19 @@ export class BridgeEngine {
         capacityPendingHeld = claimedPendingIds.length === 0;
         if (disposition.wait && retry && claimCapacityWaitNotice(this.db, disposition.wait.id)) {
           const notice = capacityWaitNotice(retry.retryAfterSeconds, retry.hasUnknownCapacityTiming, undefined, encounteredAuthRequired);
-          if (routing) await Promise.resolve(routing.notify(notice)).catch(error => console.warn("[bridge] capacity notice failed", error));
-          else await this.sendText(chatId, { text: notice, message_thread_id: threadId }).catch(() => undefined);
+          if (routing) void Promise.resolve(routing.notify(notice)).catch(error => console.warn("[bridge] capacity notice failed", error));
+          else void this.sendText(chatId, { text: notice, message_thread_id: threadId }).catch(() => undefined);
         }
         outcome = "deferred";
         return claimedPendingIds.length || ordinaryId ? "deferred" : "queued";
       }
       if (recoveryChainExhausted && exhaustedReason && routing) {
         const activeProvider = this.db.getRun(runId)?.bot ?? this._executionKind();
-        await Promise.resolve(routing.notify(exhaustedReason === "auth_required"
+        void Promise.resolve(routing.notify(exhaustedReason === "auth_required"
           ? `${activeProvider} needs re-authentication. No remaining configured fallback provider is available.`
           : "No remaining configured fallback provider is available. Please try again later.")).catch(() => undefined);
       } else {
-        await this.sendText(chatId, { text: `Error: ${toUserMessage(providerError)}`, message_thread_id: threadId }).catch(() => undefined);
+        void this.sendText(chatId, { text: `Error: ${toUserMessage(providerError)}`, message_thread_id: threadId }).catch(() => undefined);
       }
       return outcome = "failed";
     } finally {
@@ -1234,8 +1233,8 @@ export class BridgeEngine {
         return "failed";
       }
     }
-    if (hostCapacity) await this._notifyExecutionCapacityOnce(pendingId, chatId, threadId);
     this._scheduleDurableQueueRecovery(lane.chatKey);
+    if (hostCapacity) void this._notifyExecutionCapacityOnce(pendingId, chatId, threadId);
     return pendingIds.length ? "deferred" : "queued";
   }
 
@@ -1671,7 +1670,7 @@ export class BridgeEngine {
           for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
           for (const { row, disposition } of admitted.retired) {
             deleteQueuedAttachments(row.attachments);
-            if (disposition.status !== "done") await this.sendText(row.chatId, {
+            if (disposition.status !== "done") void this.sendText(row.chatId, {
               text: disposition.status === "uncertain"
                 ? "I could not confirm whether your added instruction reached the running task, so it was not sent again. Check the result before repeating it."
                 : "A previously admitted request was interrupted or failed. Its outcome cannot be safely retried automatically. Inspect prior results before repeating work.",
@@ -1775,11 +1774,13 @@ export class BridgeEngine {
       try {
         const handle = this._acquireLane(chatKey);
         if (!handle) { this._scheduleDurableQueueRecovery(chatKey); return; }
-        void this._drainQueueAndUnlock(handle, undefined, attempt).catch((error) =>
-          console.error(`[${this.kind}] queue recovery failed chatKey=${chatKey}`, error)
-        );
+        void this._drainQueueAndUnlock(handle, undefined, attempt).catch((error) => {
+          console.error(`[${this.kind}] queue recovery failed chatKey=${chatKey}`, error);
+          this._scheduleDurableQueueRecovery(chatKey);
+        });
       } catch (error) {
         console.error(`[${this.kind}] queue recovery could not acquire lane chatKey=${chatKey}`, error);
+        this._scheduleDurableQueueRecovery(chatKey);
       }
     }, Math.min(1_000, 100 * (2 ** (attempt - 1))));
     timer.unref();
@@ -1811,6 +1812,7 @@ export class BridgeEngine {
           );
         } catch (error) {
           console.error(`[${this.kind}] durable queue recovery failed chatKey=${chatKey}`, error);
+          return false;
         }
         // The drain owns the next step: it retries on the short cadence, or
         // schedules this recovery again while accepted input remains.
@@ -1829,8 +1831,8 @@ export class BridgeEngine {
       } catch (error) {
         if (error instanceof BtwAdmissionClosedError) return "deferred";
         if (error instanceof ProviderExecutionCapacityError) {
-          await this._notifyExecutionCapacityOnce(next.id, next.chatId, next.threadId ?? undefined);
           this._scheduleDurableQueueRecovery(chatKey);
+          void this._notifyExecutionCapacityOnce(next.id, next.chatId, next.threadId ?? undefined);
           return "deferred";
         }
         // A side question failure is answered in place; it never drives a

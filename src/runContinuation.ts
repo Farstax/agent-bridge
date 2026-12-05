@@ -1243,101 +1243,115 @@ export async function scanRunContinuations(
   options?: ClaimRunContinuationOptions & { onCapacityExpired?: (continuation: RunContinuation) => Promise<void> | void },
 ): Promise<void> {
   reconcileRunContinuations(db, surfaceIdentity, nowMs);
+  const byWorkstream = new Map<string, RunContinuation[]>();
   for (const candidate of listRunContinuations(db, surfaceIdentity)) {
-    if (candidate.state !== "pending" && !(candidate.state === "claimed" && candidate.capacityWait)) continue;
-    if (candidate.capacityWait && Date.parse(candidate.expiresAt) <= nowMs) {
-      // Reconcile a linked successor even beyond the wait's original expiry.
-      // Never convert an admitted successor into an expiry notice or a retry.
-      if (candidate.successorRunId) {
-        db.runInTransaction(() => {
-          const current = parse(db.getSetting(key(candidate.id)) ?? "");
-          if (current?.capacityWait && (current.state === "pending" || current.state === "claimed")) {
-            reconcileLinkedCapacitySuccessor(db, current, nowMs);
+    const workstream = byWorkstream.get(candidate.chatKey) ?? [];
+    workstream.push(candidate);
+    byWorkstream.set(candidate.chatKey, workstream);
+  }
+  await Promise.all([...byWorkstream.values()].map(async (workstream) => {
+    for (const candidate of workstream) {
+      if (candidate.state !== "pending" && !(candidate.state === "claimed" && candidate.capacityWait)) continue;
+      if (candidate.capacityWait && Date.parse(candidate.expiresAt) <= nowMs) {
+        // Reconcile a linked successor even beyond the wait's original expiry.
+        // Never convert an admitted successor into an expiry notice or a retry.
+        if (candidate.successorRunId) {
+          db.runInTransaction(() => {
+            const current = parse(db.getSetting(key(candidate.id)) ?? "");
+            if (current?.capacityWait && (current.state === "pending" || current.state === "claimed")) {
+              reconcileLinkedCapacitySuccessor(db, current, nowMs);
+            }
+          });
+          continue;
+        }
+        const ids = candidate.retainedPendingMessageIds ?? [];
+        if (!candidate.expiryDeliveryPending) {
+          if ((ids.length > 0 && !db.hasAnyPendingMessageId(candidate.surfaceIdentity, candidate.chatKey, ids)) || (candidate.outward && candidate.successorRunId)) {
+            const failure = capacitySuccessorFailure(db, candidate);
+            if (capacityCompletionProven(db, candidate)) settleRunContinuation(db, candidate.id, "completed", undefined, nowMs, candidate.claimToken);
+            else if (failure) settleRunContinuation(db, candidate.id, failure, `successor Run ${failure}`, nowMs, candidate.claimToken);
+            // A lost receipt without terminal evidence is ambiguous, even at expiry.
+            continue;
           }
+          if (db.hasChatLock(candidate.chatKey) || (ids.length > 0 && db.isAnyPendingMessageClaimed(candidate.surfaceIdentity, candidate.chatKey, ids))) {
+            continue;
+          }
+        }
+
+        const runnerRunId = options?.runId ?? (db as any).runId ?? "continuation-runner";
+        const claimToken = options?.claimToken ?? randomUUID();
+        const leaseMs = options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000;
+        const claimExpiresAt = new Date(nowMs + leaseMs).toISOString();
+
+        const claimedExpiry = db.runInTransaction((): RunContinuation | null => {
+          const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(candidate.id)) as { value: string } | undefined;
+          const current = row ? parse(row.value) : null;
+          // Revalidate the current state, not the stale scan candidate: a
+          // concurrently failed continuation must not be revived for expiry.
+          if (!current?.capacityWait || (current.state !== "pending" && current.state !== "claimed") ||
+              Date.parse(current.expiresAt) > nowMs) return null;
+          if (current.successorRunId) {
+            reconcileLinkedCapacitySuccessor(db, current, nowMs);
+            return null;
+          }
+
+          if (current.expiryDeliveryPending) {
+            const claimExpiresAtMs = current.claimExpiresAt ? Date.parse(current.claimExpiresAt) : 0;
+            const claimantAlive = current.claimRunId && options?.isProcessAlive?.(current.claimRunId);
+            // A verified live claimant may still be inside an external delivery
+            // call after its lease. Do not duplicate that delivery; only a
+            // known-dead claimant or an unknown claimant past its lease yields.
+            if (claimantAlive === true || (claimExpiresAtMs > nowMs && claimantAlive !== false)) return null;
+          }
+
+          if (ids.length > 0 && !current.expiryDeliveryPending) {
+            if (db.hasChatLock(current.chatKey)
+              || db.isAnyPendingMessageClaimed(current.surfaceIdentity, current.chatKey, ids)
+              || !db.retireQueuedPendingMsgs(current.surfaceIdentity, current.chatKey, ids)) return null;
+          }
+
+          const updated: RunContinuation = {
+            ...current,
+            state: "claimed",
+            expiryDeliveryPending: true,
+            claimRunId: runnerRunId,
+            claimToken,
+            claimExpiresAt,
+            claimedAt: current.claimedAt ?? new Date(nowMs).toISOString(),
+          };
+          db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(updated), key(candidate.id));
+          return updated;
         });
+
+        if (!claimedExpiry) continue;
+
+        try { await options?.onCapacityExpired?.(claimedExpiry); }
+        catch (error) {
+          // Cleanup (and any associated notice) is retried after this claim
+          // expires, while other Workstreams continue independently.
+          console.warn(`[run-continuation] expiry cleanup or notification failed id=${claimedExpiry.id}`, error);
+          continue;
+        }
+        settleRunContinuation(db, claimedExpiry.id, "expired", undefined, nowMs, claimedExpiry.claimToken);
         continue;
       }
-      const ids = candidate.retainedPendingMessageIds ?? [];
-      if (!candidate.expiryDeliveryPending) {
-        if ((ids.length > 0 && !db.hasAnyPendingMessageId(candidate.surfaceIdentity, candidate.chatKey, ids)) || (candidate.outward && candidate.successorRunId)) {
-          const failure = capacitySuccessorFailure(db, candidate);
-          if (capacityCompletionProven(db, candidate)) settleRunContinuation(db, candidate.id, "completed", undefined, nowMs, candidate.claimToken);
-          else if (failure) settleRunContinuation(db, candidate.id, failure, `successor Run ${failure}`, nowMs, candidate.claimToken);
-          // A lost receipt without terminal evidence is ambiguous, even at expiry.
-          continue;
-        }
-        if (db.hasChatLock(candidate.chatKey) || (ids.length > 0 && db.isAnyPendingMessageClaimed(candidate.surfaceIdentity, candidate.chatKey, ids))) {
-          continue;
-        }
+      const claimed = claimDueRunContinuation(db, candidate.id, nowMs, options);
+      if (!claimed) continue;
+      const dispatchedAt = Date.now();
+      let failure: unknown;
+      try { await dispatch(claimed); }
+      catch (error) {
+        failure = error;
+        console.error(`[run-continuation] dispatch failed id=${claimed.id}`, error);
       }
-
-      const runnerRunId = options?.runId ?? (db as any).runId ?? "continuation-runner";
-      const claimToken = options?.claimToken ?? randomUUID();
-      const leaseMs = options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000;
-      const claimExpiresAt = new Date(nowMs + leaseMs).toISOString();
-
-      const claimedExpiry = db.runInTransaction((): RunContinuation | null => {
-        const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(candidate.id)) as { value: string } | undefined;
-        const current = row ? parse(row.value) : null;
-        // Revalidate the current state, not the stale scan candidate: a
-        // concurrently failed continuation must not be revived for expiry.
-        if (!current?.capacityWait || (current.state !== "pending" && current.state !== "claimed") ||
-            Date.parse(current.expiresAt) > nowMs) return null;
-        if (current.successorRunId) {
-          reconcileLinkedCapacitySuccessor(db, current, nowMs);
-          return null;
-        }
-
-        if (current.expiryDeliveryPending) {
-          const claimExpiresAtMs = current.claimExpiresAt ? Date.parse(current.claimExpiresAt) : 0;
-          const claimantAlive = current.claimRunId && options?.isProcessAlive?.(current.claimRunId);
-          // A verified live claimant may still be inside an external delivery
-          // call after its lease. Do not duplicate that delivery; only a
-          // known-dead claimant or an unknown claimant past its lease yields.
-          if (claimantAlive === true || (claimExpiresAtMs > nowMs && claimantAlive !== false)) return null;
-        }
-
-        if (ids.length > 0 && !current.expiryDeliveryPending) {
-          if (db.hasChatLock(current.chatKey)
-            || db.isAnyPendingMessageClaimed(current.surfaceIdentity, current.chatKey, ids)
-            || !db.retireQueuedPendingMsgs(current.surfaceIdentity, current.chatKey, ids)) return null;
-        }
-
-        const updated: RunContinuation = {
-          ...current,
-          state: "claimed",
-          expiryDeliveryPending: true,
-          claimRunId: runnerRunId,
-          claimToken,
-          claimExpiresAt,
-          claimedAt: current.claimedAt ?? new Date(nowMs).toISOString(),
-        };
-        db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(updated), key(candidate.id));
-        return updated;
-      });
-
-      if (!claimedExpiry) continue;
-
-      await options?.onCapacityExpired?.(claimedExpiry);
-      settleRunContinuation(db, claimedExpiry.id, "expired", undefined, nowMs, claimedExpiry.claimToken);
-      continue;
+      if (options?.shouldStop?.()) {
+        if (claimed.capacityWait) requeueClaimedCapacityWait(db, claimed.id, Date.now(), claimed.claimToken);
+        else requeueClaimedOrdinaryWake(db, claimed.id, claimed.claimToken, Date.now());
+        continue;
+      }
+      settleDispatchedContinuation(db, claimed, failure, nowMs + Date.now() - dispatchedAt);
     }
-    const claimed = claimDueRunContinuation(db, candidate.id, nowMs, options);
-    if (!claimed) continue;
-    const dispatchedAt = Date.now();
-    let failure: unknown;
-    try { await dispatch(claimed); }
-    catch (error) {
-      failure = error;
-      console.error(`[run-continuation] dispatch failed id=${claimed.id}`, error);
-    }
-    if (options?.shouldStop?.()) {
-      if (claimed.capacityWait) requeueClaimedCapacityWait(db, claimed.id, Date.now(), claimed.claimToken);
-      else requeueClaimedOrdinaryWake(db, claimed.id, claimed.claimToken, Date.now());
-      continue;
-    }
-    settleDispatchedContinuation(db, claimed, failure, nowMs + Date.now() - dispatchedAt);
-  }
+  }));
 }
 
 /**

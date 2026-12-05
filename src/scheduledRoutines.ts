@@ -481,44 +481,53 @@ export async function scanScheduledRoutines(
   nowMs = Date.now(),
   shouldStop: () => boolean = () => false,
 ): Promise<void> {
+  const byWorkstream = new Map<string, ScheduledRoutine[]>();
   for (const routine of listScheduledRoutines(db, surfaceIdentity)) {
-    if (shouldStop()) return;
-    const triggeredAt = claimPendingManualTrigger(db, routine.id);
-    if (triggeredAt) {
-      if (claimScheduledRoutineOccurrence(db, routine.id, triggeredAt, "manual")) {
-        const key = scheduledOccurrenceKey(routine.id, triggeredAt, "manual");
-        try {
-          const outcome = await dispatch(routine, triggeredAt, key);
-          if (outcome === "deferred") {
-            releaseDeferredScheduledOccurrence(db, routine, key, triggeredAt);
-          } else if (outcome === "failed" || outcome === "fenced") {
-            markScheduledOccurrenceFailed(db, key, `dispatch_${outcome}`);
+    const workstream = byWorkstream.get(routine.chatKey) ?? [];
+    workstream.push(routine);
+    byWorkstream.set(routine.chatKey, workstream);
+  }
+  await Promise.all([...byWorkstream.values()].map(async (workstream) => {
+    for (const routine of workstream) {
+      if (shouldStop()) return;
+      const triggeredAt = claimPendingManualTrigger(db, routine.id);
+      if (triggeredAt) {
+        if (claimScheduledRoutineOccurrence(db, routine.id, triggeredAt, "manual")) {
+          const key = scheduledOccurrenceKey(routine.id, triggeredAt, "manual");
+          try {
+            const outcome = await dispatch(routine, triggeredAt, key);
+            if (outcome === "deferred") {
+              releaseDeferredScheduledOccurrence(db, routine, key, triggeredAt);
+            } else if (outcome === "failed" || outcome === "fenced") {
+              markScheduledOccurrenceFailed(db, key, `dispatch_${outcome}`);
+            }
+          } catch (error) {
+            markScheduledOccurrenceFailed(db, key, error instanceof Error ? error.message : String(error));
+            console.warn(`[scheduled-routine] manual dispatch failed id=${routine.id}`, error);
+            continue;
           }
-        } catch (error) {
-          markScheduledOccurrenceFailed(db, key, error instanceof Error ? error.message : String(error));
-          throw error;
         }
       }
-    }
-    if (shouldStop()) return;
-    if (!routine.enabled) continue;
-    const occurrence = latestDueScheduledOccurrence(routine, nowMs);
-    if (!occurrence) continue;
-    const occurrenceKey = claimScheduledRoutineForDispatch(db, routine, occurrence.intendedAt);
-    if (!occurrenceKey) continue;
-    if (occurrence.stale) continue;
-    try {
-      const outcome = await dispatch(routine, occurrence.intendedAt, occurrenceKey);
-      if (outcome === "deferred") {
-        releaseDeferredScheduledOccurrence(db, routine, occurrenceKey);
-      } else if (outcome === "failed" || outcome === "fenced") {
-        markScheduledOccurrenceFailed(db, occurrenceKey, `dispatch_${outcome}`);
+      if (shouldStop()) return;
+      if (!routine.enabled) continue;
+      const occurrence = latestDueScheduledOccurrence(routine, nowMs);
+      if (!occurrence) continue;
+      const occurrenceKey = claimScheduledRoutineForDispatch(db, routine, occurrence.intendedAt);
+      if (!occurrenceKey) continue;
+      if (occurrence.stale) continue;
+      try {
+        const outcome = await dispatch(routine, occurrence.intendedAt, occurrenceKey);
+        if (outcome === "deferred") {
+          releaseDeferredScheduledOccurrence(db, routine, occurrenceKey);
+        } else if (outcome === "failed" || outcome === "fenced") {
+          markScheduledOccurrenceFailed(db, occurrenceKey, `dispatch_${outcome}`);
+        }
+      } catch (error) {
+        markScheduledOccurrenceFailed(db, occurrenceKey, error instanceof Error ? error.message : String(error));
+        console.warn(`[scheduled-routine] dispatch failed id=${routine.id}`, error);
       }
-    } catch (error) {
-      markScheduledOccurrenceFailed(db, occurrenceKey, error instanceof Error ? error.message : String(error));
-      throw error;
-    }
-  }
+   }
+  }));
 }
 
 export class ScheduledRoutineRunner {

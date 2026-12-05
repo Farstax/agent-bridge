@@ -359,11 +359,11 @@ for (const engine of Object.values(engines)) {
       notify: async (msg) => {
         await sendTelegramMessage({ client, kind: "interactive", chatId: queued.chatId, body: { text: msg, message_thread_id: queued.threadId ?? undefined } });
       },
-      onCliSwitched: async (newCli) => {
-        await registerGlobalCommands(newCli, " during queued fallback");
+      onCliSwitched: (newCli) => {
+        void registerGlobalCommands(newCli, " during queued fallback");
         if (queued.chatType === "group" || queued.chatType === "supergroup") {
           const groupChatId = typeof queued.chatId === "number" ? queued.chatId : Number(queued.chatId);
-          if (Number.isSafeInteger(groupChatId)) await registerGroupChatCommands(newCli, groupChatId);
+          if (Number.isSafeInteger(groupChatId)) void registerGroupChatCommands(newCli, groupChatId);
         }
       },
     });
@@ -440,9 +440,9 @@ scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new ScheduledRo
       fetchCodexCapacityResetAt,
       db,
       notify: sendNotice,
-      onCliSwitched: async (newCli) => {
-        await registerGlobalCommands(newCli, " during scheduled fallback");
-        if (Number(destination.chatId) < 0) await registerGroupChatCommands(newCli, Number(destination.chatId));
+      onCliSwitched: (newCli) => {
+        void registerGlobalCommands(newCli, " during scheduled fallback");
+        if (Number(destination.chatId) < 0) void registerGroupChatCommands(newCli, Number(destination.chatId));
       },
     });
   },
@@ -474,10 +474,10 @@ runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
           body: { text: msg, message_thread_id: turn.threadId === undefined ? undefined : Number(turn.threadId) },
         });
       },
-      onCliSwitched: async (newCli) => {
-        await registerGlobalCommands(newCli, " during continuation fallback");
+      onCliSwitched: (newCli) => {
+        void registerGlobalCommands(newCli, " during continuation fallback");
         if (typeof turn.delivery.chatId === "number" && turn.delivery.chatId < 0) {
-          await registerGroupChatCommands(newCli, turn.delivery.chatId);
+          void registerGroupChatCommands(newCli, turn.delivery.chatId);
         }
       },
     });
@@ -498,7 +498,7 @@ runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
 ) : null;
 if (!isShutdownRequested()) runContinuationRunner?.start();
 
-await registerGlobalCommands(defaultPref, "");
+void registerGlobalCommands(defaultPref, "");
 const registeredGroupChats = new Set<number>();
 
 console.log("[interactive] starting polling...");
@@ -710,10 +710,10 @@ async function processAdmittedInteractiveUpdate(
                 notify: async (msg) => {
                   await sendTelegramMessage({ client, kind: "interactive", chatId, body: { text: msg, message_thread_id: threadId } });
                 },
-                onCliSwitched: async (newCli) => {
-                  await registerGlobalCommands(newCli, " during fallback");
+                onCliSwitched: (newCli) => {
+                  void registerGlobalCommands(newCli, " during fallback");
                   if (isGroupInteractiveUpdate(typedUpdate)) {
-                    await registerGroupChatCommands(newCli, chatId);
+                    void registerGroupChatCommands(newCli, chatId);
                   }
                 },
               });

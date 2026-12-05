@@ -192,6 +192,40 @@ describe("outward ACP durable capacity continuations (#1114)", () => {
 });
 
 describe("ordinary Run continuation", () => {
+  it("dispatches a due continuation in another Workstream while one dispatch is still running", async () => {
+    const { db } = setup();
+    const identities = ["held-chat", "free-chat"].map((chatKey, index) => ({
+      originRunId: `independent-origin-${index}`,
+      surfaceIdentity: "telegram:interactive",
+      chatKey,
+      provider: "codex",
+      reason: "ordinary continuation",
+      afterSeconds: 5,
+      delivery: { chatId: 42, chatType: "private" },
+    }));
+    identities.forEach((input) => {
+      requestForActiveRun(db, input, 1_000);
+      completeOriginRun(db, input.originRunId);
+    });
+    let release!: () => void;
+    let firstStarted!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { firstStarted = resolve; });
+    const dispatch = vi.fn(async () => {
+      if (dispatch.mock.calls.length === 1) {
+        firstStarted();
+        await held;
+      }
+    });
+
+    const scan = scanRunContinuations(db, "telegram:interactive", dispatch, 6_000);
+    await started;
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+    release();
+    await scan;
+    db.close();
+  });
+
   it("persists a real Workstream binding for ordinary outward ACP wakes without a replay payload", () => {
     const { db } = setup();
     const originRunId = "outward-ordinary-origin";
@@ -1337,7 +1371,7 @@ describe("ordinary Run continuation", () => {
     db.close();
   });
 
-  it("recovers from terminal expiry notification delivery failure and retries on subsequent scan", async () => {
+  it("retries expiry cleanup failures without blocking another Workstream", async () => {
     const { db } = setup();
     db.enqueueMsg("telegram:interactive", "123", { prompt: "test prompt", chatId: 123, chatType: "private", userId: 42 });
     const pendingMsg = db.dequeueMsgs("telegram:interactive", "123")[0];
@@ -1353,36 +1387,42 @@ describe("ordinary Run continuation", () => {
       retainedPendingMessageIds: [pendingMsg.id],
     }, 1_000);
     expect(db.updateRunFailed("run-exp-retry", "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
+    const other = requestForActiveRun(db, {
+      originRunId: "run-exp-independent", surfaceIdentity: "telegram:interactive", chatKey: "456",
+      provider: "codex", reason: "capacity wait", afterSeconds: 5, capacityWait: true,
+    }, 1_000);
+    expect(db.updateRunFailed("run-exp-independent", "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
 
-    const onExpired = vi.fn().mockRejectedValueOnce(new Error("Telegram transient delivery failure"))
-      .mockResolvedValueOnce(undefined);
+    const onExpired = vi.fn(async (current: { id: string }) => {
+      if (current.id === continuation.id && onExpired.mock.calls.filter(([row]) => row.id === current.id).length === 1) {
+        throw new Error("Telegram transient delivery failure");
+      }
+    });
 
     const expiryTime = Date.parse(continuation.expiresAt) + 1_000;
 
-    // First scan: delivery fails (throws error)
-    await expect(
-      scanRunContinuations(db, "telegram:interactive", vi.fn(), expiryTime, {
-        onCapacityExpired: onExpired,
-        leaseMs: 500,
-      })
-    ).rejects.toThrow("Telegram transient delivery failure");
+    // A failed notice/cleanup keeps its own claim retryable, but does not stop
+    // expiry cleanup for another Workstream in the same scan.
+    await scanRunContinuations(db, "telegram:interactive", vi.fn(), expiryTime, {
+      onCapacityExpired: onExpired,
+      leaseMs: 500,
+    });
 
     // Original pending message was safely retired from queue (cannot be replayed):
     expect(db.hasAnyPendingMessageId("telegram:interactive", "123", [pendingMsg.id])).toBe(false);
 
-    // Continuation is marked expiryDeliveryPending and claimed, NOT expired:
-    const afterFail = listRunContinuations(db)[0];
+    // The failed callback stays claimed for bounded retry; the sibling settles.
+    const afterFail = listRunContinuations(db).find((row) => row.id === continuation.id)!;
     expect(afterFail.state).toBe("claimed");
     expect(afterFail.expiryDeliveryPending).toBe(true);
+    expect(listRunContinuations(db).find((row) => row.id === other.id)?.state).toBe("expired");
+    expect(onExpired).toHaveBeenCalledTimes(2);
 
-    // Second scan (after lease): delivery succeeds
     await scanRunContinuations(db, "telegram:interactive", vi.fn(), expiryTime + 1_000, {
       onCapacityExpired: onExpired,
     });
-
-    expect(onExpired).toHaveBeenCalledTimes(2);
-    const afterSuccess = listRunContinuations(db)[0];
-    expect(afterSuccess.state).toBe("expired");
+    expect(onExpired).toHaveBeenCalledTimes(3);
+    expect(listRunContinuations(db).find((row) => row.id === continuation.id)?.state).toBe("expired");
     db.close();
   });
 

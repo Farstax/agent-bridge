@@ -120,6 +120,44 @@ describe("scheduled companion routines", () => {
     db.close();
   });
 
+  it("dispatches due routines for another Workstream while one routine is still running", async () => {
+    const db = setup();
+    createScheduledRoutine(db, weekly({ id: "a-held", chatKey: "held-chat" }));
+    createScheduledRoutine(db, weekly({ id: "b-free", chatKey: "free-chat" }));
+    let release!: () => void;
+    let firstStarted!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { firstStarted = resolve; });
+    const dispatch = vi.fn(async (routine: ScheduledRoutine) => {
+      if (routine.id === "a-held") {
+        firstStarted();
+        await held;
+      }
+      return "queued" as const;
+    });
+
+    const scan = scanScheduledRoutines(db, "telegram:interactive", dispatch, Date.parse("2026-08-31T06:01:00.000Z"));
+    await started;
+    await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+    release();
+    await scan;
+    db.close();
+  });
+
+  it("continues dispatching another Workstream after one routine dispatch fails", async () => {
+    const db = setup();
+    createScheduledRoutine(db, weekly({ id: "fails", chatKey: "fails-chat" }));
+    createScheduledRoutine(db, weekly({ id: "succeeds", chatKey: "succeeds-chat" }));
+    const dispatch = vi.fn(async (routine: ScheduledRoutine) => {
+      if (routine.id === "fails") throw new Error("transient dispatch failure");
+      return "queued" as const;
+    });
+
+    await scanScheduledRoutines(db, "telegram:interactive", dispatch, Date.parse("2026-08-31T06:01:00.000Z"));
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    db.close();
+  });
+
   it("persists the claimed occurrence key through the pending queue", () => {
     const db = setup();
     const intendedAt = "2026-08-31T06:00:00.000Z";

@@ -316,6 +316,12 @@ describe("global provider execution capacity", () => {
     }, db, clientInstance, acpEngineExec(runCli));
     const first = makeEngine("telegram:interactive", firstDb, coordinatorA, client());
     const sideClient = client();
+    let releaseCapacityNotice!: () => void;
+    const capacityNotice = new Promise<any>((resolve) => { releaseCapacityNotice = () => resolve({ ok: true, result: { message_id: 2 } }); });
+    sideClient.sendMessage.mockImplementation((request: any) =>
+      /All agents are currently busy|at capacity|agents are temporarily busy/i.test(String(request?.text ?? request?.body?.text ?? ""))
+        ? capacityNotice
+        : Promise.resolve({ ok: true, result: { message_id: 3 } }));
     const side = makeEngine("discord:interactive", sideDb, coordinatorB, sideClient);
     const firstRun = first.handleMessages([{ message_id: 1, chat: { id: 101, type: "private" }, from: { id: 42, first_name: "operator" }, text: "run" }]);
     await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(1));
@@ -323,13 +329,26 @@ describe("global provider execution capacity", () => {
     await (side as any)._executeBtw("side question", 202, "202", undefined, 42);
     expect(sideDb.pendingMsgCount("discord:interactive", "202")).toBe(1);
     expect(sideClient.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: "All agents are currently busy. I've queued your request and will start automatically when capacity is available." }));
+
+    await side.handleMessages([{ message_id: 2, chat: { id: 303, type: "private" }, from: { id: 42, first_name: "operator" }, text: "ordinary request" }]);
+    expect(sideDb.pendingMsgCount("discord:interactive", "303")).toBe(1);
     expect(runCli).toHaveBeenCalledTimes(1);
 
-    pending.shift()!.resolve();
-    await firstRun;
-    void side.recoverPendingQueues();
-    await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(2));
-    pending.shift()!.resolve();
-    await vi.waitFor(() => expect(sideDb.pendingMsgCount("discord:interactive", "202")).toBe(0));
+    try {
+      pending.shift()!.resolve();
+      await firstRun;
+      // The informational capacity notices are still unresolved. Accepted
+      // ordinary and /btw work can nevertheless execute after capacity frees.
+      const btwRecovery = side.recoverPendingQueue("202");
+      await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(2));
+      pending.shift()!.resolve();
+      await btwRecovery;
+      const ordinaryRecovery = side.recoverPendingQueue("303");
+      await vi.waitFor(() => expect(runCli).toHaveBeenCalledTimes(3));
+      pending.shift()!.resolve();
+      await ordinaryRecovery;
+      expect(sideDb.pendingMsgCount("discord:interactive", "202")).toBe(0);
+      expect(sideDb.pendingMsgCount("discord:interactive", "303")).toBe(0);
+    } finally { releaseCapacityNotice(); }
   });
 });
