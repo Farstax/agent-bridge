@@ -882,6 +882,7 @@ export class BridgeEngine {
     // admitted after this process starts closing. Occurrence and continuation
     // claims are released by their owning scanner/worker on a deferred result.
     if (isShutdownRequested()) {
+      if (preProviderScope?.controller.signal.aborted) return "fenced";
       if (!laneHandle && !claimedPendingIds.length && !scheduledOccurrenceKeys.length && !capacityContinuation && !ordinaryId) {
         this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
           prompt, chatId, threadId, chatType, userId, attachments,

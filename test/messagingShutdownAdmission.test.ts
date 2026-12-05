@@ -34,16 +34,19 @@ describe("messaging service shutdown admission", () => {
     const admissionEntered = gate();
     const btwAdmission = gate();
     const btwAdmissionEntered = gate();
+    const cancelledAdmission = gate();
+    const cancelledAdmissionEntered = gate();
     const calls: string[] = [];
     let engine: any;
     let activeRequest: Promise<unknown> | undefined;
     let lateRequest: Promise<unknown> | undefined;
     let btwRequest: Promise<unknown> | undefined;
+    let cancelledRequest: Promise<unknown> | undefined;
     let shutdown: Promise<unknown> | undefined;
     const exec = {
       runProviderInvocation: vi.fn(async (_bot: string, _invocation: unknown, _cwd: string, _options: unknown, request: any) => {
         const prompt = String(request.prompt);
-        const marker = ["shutdown-A", "shutdown-B", "shutdown-C", "late-D", "late-BTW"].find((value) => prompt.includes(value));
+        const marker = ["shutdown-A", "shutdown-B", "shutdown-C", "late-D", "late-BTW", "cancelled-E"].find((value) => prompt.includes(value));
         if (marker) calls.push(marker);
         if (marker === "shutdown-A") await active.promise;
         return { text: `answer ${marker}`, sessionId: `session-${marker}` };
@@ -69,6 +72,7 @@ describe("messaging service shutdown admission", () => {
     try {
       engine = await makeEngine(async (prompt) => {
         if (prompt === "late-D") { admissionEntered.release(); await otherAdmission.promise; }
+        if (prompt === "cancelled-E") { cancelledAdmissionEntered.release(); await cancelledAdmission.promise; }
       });
       const a = activeRequest = engine.handleInteractiveTurn(turn("1", "a", "shutdown-A"));
       await vi.waitFor(() => expect(calls).toContain("shutdown-A"));
@@ -76,6 +80,9 @@ describe("messaging service shutdown admission", () => {
       await engine.handleInteractiveTurn(turn("1", "c", "shutdown-C"));
       const late = lateRequest = engine.handleInteractiveTurn(turn("2", "d", "late-D"));
       await admissionEntered.promise;
+      cancelledRequest = engine.handleInteractiveTurn(turn("3", "e", "cancelled-E"));
+      await cancelledAdmissionEntered.promise;
+      await engine.handleInteractiveTurn(turn("3", "f", "/stop"));
       const runBtw = (engine as any)._executeBtwClaimed.bind(engine);
       vi.spyOn(engine as any, "_executeBtwClaimed").mockImplementation(async (...args: any[]) => {
         btwAdmissionEntered.release();
@@ -89,12 +96,15 @@ describe("messaging service shutdown admission", () => {
       supervisor.requestServiceShutdown();
       const stopping = shutdown = supervisor.shutdownCliProcessesAndWait();
       otherAdmission.release();
+      cancelledAdmission.release();
       btwAdmission.release();
       await late;
+      await cancelledRequest;
       await btwRequest;
       expect(calls).toEqual(["shutdown-A"]);
       await vi.waitFor(() => expect(db.pendingMsgCount("telegram:interactive", "1")).toBe(3));
       await vi.waitFor(() => expect(db.pendingMsgCount("telegram:interactive", "2")).toBe(1));
+      expect(db.pendingMsgCount("telegram:interactive", "3")).toBe(0);
       active.release();
       await Promise.all([a, late, stopping]);
 
@@ -118,7 +128,7 @@ describe("messaging service shutdown admission", () => {
         sendChatAction: vi.fn().mockResolvedValue({ ok: true }), editMessageText: vi.fn().mockResolvedValue({ ok: true }) } as any,
       { runProviderInvocation: vi.fn(async (_bot: string, _invocation: unknown, _cwd: string, _options: unknown, request: any) => {
         const prompt = String(request.prompt);
-        const marker = ["shutdown-B", "shutdown-C", "late-D", "late-BTW"].find((value) => prompt.includes(value));
+        const marker = ["shutdown-B", "shutdown-C", "late-D", "late-BTW", "cancelled-E"].find((value) => prompt.includes(value));
         if (marker) calls.push(marker);
         return { text: `answer ${marker}`, sessionId: `restart-${marker}` };
       }) } as any);
@@ -127,13 +137,15 @@ describe("messaging service shutdown admission", () => {
       expect(calls.slice(1).sort()).toEqual(["late-D", "late-BTW", "shutdown-B", "shutdown-C"].sort());
       expect(db.pendingMsgCount("telegram:interactive", "1")).toBe(0);
       expect(db.pendingMsgCount("telegram:interactive", "2")).toBe(0);
+      expect(db.pendingMsgCount("telegram:interactive", "3")).toBe(0);
       expect(db.raw.prepare("SELECT status, COUNT(*) AS n FROM bridge_runs GROUP BY status ORDER BY status").all())
         .toEqual([{ status: "done", n: 4 }]);
     } finally {
       active.release();
       otherAdmission.release();
       btwAdmission.release();
-      await Promise.allSettled([activeRequest, lateRequest, btwRequest, shutdown].filter((promise): promise is Promise<unknown> => Boolean(promise)));
+      cancelledAdmission.release();
+      await Promise.allSettled([activeRequest, lateRequest, btwRequest, cancelledRequest, shutdown].filter((promise): promise is Promise<unknown> => Boolean(promise)));
       try { db.close(); } finally { rmSync(root, { recursive: true, force: true }); }
     }
   }, 20_000);
