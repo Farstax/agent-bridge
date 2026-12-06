@@ -107,7 +107,7 @@ describe("EventStore", () => {
     expect(db.getRun("r-stop")).toMatchObject({ status: "cancelled" });
     expect(db.getEventsForRun("r-stop").some((event) => event.type === "run.completed")).toBe(false);
     expect(listRunContinuations(db, surfaceIdentity)[0]).toMatchObject({ state: "cancelled" });
-    await db.containLaneRun(lane, "r-stop");
+    await db.settleLaneRun(lane, "r-stop");
     const capacity = new EventStore(db, identity);
     capacity.admitRun("r-capacity", identity.chatKey, "codex", { handle: lane, ids: [] });
     requestRunContinuation(db, { originRunId: "r-capacity", surfaceIdentity, chatKey: identity.chatKey,

@@ -53,7 +53,6 @@ it.each(["missing", "reused"] as const)("does not signal a child when its instan
     else {
       denied = false; observation.mode = "normal";
       await termination;
-      await close;
     }
   } finally {
     denied = false; observation.mode = "normal"; group.mockRestore(); childSignal.mockRestore();
@@ -81,7 +80,7 @@ it("never targets a recycled PID when termination starts after the child exited"
 
 it("does not signal a replacement PID observed after the supervised child started", async () => {
   let pid = 0; let groupCalls = 0; let denied = true;
-  const execution = runCliAsync(process.execPath, ["-e", "setInterval(()=>{},1000)"], process.cwd(), {
+  const execution = runCliAsync(process.execPath, ["-e", "setTimeout(()=>process.exit(0),1000)"], process.cwd(), {
     chatId: "reused-after-spawn", killGraceMs: 50,
     eventContext: { runId: "reused-after-spawn-run", bot: "codex", chatId: "reused-after-spawn" },
     onEvent: (event) => { if (event.type === "run.started") pid = event.process?.pid ?? 0; },

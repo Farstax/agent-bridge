@@ -156,19 +156,33 @@ export function killChildTree(child: ChildProcess, graceMs: number = defaultKill
   const termination: ChildTermination = { promise: Promise.resolve(), escalateAt: Date.now() + graceMs };
   termination.promise = new Promise((resolve) => {
     let finished = false;
-    const finish = () => { void afterExit().then(resolve); };
+    const finish = (waitForClose = true) => {
+      if (!waitForClose) {
+        for (const stream of child.stdio) stream?.destroy();
+        resolve();
+        return;
+      }
+      void afterExit().then(resolve);
+    };
     const poll = () => {
       if (finished) return;
       const now = Date.now();
       const observedTicks = readProcessStartTicks(pid);
-      const live = child.exitCode === null && child.signalCode === null
-        && (!startTicks || !observedTicks || observedTicks === startTicks);
+      const leaderSettled = child.exitCode !== null || child.signalCode !== null;
+      const ownershipLost = Boolean(startTicks && observedTicks && observedTicks !== startTicks);
+      const ownershipUnobservable = Boolean(startTicks && !observedTicks);
+      if (leaderSettled || ownershipLost || ownershipUnobservable) {
+        finished = true;
+        finish(false);
+        return;
+      }
+      const live = child.exitCode === null && child.signalCode === null;
       if (live) {
         if (now >= termination.escalateAt) signal("SIGKILL");
         else if (!termSent) termSent = signal("SIGTERM");
       } else {
         finished = true;
-        finish();
+        finish(false);
         return;
       }
       setTimeout(poll, SIGNAL_RETRY_INTERVAL_MS);
