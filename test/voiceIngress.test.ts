@@ -13,7 +13,6 @@ import { ExecutionLaneCoordinator } from "../src/executionLaneCoordinator.js";
 import {
   DEFAULT_MAX_AUDIO_BYTES,
   DEFAULT_MAX_AUDIO_DURATION_SECONDS,
-  PINNED_FFMPEG_PACKAGE_VERSION,
   WHISPER_CPP_MODEL_NAME,
   WHISPER_CPP_MODEL_SHA256,
   WHISPER_CPP_RELEASE,
@@ -218,7 +217,7 @@ describe("voice ingress", () => {
         whisperExecutableSha256: "00",
         model: WHISPER_CPP_MODEL_NAME,
         modelSha256: WHISPER_CPP_MODEL_SHA256,
-        ffmpegPackageVersion: PINNED_FFMPEG_PACKAGE_VERSION,
+        ffmpegPackageVersion: "7:6.1.1-3ubuntu5",
       })}\n`);
       const ffmpegReal = join(bin, "ffmpeg-real");
       const ffmpeg = join(bin, "ffmpeg");
@@ -242,6 +241,58 @@ describe("voice ingress", () => {
         maxDurationSeconds: 30,
         maxTempBytes: 1024,
       })).rejects.toThrow(/ownership or mode is unsafe|checksum mismatch/);
+    });
+  });
+
+  it("accepts non-empty OS ffmpeg package versions across Ubuntu releases and rejects empty values", async () => {
+    await withTempRoot(async (root) => {
+      const component = join(root, "component");
+      const bin = join(root, "bin");
+      await mkdir(component);
+      await mkdir(bin);
+      await writeFile(join(component, "whisper-cli"), "whisper");
+      await writeFile(join(root, "model.bin"), "model");
+      await writeFile(join(bin, "ffmpeg"), "ffmpeg");
+      await writeFile(join(bin, "ffprobe"), "ffprobe");
+      await writeFile(join(bin, "nice"), "nice");
+      const manifestPath = join(component, "manifest.json");
+      const baseManifest = {
+        schemaVersion: 1,
+        whisperRelease: WHISPER_CPP_RELEASE,
+        whisperSourceCommit: WHISPER_CPP_SOURCE_COMMIT,
+        whisperArchiveSha256: WHISPER_CPP_UBUNTU_X64_ARCHIVE_SHA256,
+        whisperExecutable: "whisper-cli",
+        whisperExecutableSha256: "00",
+        model: WHISPER_CPP_MODEL_NAME,
+        modelSha256: WHISPER_CPP_MODEL_SHA256,
+      };
+      await writeFile(manifestPath, `${JSON.stringify({ ...baseManifest, ffmpegPackageVersion: "7:8.0.1-3ubuntu2" })}\n`);
+      const transcriber = createWhisperCppTranscriber({
+        componentRoot: component,
+        manifestPath,
+        modelPath: join(root, "model.bin"),
+        ffmpegPath: join(bin, "ffmpeg"),
+        ffprobePath: join(bin, "ffprobe"),
+        nicePath: join(bin, "nice"),
+      });
+      await expect(transcriber.transcribe({
+        filePath: join(root, "note.ogg"),
+        operationDir: root,
+        workspaceDir: root,
+        signal: new AbortController().signal,
+        maxDurationSeconds: 30,
+        maxTempBytes: 1024,
+      })).rejects.toThrow(/checksum mismatch/);
+
+      await writeFile(manifestPath, `${JSON.stringify({ ...baseManifest, ffmpegPackageVersion: "   " })}\n`);
+      await expect(transcriber.transcribe({
+        filePath: join(root, "note.ogg"),
+        operationDir: root,
+        workspaceDir: root,
+        signal: new AbortController().signal,
+        maxDurationSeconds: 30,
+        maxTempBytes: 1024,
+      })).rejects.toThrow(/pinned component contract/);
     });
   });
 
