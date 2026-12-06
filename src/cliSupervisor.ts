@@ -70,7 +70,7 @@ const SERVICE_MARKER_ENV = "AGENT_BRIDGE_SERVICE_ID";
 export type ExecutionProcessState = "live" | "absent" | "ambiguous";
 
 export { readProcessStartTicks } from "./runOwnedProcesses.js";
-import { ACQUISITION_MARKER_ENV, RUN_MARKER_ENV, defaultKillGraceMs, getRunOwnedProcessState, readProcessStartTicks } from "./runOwnedProcesses.js";
+import { ACQUISITION_MARKER_ENV, RUN_MARKER_ENV, defaultKillGraceMs, getRunOwnedProcessState, killRunOwnedDescendants, readProcessStartTicks } from "./runOwnedProcesses.js";
 
 // A standalone invocation can use a temporary Run marker only when doing so
 // will not replace ownership inherited from its caller.
@@ -301,6 +301,12 @@ export async function abortCliProcessAndWait(chatId: number | string, graceMs?: 
 
   if (closedPromises.length > 0) {
     await Promise.all(closedPromises);
+  }
+  // Normal provider settlement never scans or kills detached tools. Explicit
+  // cancellation gets one bounded cleanup attempt against exact Run markers.
+  if (active.runId && active.abortRequested === "cancel") {
+    const state = await killRunOwnedDescendants(active.runId, graceMs ?? defaultKillGraceMs());
+    if (state !== "absent") throw new Error(`Run cancellation cleanup is ${state}; detached work may remain`);
   }
   return true;
 }

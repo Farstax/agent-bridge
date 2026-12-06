@@ -224,7 +224,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(h.db.pendingMsgCount(surface, chatKey)).toBe(0);
     expect(h.db.getRun("dead-run").status).toBe("failed");
     if (surface === OUTWARD_ACP_SURFACE) {
-      expect(JSON.parse(h.db.getSetting("outward-queue-receipt:acp-request:s1:steered")!)).toMatchObject({ status: "uncertain" });
+      expect(JSON.parse(h.db.getSetting("outward-queue-receipt:acp-request:s1:steered")!)).toMatchObject({ status: "uncertain", prompt: "submitted once" });
     } else expect(h.notices.filter((text) => text.includes("could not confirm"))).toHaveLength(1);
   });
 

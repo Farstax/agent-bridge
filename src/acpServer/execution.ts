@@ -1887,7 +1887,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (verdict === "not_injected" || db.getSetting(queueReceiptKey(key))) return;
         if (verdict !== "injected" || !owned || stopRequested()) {
           this.writeQueueReceipt(key, { status: "uncertain", runId: record.lane.runId,
-            reason: verdict === "injected" ? "steering_claim_lost" : "steering_unconfirmed" });
+            reason: verdict === "injected" ? "steering_claim_lost" : "steering_unconfirmed", prompt: row.prompt });
           return;
         }
         db.recordInjectedTurns(record.lane, [row], record.provider, { surfaceIdentity: OUTWARD_ACP_SURFACE });

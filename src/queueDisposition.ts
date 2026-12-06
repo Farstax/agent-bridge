@@ -16,12 +16,14 @@ export interface QueueDisposition {
   status: "done" | "failed" | "cancelled" | "expired" | "uncertain";
   runId?: string;
   reason?: string;
+  /** Retained with an uncertain acknowledgement; never implies it was injected. */
+  prompt?: string;
 }
 
 /** Runs inside the settlement transaction; a throw rolls the disposition back. */
 export type QueueProjection = (correlationKey: string, disposition: QueueDisposition) => void;
 
-interface QueueRow { id: number; chatKey: string; scheduledOccurrenceKey: string | null }
+interface QueueRow { id: number; chatKey: string; scheduledOccurrenceKey: string | null; prompt?: string }
 
 /** Settle the durable origin (receipt, routine occurrence or wake) behind one queue key. */
 export function settleQueueCorrelation(
@@ -33,7 +35,8 @@ export function settleQueueCorrelation(
     if (!Number.isSafeInteger(receiptId)) return disposition;
     if (runId) db.linkEventReceiptRun(receiptId, runId);
     db.finishEventReceipt(receiptId, {
-      status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
+      status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : status === "uncertain" ? "ambiguous" : "failed",
+      ...(status === "uncertain" ? { preservePayload: true } : {}),
       ...(runId ? { result_reference: runId } : { error_class: reason ?? status }),
     });
   } else if (correlationKey.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
@@ -101,7 +104,7 @@ export function retireAdmittedMessages<T extends QueueRow>(
       const key = row.scheduledOccurrenceKey;
       const token = key?.startsWith(RUN_CONTINUATION_PREFIX) ? queuedWake(db, lane.surface, row)?.claimToken : undefined;
       let result: QueueDisposition = steeredRunId
-        ? { status: "uncertain", reason: "steering_interrupted", runId: steeredRunId }
+        ? { status: "uncertain", reason: "steering_interrupted", runId: steeredRunId, prompt: row.prompt }
         : run ? { status: run.status, runId: admittedRunId!, ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}) }
         : { status: "failed", reason: db.getRun(admittedRunId!) ? "run_authority_lost" : "interrupted" };
       if (!db.completePendingMsg(lane, row.id)) return null;
@@ -174,10 +177,10 @@ export async function steerClaimedMessages(db: BridgeDb, input: {
     input.project(verdict, stillOwned);
     if (verdict === "not_injected") db.clearPendingSteered(lane, ids);
     else if (stillOwned) {
-      for (const { id, scheduledOccurrenceKey: key } of rows) {
+      for (const { id, prompt, scheduledOccurrenceKey: key } of rows) {
         if (key) settleQueueCorrelation(db, key, verdict === "injected"
           ? { status: "done", runId: db.getPendingAdmission(lane, id)!.steeredRunId! }
-          : { status: "uncertain", reason: "steering_unconfirmed" });
+          : { status: "uncertain", reason: "steering_unconfirmed", prompt });
       }
       db.retireSteeredMsgs(lane, ids);
     }

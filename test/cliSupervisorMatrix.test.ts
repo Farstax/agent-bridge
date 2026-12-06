@@ -683,12 +683,12 @@ describe("12. abort and shutdown supervise the provider process group", () => {
   // Agy's shell tool runs in its own session, so the provider's process group
   // never contains it. Stop must still end every process that carries the Run's
   // ownership marker, and nothing else.
-  function detachedToolScript(toolPidFile: string, readyFile: string): string {
+  function detachedToolScript(toolPidFile: string, readyFile: string, inheritOwnership = false): string {
     return [
       "const { spawn } = require('node:child_process');",
       "const fs = require('node:fs');",
       "process.on('SIGTERM', () => {});",
-      "const t = spawn(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { detached: true, stdio: 'ignore', env: {} });",
+      `const t = spawn(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { detached: true, stdio: 'ignore'${inheritOwnership ? "" : ", env: {}"} });`,
       "t.unref();",
       `fs.writeFileSync(${JSON.stringify(toolPidFile)}, String(t.pid));`,
       `fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');`,
@@ -722,6 +722,28 @@ describe("12. abort and shutdown supervise the provider process group", () => {
     expect(toolAlive, "detached tools may outlive a completed Run").toBe(true);
     expect(bystanderAlive, "a process without the Run marker must not be touched").toBe(true);
     expect(getExecutionProcessState(runId)).toBe("absent");
+    await p.catch(() => "rejected");
+  }, 8_000);
+
+  it("Stop makes one bounded cleanup attempt for a positively identified detached tool", async () => {
+    const toolPidFile = join(cliTestCwd, "owned-detached-tool.pid");
+    const ready = join(cliTestCwd, "owned-detached-leader-ready");
+    const runId = `owned-detached-tool-${Date.now()}-${Math.random()}`;
+    const p = runCliAsync(process.execPath, ["-e", detachedToolScript(toolPidFile, ready, true)], cliTestCwd, {
+      chatId: "owned-detached-tool", killGraceMs: 100,
+      eventContext: { runId, bot: "codex", chatId: "chat-1" },
+    });
+    await waitForFile(ready);
+    await waitForFile(toolPidFile);
+    const toolPid = parseInt(readFileSync(toolPidFile, "utf8").trim(), 10);
+    expect(isAlive(toolPid)).toBe(true);
+
+    await expect(abortCliProcessAndWait("owned-detached-tool", 100)).resolves.toBe(true);
+    const alive = isAlive(toolPid) && (() => {
+      try { return !readFileSync(`/proc/${toolPid}/stat`, "utf8").split(") ")[1]?.startsWith("Z"); } catch { return false; }
+    })();
+    if (alive) { try { process.kill(toolPid, "SIGKILL"); } catch { /* cleanup */ } }
+    expect(alive, "the identified detached tool should be gone after bounded Stop cleanup").toBe(false);
     await p.catch(() => "rejected");
   }, 8_000);
 
