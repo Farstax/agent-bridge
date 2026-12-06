@@ -10,14 +10,14 @@ Use red-green-refactor for behavior changes.
 ## Loop
 
 1. **Red** — write or update the narrowest deterministic test that proves the desired behavior or reproduces the defect, and observe it fail for the expected reason.
-2. **Green** — make the smallest correct production change and rerun that focused test plus directly affected boundary tests.
-3. **Refactor** — improve structure only when useful, keeping the same behavior green.
+2. **Green** — make the resulting system as simple as possible while implementing the agreed behaviour. Prefer removing the underlying cause, reusing an existing owner or simplifying the affected implementation over adding defensive logic. Rerun the focused test and directly affected boundary tests.
+3. **Refactor** — remove unnecessary complexity introduced or exposed by the change within its scope, keeping the agreed behaviour green.
 
 The safety invariant is observed RED before the implementation and GREEN afterwards. Separate pushed RED/GREEN commits are optional; do not create Git/CI choreography solely to demonstrate the process.
 
 ## Bugs: fix the invariant, not just the occurrence
 
-For a defect:
+For a defect, fix the violated invariant without generalising the requirement beyond its actual scope. Tests prove agreed behaviour, not new requirements:
 
 - name the violated invariant;
 - search sibling callers, providers, modes, transports, install paths, and equivalent implementations for the same defect class;

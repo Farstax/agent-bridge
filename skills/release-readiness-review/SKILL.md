@@ -5,7 +5,7 @@ description: Use for `review it` and before merge/release/deploy to adversariall
 
 # Release Readiness Review
 
-This skill owns the `review it` command. The reviewer's job is to try to disprove readiness, not confirm the implementer's narrative.
+This skill owns the `review it` command. The reviewer's job is to establish whether the agreed outcome has been delivered correctly, safely and with a system that is as simple as possible. Independently challenge both defects and unnecessary complexity rather than confirming the implementer's narrative.
 
 ## Independence by review phase
 
@@ -29,7 +29,8 @@ Inspect only areas relevant to the change, but trace the real journey far enough
 - persistence, process identity, PATH/env/executable/service, installation, restart, and reconciliation where affected;
 - security/identity/credential/permission path:
   `actor -> authentication -> selection -> durable state -> credential -> target -> operation`;
-- incorrect product assumptions, unintended scope expansion, weakened compatibility, or hidden coupling.
+- incorrect product assumptions, unintended scope expansion, weakened compatibility, or hidden coupling;
+- unnecessary machinery, duplicated ownership, excessive defensive behaviour, reduced availability and restrictions on legitimate functionality.
 
 For persistent state, startup, provisioning, deployment, or reconciliation changes, explicitly select and qualify the relevant supported transitions:
 
@@ -52,7 +53,7 @@ When a change reduces instructions, context, skills, or verification, prove the 
 
 ## Findings
 
-Return either a head-pinned **source-review PASS** (explicitly identify any pending mandatory evidence) or deterministic findings. Each finding should contain only what makes it actionable:
+Return either a head-pinned **source-review PASS** (explicitly identify any pending mandatory evidence) or actionable findings grounded in a violated requirement, unnecessary complexity with a concrete cost, or a credible material consequence. Do not block delivery on speculative risks or demand disproportionate mitigation of ordinary operational failures. Preserve explicit security, authority and data-integrity invariants. Where unnecessary machinery causes a defect, prefer its removal over additional defensive mechanisms. Each finding should contain only what makes it actionable:
 
 - severity;
 - violated invariant;

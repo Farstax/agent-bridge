@@ -1,5 +1,13 @@
 # Agent Bridge — Repository Instructions
 
+## Engineering philosophy
+
+Make the system **as simple as possible** while delivering the agreed outcome. Simplicity is a guiding principle throughout requirements, design, implementation and review.
+
+Prefer removal, reuse, consolidation, native capabilities and established approaches over adding machinery. Optimise for the simplicity of the resulting system, not the size of the change.
+
+Do not introduce complexity for speculative requirements or disproportionate operational risks. Preserve explicit security, authority and data-integrity invariants. Balance ordinary operational risks against availability, usability, reliability and maintainability.
+
 ## Architecture: native CLI first
 
 Agent Bridge coordinates capable native agent CLIs; it is not a competing agent runtime.
@@ -9,7 +17,7 @@ Agent Bridge coordinates capable native agent CLIs; it is not a competing agent 
 - Before adding Bridge-side orchestration, scheduling, agent hierarchies, tool frameworks, wrappers, daemons, or execution logic, ask whether a native CLI or existing Bridge capability already owns it.
 - Add code for concrete durable-state, authorization, isolation, concurrency, lifecycle, external-protocol, or deterministic-safety boundaries. Otherwise prefer instructions/Skills or deletion.
 - Keep Telegram, Discord, HTTP, CLI, and UI transports thin. Remove obsolete code/config/services/tests/docs when a simpler owner replaces them.
-- Add an abstraction only for a concrete boundary or a second real use case.
+- Introduce an abstraction only when the existing implementation cannot satisfy a concrete requirement as simply.
 - Provider-native fan-out is the active agent's decision inside its Run. Use it for genuinely independent scopes, not duplicate inspection. Deterministically reduce/deduplicate structured outputs before asking another model to synthesize them when practical.
 
 ## Technical invariants
@@ -62,7 +70,7 @@ For a non-trivial change, establish before implementation:
 - observable outcome and important non-goals;
 - actor/resource/authority when relevant;
 - only the affected state/runtime/delivery/external/authority surfaces;
-- a lightweight premortem: **if this ships and causes a defect, what are the most plausible reasons?** Retain only risks that change scope, acceptance, affected surfaces, or evidence;
+- the simplest sufficient design and proportionate treatment of plausible material failures, following `requirements-to-acceptance`;
 - observable acceptance criteria and the evidence that proves them.
 
 Issues should be complete enough to implement without the originating conversation but no larger than the decision. Lead with outcome and current owner. Do not preserve abandoned designs or prescribe unverified low-level structure. Split work when pieces are independently valuable or have a real dependency, not to satisfy arbitrary size limits.
@@ -72,7 +80,7 @@ Issues should be complete enough to implement without the originating conversati
 All behavior changes use observed red-green-refactor:
 
 1. narrow deterministic RED that fails for the expected reason;
-2. smallest correct GREEN plus directly affected tests;
+2. GREEN with the simplest sufficient resulting implementation plus directly affected tests;
 3. refactor only when useful while green.
 
 Separate pushed RED/GREEN commits are optional. Do not create Git/CI choreography merely to prove TDD. Focused local validation owns iteration; exact-head GitHub CI owns the final full regression gate.
