@@ -204,8 +204,10 @@ describe("Issue #229: silent queue/augment admission", () => {
     // safe non-injection fallback.
     expect(mockRunCli).toHaveBeenCalledTimes(2);
     expect(prompts.filter((prompt) => prompt === "first ask")).toHaveLength(1);
-    expect(prompts.at(-1)).toBe("second ask");
-    expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "first final")).toBe(true);
+    expect(prompts.at(-1)).toContain("first ask");
+    expect(prompts.at(-1)).toContain("second ask");
+    expect(prompts.at(-1)).toContain("inspect");
+    expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "first final")).toBe(false);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "merged answer")).toBe(true);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
     expect(anyStatusNoise(c)).toBe(false);

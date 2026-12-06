@@ -308,8 +308,6 @@ describe("cross-engine queue recovery", () => {
 
       const live = dispatchInteractiveWithFallback(update(3, "augment this work"), "100", deps);
       const executionLane = JSON.stringify([SURFACE, "100"]);
-      await live;
-      expect(isAbortRequested(executionLane)).toBe(false);
       finishFirst(claudeResult("completed recovered result", "session-first"));
 
       await Promise.all([recovery, live]);
@@ -322,8 +320,9 @@ describe("cross-engine queue recovery", () => {
       expect(providerPrompts).toHaveLength(2);
       expect(providerPrompts[0]).toContain("recovered work");
       expect(providerPrompts[1]).toContain("augment this work");
-      expect(providerPrompts[1]).not.toContain("recovered work\n\naugment this work");
-      expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY started_at").all()).toEqual([{ status: "done" }, { status: "done" }]);
+      expect(providerPrompts[1]).toContain("recovered work");
+      expect(providerPrompts[1]).toContain("inspect");
+      expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY started_at").all()).toEqual([{ status: "cancelled" }, { status: "done" }]);
       expect(db.pendingMsgCount(SURFACE, "100")).toBe(0);
     } finally {
       db.close();
