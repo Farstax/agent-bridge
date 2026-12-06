@@ -325,8 +325,18 @@ def prepare_release_host_components(release_root: Path, release: Path, expected_
         except subprocess.TimeoutExpired as error:
             fail(f"host component {component['id']} preparation timed out after {error.timeout}s")
         except subprocess.CalledProcessError as error:
-            fail(f"host component {component['id']} preparation failed: {(error.stderr or '').strip()}")
-        _parse_component_status(completed.stdout, component["id"])
+            # A rollback release can have an obsolete prepare phase even when
+            # its installed component is healthy. Trust only its own verifier.
+            verify_env = component_env.copy()
+            verify_env["AGENT_BRIDGE_HOST_COMPONENT_PHASE"] = "verify"
+            try:
+                verified = subprocess.run(command, check=True,
+                    capture_output=True, text=True, timeout=900, env=verify_env)
+                _parse_component_health(verified.stdout, component["id"])
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError, RuntimeError):
+                fail(f"host component {component['id']} preparation failed: {(error.stderr or '').strip()}")
+        else:
+            _parse_component_status(completed.stdout, component["id"])
         results.append(component["id"])
     temporary = receipt.with_suffix(".tmp")
     temporary.write_text(json.dumps({"schema_version": 1, "commit": expected_commit, "components": results}, sort_keys=True) + "\n", encoding="utf-8")
