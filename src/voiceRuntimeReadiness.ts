@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, lstatSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
-  PINNED_FFMPEG_PACKAGE_VERSION,
   WHISPER_CPP_MODEL_NAME,
   WHISPER_CPP_MODEL_SHA256,
   WHISPER_CPP_RELEASE,
@@ -67,7 +66,8 @@ export function inspectVoiceRuntimeReadiness(env: Env = process.env): VoiceRunti
       || manifest.whisperArchiveSha256 !== WHISPER_CPP_UBUNTU_X64_ARCHIVE_SHA256
       || manifest.model !== WHISPER_CPP_MODEL_NAME
       || manifest.modelSha256 !== WHISPER_CPP_MODEL_SHA256
-      || manifest.ffmpegPackageVersion !== PINNED_FFMPEG_PACKAGE_VERSION
+      || typeof manifest.ffmpegPackageVersion !== "string"
+      || manifest.ffmpegPackageVersion.trim().length === 0
       || typeof manifest.whisperExecutable !== "string"
       || typeof manifest.whisperExecutableSha256 !== "string"
     ) throw new Error("component manifest identity mismatch");

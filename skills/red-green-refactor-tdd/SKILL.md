@@ -1,40 +1,26 @@
 ---
 name: red-green-refactor-tdd
-description: Use for software changes where behavior should be reproduced first, fixed with the smallest implementation, and protected by durable regression evidence.
+description: Use for software changes where behavior should be reproduced first, fixed with the simplest resulting implementation, and protected by durable regression evidence.
 ---
 
 # Red Green Refactor TDD
 
-Use red-green-refactor for behavior changes.
+Use observed red-green-refactor for behavior changes.
 
 ## Loop
 
-1. **Red** — write or update the narrowest deterministic test that proves the desired behavior or reproduces the defect, and observe it fail for the expected reason.
-2. **Green** — make the smallest correct production change and rerun that focused test plus directly affected boundary tests.
-3. **Refactor** — improve structure only when useful, keeping the same behavior green.
+1. **Red:** Write or update the narrowest deterministic test that reproduces the defect or proves the required behavior, and observe it fail for the expected reason.
+2. **Green:** Implement the agreed behavior with the smallest, simplest resulting code. Prefer removing the cause or reusing an existing owner over adding flags, wrappers, or defensive guards. Larger diffs are justified only when net system complexity decreases. Rerun the focused test and directly affected boundary tests.
+3. **Refactor:** Remove unnecessary complexity introduced or exposed inside the current scope while staying green.
 
-The safety invariant is observed RED before the implementation and GREEN afterwards. Separate pushed RED/GREEN commits are optional; do not create Git/CI choreography solely to demonstrate the process.
+Separate pushed RED/GREEN commits are optional. Do not create Git or CI choreography merely to show the process.
 
-## Bugs: fix the invariant, not just the occurrence
+## Bugs and sibling paths
 
-For a defect:
-
-- name the violated invariant;
-- search sibling callers, providers, modes, transports, install paths, and equivalent implementations for the same defect class;
-- repair in-scope occurrences or make the shared owner enforce the invariant;
-- keep one durable canonical regression at the narrowest boundary that would catch recurrence.
-
-## Match evidence to the real boundary
-
-Prefer production-shaped behavior over convenient test behavior. Use broader evidence only when the contract crosses that boundary:
-
-- external API/CLI/browser -> exercise or qualify the real request/protocol shape when mocks cannot prove it;
-- timeout/network/concurrency -> inject hostile failure, non-settling operations, cancellation, retry, or race behavior as relevant;
-- persistence/install/systemd/PATH/env -> exercise the effective state/runtime boundary, not only generated text;
-- credentials/permissions -> prove the final effective authority, not only an earlier local check.
-
-Do not copy production decision logic into the test oracle or assert incidental source shape when observable behavior can be exercised directly.
+- Name the violated invariant and fix the shared owner when one exists.
+- Check directly related callers for the same bug. If sibling fixes pull in separate modules or significantly widen the PR, log a follow-up issue instead of expanding scope unless it is an active security or data-corruption defect.
+- Keep one durable regression test at the narrowest consequential boundary. Do not copy production logic into test oracles or assert source shape when observable behavior can be tested.
 
 ## Verification
 
-Use the narrowest available executable validation during iteration: focused local tests when available, or the repository's supported focused hosted execution when local execution is unavailable (for example, connector-only agents). For hosted RED/GREEN, record the exact tested commit, selected tests, run identity and observed failure/pass; verify the failure is the intended assertion, not an infrastructure error. Widen only when the changed surface warrants it. Focused evidence never replaces required exact-head CI, which owns the full regression gate; do not routinely duplicate that suite locally or on intermediate candidate states.
+Use focused local tests during iteration, or the repository's supported focused hosted run when local execution is unavailable (recording commit SHA, selected files, run ID, and observed failure/pass). Exact-head CI owns the full regression gate; do not routinely run the full suite on every intermediate edit.

@@ -1,245 +1,61 @@
-# Agent Bridge — Repository Instructions
+# Agent Bridge: Repository Instructions
+
+## Engineering philosophy
+
+Make the system **as simple as possible** while delivering the agreed outcome. Prefer removal, reuse, consolidation, native CLI capabilities, and existing owners over adding code.
+
+Preserve explicit security, authority, and data-integrity invariants. Accept ordinary operational risks unless the requirement explicitly asks to prevent them. Larger diffs are justified only when net system complexity decreases.
 
 ## Architecture: native CLI first
 
-Agent Bridge coordinates capable native agent CLIs; it is not a competing agent runtime.
+Agent Bridge coordinates native agent CLIs; it is not a competing agent runtime.
 
-- Prefer provider-native reasoning, tools, skills, subagents, and provider-specific execution.
-- Bridge owns cross-provider or durable concerns the CLIs cannot: Run identity/ownership, routing/failover, restart reconciliation, cancellation/fencing, delivery, idempotency, and hard mechanical safety boundaries.
-- Before adding Bridge-side orchestration, scheduling, agent hierarchies, tool frameworks, wrappers, daemons, or execution logic, ask whether a native CLI or existing Bridge capability already owns it.
-- Add code for concrete durable-state, authorization, isolation, concurrency, lifecycle, external-protocol, or deterministic-safety boundaries. Otherwise prefer instructions/Skills or deletion.
-- Keep Telegram, Discord, HTTP, CLI, and UI transports thin. Remove obsolete code/config/services/tests/docs when a simpler owner replaces them.
-- Add an abstraction only for a concrete boundary or a second real use case.
-- Provider-native fan-out is the active agent's decision inside its Run. Use it for genuinely independent scopes, not duplicate inspection. Deterministically reduce/deduplicate structured outputs before asking another model to synthesize them when practical.
+- Prefer provider-native reasoning, tools, skills, subagents, and execution.
+- Bridge owns cross-provider durable concerns the CLIs cannot: Run identity and ownership, routing and failover, restart reconciliation, cancellation and fencing, delivery, idempotency, and mechanical safety boundaries.
+- Add code only for those concrete boundaries. Otherwise prefer instructions, Skills, or deletion.
+- Keep Telegram, Discord, HTTP, CLI, and UI transports thin. Delete obsolete code, config, tests, and docs when a simpler owner replaces them.
+- Introduce an abstraction only when the existing owner cannot satisfy a concrete requirement as simply.
 
 ## Technical invariants
 
-The outward continuation worker discovers queued Workstreams each tick; Core lane ownership deduplicates drains. Shutdown stops discovery, cancels active Runs and waits for outstanding drains before closing the database. A terminal settlement write failure keeps the admitted Run fenced and retries while the database is open. Provider launch does not require `prlimit`. The supervisor owns the direct provider process and its process group; detached tools may outlive a completed Run.
-
 ### Repository-grounded implementation explanations
 
-For questions about how this repository works or other implementation-specific behavior, inspect the relevant implementation source with the active provider's native repository/search/file tools before describing it. Prefer verified implementation over plausible inference. Treat native source inspection as the normal first step; use retained conversation context only to locate likely areas, not as evidence for current implementation. If the relevant source cannot be inspected, state that limitation instead of presenting an inferred implementation as verified.
-
-### Shared execution ownership
-
-Communication adapters translate and deliver; Bridge Core owns shared queue admission, ordered draining, provider routing, lane ownership and configured host capacity across Telegram, Discord, Slack and outward ACP. Accepted input is linked to its admitted Run before dispatch; steered input is marked before submission, so uncertain instructions are settled from durable evidence and never blindly replayed. Stop and Interrupt cancel the supervised provider through its process group and keep the exact lane fenced until that provider settles. Detached tools do not retain the lane or host slot and may survive the Run. Abandoned-lane recovery requires an expired lease and the exact acquiring process to be dead, then settles the Run, claims and lock transactionally. `src/queueDisposition.ts` owns durable queue disposition; adapters only project receipts/history. Provider fallback is finite and inspection-first after possibly submitted work. Missing objective outcome reporting is a bounded reporting-only reconciliation: it preserves useful work and reports unconfirmed completion when reconciliation fails.
-
-### Provider-owned completion
-
-Ordinary Claude and Agy Runs delegate provider-owned background/task completion to the provider CLI. Bridge owns the Run, lane, cancellation/process fence, fallback, delivery, and restart reconciliation; it must not persist or infer a second provider-task lifecycle. Codex remains unchanged until it exposes an equivalent native completion boundary. While a provider invocation is alive, messaging surfaces keep typing refreshed until it settles or is fenced.
-
-### Provider qualification and CLI drift
-
-The executable Bridge actually invokes and its observed supported `--version` output are authoritative. Package-manager metadata may discover/install updates but is not proof of the runtime version.
-
-Qualification covers concrete provider contracts Bridge depends on: startup/version, invocation/output envelope, session/resume identity, error classification, and provider-native completion protocols where applicable. Keep live checks bounded, deterministic, non-destructive, and limited to contracts deterministic repository tests cannot prove.
-
-Run provider qualification when the actual runtime version or provider contract changes, or when explicitly requested—not on ordinary CI. Evidence is keyed by provider, observed runtime version, and provider-contract version; evidence for another runtime version is stale.
-
-## Engineering workflow and Skill ownership
-
-Use repository instructions for durable architecture/safety and Skills for repeatable engineering operations.
-
-- `skills/requirements-to-acceptance/SKILL.md` — outcome, affected boundaries, lightweight premortem, acceptance, verification.
-- `skills/red-green-refactor-tdd/SKILL.md` — implementation and defect invariant sweep.
-- `skills/release-readiness-review/SKILL.md` — authoritative `review it` adversarial review.
-- `skills/delivery-directives/SKILL.md` — owner commands `ship it`, `review it`, `release it`, `deploy it`, `hotfix`.
-- `skills/systematic-debugging/SKILL.md` — diagnosis when the cause is not established.
-- `skills/code-simplification/SKILL.md` — behavior-preserving simplification on request or a concrete in-scope complexity problem; not another review stage.
-- `skills/git-sandbox/SKILL.md` — substantial isolated worktrees when useful.
-- `skills/engineering-retro/SKILL.md` — explicit retros across recent work or releases to identify repeated avoidable owner intervention and only evidence-backed reusable improvements.
-
-Do not duplicate these procedures here.
-
-### Critical state-machine maintenance
-
-For changes to **durable or concurrent lifecycle decisions** (Run/Stop, claims, receipts, continuations, ownership fences, rollout or rollback), consult the [state-owner and transition map](docs/formal/TRANSITION-MAP.md), then inspect the actual code owner and implementation tests. If a change affects a modelled transition or invariant, update the relevant TLA+ model/config as needed, run its bounded TLC check and the real boundary tests, and update the mapping and limitations. See [formal verification guidance](docs/formal/README.md).
-
-Add a model only for a concrete high-risk persistence, concurrency or failure case. A model never replaces SQLite/process/provider/delivery evidence or creates a second runtime state owner. This is **conditional**, not TLC for every change or an extra review gate; use the existing TDD and release-readiness Skills.
-
-### Requirements and issue quality
-
-For a non-trivial change, establish before implementation:
-
-- observable outcome and important non-goals;
-- actor/resource/authority when relevant;
-- only the affected state/runtime/delivery/external/authority surfaces;
-- a lightweight premortem: **if this ships and causes a defect, what are the most plausible reasons?** Retain only risks that change scope, acceptance, affected surfaces, or evidence;
-- observable acceptance criteria and the evidence that proves them.
-
-Issues should be complete enough to implement without the originating conversation but no larger than the decision. Lead with outcome and current owner. Do not preserve abandoned designs or prescribe unverified low-level structure. Split work when pieces are independently valuable or have a real dependency, not to satisfy arbitrary size limits.
-
-### TDD
-
-All behavior changes use observed red-green-refactor:
-
-1. narrow deterministic RED that fails for the expected reason;
-2. smallest correct GREEN plus directly affected tests;
-3. refactor only when useful while green.
-
-Separate pushed RED/GREEN commits are optional. Do not create Git/CI choreography merely to prove TDD. Focused local validation owns iteration; exact-head GitHub CI owns the final full regression gate.
-
-For bugs, name the violated invariant and check sibling callers/providers/modes/transports/install paths for the same defect class. Prefer one durable canonical regression at the consequential boundary.
-
-### Pull requests
-
-Use one coherent invariant/outcome per PR; do not use arbitrary LOC/file limits. A cross-cutting invariant may correctly touch many files.
-
-Keep PRs draft during iterative implementation/review when practical. The PR body is an evidence index, not a second issue or engineering diary. It normally needs only:
-
-- linked issue/outcome;
-- concise behavioral delta and material non-goals;
-- exact-head evidence identifiers;
-- rollout/rollback information only when relevant;
-- material residual risk, if any.
-
-Do not repeat the issue, commit history, review prose, and CI narrative in multiple places.
-
-### `review it`
-
-`review it` is defined only by `release-readiness-review`. `ship it` delegates to it; do not maintain a second review checklist here.
-
-Independent review uses that existing Skill and its phase-based process. Do not introduce a dedicated review executable, broker, or service without an explicit architectural decision.
-
-Run the qualifying adversarial source review before expensive final qualification by default; review and CI may overlap on the same candidate. Review independence is **phase-based**, not identity-based: the implementing agent may end implementation and focused validation and perform a fresh, non-mutating exact-head review itself before CI completes. Final readiness follows the shared Skill; do not repeat a still-valid source review merely because CI finishes. A separate reviewer or session is preferred but not required. The reviewer starts from the issue/acceptance contract and exact candidate, independently restates intended outcome/authority, and tries to disprove readiness across the real journey, sibling invariant, production-shaped boundary, relevant transitions, and final consequential authority.
-
-A review finding that requires mutation ends that review of the pinned head. Repair in implementation mode, run focused evidence, then start a fresh review of the new head.
-
-### Exact-head CI and evidence reuse
-
-A ready merge candidate must pass all required exact-head checks. A head change invalidates only evidence whose conclusion depends on the old SHA.
-
-Evidence is a fact about a technical state, not a conversational phase. Reuse valid evidence for an unchanged SHA rather than rerunning/restating it merely because the workflow moved from implementation to review or release.
-
-Current CI ownership:
-
-- draft/intermediate PR states: focused/local evidence; superseded Actions work should be cancelled where safe;
-- ready PR candidate: one authoritative exact-head PR qualification owns tests, typecheck, and architecture lint; specialized checks run only when their paths/boundaries trigger them;
-- `main`: Release Artifact owns one complete tests + typecheck + architecture lint + build/manifest qualification and emits the immutable artifact used by release publication. A merged push may reuse the successful PR qualification only when automation proves the merged commit and PR candidate have identical Git trees and the source `verify` job succeeded. If that proof is absent or ambiguous, run the complete main/release gate.
-
-Do not recreate a separate full-suite or artifact run for the same SHA unless it proves a distinct contract. A successful result from a different tree does not qualify the current head.
-
-### Local qualification before pushing
-
-During implementation, run focused local checks at the owning boundary. Before relying on hosted CI for a final ready candidate, `npm run qualify:local` may provide early deterministic evidence. The authoritative final result remains the exact-head hosted qualification. The local command runs the same pack hosted CI uses — full test suite, typecheck, architecture lint — via `scripts/qualify-local.sh`, which `.github/workflows/ci.yml` also calls, so local and hosted CI cannot silently drift. Hosted PR CI splits the same pack into two Vitest test shards and one typecheck/architecture job (`AGENT_BRIDGE_QUALIFY_SCOPE`); the required `Test & Typecheck` check fails closed unless all of them succeed (#1318). Local and release runs stay unsharded. It needs no network access or provider credentials and produces no interactive prompts. Provider qualification, live-provider smoke tests, and other credential/network/host-service-dependent checks are out of scope for this pack; they fail/skip explicitly on their own opt-in triggers (see "Provider qualification and CLI drift" above).
-
-## Boundary qualification triggers
-
-Use the relevant evidence, not a universal checklist:
-
-- persistent state/startup/provision/deploy/reconcile → select relevant fresh, existing-production, restart/reconcile, rollback, interruption/retry, and true second-run/no-op transitions;
-- security/identity/credential/permission/account selection → trace `actor -> authentication -> selection -> durable state -> credential -> target -> operation` and prove final effective authority;
-- external API/CLI/browser → use production-shaped contract evidence when mocks cannot prove the real request/protocol;
-- timeout/network/concurrency → exercise hostile failure, cancellation, non-settling operations, retry/replay, or races as relevant;
-- shared/provider/sibling implementation → sweep the violated invariant across sibling paths;
-- runtime/install/systemd/PATH/env → verify the effective process environment/state, not only generated source text;
-- expensive install/build/deploy/appliance → qualify against the smallest supported resource envelope when it affects correctness.
-
-Tests should assert observable contracts rather than implementation shape. Do not duplicate production decision logic in test oracles, rely on arbitrary sleeps/retries as flake fixes, or leave resources/global state behind. Test topology should shrink when runtime/process topology shrinks.
-
-## Owner directives
-
-### `ship it`
-
-After scope is agreed, `ship it` authorizes the unchanged code-delivery scope end to end:
-
-`issue/requirements -> draft PR -> implementation/focused evidence -> review it -> repairs/re-review -> exact-head checks -> final readiness verification -> merge -> cleanup -> compact report`
-
-Merge policy (single maintainer): a PR may merge when a fresh, read-only, phase-separated source review under `review it` returns PASS on the exact candidate, all mandatory acceptance evidence is satisfied, every blocking finding is repaired and re-reviewed, required exact-head CI passes, and the candidate is mergeable against current `main`. The same agent may review its earlier work after implementation and focused validation have ended; no separate session, contributor, provider, or formal GitHub approval is required. Do not mutate while judging, misrepresent reviewer identity, or bypass required GitHub rules or checks.
-
-It does not authorize scope expansion, bypassing gates, production deployment, destructive operations, or credential/permission mutation unless those were explicitly part of the approved scope and separately qualified.
-
-Routine completion reports answer: **what changed, did it work, and do you need to do anything next?** Add material residual risk when present; omit internal process narration unless requested or needed to explain a blocker.
-
-### `release it`
-
-Qualify the merged delta since the previous release for concrete integration/migration/compatibility/operational blockers, then publish the already-qualified exact `main` artifact through the existing release workflow. Reuse exact-SHA qualification; do not rebuild or repeat checks without a concrete reason. Release publication does not authorize deployment.
-
-### `deploy it`
-
-Deploy the explicitly approved release identity through the existing guarded deployment path. Bind the exact release/tag/commit/artifact before mutation, use existing migration/rollback/health/acceptance automation, and fail closed when identity or verification cannot be proven. Deployment does not authorize publishing a new release.
-
-### `hotfix`
-
-Restore the confirmed production/release-blocking failure with the smallest safe change while preserving TDD, required checks, review, rollback, and supported deployment. Once stable, RCA identifies which prevention layer should reasonably have caught the defect: product/requirements, boundary selection, red test, invariant sweep, independent review, transition/release qualification, or observability. Update the owning instruction/skill only for a reusable lesson; do not add incident-specific ceremony by default.
-
-## Production/release safety
-
-### Host filesystem hygiene
-
-When operating the host, leave disposable state created by the operation cleaned up when it is safe to identify and remove. Put transient clones, downloads, archives, diagnostics, generated files, scratch scripts, and similar work in appropriate temporary or lifecycle-owned locations, and remove them after successful or failed work once they are no longer needed.
-
-Do not create unmanaged long-lived state when an existing lifecycle owner exists. Manage Agent Bridge releases, application revisions, logs, databases, retained conversation evidence, service state, and other lifecycle-owned data through their owning lifecycle and retention rules rather than ad-hoc deletion. Never delete unknown, active, dirty, protected, persistent, or user-owned state merely for tidiness. Automated cleanup must remain bounded to artifact classes with a proven ownership/safety contract; do not add a generic filesystem sweeper. The canonical host-administration contract is `docs/operations/host-administration.md`.
-
-### GitHub CLI authentication
-
-On the managed host, `gh` uses `GH_TOKEN` from `~/.secrets/GITHUB_TOKEN.TXT`, not an interactive OAuth login. Verify identity before GitHub mutation. Git SSH authentication is separate.
-
-### Exact-release deployment
-
-The Agent Bridge runtime/coding-agent account retains unrestricted passwordless administrative sudo; deployment changes must not narrow or remove that production invariant. Before sudoers changes, inspect effective rules, back up the affected file, validate with `visudo -cf`, and prove non-interactive sudo remains effective without cached credentials.
-
-Normal production deployment command:
-
-```bash
-sudo agent-bridge-deploy --release agent-bridge-<commit>.tar.gz --approval production-approval.json
-```
-
-Authenticated owner-request deployment:
-
-```bash
-sudo agent-bridge-deploy --release agent-bridge-<commit>.tar.gz --owner-request owner-deployment-request.json
-```
-
-The owner request must be root-owned/mode `0600` and bind repository, owner, authenticated principal, reference, validity window, and target commit. The deployer derives the target-bound approval and owns immutable staging, containment, verified backup, migration, pointer switch, restart, acceptance, and rollback.
-
-The release archive is self-contained and carries exact commit/tree manifest, runtime/migration code, and embedded qualification evidence. Do not add secondary evidence bundles or parallel operator workflows.
-
-Private deployer helpers under `/usr/local/libexec/agent-bridge-*` stay root-owned/non-writable and are not direct sudo/operator interfaces. `agent-bridge-deploy` is the normal production sudo entry.
-
-Stop for manual direction only when an approved invariant/identity changes or a protected result is ambiguous—for example target/artifact/helper/host mismatch, materially changed production state, unproven containment, failed integrity/provenance/preservation/rollback, writes accepted after a failure, or unprovable final active state. Do not turn successful verification steps into extra approvals.
-
-### Service restart safety
-
-Never run direct `sudo systemctl restart agent-bridge-<bot>` from inside that active bot session; systemd would kill the caller. From an active bot session use the narrow delayed helper:
-
-```bash
-sudo -n /usr/local/sbin/restart-agent-bridge
-```
-
-Direct restarts are for an external operator/session. Keep helper sudo narrow; do not replace broader runtime sudo policy or grant ad-hoc raw `systemctl` rules for this purpose.
-
-### Sensors
-
-Sensors are deterministic observation-only checks. They may read current Agent Bridge, host, or configured external state and return bounded structured observations. Sensors do not schedule themselves, persist health history, notify, investigate, remediate, upgrade providers, create Runs, or grant mutation authority.
-
-`/sensors` on the interactive Telegram surface owns manual discovery/execution. Scheduled observation uses the existing scheduled-routines path and therefore ordinary Runs. Investigation uses ordinary conversation/Run authority and `systematic-debugging`. External sensors are statically configured commands using the shared Sensor contract; do not add a sensor daemon, database, scheduler, registry service, or event bus.
-
-### CLI effort
-
-Supported effort levels: `low`, `medium`, `high`, `xhigh`, `max`; default `medium`. Codex uses `model_reasoning_effort`, Claude routes effort through ACP session configuration (`effort`); Agy has no separate effort flag and exposes the setting as unsupported/no-op.
-
-## Worktree/branch cleanup
-
-Use `git-sandbox` for substantial isolation when useful/requested. After merge, the merging agent owns safe cleanup: verify the PR merged, ensure no unpreserved work, remove its worktree, delete merged local/remote feature branches where safe, prune worktrees, and verify stale state is gone. Never force-delete unknown work or active/protected branches.
-
-## Retained conversation context
-
-When `AGENT_BRIDGE_CONTEXT_COMMAND` is available, use it only for read-only retrieval of retained exact conversation turns when earlier context matters:
-
-```bash
-"$AGENT_BRIDGE_CONTEXT_COMMAND" --recent 20
-"$AGENT_BRIDGE_CONTEXT_COMMAND" --search "<terms>"
-```
-
-The helper does not create or mutate project memory. Durable repository rules, architecture decisions, and reusable engineering guidance belong in the repository's normal owned documentation, instructions, or Skills rather than a hidden generated-memory store. Never use conversation context to persist credentials, transient logs, or private personal information.
-
-## Prompt optimization
-
-`src/cli.ts` Telegram response-style candidates can be generated with:
-
-```bash
-npx tsx scripts/optimize-prompt-loop.ts --passes 4
-```
-
-The optimizer prints candidates only; it does not edit production source. See `docs/prompt-optimization-loop-research.md` for methodology.
+For questions about how this repository works or other implementation-specific behavior, inspect the relevant implementation source with the active provider's native repository/search/file tools before describing it. Prefer verified implementation over plausible inference, and use retained conversation context only to locate likely areas, not as evidence for current implementation. If the relevant source cannot be inspected, state that limitation.
+
+- **Shared execution ownership:** Communication adapters translate and deliver; Bridge Core admits, executes, coordinates, and recovers. Telegram, Discord, Slack, and outward ACP share one durable queue (`pending_messages`), busy-message policy (`src/busyMessageMode.ts`), lane fencing, provider routing, and execution-capacity coordinator. `BridgeEngine.recoverPendingQueue()` owns queue claiming, ordered drain, and retirement across all surfaces. A user-facing Stop clears pending work and cancels the active Run; ACP `session/cancel` cancels the active request only (interrupt mode preserves its replacement message). Outward ACP busy-message handling is opt-in (ADR-005); legacy ACP v1 clients keep fail-fast busy.
+- **Provider-owned completion:** Ordinary Claude and Agy Runs delegate provider-owned background/task completion to the provider CLI. Do not add a second provider-task lifecycle in Bridge. Codex stays unchanged until it exposes an equivalent native completion boundary. Keep messaging typing indicators refreshed while an invocation is active.
+- **Provider qualification:** The invoked executable and its `--version` output are authoritative. Run bounded provider qualification only when a runtime version or provider contract changes, or on explicit request.
+- **Sensors:** Deterministic observation-only checks (`/sensors` or scheduled routines). No sensor daemon, database, scheduler, registry service, or event bus.
+- **CLI effort:** Supported levels are `low`, `medium` (default), `high`, `xhigh`, `max`. Codex uses `model_reasoning_effort`; Claude routes through ACP `effort`; Agy treats effort as unsupported/no-op.
+
+## Workflow and Skill ownership
+
+The shared Skills own repeatable engineering process. Do not duplicate their rules here:
+
+- `skills/requirements-to-acceptance/SKILL.md`: contract, simplest baseline, accepted risks, and proof plan.
+- `skills/red-green-refactor-tdd/SKILL.md`: observed RED/GREEN implementation and bounded invariant checks.
+- `skills/release-readiness-review/SKILL.md`: authoritative `review it` source and readiness review.
+- `skills/delivery-directives/SKILL.md`: `ship it`, `review it`, `release it`, `deploy it`, and `hotfix` authorization.
+- `skills/systematic-debugging/SKILL.md`: root-cause diagnosis when the cause is unknown.
+- `skills/code-simplification/SKILL.md`: targeted behavior-preserving simplification on request.
+- `skills/git-sandbox/SKILL.md`: isolated worktrees for substantial work.
+- `skills/engineering-retro/SKILL.md`: explicit retrospectives across completed work.
+
+## Verification and CI
+
+- **Focused iteration:** Run targeted local tests during implementation. Keep PRs draft during iteration where practical.
+- **Local full pack:** `npm run qualify:local` runs `scripts/qualify-local.sh` (full tests, typecheck, architecture lint) with no network or credentials.
+- **Hosted PR CI:** Runs the same pack as two Vitest shards plus typecheck/architecture lint; required `Test & Typecheck` fails closed unless all succeed.
+- **Main and releases:** Release Artifact qualifies `main` once and emits the immutable release archive. A merged push may reuse PR qualification only when automation proves identical Git trees and a passing source `verify` job.
+- **Formal models (conditional):** Consult `docs/formal/TRANSITION-MAP.md` only when changing core durable or concurrent lock, claim, receipt, continuation, ownership-fence, or rollback state machines. Update affected TLA+ models and run bounded TLC only for those changes; never as a routine PR gate.
+- **Tests:** Follow `test/AGENTS.md`. Assert observable behavior, not source shape or prose wording.
+
+## Production and host safety
+
+- **Host filesystem hygiene:** Follow `docs/operations/host-administration.md`. Clean up disposable files you create; manage releases, logs, databases, and service state only through their owning lifecycles.
+- **GitHub CLI:** Uses `GH_TOKEN` from `~/.secrets/GITHUB_TOKEN.TXT`. Verify identity before GitHub mutations.
+- **Exact-release deployment:** Preserve unrestricted passwordless sudo for the runtime/coding-agent account (back up and verify with `visudo -cf` before any sudoers edit). Deploy through `sudo agent-bridge-deploy --release agent-bridge-<commit>.tar.gz` with `--approval production-approval.json` or a root-owned `0600` `--owner-request owner-deployment-request.json`. Keep `/usr/local/libexec/agent-bridge-*` private and root-owned. Fail closed on identity, provenance, backup, rollback, or active-state ambiguity.
+- **Service restart safety:** Never run direct `sudo systemctl restart agent-bridge-<bot>` from inside an active bot session. Use `sudo -n /usr/local/sbin/restart-agent-bridge`.
+- **Worktree cleanup:** After merge, the merging agent removes merged worktrees and feature branches where safe and prunes stale worktrees.
+- **Retained context:** `AGENT_BRIDGE_CONTEXT_COMMAND` (`--recent 20`, `--search "<terms>"`) is read-only retrieval, never durable project memory.
+- **Prompt optimization:** `npx tsx scripts/optimize-prompt-loop.ts --passes 4` prints candidates only without editing source.

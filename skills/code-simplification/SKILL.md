@@ -5,7 +5,7 @@ description: Use when the user explicitly asks to simplify, clean up, or refacto
 
 # Code simplification
 
-Make existing code easier to understand and maintain **without changing what it does**. Simpler means fewer concepts and responsibilities, not necessarily fewer lines. This is a bounded refactoring operation, not a code-review verdict or new development lifecycle.
+Make existing code as simple as possible **without changing what it does**. Simplicity means fewer concepts, responsibilities, dependencies, states and moving parts, not necessarily fewer lines. Simplicity is an everyday engineering responsibility; this Skill provides a method for targeted, behaviour-preserving simplification, not a separate mandatory development or review phase.
 
 Adapted from Addy Osmani's `code-simplification` Skill (MIT). See `NOTICE.md` and `LICENSE` for source and attribution.
 
