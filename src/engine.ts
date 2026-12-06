@@ -125,7 +125,8 @@ export interface PendingMessage {
   pendingIds?: number[];
   laneHandle?: ExecutionLaneHandle;
   laneLifecycleManaged?: boolean;
-  capacityContinuation?: { id: string; claimToken: string };
+  capacityContinuation?: { id: string; claimToken: string; reconciliationUsed?: true };
+  ordinaryReconciliationUsed?: true;
   /** Core validated this queued ordinary wake under the lane before dispatch. */
   ordinaryWake?: { wake: RunContinuation; claimToken: string };
 }
@@ -841,7 +842,8 @@ export class BridgeEngine {
     preProviderScope?: PreProviderIngressScope | null;
     executionMode?: "safe" | "trusted";
     verificationOnly?: boolean;
-    capacityContinuation?: { id: string; claimToken: string };
+    capacityContinuation?: { id: string; claimToken: string; reconciliationUsed?: true };
+    ordinaryReconciliationUsed?: true;
     ordinaryClaimToken?: string;
     routing?: InteractiveProviderRouting;
   }): Promise<ExecutionOutcome> {
@@ -849,7 +851,7 @@ export class BridgeEngine {
       rawPrompt, chatId, chatKey, chatType, threadId, userId, hookCtx, attachments,
       drainOnCompletion = true, manageLifecycle = true, honorBusyMode = false,
       claimedPendingIds = [], scheduledOccurrenceKeys = [], preProviderScope = null,
-      executionMode, verificationOnly = false, capacityContinuation, ordinaryClaimToken, routing,
+      executionMode, verificationOnly = false, capacityContinuation, ordinaryReconciliationUsed, ordinaryClaimToken, routing,
     } = input;
     let laneHandle = input.laneHandle ?? null;
     const identity = { surfaceIdentity: this.surfaceIdentity, chatKey };
@@ -972,7 +974,9 @@ export class BridgeEngine {
     let lease: ReturnType<typeof acquireRunExecutionCapacity> | undefined;
     let deliverySettlementError: unknown;
     let admissionCommitted = false;
-    const turn: SteeredTurn = { prompt, recorded: false };
+    const turn: SteeredTurn = { prompt, recorded: false, reconciliation: {
+      used: capacityContinuation?.reconciliationUsed === true || ordinaryReconciliationUsed === true,
+    } };
     /** Core settlement; this surface contributes only its history projection. */
     const settle = (
       terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"],
@@ -1139,6 +1143,7 @@ export class BridgeEngine {
         status: "failed", reason: toUserMessage(providerError),
         capacity: {
           exhausted: recoveryChainExhausted, opportunity: retry, authRequired: encounteredAuthRequired,
+          ...(turn.reconciliation?.used ? { reconciliationUsed: true as const } : {}),
           resume: capacityContinuation ?? (ordinaryId && ordinaryClaimToken ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined),
           newWait: routing?.deferCapacity ? () => {
             const ids = inputIds();
@@ -1151,6 +1156,7 @@ export class BridgeEngine {
               continuationId: `capacity-wait:${ids[0]}`,
               retainedPendingMessageIds: ids,
               delivery: { chatId, chatType, ...(threadId === undefined ? {} : { threadId }) },
+              ...(turn.reconciliation?.used ? { reconciliationUsed: true as const } : {}),
             };
           } : undefined,
         },
@@ -1331,6 +1337,7 @@ export class BridgeEngine {
           });
           result = await router.executeSurfaceNeutralTurn({
             prompt: input.providerPrompt ?? input.prompt, sessionId: input.sessionId,
+            reconciliation: input.turn.reconciliation,
             chatId: input.chatId, chatKey: input.chatKey, laneHandle: input.laneHandle,
             runId: input.runId, eventContext: input.eventContext!, collect: input.collect,
             attachments: input.attachments, executionCapacityClaim: input.executionCapacity?.claim,
@@ -1772,7 +1779,8 @@ export class BridgeEngine {
       try {
         const message: PendingMessage = {
           ...next, laneHandle: handle, laneLifecycleManaged: lifecycleAlreadyManaged,
-          ...(capacityWait ? { capacityContinuation: { id: capacityWait.id, claimToken: capacityClaimToken! } } : {}),
+          ...(capacityWait ? { capacityContinuation: { id: capacityWait.id, claimToken: capacityClaimToken!,
+            ...(capacityWait.reconciliationUsed ? { reconciliationUsed: true as const } : {}) } } : {}),
           ...(wake.kind === "authorised" ? { ordinaryWake: wake } : {}),
         };
         outcome = this.queuedMessageHandler
@@ -1900,6 +1908,7 @@ export class BridgeEngine {
       scheduledOccurrenceKeys: next.scheduledOccurrenceKeys ?? (next.scheduledOccurrenceKey ? [next.scheduledOccurrenceKey] : []),
       executionMode: wake?.rolloutProvenance ? "safe" : undefined, verificationOnly: Boolean(wake?.rolloutProvenance),
       capacityContinuation: next.capacityContinuation, ordinaryClaimToken: next.ordinaryWake?.claimToken, routing,
+      ordinaryReconciliationUsed: next.ordinaryWake?.wake.reconciliationUsed,
     });
   }
 
@@ -2681,6 +2690,8 @@ export class BridgeEngine {
         providerIdForBotName(executionKind),
         error instanceof Error ? error : new Error(String(error)),
       );
+      if ((body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt
+        && readProviderFailureEvidence(error)?.promptSubmitted !== false) reconciliation.used = true;
       const providerFallbackReason = recovery.transportReason;
       const canPublish = this._canPublish(laneHandle);
       // Only terminal execution may release here. Recoverable failures keep
@@ -2695,7 +2706,9 @@ export class BridgeEngine {
       }
       const recoveryPrompt = () => {
         if (readProviderFailureEvidence(error)?.promptSubmitted === false) return prompt;
-        reconciliation.used = true;
+        (body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt = true;
+        (body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt = true;
+        (body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt = true;
         body.suppressTransientRetry = true;
         return prependProviderFallbackContinuation(`Sanitised original error: ${toUserMessage(error instanceof Error ? error : new Error(String(error))).slice(0, 1_000)}\n\n${prompt}`);
       };

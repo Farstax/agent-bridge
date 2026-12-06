@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { BTW_PENDING_OCCURRENCE_KEY, openDb, type BridgeDb } from "../src/db.js";
@@ -65,7 +65,7 @@ describe("global provider execution capacity", () => {
     expect(db.executionCapacityCount()).toBe(0);
   });
 
-  it("does not reclaim an expired slot from a paused owner, then ignores its detached tool", async () => {
+  it("does not reclaim an expired slot while a recorded provider survives its owner", async () => {
     const path = join(tmpdir(), `execution-capacity-process-${Date.now()}-${Math.random()}.sqlite`);
     paths.push(path);
     const start = Date.now();
@@ -75,13 +75,22 @@ describe("global provider execution capacity", () => {
     const owner = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
       import { openDb } from "./src/db.ts";
       import { spawn } from "node:child_process";
+      import { readFileSync } from "node:fs";
       const db = openDb(process.argv[1], { serviceId: "owner", runId: "owner-process", lockLeaseMs: 1000, clock: () => Number(process.argv[2]) });
       if (!db.acquireExecutionCapacity(1, "native-capacity-test-run", "lane")) process.exit(2);
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
         env: { ...process.env, AGENT_BRIDGE_RUN_ID: "native-capacity-test-run" },
         stdio: "ignore"
       });
-      child.once("spawn", () => process.send({ pid: child.pid }));
+      child.once("spawn", () => {
+        const stat = readFileSync("/proc/" + child.pid + "/stat", "utf8");
+        const startTicks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+        db.insertRun("native-capacity-test-run", { surfaceIdentity: "telegram:interactive", chatKey: "capacity-test" }, "codex");
+        db.insertEvent("native-capacity-test-run", 1, "run.started", new Date().toISOString(), {
+          type: "run.started", runId: "native-capacity-test-run", process: { pid: child.pid, startTicks },
+        });
+        process.send({ pid: child.pid });
+      });
       setInterval(() => {}, 1000);
     `, path, String(start)], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
     const exited = once(owner, "exit");
@@ -96,10 +105,14 @@ describe("global provider execution capacity", () => {
       expect(observer.executionCapacityCount()).toBe(1);
       owner.kill("SIGKILL");
       await exited;
+      expect(observer.acquireExecutionCapacity(1, "contender", "other-lane")).toBeNull();
+      expect(observer.executionCapacityCount()).toBe(1);
+      try { process.kill(nativePid!, "SIGKILL"); } catch {}
+      await new Promise((resolve) => setTimeout(resolve, 25));
       const claim = observer.acquireExecutionCapacity(1, "contender", "other-lane");
       expect(claim).not.toBeNull();
       expect(observer.releaseExecutionCapacity(claim!)).toBe(true);
-      expect(() => process.kill(nativePid!, 0)).not.toThrow();
+      expect(() => process.kill(nativePid!, 0)).toThrow();
     } finally {
       owner.kill("SIGKILL");
       if (nativePid) { try { process.kill(nativePid, "SIGKILL"); } catch {} }

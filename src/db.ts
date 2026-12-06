@@ -24,7 +24,7 @@ import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
 import type { AcpSessionBinding } from "./acp/sessionMap.js";
 import { SettingsRepository } from "./repositories/settingsRepository.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
-import { getRunOwnedProcessState, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
+import { getRunOwnedProcessState, hasLiveRecordedProvider, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
 
 export type ReconciliationContainment = "proven" | "unproven" | "ambiguous";
 export type ReconciliationLockState = "absent" | "live" | "stale" | "ambiguous";
@@ -349,7 +349,8 @@ export class BridgeDb {
     const abandoned = () => this.runs.listRunningRuns(surface).filter((run) => run.chat_id === chatKey);
     const runs = abandoned();
     const runIds = [...new Set([...runs.map(run => run.run_id), ...(lock.admitted_run_id ? [lock.admitted_run_id] : [])])];
-    if (runIds.length && !isOwnerProcessAbsent(lock.acquisition_id)) return [];
+    if (runIds.length && (!isOwnerProcessAbsent(lock.acquisition_id)
+      || runIds.some(runId => hasLiveRecordedProvider(this.getEventsForRun(runId))))) return [];
     try {
       return this.runInTransaction(() => {
         const current = abandoned();
@@ -376,6 +377,7 @@ export class BridgeDb {
     const recovered = this.locks.listLocks(surface).flatMap((lock) => this.recoverLane(surface, lock.chat_key));
     for (const run of this.runs.listRunningRuns(surface)) {
       if (this.locks.hasLaneLock(surface, run.chat_id)) continue;
+      if (hasLiveRecordedProvider(this.getEventsForRun(run.run_id))) continue;
       const settled = this.runInTransaction(() => {
         if (this.locks.hasLaneLock(surface, run.chat_id) || this.getRun(run.run_id)?.status !== "running") return false;
         this._settleInterruptedRun(run);

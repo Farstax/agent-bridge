@@ -82,6 +82,8 @@ export interface RunContinuation {
   depth?: number;
   /** A settled capacity rejection may re-enter the existing fallback path. */
   capacityWait?: true;
+  /** Durable retries preserve an inspection recovery already consumed by an uncertain attempt. */
+  reconciliationUsed?: true;
   /** The initial capacity notice is a durable one-shot delivery decision. */
   capacityNoticeSent?: true;
   /** Original queue receipt retained through capacity recovery. */
@@ -113,6 +115,7 @@ export interface RequestRunContinuationInput {
   /** Transport delivery coordinates, persisted as-is at request time. Omit only for legacy/test callers that rely on the one-time decode fallback in parse(). */
   delivery?: { chatId: string | number; chatType: string; threadId?: string | number };
   capacityWait?: boolean;
+  reconciliationUsed?: true;
   retainedPendingMessageIds?: number[];
   outward?: { sessionId: string; prompt: string; attachmentCount: number; receiptKey?: string; ordinaryContinuations?: true };
   /** Authoritative Workstream binding for ordinary outward ACP continuations. */
@@ -174,6 +177,7 @@ function parse(value: string): RunContinuation | null {
     if (candidate.selectionRevision !== undefined && (!Number.isSafeInteger(candidate.selectionRevision) || candidate.selectionRevision < 0)) return null;
     if (candidate.depth !== undefined && (!Number.isSafeInteger(candidate.depth) || candidate.depth < 0)) return null;
     if (candidate.capacityWait !== undefined && candidate.capacityWait !== true) return null;
+    if (candidate.reconciliationUsed !== undefined && candidate.reconciliationUsed !== true) return null;
     if (candidate.rolloutRecoveryOnly !== undefined && candidate.rolloutRecoveryOnly !== true) return null;
     if (candidate.recoveryOriginalTurnId !== undefined
       && (!Number.isSafeInteger(candidate.recoveryOriginalTurnId) || candidate.recoveryOriginalTurnId < 1)) return null;
@@ -264,6 +268,9 @@ export function requestRunContinuation(
     (input.outward.receiptKey !== undefined && (typeof input.outward.receiptKey !== "string" || input.outward.receiptKey.length > 512))
     || (input.outward.ordinaryContinuations !== undefined && input.outward.ordinaryContinuations !== true)
   )) throw new Error("invalid outward ACP continuation payload");
+  if (input.reconciliationUsed !== undefined && input.reconciliationUsed !== true) {
+    throw new Error("invalid capacity recovery state");
+  }
   if (input.outwardSessionId !== undefined && (
     input.surfaceIdentity !== "acp:outward" || input.capacityWait || input.outward ||
     !input.outwardSessionId || input.outwardSessionId.length > 256
@@ -319,6 +326,7 @@ export function requestRunContinuation(
       state: "pending",
       ...(input.delivery ? { delivery: input.delivery } : {}),
       ...(input.capacityWait ? { capacityWait: true as const } : {}),
+      ...(input.reconciliationUsed || existing?.reconciliationUsed ? { reconciliationUsed: true as const } : {}),
       ...(input.outward ? { outward: input.outward } : existing?.outward ? { outward: existing.outward } : {}),
       ...(input.outwardSessionId ? { outwardSessionId: input.outwardSessionId,
         ...(!existing ? { selectionRevision: outwardSelectionRevision(db, chatKey) }
@@ -1208,7 +1216,7 @@ export function requeueContinuationAfterCapacity(
   id: string,
   claimantToken: string,
   lane: ExecutionLaneHandle,
-  retry: { kind: "host" } | { kind: "provider"; runId: string; opportunity: CapacityRetryOpportunity },
+  retry: { kind: "host" } | { kind: "provider"; runId: string; opportunity: CapacityRetryOpportunity; reconciliationUsed?: true },
   nowMs = Date.now(),
 ): boolean {
   return db.runWithLockFence(lane, () => db.runInTransaction(() => {
@@ -1227,7 +1235,10 @@ export function requeueContinuationAfterCapacity(
     }
     // Clamp to the original expiry even if it elapsed during this attempt.
     // The runner's existing expiry path, not this callback, owns retirement.
-    persistContinuationRetry(db, current, nowMs,
+    persistContinuationRetry(db, {
+      ...current,
+      ...(retry.kind === "provider" && retry.reconciliationUsed ? { reconciliationUsed: true as const } : {}),
+    }, nowMs,
       retry.kind === "host" ? HOST_CAPACITY_RETRY_SECONDS : providerCapacityRetrySeconds(retry.opportunity),
       retry.kind === "provider");
     return true;

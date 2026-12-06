@@ -12,9 +12,10 @@ interface CapacityFailureDisposition {
   exhausted: boolean;
   opportunity?: CapacityRetryOpportunity;
   authRequired: boolean;
+  reconciliationUsed?: true;
   resume?: { id: string; claimToken: string };
   /** The transport has authorised unattended recovery and retained its input. */
-  newWait?: () => Pick<RequestRunContinuationInput, "continuationId" | "retainedPendingMessageIds" | "delivery" | "outward">;
+  newWait?: () => Pick<RequestRunContinuationInput, "continuationId" | "retainedPendingMessageIds" | "delivery" | "outward" | "reconciliationUsed">;
 }
 
 type SettledStatus = "done" | "cancelled" | "failed";
@@ -288,15 +289,18 @@ export class EventStore {
     if (capacity.resume) {
       const { id, claimToken } = capacity.resume;
       const prior = listRunContinuations(db, lane.surface).find(item => item.id === id);
-      if (!requeueContinuationAfterCapacity(db, id, claimToken, lane, { kind: "provider", runId, opportunity: retry })) {
+      if (!requeueContinuationAfterCapacity(db, id, claimToken, lane, {
+        kind: "provider", runId, opportunity: retry, reconciliationUsed: capacity.reconciliationUsed,
+      })) {
         throw new Error("continuation capacity retry lost its claim");
       }
       retained = prior?.retainedPendingMessageIds ?? [];
     } else {
       wait = requestRunContinuation(db, {
-        ...capacity.newWait!(),
+      ...capacity.newWait!(),
         originRunId: runId, surfaceIdentity: lane.surface, chatKey: lane.chatKey,
         provider: bot as RouteableBotKind,
+        reconciliationUsed: capacity.reconciliationUsed,
         ...providerCapacityWaitPolicy(retry, capacity.authRequired),
       });
       retained = wait.retainedPendingMessageIds ?? [];

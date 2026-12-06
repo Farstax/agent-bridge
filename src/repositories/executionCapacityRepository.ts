@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { currentProcessOwner, isOwnerProcessAbsent, getRunOwnedProcessState } from "../runOwnedProcesses.js";
+import { currentProcessOwner, isOwnerProcessAbsent, hasLiveRecordedProvider } from "../runOwnedProcesses.js";
 
 interface CapacityClaimRow { claim_id: string; execution_id: string; lease_expires_at: string }
 
@@ -11,21 +11,26 @@ function expired(row: CapacityClaimRow, now: number): boolean {
 
 /** Only the guarded, interruptible rollout may contain old UUID owners.
  * Before containment this is eligibility to stop the cohort, NOT to reclaim. */
-export function isLegacyCapacityContainmentCandidate(row: CapacityClaimRow, now = Date.now()): boolean {
+function providerEvents(db: Database.Database, runId: string): Array<{ type: string; payload_json: string }> {
+  return db.prepare("SELECT type, payload_json FROM bridge_events WHERE run_id = ?").all(runId) as Array<{ type: string; payload_json: string }>;
+}
+
+export function isLegacyCapacityContainmentCandidate(db: Database.Database, row: CapacityClaimRow, now = Date.now()): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(row.claim_id)
     && expired(row, now) && Boolean(row.execution_id)
-    && getRunOwnedProcessState(row.execution_id) === "absent";
+    && !hasLiveRecordedProvider(providerEvents(db, row.execution_id));
 }
 
 /** Lease expiry is necessary, never sufficient. The claim names the exact
  * acquiring process; detached tools do not retain the host slot. */
-export function isCapacityClaimContained(row: CapacityClaimRow, now = Date.now()): boolean {
-  return expired(row, now) && isOwnerProcessAbsent(row.claim_id);
+export function isCapacityClaimContained(db: Database.Database, row: CapacityClaimRow, now = Date.now()): boolean {
+  return expired(row, now) && isOwnerProcessAbsent(row.claim_id)
+    && !hasLiveRecordedProvider(providerEvents(db, row.execution_id));
 }
 
 export function hasUncontainedCapacityClaims(db: Database.Database, allowLegacyContainment = false): boolean {
   return (db.prepare("SELECT claim_id, execution_id, lease_expires_at FROM execution_capacity_claims").all() as CapacityClaimRow[])
-    .some(row => !isCapacityClaimContained(row) && !(allowLegacyContainment && isLegacyCapacityContainmentCandidate(row)));
+    .some(row => !isCapacityClaimContained(db, row) && !(allowLegacyContainment && isLegacyCapacityContainmentCandidate(db, row)));
 }
 
 export interface ExecutionCapacityClaim {
@@ -106,7 +111,7 @@ export class ExecutionCapacityRepository {
   private containedExpired(now: number): CapacityClaimRow[] {
     const candidates = this.db.prepare("SELECT claim_id, execution_id, lease_expires_at FROM execution_capacity_claims WHERE lease_expires_at <= ?")
       .all(new Date(now).toISOString()) as CapacityClaimRow[];
-    return candidates.filter(row => isCapacityClaimContained(row, now));
+    return candidates.filter(row => isCapacityClaimContained(this.db, row, now));
   }
 
   private reclaimContained(contained: readonly CapacityClaimRow[]): void {

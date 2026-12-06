@@ -21,6 +21,7 @@ import {
   RunContinuationRunner,
   settleRunContinuation,
   requeueClaimedCapacityWait,
+  requeueContinuationAfterCapacity,
   deferCapacityBeforeAdmission,
   claimCapacityWaitNotice,
   hasPendingCapacityWait,
@@ -544,6 +545,40 @@ describe("ordinary Run continuation", () => {
 
     expect(db.updateRunFailed("run-capacity", "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
     expect(claimDueRunContinuation(db, continuation.id, 61_000)?.state).toBe("claimed");
+    db.close();
+  });
+
+  it("preserves a consumed inspection allowance across durable capacity retries", () => {
+    const { db } = setup();
+    const continuation = requestForActiveRun(db, {
+      originRunId: "run-capacity-inspected", surfaceIdentity: "telegram:interactive", chatKey: "123",
+      provider: "codex", reason: "uncertain provider execution", afterSeconds: 5, capacityWait: true,
+      reconciliationUsed: true,
+    }, 1_000);
+    expect(db.updateRunFailed(continuation.originRunId, "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
+    const claimed = claimDueRunContinuation(db, continuation.id, 6_000)!;
+    requeueClaimedCapacityWait(db, continuation.id, 7_000, claimed.claimToken);
+    expect(listRunContinuations(db)[0]).toMatchObject({ state: "pending", reconciliationUsed: true });
+    db.close();
+  });
+
+  it("preserves a consumed allowance when a linked provider quota rejection requeues the wait", () => {
+    const { db } = setup();
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "124" };
+    const wait = requestForActiveRun(db, {
+      originRunId: "run-capacity-provider-retry", ...identity,
+      provider: "codex", reason: "uncertain provider execution", afterSeconds: 5, capacityWait: true,
+    }, 1_000);
+    expect(db.updateRunFailed(wait.originRunId, "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
+    const claimed = claimDueRunContinuation(db, wait.id, 6_000)!;
+    db.insertRun("capacity-successor", identity, "codex");
+    expect(linkCapacityContinuationRun(db, wait.id, claimed.claimToken!, "capacity-successor")).toBe(true);
+    expect(db.updateRunFailed("capacity-successor", "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    expect(requeueContinuationAfterCapacity(db, wait.id, claimed.claimToken!, lane, {
+      kind: "provider", runId: "capacity-successor", opportunity: {}, reconciliationUsed: true,
+    })).toBe(true);
+    expect(listRunContinuations(db)[0]).toMatchObject({ state: "pending", reconciliationUsed: true });
     db.close();
   });
 

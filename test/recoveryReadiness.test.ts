@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, type BridgeDb, type ExecutionLaneHandle } from "../src/db.js";
@@ -75,6 +75,28 @@ describe("abandoned-lane recovery guards", () => {
       await new Promise((resolve) => provider.once("exit", resolve));
     }
     expect(db.recoverLane(SURFACE, "chat-1")).toEqual([]);
+  });
+
+  it("keeps an expired lane while the recorded supervised provider is still alive", async () => {
+    const db = openOwned(DEAD_OWNER);
+    crashedLane(db);
+    expire(db);
+    const provider = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      await new Promise((resolve) => provider.once("spawn", resolve));
+      const stat = readFileSync(`/proc/${provider.pid}/stat`, "utf8");
+      const startTicks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      db.insertEvent("run-a", 1, "run.started", new Date().toISOString(), {
+        type: "run.started", runId: "run-a", process: { pid: provider.pid, startTicks },
+      });
+      expect(db.recoverLane(SURFACE, "chat-1")).toEqual([]);
+      expect(db.getRun("run-a").status).toBe("running");
+      expect(db.acquireLock(SURFACE, "chat-1")).toBeNull();
+    } finally {
+      provider.kill("SIGKILL");
+      await new Promise((resolve) => provider.once("exit", resolve));
+    }
+    expect(db.recoverLane(SURFACE, "chat-1")).toHaveLength(1);
   });
 
   it("settles the Run, its claims and its lock together, once, with audit evidence", () => {

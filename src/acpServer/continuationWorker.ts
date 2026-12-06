@@ -45,7 +45,8 @@ export async function resumeOutwardCapacityWait(
       attachments: retained,
       signal: new AbortController().signal,
       onUpdate: () => undefined,
-      capacityResume: { id: wait.id, claimToken: wait.claimToken },
+      capacityResume: { id: wait.id, claimToken: wait.claimToken,
+        ...(wait.reconciliationUsed ? { reconciliationUsed: true as const } : {}) },
       ordinaryContinuations: wait.outward.ordinaryContinuations === true,
     });
     return true;
@@ -102,6 +103,7 @@ export async function resumeOutwardOrdinaryContinuation(
       onUpdate: () => undefined,
       ordinaryResume: {
         id: wake.id, claimToken: wake.claimToken, provider: wake.provider,
+        ...(wake.reconciliationUsed ? { reconciliationUsed: true as const } : {}),
         ...(recovery ? recovery : providerSessionId ? { providerSessionId } : {}),
       },
       // A busy Workstream is admitted to the existing durable Core queue;

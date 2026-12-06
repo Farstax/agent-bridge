@@ -47,6 +47,24 @@ export function isOwnerProcessAbsent(ownedId: string): boolean {
   return boot !== match[1] || isProcessInstanceAbsent(Number(match[2]), match[3]);
 }
 
+/** A supervised provider remains part of its Run's owner after the Bridge
+ * process exits. Detached tools are deliberately absent from run.started. */
+export function hasLiveRecordedProvider(events: readonly { type?: string; payload_json?: string }[]): boolean {
+  for (const event of events) {
+    if (event.type !== "run.started" || typeof event.payload_json !== "string") continue;
+    let payload: unknown;
+    try { payload = JSON.parse(event.payload_json); } catch { continue; }
+    if (!payload || typeof payload !== "object") continue;
+    const process = (payload as { process?: unknown }).process;
+    if (!process || typeof process !== "object") continue;
+    const { pid, startTicks } = process as { pid?: unknown; startTicks?: unknown };
+    if (!Number.isSafeInteger(pid) || typeof startTicks !== "string" || !/^\d+$/.test(startTicks)) return true;
+    if (!isProcessInstanceAbsent(pid as number, startTicks)) return true;
+  }
+  return false;
+}
+
+
 /** Every supervised provider child, and whatever it starts, inherits these. */
 export const RUN_MARKER_ENV = "AGENT_BRIDGE_RUN_ID";
 export const ACQUISITION_MARKER_ENV = "AGENT_BRIDGE_ACQUISITION_ID";

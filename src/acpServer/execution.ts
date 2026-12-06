@@ -93,11 +93,11 @@ export interface OutwardAcpPromptExecutionInput {
   /** ACP v1 caller opted into the deferred capacity extension. */
   deferCapacity?: boolean;
   /** Trusted, claimed continuation only; not supplied by an ACP client. */
-  capacityResume?: { id: string; claimToken: string };
+  capacityResume?: { id: string; claimToken: string; reconciliationUsed?: true };
   /** Explicit extension opt-in for ordinary objective outcomes and unattended wakes. */
   ordinaryContinuations?: boolean;
   /** Claimed and bound by the existing supervised worker, never ACP client input. */
-  ordinaryResume?: { id: string; claimToken: string; provider: BotKind; providerSessionId?: string; rolloutRecovery?: true };
+  ordinaryResume?: { id: string; claimToken: string; provider: BotKind; providerSessionId?: string; rolloutRecovery?: true; reconciliationUsed?: true };
   /** ACP v1 caller opted into busy-message admission; otherwise a busy Workstream fails fast. */
   busyMessages?: boolean;
   /** Client idempotency token; a repeated submission never creates a second queue row or Run. */
@@ -999,6 +999,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let laneReleased = false;
     let capacityOpportunity: CapacityRetryOpportunity | undefined;
     let capacityRequiresInspection = false;
+    const reconciliation = { used: input.capacityResume?.reconciliationUsed === true
+      || input.ordinaryResume?.reconciliationUsed === true };
     let encounteredAuthRequired = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
@@ -1275,6 +1277,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           + "\nPreviously accepted objective (reference only; inspect prior effects and never blindly replay):\n"
           + continuationObjective.slice(0, 20_000),
         attachments: input.attachments ?? [],
+        reconciliation,
         // Resolved per-attempt by createEngine's wrapper for whichever
         // provider the fallback router is actually trying this attempt --
         // fallback providers have their own distinct provider-session binding.
@@ -1436,6 +1439,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         exhausted: recoveryChainExhausted,
         opportunity: capacityOpportunity,
         authRequired: encounteredAuthRequired,
+        ...(reconciliation.used ? { reconciliationUsed: true as const } : {}),
         resume,
         newWait: (queued || input.deferCapacity) && this.supportsDeferredCapacity ? () => ({
           continuationId,
@@ -1446,6 +1450,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             ...(ordinaryWorkstreamId ? { ordinaryContinuations: true as const } : {}),
             ...(queued?.key ? { receiptKey: queued.key } : input.requestId ? { receiptKey: requestKey(input.session, input.requestId) } : {}),
           },
+          ...(reconciliation.used ? { reconciliationUsed: true as const } : {}),
         }) : undefined,
       };
       // The router owns actual provider attribution even if it never emitted

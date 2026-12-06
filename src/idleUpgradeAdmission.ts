@@ -221,7 +221,7 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
   `).all() as Array<{ surfaceIdentity: string | null; chatKey: string | null }>;
   const capacity = db.prepare(`SELECT c.claim_id, c.execution_id, c.lease_expires_at, r.surface_identity AS surfaceIdentity, r.chat_id AS chatKey
     FROM execution_capacity_claims c LEFT JOIN bridge_runs r ON r.run_id = c.execution_id`).all() as Array<{ claim_id: string; execution_id: string; lease_expires_at: string; surfaceIdentity: string | null; chatKey: string | null }>;
-  for (const lane of [...ingress, ...capacity.filter(row => !isCapacityClaimContained(row))]) {
+  for (const lane of [...ingress, ...capacity.filter(row => !isCapacityClaimContained(db, row))]) {
     if (!lane.surfaceIdentity || !lane.chatKey) return false;
     if (conversationDirectorySettingKey({ surfaceIdentity: lane.surfaceIdentity, chatKey: lane.chatKey }) === directoryKey) return false;
   }
@@ -339,7 +339,7 @@ export function reconcileContainedLegacyCapacityClaims(db: Database.Database, re
   const now = Date.now();
   // Do not let a survivor of the old cohort or an unreadable process table
   // become a reclaimed slot, even under the rollout fence.
-  if (rows.some(row => !isLegacyCapacityContainmentCandidate(row, now))) {
+  if (rows.some(row => !isLegacyCapacityContainmentCandidate(db, row, now))) {
     throw new Error("legacy capacity claim containment is unproven");
   }
   const at = new Date(now).toISOString();
