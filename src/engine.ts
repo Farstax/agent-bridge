@@ -2707,8 +2707,6 @@ export class BridgeEngine {
       const recoveryPrompt = () => {
         if (readProviderFailureEvidence(error)?.promptSubmitted === false) return prompt;
         (body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt = true;
-        (body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt = true;
-        (body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt = true;
         body.suppressTransientRetry = true;
         return prependProviderFallbackContinuation(`Sanitised original error: ${toUserMessage(error instanceof Error ? error : new Error(String(error))).slice(0, 1_000)}\n\n${prompt}`);
       };
