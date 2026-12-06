@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { afterEach, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 
@@ -19,7 +19,7 @@ vi.mock("node:fs", async (original) => {
     return (fs.readFileSync as any)(path, ...args);
   }) as typeof fs.readFileSync };
 });
-import { abortCliProcessAndWait, killChildTree } from "../src/cliSupervisor.js";
+import { abortCliProcessAndWait, isChildRunning, killChildTree } from "../src/cliSupervisor.js";
 import { runCliAsync } from "../src/cli.js";
 
 afterEach(() => { observation.pid = 0; observation.mode = "normal"; observation.synthetic = ""; vi.restoreAllMocks(); });
@@ -49,10 +49,10 @@ it.each(["missing", "reused"] as const)("does not signal a child when its instan
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(groupCalls).toBe(1);
     expect(childCalls).toBe(1);
-    if (mode === "reused") await termination;
+    if (mode === "reused") await expect(termination).rejects.toThrow("process identity is reused");
     else {
       denied = false; observation.mode = "normal";
-      await termination;
+      await expect(termination).rejects.toThrow("process identity is unobservable");
     }
   } finally {
     denied = false; observation.mode = "normal"; group.mockRestore(); childSignal.mockRestore();
@@ -78,7 +78,8 @@ it("never targets a recycled PID when termination starts after the child exited"
   expect(group.mock.calls.filter(([target, signal]) => target === -pid && signal !== 0)).toHaveLength(0);
 });
 
-it("does not signal a replacement PID observed after the supervised child started", async () => {
+it("returns an explicit cancellation failure when child identity becomes unobservable", async () => {
+  const mode = "missing" as const;
   let pid = 0; let groupCalls = 0; let denied = true;
   const execution = runCliAsync(process.execPath, ["-e", "setTimeout(()=>process.exit(0),1000)"], process.cwd(), {
     chatId: "reused-after-spawn", killGraceMs: 50,
@@ -86,22 +87,35 @@ it("does not signal a replacement PID observed after the supervised child starte
     onEvent: (event) => { if (event.type === "run.started") pid = event.process?.pid ?? 0; },
   }).catch(() => undefined);
   await vi.waitFor(() => expect(pid).toBeGreaterThan(0));
-  observation.pid = pid; observation.mode = "reused";
+  observation.pid = pid;
   const realKill = process.kill.bind(process);
   const group = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
-    if (denied && target === -pid && signal !== 0) { groupCalls++; return true; }
-    if (denied && target === pid && signal !== 0) return true;
+    if (denied && target === -pid && signal !== 0) {
+      groupCalls++;
+      observation.mode = mode;
+      throw Object.assign(new Error("denied"), { code: "EPERM" });
+    }
     return realKill(target, signal);
   }) as typeof process.kill);
+  let childCalls = 0;
+  const childKill = vi.spyOn(ChildProcess.prototype, "kill").mockImplementation(function (this: ChildProcess) {
+    if (this.pid === pid && denied) { childCalls++; return false; }
+    return false;
+  });
   const stop = abortCliProcessAndWait("reused-after-spawn");
+  const observedStop = stop.catch((error) => error);
   try {
     await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(groupCalls).toBe(0);
+    expect(groupCalls).toBe(1);
+    expect(childCalls).toBe(1);
+    expect(await observedStop).toMatchObject({ message: expect.stringContaining("process identity is unobservable") });
+    expect(isChildRunning("reused-after-spawn")).toBe(true);
     denied = false; observation.mode = "normal";
-    await Promise.all([stop, execution]);
+    await execution;
   } finally {
     denied = false; observation.mode = "normal"; group.mockRestore();
+    childKill.mockRestore();
     try { realKill(-pid, "SIGKILL"); } catch { /* gone */ }
-    await Promise.all([stop, execution]);
+    await Promise.all([observedStop, execution]);
   }
 }, 10_000);

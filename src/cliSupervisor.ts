@@ -154,12 +154,13 @@ export function killChildTree(child: ChildProcess, graceMs: number = defaultKill
   if (!pid) return Promise.resolve();
 
   const termination: ChildTermination = { promise: Promise.resolve(), escalateAt: Date.now() + graceMs };
-  termination.promise = new Promise((resolve) => {
+  termination.promise = new Promise((resolve, reject) => {
     let finished = false;
-    const finish = (waitForClose = true) => {
+    const finish = (waitForClose = true, error?: Error) => {
       if (!waitForClose) {
         for (const stream of child.stdio) stream?.destroy();
-        resolve();
+        if (error) reject(error);
+        else resolve();
         return;
       }
       void afterExit().then(resolve);
@@ -168,12 +169,18 @@ export function killChildTree(child: ChildProcess, graceMs: number = defaultKill
       if (finished) return;
       const now = Date.now();
       const observedTicks = readProcessStartTicks(pid);
+      if (!startTicks && observedTicks) startTicks = observedTicks;
       const leaderSettled = child.exitCode !== null || child.signalCode !== null;
       const ownershipLost = Boolean(startTicks && observedTicks && observedTicks !== startTicks);
-      const ownershipUnobservable = Boolean(startTicks && !observedTicks);
-      if (leaderSettled || ownershipLost || ownershipUnobservable) {
+      const ownershipUnobservable = !observedTicks;
+      if (leaderSettled) {
         finished = true;
         finish(false);
+        return;
+      }
+      if (ownershipLost || ownershipUnobservable) {
+        finished = true;
+        finish(false, new Error(`Refusing to signal supervised child ${pid}: process identity is ${ownershipLost ? "reused" : "unobservable"}`));
         return;
       }
       const live = child.exitCode === null && child.signalCode === null;
@@ -190,6 +197,9 @@ export function killChildTree(child: ChildProcess, graceMs: number = defaultKill
     poll();
   });
   identity[CHILD_TERMINATION] = termination;
+  // Some callers are deliberately fire-and-forget. Keep unsafe-ownership
+  // failures observable to awaiters without creating an unhandled rejection.
+  void termination.promise.catch(() => undefined);
   return termination.promise;
 }
 
