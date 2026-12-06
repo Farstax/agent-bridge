@@ -144,6 +144,14 @@ describe("resident outward worker", () => {
     let peak = 0;
     let detachedPid = 0;
     let detachedStart: string | null = null;
+    const detachedExecuting = () => {
+      if (!detachedStart || readProcessStartTicks(detachedPid) !== detachedStart) return false;
+      try {
+        const stat = readFileSync(`/proc/${detachedPid}/stat`, "utf8");
+        const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+        return state !== "Z" && state !== "X";
+      } catch { return false; }
+    };
     const monitor = setInterval(() => {
       peak = Math.max(peak, db.executionCapacityCount());
     }, 20);
@@ -156,12 +164,12 @@ describe("resident outward worker", () => {
         `A Run did not settle: ${errors}`);
       expect(db.raw.prepare("SELECT COUNT(*) AS n FROM execution_locks WHERE surface = ? AND chat_key = ?").get("acp:outward", "acp:a")).toMatchObject({ n: 0 });
       expect(db.executionCapacityCount()).toBe(0);
+      expect(detachedExecuting(), "the detached tool should still be executing after A settles").toBe(true);
       await until(() => db.pendingMsgCount("acp:outward", "acp:b") === 0, `B was starved: ${errors}`);
       enqueue("c", "work C");
       await until(() => db.pendingMsgCount("acp:outward", "acp:c") === 0, `C was starved: ${errors}`);
       expect(peak).toBeLessThanOrEqual(2);
-      expect(readProcessStartTicks(detachedPid)).toBe(detachedStart);
-      expect(() => process.kill(detachedPid, 0)).not.toThrow();
+      expect(detachedExecuting(), "the detached tool should survive while B and C complete").toBe(true);
       const runs = db.raw.prepare("SELECT chat_id, status FROM bridge_runs WHERE surface_identity = ? ORDER BY chat_id").all("acp:outward");
       expect(runs).toHaveLength(3);
       expect(runs).toEqual(expect.arrayContaining([{ chat_id: "acp:b", status: "done" }, { chat_id: "acp:c", status: "done" }, expect.objectContaining({ chat_id: "acp:a" })]));
