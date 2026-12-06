@@ -31,7 +31,7 @@ function releaseFixture(options: { declared?: boolean; installer?: boolean; comp
   writeFileSync(rolloutDb, "export {};\n");
   writeFileSync(rolloutImpl, "export {};\n");
   if (options.installer !== false) {
-  writeFileSync(installer, `#!/bin/sh\nset -eu\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = verify ]; then\n  [ -f "$HOST_COMPONENT_STATE" ] || exit 4\n  echo host_component_health=healthy\n  exit 0\nfi\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = prepare ] && [ "\${HOST_COMPONENT_PREPARE_FAIL:-}" = 1 ]; then exit 8; fi\nprintf '%s\\n' "\${AGENT_BRIDGE_STT_ROOT:-}" > "\${HOST_COMPONENT_STATE}.stt-root"\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = commit ] && [ ! -f "$HOST_COMPONENT_STATE" ]; then exit 7; fi\nif [ -f "$HOST_COMPONENT_STATE" ]; then\n  echo host_component_status=no_op\nelse\n  : > "$HOST_COMPONENT_STATE"\n  echo host_component_status=converged\nfi\n`);
+  writeFileSync(installer, `#!/bin/sh\nset -eu\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = verify ]; then\n  [ "\${HOST_COMPONENT_VERIFY_FAIL:-}" != 1 ] || exit 5\n  [ -f "$HOST_COMPONENT_STATE" ] || exit 4\n  echo host_component_health=healthy\n  exit 0\nfi\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = prepare ] && [ "\${HOST_COMPONENT_PREPARE_FAIL:-}" = 1 ]; then exit 8; fi\nif [ -z "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" ] && [ "\${HOST_COMPONENT_CONVERGE_FAIL:-}" = 1 ]; then exit 9; fi\nprintf '%s\\n' "\${AGENT_BRIDGE_STT_ROOT:-}" > "\${HOST_COMPONENT_STATE}.stt-root"\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = commit ] && [ ! -f "$HOST_COMPONENT_STATE" ]; then exit 7; fi\nif [ -f "$HOST_COMPONENT_STATE" ]; then\n  echo host_component_status=no_op\nelse\n  : > "$HOST_COMPONENT_STATE"\n  echo host_component_status=converged\nfi\n`);
   }
 
   const files = [
@@ -282,6 +282,119 @@ m.prepare_release_host_components(Path(sys.argv[2]), Path(sys.argv[3]), '${COMMI
       encoding: "utf8", env: { ...process.env, HOST_COMPONENT_STATE: fixture.state, HOST_COMPONENT_PREPARE_FAIL: "1" },
     })).toThrow();
     expect(existsSync(join(fixture.root, ".host-components-prepared", `${COMMIT}.json`))).toBe(false);
+  });
+
+  it("allows an active rollback release whose obsolete prepare, verify, and converge fail when commit validates its installed payload", () => {
+    const fixture = releaseFixture();
+    writeFileSync(fixture.state, "ready\n");
+    chmodSync(fixture.root, 0o755);
+    const target = "b".repeat(40);
+    mkdirSync(join(fixture.root, target));
+    const program = `
+import importlib.util, json, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('release_activate', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.production_mode = lambda: True
+m.validate_release_root = lambda path: path
+m.validate_release = lambda *args, **kwargs: None
+m.os.chown = lambda *args: None
+root, release, current = map(Path, sys.argv[2:])
+prepared = m.prepare_release_host_components(root, release, '${COMMIT}', current)
+converged = m.converge_active_release_host_components(root, current)
+os.unlink(current)
+os.symlink('${target}', current)
+rolled_back = m.activate(root, current, '${COMMIT}')
+print(json.dumps([prepared, converged, rolled_back], sort_keys=True))
+`;
+    const result = JSON.parse(execFileSync("python3", ["-c", program, ACTIVATE, fixture.root, join(fixture.root, COMMIT), fixture.current], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOST_COMPONENT_STATE: fixture.state,
+        HOST_COMPONENT_PREPARE_FAIL: "1",
+        HOST_COMPONENT_VERIFY_FAIL: "1",
+        HOST_COMPONENT_CONVERGE_FAIL: "1",
+      },
+    })) as [{ status: string; components: string[] }, { status: string; release: string }, string];
+    expect(result[0]).toEqual({ status: "prepared", components: ["test-component"] });
+    expect(result[1]).toMatchObject({ status: "no_op", release: COMMIT });
+    expect(result[2]).toBe(`activated ${COMMIT} (previous ${target})`);
+    expect(readlinkSync(fixture.current)).toBe(COMMIT);
+  });
+
+  it("refuses commit fallback for a non-active target release when prepare and verify fail", () => {
+    const fixture = releaseFixture();
+    writeFileSync(fixture.state, "ready\n");
+    chmodSync(fixture.root, 0o755);
+    const active = "b".repeat(40);
+    mkdirSync(join(fixture.root, active));
+    unlinkSync(fixture.current);
+    symlinkSync(active, fixture.current);
+    const program = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('release_activate', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.production_mode = lambda: True
+m.validate_release_root = lambda path: path
+m.validate_release = lambda *args, **kwargs: None
+m.os.chown = lambda *args: None
+m.prepare_release_host_components(Path(sys.argv[2]), Path(sys.argv[3]), '${COMMIT}', Path(sys.argv[4]))
+`;
+    expect(() => execFileSync("python3", ["-c", program, ACTIVATE, fixture.root, join(fixture.root, COMMIT), fixture.current], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOST_COMPONENT_STATE: fixture.state,
+        HOST_COMPONENT_PREPARE_FAIL: "1",
+        HOST_COMPONENT_VERIFY_FAIL: "1",
+      },
+    })).toThrow(/preparation failed/);
+    expect(existsSync(join(fixture.root, ".host-components-prepared", `${COMMIT}.json`))).toBe(false);
+  });
+
+  it("fails closed for an active rollback release when prepare, verify, converge, and commit all fail", () => {
+    const fixture = releaseFixture();
+    chmodSync(fixture.root, 0o755);
+    const env = {
+      ...process.env,
+      HOST_COMPONENT_STATE: fixture.state,
+      HOST_COMPONENT_PREPARE_FAIL: "1",
+      HOST_COMPONENT_VERIFY_FAIL: "1",
+      HOST_COMPONENT_CONVERGE_FAIL: "1",
+    };
+    const prepareProgram = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('release_activate', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.production_mode = lambda: True
+m.validate_release_root = lambda path: path
+m.validate_release = lambda *args, **kwargs: None
+m.os.chown = lambda *args: None
+m.prepare_release_host_components(Path(sys.argv[2]), Path(sys.argv[3]), '${COMMIT}', Path(sys.argv[4]))
+`;
+    expect(() => execFileSync("python3", ["-c", prepareProgram, ACTIVATE, fixture.root, join(fixture.root, COMMIT), fixture.current], {
+      encoding: "utf8",
+      env,
+    })).toThrow(/preparation failed/);
+    expect(existsSync(join(fixture.root, ".host-components-prepared", `${COMMIT}.json`))).toBe(false);
+
+    const convergeProgram = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('release_activate', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.production_mode = lambda: True
+m.validate_release_root = lambda path: path
+m.validate_release = lambda *args, **kwargs: None
+m.converge_active_release_host_components(Path(sys.argv[2]), Path(sys.argv[3]))
+`;
+    expect(() => execFileSync("python3", ["-c", convergeProgram, ACTIVATE, fixture.root, fixture.current], {
+      encoding: "utf8",
+      env,
+    })).toThrow(/convergence failed/);
   });
 
   it("passes Cursor preparation the configured runtime user's home despite a preserved root HOME", () => {
