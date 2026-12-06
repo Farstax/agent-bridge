@@ -46,6 +46,7 @@ interface ActiveExecution {
   lifecycleDone: Promise<void> | null;
   finishLifecycle: (() => void) | null;
   stdioAbort: AbortController | null;
+  cancellationCleanup: ReturnType<typeof killRunOwnedDescendants> | null;
 }
 
 const activeExecutions = new Map<number | string, ActiveExecution>();
@@ -226,7 +227,7 @@ function registerProcess(chatId: number | string, child: ChildProcess, runId: st
       void killChild(child, undefined, active.runId);
     }
   } else {
-    activeExecutions.set(chatId, { child, runId, abortRequested: false, lifecycleToken: null, lifecycleHandle: null, lifecycleDone: null, finishLifecycle: null, stdioAbort: null });
+    activeExecutions.set(chatId, { child, runId, abortRequested: false, lifecycleToken: null, lifecycleHandle: null, lifecycleDone: null, finishLifecycle: null, stdioAbort: null, cancellationCleanup: null });
   }
 }
 
@@ -244,6 +245,7 @@ export function beginExecutionLifecycle(chatId: number | string, handle: Executi
     lifecycleDone,
     finishLifecycle,
     stdioAbort: active?.stdioAbort ?? null,
+    cancellationCleanup: active?.cancellationCleanup ?? null,
   });
   return token;
 }
@@ -305,7 +307,8 @@ export async function abortCliProcessAndWait(chatId: number | string, graceMs?: 
   // Normal provider settlement never scans or kills detached tools. Explicit
   // cancellation gets one bounded cleanup attempt against exact Run markers.
   if (active.runId && active.abortRequested === "cancel") {
-    const state = await killRunOwnedDescendants(active.runId, graceMs ?? defaultKillGraceMs());
+    active.cancellationCleanup ??= killRunOwnedDescendants(active.runId, graceMs ?? defaultKillGraceMs());
+    const state = await active.cancellationCleanup;
     if (state !== "absent") throw new Error(`Run cancellation cleanup is ${state}; detached work may remain`);
   }
   return true;
