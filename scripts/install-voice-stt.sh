@@ -16,7 +16,6 @@ WHISPER_ARCHIVE_URL="https://github.com/ggml-org/whisper.cpp/releases/download/$
 MODEL_NAME="ggml-base.en-q5_1.bin"
 MODEL_SHA256="4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f"
 MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${MODEL_NAME}"
-FFMPEG_PACKAGE_VERSION="7:6.1.1-3ubuntu5"
 COMPONENT_DIR="${COMPONENTS_DIR}/${WHISPER_RELEASE}"
 CHANGED=0
 SHARED_ENV_TMP=""
@@ -81,15 +80,15 @@ chown root:root "${STT_ROOT}" "${COMPONENTS_DIR}" "${MODELS_DIR}"
 chmod 0755 "${STT_ROOT}" "${COMPONENTS_DIR}" "${MODELS_DIR}"
 
 installed_ffmpeg="$(dpkg-query -W -f='${Version}' ffmpeg 2>/dev/null || true)"
-if [[ "${installed_ffmpeg}" != "${FFMPEG_PACKAGE_VERSION}" ]]; then
+if [[ -z "${installed_ffmpeg}" || ! -x /usr/bin/ffmpeg || ! -x /usr/bin/ffprobe ]]; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
-  apt-get install -y --no-install-recommends "ffmpeg=${FFMPEG_PACKAGE_VERSION}"
+  apt-get install -y --no-install-recommends ffmpeg
   CHANGED=1
+  installed_ffmpeg="$(dpkg-query -W -f='${Version}' ffmpeg 2>/dev/null || true)"
 fi
-[[ -x /usr/bin/ffmpeg && -x /usr/bin/ffprobe ]] || fail "pinned ffmpeg installation did not provide ffmpeg and ffprobe"
-[[ "$(dpkg-query -W -f='${Version}' ffmpeg 2>/dev/null || true)" == "${FFMPEG_PACKAGE_VERSION}" ]] \
-  || fail "ffmpeg package version does not match ${FFMPEG_PACKAGE_VERSION}"
+[[ -n "${installed_ffmpeg}" && -x /usr/bin/ffmpeg && -x /usr/bin/ffprobe ]] \
+  || fail "ffmpeg installation did not provide ffmpeg and ffprobe"
 
 work="$(mktemp -d "${STT_ROOT}/.install-${WHISPER_RELEASE}.XXXXXX")"
 cleanup() {
@@ -150,10 +149,12 @@ try:
         "whisperArchiveSha256": "f4cfc1f969a13805908fb72043ce7cc896eb42e0b8afbe841dc8e7298923b061",
         "model": "ggml-base.en-q5_1.bin",
         "modelSha256": "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
-        "ffmpegPackageVersion": "7:6.1.1-3ubuntu5",
     }
     if any(manifest.get(k) != v for k, v in expected.items()):
         raise ValueError("manifest identity mismatch")
+    ffmpeg_version = manifest.get("ffmpegPackageVersion")
+    if not isinstance(ffmpeg_version, str) or not ffmpeg_version.strip():
+        raise ValueError("manifest ffmpegPackageVersion missing")
     executable = component / manifest["whisperExecutable"]
     if component.resolve() not in executable.absolute().parents:
         raise ValueError("unsafe executable path")
@@ -212,7 +213,7 @@ PY
   find "${staging}" -type f -exec chmod 0444 {} +
   chmod 0555 "${whisper_path}"
 
-  python3 - "${staging}/manifest.json" "${relative_whisper}" "${whisper_sha}" <<'PY'
+  python3 - "${staging}/manifest.json" "${relative_whisper}" "${whisper_sha}" "${installed_ffmpeg}" <<'PY'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 manifest = {
@@ -224,7 +225,7 @@ manifest = {
     "whisperExecutableSha256": sys.argv[3],
     "model": "ggml-base.en-q5_1.bin",
     "modelSha256": "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
-    "ffmpegPackageVersion": "7:6.1.1-3ubuntu5",
+    "ffmpegPackageVersion": sys.argv[4],
 }
 path.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 PY
@@ -269,7 +270,7 @@ if (( print_required_bytes == 1 )); then
     component_bytes=$(( (archive_length + model_length) * 2 ))
   fi
   installed_ffmpeg="$(dpkg-query -W -f='${Version}' ffmpeg 2>/dev/null || true)"
-  if [[ "${installed_ffmpeg}" != "${FFMPEG_PACKAGE_VERSION}" ]]; then
+  if [[ -z "${installed_ffmpeg}" || ! -x /usr/bin/ffmpeg || ! -x /usr/bin/ffprobe ]]; then
     ffmpeg_bytes=67108864
   fi
   printf '%s\n' $((component_bytes + ffmpeg_bytes))
@@ -278,8 +279,8 @@ fi
 
 if [[ "$phase" == verify ]]; then
   valid_component || fail "installed voice transcription component failed checksum validation"
-  [[ "$(dpkg-query -W -f='${Version}' ffmpeg 2>/dev/null || true)" == "${FFMPEG_PACKAGE_VERSION}" ]] \
-    || fail "ffmpeg package version does not match ${FFMPEG_PACKAGE_VERSION}"
+  [[ -n "$(dpkg-query -W -f='${Version}' ffmpeg 2>/dev/null || true)" && -x /usr/bin/ffmpeg && -x /usr/bin/ffprobe ]] \
+    || fail "ffmpeg and ffprobe are unavailable"
   [[ -L "${CURRENT_LINK}" && "$(readlink "${CURRENT_LINK}")" == "components/${WHISPER_RELEASE}" ]] \
     || fail "voice current pointer does not match the release-locked component"
   [[ -f "${SHARED_ENV_FILE}" && ! -L "${SHARED_ENV_FILE}" ]] \
@@ -344,5 +345,6 @@ publish_shared_runtime_contract
 
 status="no_op"
 [[ "${CHANGED}" == "0" ]] || status="converged"
-echo "voice STT ready: whisper.cpp ${WHISPER_RELEASE}, ${MODEL_NAME}, ffmpeg ${FFMPEG_PACKAGE_VERSION}"
+installed_ffmpeg="$(dpkg-query -W -f='${Version}' ffmpeg 2>/dev/null || true)"
+echo "voice STT ready: whisper.cpp ${WHISPER_RELEASE}, ${MODEL_NAME}, ffmpeg ${installed_ffmpeg}"
 echo "host_component_status=${status}"

@@ -26,7 +26,6 @@ export const WHISPER_CPP_SOURCE_COMMIT = "52a939a2a762224e255d366c1182b2af4dd1a0
 export const WHISPER_CPP_UBUNTU_X64_ARCHIVE_SHA256 = "f4cfc1f969a13805908fb72043ce7cc896eb42e0b8afbe841dc8e7298923b061";
 export const WHISPER_CPP_MODEL_NAME = "ggml-base.en-q5_1.bin";
 export const WHISPER_CPP_MODEL_SHA256 = "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f";
-export const PINNED_FFMPEG_PACKAGE_VERSION = "7:6.1.1-3ubuntu5";
 
 const DEFAULT_STT_ROOT = process.env.AGENT_BRIDGE_STT_ROOT || DEFAULT_VOICE_STT_ROOT;
 const DEFAULT_COMPONENT_ROOT = join(DEFAULT_STT_ROOT, "current");
@@ -511,7 +510,8 @@ async function preflightWhisperRuntime(overrides: WhisperCppPaths = {}) {
       || manifest.whisperArchiveSha256 !== WHISPER_CPP_UBUNTU_X64_ARCHIVE_SHA256
       || manifest.model !== WHISPER_CPP_MODEL_NAME
       || manifest.modelSha256 !== WHISPER_CPP_MODEL_SHA256
-      || manifest.ffmpegPackageVersion !== PINNED_FFMPEG_PACKAGE_VERSION
+      || typeof manifest.ffmpegPackageVersion !== "string"
+      || manifest.ffmpegPackageVersion.trim().length === 0
     ) throw new Error("Voice transcription runtime manifest does not match the pinned component contract.");
     const whisperPath = resolve(paths.componentRoot, manifest.whisperExecutable);
     if (!isPathInside(paths.componentRoot, whisperPath)) throw new Error("Voice transcription runtime manifest contains an unsafe executable path.");
