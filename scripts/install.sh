@@ -286,7 +286,6 @@ resolve_binary() {
 
 require_node
 ensure_target_user
-
 if [[ "${SKIP_CLI_INSTALL}" != "1" ]]; then
   (cd "${REPO_DIR}" && npm install)
   (cd "${REPO_DIR}" && npm run build)

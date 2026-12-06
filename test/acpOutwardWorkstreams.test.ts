@@ -322,6 +322,8 @@ describe("outward ACP Workstreams (#1101)", () => {
     const f = fixture();
     f.repo.create({ sessionId: "s1", conversationId: "acp:c1", cwd: f.root });
     expect(f.db.acquireLock(OUTWARD_ACP_SURFACE, "acp:c1")).not.toBeNull();
+    // The owner is alive and its admitted Run may still be executing.
+    f.db.insertRun("unreconciled", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" }, "codex");
     f.db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ? WHERE surface = ? AND chat_key = ?")
       .run(new Date(0).toISOString(), OUTWARD_ACP_SURFACE, "acp:c1");
     const attempts: Attempt[] = [];

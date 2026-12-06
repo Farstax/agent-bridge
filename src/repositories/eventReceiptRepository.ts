@@ -52,11 +52,12 @@ export class EventReceiptRepository {
   }
 
   /** Terminal transition for an in-flight receipt, with or without a Run. */
-  finish(id: number, input: { status: "completed" | "failed" | "cancelled" | "ambiguous"; result_reference?: string | null; error_class?: string | null }): void {
-    this.db.prepare(
-      // A settled receipt keeps only its identity; the message text is not retained.
-      `UPDATE event_receipts SET status = ?, result_reference = ?, error_class = ?, payload_json = '{}'
-       WHERE id = ? AND status IN ('dispatching', 'run_created')`
+  finish(id: number, input: { status: "completed" | "failed" | "cancelled" | "ambiguous"; result_reference?: string | null; error_class?: string | null; preservePayload?: boolean }): void {
+    this.db.prepare(input.preservePayload
+      ? `UPDATE event_receipts SET status = ?, result_reference = ?, error_class = ?
+         WHERE id = ? AND status IN ('dispatching', 'run_created')`
+      : `UPDATE event_receipts SET status = ?, result_reference = ?, error_class = ?, payload_json = '{}'
+         WHERE id = ? AND status IN ('dispatching', 'run_created')`
     ).run(input.status, input.result_reference ?? null, input.error_class ?? null, id);
   }
 

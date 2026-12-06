@@ -140,6 +140,7 @@ See the [FAQ](docs/FAQ.md) for the difference between agent Skills and enforced 
 Requirements:
 
 - Node.js 24+
+- Linux with `/usr/bin/setsid` and `/usr/bin/timeout` for detached login Skills.
 - npm
 - at least one authenticated provider CLI
 - a Telegram bot token and your Telegram user ID for the Telegram quick start

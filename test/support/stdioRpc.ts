@@ -8,9 +8,9 @@ export class StdioRpc {
   readonly child: ChildProcessWithoutNullStreams;
   stderr = "";
 
-  constructor(dbPath: string, workspaceRoot: string, controlDir: string) {
+  constructor(dbPath: string, workspaceRoot: string, controlDir: string, extraEnv: NodeJS.ProcessEnv = {}) {
     this.child = spawn(join(process.cwd(), "node_modules/.bin/tsx"), ["test/support/outwardBusyAgent.ts", dbPath, workspaceRoot, controlDir], {
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test" },
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "test", ...extraEnv },
     });
     this.child.stderr.on("data", (chunk) => { this.stderr += chunk; });
     this.child.stdout.on("data", (chunk) => {

@@ -127,6 +127,62 @@ describe("durable queue recovery", () => {
     expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(2);
   });
 
+  it("retries durable recovery after a transient drain failure without new ingress", async () => {
+    vi.useFakeTimers();
+    const { current, setNow } = openForeignLeasePair("queue-durable-transient-drain");
+    const engine = makeEngine(current);
+    const handled: string[] = [];
+    engine.setQueuedMessageHandler(async (queued) => {
+      handled.push(queued.prompt);
+      return "committed";
+    });
+    await engine.handleMessages([message(1, "recover after transient failure")], CHAT_KEY);
+    expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(1);
+
+    const drain = vi.spyOn(engine as any, "_drainQueueAndUnlock").mockImplementationOnce(async (handle: any) => {
+      current.unlock(handle);
+      throw new Error("transient drain failure");
+    });
+    setNow(START + 90_001);
+    await vi.advanceTimersByTimeAsync(current.lockHeartbeatMs + 1);
+    expect(handled).toEqual([]);
+    expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(current.lockHeartbeatMs + 1);
+    expect(drain).toHaveBeenCalledTimes(2);
+    expect(handled).toEqual(["recover after transient failure"]);
+    expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(0);
+  });
+
+  it("retries durable recovery after a transient lane acquisition failure", async () => {
+    vi.useFakeTimers();
+    const { current, setNow } = openForeignLeasePair("queue-durable-transient-acquire");
+    const engine = makeEngine(current);
+    const handled: string[] = [];
+    engine.setQueuedMessageHandler(async (queued) => {
+      handled.push(queued.prompt);
+      return "committed";
+    });
+    current.enqueueMsg(SURFACE, CHAT_KEY, { prompt: "recover after acquisition failure", chatId: 100, chatType: "private", userId: 42 });
+    const acquire = vi.spyOn(engine as any, "_acquireLane").mockImplementationOnce(() => {
+      throw new Error("transient lane acquisition failure");
+    });
+    (engine as any)._scheduleQueueRecovery(CHAT_KEY, 1);
+
+    // The short recovery fires once and gets a transient acquisition error.
+    // There was no ingress-triggered durable recovery already armed.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(acquire).toHaveBeenCalledTimes(1);
+    expect(handled).toEqual([]);
+    expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(1);
+
+    setNow(START + 90_001);
+    await vi.advanceTimersByTimeAsync(current.lockHeartbeatMs + 1);
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(handled).toEqual(["recover after acquisition failure"]);
+    expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(0);
+  });
+
   it("does not revive queued work discarded by stop while recovery is armed", async () => {
     vi.useFakeTimers();
     const { current, setNow } = openForeignLeasePair("queue-durable-stop");
@@ -140,8 +196,11 @@ describe("durable queue recovery", () => {
     await engine.handleMessages([message(1, "discard me")], CHAT_KEY);
     expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(1);
 
-    await engine.handleUpdate(update(2, "/stop"), CHAT_KEY);
+    // The lane still belongs to another owner, so Stop discards at once but cannot confirm yet.
+    const stopping = engine.handleUpdate(update(2, "/stop"), CHAT_KEY);
     expect(current.pendingMsgCount(SURFACE, CHAT_KEY)).toBe(0);
+    await vi.advanceTimersByTimeAsync(6_000);
+    await stopping;
 
     setNow(START + 90_001);
     await vi.advanceTimersByTimeAsync(current.lockHeartbeatMs + 1);

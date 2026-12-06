@@ -98,7 +98,7 @@ describe("ProviderFallbackChain", () => {
       const available = new Set(["codex", "antigravity"]);
       const c = new ProviderFallbackChain(["codex", "claude", "antigravity"], db, "acp:outward",
         (provider) => available.has(provider));
-      expect(c.nextUntriedAvailable("acp:1", new Set(["codex"]), "codex")).toBe("antigravity");
+      expect(c.nextUntriedAvailable("acp:1", new Set(["codex"]))).toBe("antigravity");
       expect(c.advance("acp:1", "codex")).toBe("antigravity");
       expect(c.nextUntriedAvailable("acp:1", new Set(["codex", "antigravity"]))).toBeNull();
     });

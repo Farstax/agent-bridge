@@ -1,8 +1,53 @@
-import type { BridgeDb } from "../db.js";
+import type { BridgeDb, ExecutionLaneHandle } from "../db.js";
 import { RunRepository } from "../repositories/runRepository.js";
 import { finalizeRunTelemetry } from "../runTelemetry.js";
 import type { BridgeEvent } from "./types.js";
 import type { ConversationIdentity } from "../conversationIdentity.js";
+import { cancelOriginatingOrdinaryContinuation, listRunContinuations, requestRunContinuation, requeueContinuationAfterCapacity, type RequestRunContinuationInput, type RunContinuation } from "../runContinuation.js";
+import { providerCapacityWaitPolicy, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
+import type { RouteableBotKind } from "../types.js";
+import { settleQueueCorrelation, type QueueProjection } from "../queueDisposition.js";
+
+interface CapacityFailureDisposition {
+  exhausted: boolean;
+  opportunity?: CapacityRetryOpportunity;
+  authRequired: boolean;
+  reconciliationUsed?: true;
+  resume?: { id: string; claimToken: string };
+  /** The transport has authorised unattended recovery and retained its input. */
+  newWait?: () => Pick<RequestRunContinuationInput, "continuationId" | "retainedPendingMessageIds" | "delivery" | "outward" | "reconciliationUsed">;
+}
+
+type SettledStatus = "done" | "cancelled" | "failed";
+
+/** Everything Core needs to settle one admitted Run. Transports only project. */
+interface AcceptedRunSettlement {
+  lane: ExecutionLaneHandle;
+  runId: string;
+  /** Claimed queue rows this Run consumed, and the origin keys it answers. */
+  pendingIds: readonly number[];
+  correlationKeys: readonly string[];
+  claimToken?: string;
+  terminal:
+    /** `store` holds the staged completion or cancellation event. */
+    | { status: "done"; store: EventStore }
+    | { status: "cancelled"; reason: string; store?: EventStore }
+    | { status: "failed"; reason: string; capacity?: CapacityFailureDisposition; store?: EventStore };
+  /** Stop evidence, re-read inside the settlement transaction; it outranks every outcome. */
+  stopped?: () => string | null;
+  /** Transport history and session projection, before the Run becomes terminal. */
+  project?: (status: SettledStatus | "deferred", store: EventStore) => void;
+  projectReceipt?: QueueProjection;
+  projectDeferred?: (wait: RunContinuation | null) => void;
+}
+
+type AcceptedRunResult =
+  /** `retained`: no Run was admitted. `fenced`: Stop or recovery owns the input. */
+  | { kind: "retained" | "fenced" }
+  | { kind: "terminal"; status: SettledStatus }
+  | { kind: "deferred"; wait: RunContinuation | null };
+
+const TERMINAL_SETTLEMENT_RETRY_DELAY_MS = 250;
 
 /**
  * A dropped bridge_runs/bridge_events write leaves a run permanently
@@ -27,6 +72,7 @@ export class EventStore {
   private runInserted = false;
   private terminalPersisted = false;
   private pendingCompleted: Extract<BridgeEvent, { type: "run.completed" }> | null = null;
+  private pendingCancelled: Extract<BridgeEvent, { type: "run.cancelled" }> | null = null;
   private lastFailed: Extract<BridgeEvent, { type: "run.failed" }> | null = null;
   private attemptFailurePersisted = false;
 
@@ -44,13 +90,14 @@ export class EventStore {
     }
   }
 
-  /** Admit an already-fenced Run before provider dispatch. ACP requires the
-   * Run and its idempotent receipt/successor link in the same transaction;
-   * messaging can continue admitting on its first run.started event. Both
-   * reach this existing Run persistence owner. */
-  admitRun(runId: string, chatKey: string, bot: string): void {
+  /** Admit before provider dispatch; claimed input and the Run share one
+   * durable transaction on both interactive surfaces. */
+  admitRun(runId: string, chatKey: string, bot: string, pending: { handle: ExecutionLaneHandle; ids: readonly number[] }): void {
     if (this.runInserted) throw new Error("Run already admitted");
-    this.db.insertRun(runId, this._identityFor(chatKey), bot);
+    this.db.runInTransaction(() => {
+      this.db.insertRun(runId, this._identityFor(chatKey), bot, pending.handle);
+      if (pending.ids.length) this.db.linkPendingMsgsToRun(pending.handle, pending.ids, runId);
+    });
     this.runInserted = true;
   }
 
@@ -59,7 +106,9 @@ export class EventStore {
       if (event.type === "run.started") {
         this._persistRunStart(event);
       } else if (event.type === "run.cancelled") {
-        this._persistTerminal(event);
+        // Stage like run.completed so Run, queue and originating continuation
+        // settle together inside settleAcceptedRun's transaction.
+        this.pendingCancelled = event;
       } else if (event.type === "run.failed") {
         this._persistAttemptFailure(event);
       } else if (event.type === "acp.event" || event.type === "run.diagnostic") {
@@ -78,7 +127,7 @@ export class EventStore {
     this.pendingCompleted = event;
   }
 
-  /** Persist the queued run.completed event, or settle a recorded attempt failure. */
+  /** Persist the queued terminal event, or settle a recorded attempt failure. */
   finalize(): void {
     if (this.pendingCompleted) {
       const { runId, chatKey } = this.pendingCompleted;
@@ -93,6 +142,18 @@ export class EventStore {
         warnPersistenceFailure("finalize", runId, chatKey, error);
       }
       this.pendingCompleted = null;
+      this.pendingCancelled = null;
+      this.lastFailed = null;
+      return;
+    }
+    if (this.pendingCancelled) {
+      const { runId, chatKey } = this.pendingCancelled;
+      try {
+        this._persistTerminal(this.pendingCancelled);
+      } catch (error) {
+        warnPersistenceFailure("finalize", runId, chatKey, error);
+      }
+      this.pendingCancelled = null;
       this.lastFailed = null;
       return;
     }
@@ -104,6 +165,151 @@ export class EventStore {
       warnPersistenceFailure("finalize", runId, chatKey, error);
     }
     this.lastFailed = null;
+  }
+
+  /** Terminal writes use the RunRepository CAS. Retire only the failed/cancelled Run's ordinary wake,
+   * never a separately owned provider-capacity wait. */
+  private finalizeRun(runId: string, fallback?: { status: "failed" | "cancelled"; reason: string }): void {
+    this.db.runInTransaction(() => {
+      this.finalize();
+      const run = this.db.getRun(runId);
+      if (run?.status === "running" && fallback) {
+        if (fallback.status === "cancelled") this.db.updateRunCancelled(runId, fallback.reason);
+        else this.db.updateRunFailed(runId, fallback.reason);
+      }
+      const settled = this.db.getRun(runId);
+      if (settled?.status === "failed" || settled?.status === "cancelled") {
+        cancelOriginatingOrdinaryContinuation(this.db, runId, `originating Run ${settled.status}`);
+      }
+    });
+  }
+
+  /** Pure read used before staging an external attachment snapshot. The
+   * settlement transaction rechecks this same policy under the lane fence. */
+  static mayDeferCapacity(db: BridgeDb, runId: string, capacity?: CapacityFailureDisposition): boolean {
+    const run = db.getRun(runId);
+    return Boolean(run?.status === "running" && !run.outcome_status &&
+      capacity?.exhausted && capacity.opportunity && (capacity.resume || capacity.newWait));
+  }
+
+  /**
+   * The only settlement of an admitted Run: success, cancellation, failure and
+   * capacity deferral on every surface. The Run, its queue rows, the durable
+   * origin (receipt, routine or wake) and the transport projection commit
+   * together, so a crash leaves either running work or one final disposition.
+   */
+  static settleAcceptedRun(db: BridgeDb, input: AcceptedRunSettlement): AcceptedRunResult {
+    const { lane, runId } = input;
+    return db.runWithLockFence(lane, (): AcceptedRunResult => {
+      const run = db.getRun(runId);
+      if (!run) return { kind: "retained" };
+      if (run.surface_identity !== lane.surface || run.chat_id !== lane.chatKey) throw new Error("settlement Run authority lost");
+      const stopReason = input.stopped?.() ?? null;
+      const terminal = stopReason ? { status: "cancelled" as const, reason: stopReason } : input.terminal;
+      const ids = [...new Set(input.pendingIds)];
+      const owned = ids.filter((id) => db.ownsPendingClaim(lane, id));
+      // Only Stop may have retired this Run's accepted rows before it settled.
+      if (owned.length !== ids.length && terminal.status !== "cancelled") return { kind: "fenced" };
+      const capacity = terminal.status === "failed" ? terminal.capacity : undefined;
+      const defer = EventStore.mayDeferCapacity(db, runId, capacity);
+      if (run.status === "running") {
+        // A rolled-back settlement leaves staged events behind; they are not durable authority.
+        // Cancellation and failure reuse the admission store when it already holds the staged event.
+        const store = terminal.status === "done" ? terminal.store
+          : (terminal.store ?? new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId));
+        input.project?.(defer ? "deferred" : terminal.status, store);
+        store.finalizeRun(runId, terminal.status === "done" ? undefined : { status: terminal.status, reason: terminal.reason });
+        if (db.getRun(runId)?.status !== terminal.status) throw new Error("terminal Run settlement unavailable");
+      } else if (terminal.status === "done" && run.status !== "done") {
+        throw new Error("Run was already settled without this result");
+      }
+      if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
+      const status: SettledStatus = db.getRun(runId).status;
+      for (const key of input.correlationKeys) {
+        // Settle first: an absent projection must never skip the durable origin.
+        const disposition = settleQueueCorrelation(db, key, {
+          status, runId, ...(status === "failed" ? { reason: db.getRun(runId).error ?? undefined } : {}),
+        }, input.claimToken);
+        input.projectReceipt?.(key, disposition);
+      }
+      if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
+      return { kind: "terminal", status };
+    });
+  }
+
+  /** The lane was lost without a recovery that settled this Run. Its own owner
+   * may still record that the Run ended fenced; the terminal CAS keeps any
+   * settlement that another owner already made. */
+  static settleFencedRun(db: BridgeDb, runId: string): void {
+    if (db.getRun(runId)?.status === "running") new EventStore(db, undefined, runId).finalizeRun(runId, { status: "cancelled", reason: "fenced" });
+  }
+
+  /**
+   * Retry the terminal disposition of one already-admitted Run after its
+   * provider attempt has ended. Re-read durable status and lane ownership on
+   * every retry so a failed write can never replay provider execution or
+   * overwrite a terminal result committed by another owner.
+   */
+  static async settleAcceptedRunToTerminal(
+    db: BridgeDb,
+    lane: ExecutionLaneHandle,
+    runId: string,
+    settle: () => AcceptedRunResult,
+    onRetry: (attempt: number, error: unknown) => void,
+  ): Promise<void> {
+    for (let attempt = 1; db.raw.open; attempt += 1) {
+      try {
+        if (db.getRun(runId)?.status !== "running") return;
+        if (!db.ownsLock(lane)) {
+          EventStore.settleFencedRun(db, runId);
+          return;
+        }
+        const result = settle();
+        if (result.kind === "fenced") {
+          EventStore.settleFencedRun(db, runId);
+          return;
+        }
+        if (result.kind === "retained") throw new Error("terminal Run settlement was not admitted");
+        return;
+      } catch (error) {
+        onRetry(attempt, error);
+        if (!db.raw.open) return;
+        await new Promise((resolve) => setTimeout(resolve, TERMINAL_SETTLEMENT_RETRY_DELAY_MS));
+      }
+    }
+  }
+
+  private static transferToCapacityWait(
+    db: BridgeDb, input: AcceptedRunSettlement, capacity: CapacityFailureDisposition, bot: string, ids: readonly number[],
+  ): RunContinuation | null {
+    const { lane, runId } = input;
+    const retry = capacity.opportunity!;
+    let wait: RunContinuation | null = null;
+    let retained: readonly number[] = [];
+    if (capacity.resume) {
+      const { id, claimToken } = capacity.resume;
+      const prior = listRunContinuations(db, lane.surface).find(item => item.id === id);
+      if (!requeueContinuationAfterCapacity(db, id, claimToken, lane, {
+        kind: "provider", runId, opportunity: retry, reconciliationUsed: capacity.reconciliationUsed,
+      })) {
+        throw new Error("continuation capacity retry lost its claim");
+      }
+      retained = prior?.retainedPendingMessageIds ?? [];
+    } else {
+      wait = requestRunContinuation(db, {
+      ...capacity.newWait!(),
+        originRunId: runId, surfaceIdentity: lane.surface, chatKey: lane.chatKey,
+        provider: bot as RouteableBotKind,
+        reconciliationUsed: capacity.reconciliationUsed,
+        ...providerCapacityWaitPolicy(retry, capacity.authRequired),
+      });
+      retained = wait.retainedPendingMessageIds ?? [];
+    }
+    const retainedClaims = ids.filter(id => retained.includes(id));
+    if (retainedClaims.length) db.releasePendingRunLinks(lane, retainedClaims, runId);
+    if (!db.completePendingMsgs(lane, ids.filter(id => !retained.includes(id)))) throw new Error("capacity transfer lost its queue claim");
+    input.projectDeferred?.(wait);
+    return wait;
   }
 
   /** Store reducer-inert durable evidence without changing the Run terminal state. */
@@ -161,7 +367,7 @@ export class EventStore {
         if (!updated) throw new Error("running Run provider attribution update rejected");
       }
       // Each spawned provider process stays attributable to this Run.
-      if (e.process) {
+      if (e.process || this.seq === 0) {
         const nextSeq = this.seq + 1;
         this.db.insertEvent(e.runId, nextSeq, e.type, e.timestamp, e);
         this.seq = nextSeq;

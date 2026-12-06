@@ -7,7 +7,6 @@ import { type as eventType } from "../src/events/types.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { AcpCommands } from "../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
-import { recoverOutwardLanes } from "../src/acpServer/recovery.js";
 import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
 import { outwardCommandConfig } from "../src/acpServer/execution.js";
 
@@ -71,7 +70,7 @@ describe("outward ACP Stop confirmation", () => {
       expect(await remote.cancel(f.session)).toBe("pending");
       // Still executing: Run is running, the lane is still owned, no second Run exists.
       expect(f.db.getRun(runId)?.status).toBe("running");
-      expect(f.observer.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId, false)).toBeNull();
+      expect(f.observer.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBeNull();
       expect(running(f)).toHaveLength(1);
       expect(f.db.getSetting(`outward-cancel:${runId}`)).toBeTruthy();
       // A second Stop is equally unconfirmed, never success.
@@ -101,8 +100,8 @@ describe("outward ACP Stop confirmation", () => {
     const f = fixture(200);
     try {
       // A Run whose owner process is gone: durable `running` Run plus an expired lease.
-      const dead = openDb(join(f.root, "bridge.sqlite"), { databaseRole: "interactive", serviceId: "acp:outward/4194300/1", lockLeaseMs: 1 });
-      const lane = dead.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId, false)!;
+      const dead = openDb(join(f.root, "bridge.sqlite"), { databaseRole: "interactive", ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", lockLeaseMs: 1 });
+      const lane = dead.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId)!;
       dead.insertRun("orphan-run", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
       dead.close();
       void lane;
@@ -110,7 +109,7 @@ describe("outward ACP Stop confirmation", () => {
       const remote = f.make(f.observer, true);
       expect(await remote.cancel(f.session)).toBe("pending");
       expect(f.db.getRun("orphan-run")?.status).toBe("running");
-      await recoverOutwardLanes(f.db);
+      f.db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(f.db.getRun("orphan-run")?.status).toBe("failed");
       expect(await remote.cancel(f.session)).toBe("confirmed");
     } finally { f.cleanup(); }
@@ -169,15 +168,15 @@ describe("outward ACP Stop queue ownership", () => {
   it("keeps orphaned Runs fenced until restart recovery proves containment", async () => {
     const f = fixture(120);
     try {
-      const dead = openDb(join(f.root, "bridge.sqlite"), { databaseRole: "interactive", serviceId: "acp:outward/4194300/1", lockLeaseMs: 1 });
-      dead.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId, false);
+      const dead = openDb(join(f.root, "bridge.sqlite"), { databaseRole: "interactive", ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", lockLeaseMs: 1 });
+      dead.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId);
       dead.insertRun("orphan-run", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId }, "codex");
-      dead.admitMessage(OUTWARD_ACP_SURFACE, f.session.conversationId, { prompt: "accepted", chatId: "s1", chatType: "acp", scheduledOccurrenceKey: "acp-queue:dead" }, 5, true);
+      dead.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, { prompt: "accepted", chatId: "s1", chatType: "acp", scheduledOccurrenceKey: "acp-queue:dead" });
       dead.close();
       const stopper = f.make(f.observer, true);
       expect(await stopper.cancel(f.session)).toBe("pending");
       expect(f.db.dequeueMsgs(OUTWARD_ACP_SURFACE, f.session.conversationId)).toHaveLength(0);
-      await recoverOutwardLanes(f.db);
+      f.db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       expect(f.db.getRun("orphan-run")?.status).toBe("failed");
       stopper.reconcileStopFences();
       expect(await stopper.cancel(f.session)).toBe("confirmed");

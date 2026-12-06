@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { openDb } from "../src/db.js";
+import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import {
   MAX_CONSECUTIVE_AGENT_CONTINUATIONS,
   RunContinuationLimitError,
@@ -10,6 +11,7 @@ import {
   peekContinuationLimitNotice,
   recordContinuationLimitNotice,
   linkRunContinuationRun,
+  claimDueRunContinuation,
   linkCapacityContinuationRun,
   listRunContinuations,
   requestRunContinuation,
@@ -30,8 +32,21 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 type Db = ReturnType<typeof open>;
 /** Admit `runId` as the successor Run of the previous continuation, exactly as the engine does. */
 function admitContinuationRun(db: Db, runId: string, previousContinuationId: string | null, provider: "codex" | "claude" = "codex") {
+  const previous = previousContinuationId
+    ? listRunContinuations(db).find(wake => wake.id === previousContinuationId) : undefined;
+  let claimed: ReturnType<typeof claimDueRunContinuation> = null;
+  if (previous) {
+    const origin = db.getRun(previous.originRunId);
+    const nativeSession = `native-${origin.run_id}`;
+    persistProviderSession(db, scope, origin.bot, nativeSession, origin.run_id);
+    expect(db.updateRunCompleted(origin.run_id, "done", nativeSession)).toBe(true);
+    claimed = claimDueRunContinuation(db, previous.id, Date.parse(previous.dueAt));
+    expect(claimed).not.toBeNull();
+  }
   db.insertRun(runId, scope, provider);
-  if (previousContinuationId) expect(linkRunContinuationRun(db, previousContinuationId, runId)).toBe(true);
+  if (previousContinuationId) {
+    expect(linkRunContinuationRun(db, previousContinuationId, runId, claimed?.claimToken)).toBe(true);
+  }
 }
 /** Builds a chain of `count` agent-initiated continuations; returns the id of the last. */
 function buildChain(db: Db, count: number, start = 0): string | null {

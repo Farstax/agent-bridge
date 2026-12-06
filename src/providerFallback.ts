@@ -7,6 +7,29 @@
  */
 
 import type { BridgeDb } from "./db.js";
+import type { ConversationIdentity } from "./conversationIdentity.js";
+import type { RouteableBotKind } from "./types.js";
+import { persistProviderSession } from "./providers/sessionRuntime.js";
+import { resetAbandonedRunDisposition } from "./runOutcome.js";
+import { markHandoffRequired } from "./handoffState.js";
+
+/** Core-owned fresh-session handoff. The caller holds the lane fence for a
+ * live Run; manual selection has its own admission authority. Never carry an
+ * abandoned attempt's disposition or session into its successor. */
+export function prepareProviderHandoff(
+  db: BridgeDb, identity: ConversationIdentity, target: RouteableBotKind,
+  reason: string, abandonedRunId?: string,
+  freshInvocation = false,
+): void {
+  db.runInTransaction(() => {
+    if (abandonedRunId) resetAbandonedRunDisposition(db, abandonedRunId);
+    // A same-Run recovery explicitly supplies a fresh native invocation.
+    // Preserve the previous durable binding until its replacement succeeds.
+    // A new Run using the persisted pointer must clear it before admission.
+    if (!freshInvocation) persistProviderSession(db, identity, target, null);
+    markHandoffRequired(db, identity.surfaceIdentity, identity.chatKey, target, reason);
+  });
+}
 
 export class ProviderFallbackChain {
   private readonly chain: string[];
@@ -21,6 +44,8 @@ export class ProviderFallbackChain {
     this.surfaceIdentity = surfaceIdentity;
     this.isCliAvailable = isCliAvailable;
   }
+
+  configuredChain(): readonly string[] { return this.chain; }
 
   getChain(): string[] {
     return this.chain.filter((cli) => this.isCliAvailable(cli));
@@ -80,21 +105,10 @@ export class ProviderFallbackChain {
     return null;
   }
 
-  /** Shared provider-selection decision for messaging and outward ACP.
-   * Interactive turns may start from a user preference; therefore their
-   * untried search starts at the configured head. Surface-neutral Turns pass
-   * the actual failed provider as an anchor to preserve forward-only order.
-   * This search is read-only; the caller commits the actual transition. */
-  nextUntriedAvailable(chatKey: string, tried: ReadonlySet<string>, afterProvider?: string): string | null {
-    const anchor = afterProvider === undefined ? -1 : this.chain.indexOf(afterProvider);
-    if (afterProvider !== undefined && anchor === -1) return null;
-    for (let idx = anchor + 1; idx < this.chain.length; idx += 1) {
-      const cli = this.chain[idx];
-      if (!tried.has(cli) && this.isCliAvailable(cli)) {
-        return cli;
-      }
-    }
-    return null;
+  /** All surfaces search the entire configured chain for untried providers.
+   * Availability can change between attempts. Selection is read-only. */
+  nextUntriedAvailable(_chatKey: string, tried: ReadonlySet<string>): string | null {
+    return this.chain.find(cli => !tried.has(cli) && this.isCliAvailable(cli)) ?? null;
   }
 
   /**
@@ -107,7 +121,7 @@ export class ProviderFallbackChain {
   advance(chatKey: string, fromProvider?: string): string | null {
     const currentIdx = fromProvider !== undefined ? this.chain.indexOf(fromProvider) : (this.chatActiveIdx.get(chatKey) ?? 0);
     if (currentIdx === -1) return null;
-    const next = this.nextUntriedAvailable(chatKey, new Set<string>(), this.chain[currentIdx]);
+    const next = this.nextUntriedAvailable(chatKey, new Set(this.chain.slice(0, currentIdx + 1)));
     if (next) this.chatActiveIdx.set(chatKey, this.chain.indexOf(next));
     return next;
   }

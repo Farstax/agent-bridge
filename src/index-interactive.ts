@@ -45,7 +45,7 @@ import {
 import { isAcpConfigControlCommand, prepareInteractiveAcpConfigControl } from "./interactiveAcpConfig.js";
 import { targetTelegramAbortUpdate } from "./telegramCommandTarget.js";
 import { toUserMessage } from "./cli.js";
-import { getExecutionProcessState } from "./cliSupervisor.js";
+import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
 import type { BridgeConfig, BotKind, TelegramUpdate } from "./types.js";
 import { SensorRegistry } from "./sensors/registry.js";
@@ -66,7 +66,6 @@ import {
   buildTelegramRunContinuationTurn,
 } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
-import { createCapacityFallbackRequestedHook } from "./providers/capacityFallbackHook.js";
 import { recoveryCopySurfaceIdentity } from "./db/recoveryCopyIsolation.js";
 import { admitInteractivePolledUpdate, INTERACTIVE_POLL_RECEIPT_SOURCE } from "./telegramPollAdmission.js";
 
@@ -161,28 +160,6 @@ if (ownerNotificationIngress) {
 }
 const sensorRegistry = new SensorRegistry({ db, dbPath, env: process.env });
 
-await db.reconcileOrphanedRuns({
-  candidateRuns: db.listRunningRuns(surfaceIdentity),
-  minAgeMs: Number(process.env.ORPHAN_RECONCILIATION_MIN_AGE_MS || 10 * 60 * 1000),
-  processState: (run) => getExecutionProcessState(run.run_id),
-  containmentState: (_run, processState) => processState === "absent" ? "proven" : "ambiguous",
-  onReconciled: async (run) => {
-    const parts = run.chat_id.split(":");
-    const chatId = Number(parts[0]);
-    const threadId = parts.length > 1 ? Number(parts[1]) : undefined;
-    if (!Number.isNaN(chatId)) {
-      await sendTelegramMessage({
-        client,
-        kind: "interactive",
-        chatId,
-        body: {
-          text: "⚠️ **Agent bridge restarted.** The active task was interrupted. You can reply with `provide update` or `continue` to resume.",
-          message_thread_id: threadId,
-        },
-      }).catch((err) => console.error(`Failed to send restart notification to ${run.chat_id}`, err));
-    }
-  },
-});
 let botUsername = process.env.TELEGRAM_BOT_USERNAME || null;
 if (!botUsername) {
   try {
@@ -199,8 +176,6 @@ const fallbackChain = new ProviderFallbackChain(
   surfaceIdentity,
   (cli) => getAvailableCliKinds().has(cli as CliKind),
 );
-const fallbackRequests = new Map<string, import("./engine.js").ProviderFallbackReason>();
-const capacityFallbackAttempts = new Map<string, { runId: string; chatId: number | string; chatType: string; threadId?: number | string; provider?: CliKind; retryAfterSeconds?: number; hasUnknownCapacityTiming?: true }>();
 
 function resolveCredentialCheckedPreference(chatKey: string): { pref: CliKind | null; available: Set<CliKind>; stored: CliKind } {
   const detected = getAvailableCliKinds();
@@ -235,6 +210,14 @@ const engines = Object.fromEntries(
           maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
           executionCapacityDb: executionCapacityDb ?? undefined,
           hooks: {
+            onRunInterrupted: async (run) => {
+              const [chatId, threadId] = run.chat_id.split(":").map(Number);
+              if (Number.isNaN(chatId)) return;
+              await sendTelegramMessage({
+                client, kind: "interactive", chatId,
+                body: { text: "⚠️ **Agent bridge restarted.** The active task was interrupted. You can reply with `provide update` or `continue` to resume.", message_thread_id: threadId },
+              });
+            },
             onCommand: async (commandText, ctx) => {
               if (!isAcpConfigControlCommand(commandText)) return null;
               try {
@@ -252,11 +235,6 @@ const engines = Object.fromEntries(
                 return { text: `Unable to load live ACP settings for ${kind}: ${userText}` };
               }
             },
-            onProviderFallbackRequested: createCapacityFallbackRequestedHook(kind, {
-              fallbackRequests,
-              capacityFallbackAttempts,
-              fetchCodexCapacityResetAt,
-            }),
           },
         },
         db,
@@ -284,17 +262,27 @@ if (runIngress) {
   console.log(`[interactive] run ingress listening on ${runIngressSocket}`);
 }
 
-let shuttingDown = false;
-const shutdownInteractive = () => {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  void Promise.allSettled([
-    ownerNotificationIngress?.stop() ?? Promise.resolve(),
-    runIngress?.close() ?? Promise.resolve(),
-  ]).finally(() => process.exit(0));
+let shutdownPromise: Promise<void> | null = null;
+let scheduledRoutineRunner: ScheduledRoutineRunner | null = null;
+let runContinuationRunner: RunContinuationRunner | null = null;
+const shutdownInteractive = (): Promise<void> => {
+  if (!shutdownPromise) {
+    requestServiceShutdown();
+    scheduledRoutineRunner?.stop();
+    runContinuationRunner?.stop();
+    const ingressStopped = Promise.allSettled([ownerNotificationIngress?.stop(), runIngress?.close()]);
+    const containment = shutdownCliProcessesAndWait();
+    shutdownPromise = Promise.all([ingressStopped, containment])
+      .then(() => Promise.all([scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]))
+      .then(() => undefined);
+  }
+  return shutdownPromise;
 };
-process.once("SIGINT", shutdownInteractive);
-process.once("SIGTERM", shutdownInteractive);
+const onShutdownSignal = () => {
+  void shutdownInteractive().then(() => process.exit(0)).catch((error) => console.error("[interactive] shutdown failed", error));
+};
+process.once("SIGINT", onShutdownSignal);
+process.once("SIGTERM", onShutdownSignal);
 
 const AUTONOMY_CLI_KINDS: CliKind[] = ["codex", "claude", "antigravity"];
 const autonomyWorkspaceContext = autonomyDir
@@ -367,15 +355,15 @@ for (const engine of Object.values(engines)) {
   engine.setQueuedMessageHandler(async (queued) => {
     const chatKey = queued.chatKey;
     return dispatchClaimedInteractiveWithFallback(queued, chatKey, {
-      surfaceIdentity: surfaceIdentity, engines, fallbackChain, fallbackRequests, capacityFallbackAttempts, db,
+      surfaceIdentity: surfaceIdentity, engines, fallbackChain, deferCapacity: true, fetchCodexCapacityResetAt, db,
       notify: async (msg) => {
         await sendTelegramMessage({ client, kind: "interactive", chatId: queued.chatId, body: { text: msg, message_thread_id: queued.threadId ?? undefined } });
       },
-      onCliSwitched: async (newCli) => {
-        await registerGlobalCommands(newCli, " during queued fallback");
+      onCliSwitched: (newCli) => {
+        void registerGlobalCommands(newCli, " during queued fallback");
         if (queued.chatType === "group" || queued.chatType === "supergroup") {
           const groupChatId = typeof queued.chatId === "number" ? queued.chatId : Number(queued.chatId);
-          if (Number.isSafeInteger(groupChatId)) await registerGroupChatCommands(newCli, groupChatId);
+          if (Number.isSafeInteger(groupChatId)) void registerGroupChatCommands(newCli, groupChatId);
         }
       },
     });
@@ -391,7 +379,7 @@ await runUnifiedTelegramIngress({
 async function runInteractiveIngress(): Promise<void> {
 const scheduledOwnerKey = deriveConversationOwnerKey(surfaceIdentity, allowedUserIds);
 const scheduledActorId = allowedUserIds.values().next().value;
-const scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new ScheduledRoutineRunner(
+scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new ScheduledRoutineRunner(
   db,
   surfaceIdentity,
   async (routine, intendedAt, occurrenceKey) => {
@@ -448,20 +436,20 @@ const scheduledRoutineRunner = scheduledOwnerKey && scheduledActorId ? new Sched
     return await dispatchInteractiveTurnWithFallback(turn, {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
+      fetchCodexCapacityResetAt,
       db,
       notify: sendNotice,
-      onCliSwitched: async (newCli) => {
-        await registerGlobalCommands(newCli, " during scheduled fallback");
-        if (Number(destination.chatId) < 0) await registerGroupChatCommands(newCli, Number(destination.chatId));
+      onCliSwitched: (newCli) => {
+        void registerGlobalCommands(newCli, " during scheduled fallback");
+        if (Number(destination.chatId) < 0) void registerGroupChatCommands(newCli, Number(destination.chatId));
       },
     });
   },
 ) : null;
-scheduledRoutineRunner?.start();
+if (!isShutdownRequested()) scheduledRoutineRunner?.start();
 
-const runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
+runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
   db,
   surfaceIdentity,
   async (continuation) => {
@@ -475,8 +463,8 @@ const runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
     return dispatchInteractiveTurnWithFallback(turn, {
       engines,
       fallbackChain,
-      fallbackRequests,
-      capacityFallbackAttempts,
+      deferCapacity: true,
+      fetchCodexCapacityResetAt,
       db,
       notify: async (msg) => {
         await sendTelegramMessage({
@@ -486,13 +474,13 @@ const runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
           body: { text: msg, message_thread_id: turn.threadId === undefined ? undefined : Number(turn.threadId) },
         });
       },
-      onCliSwitched: async (newCli) => {
-        await registerGlobalCommands(newCli, " during continuation fallback");
+      onCliSwitched: (newCli) => {
+        void registerGlobalCommands(newCli, " during continuation fallback");
         if (typeof turn.delivery.chatId === "number" && turn.delivery.chatId < 0) {
-          await registerGroupChatCommands(newCli, turn.delivery.chatId);
+          void registerGroupChatCommands(newCli, turn.delivery.chatId);
         }
       },
-    }, new Set([provider]));
+    });
   },
   undefined,
   {
@@ -508,9 +496,9 @@ const runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
     },
   },
 ) : null;
-runContinuationRunner?.start();
+if (!isShutdownRequested()) runContinuationRunner?.start();
 
-await registerGlobalCommands(defaultPref, "");
+void registerGlobalCommands(defaultPref, "");
 const registeredGroupChats = new Set<number>();
 
 console.log("[interactive] starting polling...");
@@ -716,16 +704,16 @@ async function processAdmittedInteractiveUpdate(
               await dispatchInteractiveTurnWithFallback(turn, {
                 engines,
                 fallbackChain,
-                fallbackRequests,
-                capacityFallbackAttempts,
+                deferCapacity: true,
+                fetchCodexCapacityResetAt,
                 db,
                 notify: async (msg) => {
                   await sendTelegramMessage({ client, kind: "interactive", chatId, body: { text: msg, message_thread_id: threadId } });
                 },
-                onCliSwitched: async (newCli) => {
-                  await registerGlobalCommands(newCli, " during fallback");
+                onCliSwitched: (newCli) => {
+                  void registerGlobalCommands(newCli, " during fallback");
                   if (isGroupInteractiveUpdate(typedUpdate)) {
-                    await registerGroupChatCommands(newCli, chatId);
+                    void registerGroupChatCommands(newCli, chatId);
                   }
                 },
               });
@@ -790,10 +778,13 @@ if (uncertainPollReceipts.length > 0) {
 }
 
 for (;;) {
+  if (shutdownPromise) return;
   try {
-    const updates = await client.getUpdates({ offset: offset + 1, timeout: 30, allowed_updates: ["message", "callback_query"] });
+    const updates = await client.getUpdates({ offset: offset + 1, timeout: 30, allowed_updates: ["message", "callback_query"] }, { onShutdown: shutdownInteractive });
+    if (shutdownPromise) return;
 
     for (const update of (updates.result as TelegramUpdate[]) ?? []) {
+      if (shutdownPromise) return;
       const updateId = update.update_id;
       if (!isAuthorizedInteractiveUpdate(update, allowedUserIds)) {
         // An unauthorized/no-actor update has no effect to recover; preserving
@@ -814,6 +805,7 @@ for (;;) {
       }
     }
   } catch (err) {
+    if (shutdownPromise) return;
     console.error("[interactive] poll error", err);
     await new Promise(r => setTimeout(r, 5000));
   }

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { openDb, type BridgeDb } from "../src/db.js";
 import {
   IDLE_UPGRADE_FENCE_KEY, readIdleUpgradeState, recoverIdleUpgrade,
-  releaseIdleUpgrade, tryAdmitIdleUpgrade,
+  releaseIdleUpgrade, tryAdmitIdleUpgrade, reconcileContainedLegacyCapacityClaims,
   readIdleUpgradeRolesState, releaseIdleUpgradeRoles, tryAdmitIdleUpgradeRoles, recoverIdleUpgradeRoles,
 } from "../src/idleUpgradeAdmission.js";
 
@@ -117,26 +117,22 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     if (result.state === "admitted") expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
   });
 
-  it("ignores expired capacity claims but preserves live claims and ambiguous dispatch (#1207)", () => {
+  it("preserves live capacity claims even after expiry, and ambiguous dispatch", () => {
     const options = { interruptActive: true };
     const claim = db.acquireExecutionCapacity(2, "execution", "acquisition");
     expect(claim).not.toBeNull();
     expect(tryAdmitIdleUpgrade(path, process.pid, options))
       .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
-    // The existing capacity lease contract relinquishes expired claims; admission
-    // must neither delete them prematurely nor ignore live ownership.
+    // Expiry does not establish containment of a live owner.
     db.raw.prepare("UPDATE execution_capacity_claims SET lease_expires_at = ? WHERE claim_id = ?")
       .run("invalid-expiry", claim!.claimId);
     expect(tryAdmitIdleUpgrade(path, process.pid, options))
       .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
     db.raw.prepare("UPDATE execution_capacity_claims SET lease_expires_at = ? WHERE claim_id = ?")
       .run("2000-01-01T00:00:00.000Z", claim!.claimId);
-    const expiredClaimAdmission = tryAdmitIdleUpgrade(path, process.pid, options);
-    expect(expiredClaimAdmission.state).toBe("admitted");
-    if (expiredClaimAdmission.state !== "admitted") throw new Error("expired claim should not defer");
-    expect(db.raw.prepare("SELECT claim_id FROM execution_capacity_claims").get())
-      .toMatchObject({ claim_id: claim!.claimId });
-    expect(releaseIdleUpgrade(path, expiredClaimAdmission.fence.token)).toBe(true);
+    expect(tryAdmitIdleUpgrade(path, process.pid, options))
+      .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
+    expect(db.releaseExecutionCapacity(claim!)).toBe(true);
 
     db.setSetting("outward-queue-reservation:test", "{}");
     expect(tryAdmitIdleUpgrade(path, process.pid, options))
@@ -150,6 +146,30 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
       .toEqual({ state: "deferred_busy", reason: "event_dispatch" });
     expect(db.raw.prepare("SELECT status FROM event_receipts WHERE idempotency_key = ?")
       .get(event.idempotency_key)).toMatchObject({ status: "dispatching" });
+  });
+
+  it("retains expired legacy capacity until the guarded offline reconciliation", () => {
+    const claimId = "12345678-1234-4123-8123-123456789abc";
+    db.raw.prepare(`INSERT INTO execution_capacity_claims
+      (claim_id, service_id, run_id, acquisition_id, execution_id, acquired_at, lease_expires_at)
+      VALUES (?, 'legacy-service', 'legacy-generation', 'legacy-lane', 'legacy-abandoned-run', ?, ?)`)
+      .run(claimId, "2000-01-01T00:00:00.000Z", "2000-01-01T00:01:00.000Z");
+    expect(db.acquireExecutionCapacity(1, "new", "new-lane")).toBeNull();
+    expect(tryAdmitIdleUpgrade(path)).toEqual({ state: "deferred_busy" });
+    expect(() => reconcileContainedLegacyCapacityClaims(db.raw, "test")).toThrow("live guarded rollout owner");
+    const result = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
+    expect(result.state).toBe("admitted");
+    if (result.state !== "admitted") throw new Error("containment admission failed");
+    expect(db.executionCapacityCount()).toBe(1);
+    expect(() => db.acquireExecutionCapacity(2, "new", "new-lane")).toThrow("agent_bridge_idle_maintenance_deferred_busy");
+    // This fixture has no old writer or provider descendants. The fence must
+    // remain installed throughout the same offline reconciliation used by rollout.
+    reconcileContainedLegacyCapacityClaims(db.raw, "interrupted_by_controlled_rollout");
+    expect(db.executionCapacityCount()).toBe(0);
+    expect(db.raw.prepare("SELECT status FROM reconciliation_audit WHERE kind = 'capacity_claim' AND subject_id = ?").get(claimId))
+      .toEqual({ status: "completed" });
+    expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
+    expect(db.acquireExecutionCapacity(1, "new", "new-lane")).not.toBeNull();
   });
 
   it("preserves durable queued messages across idle admission without allowing them to execute", () => {

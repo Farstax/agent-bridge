@@ -44,7 +44,7 @@ describe("schema v27 Telegram polling receipts (#1221)", () => {
   });
 
   it("declares a copy-class disk admission for the existing-table rebuild", () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(27);
+    expect(CURRENT_SCHEMA_VERSION).toBe(28);
     expect(migrationGrowthClass(26)).toBe("copy");
     expect(migrationGrowthClass(27)).toBe("none");
   });

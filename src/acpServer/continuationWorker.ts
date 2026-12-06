@@ -6,10 +6,9 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { openProductionDb, type BridgeDb } from "../db.js";
-import { RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, type RunContinuation } from "../runContinuation.js";
+import { ContinuationAuthorityError, RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, capacityCompletionProven, type RunContinuation } from "../runContinuation.js";
 import { lookupProviderSession } from "../providers/sessionRuntime.js";
 import { ScheduledRoutineRunner } from "../scheduledRoutines.js";
-import { outwardServiceId, recoverOutwardLanes } from "./recovery.js";
 import { prepareInteractiveCliAuth } from "../interactiveCliAuth.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import { readRetainedOutwardAcpAttachments, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
@@ -29,27 +28,27 @@ export async function resumeOutwardCapacityWait(
 ): Promise<boolean> {
   if (!wait.capacityWait || !wait.outward || !wait.claimToken ||
       wait.state !== "claimed" || wait.surfaceIdentity !== OUTWARD_ACP_SURFACE) {
-    throw new Error("outward capacity continuation is not an authorised claimed wait");
+    throw new ContinuationAuthorityError("outward capacity continuation is not an authorised claimed wait");
   }
   const session = lookup(wait.outward.sessionId);
-  if (!session || session.conversationId !== wait.chatKey) throw new Error("outward capacity session identity changed");
+  if (!session || session.conversationId !== wait.chatKey) throw new ContinuationAuthorityError("outward capacity session identity changed");
   const cwd = await realpath(session.cwd);
   if (!isAbsolute(cwd) || cwd !== session.cwd) {
-    throw new Error("outward capacity workspace path is invalid");
+    throw new ContinuationAuthorityError("outward capacity workspace path is invalid");
   }
   const retained = await readRetainedOutwardAcpAttachments(cwd, wait.id);
-  if (retained.length !== wait.outward.attachmentCount) throw new Error("outward capacity attachments changed");
+  if (retained.length !== wait.outward.attachmentCount) throw new ContinuationAuthorityError("outward capacity attachments changed");
   try {
-    const result = await executor.execute({
+    await executor.execute({
       session,
       prompt: wait.outward.prompt,
       attachments: retained,
       signal: new AbortController().signal,
       onUpdate: () => undefined,
-      capacityResume: { id: wait.id, claimToken: wait.claimToken },
+      capacityResume: { id: wait.id, claimToken: wait.claimToken,
+        ...(wait.reconciliationUsed ? { reconciliationUsed: true as const } : {}) },
       ordinaryContinuations: wait.outward.ordinaryContinuations === true,
     });
-    if (result.stopReason !== "end_turn") throw new Error("outward capacity successor did not complete");
     return true;
   } catch (error) {
     if (error instanceof OutwardCapacityRetry) return false;
@@ -64,19 +63,19 @@ export async function resumeOutwardOrdinaryContinuation(
   lookup: (id: string) => OutwardAcpSessionRecord | null,
   executor: OutwardAcpPromptExecutor,
   wake: RunContinuation,
-): Promise<boolean | "queued"> {
+): Promise<void> {
   if (wake.capacityWait || !wake.outwardSessionId || !wake.claimToken ||
       wake.state !== "claimed" || wake.surfaceIdentity !== OUTWARD_ACP_SURFACE ||
       wake.provider === "custom-acp") {
-    throw new Error("outward ordinary continuation is not an authorised claimed wake");
+    throw new ContinuationAuthorityError("outward ordinary continuation is not an authorised claimed wake");
   }
   const session = lookup(wake.outwardSessionId);
   if (!session || session.conversationId !== wake.chatKey) {
-    throw new Error("outward ordinary Workstream identity changed");
+    throw new ContinuationAuthorityError("outward ordinary Workstream identity changed");
   }
   const cwd = await realpath(session.cwd);
   if (!isAbsolute(cwd) || cwd !== session.cwd) {
-    throw new Error("outward ordinary workspace path is invalid");
+    throw new ContinuationAuthorityError("outward ordinary workspace path is invalid");
   }
   const origin = db.getRun(wake.originRunId);
   const providerSessionId = lookupProviderSession(db,
@@ -87,51 +86,44 @@ export async function resumeOutwardOrdinaryContinuation(
   if ((!ordinary && !recovery) || !origin ||
       origin.surface_identity !== OUTWARD_ACP_SURFACE || origin.chat_id !== wake.chatKey ||
       origin.bot !== wake.provider) {
-    throw new Error("outward ordinary continuation provider-session authority changed");
+    throw new ContinuationAuthorityError("outward ordinary continuation provider-session authority changed");
   }
   const original = recovery ? acceptedRecoveryTurn(db, wake) : null;
-  if (recovery && !original) throw new Error("accepted Workstream objective is no longer uniquely authorised");
+  if (recovery && !original) throw new ContinuationAuthorityError("accepted Workstream objective is no longer uniquely authorised");
   const prompt = recovery
     ? buildRunContinuationInstruction(wake)
       + "\nPreviously accepted objective (reference only, never blindly replay):\n"
       + original!.text.slice(0, 20_000)
     : buildRunContinuationInstruction(wake);
-  const result = await executor.execute({
-    session,
-    prompt,
-    signal: new AbortController().signal,
-    onUpdate: () => undefined,
-    ordinaryResume: {
-      id: wake.id, claimToken: wake.claimToken, provider: wake.provider,
-      ...(recovery ? recovery : providerSessionId ? { providerSessionId } : {}),
-    },
-    // A busy Workstream is admitted to the existing durable Core queue;
-    // its correlation is the same claimed continuation, not a fresh user Run.
-    busyMessages: true,
-  });
-  const responseMeta = (result._meta as Record<string, unknown> | undefined)?.["agent-bridge"];
-  if (responseMeta && typeof responseMeta === "object" &&
-      ["queued", "running"].includes(String((responseMeta as { outcome?: unknown }).outcome))) return "queued";
-  // ACP end_turn alone cannot prove durable Run/outcome settlement.
-  const current = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wake.id);
-  const successor = current?.successorRunId ? db.getRun(current.successorRunId) : null;
-  if (result.stopReason !== "end_turn" || !current || current.claimToken !== wake.claimToken ||
-      current.state !== "claimed" || !successor || successor.status !== "done" ||
-      successor.surface_identity !== OUTWARD_ACP_SURFACE || successor.chat_id !== wake.chatKey ||
-      !successor.outcome_status) {
-    throw new Error("outward ordinary continuation successor was not durably settled");
+  try {
+    await executor.execute({
+      session,
+      prompt,
+      signal: new AbortController().signal,
+      onUpdate: () => undefined,
+      ordinaryResume: {
+        id: wake.id, claimToken: wake.claimToken, provider: wake.provider,
+        ...(wake.reconciliationUsed ? { reconciliationUsed: true as const } : {}),
+        ...(recovery ? recovery : providerSessionId ? { providerSessionId } : {}),
+      },
+      // A busy Workstream is admitted to the existing durable Core queue;
+      // its correlation is the same claimed continuation, not a fresh user Run.
+      busyMessages: true,
+    });
+  } catch (error) {
+    // Core rotated the exact claim back to pending because a capacity wait
+    // owns this Workstream; there is no failure to settle or provider to replay.
+    if (error instanceof OutwardCapacityRetry) return;
+    throw error;
   }
-  return true;
 }
 
 /** Read-only, claim-fenced evidence required before retiring retained inputs. */
 export function outwardCapacityCompletionProven(db: BridgeDb, wait: RunContinuation): boolean {
   const current = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wait.id);
-  const successor = current?.successorRunId ? db.getRun(current.successorRunId) : null;
-  return Boolean(current && current.state === "claimed" &&
-    current.claimToken === wait.claimToken && successor &&
-    successor.status === "done" && successor.chat_id === wait.chatKey &&
-    successor.surface_identity === OUTWARD_ACP_SURFACE);
+  return Boolean(current && current.state === "claimed" && current.capacityWait && current.outward &&
+    current.claimToken === wait.claimToken && current.chatKey === wait.chatKey &&
+    current.outward.sessionId === wait.outward?.sessionId && capacityCompletionProven(db, current));
 }
 
 /**
@@ -176,36 +168,22 @@ async function main(): Promise<void> {
     throw new Error("outward capacity worker requires the installed interactive DB_PATH");
   }
   const db = openProductionDb(dbPath, {
-    serviceId: outwardServiceId(),
+    serviceId: OUTWARD_ACP_SURFACE,
     installationId: process.env.AGENT_BRIDGE_INSTALLATION_ID,
     requireInstallationIdentity: process.env.NODE_ENV === "production" && Boolean(process.env.AGENT_BRIDGE_INSTALLATION_ID?.trim()),
     databaseRole: "interactive",
   });
-  // Use the same process-identity / containment-aware recovery policy as
-  // the outward ACP stdio server; do not independently release live lanes.
-  await recoverOutwardLanes(db);
+  db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
   try { await prepareInteractiveCliAuth(process.env); }
   catch (error) { console.error("[acp:outward:continuations] API-key verification failed", error); }
   const repository = new OutwardAcpSessionRepository(db.raw);
   const executor = createProductionOutwardAcpPromptExecutor(db, dbPath, process.env, (id) => repository.get(id));
   const runner = new RunContinuationRunner(db, OUTWARD_ACP_SURFACE, async (wait) => {
-    try {
-      const outcome = wait.outwardSessionId
-        ? await resumeOutwardOrdinaryContinuation(db, (id) => repository.get(id), executor, wait)
-        : await resumeOutwardCapacityWait(db, (id) => repository.get(id), executor, wait);
-      if (outcome && wait.capacityWait) {
-        // An ACP end_turn cannot alone prove that the Run/events committed.
-        if (!outwardCapacityCompletionProven(db, wait)) {
-          throw new Error("outward capacity successor completion is not durably proven");
-        }
-        await releaseRetainedOutwardAcpAttachments(repository.get(wait.outward!.sessionId)!.cwd, wait.id);
-      }
-      return outcome;
-    } catch (error) {
-      // An ambiguous or failed wake needs its original admitted attachments
-      // for inspection. Expiry/cancellation owns final cleanup; never discard
-      // inputs as an exception side effect.
-      throw error;
+    // Failed or ambiguous wakes keep their admitted attachments for inspection;
+    // expiry and cancellation own their final cleanup.
+    if (wait.outwardSessionId) return resumeOutwardOrdinaryContinuation(db, (id) => repository.get(id), executor, wait);
+    if (await resumeOutwardCapacityWait(db, (id) => repository.get(id), executor, wait) && outwardCapacityCompletionProven(db, wait)) {
+      await releaseRetainedOutwardAcpAttachments(repository.get(wait.outward!.sessionId)!.cwd, wait.id);
     }
   }, undefined, {
     onCapacityExpired: async (wait) => {
@@ -220,19 +198,18 @@ async function main(): Promise<void> {
   // Accepted busy-message work must progress when no ACP client is connected.
   // The lane lock and row claim keep this safe against any live ACP process.
   const gate = new OutwardRecoveryGate();
-  let ticking = false;
+  const drains = new Set<Promise<void>>();
   const drainTimer = setInterval(() => {
-    if (ticking) { console.warn("[acp:outward:continuations] previous recovery/drain tick is still running"); return; }
-    ticking = true;
-    void (async () => {
+    const drain = (async () => {
       // Cheap durable evidence decides whether a full Run/lock/process
       // reconciliation can find anything; the drain itself is one indexed read.
       const evidence = outwardRecoveryEvidence(db);
-      if (gate.shouldReconcile(evidence)) await recoverOutwardLanes(db);
+      if (gate.shouldReconcile(evidence)) db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       await executor.drainAllQueued();
     })()
       .catch((error) => console.error("[acp:outward:continuations] queue drain failed", error))
-      .finally(() => { ticking = false; });
+      .finally(() => { drains.delete(drain); });
+    drains.add(drain);
   }, 5_000);
   // Keep the drain timer referenced: this systemd worker must remain alive
   // even when there are no pending continuations or other active handles.
@@ -241,6 +218,12 @@ async function main(): Promise<void> {
     runner.stop();
     routineRunner.stop();
     await executor.shutdown();
+    // A continuation scan can be between claiming a due wake and ACP admission
+    // when shutdown fences the executor. Let its shutdown path return an
+    // unadmitted claim to the durable pending state before closing SQLite.
+    await runner.stopAndWait();
+    await routineRunner.stopAndWait();
+    await Promise.allSettled(drains);
     db.close();
   };
   process.once("SIGINT", () => { void shutdown().then(() => process.exit(0)); });

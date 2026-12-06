@@ -25,7 +25,6 @@ export interface ReconciliationEvidence {
   reconciledAt: string;
   processState: "absent";
   lockState: "absent";
-  cutoffMs: number;
 }
 
 export class RunRepository {

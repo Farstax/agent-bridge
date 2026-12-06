@@ -61,7 +61,7 @@ queue.
 User-facing Stop cancels the active Run and clears accepted pending work. The
 ACP `session/cancel` notification only cancels the active request, and
 interrupt mode keeps its replacement message. A Stop remains pending until
-the Run owner or proven-containment recovery settles the Run. Admission stays
+the Run owner or exact-owner recovery settles the Run. Admission stays
 fenced while that Stop is pending. Configured global execution capacity uses
 the existing shared coordinator for outward ACP too.
 

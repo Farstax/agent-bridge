@@ -8,7 +8,7 @@
 import { createHash } from "node:crypto";
 import type { BridgeDb } from "./db.js";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
-import { encodeScheduledOccurrenceEvidence, markScheduledOccurrenceFailed, scheduledOccurrenceKey, type ScheduledOccurrenceKind } from "./scheduledRunCorrelation.js";
+import { encodeScheduledOccurrenceEvidence, markScheduledOccurrenceFailed, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey, type ScheduledOccurrenceKind } from "./scheduledRunCorrelation.js";
 import type { ExecutionOutcome } from "./engine.js";
 
 export type ScheduledRoutineKind = "companion" | "autonomous";
@@ -370,6 +370,24 @@ function claimScheduledRoutineForDispatch(
   });
 }
 
+function releaseDeferredScheduledOccurrence(db: BridgeDb, routine: ScheduledRoutine, key: string, manualTrigger?: string): void {
+  db.runInTransaction(() => {
+    const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value?: string } | undefined;
+    const evidence = parseScheduledOccurrenceEvidence(row?.value);
+    if (!row?.value || !evidence || evidence.runId) return;
+    if (db.raw.prepare("DELETE FROM settings WHERE key = ? AND value = ?").run(key, row.value).changes !== 1) return;
+    if (manualTrigger) {
+      db.raw.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)").run(triggerKey(routine.id), manualTrigger);
+    }
+    if (routine.schedule.type !== "once") return;
+    const currentRow = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(routineKey(routine.id)) as { value?: string } | undefined;
+    const current = currentRow?.value ? parseRoutine(currentRow.value) : null;
+    if (current && !current.enabled && JSON.stringify(current) === JSON.stringify({ ...routine, enabled: false })) {
+      replaceRoutine(db, routine);
+    }
+  });
+}
+
 export function latestDueScheduledOccurrence(
   routine: ScheduledRoutine,
   nowMs = Date.now(),
@@ -461,44 +479,61 @@ export async function scanScheduledRoutines(
   surfaceIdentity: string,
   dispatch: ScheduledRoutineDispatch,
   nowMs = Date.now(),
+  shouldStop: () => boolean = () => false,
 ): Promise<void> {
+  const byWorkstream = new Map<string, ScheduledRoutine[]>();
   for (const routine of listScheduledRoutines(db, surfaceIdentity)) {
-    const triggeredAt = claimPendingManualTrigger(db, routine.id);
-    if (triggeredAt) {
-      if (claimScheduledRoutineOccurrence(db, routine.id, triggeredAt, "manual")) {
-        const key = scheduledOccurrenceKey(routine.id, triggeredAt, "manual");
-        try {
-          const outcome = await dispatch(routine, triggeredAt, key);
-          if (outcome === "failed" || outcome === "fenced") {
-            markScheduledOccurrenceFailed(db, key, `dispatch_${outcome}`);
+    const workstream = byWorkstream.get(routine.chatKey) ?? [];
+    workstream.push(routine);
+    byWorkstream.set(routine.chatKey, workstream);
+  }
+  await Promise.all([...byWorkstream.values()].map(async (workstream) => {
+    for (const routine of workstream) {
+      if (shouldStop()) return;
+      const triggeredAt = claimPendingManualTrigger(db, routine.id);
+      if (triggeredAt) {
+        if (claimScheduledRoutineOccurrence(db, routine.id, triggeredAt, "manual")) {
+          const key = scheduledOccurrenceKey(routine.id, triggeredAt, "manual");
+          try {
+            const outcome = await dispatch(routine, triggeredAt, key);
+            if (outcome === "deferred") {
+              releaseDeferredScheduledOccurrence(db, routine, key, triggeredAt);
+            } else if (outcome === "failed" || outcome === "fenced") {
+              markScheduledOccurrenceFailed(db, key, `dispatch_${outcome}`);
+            }
+          } catch (error) {
+            markScheduledOccurrenceFailed(db, key, error instanceof Error ? error.message : String(error));
+            console.warn(`[scheduled-routine] manual dispatch failed id=${routine.id}`, error);
+            continue;
           }
-        } catch (error) {
-          markScheduledOccurrenceFailed(db, key, error instanceof Error ? error.message : String(error));
-          throw error;
         }
       }
-    }
-    if (!routine.enabled) continue;
-    const occurrence = latestDueScheduledOccurrence(routine, nowMs);
-    if (!occurrence) continue;
-    const occurrenceKey = claimScheduledRoutineForDispatch(db, routine, occurrence.intendedAt);
-    if (!occurrenceKey) continue;
-    if (occurrence.stale) continue;
-    try {
-      const outcome = await dispatch(routine, occurrence.intendedAt, occurrenceKey);
-      if (outcome === "failed" || outcome === "fenced") {
-        markScheduledOccurrenceFailed(db, occurrenceKey, `dispatch_${outcome}`);
+      if (shouldStop()) return;
+      if (!routine.enabled) continue;
+      const occurrence = latestDueScheduledOccurrence(routine, nowMs);
+      if (!occurrence) continue;
+      const occurrenceKey = claimScheduledRoutineForDispatch(db, routine, occurrence.intendedAt);
+      if (!occurrenceKey) continue;
+      if (occurrence.stale) continue;
+      try {
+        const outcome = await dispatch(routine, occurrence.intendedAt, occurrenceKey);
+        if (outcome === "deferred") {
+          releaseDeferredScheduledOccurrence(db, routine, occurrenceKey);
+        } else if (outcome === "failed" || outcome === "fenced") {
+          markScheduledOccurrenceFailed(db, occurrenceKey, `dispatch_${outcome}`);
+        }
+      } catch (error) {
+        markScheduledOccurrenceFailed(db, occurrenceKey, error instanceof Error ? error.message : String(error));
+        console.warn(`[scheduled-routine] dispatch failed id=${routine.id}`, error);
       }
-    } catch (error) {
-      markScheduledOccurrenceFailed(db, occurrenceKey, error instanceof Error ? error.message : String(error));
-      throw error;
-    }
-  }
+   }
+  }));
 }
 
 export class ScheduledRoutineRunner {
   private timer: NodeJS.Timeout | null = null;
-  private scanning = false;
+  private stopping = false;
+  private readonly inFlight = new Set<Promise<void>>();
 
   constructor(
     private readonly db: BridgeDb,
@@ -509,12 +544,13 @@ export class ScheduledRoutineRunner {
 
   start(): void {
     if (this.timer) return;
+    this.stopping = false;
     const tick = () => {
-      if (this.scanning) return;
-      this.scanning = true;
-      void scanScheduledRoutines(this.db, this.surfaceIdentity, this.dispatch)
-        .catch((error) => console.error("[scheduled-routines] scan failed", error))
-        .finally(() => { this.scanning = false; });
+      if (this.stopping) return;
+      const operation = scanScheduledRoutines(this.db, this.surfaceIdentity, this.dispatch, Date.now(), () => this.stopping)
+        .catch((error) => console.error("[scheduled-routines] scan failed", error));
+      this.inFlight.add(operation);
+      void operation.finally(() => this.inFlight.delete(operation));
     };
     tick();
     this.timer = setInterval(tick, this.scanMs);
@@ -522,9 +558,14 @@ export class ScheduledRoutineRunner {
   }
 
   stop(): void {
-    if (!this.timer) return;
-    clearInterval(this.timer);
+    this.stopping = true;
+    if (this.timer) clearInterval(this.timer);
     this.timer = null;
+  }
+
+  async stopAndWait(): Promise<void> {
+    this.stop();
+    while (this.inFlight.size) await Promise.all([...this.inFlight]);
   }
 }
 

@@ -65,6 +65,7 @@ const SESSION_EXECUTION_CONTRACT = [
   "- After a failed or interrupted Run or provider handoff, inspect prior durable evidence and current workspace/external state before acting. Preserve completed work, determine what remains, and resume the authorised objective without repeating unverified side effects. If safe continuation cannot be established, report the exact blocker.",
   "- A fixable problem encountered while pursuing the objective is part of the work, not a blocker, when it is in scope.",
   "- A failed CI run, refused rollout admission or other failed safety gate stops that unsafe operation, not the objective: diagnose, repair what is in scope, re-qualify and resume.",
+  "- Processes you start, including detached ones, end with this Run. Wait for your own background tasks to finish before you end your turn. Give an application, development server or other process that must keep running its own lifecycle through the existing owner: the platform's application management, systemd (for example a service unit or systemd-run), or a provider-native mechanism. nohup, setsid or & alone do not do this. Afterwards verify that it runs outside this Run and tell the user how it is stopped.",
   "- If part of the work is genuinely blocked, complete the unblocked work and state the specific blocker.",
   "- Ask the operator only when meaningful progress genuinely requires information, authority, credentials, a product decision, or an unsafe/irreversible action that has not been authorised.",
   "- Do not claim work was completed or verified unless it was.",

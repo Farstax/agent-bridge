@@ -12,9 +12,8 @@
  * cancellation/timeout/registry guarantee they previously provided.
  */
 
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
 import type { CliOptions } from "./types.js";
 import { type as evtType } from "./events/types.js";
 import type { BridgeEvent } from "./events/types.js";
@@ -39,18 +38,20 @@ import type { ProviderId } from "./providers/types.js";
 
 interface ActiveExecution {
   child: ChildProcess | null;
-  abortRequested: boolean;
+  /** Admitted Run of the latest provider process. It outlives the tracked child. */
+  runId: string | null;
+  abortRequested: false | "cancel" | "shutdown";
   lifecycleToken: string | null;
   lifecycleHandle: ExecutionLaneHandle | null;
   lifecycleDone: Promise<void> | null;
   finishLifecycle: (() => void) | null;
   stdioAbort: AbortController | null;
+  cancellationCleanup: ReturnType<typeof killRunOwnedDescendants> | null;
 }
 
 const activeExecutions = new Map<number | string, ActiveExecution>();
 const abortedChildren = new WeakSet<ChildProcess>();
-/** Run that owns each supervised provider process, so Stop can reap its detached descendants. */
-const childRunIds = new WeakMap<ChildProcess, string>();
+let serviceShutdownRequested = false;
 
 const STRIPPED_ENV_KEYS = /^TELEGRAM_BOT_TOKEN|^TELEGRAM_ALLOWED_USER_IDS/;
 
@@ -64,39 +65,19 @@ function buildChildEnv(extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
   return { ...buildSafeChildEnv(), ...(extraEnv ?? {}) };
 }
 
-function defaultKillGraceMs(env: NodeJS.ProcessEnv = process.env): number {
-  const envVal = env.AGENT_BRIDGE_KILL_GRACE_MS;
-  if (envVal) {
-    const parsed = parseInt(envVal, 10);
-    if (!Number.isNaN(parsed) && parsed >= 0) return parsed;
-  }
-  return 5_000;
-}
-
-const KILL_GRACE_MS = 5_000;
-const GROUP_EXIT_POLL_INTERVAL_MS = 25;
-const GROUP_EXIT_POLL_BOUND_MS = 1_000;
-
-/** Maximum time killChildTree waits for SIGTERM escalation and group exit polling. */
-export function killChildTreeWaitBoundMs(env: NodeJS.ProcessEnv = process.env): number {
-  return defaultKillGraceMs(env) + GROUP_EXIT_POLL_BOUND_MS;
-}
-const RUN_MARKER_ENV = "AGENT_BRIDGE_RUN_ID";
+const SIGNAL_RETRY_INTERVAL_MS = 25;
 const SERVICE_MARKER_ENV = "AGENT_BRIDGE_SERVICE_ID";
-const ACQUISITION_MARKER_ENV = "AGENT_BRIDGE_ACQUISITION_ID";
 
 export type ExecutionProcessState = "live" | "absent" | "ambiguous";
 
-/** Kernel start time (clock ticks since boot); with the PID it names one process instance. */
-export function readProcessStartTicks(pid: number | undefined): string | null {
-  if (!pid) return null;
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-    return ticks && /^\d+$/.test(ticks) ? ticks : null;
-  } catch {
-    return null;
-  }
+export { readProcessStartTicks } from "./runOwnedProcesses.js";
+import { ACQUISITION_MARKER_ENV, RUN_MARKER_ENV, defaultKillGraceMs, getRunOwnedProcessState, killRunOwnedDescendants, readProcessStartTicks } from "./runOwnedProcesses.js";
+
+// A standalone invocation can use a temporary Run marker only when doing so
+// will not replace ownership inherited from its caller.
+function canAssignTemporaryOwner(env: NodeJS.ProcessEnv): boolean {
+  if (env[RUN_MARKER_ENV] || env[ACQUISITION_MARKER_ENV]) return false;
+  return true;
 }
 
 function spawnedProcess(pid: number | undefined): { pid: number; startTicks: string } | null {
@@ -114,106 +95,112 @@ export function resolveSupervisorTimeouts(options: Pick<CliOptions, "timeoutMs" 
   };
 }
 
-export function killChildTree(child: ChildProcess, graceMs: number = defaultKillGraceMs()): Promise<void> {
+const CHILD_START_TICKS = Symbol("supervised-child-start-ticks");
+const CHILD_TERMINATION = Symbol("supervised-child-termination");
+type ChildTermination = { promise: Promise<void>; escalateAt: number };
+type IdentifiedChild = ChildProcess & { [CHILD_START_TICKS]?: string | null; [CHILD_TERMINATION]?: ChildTermination };
+
+/** One owner-marker and child-identity boundary for both CLI transports. */
+function spawnOwnedChild(
+  invocation: { command: string; args: string[] },
+  cwd: string,
+  options: Pick<CliOptions, "bot" | "eventContext">,
+  redactionEnv: NodeJS.ProcessEnv,
+): { child: ChildProcessWithoutNullStreams; processRunId: string | null } {
+  const childEnv = filterProviderCredentialEnv(options.bot, redactionEnv);
+  const processRunId = options.eventContext?.runId ?? (canAssignTemporaryOwner(childEnv) ? randomUUID() : null);
+  if (processRunId) childEnv[RUN_MARKER_ENV] = processRunId;
+  if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
+  if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
+  const child = spawn(invocation.command, invocation.args, { cwd, shell: false, detached: true, env: childEnv });
+  (child as IdentifiedChild)[CHILD_START_TICKS] = readProcessStartTicks(child.pid);
+  return { child, processRunId };
+}
+
+export function killChildTree(child: ChildProcess, graceMs: number = defaultKillGraceMs(), runId?: string | null): Promise<void> {
   const pid = child.pid;
+  const running = child.exitCode === null && child.signalCode === null;
+  const streamsClosed = !running && child.stdio.every((stream) => !stream || stream.closed);
+  const identity = child as IdentifiedChild;
+  if (running && identity[CHILD_TERMINATION]) {
+    identity[CHILD_TERMINATION]!.escalateAt = Math.min(identity[CHILD_TERMINATION]!.escalateAt, Date.now() + graceMs);
+    return identity[CHILD_TERMINATION]!.promise;
+  }
+  const closed = streamsClosed ? Promise.resolve() : new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const afterExit = () => closed;
+  if (!running) {
+    // The provider leader has settled. Close our inherited pipe ends so a tool
+    // it detached cannot hold the logical Run open after normal settlement.
+    for (const stream of child.stdio) stream?.destroy();
+    return Promise.resolve();
+  }
+  let startTicks = identity[CHILD_START_TICKS] ?? readProcessStartTicks(pid);
   const signal = (sig: NodeJS.Signals) => {
+    if (child.exitCode !== null || child.signalCode !== null) return false;
+    // Check the leader instance before signalling; the OS can still race this check.
+    const observedTicks = readProcessStartTicks(pid);
+    if (pid && !observedTicks) return false;
+    if (startTicks && observedTicks && observedTicks !== startTicks) return false;
+    startTicks ??= observedTicks;
     if (pid) {
-      try { process.kill(-pid, sig); return; } catch { /* group may already be gone; fall through */ }
+      try { process.kill(-pid, sig); return true; } catch { /* try the known child */ }
     }
-    try { child.kill(sig); } catch { /* ignore */ }
+    if (child.exitCode === null && child.signalCode === null) {
+      try { return child.kill(sig); } catch { /* retry while the child remains alive */ }
+    }
+    return false;
   };
-  signal("SIGTERM");
+  let termSent = signal("SIGTERM");
   if (!pid) return Promise.resolve();
 
-  return new Promise((resolve) => {
-    const escalateAt = Date.now() + graceMs;
-    const giveUpAt = escalateAt + GROUP_EXIT_POLL_BOUND_MS;
-    let escalated = false;
+  const termination: ChildTermination = { promise: Promise.resolve(), escalateAt: Date.now() + graceMs };
+  termination.promise = new Promise((resolve, reject) => {
+    let finished = false;
+    const finish = (waitForClose = true, error?: Error) => {
+      if (!waitForClose) {
+        for (const stream of child.stdio) stream?.destroy();
+        if (error) reject(error);
+        else resolve();
+        return;
+      }
+      void afterExit().then(resolve);
+    };
     const poll = () => {
-      try {
-        process.kill(-pid, 0);
-      } catch {
-        resolve();
-        return;
-      }
+      if (finished) return;
       const now = Date.now();
-      if (!escalated && now >= escalateAt) {
-        escalated = true;
-        signal("SIGKILL");
-      } else if (escalated && now >= giveUpAt) {
-        resolve();
+      const observedTicks = readProcessStartTicks(pid);
+      if (!startTicks && observedTicks) startTicks = observedTicks;
+      const leaderSettled = child.exitCode !== null || child.signalCode !== null;
+      const ownershipLost = Boolean(startTicks && observedTicks && observedTicks !== startTicks);
+      const ownershipUnobservable = !observedTicks;
+      if (leaderSettled) {
+        finished = true;
+        finish(false);
         return;
       }
-      setTimeout(poll, GROUP_EXIT_POLL_INTERVAL_MS);
+      if (ownershipLost || ownershipUnobservable) {
+        finished = true;
+        finish(false, new Error(`Refusing to signal supervised child ${pid}: process identity is ${ownershipLost ? "reused" : "unobservable"}`));
+        return;
+      }
+      const live = child.exitCode === null && child.signalCode === null;
+      if (live) {
+        if (now >= termination.escalateAt) signal("SIGKILL");
+        else if (!termSent) termSent = signal("SIGTERM");
+      } else {
+        finished = true;
+        finish(false);
+        return;
+      }
+      setTimeout(poll, SIGNAL_RETRY_INTERVAL_MS);
     };
     poll();
   });
-}
-
-/**
- * Provider tools may run in their own session, outside the provider's process
- * group (Agy's shell tool does), so a group kill cannot reach them. Every
- * descendant still carries the Run's ownership marker, which is the same proof
- * getExecutionProcessState uses. Processes owned by another user are not
- * readable or signalable here and stay out of scope.
- */
-function runOwnedProcesses(runId: string): Array<{ pid: number; startTicks: string }> {
-  const marker = `${RUN_MARKER_ENV}=${runId}`;
-  const owned: Array<{ pid: number; startTicks: string }> = [];
-  let entries: string[];
-  try { entries = readdirSync("/proc"); } catch { throw new Error("Stop cannot inspect Run-owned processes"); }
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    const pid = Number(entry);
-    if (pid === process.pid) continue;
-    try {
-      const environment = readFileSync(`/proc/${pid}/environ`, "utf8");
-      if (!environment.split("\0").includes(marker)) continue;
-    } catch { continue; }
-    const startTicks = readProcessStartTicks(pid);
-    if (startTicks) owned.push({ pid, startTicks });
-  }
-  return owned;
-}
-
-/** SIGTERM then bounded SIGKILL for processes that still carry the Run marker. */
-async function reapRunOwnedProcesses(runId: string, graceMs: number): Promise<void> {
-  let remaining = runOwnedProcesses(runId);
-  if (remaining.length === 0) return;
-  const signalAll = (sig: NodeJS.Signals) => {
-    for (const { pid, startTicks } of remaining) {
-      // Guard against PID reuse: only signal the process instance we observed.
-      if (readProcessStartTicks(pid) !== startTicks) continue;
-      try { process.kill(pid, sig); } catch { /* already gone */ }
-    }
-  };
-  // A killed tool that nobody has reaped yet is a zombie: still listed in /proc, but dead.
-  const live = ({ pid, startTicks }: { pid: number; startTicks: string }) => {
-    try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      return fields[19] === startTicks && fields[0] !== "Z" && fields[0] !== "X";
-    } catch {
-      return false;
-    }
-  };
-  const prune = () => {
-    remaining = remaining.filter(live);
-  };
-  signalAll("SIGTERM");
-  const escalateAt = Date.now() + graceMs;
-  const giveUpAt = escalateAt + GROUP_EXIT_POLL_BOUND_MS;
-  let escalated = false;
-  for (;;) {
-    prune();
-    if (remaining.length === 0) return;
-    const now = Date.now();
-    if (!escalated && now >= escalateAt) { escalated = true; signalAll("SIGKILL"); }
-    else if (escalated && now >= giveUpAt) {
-      throw new Error(`Stop cannot confirm termination of ${remaining.length} Run-owned processes`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, GROUP_EXIT_POLL_INTERVAL_MS));
-  }
+  identity[CHILD_TERMINATION] = termination;
+  // Some callers are deliberately fire-and-forget. Keep unsafe-ownership
+  // failures observable to awaiters without creating an unhandled rejection.
+  void termination.promise.catch(() => undefined);
+  return termination.promise;
 }
 
 export class CliTimeoutError extends Error {
@@ -242,9 +229,9 @@ export class ProviderStallError extends Error {
   }
 }
 
-function killChild(child: ChildProcess, graceMs: number = defaultKillGraceMs()): Promise<void> {
+function killChild(child: ChildProcess, graceMs: number = defaultKillGraceMs(), runId?: string | null): Promise<void> {
   abortedChildren.add(child);
-  return killChildTree(child, graceMs);
+  return killChildTree(child, graceMs, runId);
 }
 
 function deregisterProcess(chatId: number | string, child: ChildProcess): void {
@@ -255,31 +242,34 @@ function deregisterProcess(chatId: number | string, child: ChildProcess): void {
   }
 }
 
-function registerProcess(chatId: number | string, child: ChildProcess): void {
+function registerProcess(chatId: number | string, child: ChildProcess, runId: string | null): void {
   const active = activeExecutions.get(chatId);
   if (active) {
     active.child = child;
+    active.runId = runId;
     if (active.abortRequested) {
-      void killChild(child);
+      void killChild(child, undefined, active.runId);
     }
   } else {
-    activeExecutions.set(chatId, { child, abortRequested: false, lifecycleToken: null, lifecycleHandle: null, lifecycleDone: null, finishLifecycle: null, stdioAbort: null });
+    activeExecutions.set(chatId, { child, runId, abortRequested: false, lifecycleToken: null, lifecycleHandle: null, lifecycleDone: null, finishLifecycle: null, stdioAbort: null, cancellationCleanup: null });
   }
 }
 
-export function beginExecutionLifecycle(chatId: number | string, handle: ExecutionLaneHandle): string {
+export function beginExecutionLifecycle(chatId: number | string, handle: ExecutionLaneHandle | null): string {
   const token = randomUUID();
   let finishLifecycle!: () => void;
   const lifecycleDone = new Promise<void>((resolve) => { finishLifecycle = resolve; });
   const active = activeExecutions.get(chatId);
   activeExecutions.set(chatId, {
     child: active?.child ?? null,
+    runId: active?.child ? active.runId : null,
     abortRequested: active?.abortRequested ?? false,
     lifecycleToken: token,
     lifecycleHandle: handle,
     lifecycleDone,
     finishLifecycle,
     stdioAbort: active?.stdioAbort ?? null,
+    cancellationCleanup: active?.cancellationCleanup ?? null,
   });
   return token;
 }
@@ -300,15 +290,7 @@ export function getExecutionProcessState(runId: string): ExecutionProcessState {
     if (active.lifecycleHandle?.runId === runId) return "live";
   }
 
-  try {
-    const processTable = execFileSync("/usr/bin/ps", ["eww", "-eo", "pid=,args="], {
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    });
-    return processTable.includes(RUN_MARKER_ENV + "=" + runId) ? "live" : "absent";
-  } catch {
-    return "ambiguous";
-  }
+  return getRunOwnedProcessState(runId);
 }
 
 export function isExecutionActive(runId: string): boolean {
@@ -318,48 +300,65 @@ export function isExecutionActive(runId: string): boolean {
 export function abortCliProcess(chatId: number | string): boolean {
   const active = activeExecutions.get(chatId);
   if (!active) return false;
-  active.abortRequested = true;
+  active.abortRequested ||= "cancel";
   active.stdioAbort?.abort();
-  let abortedSomething = true;
-  if (active?.child) {
-    killChild(active.child);
-    abortedSomething = true;
-  }
-  return abortedSomething;
+  if (active.child) killChild(active.child, undefined, active.runId);
+  return true;
 }
 
-export async function abortCliProcessAndWait(chatId: number | string): Promise<boolean> {
+/** Resolves when the supervised provider process has exited. */
+export async function abortCliProcessAndWait(chatId: number | string, graceMs?: number): Promise<boolean> {
   const active = activeExecutions.get(chatId);
   if (!active) return false;
-  active.abortRequested = true;
+  active.abortRequested ||= "cancel";
   active.stdioAbort?.abort();
-  let abortedSomething = true;
   const closedPromises: Promise<void>[] = [];
-  // Read before waiting: the child's close handler clears active.child.
-  const runId = (active.child ? childRunIds.get(active.child) : undefined) ?? active.lifecycleHandle?.runId;
 
   if (active?.child) {
     const child = active.child;
     const closed = new Promise<void>((resolve) => {
       const done = () => resolve();
       child.once("close", done);
-      child.once("error", done);
+      child.once("error", () => { if (!child.pid) done(); });
     });
     closedPromises.push(closed);
-    closedPromises.push(killChild(child));
-    abortedSomething = true;
+    closedPromises.push(killChild(child, graceMs, active.runId));
   }
 
   if (closedPromises.length > 0) {
     await Promise.all(closedPromises);
   }
-  if (runId) await reapRunOwnedProcesses(runId, defaultKillGraceMs());
-  return abortedSomething;
+  // Normal provider settlement never scans or kills detached tools. Explicit
+  // cancellation gets one bounded cleanup attempt against exact Run markers.
+  if (active.runId && active.abortRequested === "cancel") {
+    active.cancellationCleanup ??= killRunOwnedDescendants(active.runId, graceMs ?? defaultKillGraceMs());
+    const state = await active.cancellationCleanup;
+    if (state !== "absent") throw new Error(`Run cancellation cleanup is ${state}; detached work may remain`);
+  }
+  return true;
+}
+
+/** A newly owned lane has not started a provider for its first Run yet. */
+function firstLifecycleAttempt(options: CliOptions): boolean {
+  if (options.chatId == null || !options.eventContext?.runId) return false;
+  const active = activeExecutions.get(options.chatId);
+  if (!active?.lifecycleToken || active.child || active.runId !== null) return false;
+  active.runId = options.eventContext.runId;
+  return true;
 }
 
 export function isAbortRequested(chatId: string | number): boolean {
   const active = activeExecutions.get(chatId);
-  return active?.abortRequested ?? false;
+  return Boolean(active?.abortRequested);
+}
+
+/** Close Run admission for this service before its active execution snapshot. */
+export function requestServiceShutdown(): void {
+  serviceShutdownRequested = true;
+}
+
+export function isShutdownRequested(): boolean {
+  return serviceShutdownRequested;
 }
 
 export function isChildRunning(chatId: string | number): boolean {
@@ -378,47 +377,47 @@ export function getActiveLaneHandle(chatId: string | number): ExecutionLaneHandl
   return activeExecutions.get(chatId)?.lifecycleHandle ?? null;
 }
 
-export async function abortExecutionAndWait(chatId: number | string): Promise<ExecutionLaneHandle | null> {
+/** `onContained` reports that no provider process of this lane is left, before
+ * the owning execution has settled and delivered. */
+export async function abortExecutionAndWait(chatId: number | string, onContained?: () => void): Promise<ExecutionLaneHandle | null> {
   const active = activeExecutions.get(chatId);
-  if (!active) return null;
+  if (!active) { onContained?.(); return null; }
   const handle = active.lifecycleHandle;
-  if (active.child) {
-    await abortCliProcessAndWait(chatId);
-  } else {
-    active.abortRequested = true;
-  }
+  await abortCliProcessAndWait(chatId);
+  onContained?.();
   await active.lifecycleDone;
   return handle;
 }
 
 export function shutdownCliProcesses(): number {
-  const children = [...activeExecutions.values()].flatMap((active) => active.child ? [active.child] : []);
-  for (const child of children) {
-    killChild(child);
-  }
-  const count = children.length;
-  activeExecutions.clear();
+  const count = new Set([...activeExecutions.values()].flatMap((active) => active.child ? [active.child] : [])).size;
+  void shutdownCliProcessesAndWait().catch((error) => console.error("[supervisor] shutdown failed", error));
   return count;
 }
 
 export async function shutdownCliProcessesAndWait(): Promise<number> {
-  const children = [...new Set(
-    [...activeExecutions.values()].flatMap((active) => active.child ? [active.child] : []),
-  )];
-  const exits = children.map((child) => {
-    const closed = new Promise<void>((resolve) => {
-      const done = () => resolve();
-      child.once("close", done);
-      child.once("error", done);
-    });
-    abortedChildren.add(child);
-    return Promise.all([closed, killChildTree(child, 100)]);
-  });
-  await Promise.all(exits);
-  for (const [chatId, active] of activeExecutions) {
-    if (!active.child && !active.lifecycleToken) activeExecutions.delete(chatId);
+  const ownedRequest = !serviceShutdownRequested;
+  if (ownedRequest) requestServiceShutdown();
+  try {
+    const entries = [...activeExecutions.entries()];
+    const children = new Set(entries.flatMap(([, active]) => active.child ? [active.child] : []));
+    await Promise.all(entries.map(async ([chatId, active]) => {
+      active.abortRequested = "shutdown";
+      const lifecycleDone = active.lifecycleDone;
+      await abortCliProcessAndWait(chatId, 100);
+      // An admitted lifecycle may launch after shutdown begins. Its abort flag
+      // remains set until it finishes, and the final scan covers that attempt.
+      await lifecycleDone;
+    }));
+    for (const [chatId, active] of entries) {
+      if (activeExecutions.get(chatId) === active && !active.child && !active.lifecycleToken) activeExecutions.delete(chatId);
+    }
+    return children.size;
+  } finally {
+    // Service entrypoints assert process-lifetime closure before stopping their
+    // ingress and runners. Standalone shutdown calls own only this scope.
+    if (ownedRequest) serviceShutdownRequested = false;
   }
-  return children.length;
 }
 
 const PROMPT_REDACT_THRESHOLD = 100;
@@ -510,15 +509,10 @@ export async function runSupervisedProcess(
       bypassWorkspaceLock: options.bypassWorkspaceLock,
     });
     console.log(formatSpawnLog(command, args, cwd, options.chatId, options.stdin, redactionEnv));
-    const childEnv = filterProviderCredentialEnv(options.bot, redactionEnv);
-    if (options.eventContext?.runId) childEnv[RUN_MARKER_ENV] = options.eventContext.runId;
-    if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
-    if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
-    const child = spawn(spawnInvocation.command, spawnInvocation.args, { cwd, shell: false, detached: true, env: childEnv });
-    if (options.eventContext?.runId) childRunIds.set(child, options.eventContext.runId);
+    const { child, processRunId } = spawnOwnedChild(spawnInvocation, cwd, options, redactionEnv);
     if (options.stdin) child.stdin?.write(options.stdin);
     child.stdin?.end();
-    if (options.chatId != null) registerProcess(options.chatId, child);
+    if (options.chatId != null) registerProcess(options.chatId, child, processRunId);
     const pid = child.pid;
     let stdout = "";
     let stderr = "";
@@ -545,7 +539,7 @@ export async function runSupervisedProcess(
       console.error(`[HARD TIMEOUT] CLI hard timeout after ${timeoutMs}ms - killing process\n${formatSpawnLog(command, args, cwd, options.chatId, undefined, redactionEnv)}`);
       if (evtCtx) emit(evtType.runFailed({ ...evtCtx, error: `CLI hard timeout after ${timeoutMs}ms`, category: "timeout" }));
       pendingError = new CliTimeoutError(`CLI hard timeout after ${timeoutMs}ms`, "hard");
-      pendingKill = killChildTree(child, killGraceMs);
+      pendingKill = killChildTree(child, killGraceMs, processRunId);
     }, timeoutMs);
 
     const processWatchTimer = options.processWatch?.({
@@ -558,7 +552,7 @@ export async function runSupervisedProcess(
         console.error(`[PROCESS WATCH] ${error.message}${options.chatId != null ? ` chatId=${String(options.chatId)}` : ""}`);
         if (evtCtx) emit(evtType.runFailed({ ...evtCtx, error: error.message, category }));
         pendingError = error;
-        pendingKill = killChildTree(child, killGraceMs);
+        pendingKill = killChildTree(child, killGraceMs, processRunId);
       },
     }) ?? null;
 
@@ -571,7 +565,7 @@ export async function runSupervisedProcess(
         console.error(`[IDLE TIMEOUT] CLI idle timeout after ${idleTimeoutMs}ms with no stdout/stderr${options.chatId != null ? ` chatId=${String(options.chatId)}` : ""}`);
         if (evtCtx) emit(evtType.runFailed({ ...evtCtx, error: `CLI idle timeout after ${idleTimeoutMs}ms`, category: "timeout" }));
         pendingError = new CliTimeoutError(`CLI idle timeout after ${idleTimeoutMs}ms`, "idle");
-        pendingKill = killChildTree(child, killGraceMs);
+        pendingKill = killChildTree(child, killGraceMs, processRunId);
       }, idleTimeoutMs);
     };
 
@@ -594,7 +588,10 @@ export async function runSupervisedProcess(
       resetIdleTimer();
     });
 
-    child.on("close", (code, signal) => {
+    let closeHandled = false;
+    const handleExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (closeHandled) return;
+      closeHandled = true;
       if (timer) clearTimeout(timer);
       if (processWatchTimer) clearInterval(processWatchTimer);
       if (idleTimer) clearTimeout(idleTimer);
@@ -604,7 +601,7 @@ export async function runSupervisedProcess(
       if (safeStderrTail) {
         console.error(`[stderr]${options.chatId != null ? ` chatId=${String(options.chatId)}` : ""} pid=${pid ?? "?"} ${safeStderrTail.trimEnd()}`);
       }
-      console.log(`[close]${options.chatId != null ? ` chatId=${String(options.chatId)}` : ""} pid=${pid ?? "?"} code=${code} signal=${signal ?? "none"}`);
+      console.log(`[settle]${options.chatId != null ? ` chatId=${String(options.chatId)}` : ""} pid=${pid ?? "?"} code=${code} signal=${signal ?? "none"}`);
 
       if (settled) return;
       if (pendingError) {
@@ -659,14 +656,33 @@ export async function runSupervisedProcess(
         if (evtCtx) emit(evtType.runCompleted({ ...evtCtx, text: safeStdout, sessionId: null }));
         doResolve({ stdout: safeStdout });
       }
+    };
+
+    child.once("close", handleExit);
+    child.once("exit", (code, signal) => {
+      // The provider leader owns completion. A detached tool may inherit its
+      // pipes, so allow already-written output to drain through this turn and
+      // then close our ends instead of waiting for that tool to exit.
+      setImmediate(() => {
+        if (closeHandled) return;
+        for (const stream of child.stdio) stream?.destroy();
+        handleExit(code, signal);
+      });
     });
 
     child.on("error", (error) => {
+      error.message = redact(error.message);
+      // An error after spawn can be a failed signal, not process exit. Keep
+      // the registered child and wait for close before ending this attempt.
+      if (child.pid) {
+        if (!pendingError && evtCtx) emit(evtType.runFailed({ ...evtCtx, error: error.message, category: "cli" }));
+        pendingError ??= error;
+        return;
+      }
       if (timer) clearTimeout(timer);
       if (processWatchTimer) clearInterval(processWatchTimer);
       if (idleTimer) clearTimeout(idleTimer);
       if (options.chatId != null) deregisterProcess(options.chatId, child);
-      error.message = redact(error.message);
       if (evtCtx) emit(evtType.runFailed({ ...evtCtx, error: error.message, category: "cli" }));
       doReject(error);
     });
@@ -724,18 +740,13 @@ export async function runSupervisedStdioSession<T>(
     waitSeconds: resolveWorkspaceLockWaitSeconds(),
   });
   console.log(formatSpawnLog(command, args, cwd, options.chatId, undefined, redactionEnv));
-  const childEnv = filterProviderCredentialEnv(options.bot, redactionEnv);
-  if (options.eventContext?.runId) childEnv[RUN_MARKER_ENV] = options.eventContext.runId;
-  if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
-  if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
-  const child = spawn(spawnInvocation.command, spawnInvocation.args, { cwd, shell: false, detached: true, env: childEnv });
-  if (options.eventContext?.runId) childRunIds.set(child, options.eventContext.runId);
+  const { child, processRunId } = spawnOwnedChild(spawnInvocation, cwd, options, redactionEnv);
   if (!child.stdin || !child.stdout || !child.stderr) {
     child.kill();
     throw new Error("ACP child is missing stdio pipes");
   }
   if (options.chatId != null) {
-    registerProcess(options.chatId, child);
+    registerProcess(options.chatId, child, processRunId);
     const active = activeExecutions.get(options.chatId);
     if (active) active.stdioAbort = stdioAbort;
   }
@@ -752,7 +763,7 @@ export async function runSupervisedStdioSession<T>(
     pendingError = new CliTimeoutError(`CLI hard timeout after ${timeoutMs}ms`, "hard");
     if (evtCtx) onEvent?.(evtType.runFailed({ ...evtCtx, error: pendingError.message, category: "timeout" }));
     stdioAbort.abort(pendingError);
-    void killChild(child, killGraceMs);
+    void killChild(child, killGraceMs, processRunId);
   }, timeoutMs);
 
   let idleTimer: NodeJS.Timeout | null = null;
@@ -766,7 +777,7 @@ export async function runSupervisedStdioSession<T>(
       // Do not emit run.failed here. The interactive owner may continue the
       // admitted action through provider fallback before terminal lifecycle is decided.
       stdioAbort.abort(pendingError);
-      void killChild(child, killGraceMs);
+      void killChild(child, killGraceMs, processRunId);
     }, idleTimeoutMs);
   };
   resetIdleTimer();
@@ -806,10 +817,10 @@ export async function runSupervisedStdioSession<T>(
   // failure from the ACP protocol trying to use an unusable stdin pipe.
   let spawnError: Error | null = null;
   const closed = new Promise<void>((resolve, reject) => {
-    child.once("error", (error) => {
+    child.on("error", (error) => {
       error.message = redact(error.message);
       spawnError = error;
-      reject(error);
+      if (!child.pid) reject(error);
     });
     child.once("close", () => resolve());
   });
@@ -840,7 +851,7 @@ export async function runSupervisedStdioSession<T>(
     if (timer) clearTimeout(timer);
     if (idleTimer) clearTimeout(idleTimer);
     try { child.stdin.end(); } catch { /* already closed */ }
-    await killChild(child, killGraceMs).catch(() => undefined);
+    await killChild(child, killGraceMs, processRunId).catch(() => undefined);
     await closed.catch(() => undefined);
     if (options.chatId != null) deregisterProcess(options.chatId, child);
   }

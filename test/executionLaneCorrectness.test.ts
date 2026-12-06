@@ -1,3 +1,4 @@
+import * as cli from "../src/cli.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -186,7 +187,6 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     ));
     const claudeRun = vi.fn().mockResolvedValue(cursorResult("claude done"));
     const fallbackChain = new ProviderFallbackChain(["cursor"], db, "telegram:interactive");
-    const exhaustedChats = new Set<string>();
     const engines = {} as Record<string, BridgeEngine>;
     // This test is about durable FIFO routing across providers, not busy-mode
     // admission — pin busyMessageMode explicitly so a default flip elsewhere
@@ -194,7 +194,7 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     const codex = new BridgeEngine({
       ...options("cursor", {
         onQueuedMessage: (queued: any) => dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, {
-          engines, fallbackChain, exhaustedChats, db, notify: vi.fn(),
+          engines, fallbackChain, db, notify: vi.fn(),
         }),
       }),
       busyMessageMode: "queue",
@@ -640,34 +640,6 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     db.close();
   });
 
-  it("augments the active task by default and coalesces additions in arrival order", async () => {
-    const path = join(tmpdir(), `augment-mode-${Date.now()}-${Math.random()}.sqlite`);
-    const db = openDb(path);
-    const c = client();
-    const prompts: string[] = [];
-    const mockRunCli = vi.fn().mockImplementationOnce((_command, _args, cwd, cliOptions) => runCli(
-      process.execPath,
-      ["-e", "setTimeout(()=>{},10000)"],
-      cwd,
-      cliOptions,
-    )).mockResolvedValueOnce('{"type":"result","result":"augmented result","session_id":"augmented-session"}');
-    const engine = new BridgeEngine({
-      ...options("cursor", { onBeforeExecute: async (prompt: string) => { prompts.push(prompt); return prompt; } }), busyMessageMode: "augment",
-    }, db, c, cliExec(mockRunCli));
-    const first = engine.handleMessages([message("original request", 7)]);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(db.dequeueMsgs("telegram:interactive", "100:7").map((row) => row.prompt)).toContain("original request");
-    const second = engine.handleMessages([message("first addition", 7)]);
-    const third = engine.handleMessages([message("second addition", 7)]);
-    await Promise.all([first, second, third]);
-    expect(prompts[0]).toBe("original request");
-    expect(prompts.at(-1)).toBe("original request\n\nfirst addition\n\nsecond addition");
-    expect(mockRunCli).toHaveBeenCalledTimes(2);
-    expect(c.sendMessage.mock.calls.filter((call: any[]) => call[0]?.text === "augmented result")).toHaveLength(1);
-    expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
-    db.close(); rmSync(path, { force: true });
-  }, 20_000);
-
   it("recovers the complete augmented task after a service restart", async () => {
     const path = join(tmpdir(), `augment-restart-${Date.now()}-${Math.random()}.sqlite`);
     let now = Date.parse("2026-07-30T16:30:00.000Z");
@@ -694,33 +666,6 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
     db.close(); rmSync(path, { force: true }); rmSync("/tmp/original-after-restart", { force: true }); rmSync("/tmp/addition-after-restart", { force: true });
   });
-
-  it("cancels an augmented successor and reruns the complete batch when a later addition arrives", async () => {
-    const path = join(tmpdir(), `augment-successor-${Date.now()}-${Math.random()}.sqlite`);
-    const firstReady = join(tmpdir(), `augment-successor-first-${Date.now()}-${Math.random()}`);
-    const successorReady = join(tmpdir(), `augment-successor-next-${Date.now()}-${Math.random()}`);
-    const db = openDb(path);
-    const c = client();
-    const finalRun = vi.fn().mockResolvedValue('{"type":"result","result":"augmented final","session_id":"augmented-final"}');
-    const engine = new BridgeEngine({ ...options("cursor"), busyMessageMode: "augment" }, db, c, cliExec({
-      runCli: vi.fn()
-        .mockImplementationOnce((_command, _args, cwd, cliOptions) => runCli(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ready'); setTimeout(()=>{},10000)", firstReady], cwd, cliOptions))
-        .mockImplementationOnce((_command, _args, cwd, cliOptions) => runCli(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ready'); setTimeout(()=>{},10000)", successorReady], cwd, cliOptions))
-        .mockImplementationOnce(finalRun),
-    }));
-
-    const first = engine.handleMessages([message("original successor", 7)]);
-    await waitForFile(firstReady);
-    const successor = engine.handleMessages([message("first successor addition", 7)]);
-    await waitForFile(successorReady);
-    const newest = engine.handleMessages([message("latest successor addition", 7)]);
-    await Promise.all([first, successor, newest]);
-
-    expect(finalRun).toHaveBeenCalledOnce();
-    expect(c.sendMessage.mock.calls.filter((call: any[]) => call[0]?.text === "augmented final")).toHaveLength(1);
-    expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
-    db.close(); rmSync(path, { force: true }); rmSync(firstReady, { force: true }); rmSync(successorReady, { force: true });
-  }, 12_000);
 
   it("keeps /reset fenced through delayed finalisation before allowing a new acquisition", async () => {
     const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: "same-process" });
@@ -850,7 +795,26 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     db.close();
   });
 
-  it.each(["augment", "interrupt"] as const)("installs the stop fence when upgrading a $mode cancellation behind final delivery", async (mode) => {
+  it("reports Stop as requested until the provider is proven gone", async () => {
+    const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: "stop-truth" });
+    const c = client();
+    const engine = new BridgeEngine(options("cursor"), db, c);
+    let contain!: () => void;
+    vi.spyOn(cli, "abortExecutionAndWait").mockImplementation(async (_lane, onContained) => {
+      await new Promise<void>((resolve) => { contain = resolve; });
+      onContained?.();
+      return null;
+    });
+    const texts = () => c.sendMessage.mock.calls.map((call: any[]) => String(call[0]?.text));
+    await engine.handleUpdate({ update_id: 900, message: message("/stop", 7) });
+    expect(texts()).toEqual([expect.stringContaining("Stop requested")]);
+    contain();
+    await vi.waitFor(() => expect(texts()).toContain("🛑 Execution aborted by user."));
+    db.close();
+  }, 12_000);
+
+  it("lets Stop start containment at once when it upgrades an interrupt behind final delivery", async () => {
+    const mode = "interrupt";
     const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: `upgrade-${mode}` });
     const engine = new BridgeEngine(options("cursor"), db, client());
     const chatKey = "100:7";
@@ -860,14 +824,15 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     (engine as any).laneCoordinator.setFinalDelivery(executionLane, { promise: delivery, release });
     db.enqueueMsg("telegram:interactive", chatKey, { prompt: "discard me", chatId: 100, threadId: 7, chatType: "private" });
 
-    const firstCancellation = (engine as any)._cancelLane(chatKey, mode);
-    const stopCancellation = (engine as any)._cancelLane(chatKey, "stop");
+    const firstCancellation = (engine as any)._cancelLane(chatKey, mode).promise;
+    const stopCancellation = (engine as any)._cancelLane(chatKey, "stop").promise;
 
     expect((engine as any).laneCoordinator.isAborted(executionLane)).toBe(true);
     expect(db.pendingMsgCount("telegram:interactive", chatKey)).toBe(0);
 
-    release();
+    // Stop does not wait for the delivery that the interrupt let finish.
     await Promise.all([firstCancellation, stopCancellation]);
+    release();
     db.close();
   });
 
@@ -970,7 +935,7 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
   it("returns a fenced queued outcome and preserves the row until successor recovery", async () => {
     const path = join(tmpdir(), `queued-outcome-${Date.now()}-${Math.random()}.sqlite`);
     let now = Date.parse("2026-07-15T10:00:00.000Z");
-    const runA = openDb(path, { serviceId: "telegram:interactive", runId: "a", lockLeaseMs: 100, clock: () => now });
+    const runA = openDb(path, { serviceId: "telegram:interactive", runId: "a", lockLeaseMs: 100, ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", clock: () => now });
     const runB = openDb(path, { serviceId: "telegram:interactive", runId: "b", lockLeaseMs: 100, clock: () => now });
     const handleA = runA.acquireLock("telegram:interactive", "100:7")!;
     runA.enqueueMsg("telegram:interactive", "100:7", { prompt: "claimed work", chatId: 100, threadId: 7, chatType: "private" });
@@ -1134,7 +1099,7 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
   it("fences a displaced run before it publishes or commits conversation state", async () => {
     const path = join(tmpdir(), `fence-${Date.now()}-${Math.random()}.sqlite`);
     let now = Date.parse("2026-07-15T10:00:00.000Z");
-    const runA = openDb(path, { serviceId: "telegram:interactive", runId: "a", lockLeaseMs: 100, clock: () => now });
+    const runA = openDb(path, { serviceId: "telegram:interactive", runId: "a", lockLeaseMs: 100, ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", clock: () => now });
     const runB = openDb(path, { serviceId: "telegram:interactive", runId: "b", lockLeaseMs: 100, clock: () => now });
     const c = client(); let resume!: (value: string) => void;
     const paused = new Promise<string>((resolve) => { resume = resolve; });

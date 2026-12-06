@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { beginExecutionLifecycle, completeExecutionLifecycle, runSupervisedProcess } from "../src/cliSupervisor.js";
 import { openDb } from "../src/db.js";
 import { createSurfaceNeutralProviderRouter } from "../src/surfaceNeutralProviderRouter.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
@@ -40,6 +45,65 @@ function turnInput(collect: (event: any) => void, onProviderExecutionStarted = v
 }
 
 describe("surface-neutral provider attempt isolation", () => {
+  it.each(["provider fallback", "fresh session"] as const)("allows recovery while a detached tool outlives the provider on %s", async (mode) => {
+    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
+    const root = mkdtempSync(join(tmpdir(), "router-containment-"));
+    const db = openDb(":memory:");
+    const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:retry-contained" };
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    const runId = randomUUID();
+    db.insertRun(runId, identity, "claude", lane);
+    let pid = 0; let observed = false; let hold = true; let attempts = 0;
+    const realKill = process.kill.bind(process);
+    const spy = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: any) => {
+      if (hold && target === pid && signal !== 0) { observed = true; return true; }
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    const alive = () => {
+      try { return !/^[ZX]/.test(readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]); }
+      catch { return false; }
+    };
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: identity.surfaceIdentity, initialProvider: "claude",
+      providerChain: mode === "provider fallback" ? ["claude", "codex"] : ["claude"],
+      engineForProvider: () => ({
+        executeSurfaceNeutralTurn: async (input: any) => {
+          const token = beginExecutionLifecycle(identity.chatKey, lane);
+          try {
+            attempts += 1;
+            const options = { chatId: identity.chatKey, eventContext: input.eventContext, onEvent: input.collect, bypassWorkspaceLock: true };
+            if (attempts === 1) {
+              const command = "const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore',env:{}});console.log(c.pid);c.unref()";
+              pid = Number((await runSupervisedProcess(process.execPath, ["-e", command], root, options)).stdout);
+              throw attachProviderFailureEvidence(new Error(mode === "provider fallback" ? "rate limit capacity exhausted" : "ECONNRESET"), { promptSubmitted: true });
+            }
+            expect(alive()).toBe(true);
+            await runSupervisedProcess(process.execPath, ["-e", "console.log('next')"], root, options);
+            return { text: "done", sessionId: "native" };
+          } finally { completeExecutionLifecycle(identity.chatKey, token); }
+        },
+      }) as any,
+    });
+    const work = router.executeSurfaceNeutralTurn({
+      ...turnInput(vi.fn()), runId, chatId: "s", chatKey: identity.chatKey, laneHandle: lane,
+      eventContext: { runId, bot: "claude", chatId: "s", chatKey: identity.chatKey, acquisitionId: lane.acquisitionId },
+    });
+    void work.catch(() => undefined);
+    try {
+      await vi.waitFor(() => expect(attempts).toBeGreaterThan(1), { timeout: 5_000 });
+      expect(observed).toBe(false);
+      hold = false;
+      await expect(work).resolves.toMatchObject({ text: "done" });
+      expect(attempts).toBe(2);
+      expect(alive()).toBe(true);
+    } finally {
+      hold = false; spy.mockRestore();
+      if (pid && alive()) { try { realKill(pid, "SIGKILL"); } catch {} }
+      await work.catch(() => undefined);
+      vi.unstubAllEnvs(); db.close(); rmSync(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it("keeps only the final same-provider attempt and publishes its parsed completion", async () => {
     const db = openDb(":memory:");
     const collected: any[] = [];
@@ -55,6 +119,7 @@ describe("surface-neutral provider attempt isolation", () => {
     };
     const router = createSurfaceNeutralProviderRouter({
       db,
+      surfaceIdentity: "autonomous",
       initialProvider: "claude",
       providerChain: ["claude"],
       engineForProvider: () => engine as any,
@@ -93,6 +158,7 @@ describe("surface-neutral provider attempt isolation", () => {
     const engines: Record<BotKind, any> = { claude, codex, antigravity: codex };
     const router = createSurfaceNeutralProviderRouter({
       db,
+      surfaceIdentity: "autonomous",
       initialProvider: "claude",
       providerChain: ["claude", "codex"],
       engineForProvider: (provider) => engines[provider],
@@ -122,11 +188,11 @@ describe("surface-neutral provider attempt isolation", () => {
       codex: "authentication required",
     };
     const router = createSurfaceNeutralProviderRouter({
-      db, initialProvider: "claude", providerChain: ["claude", "codex", "grok"],
+      db, surfaceIdentity: "autonomous", initialProvider: "claude", providerChain: ["claude", "codex", "grok"],
       engineForProvider: (provider) => ({
         executeSurfaceNeutralTurn: async () => {
           attempts.push(provider);
-          if (failures[provider]) throw attachProviderFailureEvidence(new Error(failures[provider]), { promptSubmitted: true });
+          if (failures[provider]) throw attachProviderFailureEvidence(new Error(failures[provider]), { promptSubmitted: false });
           return { text: "done", sessionId: "grok-session" };
         },
       }) as any,
@@ -273,6 +339,7 @@ describe("surface-neutral provider attempt isolation", () => {
     };
     const router = createSurfaceNeutralProviderRouter({
       db,
+      surfaceIdentity: "autonomous",
       initialProvider: "claude",
       providerChain: ["claude"],
       engineForProvider: () => engine as any,
@@ -289,7 +356,36 @@ describe("surface-neutral provider attempt isolation", () => {
 
 
 describe("two-stage provider recovery (#1281)", () => {
-  it("retains the first failure context across a bounded multi-provider recovery", async () => {
+  it("lets another provider perform inspection-first recovery when the same-provider recovery never submitted", async () => {
+    const db = openDb(":memory:");
+    const attempts: Array<{ provider: BotKind; prompt: string }> = [];
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:outward", initialProvider: "codex", providerChain: ["codex", "claude", "grok"],
+      engineForProvider: (provider) => ({
+        executeSurfaceNeutralTurn: async (input: any) => {
+          attempts.push({ provider, prompt: input.prompt });
+          if (attempts.length === 1) {
+            throw attachProviderFailureEvidence(new Error("socket hang up after tool"), { promptSubmitted: true });
+          }
+          if (attempts.length === 2) {
+            const setup = new Error("provider failed before session/prompt submission");
+            setup.name = "AcpSystemError";
+            throw attachProviderFailureEvidence(setup, { promptSubmitted: false });
+          }
+          return { text: "reconciled existing work", sessionId: "claude-fresh" };
+        },
+      }) as any,
+    });
+    try {
+      const result = await router.executeSurfaceNeutralTurn(turnInput(vi.fn()));
+      expect(result.text).toBe("reconciled existing work");
+      expect(attempts.map(({ provider }) => provider)).toEqual(["codex", "codex", "claude"]);
+      expect(attempts[2].prompt).toContain("Inspect previous tool actions");
+      expect(attempts[2].prompt).toContain("socket hang up after tool");
+    } finally { db.close(); }
+  });
+
+  it("retains the first failure context across a bounded proven pre-submission recovery", async () => {
     const db = openDb(":memory:");
     let promptForThirdProvider = "";
     let failures = 0;
@@ -304,7 +400,7 @@ describe("two-stage provider recovery (#1281)", () => {
           }
           const error = new Error("AcpSystemError: failure-" + (++failures));
           error.name = "AcpSystemError";
-          throw attachProviderFailureEvidence(error, { promptSubmitted: true });
+          throw attachProviderFailureEvidence(error, { promptSubmitted: false });
         },
       }) as any,
     });
@@ -346,7 +442,7 @@ describe("two-stage provider recovery (#1281)", () => {
     } finally { db.close(); }
   });
 
-  it("falls back to an authorised provider only after failed same-provider recovery", async () => {
+  it("stops after one inspection-first attempt for a possibly executed objective", async () => {
     const db = openDb(":memory:");
     const toolsAlreadyPerformed = Array.from({ length: 9 }, (_, n) => `existing-tool-${n + 1}`);
     const attempts: Array<{ provider: BotKind; fresh: boolean | undefined; bound: boolean | undefined; prompt: string }> = [];
@@ -369,17 +465,14 @@ describe("two-stage provider recovery (#1281)", () => {
       }) as any,
     });
     try {
-      const result = await router.executeSurfaceNeutralTurn({
+      await expect(router.executeSurfaceNeutralTurn({
         ...turnInput(vi.fn()), requireBoundProviderSession: true, onProviderRecoveryDecision: transitions,
-      });
-      expect(result.sessionId).toBe("claude-native-session");
-      expect(attempts.map((item) => item.provider)).toEqual(["codex", "codex", "claude"]);
-      expect(attempts.map((item) => item.fresh)).toEqual([false, true, true]);
-      expect(attempts.map((item) => item.bound)).toEqual([true, false, false]);
-      expect(attempts[2].prompt).toContain("AcpSystemError");
-      expect(transitions).toHaveBeenCalledWith("provider_transport_failure", false, {
-        fromProvider: "codex", toProvider: "claude",
-      });
+      })).rejects.toThrow(/intent remains unresolved/i);
+      expect(attempts.map((item) => item.provider)).toEqual(["codex", "codex"]);
+      expect(attempts.map((item) => item.fresh)).toEqual([false, true]);
+      expect(attempts.map((item) => item.bound)).toEqual([true, false]);
+      expect(attempts[1].prompt).toContain("AcpSystemError");
+      expect(transitions).toHaveBeenCalledWith(null, false);
     } finally { db.close(); }
   });
 
@@ -470,7 +563,7 @@ describe("surface-neutral provider availability (#954)", () => {
         executeSurfaceNeutralTurn: vi.fn(async () => {
           calls.push(provider);
           onAttempt(provider);
-          if (failures[provider]) throw attachProviderFailureEvidence(failures[provider], { promptSubmitted: true });
+          if (failures[provider]) throw attachProviderFailureEvidence(failures[provider], { promptSubmitted: false });
           return { text: `${provider} answer`, sessionId: provider };
         }),
       }) as any,
@@ -484,6 +577,25 @@ describe("surface-neutral provider availability (#954)", () => {
     try {
       expect((await router.executeSurfaceNeutralTurn(input() as any)).text).toBe("claude answer");
       expect(calls).toEqual(["claude"]);
+    } finally { db.close(); }
+  });
+
+  it("skips a provider that becomes unavailable after initial selection", async () => {
+    const db = openDb(":memory:");
+    let codexChecks = 0;
+    const attempts: string[] = [];
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:availability-race", initialProvider: "codex", providerChain: ["codex", "claude"],
+      isProviderAvailable: (provider) => provider === "claude" || ++codexChecks === 1,
+      engineForProvider: (provider) => ({
+        executeSurfaceNeutralTurn: async () => { attempts.push(provider); return { text: "answer", sessionId: "claude-session" }; },
+      }) as any,
+    });
+    try {
+      await expect(router.executeSurfaceNeutralTurn({
+        ...input(), requireBoundProviderSession: true,
+      } as any)).resolves.toMatchObject({ sessionId: "claude-session" });
+      expect(attempts).toEqual(["claude"]);
     } finally { db.close(); }
   });
 
@@ -513,6 +625,19 @@ describe("surface-neutral provider availability (#954)", () => {
     try {
       expect((await router.executeSurfaceNeutralTurn(input() as any)).text).toBe("grok answer");
       expect(calls).toEqual(["codex", "grok"]);
+    } finally { db.close(); }
+  });
+
+  it("tries a newly available earlier provider once instead of skipping it on fallback", async () => {
+    let available = new Set(["claude", "grok"]);
+    const { db, router, calls } = routerWith(
+      ["codex", "claude", "grok"], () => available,
+      { claude: new Error("usage limit reached") },
+      (provider) => { if (provider === "claude") available = new Set(["codex", "claude", "grok"]); },
+    );
+    try {
+      expect((await router.executeSurfaceNeutralTurn(input() as any)).text).toBe("codex answer");
+      expect(calls).toEqual(["claude", "codex"]);
     } finally { db.close(); }
   });
 

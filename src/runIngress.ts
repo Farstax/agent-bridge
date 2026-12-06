@@ -91,7 +91,9 @@ export function acceptRunIngressRequest(
     throw new RunIngressAuthenticationError("run ingress authentication failed");
   }
   validateRequest(input);
-  return db.runInImmediateTransaction(() => {
+  // Accept creates the Run before its lane is taken: settle a dead owner's lane first.
+  db.recoverLane(RUN_INGRESS_SURFACE, runChatKey(input.scopeKey));
+  return db.runInTransaction(() => {
     const existing = db.getEventReceiptByIdempotencyKey(input.idempotencyKey);
     if (existing) {
       if (existing.source !== RUN_INGRESS_SOURCE || existing.event_kind !== RUN_INGRESS_EVENT_KIND || existing.authority_scope !== "ordinary-run") {

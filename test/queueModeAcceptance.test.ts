@@ -3,7 +3,7 @@ import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
 import { busyMessageModeSettingKey } from "../src/busyMessageMode.js";
 import { runCli as realRunCli, shutdownCliProcessesAndWait } from "../src/cli.js";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { acpEngineExec } from "./support/acpEngineExec.js";
@@ -63,9 +63,10 @@ describe("queue mode callback acceptance", () => {
     await subject.handleMessages([{ message_id: 2, chat: { id: 100, type: "private" }, from: { id: 42 }, message_thread_id: 7, text: "second" } as any]);
 
     expect(runCli).toHaveBeenCalledOnce();
-    // The first accepted turn remains claimed; the new turn is appended rather
-    // than being merged, cancelled, or reclassified.
-    expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(2);
+    // The active turn is its Run; only the new turn waits in the queue, neither
+    // merged nor cancelled.
+    expect(db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "running" }]);
+    expect(db.dequeueMsgs("telegram:interactive", "100:7").map((row) => row.prompt)).toEqual(["second"]);
     release([JSON.stringify({ type: "text", data: "first complete" }), JSON.stringify({ type: "end", sessionId: "cursor-first", stopReason: "end_turn" })].join("\n") + "\n");
     await first;
     db.close();
@@ -87,22 +88,22 @@ describe("queue mode callback acceptance", () => {
     db.close(); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
   }, 8_000);
 
-  it("leaves the active run alone until the next augment-mode message follows the augment path", async () => {
+  it("stops an unsteerable active augment and resumes the original instruction with the addition", async () => {
     const db = openDb(":memory:"); const c = client(); const ready = join(tmpdir(), `queue-mode-augment-${Date.now()}`);
     const successor = vi.fn().mockResolvedValue([JSON.stringify({ type: "text", data: "combined complete" }), JSON.stringify({ type: "end", sessionId: "cursor-combined", stopReason: "end_turn" })].join("\n") + "\n");
     const run = vi.fn().mockImplementationOnce((_command, _args, cwd, options) => realRunCli(process.execPath,
-      ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ready'); setTimeout(()=>{},10000)", ready], cwd, options)).mockImplementationOnce(successor);
-    const subject = engine(db, c, run, "queue");
-    await subject.handleCallback(callback("queue_mode:queue"));
-    expect(db.getSetting(busyMessageModeSettingKey("telegram:interactive", "100:7"))).toBe("queue");
+      ["-e", "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ready');setTimeout(()=>process.exit(71),5000);setInterval(()=>{if(fs.existsSync(process.argv[1]+'.finish')){console.log(JSON.stringify({type:'text',data:'first complete'}));console.log(JSON.stringify({type:'end',sessionId:'cursor-first',stopReason:'end_turn'}));process.exit(0)}},10)", ready], cwd, options)).mockImplementationOnce(successor);
+    const subject = engine(db, c, run, "augment");
     const first = subject.handleMessages([{ message_id: 1, chat: { id: 100, type: "private" }, from: { id: 42 }, message_thread_id: 7, text: "first" } as any]);
     await waitForFile(ready);
-    await subject.handleCallback(callback("queue_mode:augment"));
-    expect(run).toHaveBeenCalledOnce();
     await subject.handleMessages([{ message_id: 2, chat: { id: 100, type: "private" }, from: { id: 42 }, message_thread_id: 7, text: "second" } as any]);
+    writeFileSync(`${ready}.finish`, "finish");
     await first;
     expect(successor).toHaveBeenCalledOnce();
+    expect(successor.mock.calls[0][1][1]).toContain("first");
     expect(successor.mock.calls[0][1][1]).toContain("second");
-    db.close(); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
+    expect(successor.mock.calls[0][1][1]).toContain("inspect");
+    expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY started_at").all()).toEqual([{ status: "cancelled" }, { status: "done" }]);
+    db.close(); rmSync(`${ready}.finish`, { force: true }); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
   }, 8_000);
 });

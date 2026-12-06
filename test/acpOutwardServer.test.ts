@@ -431,7 +431,7 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
     });
     const interruptedRunId = "interrupted-outward-run";
     const interruptedDb = openDb(dbPath, {
-      serviceId: `acp:outward/${process.pid}/0`,
+      ownerProcess: "00000000-0000-4000-8000-000000000000/1/1",
       runId: interruptedRunId,
       lockLeaseMs: 10,
       databaseRole: "interactive",

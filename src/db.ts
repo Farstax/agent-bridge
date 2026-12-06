@@ -11,42 +11,25 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { LockRepository, type ExecutionLaneHandle, type ExecutionLockRecord } from "./repositories/lockRepository.js";
+import { LockRepository, type ExecutionLaneHandle } from "./repositories/lockRepository.js";
 import { ExecutionCapacityRepository, type ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 /** Occurrence key marking a /btw side question held for execution capacity. */
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
+/** Durable correlation key prefix for ordinary continuation queue rows. */
+export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
 import { RunRepository, type RunningRun } from "./repositories/runRepository.js";
 import { SessionRepository } from "./repositories/sessionRepository.js";
 import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
 import type { AcpSessionBinding } from "./acp/sessionMap.js";
 import { SettingsRepository } from "./repositories/settingsRepository.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
-import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
+import { getRunOwnedProcessState, hasLiveRecordedProvider, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
 
-type OrphanProcessState = "live" | "absent" | "ambiguous";
 export type ReconciliationContainment = "proven" | "unproven" | "ambiguous";
 export type ReconciliationLockState = "absent" | "live" | "stale" | "ambiguous";
 
-export interface OrphanReconciliationOptions {
-  nowMs?: number;
-  minAgeMs: number;
-  processState: (run: RunningRun) => OrphanProcessState;
-  candidateRuns?: RunningRun[];
-  containmentState?: (run: RunningRun, processState: OrphanProcessState) => ReconciliationContainment;
-  beforeMutation?: (run: RunningRun) => void;
-  onReconciled?: (run: RunningRun & { ended_at: string }) => void | Promise<void>;
-}
-
 class ReconciliationLostRace extends Error {}
-
-export interface StaleLockReconciliationOptions {
-  nowMs?: number;
-  reason: string;
-  candidateLocks?: ExecutionLockRecord[];
-  containmentState: (lock: ExecutionLockRecord) => ReconciliationContainment;
-  lockState: (lock: ExecutionLockRecord) => Exclude<ReconciliationLockState, "absent">;
-}
 
 export interface ControlledRolloutReconciliationOptions {
   nowMs?: number;
@@ -70,6 +53,7 @@ function assertExecutionScope(surface: string, chatKey: string): void {
 export interface DiscardedPendingMessage {
   id: number;
   state: "queued" | "claimed";
+  steeredRunId: string | null;
   attachments: string[];
   scheduledOccurrenceKey: string | null;
 }
@@ -82,6 +66,8 @@ export interface OpenDbOptions {
   lockLeaseMs?: number;
   /** Test-only clock injection for deterministic lease expiry. */
   clock?: () => number;
+  /** Test fixtures may record another process as the lane owner. */
+  ownerProcess?: string;
   /** Appliance installation identity expected by production startup. */
   installationId?: string;
   /** Fail closed when the database has no fresh-install provenance. */
@@ -142,6 +128,7 @@ function finishOpen(raw: Database.Database, options: OpenDbOptions): BridgeDb {
     runId: options.runId ?? randomUUID(),
     leaseMs,
     clock: options.clock,
+    ownerProcess: options.ownerProcess,
   });
 }
 
@@ -273,7 +260,7 @@ export class BridgeDb {
   private readonly conversations: ConversationRepository;
 
   constructor(raw: Database.Database, lockOptions: {
-    serviceId: string; runId: string; leaseMs: number; clock?: () => number;
+    serviceId: string; runId: string; leaseMs: number; clock?: () => number; ownerProcess?: string;
   } = { serviceId: "diagnostic", runId: randomUUID(), leaseMs: 90_000 }) {
     this.raw = raw;
     this.sessions = new SessionRepository(raw);
@@ -287,12 +274,10 @@ export class BridgeDb {
     this.conversations = new ConversationRepository(raw);
   }
 
+  /** Every durable transition reads before it writes. A deferred transaction
+   * would fail at once with SQLITE_BUSY_SNAPSHOT when another surface process
+   * commits in between, which the busy timeout cannot retry. */
   runInTransaction<T>(operation: () => T): T {
-    return this.raw.transaction(operation)();
-  }
-
-  /** Serialize a short read/modify/write transaction before observing shared execution state. */
-  runInImmediateTransaction<T>(operation: () => T): T {
     return this.raw.transaction(operation).immediate();
   }
 
@@ -339,9 +324,90 @@ export class BridgeDb {
 
   // ── Per-chat execution lock ──────────────────────────────────────────────
 
-  acquireLock(surface: string, chatKey: string, replaceExpired = true): ExecutionLaneHandle | null {
+  acquireLock(surface: string, chatKey: string): ExecutionLaneHandle | null {
+    this.recoverLane(surface, chatKey);
+    return this.locks.acquire(surface, chatKey);
+  }
+
+  /**
+   * The one abandoned-lane policy for every surface and every acquirer.
+   *
+   * An expired lease is necessary and never sufficient. An admitted Run needs
+   * proof that its exact acquiring process is dead. Detached tools may outlive
+   * that process and do not own the lane. A genuinely pre-admission lapsed lane
+   * remains reclaimable.
+   *
+   * Interrupted Runs, the dead generation's queue claims and the lock settle in
+   * one transaction. An admitted row keeps its Run link, so the drainer reads
+   * its terminal disposition and never replays it; unadmitted input is only
+   * requeued. Returns the Runs this recovery settled.
+   */
+  recoverLane(surface: string, chatKey: string): RunningRun[] {
     assertExecutionScope(surface, chatKey);
-    return this.locks.acquire(surface, chatKey, replaceExpired);
+    const lock = this.locks.expiredLock(surface, chatKey);
+    if (!lock) return [];
+    const abandoned = () => this.runs.listRunningRuns(surface).filter((run) => run.chat_id === chatKey);
+    const runs = abandoned();
+    const runIds = [...new Set([...runs.map(run => run.run_id), ...(lock.admitted_run_id ? [lock.admitted_run_id] : [])])];
+    if (runIds.length && (!isOwnerProcessAbsent(lock.acquisition_id)
+      || runIds.some(runId => hasLiveRecordedProvider(this.getEventsForRun(runId))))) return [];
+    try {
+      return this.runInTransaction(() => {
+        const current = abandoned();
+        if (current.length !== runs.length || current.some((run, index) => run.run_id !== runs[index].run_id)
+          || !this.locks.releaseExact(lock)) throw new ReconciliationLostRace();
+        this._auditRecovery("lock", `${surface}:${chatKey}`, lock, { released: true });
+        for (const run of runs) this._settleInterruptedRun(run);
+        this.raw.prepare(`
+          UPDATE pending_messages SET state = 'queued', claim_run_id = NULL, claim_acquisition_id = NULL, claimed_at = NULL
+          WHERE surface = ? AND chat_key = ? AND state = 'claimed' AND claim_acquisition_id = ?
+        `).run(surface, chatKey, lock.acquisition_id);
+        return runs;
+      });
+    } catch (error) {
+      if (error instanceof ReconciliationLostRace) return [];
+      throw error;
+    }
+  }
+
+  /** Startup and supervised-worker recovery of every lane of one surface.
+   * A Run is admitted and settled only under its lane, so a running Run whose
+   * lane has no lock was abandoned by its owner's failed settlement. */
+  recoverSurfaceLanes(surface: string): RunningRun[] {
+    const recovered = this.locks.listLocks(surface).flatMap((lock) => this.recoverLane(surface, lock.chat_key));
+    for (const run of this.runs.listRunningRuns(surface)) {
+      if (this.locks.hasLaneLock(surface, run.chat_id)) continue;
+      if (hasLiveRecordedProvider(this.getEventsForRun(run.run_id))) continue;
+      const settled = this.runInTransaction(() => {
+        if (this.locks.hasLaneLock(surface, run.chat_id) || this.getRun(run.run_id)?.status !== "running") return false;
+        this._settleInterruptedRun(run);
+        return true;
+      });
+      if (settled) recovered.push(run);
+    }
+    return recovered;
+  }
+
+  /** Lanes of a surface that another owner still holds; their recovery is retried later. */
+  heldLaneKeys(surface: string): string[] {
+    return this.locks.listLocks(surface).filter((lock) => lock.run_id !== this.runId).map((lock) => lock.chat_key);
+  }
+
+  private _settleInterruptedRun(run: RunningRun): void {
+    const now = new Date().toISOString();
+    if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
+      reason: "interrupted_owner", errorMessage: "Process interrupted by bridge restart",
+      reconciledAt: now, processState: "absent", lockState: "absent",
+    })) throw new ReconciliationLostRace();
+    this._auditRecovery("run", run.run_id, { status: "running", processState: "absent", containmentState: "proven" }, { status: "failed" });
+  }
+
+  private _auditRecovery(kind: "lock" | "run", subjectId: string, before: unknown, after: unknown): void {
+    const now = new Date().toISOString();
+    this.raw.prepare(`INSERT INTO reconciliation_audit
+      (id, kind, subject_id, status, reason, before_json, after_json, created_at, completed_at)
+      VALUES (?, ?, ?, 'completed', 'interrupted_owner', ?, ?, ?, ?)`)
+      .run(randomUUID(), kind, subjectId, JSON.stringify(before), JSON.stringify(after), now, now);
   }
 
   heartbeatLock(handle: ExecutionLaneHandle): boolean {
@@ -430,8 +496,29 @@ export class BridgeDb {
     runId: string,
     identity: ConversationIdentity,
     bot: string,
+    lane?: ExecutionLaneHandle,
   ): void {
-    this.runs.insertRun(runId, identity, bot);
+    if (!lane) { this.runs.insertRun(runId, identity, bot); return; }
+    this.runInTransaction(() => {
+      if (lane.surface !== identity.surfaceIdentity || lane.chatKey !== identity.chatKey
+        || !this.locks.markAdmittedRun(lane, runId)) throw new ExecutionLockLostError();
+      this.runs.insertRun(runId, identity, bot);
+    });
+  }
+
+  /** Clear the exact admitted lane fence after the supervised provider settles.
+   * A failed write cannot allow a successor or require a restart. */
+  async settleLaneRun(lane: ExecutionLaneHandle, runId: string): Promise<void> {
+    while (this.raw.open) {
+      try {
+        this.locks.clearAdmittedRun(lane, runId);
+        return;
+      } catch (error) {
+        console.error(`[lane-settlement] fence clearance failed runId=${runId}`, error);
+        if (!this.raw.open) return;
+        await new Promise(resolve => setTimeout(resolve, this.lockHeartbeatMs));
+      }
+    }
   }
 
   getRun(runId: string): any {
@@ -522,7 +609,7 @@ export class BridgeDb {
     token: string,
   ): ExecutionLaneHandle | null {
     assertExecutionScope(surface, chatKey);
-    return this.runInImmediateTransaction(() => {
+    return this.runInTransaction(() => {
       const pending = this.raw.prepare(
         "SELECT 1 FROM pending_messages WHERE surface = ? AND scheduled_occurrence_key = ? LIMIT 1",
       ).get(surface, requestKey);
@@ -533,7 +620,7 @@ export class BridgeDb {
       ).get(surface, chatKey);
       if (reservation && lock) return null;
       if (reservation) this.raw.prepare("DELETE FROM settings WHERE key = ?").run(reservationSettingKey);
-      const lane = this.locks.acquire(surface, chatKey, false);
+      const lane = this.locks.acquire(surface, chatKey);
       if (!lane) return null;
       this.setSetting(reservationSettingKey, token);
       return lane;
@@ -564,7 +651,7 @@ export class BridgeDb {
     | { kind: "blocked" }
     | { kind: "full" } {
     assertExecutionScope(surface, chatKey);
-    return this.runInImmediateTransaction(() => {
+    return this.runInTransaction(() => {
       const existing = this.raw.prepare(
         "SELECT id FROM pending_messages WHERE surface = ? AND scheduled_occurrence_key = ? ORDER BY id LIMIT 1",
       ).get(surface, msg.scheduledOccurrenceKey) as { id: number } | undefined;
@@ -649,97 +736,6 @@ export class BridgeDb {
     this.eventReceipts.recordResult(id, input);
   }
 
-  async reconcileOrphanedRuns(options: OrphanReconciliationOptions): Promise<Array<RunningRun & { ended_at: string }>> {
-    if (!Number.isFinite(options.minAgeMs) || options.minAgeMs < 0) {
-      throw new Error("minAgeMs must be a finite non-negative number");
-    }
-    const nowMs = options.nowMs ?? Date.now();
-    const reconciled: Array<RunningRun & { ended_at: string }> = [];
-    for (const run of options.candidateRuns ?? this.runs.listRunningRuns()) {
-      const startedMs = Date.parse(run.started_at);
-      if (!Number.isFinite(startedMs) || nowMs - startedMs < options.minAgeMs) continue;
-      const processState = options.processState(run);
-      const containmentState = options.containmentState?.(run, processState) ?? "ambiguous";
-      if (processState !== "absent" || containmentState !== "proven") continue;
-      const lockState = this.locks.hasRunLock(run.run_id) || (run.surface_identity
-        ? this.locks.hasLaneLock(run.surface_identity, run.chat_id)
-        : this.locks.hasChatLock(run.chat_id)) ? "live" : "absent" as const;
-      const claimed = this.raw.prepare(`
-        SELECT id, state, claim_run_id, claim_acquisition_id
-        FROM pending_messages WHERE claim_run_id = ? ORDER BY id
-      `).all(run.run_id) as Array<Record<string, unknown>>;
-      if (lockState !== "absent" || claimed.length > 0) continue;
-      const endedAt = new Date(nowMs).toISOString();
-      const evidence = {
-        reason: "stale_after_cutoff",
-        errorMessage: "Process interrupted by bridge restart",
-        reconciledAt: endedAt,
-        processState,
-        containmentState,
-        lockState,
-        claimedMessages: claimed,
-        cutoffMs: options.minAgeMs,
-      };
-      const auditId = randomUUID();
-      const before = { status: "running", processState, containmentState, lockState, claimedMessages: claimed };
-      let transitioned = false;
-      try {
-        transitioned = this.runInTransaction(() => {
-          this.raw.prepare(`INSERT INTO reconciliation_audit
-            (id, kind, subject_id, status, reason, cutoff_ms, before_json, created_at)
-            VALUES (?, 'run', ?, 'started', ?, ?, ?, ?)`)
-            .run(auditId, run.run_id, evidence.reason, options.minAgeMs, JSON.stringify(before), endedAt);
-          options.beforeMutation?.(run);
-          const changed = this.runs.reconcileOrphanedRun(run.run_id, endedAt, evidence);
-          if (!changed) throw new ReconciliationLostRace();
-          const after = { status: "failed", endedAt };
-          this.raw.prepare(`UPDATE reconciliation_audit SET status = 'completed', after_json = ?, completed_at = ? WHERE id = ?`)
-            .run(JSON.stringify(after), endedAt, auditId);
-          return true;
-        });
-      } catch (error) {
-        if (!(error instanceof ReconciliationLostRace)) throw error;
-      }
-      if (!transitioned) continue;
-      const result = { ...run, ended_at: endedAt };
-      reconciled.push(result);
-      try {
-        await options.onReconciled?.(result);
-      } catch (error) {
-        console.error(`Failed to handle reconciled run ${run.run_id}`, error);
-      }
-    }
-    return reconciled;
-  }
-
-  reconcileStaleExecutionLocks(options: StaleLockReconciliationOptions): ExecutionLockRecord[] {
-    if (!options.reason.trim()) throw new Error("reconciliation reason is required");
-    const now = new Date(options.nowMs ?? Date.now()).toISOString();
-    const released: ExecutionLockRecord[] = [];
-    for (const lock of options.candidateLocks ?? this.locks.listLocks()) {
-      if (options.containmentState(lock) !== "proven" || options.lockState(lock) !== "stale") continue;
-      const auditId = randomUUID();
-      let changed = false;
-      try {
-        changed = this.runInTransaction(() => {
-          this.raw.prepare(`INSERT INTO reconciliation_audit
-            (id, kind, subject_id, status, reason, before_json, created_at)
-            VALUES (?, 'lock', ?, 'started', ?, ?, ?)`)
-            .run(auditId, `${lock.surface}:${lock.chat_key}`, options.reason, JSON.stringify(lock), now);
-          const removed = this.locks.releaseExact(lock);
-          if (!removed) throw new ReconciliationLostRace();
-          this.raw.prepare(`UPDATE reconciliation_audit SET status = 'completed', after_json = ?, completed_at = ? WHERE id = ?`)
-            .run(JSON.stringify({ released: true, releasedAt: now }), now, auditId);
-          return true;
-        });
-      } catch (error) {
-        if (!(error instanceof ReconciliationLostRace)) throw error;
-      }
-      if (changed) released.push(lock);
-    }
-    return released;
-  }
-
   reconcileControlledRollout(options: ControlledRolloutReconciliationOptions): {
     reconciledRunIds: string[];
     releasedLockCount: number;
@@ -794,7 +790,7 @@ export class BridgeDb {
           continue;
         }
         if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
-          reason: options.reason, reconciledAt: now, processState: "absent", lockState: "absent", cutoffMs: 0,
+          reason: options.reason, reconciledAt: now, processState: "absent", lockState: "absent",
         })) throw new ReconciliationLostRace();
         reconciled.push(run.run_id);
         // Reconciliation executes while the all-role idle fence is held.
@@ -891,6 +887,19 @@ export class BridgeDb {
       .run(surface, chatKey, msg.prompt, msg.chatId, msg.threadId ?? null, msg.chatType, msg.userId ?? null, JSON.stringify(msg.attachments ?? []), msg.scheduledOccurrenceKey ?? null).lastInsertRowid);
   }
 
+  /** Amend an accepted queued input under the exact live lane owner. */
+  prependQueuedMsg(handle: ExecutionLaneHandle, id: number, prompt: string, attachments: readonly string[]): boolean {
+    assertExecutionScope(handle.surface, handle.chatKey);
+    return this.runInTransaction(() => {
+      if (!this.ownsLock(handle)) return false;
+      return this.raw.prepare(`
+        UPDATE pending_messages SET prompt = ?, attachments_json = ?
+        WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'queued'
+          AND claim_run_id IS NULL AND claim_acquisition_id IS NULL
+      `).run(prompt, JSON.stringify(attachments), id, handle.surface, handle.chatKey).changes === 1;
+    });
+  }
+
   markExecutionCapacityNotified(id: number): boolean {
     return this.raw.prepare(`
       UPDATE pending_messages SET execution_capacity_notified = 1
@@ -918,7 +927,7 @@ export class BridgeDb {
   discardPendingMsgs(surface: string, chatKey: string): DiscardedPendingMessage[] {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
-      const rows = (this.raw.prepare(`SELECT id, state, attachments_json AS attachmentsJson, scheduled_occurrence_key AS scheduledOccurrenceKey
+      const rows = (this.raw.prepare(`SELECT id, state, steered_run_id AS steeredRunId, attachments_json AS attachmentsJson, scheduled_occurrence_key AS scheduledOccurrenceKey
         FROM pending_messages WHERE surface = ? AND chat_key = ? ORDER BY id ASC`).all(surface, chatKey) as any[])
         .map(({ attachmentsJson, ...row }) => ({ ...row, attachments: JSON.parse(attachmentsJson || "[]") }));
       this.raw.prepare(`DELETE FROM pending_messages WHERE surface = ? AND chat_key = ?`).run(surface, chatKey);
@@ -932,6 +941,96 @@ export class BridgeDb {
       SELECT 1 FROM pending_messages
       WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ?
     `).get(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId));
+  }
+
+  /** Bind claimed input to its admitted Run, in the same admission transaction. */
+  linkPendingMsgsToRun(handle: ExecutionLaneHandle, ids: readonly number[], runId: string): void {
+    if (!this.raw.inTransaction || !this.ownsLock(handle)) throw new Error("pending admission requires the lane transaction");
+    const run = this.getRun(runId);
+    if (!run || run.status !== "running" || run.surface_identity !== handle.surface || run.chat_id !== handle.chatKey) {
+      throw new Error("pending admission Run authority lost");
+    }
+    const link = this.raw.prepare(`
+      UPDATE pending_messages SET admitted_run_id = ?
+      WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
+        AND claim_run_id = ? AND claim_acquisition_id = ? AND admitted_run_id IS NULL
+    `);
+    for (const id of new Set(ids)) {
+      if (link.run(runId, id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId).changes !== 1) {
+        throw new Error("pending admission receipt authority lost");
+      }
+    }
+  }
+
+  /** Durable admission evidence of a row this handle has claimed; null without the claim. */
+  getPendingAdmission(handle: ExecutionLaneHandle, id: number): { admittedRunId: string | null; steeredRunId: string | null } | null {
+    return (this.raw.prepare(`
+      SELECT admitted_run_id AS admittedRunId, steered_run_id AS steeredRunId FROM pending_messages
+      WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
+        AND claim_run_id = ? AND claim_acquisition_id = ?
+    `).get(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId) as { admittedRunId: string | null; steeredRunId: string | null } | undefined) ?? null;
+  }
+
+  /** Record that claimed rows are about to cross into the lane's running provider
+   * turn. False when the lane, a claim or the running Run is no longer there. */
+  markPendingSteered(handle: ExecutionLaneHandle, ids: readonly number[]): boolean {
+    if (!this.raw.inTransaction || !this.ownsLock(handle)) return false;
+    const runs = this.runs.listRunningRuns(handle.surface).filter((run) => run.chat_id === handle.chatKey);
+    if (runs.length !== 1 || ids.some((id) => {
+      const admission = this.getPendingAdmission(handle, id);
+      return !admission || admission.admittedRunId || admission.steeredRunId;
+    })) return false;
+    const mark = this.raw.prepare("UPDATE pending_messages SET steered_run_id = ? WHERE id = ?");
+    for (const id of ids) mark.run(runs[0].run_id, id);
+    return true;
+  }
+
+  /** Only the provider's explicit proof of non-injection may clear the mark. */
+  clearPendingSteered(handle: ExecutionLaneHandle, ids: readonly number[]): void {
+    const clear = this.raw.prepare(`UPDATE pending_messages SET steered_run_id = NULL
+      WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ?`);
+    for (const id of ids) {
+      clear.run(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId);
+      this.releasePendingClaim(handle, id);
+    }
+  }
+
+  /** Steering is irreversible: the claim generation suffices even if the lease lapsed. */
+  retireSteeredMsgs(handle: ExecutionLaneHandle, ids: readonly number[]): void {
+    const remove = this.raw.prepare(`DELETE FROM pending_messages
+      WHERE id = ? AND surface = ? AND chat_key = ? AND steered_run_id IS NOT NULL AND claim_acquisition_id = ?`);
+    for (const id of ids) remove.run(id, handle.surface, handle.chatKey, handle.acquisitionId);
+  }
+
+  /** The lane's current owner settles a Run whose previous owner never did. */
+  settleInterruptedRun(handle: ExecutionLaneHandle, runId: string): void {
+    if (!this.raw.inTransaction || !this.ownsLock(handle)) throw new ExecutionLockLostError();
+    const run = this.getRun(runId);
+    if (run?.status === "running" && run.surface_identity === handle.surface && run.chat_id === handle.chatKey) this._settleInterruptedRun(run);
+  }
+
+  hasPendingMsgForRun(runId: string): boolean {
+    return Boolean(this.raw.prepare("SELECT 1 FROM pending_messages WHERE admitted_run_id = ? LIMIT 1").get(runId));
+  }
+
+  /** Only an explicit, fenced successor disposition may release an admission.
+   * Generic queue recovery never clears this evidence. */
+  releasePendingRunLinks(handle: ExecutionLaneHandle, ids: readonly number[], runId: string): void {
+    if (!this.raw.inTransaction || !this.ownsLock(handle)) throw new Error("pending successor requires the lane transaction");
+    const run = this.getRun(runId);
+    if (!run || !["failed", "cancelled"].includes(run.status) || run.surface_identity !== handle.surface || run.chat_id !== handle.chatKey) {
+      throw new Error("pending successor Run authority lost");
+    }
+    const unlink = this.raw.prepare(`
+      UPDATE pending_messages SET admitted_run_id = NULL
+      WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
+        AND claim_run_id = ? AND claim_acquisition_id = ? AND admitted_run_id = ?
+    `);
+    for (const id of new Set(ids)) {
+      if (unlink.run(id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId, runId).changes !== 1) {
+        throw new Error("pending successor receipt authority lost");
+      }
+    }
   }
 
   deletePendingMsg(id: number): void {
@@ -1006,21 +1105,24 @@ export class BridgeDb {
         UPDATE pending_messages SET state = 'queued', claim_run_id = NULL, claim_acquisition_id = NULL, claimed_at = NULL
         WHERE surface = ? AND chat_key = ? AND state = 'claimed' AND (claim_run_id IS NOT ? OR claim_acquisition_id IS NOT ?)
       `).run(surface, chatKey, handle.runId, handle.acquisitionId);
+      // No Run is active when the drainer claims. A steered row that this owner
+      // still holds lost its disposition: return it, so that it can be retired.
       const active = this.raw.prepare(`
         SELECT 1 FROM pending_messages
-        WHERE surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ? LIMIT 1
+        WHERE surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ?
+          AND steered_run_id IS NULL LIMIT 1
       `).get(surface, chatKey, handle.runId, handle.acquisitionId);
       if (active) return null;
       const row = this.raw.prepare(`
         SELECT id, chat_key AS chatKey, prompt, chat_id AS chatId, thread_id AS threadId, chat_type AS chatType, user_id AS userId,
                state, claim_run_id AS claimRunId, claim_acquisition_id AS claimAcquisitionId, attachments_json AS attachmentsJson,
                scheduled_occurrence_key AS scheduledOccurrenceKey
-        FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' ORDER BY id ASC LIMIT 1
+        FROM pending_messages WHERE surface = ? AND chat_key = ? AND (state = 'queued' OR steered_run_id IS NOT NULL) ORDER BY id ASC LIMIT 1
       `).get(surface, chatKey) as any;
       if (!row) return null;
       const changed = this.raw.prepare(`
         UPDATE pending_messages SET state = 'claimed', claim_run_id = ?, claim_acquisition_id = ?, claimed_at = ?
-        WHERE id = ? AND state = 'queued'
+        WHERE id = ? AND (state = 'queued' OR steered_run_id IS NOT NULL)
       `).run(handle.runId, handle.acquisitionId, new Date().toISOString(), row.id).changes;
       if (changed !== 1) return null;
       const { attachmentsJson, state: _state, claimRunId: _claimRunId, claimAcquisitionId: _claimAcquisitionId, ...claimed } = row;
@@ -1055,9 +1157,11 @@ export class BridgeDb {
         }
         if (rows.length !== wanted.size) return [];
       }
-      // A queued /btw side question never merges with ordinary turns.
-      const btwIndex = rows.findIndex((row) => row.scheduledOccurrenceKey === BTW_PENDING_OCCURRENCE_KEY);
-      if (btwIndex >= 0) rows.splice(btwIndex === 0 ? 1 : btwIndex);
+      // Side questions and ordinary wakes carry their own authority and
+      // cannot be merged into an unrelated augmented objective.
+      const boundary = rows.findIndex((row) => row.scheduledOccurrenceKey === BTW_PENDING_OCCURRENCE_KEY ||
+        row.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX));
+      if (boundary >= 0) rows.splice(boundary === 0 ? 1 : boundary);
       if (rows.length === 0) return [];
       const claimedAt = new Date().toISOString();
       const claim = this.raw.prepare(`
@@ -1074,6 +1178,21 @@ export class BridgeDb {
     });
   }
 
+  /** Claim the leading queued text of a busy lane for its running turn. Files,
+   * wakes and side questions need their own Run, and nothing overtakes them. */
+  claimSteerableMsgs(handle: ExecutionLaneHandle): ReturnType<BridgeDb["claimPendingMsgs"]> {
+    return this.runInTransaction(() => {
+      const queued = this.raw.prepare(`
+        SELECT id, scheduled_occurrence_key AS key, attachments_json AS attachments, admitted_run_id AS admitted, steered_run_id AS steered
+        FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' ORDER BY id ASC
+      `).all(handle.surface, handle.chatKey) as Array<{ id: number; key: string | null; attachments: string | null; admitted: string | null; steered: string | null }>;
+      const boundary = queued.findIndex((row) => row.admitted || row.steered || JSON.parse(row.attachments || "[]").length > 0
+        || row.key === BTW_PENDING_OCCURRENCE_KEY || row.key?.startsWith(RUN_CONTINUATION_PREFIX));
+      const ids = (boundary < 0 ? queued : queued.slice(0, boundary)).map((row) => row.id);
+      return ids.length ? this.claimPendingMsgs(handle, ids) : [];
+    });
+  }
+
   completePendingMsg(handle: ExecutionLaneHandle, id: number): boolean {
     const { surface, chatKey } = handle;
     assertExecutionScope(surface, chatKey);
@@ -1086,55 +1205,26 @@ export class BridgeDb {
     });
   }
 
-  /**
-   * An ACP steering acknowledgement is irreversible. Retire the injected
-   * pending rows and retain their original accepted text/time in ONE SQLite
-   * transaction, even if the execution lock expired while the RPC was in
-   * flight. Deletion is the idempotency key: a retired row cannot be recorded
-   * or delivered a second time by another recovery pass.
-   *
-   * Returns false when the original claim/lease no longer belongs to caller;
-   * the agent must stop steering, but the injected rows are still retired.
-   */
-  retainInjectedPendingMsgs(
+  /** A confirmed injection is part of the conversation from its accepted time,
+   * whoever owns the queue row by now. */
+  recordInjectedTurns(
     handle: ExecutionLaneHandle,
     injected: readonly { id: number; prompt: string; createdAt: string }[],
     cli: string,
     provenance: ConversationTurnProvenance,
     originalPrompt?: string,
-  ): { continuedOwnership: boolean; originalRecorded: boolean } {
-    if (injected.length === 0) return { continuedOwnership: this.locks.owns(handle), originalRecorded: false };
-    const { surface, chatKey } = handle;
-    assertExecutionScope(surface, chatKey);
-    return this.runInImmediateTransaction(() => {
-      const persisted = injected.map(({ id }) => this.raw.prepare(`
-        SELECT id, created_at AS createdAt, state, claim_run_id AS claimRunId,
-          claim_acquisition_id AS claimAcquisitionId
-        FROM pending_messages WHERE id = ? AND surface = ? AND chat_key = ?
-      `).get(id, surface, chatKey) as {
-        id: number; createdAt: string; state: string;
-        claimRunId: string | null; claimAcquisitionId: string | null;
-      } | undefined);
-      const continuedOwnership = this.locks.owns(handle) && persisted.every((row) =>
-        row?.state === "claimed" && row.claimRunId === handle.runId
-          && row.claimAcquisitionId === handle.acquisitionId);
-      if (originalPrompt !== undefined) {
-        this.addConvTurn(chatKey, "user", originalPrompt, cli, provenance);
+  ): void {
+    this.runInTransaction(() => {
+      if (originalPrompt !== undefined) this.addConvTurn(handle.chatKey, "user", originalPrompt, cli, provenance);
+      const accepted = this.raw.prepare("SELECT created_at AS createdAt FROM pending_messages WHERE id = ?");
+      for (const item of injected) {
+        const row = accepted.get(item.id) as { createdAt: string } | undefined;
+        this.addConvTurn(handle.chatKey, "user", item.prompt, cli, provenance, row?.createdAt ?? item.createdAt);
       }
-      for (const [index, item] of injected.entries()) {
-        // /stop can retire a pending row while the ACP injection acknowledgement
-        // is in flight. The captured queue submission remains authoritative
-        // evidence that this user instruction was sent exactly once.
-        this.raw.prepare(
-          "DELETE FROM pending_messages WHERE id = ? AND surface = ? AND chat_key = ?",
-        ).run(item.id, surface, chatKey);
-        this.addConvTurn(chatKey, "user", item.prompt, cli, provenance, persisted[index]?.createdAt ?? item.createdAt);
-      }
-      return { continuedOwnership, originalRecorded: originalPrompt !== undefined };
     });
   }
 
-  completePendingMsgs(handle: ExecutionLaneHandle, ids: number[]): boolean {
+  completePendingMsgs(handle: ExecutionLaneHandle, ids: readonly number[]): boolean {
     if (ids.length === 0) return true;
     const { surface, chatKey } = handle;
     assertExecutionScope(surface, chatKey);
@@ -1163,18 +1253,17 @@ export class BridgeDb {
     chatKey: string,
     msg: { prompt: string; chatId: number | string; threadId?: number | string; chatType: string; userId?: number | string; attachments?: string[]; scheduledOccurrenceKey?: string },
     maxDepth: number,
-    forceQueue = false,
   ): { kind: "execute_current"; handle: ExecutionLaneHandle } | { kind: "queued"; position: number } | { kind: "full" } |
      { kind: "execute_claimed"; position: number; handle: ExecutionLaneHandle; claimed: ReturnType<BridgeDb["claimNextPendingMsg"]> & {} } {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
       const pending = this.pendingMsgCount(surface, chatKey);
-      const directHandle = pending === 0 && !forceQueue ? this.locks.acquire(surface, chatKey) : null;
+      const directHandle = pending === 0 ? this.locks.acquire(surface, chatKey) : null;
       if (directHandle) return { kind: "execute_current" as const, handle: directHandle };
       if (pending >= maxDepth) return { kind: "full" as const };
       this.enqueueMsg(surface, chatKey, msg);
       const position = pending + 1;
-      const queueHandle = forceQueue ? null : this.locks.acquire(surface, chatKey);
+      const queueHandle = this.locks.acquire(surface, chatKey);
       if (queueHandle) {
         const claimed = this.claimNextPendingMsg(queueHandle);
         if (claimed) return { kind: "execute_claimed" as const, position, handle: queueHandle, claimed };

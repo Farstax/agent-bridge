@@ -21,6 +21,33 @@ For changes to critical durable or concurrent lifecycle behaviour—Run/Stop, cl
 4. Map **model action → actual guard/SQL or OS boundary → executable regression → limitation** in [TRANSITION-MAP.md](TRANSITION-MAP.md). Keep real-process, SQLite/WAL, provider, Stop, rollback, restart and delivery tests when a model cannot prove those boundaries.
 5. Existing [TDD and release-readiness guidance](../../AGENTS.md) owns implementation and review. Bounded TLC does **not** prove implementation refinement, liveness, continuous OS exclusion or exactly-once external effects. Do not create a second state manager, approval gate or verification framework.
 
+## #1169 model revisions
+
+ProcessProof was removed because its inherited-limit attribution and process-absence release abstraction no longer represents a current normal-execution boundary. Exact process identity remains for supervised-provider cancellation and owner-incarnation recovery; executable process tests cover those OS interactions. Normal completion, lane release, capacity release and provider fallback do not require descendant absence. Detached tools may survive a completed Run.
+
+`ResidentDiscovery` checks independent discovery with A held in containment, a two-slot host, B queued and C arriving later. TLC 2.19 explored 22 generated and 16 distinct states at depth 7, with `TypeOK`, `Safety` and `Progress` passing. A temporary guard that prevented discovery while A was active violated `Progress`. Weak fairness assumes discovery and eligible admissions eventually run, and B and C finish. The model abstracts process attribution, SQLite and shutdown; the resident-worker process test covers those concrete boundaries separately.
+
+Historical verification at the pre-simplification PR head used TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), Temurin 21.0.13.1. Those configurations completed with exit code 0 and no violation; QueueStop has since changed, so its old counts are not current qualification. This environment has no Java runtime for rerunning TLC:
+
+| Model | Generated | Distinct | Depth | Properties |
+| --- | ---: | ---: | ---: | --- |
+| `QueueStop` (2 owners, 2 items) | 43,086 | 15,425 | 17 | 9 invariants; every item settles, every Run ends, the lane is freed |
+| `OrdinaryContinuation` | 40,800 | 10,240 | 9 | 9 invariants; a claimed wake never stays claimed; no admission while capacity is owned |
+| `CapacityWait` | 66 | 44 | 6 | configured invariants |
+| `RunTerminal` | 5 | 5 | 3 | configured invariants |
+
+The historical `QueueStop` revision separated lease expiry, owner death and provider state, added steering and checked recovery progress. Its prior counts do not qualify the current owner-directed model edits. A current TLC rerun is pending because this environment has no Java runtime.
+
+| Mutation | TLC result |
+| --- | --- |
+| Expiry alone replaces a live owner | `NoSecondProvider` violated |
+| A lane is not released while its queue has input | progress violated (the #1330 dead-owner deadlock) |
+| An uncertain steering acknowledgement returns to the queue | `AtMostOneEffect` violated |
+| Recovery drops the row's Run link | `AtMostOneEffect` violated |
+| Recovery frees the lane without settling its Run | `RunningRunHasLane` violated |
+
+Historical progress assumed that a live owner stalls past its lease finitely often, an orphaned provider exits and one supervised owner exists. Detached tools are outside the current model and may survive settlement. Without the first assumption two live owners that stall before every admission can exchange an empty lane forever; no Run starts in that behaviour. The counts below apply only to their stated revisions.
+
 ## Historical investigation and model notes
 
 For the maintained model → production-owner → executable-test mapping, see
@@ -37,7 +64,7 @@ This inventory is a starting point, not a claim of exhaustive repository coverag
 | Reconciliation audit | `src/db/reconciliationAuditMigration.ts`, `src/db.ts` | started, completed; exact identity and containment evidence | Model transaction abort, failure and audit cardinality; distinguish proof from assertions. |
 | Capacity continuation | `src/runContinuation.ts`, `test/acpOutwardCapacityRecovery.test.ts` | ordinary states plus retained receipt, claimed retry, successor correlation and capacity expiry | Separate model: do not treat missing receipt as completion or replay ambiguous submission. |
 | Rollout admission | `src/idleUpgradeAdmission.ts`, `test/idleUpgradeAdmission.test.ts` | idle, deferred busy, unknown, admitted/fenced; multi-role partial failure, release and recovery | Model role fences, exact token, all writers, offline operation, crash and rollback. |
-| Process/lane ownership | `src/runOwnedProcesses.ts`, `src/executionLaneCoordinator.ts` | live, absent, ambiguous and live/stale locks | Model PID identity and descendant containment; ambiguous is not absent. |
+| Process/lane ownership | `src/runOwnedProcesses.ts`, `src/executionLaneCoordinator.ts` | live, absent, ambiguous and live/stale locks | Executable tests cover exact supervised-child cancellation and owner identity; detached descendants do not gate normal settlement. |
 | Run outcome and outward projection | `src/runOutcome.ts`, `src/acpServer/execution.ts` | complete, continue, blocked; running, waiting, attention, failed, cancelled, expired, idle | Trace projection versus durable state and end-turn. |
 | Autonomous goals | `src/autonomousGoalRuntime.ts`, `src/autonomousExecutiveLoop.ts` | active, complete, blocked, cancelled, budget exhausted; cycle progress/complete/blocked | Inventory transition guards and tests. |
 | ACP provider subagents | `src/acp/subagentActivity.ts` | spawned, completed, failed, interrupted | Identify whether this is a projection or an authority; map tests. |
@@ -50,6 +77,8 @@ This inventory is a starting point, not a claim of exhaustive repository coverag
 The model is a bounded specification of one ordinary outward continuation, an abstract fence, a single successor and two fresh claim tokens. Two abstract providers distinguish the originating provider from the stored preference (which may differ after fallback). A deliberate selection is separate evidence; switching back does not clear it. The execution provider must be the origin absent a deliberate switch, otherwise the selected provider, and must belong to the configured set and satisfy an explicit lock. Configuration can change before admission; the model freezes that decision after admission. A disallowed provider can settle as unresolved, never complete. A `continue` disposition settles the wake, not the objective.
 
 The existing token, Stop, fence and no-false-completion invariants remain. `NoUnauthorisedAdmission` and `ProviderSelectionRespected` check the admission-time provider. `ValidAdmissionEnabled` requires a legal admission transition for an otherwise eligible authorised claim, including after a provider switch. This is enabledness, not unconditional eventual execution.
+
+The model includes a competing capacity wait becoming durable after an ordinary wake is claimed but before it acquires the Workstream lane. `Admit` is disabled while the wait owns the Workstream; `CapacityWaitBeforeAdmission` rotates that exact claim back to pending, and `CapacityRecovered` permits eventual admission without weakening expiry or provider authority. TLC 2.19 checked 40,800 generated and 10,240 distinct states (depth 9), including `NoAdmissionWhileCapacityWait`, and all configured properties passed using Temurin/OpenJDK 21.0.13.1. This remains an abstraction of the Core lane/claim transition, not an implementation-refinement proof; `test/acpOutwardCapacityRecovery.test.ts` verifies the interleaving with separate SQLite handles, no provider/Run admission while the competing wait is durable, and a single eventual successor after capacity recovery.
 
 Run with a trusted TLA+ tools distribution:
 
@@ -190,7 +219,9 @@ java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 1 -config LateProvid
 
 ## Current-head real-process evidence and containment boundary
 
-On `e435ce6`, the `full process tree` cases in `test/cliSupervisorMatrix.test.ts` passed (three tests): abort and shutdown wait for TERM-resistant descendants; a Run-owned detached tool is ended while an unmarked bystander remains alive. The `interruptible release with SQLite writer containment` cases in `test/rolloutHelper.test.ts` passed (three tests): an external live writer is terminated and reconciled, a respawning writer prevents offline work, and the release caller chain is excluded from termination. These are bounded real-process fixtures, not a production deployment or exhaustive OS proof.
+At the earlier `e435ce6` head, three `cliSupervisorMatrix` cases required descendant proof after provider exit, including normal shutdown. Those expectations have been superseded by the owner-approved bounded boundary: ordinary completion and service shutdown do not scan or kill detached tools; explicit user cancellation makes one bounded cleanup attempt for positively identified Run-marked descendants. The current regressions distinguish an unmarked detached tool (which survives) from a marked tool (which is ended on Stop), alongside process-group cancellation. These are bounded real-process fixtures, not a production deployment or exhaustive OS proof.
+
+The `interruptible release with SQLite writer containment` cases in `test/rolloutHelper.test.ts` passed (three tests): an external live writer is terminated and reconciled, a respawning writer prevents offline work, and the release caller chain is excluded from termination. These rollout fixtures are separate from ordinary Run process ownership.
 
 The caller-chain test holds an open SQLite connection and performs a read; it does **not** prove that every possible caller-chain process with a writable database handle is quiescent. The containment script deliberately excludes ancestors of its process. Whether active or future writes by such an ancestor can cross the offline boundary, and whether the full writer-fence contract covers that case, require a production-shaped investigation before treating the model's no-writers assumption as established. Do not infer a confirmed production defect solely from the fixture.
 
@@ -228,3 +259,70 @@ On `e435ce6`, `runContinuation.test.ts` and `rolloutContinuation.test.ts` pass 7
 `ScheduledCorrelation.tla` models repository correlation for two Runs, including running-to-terminal transitions and replaceable missing/failed/cancelled links and protection of a done link from replacement or failure marking. TLC checked 170 distinct states, 717 generated and depth 4. Removing the replacement guard produces a counterexample. This is a narrow atomic repository abstraction: terminal statuses are fixed, and it excludes Run admission, transactions in flight, external effects, dispatch, crashes, retry safety and refinement. In particular, replaceable `missing` is not proof that a Run never produced an effect.
 
 Removing the model's separate failure-mark guard also violates `NoReplaceDone`. The existing scheduled-correlation rebinding regression now additionally checks the implementation rejects late failure marking after linking a completed Run; the targeted case passes. Neither result establishes behavior under concurrent direct database writers.
+
+
+## Review 6172990099 correction evidence
+
+QueueStop abstracts provider steering outcomes and does not model the authorized
+augment stop-and-resume path. In implementation, unavailable or definitively
+unsuccessful steering transfers the amended objective to the existing queue
+under the lane fence; uncertain acknowledgement remains non-replayable. The
+model does not cover augmentation prompt composition or attachment preservation.
+Provider cancellation is staged until Finish commits Run, queue and continuation
+state. The cross-surface SQLite test observes the pre-commit Run from a second
+connection, then verifies cancellation and wake retirement without a scanner.
+
+TLC 2.19 rechecked QueueStop: 19,846 generated / 7,361 distinct states, depth 16,
+seven invariants and three progress properties passed. QueueStopLegacy.cfg starts
+at the post-migration/post-containment boundary with item 1 possibly already
+executed and terminal: 3,122 generated / 1,174 distinct, depth 15; the same checks
+pass. This assumes migration preserved that evidence. It does not model the SQL
+migration, original external effects or attachment filesystem durability. The
+v27 SQLite migration -> controlled rollout -> production engine drain test owns
+that correspondence, including untouched genuinely unadmitted queued input.
+
+```sh
+java -cp tla2tools.jar tlc2.TLC -config QueueStopLegacy.cfg QueueStop.tla
+```
+
+## Review 6176626919 correction evidence
+
+QueueStop now models containment. `Interrupt` may fire at any step of a running
+Run, whatever steering is in flight, and its abort fence names a lane. The lane
+serves nothing else until `Contain`. The new invariant `NoStaleAbort` states that
+an abort never reaches a later Run. It records a defect that a real-process test
+found on outward ACP: the cancelled Run freed its lane first, and the replacement
+failed with "execution lane ownership lost".
+
+TLC 2.19: QueueStop 28,478 generated / 10,305 distinct states, depth 16;
+QueueStopLegacy 4,166 / 1,542, depth 15. Eight invariants and three progress
+properties passed on both. `Retire` already covers a steered row whose result was not
+recorded; `claimNextPendingMsg` now returns such a row to its own drainer, and the
+cross-surface test injects that write failure. Removing the fence guard from `Claim` violates
+`NoStaleAbort` (1,864 generated, 990 distinct, depth 8). These counts supersede
+the QueueStop counts above. Blocked acknowledgements, notices, kernel processes
+and capacity-release writes are outside the model.
+
+## Historical review 6178697940 evidence (superseded)
+
+The earlier QueueStop revision modeled a separate process-containment phase
+after Run settlement. That assumption was removed with the owner-approved
+detached-tool limitation. The counts below describe that older model only and
+are not current verification. The current model leaves descendant survival
+outside its boundary; explicit cancellation still tests supervised process
+groups and positively identified descendants.
+
+TLC 2.19: QueueStop 43,086 generated / 15,425 distinct states, depth 17;
+QueueStopLegacy 5,902 / 2,182, depth 16. Nine invariants and three progress
+properties passed on both. Guard mutations on separate copies: without the proof
+in `Claim`, `NoSecondProvider` is violated; without it in `Recover` or `Unlock`,
+`LaneCoversProcesses` is violated. These counts supersede the earlier ones.
+
+The historical model assumed that a process eventually ends and that an owner
+can observe it. Those assumptions no longer apply to detached tools. The current
+QueueStop model describes durable lane ownership and the supervised provider
+lifecycle, not descendant absence. Host slots, process-table observation,
+detached-tool survival and PID reuse between a final identity check and signal
+remain outside its boundary. `test/cliSupervisorMatrix.test.ts` covers normal
+provider completion with a detached tool; `test/laneRecovery.test.ts` covers
+exact-owner recovery; cancellation fixtures cover supervised process groups.

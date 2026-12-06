@@ -46,12 +46,12 @@ function setup(runProviderInvocation: any, hooks: any = {}) {
     });
   };
   // The messaging entry owner publishes generated files (publishArtifacts default).
-  const runMessaging = async (laneHook?: (lane: any) => void) => {
+  const runMessaging = async (laneHook?: (lane: any) => void, body: any = {}) => {
     const lane = db.acquireLock("acp:model-fallback", "k");
     if (!lane) throw new Error("lane unavailable");
     laneHook?.(lane);
     return engine.executePromptAsync(
-      "task", null, 100, {}, () => {}, [],
+      "task", null, 100, body, () => {}, [],
       { runId: "run-1", bot: "codex", chatId: "100", chatKey: "k" } as any,
       "run-1", (event) => events.push(event), "k", lane,
     );
@@ -96,6 +96,20 @@ describe("same-provider model fallback uses the normal provider-attempt success 
       await expect(run()).rejects.toThrow(/usage limit/);
       expect(runProviderInvocation).toHaveBeenCalledTimes(2);
       expect(events.some((event) => event.type === "run.completed")).toBe(false);
+    } finally { db.close(); }
+  });
+
+  it("does not consume inspection recovery when an alternate model fails before prompt submission", async () => {
+    const preSubmit = attachProviderFailureEvidence(new Error("alternate model could not start"), { promptSubmitted: false });
+    const runProviderInvocation = vi.fn()
+      .mockRejectedValueOnce(CAPACITY)
+      .mockRejectedValueOnce(preSubmit);
+    const { db, runMessaging } = setup(runProviderInvocation);
+    const reconciliation = { used: false };
+    try {
+      await expect(runMessaging(undefined, { reconciliation })).rejects.toThrow("alternate model could not start");
+      expect(runProviderInvocation).toHaveBeenCalledTimes(2);
+      expect(reconciliation.used).toBe(false);
     } finally { db.close(); }
   });
 

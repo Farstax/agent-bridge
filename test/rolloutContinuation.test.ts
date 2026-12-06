@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openDb } from "../src/db.js";
+import { admitSuccessor } from "./support/admitSuccessor.js";
 import { tryAdmitIdleUpgrade, releaseIdleUpgrade } from "../src/idleUpgradeAdmission.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import {
@@ -92,6 +93,7 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
       expect(turn.executionMode).toBe("safe");
       expect(turn.verificationOnly).toBe(true);
       expect(turn.queueOnly).toBe(true);
+      admitSuccessor(restartedDb, claimed);
     });
 
     await scanRunContinuations(restartedDb, surfaceIdentity, dispatch, 11_000);
@@ -260,14 +262,7 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
 
     // Process crashed abruptly WITHOUT reconcileControlledRollout
     // Startup orphan reconciliation runs instead
-    const reconcileNow = t0 + 2_000;
-    await db.reconcileOrphanedRuns({
-      reason: "stale_after_cutoff",
-      minAgeMs: 0,
-      nowMs: reconcileNow,
-      containmentState: () => "proven",
-      processState: () => "absent",
-    });
+    expect(db.recoverSurfaceLanes(surfaceIdentity).map((run) => run.run_id)).toEqual([runId]);
 
     // Continuation should fail closed because originRun ended with failed and has no rollout provenance
     expect(claimDueRunContinuation(db, runId, t0 + 12_000)).toBeNull();
@@ -299,7 +294,7 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
       nowMs: 2_000,
     });
 
-    const dispatch = vi.fn(async () => undefined);
+    const dispatch = vi.fn(async (claimed) => { admitSuccessor(db, claimed); });
 
     // First scan claims and completes
     await scanRunContinuations(db, surfaceIdentity, dispatch, 11_000);
@@ -632,7 +627,7 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
     // An unreadable process table is not proof that descendants are absent.
     const spy = vi.spyOn(runOwnedProcesses, "getRunOwnedProcessState").mockReturnValue(processState);
 
-    const dispatch = vi.fn(async () => undefined);
+    const dispatch = vi.fn(async (claimed) => { admitSuccessor(db, claimed); });
 
     // Run production scanner with NO ClaimRunContinuationOptions
     await scanRunContinuations(db, surfaceIdentity, dispatch, 12_000);

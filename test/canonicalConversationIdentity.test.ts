@@ -255,15 +255,7 @@ describe("canonical conversation identity", () => {
 
       expect(db.getRun("run-native").chat_id).toBe(nativeKey);
 
-      const destinations: string[] = [];
-      await db.reconcileOrphanedRuns({
-        nowMs: Date.now(),
-        minAgeMs: 0,
-        candidateRuns: [db.getRun("run-native")],
-        processState: () => "absent",
-        containmentState: () => "proven",
-        onReconciled: (run) => { destinations.push(run.chat_id); },
-      });
+      const destinations = db.recoverSurfaceLanes(db.getRun("run-native").surface_identity).map((run) => run.chat_id);
       expect(destinations).toEqual([nativeKey]);
     } finally {
       db.close();

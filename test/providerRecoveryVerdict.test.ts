@@ -8,7 +8,7 @@ import {
   readProviderFailureEvidence,
 } from "../src/providers/failureEvidence.js";
 import { decideProviderRecovery } from "../src/providers/recoveryVerdict.js";
-import { RunOutcomeReconciliationError } from "../src/runOutcome.js";
+import { MissingRunOutcomeError, RunOutcomeReconciliationError } from "../src/runOutcome.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 
 const weeklyLimit = "You've hit your weekly limit · resets 11am (Europe/London)";
@@ -31,15 +31,20 @@ describe("Claude weekly limit (2026-10-10 incident)", () => {
 
 describe("provider recovery verdict", () => {
   it("makes an evidenced provider failure eligible for inspection-first recovery", () => {
-    expect(decideProviderRecovery("codex", tagged("Internal error: boom", false)).reason)
-      .toBe("provider_transport_failure");
-    expect(decideProviderRecovery("codex", tagged("Internal error: boom", true)).reason).toBe("provider_transport_failure");
+    expect(decideProviderRecovery("codex", tagged("Internal error: boom", false)))
+      .toMatchObject({ reason: "provider_transport_failure", freshSessionRetry: true });
+    expect(decideProviderRecovery("codex", tagged("Internal error: boom", true)))
+      .toMatchObject({ reason: "provider_transport_failure", freshSessionRetry: true });
   });
 
-  it("preserves provider quota classification through outcome reconciliation", () => {
+  it("does not route another provider after outcome reconciliation is exhausted", () => {
     const cause = tagged("Individual quota reached", true);
     const wrapped = new RunOutcomeReconciliationError("outcome reconciliation failed", { cause });
-    expect(decideProviderRecovery("agy", wrapped)).toMatchObject({ reason: "capacity", capacityExhausted: true });
+    expect(decideProviderRecovery("agy", wrapped)).toMatchObject({
+      classification: { kind: "capacity_exhausted" }, reason: null, capacityExhausted: false, freshSessionRetry: false,
+    });
+    const missing = attachProviderFailureEvidence(new MissingRunOutcomeError("outcome still missing"), { promptSubmitted: true });
+    expect(decideProviderRecovery("agy", missing)).toMatchObject({ reason: null, capacityExhausted: false, freshSessionRetry: false });
     expect(decideProviderRecovery("agy", new RunOutcomeReconciliationError("validation-only")).reason).toBeNull();
   });
 
@@ -97,7 +102,8 @@ describe("provider recovery verdict", () => {
     expect(decideProviderRecovery("claude", tagged("model \"x\" not found", true)).reason).toBe("capacity");
     expect(decideProviderRecovery("codex", tagged("socket hang up", true)).reason).toBe("provider_transport_failure");
     expect(decideProviderRecovery("codex", tagged("socket hang up", true)).freshSessionRetry).toBe(true);
-    expect(decideProviderRecovery("codex", new ProviderStallError("stalled")).reason).toBe("provider_stall");
+    expect(decideProviderRecovery("codex", new ProviderStallError("stalled")))
+      .toMatchObject({ reason: "provider_stall", freshSessionRetry: false });
     expect(decideProviderRecovery("codex", new CliTimeoutError("t", "hard")).reason).toBeNull();
     expect(decideProviderRecovery("codex", attachProviderFailureEvidence(new CliTimeoutError("t", "hard"), { promptSubmitted: false })).reason)
       .toBe("provider_transport_failure");

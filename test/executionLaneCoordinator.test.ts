@@ -28,41 +28,46 @@ describe("execution lane coordinator ownership", () => {
     expect(executionLaneCoordinator(otherDb, "telegram:interactive")).not.toBe(coordinator);
   });
 
-  it("owns shared fence and augment state", () => {
+  it("owns shared fence state", () => {
     const db = {} as BridgeDb;
     const coordinator = executionLaneCoordinator(db, "telegram:interactive");
     const sharedView = executionLaneCoordinator(db, "telegram:interactive");
 
     coordinator.markAborted(LANE);
     coordinator.markResetting(LANE);
-    coordinator.setAugmentedTask(LANE, { prompt: "work", attachments: ["/tmp/a"] });
 
     expect(sharedView.isAborted(LANE)).toBe(true);
     expect(sharedView.isResetting(LANE)).toBe(true);
-    expect(sharedView.hasAugmentedTask(LANE)).toBe(true);
 
     sharedView.clearAborted(LANE);
     sharedView.clearResetting(LANE);
-    sharedView.clearAugmentedTask(LANE);
 
     expect(coordinator.isAborted(LANE)).toBe(false);
     expect(coordinator.isResetting(LANE)).toBe(false);
-    expect(coordinator.hasAugmentedTask(LANE)).toBe(false);
   });
 
-  it("owns a live steering handle scoped per lane, cleared when the turn ends", () => {
+  it("ends a steering acknowledgement with its turn, so it cannot reach the next one", async () => {
     const db = {} as BridgeDb;
     const coordinator = executionLaneCoordinator(db, "telegram:interactive");
     const sharedView = executionLaneCoordinator(db, "telegram:interactive");
-    const steer = vi.fn().mockResolvedValue({ outcome: "injected" });
+    expect(coordinator.getSteering(LANE)).toBeUndefined();
 
-    expect(coordinator.getSteerHandle(LANE)).toBeUndefined();
+    let acknowledge!: (value: { outcome: string }) => void;
+    coordinator.setSteerHandle(LANE, () => new Promise((resolve) => { acknowledge = resolve; }));
+    const order: string[] = [];
+    const submitted = sharedView.steerInOrder(LANE, async () => {
+      await sharedView.getSteering(LANE)!.steer("added").catch(() => order.push("lost"));
+    });
+    const next = sharedView.steerInOrder(LANE, async () => { order.push(sharedView.getSteering(LANE) ? "steerable" : "turn over"); });
+    await Promise.resolve();
 
-    coordinator.setSteerHandle(LANE, steer);
-    expect(sharedView.getSteerHandle(LANE)).toBe(steer);
-
-    coordinator.clearSteerHandle(LANE);
-    expect(sharedView.getSteerHandle(LANE)).toBeUndefined();
+    // The turn waits for the disposition of what it was sent, never for the RPC.
+    await coordinator.clearSteerHandle(LANE);
+    expect(order).toEqual(["lost", "turn over"]);
+    expect(sharedView.getSteering(LANE)).toBeUndefined();
+    acknowledge({ outcome: "injected" });
+    await Promise.all([submitted, next]);
+    expect(order).toEqual(["lost", "turn over"]);
   });
 
   it("stops durable recovery when the canonical drainer takes ownership", async () => {

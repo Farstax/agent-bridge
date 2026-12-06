@@ -121,6 +121,25 @@ with tempfile.TemporaryDirectory() as directory:
     expect(result.calls.flat().join(" ")).not.toContain(result.node);
   });
 
+  it("does not require prlimit for host validation", () => {
+    const result = probe(`
+import pathlib, pwd, types
+account = next(user for user in pwd.getpwall() if user.pw_uid > 0 and module.USERNAME.fullmatch(user.pw_name))
+with tempfile.TemporaryDirectory() as directory:
+  node = pathlib.Path(directory) / "node"
+  node.write_text("#!/bin/sh\\nexit 0\\n")
+  node.chmod(0o755)
+  original_is_file = pathlib.Path.is_file
+  original_access = module.os.access
+  pathlib.Path.is_file = lambda self: False if str(self) == "/usr/bin/prlimit" else original_is_file(self)
+  module.os.access = lambda path, mode: False if str(path) == "/usr/bin/prlimit" else original_access(path, mode)
+  module.subprocess.run = lambda *args, **kwargs: types.SimpleNamespace(returncode=0, stdout="")
+  validated = module.validate_host(account.pw_name, node)
+  print(json.dumps({"uid": validated.pw_uid}))
+`) as { uid: number };
+    expect(result.uid).toBeGreaterThan(0);
+  });
+
   it("blocks caller shell and Node loader environment from component installers", () => {
     const result = probe(`
 import pathlib, subprocess, tempfile

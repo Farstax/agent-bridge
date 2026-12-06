@@ -134,16 +134,40 @@ should resend with the same `request-id` instead.
 `queue` for outward). `queue` stores the message. `interrupt` stores it, then
 stops the active Run, wherever its owner process is, and the stored message
 runs next. `augment` steers a live turn only when the owner is this process and
-the provider qualified for steering; otherwise it falls back to `queue`.
+the provider qualified for steering. When steering is unavailable or the
+provider definitively reports non-injection, Core contains the active
+invocation and resumes the amended objective from the original instruction
+and ordered additions, with inspect-first preservation guidance. The active
+instruction and attachments are retained through the existing lane and queue
+owners. If the Run has already finished, the addition runs normally. A lost or
+ambiguous acknowledgement remains `uncertain` and is never resubmitted. The row is
+marked before submission, on every surface: only the provider's explicit
+non-injection answer returns it to the queue, and a lost or ambiguous
+acknowledgement settles `uncertain` without a retry. Messages are steered one at
+a time in arrival order. An acknowledgement still missing when the provider turn
+ends is lost; it cannot reach the next Run. Stop and `interrupt` start
+cancellation at once, without waiting for a steering answer. Every Run keeps
+the Workstream until its supervised provider attempt and exact lane settlement
+finish. Detached tools may outlive a completed Run and do not hold the lane.
+Stop answers `pending` until its owner confirms settlement or exact-owner
+recovery reconciles an exited owner; the stored message starts by itself
+afterwards.
 
 **Ownership and recovery.** Any ACP process, or the supervised workspace
 worker, may run queued work: the lane lock and a per-row claim give exactly one
 owner. A Run is linked to its queue row in the transaction that creates the
 Run. A restart that finds a row whose Run may already have started settles it
-as failed (`interrupted`) and never replays it. A verified capacity rejection
-requeues the row (bounded retries); other terminal Runs settle it. Queued
+as failed (`interrupted`) and never replays it. The v27 upgrade preserves existing receipt and successor links, marks previously claimed input as possibly executed, and leaves unrelated queued input available. Provider cancellation is staged and committed with queue and continuation settlement in Core. A verified capacity rejection can transfer the retained request to a durable
+capacity wait, subject to its existing expiry and authority; other terminal Runs settle it.
+The Core shares a single inspection-first reconciliation allowance per logical Run across provider, model, session and missing-outcome recovery. Exhaustion or uncertainty is terminal; only positively proven pre-submission failures may use ordinary availability fallback or defer on capacity. Queued
 progress needs a live ACP process or the worker; accepted work is never lost,
 but it does not run until one exists.
+The resident worker discovers work on later ticks while other Workstreams are
+active, and starts independent lane drains concurrently under the host limit.
+An admitted Run stays linked to its exact acquisition through terminal settlement. Recovery cannot replace that acquisition while its exact owner lives; after owner exit, observable Run and acquisition ownership govern recovery. Detached tools may outlive a completed Run and do not hold the lane.
+
+A lane remains fenced while terminal settlement writes fail; the live owner
+retries them before it admits the next queued request.
 
 `BridgeEngine.recoverPendingQueue()` owns the queue claim, ordered drain and
 row retirement for every surface, including ACP. ACP supplies the claimed
@@ -152,9 +176,9 @@ second queue-drain loop. ACP keeps private attachment snapshots until the
 callback or capacity handoff has settled the row.
 
 **Stop** from another process records a durable request for the exact Run id,
-which the owning process observes and contains with its normal fenced
-cancellation. Locks are never released by the requester; a dead owner is
-handled by the existing proven-containment recovery.
+which the owning process observes and handles with its normal fenced
+cancellation. Locks are never released by the requester; an exited owner is
+handled by the existing exact-owner recovery.
 
 Stop distinguishes **requested** from **confirmed**. `/stop` returns
 `stop: "confirmed"` only when the Run is terminal, the lane owner has settled
@@ -181,7 +205,7 @@ Workstream, and records cancelled receipts for idempotent retries. It then
 cancels the active Run through its owner. Unstarted attachment snapshots can
 be released after row removal; a claimed snapshot stays until the owner has
 settled its Run. If the owner does not confirm within the wait bound, Stop
-remains pending and admission stays fenced until owner or proven-containment
+remains pending and admission stays fenced until owner or exact-owner
 recovery settles the Run and the existing outward worker clears the fence.
 Repeated Stop is safe. Standard ACP `session/cancel` cancels only its active
 request and leaves previously accepted queue work intact. Interrupt mode also
@@ -189,9 +213,9 @@ cancels only the active Run and preserves the replacement message.
 
 Outward provider execution participates in the configured shared execution
 capacity coordinator through `BridgeEngine`. The supervised outward worker
-continues to own capacity-wait recovery. Ordinary unattended continuations
-are not exposed to outward ACP: the existing ACP worker has no delivery and
-recovery contract for ordinary continuations.
+processes capacity-wait recovery and authorised ordinary unattended Workstream
+continuations. Ordinary admission validates the persisted claim and Workstream
+selection policy before creating a successor Run.
 
 ## Provider selection
 

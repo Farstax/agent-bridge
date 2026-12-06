@@ -177,7 +177,7 @@ describe("Issue #229: silent queue/augment admission", () => {
     busyDb.close();
   });
 
-  it("5. augment cancellation and coalescing behaviour is unchanged", async () => {
+  it("5. unsteerable augmentation queues new input without status noise", async () => {
     const dbPath = join(tmpdir(), `augment-coalesce-silent-${Date.now()}-${Math.random()}.sqlite`);
     const db = openDb(dbPath);
     const c = client();
@@ -200,14 +200,16 @@ describe("Issue #229: silent queue/augment admission", () => {
     resolveFirst(grokStdout("first final", "first-session"));
     await Promise.all([first, second]);
 
-    // Coalescing behaviour unchanged: the merged execution receives both
-    // prompts joined, exactly as before this hotfix — only the notice text
-    // is gone.
+    // Each instruction executes once; silent-status behavior survives the
+    // safe non-injection fallback.
     expect(mockRunCli).toHaveBeenCalledTimes(2);
-    expect(prompts[prompts.length - 1]).toBe("first ask\n\nsecond ask");
+    expect(prompts.filter((prompt) => prompt === "first ask")).toHaveLength(1);
+    expect(prompts.at(-1)).toContain("first ask");
+    expect(prompts.at(-1)).toContain("second ask");
+    expect(prompts.at(-1)).toContain("inspect");
+    expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "first final")).toBe(false);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "merged answer")).toBe(true);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
-    expect((engine as any).laneCoordinator.augmentedTaskCount()).toBe(0);
     expect(anyStatusNoise(c)).toBe(false);
 
     db.close();

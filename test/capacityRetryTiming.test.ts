@@ -1,6 +1,6 @@
 import { capacityWaitNotice } from "../src/interactiveBot.js";
 import { describe, expect, it } from "vitest";
-import { capacityRetryAfterSeconds, combineCapacityRetryOpportunities } from "../src/providers/capacityRetryTiming.js";
+import { capacityRetryAfterSeconds, providerCapacityOpportunity, combineCapacityRetryOpportunities, providerCapacityWaitPolicy } from "../src/providers/capacityRetryTiming.js";
 
 describe("capacity retry timing", () => {
   const now = Date.parse("2026-10-13T12:00:00.000Z");
@@ -10,6 +10,24 @@ describe("capacity retry timing", () => {
       data: { capacityResetsAt: "2026-10-13T12:00:20.000Z" },
     });
     expect(capacityRetryAfterSeconds(error, now)).toBe(25);
+  });
+
+  it("uses one durable wait policy for validated wrapped telemetry and unknown timing", async () => {
+    const cause = Object.assign(new Error("limited"), { data: { capacityResetsAt: "2026-10-13T12:00:20.000Z" } });
+    const wrapped = Object.assign(new Error("outcome reconciliation", { cause }), { name: "RunOutcomeReconciliationError" });
+    expect(providerCapacityWaitPolicy(await providerCapacityOpportunity("claude", wrapped, undefined, now), false))
+      .toEqual({ afterSeconds: 25, reason: "all permitted providers are temporarily at capacity", capacityWait: true });
+    expect(providerCapacityWaitPolicy(await providerCapacityOpportunity("claude", new Error("limited"), undefined, now), true))
+      .toEqual({ afterSeconds: 300, reason: "configured providers are temporarily at capacity or require authentication", capacityWait: true });
+  });
+
+  it("selects the rejection's own reset first, then authorised Codex telemetry, then unknown", async () => {
+    const telemetry = async () => "2026-10-13T12:01:00.000Z";
+    const own = Object.assign(new Error("limited"), { data: { capacityResetsAt: "2026-10-13T12:00:20.000Z" } });
+    expect(await providerCapacityOpportunity("codex", own, telemetry, now)).toEqual({ retryAfterSeconds: 25 });
+    expect(await providerCapacityOpportunity("codex", new Error("limited"), telemetry, now)).toEqual({ retryAfterSeconds: 65 });
+    expect(await providerCapacityOpportunity("claude", new Error("limited"), telemetry, now)).toEqual({ hasUnknownCapacityTiming: true });
+    expect(await providerCapacityOpportunity("codex", new Error("limited"), async () => { throw new Error("offline"); }, now)).toEqual({ hasUnknownCapacityTiming: true });
   });
 
   it("preserves a validated daily-window retry instead of turning it into a tight poll", () => {

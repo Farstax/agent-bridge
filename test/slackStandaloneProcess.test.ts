@@ -118,6 +118,28 @@ describe("standalone Slack companion over the wire (#943)", () => {
     finally { db.close(); }
   };
 
+  it("waits for a supervised child when shutdown signalling temporarily fails", async () => {
+    const fixtureDir = mkdtempSync(join(tmpdir(), "slack-shutdown-signal-"));
+    cleanup.push(() => rmSync(fixtureDir, { recursive: true, force: true }));
+    const denied = join(fixtureDir, "denied");
+    const started = join(fixtureDir, "started");
+    const preload = join(fixtureDir, "deny.cjs");
+    writeFileSync(denied, "1");
+    writeFileSync(preload, `const fs=require('node:fs'), cp=require('node:child_process');
+const denied=${JSON.stringify(denied)}, kill=process.kill.bind(process), childKill=cp.ChildProcess.prototype.kill;
+process.kill=function(pid,sig){if(pid<0 && fs.existsSync(denied)) throw Object.assign(new Error('denied'),{code:'EPERM'});return kill(pid,sig)};
+cp.ChildProcess.prototype.kill=function(sig){if(this.pid && fs.existsSync(denied)){this.emit('error',Object.assign(new Error('denied'),{code:'EPERM'}));return false}return childKill.call(this,sig)};`);
+    const { slack, running } = await boot({}, { NODE_OPTIONS: `--require=${preload}`, FAKE_ACP_OUTPUT_FILE: started, AGENT_BRIDGE_KILL_GRACE_MS: "100" });
+    await waitUntil(() => status(running)?.state === "connected", "connected status");
+    slack.push(dm("KILL_UNCANCELLABLE"), { eventId: "EvShutdownSignal" });
+    await waitUntil(() => existsSync(started), "provider started");
+    running.child.kill("SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    expect(running.child.exitCode).toBeNull();
+    rmSync(denied);
+    await expect(Promise.race([running.exit, new Promise((_, reject) => setTimeout(() => reject(new Error("shutdown did not recover")), 8000))])).resolves.toBe(0);
+  }, 30_000);
+
   it("binds identity on the live socket, acknowledges after the receipt, runs once and replies in the DM", async () => {
     const { slack, running } = await boot();
     await waitUntil(() => status(running)?.state === "connected", "connected status");

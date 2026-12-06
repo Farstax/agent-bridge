@@ -76,6 +76,39 @@ work rather than relying on a later janitor to discover arbitrary leftovers.
 The expected end state of a host operation is therefore both functionally
 correct and free of unnecessary transient state introduced by that operation.
 
+## Temporary and persistent processes
+
+Bridge supervises the provider process and its process group. A detached tool
+may outlive a normally completed Run, and normal completion does not scan for or
+terminate descendants. On explicit cancellation, Bridge makes one bounded
+cleanup attempt for descendants that still carry the exact Run marker. Provider
+work outside the supervised group and without that marker can survive.
+
+A process that must keep running needs an owner other than the Run:
+
+- **Applications and development servers:** the platform's application
+  management, or a systemd unit. A transient unit is enough for a temporary
+  server:
+
+  ```bash
+  export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+  systemd-run --user --unit=my-dev-server --working-directory="$PWD" npm run dev
+  systemctl --user status my-dev-server   # stop: systemctl --user stop my-dev-server
+  ```
+
+  The user manager must be running (`loginctl enable-linger`); otherwise use
+  `sudo systemd-run --uid="$(id -u)"`. systemd starts the process, so it does not
+  inherit the Run's identity. Do not use `--scope`: a scope is started by the Run.
+- **Authentication that waits for the user:** the recipes in the
+  `cli-auth-telegram` Skill, which carry their own time limit and cleanup.
+
+This is process supervision, not a sandbox or a promise to contain every
+descendant. Ownership uses the Run marker and exact process-instance identity;
+the runtime does not require `prlimit` or infer ownership from resource limits.
+An absent marker means Bridge cannot safely attribute or signal that process.
+Marker-based discovery is best effort during the bounded cancellation attempt,
+and PID reuse between the final identity check and signal is not prevented.
+
 ## Bounded helpers do not reduce authority
 
 Agent Bridge can still provide narrow helpers for common high-risk or

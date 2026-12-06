@@ -30,13 +30,7 @@ describe("shared messaging surface database (#1198)", () => {
       expect(discord.listRunningRuns("discord:interactive").map(run => run.run_id)).toEqual(["discord-run"]);
       expect(slack.listRunningRuns("slack:T1:A1").map(run => run.run_id)).toEqual(["slack-run"]);
 
-      const reconciled = await discord.reconcileOrphanedRuns({
-        candidateRuns: discord.listRunningRuns("discord:interactive"),
-        minAgeMs: 0,
-        nowMs: Date.parse("2026-11-11T00:00:00Z"),
-        processState: () => "absent",
-        containmentState: () => "proven",
-      });
+      const reconciled = discord.recoverSurfaceLanes("discord:interactive");
       expect(reconciled.map(run => run.run_id)).toEqual(["discord-run"]);
       expect(telegram.listRunningRuns("telegram:interactive").map(run => run.run_id)).toEqual(["telegram-run"]);
       expect(slack.listRunningRuns("slack:T1:A1").map(run => run.run_id)).toEqual(["slack-run"]);

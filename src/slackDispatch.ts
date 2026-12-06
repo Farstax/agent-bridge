@@ -55,8 +55,6 @@ export interface SlackEnvelopeArgs {
 export function createSlackReceiptRuntime(deps: SlackReceiptRuntimeDeps) {
   const { db, context, authorityScope } = deps;
   const log = deps.log ?? (() => undefined);
-  /** Startup recovery gates live dispatch so no turn races reconciliation. */
-  let ready: Promise<void> = Promise.resolve();
 
   async function dispatchReceipt(receipt: EventReceipt, stored: InteractiveTurnInput): Promise<void> {
     // Exactly one claimant may execute a receipt.
@@ -124,7 +122,6 @@ export function createSlackReceiptRuntime(deps: SlackReceiptRuntimeDeps) {
     deps.onAdmissionRecovered?.();
     await args.ack().catch(() => log("acknowledgement failed; the durable receipt is retained"));
     if (admission.kind === "duplicate") return;
-    await ready;
     await dispatchReceipt(admission.receipt, admission.turn);
   }
 
@@ -167,8 +164,6 @@ export function createSlackReceiptRuntime(deps: SlackReceiptRuntimeDeps) {
   return {
     handleEnvelope,
     recoverReceipts,
-    /** Hold live dispatch until the given startup recovery has settled. */
-    gateOn(promise: Promise<void>) { ready = promise.catch(() => undefined); },
   };
 }
 

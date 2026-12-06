@@ -27,7 +27,6 @@ describe("provider stall fallback", () => {
     const db = openDb(":memory:");
     const surface = "telegram:interactive";
     const chatKey = "858";
-    const fallbackRequests = new Map<string, ProviderFallbackReason>();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive",
          () => true);
     const telegram = client();
@@ -56,11 +55,6 @@ describe("provider stall fallback", () => {
       busyMessageMode: "augment",
       pollIntervalMs: 1000,
       workingDir: process.cwd(),
-      hooks: {
-        onProviderFallbackRequested: async (key, reason) => {
-          fallbackRequests.set(key, reason);
-        },
-      },
     }, db, telegram, { runProviderInvocation } as any);
 
     const engines = {
@@ -70,7 +64,6 @@ describe("provider stall fallback", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
       db,
       notify: async (message: string) => { notices.push(message); },
     };
@@ -116,7 +109,6 @@ describe("provider stall fallback", () => {
 
   it("does not retry a stalled provider when no fallback remains", async () => {
     const db = openDb(":memory:");
-    const fallbackRequests = new Map<string, ProviderFallbackReason>();
     const fallbackChain = new ProviderFallbackChain(["codex"], db, "telegram:interactive",
          () => true);
     const telegram = client();
@@ -131,17 +123,11 @@ describe("provider stall fallback", () => {
       executionMode: "safe",
       pollIntervalMs: 1000,
       workingDir: process.cwd(),
-      hooks: {
-        onProviderFallbackRequested: async (key, reason) => {
-          fallbackRequests.set(key, reason);
-        },
-      },
     }, db, telegram, { runProviderInvocation: sourceRun } as any);
     const notices: string[] = [];
     const deps = {
       engines: { codex: engine },
       fallbackChain,
-      fallbackRequests,
       db,
       notify: async (message: string) => { notices.push(message); },
     };
@@ -160,7 +146,8 @@ describe("provider stall fallback", () => {
       }, "858", deps);
 
       expect(sourceRun).toHaveBeenCalledTimes(1);
-      expect(notices).toEqual(["No remaining configured fallback provider is available. Please try again later."]);
+      expect(notices).toEqual([]);
+      expect(telegram.sendMessage.mock.calls.at(-1)?.[0]?.text).toMatch(/original intent remains unresolved/i);
     } finally {
       db.close();
     }
@@ -169,7 +156,6 @@ describe("provider stall fallback", () => {
   it("keeps ordinary task errors on the existing delivery path without provider fallback", async () => {
     const db = openDb(":memory:");
     const chatKey = "860";
-    const fallbackRequests = new Map<string, ProviderFallbackReason>();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive",
          () => true);
     const telegram = client();
@@ -191,11 +177,6 @@ describe("provider stall fallback", () => {
       executionMode: "safe",
       pollIntervalMs: 1000,
       workingDir: process.cwd(),
-      hooks: {
-        onProviderFallbackRequested: async (key, reason) => {
-          fallbackRequests.set(key, reason);
-        },
-      },
     }, db, telegram, { runProviderInvocation } as any);
 
     const engines = {
@@ -205,7 +186,6 @@ describe("provider stall fallback", () => {
     const deps = {
       engines,
       fallbackChain,
-      fallbackRequests,
       db,
       notify: async (message: string) => { notices.push(message); },
     };
@@ -229,7 +209,6 @@ describe("provider stall fallback", () => {
 
       expect(sourceRun).toHaveBeenCalledTimes(1);
       expect(targetRun).not.toHaveBeenCalled();
-      expect(fallbackRequests.has(chatKey)).toBe(false);
       expect(notices).toEqual([]);
       expect(telegram.sendMessage.mock.calls.some(([body]: [any]) =>
         String(body?.text ?? "").includes("ordinary task failure"))).toBe(true);
