@@ -266,16 +266,40 @@ def converge_release_host_components(release: Path) -> dict:
         except subprocess.TimeoutExpired as error:
             fail(f"host component {component['id']} convergence timed out after {error.timeout}s")
         except subprocess.CalledProcessError as error:
-            stderr = (error.stderr or "").strip()
-            detail = f": {stderr}" if stderr else ""
-            fail(f"host component {component['id']} convergence failed with exit {error.returncode}{detail}")
-        status = _parse_component_status(completed.stdout, component["id"])
+            # An active phased release can have an obsolete converge/prepare
+            # check (such as an old OS package pin); verify and publish its
+            # already-installed payload through its own commit phase before
+            # failing closed.
+            status = None
+            if component["phase_protocol"] == 1:
+                commit_env = installer_environment.copy()
+                commit_env["AGENT_BRIDGE_HOST_COMPONENT_PHASE"] = "commit"
+                try:
+                    committed = subprocess.run(
+                        command,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                        env=commit_env,
+                    )
+                    status = _parse_component_status(committed.stdout, component["id"])
+                except (subprocess.TimeoutExpired, subprocess.CalledProcessError, RuntimeError):
+                    pass
+            if status is None:
+                stderr = (error.stderr or "").strip()
+                detail = f": {stderr}" if stderr else ""
+                fail(f"host component {component['id']} convergence failed with exit {error.returncode}{detail}")
+        else:
+            status = _parse_component_status(completed.stdout, component["id"])
         results.append({"id": component["id"], "status": status})
     aggregate = "converged" if any(entry["status"] == "converged" for entry in results) else "no_op"
     return {"status": aggregate, "components": results}
 
 
-def prepare_release_host_components(release_root: Path, release: Path, expected_commit: str) -> dict:
+def prepare_release_host_components(
+    release_root: Path, release: Path, expected_commit: str, current: Path | None = None
+) -> dict:
     """Do all expensive component work while the old service is still live.
 
     The immutable release itself is never used as mutable state.  A
@@ -304,6 +328,12 @@ def prepare_release_host_components(release_root: Path, release: Path, expected_
         value = None
     if not production_mode():
         return {"status": "prepared", "components": [entry["id"] for entry in components]}
+    is_active_rollback = (
+        current is not None
+        and current.parent == release_root
+        and current.name == "current"
+        and current_target(current, release_root) == expected_commit
+    )
     state_root.mkdir(mode=0o700, exist_ok=True)
     if state_root.is_symlink() or not state_root.is_dir():
         fail("host-component preparation state root is unsafe")
@@ -325,15 +355,31 @@ def prepare_release_host_components(release_root: Path, release: Path, expected_
         except subprocess.TimeoutExpired as error:
             fail(f"host component {component['id']} preparation timed out after {error.timeout}s")
         except subprocess.CalledProcessError as error:
-            # A rollback release can have an obsolete prepare phase even when
-            # its installed component is healthy. Trust only its own verifier.
+            # A rollback release can have an obsolete prepare or verify check
+            # (such as an old OS package pin) even when its installed payload
+            # is valid. Trust only its own verifier, or for the currently
+            # active release its own non-downloading commit phase.
+            recovered = False
             verify_env = component_env.copy()
             verify_env["AGENT_BRIDGE_HOST_COMPONENT_PHASE"] = "verify"
             try:
                 verified = subprocess.run(command, check=True,
                     capture_output=True, text=True, timeout=900, env=verify_env)
                 _parse_component_health(verified.stdout, component["id"])
+                recovered = True
             except (subprocess.TimeoutExpired, subprocess.CalledProcessError, RuntimeError):
+                pass
+            if not recovered and is_active_rollback:
+                commit_env = component_env.copy()
+                commit_env["AGENT_BRIDGE_HOST_COMPONENT_PHASE"] = "commit"
+                try:
+                    committed = subprocess.run(command, check=True,
+                        capture_output=True, text=True, timeout=120, env=commit_env)
+                    _parse_component_status(committed.stdout, component["id"])
+                    recovered = True
+                except (subprocess.TimeoutExpired, subprocess.CalledProcessError, RuntimeError):
+                    pass
+            if not recovered:
                 fail(f"host component {component['id']} preparation failed: {(error.stderr or '').strip()}")
         else:
             _parse_component_status(completed.stdout, component["id"])
@@ -554,7 +600,7 @@ def main() -> int:
         fail("--expected-commit is required for validation or activation")
     if args.prepare_host_components:
         validate_release_root(args.release_root)
-        print(json.dumps(prepare_release_host_components(args.release_root, args.release_root / args.expected_commit, args.expected_commit), sort_keys=True))
+        print(json.dumps(prepare_release_host_components(args.release_root, args.release_root / args.expected_commit, args.expected_commit, args.current), sort_keys=True))
     elif args.validate_only:
         validate_release_root(args.release_root)
         validate_release(args.release_root / args.expected_commit, args.expected_commit, strict=True)
