@@ -11,7 +11,7 @@ import type { BridgeDb } from "./db.js";
 export interface LaneCancellation {
   mode: "augment" | "interrupt" | "stop";
   promise: Promise<void>;
-  /** Resolves once the lane's provider process tree is proven gone. */
+  /** Resolves once the supervised provider process has settled. */
   contained: Promise<void>;
   /** Stop does not wait for the delivery that an interrupt lets finish. */
   escalate: () => void;

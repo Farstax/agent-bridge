@@ -437,7 +437,6 @@ function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, n
   const ids = (wait.retainedPendingMessageIds ?? []).filter(id =>
     db.hasAnyPendingMessageId(wait.surfaceIdentity, wait.chatKey, [id]));
   if (ids.length) {
-    if (getRunOwnedProcessState(wait.successorRunId) !== "absent") return;
     const lane = db.acquireLock(wait.surfaceIdentity, wait.chatKey);
     if (!lane) return;
     try {
@@ -914,7 +913,7 @@ export function cancelPendingRunContinuationsForChat(
   reason: string,
   nowMs = Date.now(),
   /** A transport can restrict cancellation to its authenticated ordinary Workstream.
-   * Detached capacity waits retain their own containment/attachment boundary. */
+   * Detached capacity waits retain their own attachment ownership boundary. */
   ordinaryWorkstreamId?: string,
 ): number {
   return db.runInTransaction(() => {

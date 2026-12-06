@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runSupervisedStdioSession } from "../src/cliSupervisor.js";
-import { containRunProcesses } from "../src/runOwnedProcesses.js";
 
 // The shipped recipe text is the subject: it runs as a tool of a real supervised
 // Run, with fake provider binaries and no credential material.
@@ -31,9 +30,6 @@ print('https://login.invalid/device '+' '.join(sys.argv[1:]),flush=True)
 while not os.path.exists(${JSON.stringify(join(root, "approved"))}): time.sleep(0.02)
 `);
   chmodSync(join(bin, provider), 0o755);
-  if (delayDetach) {
-    writeFileSync(join(bin, "prlimit"), "#!/bin/sh\n/bin/sleep 0.5\nexec /usr/bin/prlimit \"$@\"\n", { mode: 0o755 });
-  }
   const script = recipe(provider === "claude" ? "Claude" : "Detached device login").replace("LOGIN_NAME=grok", `LOGIN_NAME=${provider}`);
   expect(script).toContain(" 900 ");
   const runtime = join(home, ".agent-bridge/runtime", `${provider}-auth`);
@@ -62,11 +58,10 @@ while not os.path.exists(${JSON.stringify(join(root, "approved"))}): time.sleep(
 }
 
 describe.each(["claude", "codex", "grok"] as const)("detached %s login", (provider) => {
-  it("outlives its completed and contained Run, refuses a second attempt, and finishes on approval", async () => {
+  it("outlives its completed Run, refuses a second attempt, and finishes on approval", async () => {
     const login = fixture(provider, 60); const runId = `login-${provider}-${Date.now()}`;
     await login.run(runId);
     await vi.waitFor(() => expect(login.started() && login.log()).toContain("https://login.invalid/device"), { timeout: 5_000 });
-    await containRunProcesses(runId);
     expect(alive(login.loginPid())).toBe(true);
     await expect(login.run(`${runId}-second`)).resolves.toMatch(/already running/);
     const pid = login.loginPid();
@@ -81,7 +76,6 @@ describe.each(["claude", "codex", "grok"] as const)("detached %s login", (provid
     const login = fixture(provider, 2); const runId = `expiry-${provider}-${Date.now()}`;
     await login.run(runId);
     await vi.waitFor(() => expect(login.started()).toBe(true), { timeout: 5_000 });
-    await containRunProcesses(runId);
     const pid = login.loginPid();
     expect(alive(pid)).toBe(true);
     await vi.waitFor(() => expect(alive(pid)).toBe(false), { timeout: 8_000 });
@@ -89,10 +83,9 @@ describe.each(["claude", "codex", "grok"] as const)("detached %s login", (provid
   }, 20_000);
 });
 
-it.each(["claude", "codex", "grok"] as const)("waits for %s login to leave Run ownership before the starting Run ends", async (provider) => {
+it.each(["claude", "codex", "grok"] as const)("lets the starting Run finish while the %s login is detached", async (provider) => {
   const login = fixture(provider, 60, true); const runId = `detach-race-${provider}-${Date.now()}`;
   await login.run(runId);
-  await containRunProcesses(runId);
   await vi.waitFor(() => expect(login.started()).toBe(true), { timeout: 5000 });
   const pid = login.loginPid();
   expect(alive(pid)).toBe(true);

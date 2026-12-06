@@ -24,7 +24,7 @@ import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
 import type { AcpSessionBinding } from "./acp/sessionMap.js";
 import { SettingsRepository } from "./repositories/settingsRepository.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
-import { areAcquisitionProcessesAbsent, areRunProcessesAbsent, containRunProcesses, getRunOwnedProcessState, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
+import { getRunOwnedProcessState, isOwnerProcessAbsent } from "./runOwnedProcesses.js";
 
 export type ReconciliationContainment = "proven" | "unproven" | "ambiguous";
 export type ReconciliationLockState = "absent" | "live" | "stale" | "ambiguous";
@@ -332,12 +332,10 @@ export class BridgeDb {
   /**
    * The one abandoned-lane policy for every surface and every acquirer.
    *
-   * An expired lease is necessary and never sufficient. No process started under
-   * this exact acquisition may survive, even if its Run already has a terminal
-   * row. An acquisition with an admitted, not-yet-contained Run (or a running
-   * Run from older evidence) also needs proof that its exact owner is dead
-   * and no attributable Run processes survive. Terminal status is not proof
-   * of containment. A genuinely pre-admission lapsed lane remains reclaimable.
+   * An expired lease is necessary and never sufficient. An admitted Run needs
+   * proof that its exact acquiring process is dead. Detached tools may outlive
+   * that process and do not own the lane. A genuinely pre-admission lapsed lane
+   * remains reclaimable.
    *
    * Interrupted Runs, the dead generation's queue claims and the lock settle in
    * one transaction. An admitted row keeps its Run link, so the drainer reads
@@ -352,7 +350,6 @@ export class BridgeDb {
     const runs = abandoned();
     const runIds = [...new Set([...runs.map(run => run.run_id), ...(lock.admitted_run_id ? [lock.admitted_run_id] : [])])];
     if (runIds.length && !isOwnerProcessAbsent(lock.acquisition_id)) return [];
-    if (!areAcquisitionProcessesAbsent(lock.acquisition_id) || !areRunProcessesAbsent(runIds)) return [];
     try {
       return this.runInTransaction(() => {
         const current = abandoned();
@@ -378,7 +375,7 @@ export class BridgeDb {
   recoverSurfaceLanes(surface: string): RunningRun[] {
     const recovered = this.locks.listLocks(surface).flatMap((lock) => this.recoverLane(surface, lock.chat_key));
     for (const run of this.runs.listRunningRuns(surface)) {
-      if (this.locks.hasLaneLock(surface, run.chat_id) || !areRunProcessesAbsent([run.run_id])) continue;
+      if (this.locks.hasLaneLock(surface, run.chat_id)) continue;
       const settled = this.runInTransaction(() => {
         if (this.locks.hasLaneLock(surface, run.chat_id) || this.getRun(run.run_id)?.status !== "running") return false;
         this._settleInterruptedRun(run);
@@ -507,16 +504,15 @@ export class BridgeDb {
     });
   }
 
-  /** The existing Run containment operation, followed by exact lane-fence
-   * clearance. A failed write cannot allow a successor or require a restart. */
-  async containLaneRun(lane: ExecutionLaneHandle, runId: string): Promise<void> {
-    await containRunProcesses(runId);
+  /** Clear the exact admitted lane fence after the supervised provider settles.
+   * A failed write cannot allow a successor or require a restart. */
+  async settleLaneRun(lane: ExecutionLaneHandle, runId: string): Promise<void> {
     while (this.raw.open) {
       try {
         this.locks.clearAdmittedRun(lane, runId);
         return;
       } catch (error) {
-        console.error(`[containment] lane fence clearance failed runId=${runId}`, error);
+        console.error(`[lane-settlement] fence clearance failed runId=${runId}`, error);
         if (!this.raw.open) return;
         await new Promise(resolve => setTimeout(resolve, this.lockHeartbeatMs));
       }

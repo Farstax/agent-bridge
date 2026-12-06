@@ -8,7 +8,6 @@
  */
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
 import type { BridgeDb, ExecutionLaneHandle } from "./db.js";
-import { areRunProcessesAbsent } from "./runOwnedProcesses.js";
 import { cancelPendingRunContinuation, listRunContinuations, ordinaryContinuationAdmission, ordinarySuccessorDisposition, RUN_CONTINUATION_PREFIX, settleRunContinuation, type RunContinuation } from "./runContinuation.js";
 import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 
@@ -78,18 +77,17 @@ export function refuseQueuedMessage(
 
 /**
  * Give every already admitted or steered claim its durable disposition before
- * any new work is considered. `waiting` means that a Run still has a live
- * process: the lane must not execute anything until that is resolved.
+ * any new work is considered. A stale admitted row is settled from durable
+ * state before another row is considered.
  */
 export function retireAdmittedMessages<T extends QueueRow>(
   db: BridgeDb, lane: ExecutionLaneHandle, rows: readonly T[], project?: QueueProjection,
-): { marked: boolean; waiting: boolean; retired: Array<{ row: T; disposition: QueueDisposition }> } {
+): { marked: boolean; retired: Array<{ row: T; disposition: QueueDisposition }> } {
   const marked = rows.flatMap((row) => {
     const admission = db.getPendingAdmission(lane, row.id);
     return admission?.admittedRunId || admission?.steeredRunId ? [{ row, ...admission }] : [];
   });
   const retired: Array<{ row: T; disposition: QueueDisposition }> = [];
-  let waiting = false;
   for (const { row, admittedRunId, steeredRunId } of marked) {
     const ownRun = () => {
       const run = admittedRunId ? db.getRun(admittedRunId) : null;
@@ -97,7 +95,6 @@ export function retireAdmittedMessages<T extends QueueRow>(
     };
     // This lane is owned now, so a Run still marked running lost its settlement.
     const abandoned = ownRun()?.status === "running";
-    if (abandoned && !areRunProcessesAbsent([admittedRunId!])) { waiting = true; continue; }
     const disposition = db.runInTransaction(() => {
       if (abandoned) db.settleInterruptedRun(lane, admittedRunId!);
       const run = ownRun();
@@ -118,7 +115,7 @@ export function retireAdmittedMessages<T extends QueueRow>(
     });
     if (disposition) retired.push({ row, disposition });
   }
-  return { marked: marked.length > 0, waiting, retired };
+  return { marked: marked.length > 0, retired };
 }
 
 function queuedWake(db: BridgeDb, surface: string, row: QueueRow): RunContinuation | undefined {

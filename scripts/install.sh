@@ -286,11 +286,6 @@ resolve_binary() {
 
 require_node
 ensure_target_user
-if [[ ! -f /usr/bin/prlimit || ! -x /usr/bin/prlimit ]]; then
-  echo "Run process attribution requires /usr/bin/prlimit (util-linux)." >&2
-  exit 1
-fi
-
 if [[ "${SKIP_CLI_INSTALL}" != "1" ]]; then
   (cd "${REPO_DIR}" && npm install)
   (cd "${REPO_DIR}" && npm run build)

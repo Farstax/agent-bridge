@@ -23,7 +23,7 @@ Use this skill whenever a user chatting over Telegram asks to connect, sign in, 
 
 ## Running the login
 
-Bridge ends what a Run started when the Run ends. A login that waits for the user must therefore leave the Run: a new session (`setsid`), its own time limit and cleanup, and no inherited output (otherwise the starting command waits for the login), no Run identity (`prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID`). The recipes wait for the detached wrapper to confirm it has cleared the Run identity before the starting command returns. All parts are needed; a plain `&` job ends with the Run. Use it for logins only, never for ordinary task work or applications.
+An ordinary Run may finish while a detached tool continues. A login that waits for the user should use a new session (`setsid`), its own time limit and cleanup, no inherited output (otherwise the starting command waits for the login), and no Run identity (`env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID`). Use this only for logins, never for ordinary task work or applications.
 
 Each CLI behaves differently. Do not send the same instructions for all four.
 
@@ -62,7 +62,7 @@ chmod 700 "$RUNTIME_DIR"
 test ! -e "$AUTH_PIPE" || test -p "$AUTH_PIPE" || { echo "Auth pipe path is occupied" >&2; exit 1; }
 if ! test -p "$AUTH_PIPE"; then mkfifo -m 600 "$AUTH_PIPE"; fi
 CLAUDE_CREDENTIAL_LOCK="$HOME/.agent-bridge/locks/claude-credentials.lock"
-"$SETSID_BIN" -f prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
+"$SETSID_BIN" -f env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
   pipe="$1"; flock_bin="$2"; timeout_bin="$3"; lock_file="$4"; claude_bin="$5"; log_file="$6"; pid_file="$7"; session_pid_file="$8"
   printf "%s\n" "$$" > "$session_pid_file"
   exec 3<>"$pipe"
@@ -105,7 +105,7 @@ if test -s "$AUTH_PID" && ps -p "$(cat "$AUTH_PID")" -o args= 2>/dev/null | grep
   exit 1
 fi
 rm -f -- "$AUTH_PID"
-setsid -f prlimit --locks=unlimited: env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
+setsid -f env -u AGENT_BRIDGE_RUN_ID -u AGENT_BRIDGE_ACQUISITION_ID bash -c '
   log_file="$1"; pid_file="$2"; shift 2
   printf "%s\n" "$$" > "$pid_file"
   timeout --signal=TERM --kill-after=5s 900 "$@" </dev/null >"$log_file" 2>&1
@@ -120,7 +120,7 @@ done
 test -s "$AUTH_PID" || { echo "$LOGIN_NAME login did not detach" >&2; exit 1; }
 ```
 
-Poll the log briefly for the URL and code. The login ends by itself after 15 minutes. It removes its log and PID file on success and on expiry; after any other failure, read the log and then remove both files. To cancel an attempt, run `pkill -TERM -s "$(cat "$AUTH_PID")"` and remove both files. `setsid`, `prlimit` and `timeout` are part of the supported Linux host; if one is missing, stop and explain the limitation instead of using a plain `&` job.
+Poll the log briefly for the URL and code. The login ends by itself after 15 minutes. It removes its log and PID file on success and on expiry; after any other failure, read the log and then remove both files. To cancel an attempt, run `pkill -TERM -s "$(cat "$AUTH_PID")"` and remove both files. `setsid` and `timeout` are part of the supported Linux host; if one is missing, stop and explain the limitation instead of using a plain `&` job.
 
 ### Codex
 

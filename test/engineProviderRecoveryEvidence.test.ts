@@ -308,7 +308,7 @@ describe("evidence-based provider recovery through the interactive route owner",
     } finally { db.close(); }
   });
 
-  it("keeps evidence monotonic across a fresh-session retry and stops even if the inspection attempt failed before submission", async () => {
+  it("does not spend inspection recovery on a known pre-prompt fresh-session failure", async () => {
     let calls = 0;
     const sourceRun = vi.fn(async () => {
       calls += 1;
@@ -318,7 +318,8 @@ describe("evidence-based provider recovery through the interactive route owner",
     const { db, targetRun } = await runCodexThenClaude(sourceRun);
     try {
       expect(sourceRun).toHaveBeenCalledTimes(2);
-      expect(targetRun).not.toHaveBeenCalled();
+      expect(targetRun).toHaveBeenCalledTimes(1);
+      expect(String((targetRun.mock.calls[0] as any)[4]?.prompt)).toContain("Inspect earlier tool effects");
     } finally { db.close(); }
   });
 

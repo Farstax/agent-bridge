@@ -1,4 +1,4 @@
-import { areAcquisitionProcessesAbsent, containRunProcesses, getRunOwnedProcessState } from "../src/runOwnedProcesses.js";
+import { getRunOwnedProcessState } from "../src/runOwnedProcesses.js";
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -315,34 +315,29 @@ describe("6. single-shot close/error settlement under races", () => {
       await Promise.all([execution, operation]);
     }
   }, 7000);
-  it("terminates a group whose leader exits while a tool holds its pipes", async () => {
+  it("settles when the provider leader exits even if a detached tool holds inherited pipes", async () => {
     const pidFile = join(cliTestCwd, "exit-leader-held-pipe.pid");
     const parent = `const p=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(p.pid));process.exit(0)`;
     let settled = false;
-    const execution = runCliAsync(process.execPath, ["-e", parent], cliTestCwd, { timeoutMs: 500, killGraceMs: 50,
+    const execution = runCliAsync(process.execPath, ["-e", `process.stdout.write('leader-finished');${parent}`], cliTestCwd, { timeoutMs: 0, killGraceMs: 50,
       chatId: "exit-leader-pipe", eventContext: { runId: "exit-leader-pipe-run", bot: "codex", chatId: "exit-leader-pipe" },
-    }).catch(() => undefined).finally(() => { settled = true; });
+    }).finally(() => { settled = true; });
     await waitForFile(pidFile);
     const toolPid = Number(readFileSync(pidFile, "utf8"));
-    try { await vi.waitFor(() => expect(settled).toBe(true), { timeout: 2500 }); }
-    finally { try { process.kill(toolPid, "SIGKILL"); } catch { /* gone */ } await execution; }
+    try {
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 1500 });
+      await expect(execution).resolves.toMatchObject({ text: "leader-finished" });
+      expect(() => process.kill(toolPid, 0)).not.toThrow();
+    }
+    finally { try { process.kill(toolPid, "SIGKILL"); } catch { /* gone */ } await execution.catch(() => undefined); }
   }, 5000);
   it("preserves an inherited Run identity on a standalone supervisor call", async () => {
     vi.stubEnv("AGENT_BRIDGE_RUN_ID", "parent-run-identity");
-    const limits = readFileSync("/proc/self/limits", "utf8").match(/^Max file locks\s+(\S+)\s+(\S+)/m)?.slice(1);
-    const script = `const fs=require('node:fs');process.stdout.write(JSON.stringify({id:process.env.AGENT_BRIDGE_RUN_ID,limits:fs.readFileSync('/proc/self/limits','utf8').match(/^Max file locks\\s+(\\S+)\\s+(\\S+)/m).slice(1)}))`;
+    const script = "process.stdout.write(process.env.AGENT_BRIDGE_RUN_ID)";
     const result = await runCliAsync(process.execPath, ["-e", script], cliTestCwd, {});
-    expect(JSON.parse(result.text)).toEqual({ id: "parent-run-identity", limits });
+    expect(result.text).toBe("parent-run-identity");
   });
-  it("preserves an inherited ownership limit when the environment marker is absent", () => {
-    const script = "process.stdout.write(require('node:fs').readFileSync('/proc/self/limits','utf8').split(String.fromCharCode(10)).find(x=>x.startsWith('Max file locks')).trim().split(/ +/)[3])";
-    const nested = `import {runCliAsync} from './src/cli.ts';const r=await runCliAsync(process.execPath,['-e',${JSON.stringify(script)}],process.cwd(),{});process.stdout.write('RESULT:'+r.text)`;
-    const output = execFileSync("/usr/bin/prlimit", ["--locks=123:", "--", process.execPath, "--import", "tsx", "--input-type=module", "-e", nested], {
-      cwd: process.cwd(), env: { ...process.env, AGENT_BRIDGE_RUN_ID: "", AGENT_BRIDGE_ACQUISITION_ID: "" }, encoding: "utf8",
-    });
-    expect(output).toContain("RESULT:123");
-  }, 10_000);
-  it("times out a supervisor call without a Run when a tool holds its pipes", async () => {
+  it("times out and settles without waiting for a detached tool holding inherited pipes", async () => {
     vi.stubEnv("AGENT_BRIDGE_RUN_ID", "");
     vi.stubEnv("AGENT_BRIDGE_ACQUISITION_ID", "");
     const pidFile = join(cliTestCwd, "unowned-exit-leader-held-pipe.pid");
@@ -352,32 +347,12 @@ describe("6. single-shot close/error settlement under races", () => {
       .catch(() => undefined).finally(() => { settled = true; });
     await waitForFile(pidFile);
     const toolPid = Number(readFileSync(pidFile, "utf8"));
-    try { await vi.waitFor(() => expect(settled).toBe(true), { timeout: 2500 }); }
+    try {
+      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 2500 });
+      expect(() => process.kill(toolPid, 0)).not.toThrow();
+    }
     finally { try { process.kill(toolPid, "SIGKILL"); } catch { /* gone */ } await execution; }
   }, 5000);
-  it("recovers when an exited leader's tool holds its pipes through a denied kill", async () => {
-    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
-    const pidFile = join(cliTestCwd, "exit-leader-denied-pipe.pid");
-    const parent = `const p=require('node:child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','inherit','inherit']});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(p.pid));process.exit(0)`;
-    let leader = 0; let settled = false;
-    const execution = runCliAsync(process.execPath, ["-e", parent], cliTestCwd, { timeoutMs: 500, killGraceMs: 50,
-      chatId: "exit-leader-denied", eventContext: { runId: "exit-leader-denied-run", bot: "codex", chatId: "exit-leader-denied" },
-      onEvent: (event) => { if (event.type === "run.started") leader = event.process?.pid ?? 0; },
-    }).catch(() => undefined).finally(() => { settled = true; });
-    await waitForFile(pidFile);
-    const toolPid = Number(readFileSync(pidFile, "utf8")); const realKill = process.kill.bind(process);
-    let denied = true;
-    const kill = vi.spyOn(process, "kill").mockImplementation(((target: number, signal?: NodeJS.Signals | number) => {
-      if (denied && signal !== 0 && (target === -leader || target === toolPid)) throw Object.assign(new Error("denied"), { code: "EPERM" });
-      return realKill(target, signal);
-    }) as typeof process.kill);
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 1800));
-      expect(settled).toBe(false);
-      denied = false;
-      await vi.waitFor(() => expect(settled).toBe(true), { timeout: 4000 });
-    } finally { denied = false; kill.mockRestore(); try { realKill(toolPid, "SIGKILL"); } catch { /* gone */ } await execution; }
-  }, 8000);
   it("keeps shutdown open for a child admitted after shutdown begins", async () => {
     const chatId = "shutdown-late-child";
     const token = beginExecutionLifecycle(chatId, null);
@@ -427,7 +402,7 @@ describe("6. single-shot close/error settlement under races", () => {
       await execution;
     }
   }, 10_000);
-  it("keeps shutdown pending while an attributed detached tool survives", async () => {
+  it("shutdown ends the supervised process group without waiting for a detached tool", async () => {
     vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
     const pidFile = join(cliTestCwd, "shutdown-detached.pid");
     const tool = `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)`;
@@ -445,10 +420,8 @@ describe("6. single-shot close/error settlement under races", () => {
     }) as typeof process.kill);
     const shutdown = shutdownCliProcessesAndWait().then(() => { finished = true; });
     try {
-      await new Promise((resolve) => setTimeout(resolve, 1800));
-      expect(finished).toBe(false);
-      denied = false;
-      await vi.waitFor(() => expect(finished).toBe(true), { timeout: 5000 });
+      await vi.waitFor(() => expect(finished).toBe(true), { timeout: 2500 });
+      expect(() => realKill(pid, 0)).not.toThrow();
       await execution;
     } finally {
       denied = false; kill.mockRestore();
@@ -659,7 +632,7 @@ describe("11. adapter-specific onProgress behaviour", () => {
   });
 });
 
-describe("12. abort and shutdown wait for the full process tree, not just the leader", () => {
+describe("12. abort and shutdown supervise the provider process group", () => {
   // The leader spawns a non-detached descendant (inherits the leader's
   // process group) that traps and ignores SIGTERM, then the leader itself
   // exits immediately on SIGTERM (no trap). This makes "leader closed" and
@@ -715,7 +688,7 @@ describe("12. abort and shutdown wait for the full process tree, not just the le
       "const { spawn } = require('node:child_process');",
       "const fs = require('node:fs');",
       "process.on('SIGTERM', () => {});",
-      "const t = spawn(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { detached: true, stdio: 'ignore' });",
+      "const t = spawn(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { detached: true, stdio: 'ignore', env: {} });",
       "t.unref();",
       `fs.writeFileSync(${JSON.stringify(toolPidFile)}, String(t.pid));`,
       `fs.writeFileSync(${JSON.stringify(readyFile)}, 'ready');`,
@@ -723,7 +696,7 @@ describe("12. abort and shutdown wait for the full process tree, not just the le
     ].join("\n");
   }
 
-  it("Stop also ends a Run-owned tool that left the provider's process group, and spares unrelated processes", async () => {
+  it("Stop does not wait for a detached tool outside the supervised process group", async () => {
     const toolPidFile = join(cliTestCwd, "detached-tool.pid");
     const ready = join(cliTestCwd, "detached-leader-ready");
     const runId = `detached-tool-${Date.now()}-${Math.random()}`;
@@ -746,7 +719,7 @@ describe("12. abort and shutdown wait for the full process tree, not just the le
     })();
     const bystanderAlive = isAlive(bystander.pid!);
     for (const pid of [toolPid, bystander.pid!]) { try { process.kill(pid, "SIGKILL"); } catch { /* cleanup */ } }
-    expect(toolAlive, "Run-owned detached tool should be dead when Stop resolves").toBe(false);
+    expect(toolAlive, "detached tools may outlive a completed Run").toBe(true);
     expect(bystanderAlive, "a process without the Run marker must not be touched").toBe(true);
     expect(getExecutionProcessState(runId)).toBe("absent");
     await p.catch(() => "rejected");
@@ -777,7 +750,7 @@ describe("13. ownership of processes that hide their environment", () => {
   const unreadable = (pid: number) => { try { readFileSync(`/proc/${pid}/environ`); return false; } catch { return true; } };
   const running = (pid: number) => { try { return !readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; } };
 
-  it("recognises a detached child with a clean readable environment by both inherited identities", async () => {
+  it("does not attribute a detached child after it clears its Run identity", async () => {
     const runId = `clean-${Date.now()}-${Math.random()}`; const acquisitionId = `acquisition-${runId}`;
     const pidFile = join(cliTestCwd, `clean-${Math.random()}.pid`);
     const otherPidFile = `${pidFile}.other`;
@@ -799,23 +772,18 @@ describe("13. ownership of processes that hide their environment", () => {
       pid = Number(readFileSync(pidFile, "utf8"));
       expect(readFileSync(`/proc/${pid}/environ`, "utf8")).toBe("");
       expect(running(pid)).toBe(true);
-      expect(getRunOwnedProcessState(runId)).toBe("live");
-      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(false);
-      await containRunProcesses(runId);
-      expect(running(pid)).toBe(false);
-      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(true);
+      expect(getRunOwnedProcessState(runId)).toBe("absent");
+      expect(running(pid)).toBe(true);
       expect(running(bystander.pid!)).toBe(true);
       expect(running(otherPid)).toBe(true);
-      expect(getRunOwnedProcessState(otherId)).toBe("live");
-      expect(areAcquisitionProcessesAbsent(otherAcquisition)).toBe(false);
-      await containRunProcesses(otherId);
+      expect(getRunOwnedProcessState(otherId)).toBe("absent");
     } finally {
       bystander.kill("SIGKILL");
       for (const id of [pid, otherPid]) if (id && running(id)) { try { process.kill(id, "SIGKILL"); } catch {} }
     }
   }, 15_000);
 
-  it("contains a clean-environment tool before another attempt of the same Run starts", async () => {
+  it("allows another provider attempt while an unmarked detached tool survives", async () => {
     const runId = `retry-clean-${Date.now()}-${Math.random()}`;
     const pidFile = join(cliTestCwd, `${runId}.pid`); const nextFile = `${pidFile}.next`;
     const context = { runId, bot: "codex" as const, chatId: "1", chatKey: "1", acquisitionId: `lane-${runId}` };
@@ -833,10 +801,10 @@ describe("13. ownership of processes that hide their environment", () => {
         cliTestCwd, { chatId: "clean-retry", eventContext: context });
       await new Promise((resolve) => setTimeout(resolve, 400));
       expect(running(pid)).toBe(true);
-      expect(existsSync(nextFile)).toBe(false);
+      expect(existsSync(nextFile)).toBe(true);
       release = true;
       await second;
-      expect(running(pid)).toBe(false);
+      expect(running(pid)).toBe(true);
       expect(existsSync(nextFile)).toBe(true);
     } finally {
       release = true;
@@ -846,7 +814,7 @@ describe("13. ownership of processes that hide their environment", () => {
     }
   }, 15_000);
 
-  it("contains the Run's own one, and neither touches nor waits for unrelated ones", async () => {
+  it("cannot attribute detached tools that hide their environment", async () => {
     const runId = `hidden-${Date.now()}-${Math.random()}`; const acquisitionId = `acquisition-${runId}`;
     const pidFile = join(cliTestCwd, `hidden-${Math.random()}.pid`);
     // Same user, unreadable, live for the whole test: one outside every Run, one of another live Run.
@@ -860,14 +828,11 @@ describe("13. ownership of processes that hide their environment", () => {
       cliTestCwd, { chatId: "hidden-owner", eventContext: { runId, bot: "codex", chatId: "1", chatKey: "1", acquisitionId } });
       const tool = Number(readFileSync(pidFile, "utf8"));
       expect([unreadable(tool), unreadable(bystander.pid!), running(tool)]).toEqual([true, true, true]);
-      expect(getRunOwnedProcessState(runId)).toBe("live");
-      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(false);
-      await containRunProcesses(runId);
-      expect(running(tool)).toBe(false);
       expect(getRunOwnedProcessState(runId)).toBe("absent");
-      expect(areAcquisitionProcessesAbsent(acquisitionId)).toBe(true);
+      expect(running(tool)).toBe(true);
+      expect(getRunOwnedProcessState(runId)).toBe("absent");
       expect(running(bystander.pid!)).toBe(true);
-      expect(getRunOwnedProcessState(`${runId}-other`)).toBe("live");
+      expect(getRunOwnedProcessState(`${runId}-other`)).toBe("absent");
     } finally {
       bystander.kill("SIGKILL");
       await abortCliProcessAndWait("hidden-other"); await other.catch(() => undefined);

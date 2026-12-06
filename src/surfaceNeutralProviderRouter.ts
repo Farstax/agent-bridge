@@ -8,12 +8,11 @@ import { providerIdForBotName } from "./providers/registry.js";
 import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
 import { providerCapacityOpportunity } from "./providers/capacityRetryTiming.js";
 import { toUserMessage } from "./cli.js";
-import { containRunProcesses } from "./runOwnedProcesses.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 import { persistProviderSession } from "./providers/sessionRuntime.js";
 import { prependProviderFallbackContinuation } from "./promptWrapping.js";
 import type { BotKind, RouteableBotKind } from "./types.js";
-import { readProviderFailureEvidence, type ProviderFailureEvidence } from "./providers/failureEvidence.js";
+import { mergeProviderFailureEvidence, readProviderFailureEvidence, type ProviderFailureEvidence } from "./providers/failureEvidence.js";
 
 export interface SurfaceNeutralProviderRouterOptions<P extends RouteableBotKind = BotKind> {
   db: BridgeDb;
@@ -81,11 +80,17 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
       let provider = fallback.getActiveCli(input.chatKey) as P;
       let priorEvidence: ProviderFailureEvidence | null = null;
       for (;;) {
-        // The chain returns its head when nothing is routeable; a non-messaging
-        // Run must fail clearly instead of invoking an unusable provider.
+        // Availability can change after initial selection. Skip an unavailable
+        // provider and keep searching the finite authorised chain.
         if (!probe(provider)) {
-          console.error(`[surface-neutral-router] no available provider in chain ${ordered.join(",")} surface=${options.surfaceIdentity ?? "unknown"}`);
-          throw new Error("no available provider in the configured chain");
+          const next = fallback.nextUntriedAvailable(input.chatKey, tried) as P | null;
+          if (!next) {
+            console.error(`[surface-neutral-router] no available provider in chain ${ordered.join(",")} surface=${options.surfaceIdentity ?? "unknown"}`);
+            throw new Error("no available provider in the configured chain");
+          }
+          provider = next;
+          attemptMode = "fallback";
+          fallback.setActiveCli(input.chatKey, next);
         }
         // An outcome/continuation helper runs *inside* the native provider
         // attempt, before buffered run.started events are published. Its
@@ -138,7 +143,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             if (event.type === "run.started") {
               attemptStarted = true;
               input.onProviderExecutionStarted?.();
-              // Persist actual process evidence immediately for containment.
+              // Persist actual process evidence for interrupted-owner reconciliation.
               // Keep non-terminal attempt diagnostics, not an abandoned attempt's
               // terminal Run event. The logical Run settles only once.
               const prior = attemptEvents.filter(item => item.type === "run.diagnostic");
@@ -175,9 +180,12 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           // cleanup and inspection-first successor behaviour.
           const settled = hasAuthoritativeRunOutcome(options.db, input.runId, input.ordinaryWorkstreamId);
           const recoverable = decision.reason !== null && !settled && input.mayContinueRecovery?.() !== false;
-          const possiblyExecuted = readProviderFailureEvidence(failure)?.promptSubmitted !== false;
+          const currentEvidence = readProviderFailureEvidence(failure);
+          const possiblyExecuted = currentEvidence?.promptSubmitted !== false;
+          const priorMayHaveExecuted = priorEvidence !== null && priorEvidence.promptSubmitted !== false;
           const unresolved = (): RunOutcomeReconciliationError =>
             new RunOutcomeReconciliationError(`Original intent remains unresolved after provider failure: ${toUserMessage(failure)}. Inspect prior results before repeating work.`, { cause: failure });
+          if (attemptMode !== "initial" && priorMayHaveExecuted && possiblyExecuted) reconciliation.used = true;
           if (reconciliation.used && !settled && input.mayContinueRecovery?.() !== false) {
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);
@@ -212,13 +220,11 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           // between attempts (outward ACP). Only the logical Run owns retry
           // admission. A genuinely pre-launch failure has nothing to contain.
           const beforeRecovery = async () => {
-            if (attemptStarted) await containRunProcesses(input.runId);
             if (input.mayContinueRecovery?.() === false) throw error;
             await input.beforeProviderRecovery?.();
           };
           if (attemptMode !== "recovery" && decision.freshSessionRetry && probe(provider)) {
-            if (possiblyExecuted) reconciliation.used = true;
-            priorEvidence = readProviderFailureEvidence(failure) ?? { promptSubmitted: true };
+            priorEvidence = mergeProviderFailureEvidence(priorEvidence, currentEvidence ?? { promptSubmitted: true });
             await beforeRecovery();
             if (input.mayContinueRecovery?.() === false) throw error;
             handoff(provider, "provider_recovery");
@@ -231,18 +237,26 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           // Both routes use the same finite untried-provider selection; a
           // concurrent read-only status peek cannot shift this Run's budget.
           const next = fallback.nextUntriedAvailable(input.chatKey, tried) as P | null;
+          // Preserve submission knowledge across provider changes. Once any
+          // attempt may have started work, the next authorized attempt must
+          // inspect before acting and its failure can consume reconciliation.
+          priorEvidence = mergeProviderFailureEvidence(priorEvidence, currentEvidence ?? { promptSubmitted: true });
           // No remaining provider can run. Release before quota telemetry or
           // terminal presentation; a real fallback keeps the exact claim.
           if (!next) input.onProviderExecutionSettled?.();
-          if (possiblyExecuted && !next) {
+          const deferQuota = decision.capacityExhausted && !reconciliation.used
+            && input.deferCapacity === true && Boolean(input.onProviderCapacity);
+          if (decision.capacityExhausted && !reconciliation.used) {
+            input.onProviderCapacity?.(
+              await providerCapacityOpportunity(provider, failure, options.fetchCodexCapacityResetAt),
+              { requiresInspection: priorMayHaveExecuted || possiblyExecuted },
+            );
+          }
+          if (!next && (priorMayHaveExecuted || possiblyExecuted) && !deferQuota) {
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);
             throw unresolved();
           }
-          if (!possiblyExecuted && decision.capacityExhausted) {
-            input.onProviderCapacity?.(await providerCapacityOpportunity(provider, failure, options.fetchCodexCapacityResetAt));
-          }
-          if (possiblyExecuted) reconciliation.used = true;
           if (next) {
             await beforeRecovery();
             if (input.mayContinueRecovery?.() === false) throw error;
@@ -259,7 +273,6 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
               { surfaceIdentity: options.surfaceIdentity, chatKey: input.chatKey }, provider, null));
           }
           handoff(next, `fallback_from_${provider}`);
-          priorEvidence = null;
           fallback.setActiveCli(input.chatKey, next);
           provider = next;
           attemptMode = "fallback";

@@ -65,7 +65,7 @@ describe("global provider execution capacity", () => {
     expect(db.executionCapacityCount()).toBe(0);
   });
 
-  it("does not reclaim an expired slot from a paused owner or its surviving native process", async () => {
+  it("does not reclaim an expired slot from a paused owner, then ignores its detached tool", async () => {
     const path = join(tmpdir(), `execution-capacity-process-${Date.now()}-${Math.random()}.sqlite`);
     paths.push(path);
     const start = Date.now();
@@ -96,13 +96,10 @@ describe("global provider execution capacity", () => {
       expect(observer.executionCapacityCount()).toBe(1);
       owner.kill("SIGKILL");
       await exited;
-      expect(observer.acquireExecutionCapacity(1, "contender", "other-lane")).toBeNull();
-      process.kill(nativePid!, "SIGKILL");
-      await vi.waitFor(() => {
-        const claim = observer.acquireExecutionCapacity(1, "contender", "other-lane");
-        expect(claim).not.toBeNull();
-        expect(observer.releaseExecutionCapacity(claim!)).toBe(true);
-      }, { timeout: 3000, interval: 50 });
+      const claim = observer.acquireExecutionCapacity(1, "contender", "other-lane");
+      expect(claim).not.toBeNull();
+      expect(observer.releaseExecutionCapacity(claim!)).toBe(true);
+      expect(() => process.kill(nativePid!, 0)).not.toThrow();
     } finally {
       owner.kill("SIGKILL");
       if (nativePid) { try { process.kill(nativePid, "SIGKILL"); } catch {} }

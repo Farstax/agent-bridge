@@ -341,8 +341,9 @@ legacy locks without a provable owner remain fenced for safety. **Do not**
 remove these locks by waiting for a lease to expire or by allowing a new ACP
 client to replace an expired lease. An older ACP service cannot be proven dead
 from its legacy lock identity alone. Locks created by the current release carry
-their owner's exact process identity and recover automatically once that process
-and its provider processes are gone, on every surface. If a legacy session remains busy after a
+their owner's exact process identity and recover automatically once that owner
+process is gone, on every surface. Detached tools may outlive a completed Run.
+If a legacy session remains busy after a
 crash, use the **existing controlled-rollout reconciliation path** only while
 the affected Bridge service and all outward ACP client processes are stopped,
 after confirming that no provider child/Run is active and retaining a restorable

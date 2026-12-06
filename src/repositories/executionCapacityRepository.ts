@@ -17,13 +17,10 @@ export function isLegacyCapacityContainmentCandidate(row: CapacityClaimRow, now 
     && getRunOwnedProcessState(row.execution_id) === "absent";
 }
 
-/** Lease expiry is necessary, never sufficient. The existing claim identity
- * includes the kernel process incarnation so an expired paused owner cannot
- * be replaced; descendants must also be proven absent. Unknown old-format
- * claims remain fenced rather than guessing ownership. */
+/** Lease expiry is necessary, never sufficient. The claim names the exact
+ * acquiring process; detached tools do not retain the host slot. */
 export function isCapacityClaimContained(row: CapacityClaimRow, now = Date.now()): boolean {
-  return expired(row, now) && isOwnerProcessAbsent(row.claim_id)
-    && getRunOwnedProcessState(row.execution_id) === "absent";
+  return expired(row, now) && isOwnerProcessAbsent(row.claim_id);
 }
 
 export function hasUncontainedCapacityClaims(db: Database.Database, allowLegacyContainment = false): boolean {

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,20 +59,22 @@ describe("abandoned-lane recovery guards", () => {
     expect(state(db)).toEqual(before);
   });
 
-  it("stays fenced while a provider process of the dead owner's Run survives", async () => {
+  it("recovers the exact dead owner without waiting for its detached tool", async () => {
     const db = openOwned(DEAD_OWNER);
     crashedLane(db);
     expire(db);
     const provider = spawn("sleep", ["30"], { env: { AGENT_BRIDGE_RUN_ID: "run-a" }, stdio: "ignore" });
     try {
       await new Promise((resolve) => provider.once("spawn", resolve));
-      expect(db.recoverLane(SURFACE, "chat-1")).toEqual([]);
-      expect(db.getRun("run-a").status).toBe("running");
+      expect(db.recoverLane(SURFACE, "chat-1")).toHaveLength(1);
+      expect(db.getRun("run-a").status).toBe("failed");
+      expect(provider.exitCode).toBeNull();
+      expect(provider.signalCode).toBeNull();
     } finally {
       provider.kill("SIGKILL");
       await new Promise((resolve) => provider.once("exit", resolve));
     }
-    expect(db.recoverLane(SURFACE, "chat-1")).toHaveLength(1);
+    expect(db.recoverLane(SURFACE, "chat-1")).toEqual([]);
   });
 
   it("settles the Run, its claims and its lock together, once, with audit evidence", () => {
@@ -118,7 +121,7 @@ describe("abandoned-lane recovery guards", () => {
     expect(db.listRunningRuns(SURFACE)).toEqual([]);
   });
 
-  it("does not release a terminal admission until its exact containment fence clears, including a failed clearance write", async () => {
+  it("does not release a terminal admission until its exact durable fence clears, including a failed clearance write", async () => {
     const db = openDb(":memory:", { lockLeaseMs: 300 });
     open.push(db);
     const lane = db.acquireLock(SURFACE, identity.chatKey)!;
@@ -128,7 +131,7 @@ describe("abandoned-lane recovery guards", () => {
     expect(db.unlock(lane)).toBe(false);
     expect(db.acquireLock(SURFACE, identity.chatKey)).toBeNull();
     db.raw.exec("CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF admitted_run_id ON execution_locks WHEN NEW.admitted_run_id IS NULL BEGIN SELECT RAISE(ABORT, 'injected fence clearance failure'); END");
-    const clearing = db.containLaneRun(lane, "terminal-fence");
+    const clearing = db.settleLaneRun(lane, "terminal-fence");
     try {
       // The first exact clearance fails; neither a normal unlock nor an
       // expired-lease recovery can bypass the still-linked admission.
@@ -139,15 +142,15 @@ describe("abandoned-lane recovery guards", () => {
       db.raw.exec("DROP TRIGGER fail_clear");
       await clearing;
     }
-    // After proven containment a lapsed owner is recoverable without restart.
+    // After exact admission clearance a lapsed owner is recoverable without restart.
     const next = db.acquireLock(SURFACE, identity.chatKey)!;
     expect(next).not.toBeNull();
     expect(db.ownsLock(lane)).toBe(false);
     db.insertRun("next-fence", identity, "codex", next);
     db.updateRunCompleted("next-fence", "done", null);
-    await db.containLaneRun(lane, "terminal-fence");
+    await db.settleLaneRun(lane, "terminal-fence");
     expect(db.unlock(next)).toBe(false);
-    await db.containLaneRun(next, "next-fence");
+    await db.settleLaneRun(next, "next-fence");
     expect(db.unlock(next)).toBe(true);
   }, 40_000);
 
@@ -172,14 +175,20 @@ describe("abandoned-lane recovery guards", () => {
     expect(other.raw.prepare("SELECT COUNT(*) AS n FROM reconciliation_audit").get()).toEqual({ n: 0 });
   });
 
-  it("settles a running Run without a lane only when its lane and processes are gone", () => {
+  it("settles an orphan Run without waiting for its detached tool", async () => {
     const db = openOwned();
     db.insertRun("orphan", identity, "codex");
-    const lane = db.acquireLock(SURFACE, "chat-1")!;
-    expect(db.recoverSurfaceLanes(SURFACE)).toEqual([]);
-    db.unlock(lane);
-    expect(db.recoverSurfaceLanes("discord:interactive")).toEqual([]);
-    expect(db.recoverSurfaceLanes(SURFACE).map((run) => run.run_id)).toEqual(["orphan"]);
+    const tool = spawn(process.execPath, ["-e", "console.log('ready');setTimeout(()=>{},20000)"], {
+      env: { ...process.env, AGENT_BRIDGE_RUN_ID: "orphan" }, stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      await once(tool.stdout!, "data");
+      expect(db.recoverSurfaceLanes(SURFACE).map((run) => run.run_id)).toEqual(["orphan"]);
+      expect(db.getRun("orphan")).toMatchObject({ status: "failed" });
+      expect(tool.exitCode).toBeNull();
+    } finally {
+      if (tool.exitCode === null && tool.signalCode === null) { tool.kill("SIGKILL"); await once(tool, "exit"); }
+    }
   });
 
   it("only exposes reconciliation_audit through the migration-owned schema", () => {

@@ -1,5 +1,7 @@
 import { admitSuccessor } from "./support/admitSuccessor.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { join } from "node:path";
 import { rmSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -556,6 +558,35 @@ describe("ordinary Run continuation", () => {
     await scanRunContinuations(db, "telegram:interactive", async () => true, 6_000);
     expect(listRunContinuations(db)[0].state).not.toBe("completed");
     db.close();
+  });
+
+  it("settles a completed capacity successor while its detached tool survives", async () => {
+    const { db } = setup();
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "detached-capacity" };
+    const rowId = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "accepted", chatId: 1, chatType: "private" });
+    const wait = requestForActiveRun(db, {
+      originRunId: "detached-capacity-origin", ...identity, provider: "codex", reason: "capacity",
+      afterSeconds: 5, capacityWait: true, retainedPendingMessageIds: [rowId],
+      delivery: { chatId: 1, chatType: "private" },
+    }, 1_000);
+    db.updateRunFailed(wait.originRunId, "MODEL_CAPACITY_EXHAUSTED");
+    const claimed = claimDueRunContinuation(db, wait.id, 6_000)!;
+    db.insertRun("detached-capacity-successor", identity, "codex");
+    expect(linkCapacityContinuationRun(db, wait.id, claimed.claimToken!, "detached-capacity-successor")).toBe(true);
+    completeOriginRun(db, "detached-capacity-successor");
+    const tool = spawn(process.execPath, ["-e", "console.log('ready');setTimeout(()=>{},20000)"], {
+      env: { ...process.env, AGENT_BRIDGE_RUN_ID: "detached-capacity-successor" }, stdio: ["ignore", "pipe", "ignore"],
+    });
+    try {
+      await once(tool.stdout!, "data");
+      await scanRunContinuations(db, identity.surfaceIdentity, async () => undefined, 7_000);
+      expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toMatchObject({ state: "completed", successorRunId: "detached-capacity-successor" });
+      expect(db.hasAnyPendingMessageId(identity.surfaceIdentity, identity.chatKey, [rowId])).toBe(false);
+      expect(tool.exitCode).toBeNull();
+    } finally {
+      if (tool.exitCode === null && tool.signalCode === null) { tool.kill("SIGKILL"); await once(tool, "exit"); }
+      db.close();
+    }
   });
 
   it.each(["done", "failed", "running"] as const)("requires a matching completed successor to settle a capacity wait (%s)", async (status) => {

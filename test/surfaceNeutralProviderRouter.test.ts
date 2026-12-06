@@ -45,7 +45,7 @@ function turnInput(collect: (event: any) => void, onProviderExecutionStarted = v
 }
 
 describe("surface-neutral provider attempt isolation", () => {
-  it.each(["provider fallback", "fresh session"] as const)("contains a prior detached tool across a recreated supervisor lifecycle on %s", async (mode) => {
+  it.each(["provider fallback", "fresh session"] as const)("allows recovery while a detached tool outlives the provider on %s", async (mode) => {
     vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
     const root = mkdtempSync(join(tmpdir(), "router-containment-"));
     const db = openDb(":memory:");
@@ -77,7 +77,7 @@ describe("surface-neutral provider attempt isolation", () => {
               pid = Number((await runSupervisedProcess(process.execPath, ["-e", command], root, options)).stdout);
               throw attachProviderFailureEvidence(new Error(mode === "provider fallback" ? "rate limit capacity exhausted" : "ECONNRESET"), { promptSubmitted: true });
             }
-            expect(alive()).toBe(false);
+            expect(alive()).toBe(true);
             await runSupervisedProcess(process.execPath, ["-e", "console.log('next')"], root, options);
             return { text: "done", sessionId: "native" };
           } finally { completeExecutionLifecycle(identity.chatKey, token); }
@@ -90,14 +90,12 @@ describe("surface-neutral provider attempt isolation", () => {
     });
     void work.catch(() => undefined);
     try {
-      await vi.waitFor(() => expect(observed || attempts > 1).toBe(true), { timeout: 5_000 });
-      expect(observed).toBe(true);
-      expect(attempts).toBe(1);
-      expect(alive()).toBe(true);
+      await vi.waitFor(() => expect(attempts).toBeGreaterThan(1), { timeout: 5_000 });
+      expect(observed).toBe(false);
       hold = false;
       await expect(work).resolves.toMatchObject({ text: "done" });
       expect(attempts).toBe(2);
-      expect(alive()).toBe(false);
+      expect(alive()).toBe(true);
     } finally {
       hold = false; spy.mockRestore();
       if (pid && alive()) { try { realKill(pid, "SIGKILL"); } catch {} }
@@ -358,6 +356,35 @@ describe("surface-neutral provider attempt isolation", () => {
 
 
 describe("two-stage provider recovery (#1281)", () => {
+  it("lets another provider perform inspection-first recovery when the same-provider recovery never submitted", async () => {
+    const db = openDb(":memory:");
+    const attempts: Array<{ provider: BotKind; prompt: string }> = [];
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:outward", initialProvider: "codex", providerChain: ["codex", "claude", "grok"],
+      engineForProvider: (provider) => ({
+        executeSurfaceNeutralTurn: async (input: any) => {
+          attempts.push({ provider, prompt: input.prompt });
+          if (attempts.length === 1) {
+            throw attachProviderFailureEvidence(new Error("socket hang up after tool"), { promptSubmitted: true });
+          }
+          if (attempts.length === 2) {
+            const setup = new Error("provider failed before session/prompt submission");
+            setup.name = "AcpSystemError";
+            throw attachProviderFailureEvidence(setup, { promptSubmitted: false });
+          }
+          return { text: "reconciled existing work", sessionId: "claude-fresh" };
+        },
+      }) as any,
+    });
+    try {
+      const result = await router.executeSurfaceNeutralTurn(turnInput(vi.fn()));
+      expect(result.text).toBe("reconciled existing work");
+      expect(attempts.map(({ provider }) => provider)).toEqual(["codex", "codex", "claude"]);
+      expect(attempts[2].prompt).toContain("Inspect previous tool actions");
+      expect(attempts[2].prompt).toContain("socket hang up after tool");
+    } finally { db.close(); }
+  });
+
   it("retains the first failure context across a bounded proven pre-submission recovery", async () => {
     const db = openDb(":memory:");
     let promptForThirdProvider = "";
@@ -550,6 +577,25 @@ describe("surface-neutral provider availability (#954)", () => {
     try {
       expect((await router.executeSurfaceNeutralTurn(input() as any)).text).toBe("claude answer");
       expect(calls).toEqual(["claude"]);
+    } finally { db.close(); }
+  });
+
+  it("skips a provider that becomes unavailable after initial selection", async () => {
+    const db = openDb(":memory:");
+    let codexChecks = 0;
+    const attempts: string[] = [];
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:availability-race", initialProvider: "codex", providerChain: ["codex", "claude"],
+      isProviderAvailable: (provider) => provider === "claude" || ++codexChecks === 1,
+      engineForProvider: (provider) => ({
+        executeSurfaceNeutralTurn: async () => { attempts.push(provider); return { text: "answer", sessionId: "claude-session" }; },
+      }) as any,
+    });
+    try {
+      await expect(router.executeSurfaceNeutralTurn({
+        ...input(), requireBoundProviderSession: true,
+      } as any)).resolves.toMatchObject({ sessionId: "claude-session" });
+      expect(attempts).toEqual(["claude"]);
     } finally { db.close(); }
   });
 

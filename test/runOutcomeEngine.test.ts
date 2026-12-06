@@ -111,7 +111,22 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
 }
 
 describe("ordinary Run objective settlement", () => {
-  it("does not start a successor provider after the one missing-outcome reconciliation", async () => {
+  it("reports missing objective status independently after provider recovery and preserves the answer", async () => {
+    const { db, engine, handle, invocation } = fixture("missing-twice");
+    try {
+      const result = await engine.executePromptAsync(
+        "Complete the task", null, "chat", { reconciliation: { used: true } },
+        () => {}, [], undefined, "run-one", null, "chat", handle,
+      );
+      expect(invocation).toHaveBeenCalledTimes(2);
+      expect(invocation.mock.calls[1][4].prompt).toContain("missing outcome reconciliation");
+      expect(result.text).toContain("Original user-facing answer");
+      expect(result.text).toMatch(/completion is unconfirmed/i);
+      expect(db.getRun("run-one").outcome_status).toBeNull();
+    } finally { db.close(); }
+  });
+
+  it("preserves the answer and does not start a successor provider after missing-outcome reconciliation", async () => {
     const { db, engine, handle, invocation } = fixture("missing-twice", "acp:outward");
     const successor = vi.fn(async () => ({ text: "must not run", sessionId: "other" }));
     const router = createSurfaceNeutralProviderRouter({
@@ -119,13 +134,14 @@ describe("ordinary Run objective settlement", () => {
       engineForProvider: provider => provider === "claude" ? engine : { executeSurfaceNeutralTurn: successor },
     });
     try {
-      await expect(router.executeSurfaceNeutralTurn({
+      const result = await router.executeSurfaceNeutralTurn({
         prompt: "Perform the original work", sessionId: null, chatId: 0, chatKey: "chat",
         runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect: vi.fn(),
         eventContext: { runId: "run-one", bot: "claude", chatId: "chat", serviceId: handle.serviceId, acquisitionId: handle.acquisitionId },
-      })).rejects.toThrow("single reconciliation attempt");
+      });
       expect(invocation).toHaveBeenCalledTimes(2);
       expect(successor).not.toHaveBeenCalled();
+      expect(result.text).toMatch(/completion is unconfirmed/i);
     } finally { db.close(); }
   });
 
@@ -300,10 +316,10 @@ describe("ordinary Run objective settlement", () => {
     ["missing", "continue-no-wake"],
     ["cancelled", "continue-cancelled-wake"],
     ["wrong Workstream", "continue-mismatched-wake"],
-  ] as const)("does not settle continue with a %s durable wake", async (_reason, mode) => {
+  ] as const)("preserves the answer and warns when continue has a %s durable wake", async (_reason, mode) => {
     const { db, engine, handle, invocation } = fixture(mode);
-    await expect(engine.executePromptAsync("Finish later", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle))
-      .rejects.toBeInstanceOf(RunOutcomeReconciliationError);
+    const result = await engine.executePromptAsync("Finish later", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle);
+    expect(result.text).toMatch(/completion is unconfirmed/i);
     expect(invocation).toHaveBeenCalledTimes(1);
     expect(db.getRun("run-one").outcome_status).toBe("continue");
     db.close();
@@ -311,11 +327,12 @@ describe("ordinary Run objective settlement", () => {
 
   it("does not settle a Desk continuation for the wrong outward Workstream", async () => {
     const { db, engine, handle, invocation } = fixture("continue-mismatched-binding", "acp:outward");
-    await expect(engine.executePromptAsync(
+    const result = await engine.executePromptAsync(
       "Resume this Workstream", null, "chat",
       { publishArtifacts: false, ordinaryWorkstreamId: "ws-trusted" },
       () => {}, [], undefined, "run-one", null, "chat", handle,
-    )).rejects.toBeInstanceOf(RunOutcomeReconciliationError);
+    );
+    expect(result.text).toMatch(/completion is unconfirmed/i);
     expect(invocation).toHaveBeenCalledTimes(1);
     db.close();
   });
@@ -328,23 +345,22 @@ describe("ordinary Run objective settlement", () => {
     db.close();
   });
 
-  it("fails as unresolved after exactly one unsuccessful reconciliation", async () => {
+  it("keeps the useful answer after exactly one unsuccessful reconciliation", async () => {
     const { db, engine, handle, invocation } = fixture("missing-twice");
-    const failure = await engine.executePromptAsync("Fix", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle)
-      .then(() => null, (e: Error) => e);
-    expect(failure).toBeInstanceOf(MissingRunOutcomeError);
-    expect(readProviderFailureEvidence(failure)).toMatchObject({ promptSubmitted: true });
+    const result = await engine.executePromptAsync("Fix", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle);
+    expect(result.text).toContain("Original user-facing answer");
+    expect(result.text).toMatch(/completion is unconfirmed/i);
     expect(invocation).toHaveBeenCalledTimes(2);
     expect(db.getRun("run-one").outcome_status).toBeNull();
     db.close();
   });
   it("does not fall back when outcome reconciliation explicitly refuses", async () => {
     const { db, engine, handle, invocation } = fixture("refusal-on-reconcile");
-    const failure = await engine.executePromptAsync(
+    const result = await engine.executePromptAsync(
       "Original request", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle,
-    ).then(() => null, (e: Error) => e);
-    expect(failure).toBeInstanceOf(MissingRunOutcomeError);
-    expect(readProviderFailureEvidence(failure)).toBeNull();
+    );
+    expect(result.text).toContain("Original user-facing answer");
+    expect(result.text).toMatch(/completion is unconfirmed/i);
     expect(invocation).toHaveBeenCalledTimes(2);
     db.close();
   });
@@ -361,12 +377,13 @@ describe("ordinary Run objective settlement", () => {
     db.close();
   });
 
-  it("never falls back to replaying the original work if the reconciliation provider fails", async () => {
+  it("preserves the answer if the reporting-only reconciliation provider fails", async () => {
     const { db, engine, handle, invocation } = fixture("retry-throws");
-    await expect(engine.executePromptAsync("Ship and deploy", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle))
-      .rejects.toBeInstanceOf(RunOutcomeReconciliationError);
+    const result = await engine.executePromptAsync("Ship and deploy", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle);
     expect(invocation).toHaveBeenCalledTimes(2);
     expect(invocation.mock.calls[1][4].sessionId).toBe("same-acp-session");
+    expect(result.text).toContain("Original user-facing answer");
+    expect(result.text).toMatch(/completion is unconfirmed/i);
     db.close();
   });
 

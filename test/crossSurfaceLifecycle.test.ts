@@ -20,28 +20,14 @@ import { stageOutwardAcpAttachments } from "../src/acpServer/attachments.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 
-// Process-table observation can fail; containment must then stay unproven.
-const processTable = vi.hoisted(() => ({ unreadable: false, hiddenPid: 0 }));
-vi.mock("node:fs", async (original) => {
-  const fs = await original<typeof import("node:fs")>();
-  return { ...fs, readdirSync: ((path: any, ...rest: any[]) => {
-    if (path === "/proc" && processTable.unreadable) throw new Error("EMFILE: too many open files");
-    return (fs.readdirSync as any)(path, ...rest);
-  }) as typeof fs.readdirSync, readFileSync: ((path: any, ...rest: any[]) => {
-    if (processTable.hiddenPid && [`/proc/${processTable.hiddenPid}/environ`, `/proc/${processTable.hiddenPid}/limits`].includes(path)) {
-      throw Object.assign(new Error("injected owned-marker observation loss"), { code: "EACCES" });
-    }
-    return (fs.readFileSync as any)(path, ...rest);
-  }) as typeof fs.readFileSync };
-});
-
 // The same failure on every surface, through its production admission path and
 // a real BridgeEngine. Only the provider invocation and the wire are fakes.
 const SURFACES = ["telegram:interactive", "discord:interactive", "slack:T1:A1", OUTWARD_ACP_SURFACE] as const;
 const cleanups: Array<() => void> = [];
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); processTable.unreadable = false; processTable.hiddenPid = 0; for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 
 const gate = () => { let open!: () => void; const wait = new Promise<void>((resolve) => { open = resolve; }); return { open, wait }; };
+const settleFor = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 interface Options {
   afterExecute?: () => Promise<void>;
@@ -386,7 +372,9 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
         return { text: "answer addition", sessionId: "native-2" };
       }, { busy: "augment", cap: 1 });
 
-      const first = h.submit("1", "original-effect");
+      const first = scenario === "attachment"
+        ? h.submit("1", "original-effect", { name: "original.txt", content: "original-content" })
+        : h.submit("1", "original-effect");
       await firstStarted.wait;
 
       let second: Promise<unknown>;
@@ -415,7 +403,7 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
       expect(amendedPrompts[0]).toContain("follow-up-addition");
       expect(amendedPrompts[0]).toContain("inspect");
       expect(amendedPrompts[0]).not.toContain("uncertain-middle");
-      if (scenario === "attachment") expect(seenAttachments).toEqual(["attached-content"]);
+      if (scenario === "attachment") expect(seenAttachments).toEqual(["original-content", "attached-content"]);
       expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
     },
     10_000,
@@ -588,95 +576,6 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(executed[1]).toContain("next task");
   }, 10_000);
 
-  // Review 6178697940: the end of a provider turn does not prove that its
-  // processes ended. The tool leaves the provider's process group, ignores
-  // SIGTERM and has its own effect counter; its tracked parent exits first.
-  const escapedTool = (root: string, environment: "readable" | "unreadable" | "clean" = "readable") => {
-    const name = "tool";
-    const effects = join(root, `${name}.effects`); const pidFile = join(root, `${name}.pid`);
-    const alive = () => {
-      try { return !readFileSync(`/proc/${readFileSync(pidFile, "utf8")}/stat`, "utf8").split(") ")[1].startsWith("Z"); } catch { return false; }
-    };
-    cleanups.push(() => { try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* gone */ } });
-    const tool = `process.on('SIGTERM',()=>{});const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));`
-      + `setInterval(()=>fs.appendFileSync(${JSON.stringify(effects)},'x'),10);setTimeout(()=>process.exit(0),20000);`;
-    // PR_SET_DUMPABLE=0 hides /proc/<pid>/environ from its own user, as ssh-agent and hardened CLIs do.
-    const hidden = `import ctypes,os,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nctypes.CDLL(None).prctl(4,0,0,0,0)\n`
-      + `open(${JSON.stringify(pidFile)},'w').write(str(os.getpid()))\nfor _ in range(2000):\n  open(${JSON.stringify(effects)},'a').write('x')\n  time.sleep(0.01)\n`;
-    const [toolCommand, toolArgs] = environment !== "unreadable" ? [process.execPath, ["-e", tool]] : ["python3", ["-c", hidden]];
-    const leader = (stay: boolean) => `const fs=require('node:fs');require('node:child_process').spawn(${JSON.stringify(toolCommand)},${JSON.stringify(toolArgs)},{detached:true,stdio:'ignore'${environment === "clean" ? ",env:{}" : ""}}).unref();`
-      + `const t=setInterval(()=>{if(fs.existsSync(${JSON.stringify(effects)})){clearInterval(t);${stay ? "setTimeout(()=>{},20000)" : "process.exit(0)"}}},5);`;
-    return {
-      alive,
-      hidden: () => { try { readFileSync(`/proc/${readFileSync(pidFile, "utf8")}/environ`); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "EACCES"; } },
-      size: () => existsSync(effects) ? statSync(effects).size : 0,
-      run: (opts: any, stay = false) => cli.runCli(process.execPath, ["-e", leader(stay)], root, opts),
-      /** A process that outlives the bounded SIGKILL wait cannot be made safely: withhold the signals instead. */
-      survive: (onObserved?: (pid: number) => void) => {
-        const kill = process.kill.bind(process);
-        let immune = true;
-        vi.spyOn(process, "kill").mockImplementation(((pid: number, signal?: any) => {
-          if (immune && signal !== 0 && existsSync(pidFile) && pid === Number(readFileSync(pidFile, "utf8"))) {
-            onObserved?.(pid);
-            return true;
-          }
-          return kill(pid, signal);
-        }) as any);
-        return () => { immune = false; };
-      },
-    };
-  };
-  const settleFor = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-  it.each([["running", "readable"], ["delivering", "readable"], ["running", "unreadable"], ["delivering", "unreadable"], ["running", "clean"], ["delivering", "clean"]] as const)("keeps Stop, the lane and the only slot fenced while an escaped tool survives (provider %s, environment %s)", async (phase, environment) => {
-    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
-    const delivery = gate(); const delivering = gate();
-    const executed: string[] = [];
-    let tool!: ReturnType<typeof escapedTool>;
-    const h = harness(surface, async (prompt, opts) => {
-      executed.push(prompt);
-      if (executed.length === 1) await tool.run(opts, phase === "running");
-      else expect(tool.alive()).toBe(false);
-      return { text: `answer ${executed.length}`, sessionId: "native" };
-    }, { cap: 1, busy: "queue", leaseMs: 300, deliver: async (chat, text) => {
-      if (phase === "delivering" && chat === "1" && text === "answer 1") { delivering.open(); await delivery.wait; }
-    } });
-    tool = escapedTool(h.root, environment);
-    const release = tool.survive();
-    const work: Array<Promise<unknown>> = [h.submit("1", "original work").catch(() => undefined)];
-    await (phase === "delivering" ? delivering.wait : vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0), { timeout: 5_000 }));
-    let confirmed = false;
-    const stop = Promise.resolve(h.userStop("1")).then((result) => { if (surface === OUTWARD_ACP_SURFACE) confirmed = result === "confirmed"; });
-    work.push(stop, h.submit("1", "replacement work").catch(() => undefined), h.submit("2", "other lane").catch(() => undefined));
-    const stopConfirmed = () => confirmed || h.notices.some((text) => text.includes("Execution aborted"));
-    try {
-      // Past SIGTERM grace and the bounded SIGKILL wait.
-      await settleFor(1_800);
-      expect(tool.alive()).toBe(!(surface === OUTWARD_ACP_SURFACE && phase === "delivering"));
-      if (environment === "unreadable" && !(surface === OUTWARD_ACP_SURFACE && phase === "delivering")) expect(tool.hidden()).toBe(true);
-      expect(executed).toHaveLength(surface === OUTWARD_ACP_SURFACE && phase === "delivering" ? 3 : 1);
-      if (!(surface === OUTWARD_ACP_SURFACE && phase === "delivering")) expect(stopConfirmed()).toBe(false);
-      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(!(surface === OUTWARD_ACP_SURFACE && phase === "delivering"));
-      expect(h.db.executionCapacityCount()).toBe(surface === OUTWARD_ACP_SURFACE && phase === "delivering" ? 0 : 1);
-      release();
-      await vi.waitFor(() => expect(tool.alive()).toBe(false), { timeout: 5_000 });
-      if (surface !== OUTWARD_ACP_SURFACE) await vi.waitFor(() => expect(stopConfirmed()).toBe(true), { timeout: 5_000 });
-      // Containment frees the slot even though delivery is still blocked.
-      await vi.waitFor(() => expect(h.db.executionCapacityCount()).toBe(0), { timeout: 5_000 });
-      if (phase === "delivering") expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(surface !== OUTWARD_ACP_SURFACE);
-    } finally { release(); delivery.open(); await stop; }
-    // Nothing but the live service's own cadence drives the accepted work.
-    await vi.waitFor(() => expect(executed).toHaveLength(3), { timeout: 8_000, interval: 50 });
-    await Promise.all(work);
-    expect(stopConfirmed()).toBe(true);
-    expect(executed.filter((prompt) => prompt.includes("original work"))).toHaveLength(1);
-    await vi.waitFor(() => expect(h.db.raw.prepare("SELECT status, COUNT(*) AS n FROM bridge_runs GROUP BY status ORDER BY status").all())
-      // Desk settles the answered Run before it sends the answer; Stop then only contains it.
-      .toEqual(surface === OUTWARD_ACP_SURFACE && phase === "delivering" ? [{ status: "done", n: 3 }]
-        : [{ status: "cancelled", n: 1 }, { status: "done", n: 2 }]));
-    expect(h.db.executionCapacityCount()).toBe(0);
-  }, 30_000);
-
   it("preserves queued work when shutdown fences an admitted Run", async () => {
     vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
     const started = join(tmpdir(), `bridge-shutdown-${process.pid}-${Math.random()}`);
@@ -773,130 +672,6 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
         .toEqual([{ status: "cancelled", n: 1 }, { status: "done", n: 2 }]), { timeout: 5000 });
     } finally { denied = false; try { realKill(-pid, "SIGKILL"); } catch { /* gone */ } await Promise.all([first, stop, replacement, other]); }
   }, 25_000);
-
-  it("ends an escaped tool after a normal turn before the slot or the lane is reused", async () => {
-    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "500");
-    const executed: string[] = []; const aliveAtStart: boolean[] = [];
-    let tool!: ReturnType<typeof escapedTool>;
-    const h = harness(surface, async (prompt, opts) => {
-      executed.push(prompt); aliveAtStart.push(tool.alive());
-      if (executed.length === 1) await tool.run(opts);
-      return { text: "answer", sessionId: "native" };
-    }, { cap: 1, leaseMs: 300 });
-    tool = escapedTool(h.root);
-    const first = h.submit("1", "original work");
-    await vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0), { timeout: 5_000 });
-    const next = h.submit("1", "next task");
-    await first;
-    await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 8_000, interval: 50 });
-    await next;
-    expect(aliveAtStart).toEqual([false, false]);
-    await vi.waitFor(() => expect(h.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "done" }, { status: "done" }]));
-  }, 20_000);
-
-  it.each([0, 1])("contains a clean-environment detached tool on normal completion with cap %i", async (cap) => {
-    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
-    const executed: string[] = [];
-    let tool!: ReturnType<typeof escapedTool>;
-    const h = harness(surface, async (prompt, opts) => {
-      executed.push(prompt);
-      if (executed.length === 1) await tool.run(opts);
-      else expect(tool.alive()).toBe(false);
-      return { text: "answer", sessionId: "native" };
-    }, { cap, leaseMs: 300 });
-    tool = escapedTool(h.root, "clean");
-    const release = tool.survive(pid => { processTable.hiddenPid = pid; });
-    const first = h.submit("1", "original work").catch(() => undefined);
-    const contender = openDb(h.dbPath, { serviceId: surface, databaseRole: "interactive" });
-    try {
-      await vi.waitFor(() => expect(processTable.hiddenPid).toBeGreaterThan(0), { timeout: 5_000 });
-      // A real observed child now has neither readable marker. Settlement may
-      // finish, but another connection must not reclaim its exact acquisition.
-      await vi.waitFor(() => expect(h.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "done" }]), { timeout: 5_000 });
-      contender.raw.prepare("UPDATE execution_locks SET lease_expires_at = ? WHERE surface = ? AND chat_key = ?")
-        .run(new Date(0).toISOString(), surface, h.chatKey("1"));
-      const stolen = contender.acquireLock(surface, h.chatKey("1"));
-      if (stolen) contender.unlock(stolen);
-      expect(stolen).toBeNull();
-      const next = h.submit("1", "next task").catch(() => undefined);
-      expect(tool.alive()).toBe(true);
-      expect(executed).toHaveLength(1);
-      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
-      expect(h.db.executionCapacityCount()).toBe(cap);
-      processTable.hiddenPid = 0;
-      release();
-      await Promise.all([first, next]);
-      await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 8_000 });
-      expect(tool.alive()).toBe(false);
-    } finally { processTable.hiddenPid = 0; release(); contender.close(); await first; }
-  }, 20_000);
-
-  it("keeps Stop pending for a clean-environment detached tool with unrestricted capacity", async () => {
-    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
-    const executed: string[] = [];
-    let tool!: ReturnType<typeof escapedTool>;
-    const h = harness(surface, async (prompt, opts) => {
-      executed.push(prompt);
-      if (executed.length === 1) await tool.run(opts, true);
-      else expect(tool.alive()).toBe(false);
-      return { text: "answer", sessionId: "native" };
-    }, { cap: 0, busy: "queue", leaseMs: 300 });
-    tool = escapedTool(h.root, "clean");
-    const release = tool.survive();
-    const first = h.submit("1", "original work").catch(() => undefined);
-    await vi.waitFor(() => expect(tool.size()).toBeGreaterThan(0), { timeout: 5_000 });
-    let confirmed = false;
-    const stop = Promise.resolve(h.userStop("1")).then((result) => { if (surface === OUTWARD_ACP_SURFACE) confirmed = result === "confirmed"; });
-    const next = h.submit("1", "replacement work").catch(() => undefined);
-    try {
-      await settleFor(1_800);
-      expect(tool.alive()).toBe(true);
-      expect(confirmed || h.notices.some((text) => text.includes("Execution aborted"))).toBe(false);
-      expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
-      expect(h.db.executionCapacityCount()).toBe(0);
-      expect(executed).toHaveLength(1);
-      release();
-      await Promise.all([first, stop, next]);
-      await vi.waitFor(() => expect(executed).toHaveLength(2), { timeout: 8_000 });
-      expect(tool.alive()).toBe(false);
-    } finally { release(); }
-  }, 20_000);
-
-  it("retains the lane and the slot while the process table cannot be read, then resumes", async () => {
-    const executed: string[] = [];
-    const h = harness(surface, async (prompt) => {
-      executed.push(prompt);
-      if (executed.length === 1) processTable.unreadable = true;
-      return { text: "answer", sessionId: "native" };
-    }, { cap: 1, leaseMs: 300 });
-    const work: Array<Promise<unknown>> = [h.submit("1", "original work").catch(() => undefined)];
-    await vi.waitFor(() => expect(processTable.unreadable).toBe(true));
-    work.push(h.submit("1", "same lane").catch(() => undefined), h.submit("2", "other lane").catch(() => undefined));
-    await settleFor(500);
-    expect(executed).toHaveLength(1);
-    expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(true);
-    processTable.unreadable = false;
-    await vi.waitFor(() => expect(executed).toHaveLength(3), { timeout: 8_000, interval: 50 });
-    await Promise.all(work);
-    expect(new Set(executed).size).toBe(3);
-  }, 20_000);
-
-  it.each([[0, "readable"], [1, "readable"], [0, "unreadable"], [1, "unreadable"]] as const)("ends the escaped tool of a /btw side execution with host cap %i (environment %s)", async (cap, environment) => {
-    vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
-    let tool!: ReturnType<typeof escapedTool>;
-    const h = harness(surface, async (_prompt, opts) => { await tool.run(opts); return { text: "side answer", sessionId: "side" }; }, { cap });
-    tool = escapedTool(h.root, environment);
-    const release = tool.survive();
-    // The answer waits for neither the tool nor a slot.
-    await expect(h.engine.executeSurfaceNeutralBtw("side question", h.chatKey("1"))).resolves.toBe("side answer");
-    await settleFor(300);
-    expect(tool.alive()).toBe(true);
-    expect(h.db.executionCapacityCount()).toBe(cap);
-    expect(h.db.hasExecutionLaneLock(surface, h.chatKey("1"))).toBe(false);
-    release();
-    await vi.waitFor(() => expect(tool.alive()).toBe(false), { timeout: 5_000 });
-    await vi.waitFor(() => expect(h.db.executionCapacityCount()).toBe(0), { timeout: 5_000 });
-  }, 15_000);
 
   it("frees a conversation whose final cleanup met a transient database failure", async () => {
     const executed: string[] = []; let failing = false;

@@ -5,7 +5,9 @@ EXTENDS Naturals, FiniteSets, TLC
 \* EventStore.settleAcceptedRun, queueDisposition.ts).
 \* Atomic actions abstract SQLite transactions. An owner is one process
 \* incarnation: it never returns from the dead. A lapsed lease says nothing
-\* about whether its owner or the owner's provider process is alive.
+\* about whether its exact owner incarnation is alive. `provider` is only the
+\* supervised provider attempt; detached tools are not represented and do not
+\* gate normal completion, lane release or capacity release.
 \* Capacity deferral is a separate successor epoch. This model abstracts
 \* provider steering outcomes; it does not model authorized augment
 \* stop-and-resume, prompt composition or attachment preservation.
@@ -19,7 +21,7 @@ VARIABLES
   run,         \* the item's own Run
   mark,        \* steered_run_id: submitted into another item's running turn
   effects,     \* how often a provider received the item's instruction
-  provider,    \* outstanding admitted-Run containment fence (not a current marker read)
+  provider,    \* supervised provider attempt owned by the current live lane
   stop,
   hiccups,     \* bounded transient failures: admission rollback, promptRequired
   stalls,      \* bounded stalls of a live owner past its lease
@@ -46,23 +48,19 @@ Lapse == /\ lane # None /\ ~lapsed /\ lapsed' = TRUE
          /\ UNCHANGED <<alive, lane, queue, claim, run, mark, effects, provider, stop, hiccups, overlap, fence>>
 Renew(o) == /\ Holds(o) /\ lapsed /\ lapsed' = FALSE
             /\ UNCHANGED <<alive, lane, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
-\* A supervised owner always remains or restarts; the provider may outlive its owner.
+\* The provider variable represents the supervised attempt, not detached tools.
 Crash(o) == /\ o \in alive /\ Cardinality(alive) > 1 /\ alive' = alive \ {o}
             /\ UNCHANGED <<lane, lapsed, queue, claim, run, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
-OrphanExit == /\ provider /\ lane \notin alive /\ provider' = FALSE
-              /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, stop, hiccups, stalls, overlap, fence>>
-\* recoverLane: expiry cannot displace a live admitted owner before containment.
-\* Settles the Run, releases the dead claims and frees the lane atomically.
-\* provider abstracts the unresolved admitted containment link; after owner
-\* exit OrphanExit abstracts its resolution within the observable boundary.
-Contained == ~provider /\ (Running = {} \/ lane \notin alive)
-Recover(o) == /\ o \in alive /\ lane # None /\ lane # o /\ lapsed /\ Contained
+\* recoverLane uses the exact acquisition owner, not descendant discovery.
+\* Detached tools that outlive the bridge owner are an accepted runtime limitation.
+Recover(o) == /\ o \in alive /\ lane # None /\ lane # o /\ lapsed /\ lane \notin alive
               /\ lane' = None /\ lapsed' = FALSE
               /\ run' = [i \in Items |-> IF run[i] = "running" THEN "failed" ELSE run[i]]
               /\ queue' = [i \in Items |-> IF queue[i] = "claimed" /\ claim[i] = lane THEN "queued" ELSE queue[i]]
               /\ claim' = [i \in Items |-> IF claim[i] = lane THEN None ELSE claim[i]]
               /\ fence' = 0 \* in-memory fence of the dead owner
-              /\ UNCHANGED <<alive, mark, effects, provider, stop, hiccups, stalls, overlap>>
+              /\ provider' = FALSE
+              /\ UNCHANGED <<alive, mark, effects, stop, hiccups, stalls, overlap>>
 Claim(o, i) == /\ Holds(o) /\ queue[i] = "queued" /\ Running = {} /\ fence = 0 /\ ~provider
                /\ \A j \in Items : j < i => ~Open(j)
                /\ queue' = [queue EXCEPT ![i] = "claimed"] /\ claim' = [claim EXCEPT ![i] = o]
@@ -97,12 +95,8 @@ NotInjected(o, i) == /\ Owned(o, i) /\ mark[i] /\ effects[i] = 0 /\ hiccups < 1
 Finish(o, i, s) == /\ Owned(o, i) /\ run[i] = "running" /\ s \in Terminal /\ ((stop \/ fence = i) => s = "cancelled")
                    /\ run' = [run EXCEPT ![i] = s]
                    /\ queue' = [queue EXCEPT ![i] = "retired"] /\ claim' = [claim EXCEPT ![i] = None]
-                   /\ UNCHANGED <<alive, lane, lapsed, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
-\* containLaneRun: the owner resolves attributed processes, then clears the
-\* existing exact admitted acquisition link. It may need any number of attempts;
-\* terminal settlement alone cannot clear this abstract fence.
-EndProcesses(o) == /\ Holds(o) /\ provider /\ Running = {} /\ provider' = FALSE
-                   /\ UNCHANGED <<alive, lane, lapsed, queue, claim, run, mark, effects, stop, hiccups, stalls, overlap, fence>>
+                   /\ provider' = FALSE
+                   /\ UNCHANGED <<alive, lane, lapsed, mark, effects, stop, hiccups, stalls, overlap, fence>>
 \* retireAdmittedMessages: the next claimant reads evidence, never the prompt.
 Retire(o, i) == /\ Owned(o, i) /\ (run[i] \in Terminal \/ (mark[i] /\ Running = {}))
                 /\ queue' = [queue EXCEPT ![i] = "retired"] /\ claim' = [claim EXCEPT ![i] = None]
@@ -124,19 +118,19 @@ Stop == /\ ~stop /\ stop' = TRUE
         /\ UNCHANGED <<alive, lane, lapsed, run, mark, effects, provider, hiccups, stalls, overlap, fence>>
 FinishStopped(o) == /\ Holds(o) /\ stop /\ \E i \in Running :
                          run' = [run EXCEPT ![i] = "cancelled"]
-                    /\ UNCHANGED <<alive, lane, lapsed, queue, claim, mark, effects, provider, stop, hiccups, stalls, overlap, fence>>
+                    /\ provider' = FALSE
+                    /\ UNCHANGED <<alive, lane, lapsed, queue, claim, mark, effects, stop, hiccups, stalls, overlap, fence>>
 
-Serve(o) == \/ Acquire(o) \/ Recover(o) \/ Unlock(o) \/ FinishStopped(o) \/ Contain(o) \/ EndProcesses(o)
+Serve(o) == \/ Acquire(o) \/ Recover(o) \/ Unlock(o) \/ FinishStopped(o) \/ Contain(o)
             \/ \E i \in Items : Claim(o, i) \/ Admit(o, i) \/ SteerSettled(o, i) \/ Retire(o, i)
                                 \/ \E s \in Terminal : Finish(o, i, s)
-Next == \/ Lapse \/ OrphanExit \/ Stop
+Next == \/ Lapse \/ Stop
         \/ \E o \in Owners : \/ Serve(o) \/ Renew(o) \/ Crash(o) \/ Interrupt(o)
                              \/ \E i \in Items : AdmissionRollback(o, i) \/ Steer(o, i) \/ NotInjected(o, i)
 \* A live process keeps serving, an orphaned provider eventually exits and an
 \* unrenewed lease eventually lapses. A live owner stalls finitely often; nothing
 \* assumes that a given owner lives.
-Fairness == /\ WF_vars(OrphanExit)
-            /\ WF_vars(lane \notin alive /\ Lapse)
+Fairness == /\ WF_vars(lane \notin alive /\ Lapse)
             /\ \A o \in Owners : SF_vars(Serve(o))
 Spec == Init /\ [][Next]_vars /\ Fairness
 

@@ -11,7 +11,6 @@ import { type as eventType } from "../src/events/types.js";
 import { SAFE_SURFACE_CAPABILITIES, TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
-import { withOwnerLimit } from "../src/runOwnedProcesses.js";
 
 const LEASE_MS = 400;
 const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -164,7 +163,7 @@ describe.each(["telegram:interactive", "discord:interactive", "slack:T1:A1", OUT
   });
 
 describe("abandoned lane whose Run already has a terminal row", () => {
-  it("stays fenced while a process of that exact acquisition survives, then recovers", async () => {
+  it("releases the lane while an unlinked detached tool survives", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "lane-survivor-")));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const db = openDb(join(root, "bridge.sqlite"), { serviceId: "telegram:interactive", lockLeaseMs: LEASE_MS });
@@ -172,15 +171,15 @@ describe("abandoned lane whose Run already has a terminal row", () => {
     const lane = db.acquireLock("telegram:interactive", "1")!;
     db.insertRun("settled-run", { surfaceIdentity: "telegram:interactive", chatKey: "1" }, "codex");
     db.updateRunCancelled("settled-run", "user");
-    const owned = withOwnerLimit({ command: process.execPath, args: ["-e", "console.log('ready');setTimeout(()=>{},20000)"] },
-      { runId: "settled-run", acquisitionId: lane.acquisitionId }, root, {});
-    const tool = spawn(owned.command, owned.args, { stdio: ["ignore", "pipe", "ignore"], env: {} });
+    const tool = spawn(process.execPath, ["-e", "console.log('ready');setTimeout(()=>{},20000)"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, AGENT_BRIDGE_RUN_ID: "settled-run", AGENT_BRIDGE_ACQUISITION_ID: lane.acquisitionId },
+    });
     cleanups.push(() => { tool.kill("SIGKILL"); });
     await once(tool.stdout!, "data");
     await settle(LEASE_MS + 100);
-    expect(db.acquireLock("telegram:interactive", "1")).toBeNull();
-    expect(db.ownsLock(lane)).toBe(true);
-    tool.kill("SIGKILL"); await once(tool, "exit");
     expect(db.acquireLock("telegram:interactive", "1")).not.toBeNull();
+    expect(db.ownsLock(lane)).toBe(false);
+    tool.kill("SIGKILL"); await once(tool, "exit");
   });
 });

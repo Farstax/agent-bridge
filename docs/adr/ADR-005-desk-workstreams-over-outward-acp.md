@@ -146,12 +146,12 @@ non-injection answer returns it to the queue, and a lost or ambiguous
 acknowledgement settles `uncertain` without a retry. Messages are steered one at
 a time in arrival order. An acknowledgement still missing when the provider turn
 ends is lost; it cannot reach the next Run. Stop and `interrupt` start
-containment at once, without waiting for a steering answer. Every Run
-keeps the Workstream until its positively attributed processes are contained,
-including detached tools. A previously unobserved process whose environment is
-unreadable and whose resource limit does not match cannot reliably be attributed;
-this limitation is not proof of independent ownership. Stop answers `pending` until then, and the stored message starts
-by itself afterwards.
+cancellation at once, without waiting for a steering answer. Every Run keeps
+the Workstream until its supervised provider attempt and exact lane settlement
+finish. Detached tools may outlive a completed Run and do not hold the lane.
+Stop answers `pending` until its owner confirms settlement or exact-owner
+recovery reconciles an exited owner; the stored message starts by itself
+afterwards.
 
 **Ownership and recovery.** Any ACP process, or the supervised workspace
 worker, may run queued work: the lane lock and a per-row claim give exactly one
@@ -164,7 +164,7 @@ progress needs a live ACP process or the worker; accepted work is never lost,
 but it does not run until one exists.
 The resident worker discovers work on later ticks while other Workstreams are
 active, and starts independent lane drains concurrently under the host limit.
-An admitted Run stays linked to its exact acquisition through containment, including after terminal settlement. Recovery cannot replace that acquisition while its exact owner lives; after owner exit, observable Run and acquisition ownership still govern recovery.
+An admitted Run stays linked to its exact acquisition through terminal settlement. Recovery cannot replace that acquisition while its exact owner lives; after owner exit, observable Run and acquisition ownership govern recovery. Detached tools may outlive a completed Run and do not hold the lane.
 
 A lane remains fenced while terminal settlement writes fail; the live owner
 retries them before it admits the next queued request.
@@ -176,9 +176,9 @@ second queue-drain loop. ACP keeps private attachment snapshots until the
 callback or capacity handoff has settled the row.
 
 **Stop** from another process records a durable request for the exact Run id,
-which the owning process observes and contains with its normal fenced
-cancellation. Locks are never released by the requester; a dead owner is
-handled by the existing proven-containment recovery.
+which the owning process observes and handles with its normal fenced
+cancellation. Locks are never released by the requester; an exited owner is
+handled by the existing exact-owner recovery.
 
 Stop distinguishes **requested** from **confirmed**. `/stop` returns
 `stop: "confirmed"` only when the Run is terminal, the lane owner has settled
@@ -205,7 +205,7 @@ Workstream, and records cancelled receipts for idempotent retries. It then
 cancels the active Run through its owner. Unstarted attachment snapshots can
 be released after row removal; a claimed snapshot stays until the owner has
 settled its Run. If the owner does not confirm within the wait bound, Stop
-remains pending and admission stays fenced until owner or proven-containment
+remains pending and admission stays fenced until owner or exact-owner
 recovery settles the Run and the existing outward worker clears the fence.
 Repeated Stop is safe. Standard ACP `session/cancel` cancels only its active
 request and leaves previously accepted queue work intact. Interrupt mode also

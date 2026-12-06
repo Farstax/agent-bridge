@@ -13,7 +13,6 @@
  */
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { CliOptions } from "./types.js";
 import { type as evtType } from "./events/types.js";
@@ -71,15 +70,13 @@ const SERVICE_MARKER_ENV = "AGENT_BRIDGE_SERVICE_ID";
 export type ExecutionProcessState = "live" | "absent" | "ambiguous";
 
 export { readProcessStartTicks } from "./runOwnedProcesses.js";
-import { ACQUISITION_MARKER_ENV, RUN_MARKER_ENV, containRunProcesses, defaultKillGraceMs, getRunOwnedProcessState, readProcessStartTicks, withOwnerLimit } from "./runOwnedProcesses.js";
+import { ACQUISITION_MARKER_ENV, RUN_MARKER_ENV, defaultKillGraceMs, getRunOwnedProcessState, readProcessStartTicks } from "./runOwnedProcesses.js";
 
 // A standalone invocation can use a temporary Run marker only when doing so
 // will not replace ownership inherited from its caller.
 function canAssignTemporaryOwner(env: NodeJS.ProcessEnv): boolean {
   if (env[RUN_MARKER_ENV] || env[ACQUISITION_MARKER_ENV]) return false;
-  try {
-    return readFileSync("/proc/self/limits", "utf8").match(/^Max file locks\s+(\S+)/m)?.[1] === "unlimited";
-  } catch { return false; }
+  return true;
 }
 
 function spawnedProcess(pid: number | undefined): { pid: number; startTicks: string } | null {
@@ -102,7 +99,7 @@ const CHILD_TERMINATION = Symbol("supervised-child-termination");
 type ChildTermination = { promise: Promise<void>; escalateAt: number };
 type IdentifiedChild = ChildProcess & { [CHILD_START_TICKS]?: string | null; [CHILD_TERMINATION]?: ChildTermination };
 
-/** One owner-marker, inherited-limit and child-identity boundary for both CLI transports. */
+/** One owner-marker and child-identity boundary for both CLI transports. */
 function spawnOwnedChild(
   invocation: { command: string; args: string[] },
   cwd: string,
@@ -114,8 +111,7 @@ function spawnOwnedChild(
   if (processRunId) childEnv[RUN_MARKER_ENV] = processRunId;
   if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
   if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
-  const owned = withOwnerLimit(invocation, processRunId ? { ...options.eventContext, runId: processRunId } : undefined, cwd, childEnv);
-  const child = spawn(owned.command, owned.args, { cwd, shell: false, detached: true, env: childEnv });
+  const child = spawn(invocation.command, invocation.args, { cwd, shell: false, detached: true, env: childEnv });
   (child as IdentifiedChild)[CHILD_START_TICKS] = readProcessStartTicks(child.pid);
   return { child, processRunId };
 }
@@ -130,10 +126,13 @@ export function killChildTree(child: ChildProcess, graceMs: number = defaultKill
     return identity[CHILD_TERMINATION]!.promise;
   }
   const closed = streamsClosed ? Promise.resolve() : new Promise<void>((resolve) => child.once("close", () => resolve()));
-  const afterExit = () => runId ? Promise.race([closed, containRunProcesses(runId)]) : Promise.resolve();
-  // A departed leader's PID can have been reused. Contain the Run's
-  // attributable descendants without signalling that process group.
-  if (!running) return afterExit();
+  const afterExit = () => closed;
+  if (!running) {
+    // The provider leader has settled. Close our inherited pipe ends so a tool
+    // it detached cannot hold the logical Run open after normal settlement.
+    for (const stream of child.stdio) stream?.destroy();
+    return Promise.resolve();
+  }
   let startTicks = identity[CHILD_START_TICKS] ?? readProcessStartTicks(pid);
   const signal = (sig: NodeJS.Signals) => {
     if (child.exitCode !== null || child.signalCode !== null) return false;
@@ -281,7 +280,7 @@ export function abortCliProcess(chatId: number | string): boolean {
   return true;
 }
 
-/** Resolves only once the aborted Run is contained; see containRunProcesses. */
+/** Resolves when the supervised provider process has exited. */
 export async function abortCliProcessAndWait(chatId: number | string, graceMs?: number): Promise<boolean> {
   const active = activeExecutions.get(chatId);
   if (!active) return false;
@@ -303,8 +302,6 @@ export async function abortCliProcessAndWait(chatId: number | string, graceMs?: 
   if (closedPromises.length > 0) {
     await Promise.all(closedPromises);
   }
-  // The tracked child is not the whole Run: a tool may have left its process group.
-  if (active.runId) await containRunProcesses(active.runId);
   return true;
 }
 
@@ -378,7 +375,6 @@ export async function shutdownCliProcessesAndWait(): Promise<number> {
       // An admitted lifecycle may launch after shutdown begins. Its abort flag
       // remains set until it finishes, and the final scan covers that attempt.
       await lifecycleDone;
-      if (lifecycleDone && active.runId) await containRunProcesses(active.runId);
     }));
     for (const [chatId, active] of entries) {
       if (activeExecutions.get(chatId) === active && !active.child && !active.lifecycleToken) activeExecutions.delete(chatId);
@@ -386,7 +382,7 @@ export async function shutdownCliProcessesAndWait(): Promise<number> {
     return children.size;
   } finally {
     // Service entrypoints assert process-lifetime closure before stopping their
-    // ingress and runners. Standalone containment calls own only this scope.
+    // ingress and runners. Standalone shutdown calls own only this scope.
     if (ownedRequest) serviceShutdownRequested = false;
   }
 }
@@ -471,8 +467,6 @@ export async function runSupervisedProcess(
     if (evtCtx) emit(evtType.textDelta({ ...evtCtx, text: safeChunk, source: "stdout" }));
   };
 
-  // A further attempt of a Run never starts beside what the last one left running.
-  if (options.eventContext?.runId && !firstLifecycleAttempt(options)) await containRunProcesses(options.eventContext.runId);
   return new Promise((resolve, reject) => {
     if (options.chatId != null && activeExecutions.get(options.chatId)?.abortRequested) {
       reject(new Error(`Execution already aborted for chatId=${String(options.chatId)}`));
@@ -561,7 +555,10 @@ export async function runSupervisedProcess(
       resetIdleTimer();
     });
 
-    child.on("close", (code, signal) => {
+    let closeHandled = false;
+    const handleExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (closeHandled) return;
+      closeHandled = true;
       if (timer) clearTimeout(timer);
       if (processWatchTimer) clearInterval(processWatchTimer);
       if (idleTimer) clearTimeout(idleTimer);
@@ -571,7 +568,7 @@ export async function runSupervisedProcess(
       if (safeStderrTail) {
         console.error(`[stderr]${options.chatId != null ? ` chatId=${String(options.chatId)}` : ""} pid=${pid ?? "?"} ${safeStderrTail.trimEnd()}`);
       }
-      console.log(`[close]${options.chatId != null ? ` chatId=${String(options.chatId)}` : ""} pid=${pid ?? "?"} code=${code} signal=${signal ?? "none"}`);
+      console.log(`[settle]${options.chatId != null ? ` chatId=${String(options.chatId)}` : ""} pid=${pid ?? "?"} code=${code} signal=${signal ?? "none"}`);
 
       if (settled) return;
       if (pendingError) {
@@ -626,6 +623,18 @@ export async function runSupervisedProcess(
         if (evtCtx) emit(evtType.runCompleted({ ...evtCtx, text: safeStdout, sessionId: null }));
         doResolve({ stdout: safeStdout });
       }
+    };
+
+    child.once("close", handleExit);
+    child.once("exit", (code, signal) => {
+      // The provider leader owns completion. A detached tool may inherit its
+      // pipes, so allow already-written output to drain through this turn and
+      // then close our ends instead of waiting for that tool to exit.
+      setImmediate(() => {
+        if (closeHandled) return;
+        for (const stream of child.stdio) stream?.destroy();
+        handleExit(code, signal);
+      });
     });
 
     child.on("error", (error) => {
@@ -682,8 +691,6 @@ export async function runSupervisedStdioSession<T>(
   const redact = (text: string): string => redactProviderApiKeySecrets(text, redactionEnv);
   const stderrRedactor = createStreamingSecretRedactor(getProviderApiKeySecretValues(redactionEnv));
   const stdioAbort = new AbortController();
-  // A further attempt of a Run never starts beside what the last one left running.
-  if (options.eventContext?.runId && !firstLifecycleAttempt(options)) await containRunProcesses(options.eventContext.runId);
   if (options.chatId != null && activeExecutions.get(options.chatId)?.abortRequested) {
     throw new Error(`Execution already aborted for chatId=${String(options.chatId)}`);
   }

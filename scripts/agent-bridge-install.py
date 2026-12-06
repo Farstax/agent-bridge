@@ -411,8 +411,6 @@ def node_version_admitted(version: str) -> bool:
 
 
 def validate_host(runtime_user: str, node_bin: Path) -> pwd.struct_passwd:
-    if not Path("/usr/bin/prlimit").is_file() or not os.access("/usr/bin/prlimit", os.X_OK):
-        fail("Run process attribution requires /usr/bin/prlimit (util-linux)")
     if not USERNAME.fullmatch(runtime_user) or runtime_user == "root":
         fail("runtime user must be an existing non-root account")
     try:

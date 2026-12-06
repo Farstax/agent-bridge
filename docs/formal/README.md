@@ -23,11 +23,11 @@ For changes to critical durable or concurrent lifecycle behaviour—Run/Stop, cl
 
 ## #1169 model revisions
 
-`ProcessProof` models mutable ownership representations, unavailable environment observations, an established process instance and unrelated churn. TLC 2.19 passed `KnownOwnerFenced`, `EventuallyReleased` and `UnknownDoesNotBlock` (345 generated, 140 distinct, depth 9) under fair observation, release and eventual exit. An unobserved process without a visible marker may be released while alive, as accepted by the owner. The model permits loss of both observable markers without inferring intent; it does not prove `/proc` observation, signalling, a legitimate handoff or implementation correspondence.
+ProcessProof was removed because its inherited-limit attribution and process-absence release abstraction no longer represents a current normal-execution boundary. Exact process identity remains for supervised-provider cancellation and owner-incarnation recovery; executable process tests cover those OS interactions. Normal completion, lane release, capacity release and provider fallback do not require descendant absence. Detached tools may survive a completed Run.
 
 `ResidentDiscovery` checks independent discovery with A held in containment, a two-slot host, B queued and C arriving later. TLC 2.19 explored 22 generated and 16 distinct states at depth 7, with `TypeOK`, `Safety` and `Progress` passing. A temporary guard that prevented discovery while A was active violated `Progress`. Weak fairness assumes discovery and eligible admissions eventually run, and B and C finish. The model abstracts process attribution, SQLite and shutdown; the resident-worker process test covers those concrete boundaries separately.
 
-Checked with TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), Temurin 21.0.13.1. Each configuration completed with exit code 0 and no violation:
+Historical verification at the pre-simplification PR head used TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`), Temurin 21.0.13.1. Those configurations completed with exit code 0 and no violation; QueueStop has since changed, so its old counts are not current qualification. This environment has no Java runtime for rerunning TLC:
 
 | Model | Generated | Distinct | Depth | Properties |
 | --- | ---: | ---: | ---: | --- |
@@ -36,7 +36,7 @@ Checked with TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543b
 | `CapacityWait` | 66 | 44 | 6 | configured invariants |
 | `RunTerminal` | 5 | 5 | 3 | configured invariants |
 
-`QueueStop` now separates lease expiry, owner death and provider survival, adds steering and checks recovery progress. Guard mutations give the expected counterexamples, then the specification was restored:
+The historical `QueueStop` revision separated lease expiry, owner death and provider state, added steering and checked recovery progress. Its prior counts do not qualify the current owner-directed model edits. A current TLC rerun is pending because this environment has no Java runtime.
 
 | Mutation | TLC result |
 | --- | --- |
@@ -46,7 +46,7 @@ Checked with TLC 2.19 (release v1.7.4, JAR SHA-256 `936a262061c914694dfd669a543b
 | Recovery drops the row's Run link | `AtMostOneEffect` violated |
 | Recovery frees the lane without settling its Run | `RunningRunHasLane` violated |
 
-Progress assumes that a live owner stalls past its lease finitely often, an orphaned provider process exits and one supervised owner exists. Without the first assumption two live owners that stall before every admission can exchange an empty lane for ever; no Run starts in that behaviour. Historical counts below apply only to their stated revisions.
+Historical progress assumed that a live owner stalls past its lease finitely often, an orphaned provider exits and one supervised owner exists. Detached tools are outside the current model and may survive settlement. Without the first assumption two live owners that stall before every admission can exchange an empty lane forever; no Run starts in that behaviour. The counts below apply only to their stated revisions.
 
 ## Historical investigation and model notes
 
@@ -64,7 +64,7 @@ This inventory is a starting point, not a claim of exhaustive repository coverag
 | Reconciliation audit | `src/db/reconciliationAuditMigration.ts`, `src/db.ts` | started, completed; exact identity and containment evidence | Model transaction abort, failure and audit cardinality; distinguish proof from assertions. |
 | Capacity continuation | `src/runContinuation.ts`, `test/acpOutwardCapacityRecovery.test.ts` | ordinary states plus retained receipt, claimed retry, successor correlation and capacity expiry | Separate model: do not treat missing receipt as completion or replay ambiguous submission. |
 | Rollout admission | `src/idleUpgradeAdmission.ts`, `test/idleUpgradeAdmission.test.ts` | idle, deferred busy, unknown, admitted/fenced; multi-role partial failure, release and recovery | Model role fences, exact token, all writers, offline operation, crash and rollback. |
-| Process/lane ownership | `src/runOwnedProcesses.ts`, `src/executionLaneCoordinator.ts` | live, absent, ambiguous and live/stale locks | Model PID identity and descendant containment; ambiguous is not absent. |
+| Process/lane ownership | `src/runOwnedProcesses.ts`, `src/executionLaneCoordinator.ts` | live, absent, ambiguous and live/stale locks | Executable tests cover exact supervised-child cancellation and owner identity; detached descendants do not gate normal settlement. |
 | Run outcome and outward projection | `src/runOutcome.ts`, `src/acpServer/execution.ts` | complete, continue, blocked; running, waiting, attention, failed, cancelled, expired, idle | Trace projection versus durable state and end-turn. |
 | Autonomous goals | `src/autonomousGoalRuntime.ts`, `src/autonomousExecutiveLoop.ts` | active, complete, blocked, cancelled, budget exhausted; cycle progress/complete/blocked | Inventory transition guards and tests. |
 | ACP provider subagents | `src/acp/subagentActivity.ts` | spawned, completed, failed, interrupted | Identify whether this is a projection or an authority; map tests. |
@@ -301,12 +301,14 @@ cross-surface test injects that write failure. Removing the fence guard from `Cl
 the QueueStop counts above. Blocked acknowledgements, notices, kernel processes
 and capacity-release writes are outside the model.
 
-## Review 6178697940 correction evidence
+## Historical review 6178697940 evidence (superseded)
 
-QueueStop no longer ends the provider with the Run. `Finish` writes the terminal
-row only; `EndProcesses` is the model’s separate abstraction of resolved process ownership; it does not prove absence of unobservable processes.
-`Claim`, `Unlock`, `Contain` and `Recover` all require it. The new invariant
-`LaneCoversProcesses` states that a lane is never free beside a live process.
+The earlier QueueStop revision modeled a separate process-containment phase
+after Run settlement. That assumption was removed with the owner-approved
+detached-tool limitation. The counts below describe that older model only and
+are not current verification. The current model leaves descendant survival
+outside its boundary; explicit cancellation still tests supervised process
+groups and positively identified descendants.
 
 TLC 2.19: QueueStop 43,086 generated / 15,425 distinct states, depth 17;
 QueueStopLegacy 5,902 / 2,182, depth 16. Nine invariants and three progress
@@ -314,11 +316,11 @@ properties passed on both. Guard mutations on separate copies: without the proof
 in `Claim`, `NoSecondProvider` is violated; without it in `Recover` or `Unlock`,
 `LaneCoversProcesses` is violated. These counts supersede the earlier ones.
 
-The model assumes that a process eventually ends and that an owner can observe it.
-Host slots, signals, the process table and processes that drop their identity or
-run as another user are outside it. How a process is attributed to its Run is
-also outside it: `test/cliSupervisorMatrix.test.ts` proves that with a process
-that hides its environment, beside unrelated hidden processes. Review 6179398050
-changed only that attribution, so the transitions and counts are unchanged. `test/crossSurfaceLifecycle.test.ts` uses a
-real detached tool, withheld signals and an unreadable process table;
-`test/laneRecovery.test.ts` covers an expired lane under a terminal Run row.
+The historical model assumed that a process eventually ends and that an owner
+can observe it. Those assumptions no longer apply to detached tools. The current
+QueueStop model describes durable lane ownership and the supervised provider
+lifecycle, not descendant absence. Host slots, process-table observation,
+detached-tool survival and PID reuse between a final identity check and signal
+remain outside its boundary. `test/cliSupervisorMatrix.test.ts` covers normal
+provider completion with a detached tool; `test/laneRecovery.test.ts` covers
+exact-owner recovery; cancellation fixtures cover supervised process groups.

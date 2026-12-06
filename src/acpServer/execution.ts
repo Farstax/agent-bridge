@@ -666,8 +666,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
     const run = await stopping;
     // Terminal Run persistence may precede release of its execution lane.
-    // Wait for containment before attempting to acquire that lane to retire
-    // a detached capacity wait and its retained attachments.
+    // Wait for the exact admission fence before retiring a capacity wait and
+    // its retained attachments.
     const laneSettled = run === "confirmed" && await this.waitForLaneSettlement(session);
     const waitPending = await this.cancelCapacityWait(session, laneSettled);
     if (laneSettled) {
@@ -820,7 +820,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
     if (db.getSetting(stopFenceKey(conversationId))) {
       // Stop cancelled earlier work, not fresh opted-in user instructions.
-      // Keep their admission durable; Run creation stays fenced until containment.
+      // Keep their admission durable; Run creation stays fenced until cancellation settles.
       if (optedIn && !input.ordinaryResume) return this.queueBehindActive(input);
       throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Stop is still pending", { sessionId: input.session.sessionId });
     }
@@ -998,6 +998,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let activeProvider: RouteableBotKind = provider;
     let laneReleased = false;
     let capacityOpportunity: CapacityRetryOpportunity | undefined;
+    let capacityRequiresInspection = false;
     let encounteredAuthRequired = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
@@ -1311,9 +1312,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             _meta: { "agent-bridge/interim-commentary": { id: messageKey ?? "1", text } },
           } as OutwardUpdate);
         } : undefined,
-        onProviderCapacity: (opportunity) => {
+        onProviderCapacity: (opportunity, recovery) => {
           capacityOpportunity = combineCapacityRetryOpportunities(capacityOpportunity, opportunity);
+          capacityRequiresInspection ||= recovery?.requiresInspection === true;
         },
+        deferCapacity: (queued || input.deferCapacity) && this.supportsDeferredCapacity,
         onProviderRecoveryDecision: (reason, exhausted, transition) => {
           if (reason !== null) resetAttemptPresentation();
           // A Bridge-authored, metadata-only transition; never provider text or transcript.
@@ -1386,7 +1389,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       if (active) {
         disarmCancellation();
-        await db.containLaneRun(lane, runId);
+        await db.settleLaneRun(lane, runId);
         active.settled = true;
         while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
         if (this.active.get(input.session.conversationId) === active) this.active.delete(input.session.conversationId);
@@ -1438,7 +1441,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           continuationId,
           outward: {
             sessionId: input.session.sessionId,
-            prompt: input.prompt,
+            prompt: capacityRequiresInspection ? prependProviderFallbackContinuation(input.prompt) : input.prompt,
             attachmentCount: input.attachments?.length ?? 0,
             ...(ordinaryWorkstreamId ? { ordinaryContinuations: true as const } : {}),
             ...(queued?.key ? { receiptKey: queued.key } : input.requestId ? { receiptKey: requestKey(input.session, input.requestId) } : {}),
@@ -1532,9 +1535,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       );
       disarmCancellation();
       if (active && !laneReleased) {
-        // The lane is not free for a replacement until every process of this
-        // Run is gone, the abort has ended and its fence is cleared.
-        await db.containLaneRun(lane, runId);
+        // The lane is not free for a replacement until the supervised provider
+        // and any cancellation have settled and its exact fence is cleared.
+        await db.settleLaneRun(lane, runId);
         active.settled = true;
         while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
       }
@@ -1894,7 +1897,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       },
     });
     // A protocol-violating detached turn is contained with its provider process.
-    if (detachedTurn) void this.cancelRun(session).catch(() => console.warn("[acp:outward] detached steering containment failed"));
+    if (detachedTurn) void this.cancelRun(session).catch(() => console.warn("[acp:outward] detached steering cancellation failed"));
     return steered;
   }
 
@@ -1947,8 +1950,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     // A crashed direct owner may leave its reservation and an expired lock
-    // behind. Attempt the existing proof-based containment recovery once;
-    // only a definitively absent owner can release the lane for safe replay.
+    // behind. Attempt the existing exact-owner recovery once; only an absent
+    // owner with a settled Run can release the lane for safe replay.
     db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
     const accepted = input.requestId ? this.replayRequest(input.session, input.requestId) : null;
     if (accepted) return accepted;
@@ -2054,13 +2057,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
 
   /**
    * Stop a Run owned by another ACP process: record a durable request for that
-   * exact Run, which its owner observes and contains. Locks are never released
-   * here; a dead owner is handled by the existing proven-containment recovery.
+   * exact Run, which its owner observes and cancels. Locks are never released
+   * here; a dead owner is handled by exact-incarnation lane recovery.
    */
   private async requestRemoteStop(session: OutwardAcpSessionRecord): Promise<OutwardStopResult> {
     const { db } = this.options;
     const running = db.listRunningRuns(OUTWARD_ACP_SURFACE).filter((run) => run.chat_id === session.conversationId);
-    // A terminal Run row is not containment: its owner keeps the lane until the processes are gone.
+    // A terminal Run row is not enough: its owner must clear the exact lane admission.
     const contained = () => running.every((run) => db.getRun(run.run_id)?.status !== "running")
       && !db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, session.conversationId);
     if (contained()) return "confirmed";
@@ -2075,7 +2078,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
     // An unresponsive or vanished owner leaves the Run durably `running`. That
     // is unknown, not stopped: locks are not released and nothing is replayed;
-    // only the owner or proven-containment recovery may end the Run.
+    // only the owner or exact-owner recovery may end the Run.
     return "pending";
   }
 }

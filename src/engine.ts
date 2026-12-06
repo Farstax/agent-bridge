@@ -222,7 +222,9 @@ export interface SurfaceNeutralTurnInput {
    * before hooks, file publication or final delivery. */
   onProviderExecutionSettled?: () => void;
   /** Per-Run provider recovery evidence for durable capacity decisions. */
-  onProviderCapacity?: (opportunity: CapacityRetryOpportunity) => void;
+  onProviderCapacity?: (opportunity: CapacityRetryOpportunity, options?: { requiresInspection: boolean }) => void;
+  /** Whether this owner can persist and later resume a capacity wait. */
+  deferCapacity?: boolean;
   onProviderRecoveryDecision?: (reason: ProviderFallbackReason | null, exhausted: boolean, transition?: { fromProvider: RouteableBotKind; toProvider: RouteableBotKind }) => void | Promise<void>;
   /** Presentation must retire an abandoned preview before the next attempt. */
   beforeProviderRecovery?: () => Promise<void>;
@@ -507,7 +509,7 @@ export class BridgeEngine {
       const stopping = this._cancelLane(turn.chatKey, "stop");
       void stopping.promise.catch((error) => console.error(`[${this.kind}] stop cleanup failed`, error));
       const say = (text: string) => this.sendText(turn.delivery.chatId, { text, message_thread_id: turn.threadId });
-      // Containment is already running. Claim it only once the Run's processes are gone.
+      // Cancellation is already running. Confirm only after its exact Run and lane settle.
       const contained = stopping.contained.then(() => this._foreignLaneReleased(turn.chatKey));
       let timer: NodeJS.Timeout | undefined;
       const confirmed = await Promise.race([
@@ -784,7 +786,7 @@ export class BridgeEngine {
     });
     const sideExecutionId = randomUUID();
     // No await may separate this check from lifecycle registration: shutdown
-    // either rejects this side Run or snapshots it for containment and join.
+    // either rejects this side Run or snapshots it for cancellation and join.
     if (isShutdownRequested()) throw new BtwAdmissionClosedError();
     const lifecycleToken = beginExecutionLifecycle(sideExecutionId, null);
     try {
@@ -797,7 +799,7 @@ export class BridgeEngine {
             chatId: sideExecutionId,
             stdin: invocation.stdin,
             bypassWorkspaceLock: true,
-            // Marks the side execution's processes, so that its slot can prove containment.
+            // Marks the side execution's direct owner for cancellation and exact slot release.
             eventContext: { runId: sideExecutionId, bot: executionKind, chatId: sideExecutionId, chatKey },
           },
           {
@@ -963,6 +965,7 @@ export class BridgeEngine {
     const continuationKeys = ordinaryKeys;
     let outcome: ExecutionOutcome | null = null;
     let capacityOpportunity: CapacityRetryOpportunity | undefined;
+    let capacityRequiresInspection = false;
     let recoveryChainExhausted = false;
     let encounteredAuthRequired = false;
     let exhaustedReason: ProviderFallbackReason | null = null;
@@ -1051,8 +1054,9 @@ export class BridgeEngine {
             throw error;
           }
         },
-        onProviderCapacity: (opportunity) => {
+        onProviderCapacity: (opportunity, recovery) => {
           capacityOpportunity = combineCapacityRetryOpportunities(capacityOpportunity, opportunity);
+          capacityRequiresInspection ||= recovery?.requiresInspection === true;
         },
         onProviderRecoveryDecision: async (reason, exhausted, transition) => {
           if (reason === "auth_required") encounteredAuthRequired = true;
@@ -1139,7 +1143,8 @@ export class BridgeEngine {
           newWait: routing?.deferCapacity ? () => {
             const ids = inputIds();
             if (!ids.length) ids.push(this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
-              prompt, chatId, threadId, chatType, userId, attachments,
+              prompt: capacityRequiresInspection ? prependProviderFallbackContinuation(prompt) : prompt,
+              chatId, threadId, chatType, userId, attachments,
               scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
             }));
             return {
@@ -1191,9 +1196,9 @@ export class BridgeEngine {
             cancellation ? "Run cancelled by user" : outcome === "fenced" ? "Run lost execution ownership" : "Run failed",
             Date.now(), ordinaryClaimToken);
         }
-        // The admitted acquisition stays fenced through containment even
-        // after terminal settlement or lease expiry.
-        if (admissionCommitted) await this.db.containLaneRun(laneHandle, runId);
+        // Keep the exact admitted acquisition linked until terminal settlement
+        // is durable; a failed clearance write must not expose the lane.
+        if (admissionCommitted) await this.db.settleLaneRun(laneHandle, runId);
         if (lockHeartbeat) clearInterval(lockHeartbeat);
         if (!capacityPendingHeld && drainOnCompletion && !this.laneCoordinator.isResetting(executionLane) && !isShutdownRequested()) {
           await this._drainQueueAndUnlock(laneHandle, undefined, 0, true);
@@ -1335,6 +1340,7 @@ export class BridgeEngine {
             beforeProviderRecovery: abandonAttempt,
             mayContinueRecovery: () => !this._isCancelling(this._executionLane(input.chatKey)) && this.db.ownsLock(input.laneHandle),
             onProviderCapacity: input.onProviderCapacity,
+            deferCapacity: Boolean(input.routing?.deferCapacity),
             onProviderRecoveryDecision: input.onProviderRecoveryDecision,
           });
           return result;
@@ -1492,7 +1498,7 @@ export class BridgeEngine {
         // not own may be running. Contain the process; queued input is kept.
         console.error(`[${this.kind}] ACP steering returned "startedNewTurn" despite the promptRequired opt-in on lane ${executionLane}; containing its provider process.`);
         void this._cancelLane(chatKey, "interrupt").promise
-          .catch((error) => console.error(`[${this.kind}] detached steering containment failed`, error));
+          .catch((error) => console.error(`[${this.kind}] detached steering cancellation failed`, error));
       }
       if (verdict === "not_injected") resumeAmendedTask = persistFallback();
       else if (verdict === "injected" && hasQueuedAttachments()) resumeAmendedTask = persistFallback();
@@ -1721,10 +1727,8 @@ export class BridgeEngine {
               message_thread_id: row.threadId ?? undefined,
             }).catch(() => undefined);
           }
-          if (!admitted.waiting && !activeContinuationId) continue;
+          if (!activeContinuationId) continue;
           if (this.db.ownsLock(handle)) this.db.unlock(handle);
-          // The old Run still has a live process: recheck on the durable cadence.
-          if (admitted.waiting && !activeContinuationId) this._scheduleDurableQueueRecovery(chatKey);
           return;
         }
       } catch (error) {
@@ -2142,7 +2146,11 @@ export class BridgeEngine {
       prompt,
       sessionId,
       chatId,
-      { ...body, reconciliation: body.reconciliation ?? { used: false } },
+      {
+        ...body,
+        reconciliation: body.reconciliation ?? { used: false },
+        outcomeReconciliation: body.outcomeReconciliation ?? { used: false },
+      },
       onProgress,
       attachments,
       eventContext,
@@ -2465,14 +2473,19 @@ export class BridgeEngine {
       // entire execute/deliver path would lose files and the original answer.
       const eligibleOutcome = runId !== null && !isVerificationOnly && this.kind !== "autonomous"
         && authorisedOutcome && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath);
+      const outcomeReconciliation = body.outcomeReconciliation as { used: boolean };
+      const outcomeUnconfirmed = () => {
+        const note = "Objective completion is unconfirmed: the provider finished, but Agent Bridge could not verify or record the outcome. Inspect the answer and prior work before treating the objective as complete or retrying it.";
+        stagedResult = { ...stagedResult, text: `${stagedResult.text}\n\n${note}`.trim() };
+      };
       // A structural ACP refusal is an actual provider safety boundary, not
       // a forgotten helper invocation. Never prompt a refusing provider a
       // second time simply to obtain a shell-command disposition.
       if (eligibleOutcome && stagedResult.stopReason !== "refusal" && !readRunOutcome(this.db, runId!)) {
-        if (reconciliation.used || missingOutcomeRetries() === 0 || !stagedResult.sessionId) {
-          throw new MissingRunOutcomeError("The provider finished without reporting an objective outcome.");
-        }
-        reconciliation.used = true;
+        if (outcomeReconciliation.used || missingOutcomeRetries() === 0 || !stagedResult.sessionId) {
+          outcomeUnconfirmed();
+        } else {
+        outcomeReconciliation.used = true;
         const reconcilePrompt = [
           "[Agent Bridge missing outcome reconciliation]",
           "The previous provider turn ended without a required objective disposition.",
@@ -2506,7 +2519,7 @@ export class BridgeEngine {
         // A failure during reconciliation must not replay the original
         // prompt through outer transport fallback: its side effects may
         // already have happened in the successfully settled first turn.
-        let reconciled: Awaited<ReturnType<typeof this._runNativeOrAcp>>;
+        let reconciled: Awaited<ReturnType<typeof this._runNativeOrAcp>> | null = null;
         try {
           reconciled = await this._withExecutionCapacity(
             runId!, laneHandle.acquisitionId,
@@ -2549,14 +2562,11 @@ export class BridgeEngine {
           if (this._isCancelling(executionLane)) throw error;
           const recovered = recordedOutcomeWithoutAnswer(error);
           if (recovered) reconciled = { stdout: "", parsed: recovered };
-          else throw new RunOutcomeReconciliationError(
-            "Provider error during outcome reconciliation; original work may have executed and intent remains unresolved.",
-            { cause: error },
-          );
+          else outcomeUnconfirmed();
         }
         this._renewLaneOrThrow(laneHandle);
-        const reconciledResult: CliResult = reconciled.parsed
-          ?? parseCliResult({ bot: executionKind, stdout: reconciled.stdout });
+        if (reconciled) {
+        const reconciledResult: CliResult = reconciled.parsed ?? parseCliResult({ bot: executionKind, stdout: reconciled.stdout });
         if (reconciledResult.stopReason === "cancelled") {
           // Do not turn a provider cancellation into a missing-outcome failure.
           stagedResult = { ...reconciledResult, nativeSessionMode: "resume" };
@@ -2574,26 +2584,21 @@ export class BridgeEngine {
           return stagedResult;
         }
         const reported = readRunOutcome(this.db, runId!);
-        if (!reported && reconciledResult.stopReason === "refusal") {
-          // A structural refusal is not an unavailable provider. Do not route around it.
-          throw new MissingRunOutcomeError("The provider refused outcome reconciliation; original intent remains unresolved.");
+        if (!reported) outcomeUnconfirmed();
+        else {
+          // Keep artifacts from the first invocation, but use the reconciled
+          // final answer: the first one may have claimed failure/completion
+          // inconsistent with the now-explicit disposition.
+          stagedResult = {
+            ...stagedResult,
+            text: scrubOutputDir(reconciledResult.text, outDir),
+            sessionId: reconciledResult.sessionId ?? stagedResult.sessionId,
+            stopReason: reconciledResult.stopReason ?? stagedResult.stopReason,
+            telemetry: combineSequentialTurnTelemetry(stagedResult.telemetry, reconciledResult.telemetry),
+          };
         }
-        if (!reported) {
-          // The reconciliation budget is exhausted; do not route another provider.
-          throw attachProviderFailureEvidence(new MissingRunOutcomeError(
-            "The provider did not report an objective outcome after the single reconciliation attempt.",
-          ), { promptSubmitted: true });
         }
-        // Keep artifacts from the first invocation, but use the reconciled
-        // final answer: the first one may have claimed failure/completion
-        // inconsistent with the now-explicit disposition.
-        stagedResult = {
-          ...stagedResult,
-          text: scrubOutputDir(reconciledResult.text, outDir),
-          sessionId: reconciledResult.sessionId ?? stagedResult.sessionId,
-          stopReason: reconciledResult.stopReason ?? stagedResult.stopReason,
-          telemetry: combineSequentialTurnTelemetry(stagedResult.telemetry, reconciledResult.telemetry),
-        };
+      }
       }
       // The helper commits "continue" and its wake atomically; confirm that the
       // matching actionable record still exists before settling the provider Run.
@@ -2602,9 +2607,7 @@ export class BridgeEngine {
         const disposition = readRunOutcome(this.db, runId!);
         if (disposition?.status === "continue") {
           if (!hasAuthoritativeRunOutcome(this.db, runId!, ordinaryWorkstreamId)) {
-            throw new RunOutcomeReconciliationError(
-              "The continue outcome has no matching durable, actionable scheduled continuation; original intent remains unresolved.",
-            );
+            outcomeUnconfirmed();
           }
         }
       }

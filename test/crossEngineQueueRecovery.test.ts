@@ -146,11 +146,15 @@ describe("cross-engine queue recovery", () => {
     }
   }, 25_000);
 
-  it("waits for the linked Run to settle and resumes later queued work without replay", async () => {
-    const db = openDb(":memory:", { lockLeaseMs: 300 });
+  it("recovers a dead lane owner without waiting for its detached provider descendant", async () => {
+    const db = openDb(":memory:", {
+      lockLeaseMs: 300,
+      ownerProcess: "00000000-0000-4000-8000-000000000000/1/1",
+    });
     const run = vi.fn().mockResolvedValue(claudeResult("new work", "new-session"));
     const engine = makeEngine("codex", db, makeMockClient(), run);
-    // The dead owner's provider still runs: only its exit contains the Run.
+    // Model an exited lane owner with an observable provider descendant. The
+    // accepted limitation is that the descendant does not retain the lane.
     const provider = spawn("sleep", ["30"], { env: { AGENT_BRIDGE_RUN_ID: "interrupted" }, stdio: "ignore" });
     try {
       const chatKey = "100";
@@ -165,14 +169,16 @@ describe("cross-engine queue recovery", () => {
       });
       db.enqueueMsg(SURFACE, chatKey, { prompt: "new objective", chatId: 100, chatType: "private" });
       await engine.recoverPendingQueue(chatKey);
-      expect(run).not.toHaveBeenCalled();
-      expect(db.pendingMsgCount(SURFACE, chatKey)).toBe(2);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(db.pendingMsgCount(SURFACE, chatKey)).toBe(0);
+      expect(db.getRun("interrupted")).toMatchObject({ status: "failed" });
+      expect(provider.exitCode).toBeNull();
+      expect(provider.signalCode).toBeNull();
       provider.kill("SIGKILL");
-      await vi.waitFor(() => expect(db.pendingMsgCount(SURFACE, chatKey)).toBe(0));
+      await vi.waitFor(() => expect(provider.exitCode ?? provider.signalCode).not.toBeNull());
       expect(run).toHaveBeenCalledTimes(1);
       expect(run.mock.calls[0][1][1]).toContain("new objective");
       expect(run.mock.calls[0][1][1]).not.toContain("interrupted objective");
-      expect(db.getRun("interrupted")).toMatchObject({ status: "failed" });
     } finally {
       provider.kill("SIGKILL");
       db.close();

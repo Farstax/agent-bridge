@@ -1,7 +1,6 @@
 import { resolve } from "node:path";
 import { openProductionDb, type BridgeDb, type OpenDbOptions } from "./db.js";
 import type { ExecutionCapacityConfig } from "./config.js";
-import { containRunProcesses } from "./runOwnedProcesses.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 
 /**
@@ -16,9 +15,8 @@ export class ProviderExecutionCapacityError extends Error {
 }
 
 /** `release` is idempotent and never throws, so it cannot change the Run's
- * settlement. The claim is deleted only after every process of the execution is
- * proven gone, and a failed write is repeated on the claim's own timer until the
- * exact claim is absent; callers have nothing to wait for or retry. */
+ * settlement. It releases the exact claim when the supervised provider settles;
+ * detached tools do not retain provider capacity. Failed writes are retried. */
 export interface RunExecutionCapacity { readonly claim?: ExecutionCapacityClaim; readonly release: () => void }
 
 type ExecutionCapacityOptions = { maxConcurrentExecutions?: number; executionCapacityDb?: BridgeDb };
@@ -31,12 +29,12 @@ export function acquireRunExecutionCapacity(
 ): RunExecutionCapacity {
   const limit = options.maxConcurrentExecutions ?? 0;
   // No slot to free, but what the turn left running ends with it all the same.
-  if (limit === 0) return { release: () => { void containRunProcesses(executionId); } };
+  if (limit === 0) return { release: () => undefined };
   const coordinator = options.executionCapacityDb;
   if (!coordinator || limit <= 0) throw new Error("execution capacity coordinator is required");
   const claim = coordinator.acquireExecutionCapacity(limit, executionId, acquisitionId);
   if (!claim) throw new ProviderExecutionCapacityError();
-  let state: "held" | "containing" | "releasing" | "released" = "held";
+  let state: "held" | "releasing" | "released" = "held";
   const remove = (): void => {
     state = "releasing";
     try {
@@ -45,18 +43,15 @@ export function acquireRunExecutionCapacity(
       state = "released";
       clearInterval(timer);
     } catch (error) {
-      // A closed coordinator cannot be written again; its process exit proves containment.
+      // A closed coordinator cannot retry here; expiry recovery can release the
+      // claim after its exact owner process exits.
       if (!coordinator.raw.open) clearInterval(timer);
       console.error(`[execution-capacity] release failed execution=${executionId}`, error);
     }
   };
   const release = (): void => {
-    if (state === "containing" || state === "released") return;
-    // Keep the same observation evidence through containment and claim release.
-    if (state === "held") {
-      state = "containing";
-      void containRunProcesses(executionId, remove);
-    } else remove();
+    if (state === "released") return;
+    remove();
   };
   const timer = setInterval(() => {
     if (state === "releasing") { remove(); return; }
