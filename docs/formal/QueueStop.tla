@@ -6,8 +6,9 @@ EXTENDS Naturals, FiniteSets, TLC
 \* Atomic actions abstract SQLite transactions. An owner is one process
 \* incarnation: it never returns from the dead. A lapsed lease says nothing
 \* about whether its owner or the owner's provider process is alive.
-\* Capacity deferral is a separate successor epoch. Augment fallback leaves
-\* the original Run untouched; NotInjected queues only the new instruction.
+\* Capacity deferral is a separate successor epoch. This model abstracts
+\* provider steering outcomes; it does not model authorized augment
+\* stop-and-resume, prompt composition or attachment preservation.
 CONSTANTS Owners, None, Items, LegacyItems
 VARIABLES
   alive,       \* owner process incarnations that still exist

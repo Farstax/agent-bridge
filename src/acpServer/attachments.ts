@@ -213,6 +213,7 @@ export async function retainOutwardAcpAttachmentsForWait(
   stagedPaths: readonly string[],
   continuationId: string,
   queuedSourceId?: string,
+  stagedPrefixCount?: number,
 ): Promise<void> {
   if (stagedPaths.length > MAX_FILES) throw new Error("attachment file limit exceeded");
   const workspace = await realpath(cwd);
@@ -222,7 +223,10 @@ export async function retainOutwardAcpAttachmentsForWait(
   // retained path or a second unverified read after checking its digest.
   if (queuedSourceId && !queuedSourceId.startsWith("acp-queue-")) throw new Error("invalid queued attachment source");
   const source = queuedSourceId ? await readRetainedAttachmentSnapshot(workspace, queuedSourceId) : undefined;
-  if (source && (source.length !== stagedPaths.length || source.some((entry, index) => entry.path !== stagedPaths[index]))) {
+  const prefixCount = stagedPrefixCount ?? (source ? stagedPaths.length : 0);
+  if (!Number.isSafeInteger(prefixCount) || prefixCount < 0 || prefixCount > stagedPaths.length
+      || (source && (source.length !== stagedPaths.length - prefixCount
+        || source.some((entry, index) => entry.path !== stagedPaths[prefixCount + index])))) {
     throw new Error("queued attachment source changed");
   }
   // Construct a complete, private snapshot before publishing the deterministic
@@ -232,22 +236,28 @@ export async function retainOutwardAcpAttachmentsForWait(
   try {
     const entries: RetainedEntry[] = [];
     let total = 0;
-    for (const [index, path] of stagedPaths.entries()) {
-      if (!source) {
+    const names = new Set<string>();
+      for (const [index, path] of stagedPaths.entries()) {
+      if (index < prefixCount || !source) {
         const parent = await realpath(join(path, ".."));
         if (relative(workspace, parent).startsWith(`..${sep}`) || parent === workspace ||
             !basename(parent).startsWith(STAGING_PREFIX) || !(await verifiedOwnedDir(parent, OWNER_MARKER_CONTENT))) {
           throw new Error("attachment source is not owned staging");
         }
       }
-      const name = basename(path);
-      if (name === OWNER_MARKER || name === RETAINED_MANIFEST || entries.some((entry) => entry.name === name)) {
+      const baseName = basename(path);
+      let name = baseName;
+      if (names.has(name)) name = `augment-${index + 1}-${baseName}`;
+      if (name === OWNER_MARKER || name === RETAINED_MANIFEST || names.has(name)) {
         throw new Error("invalid attachment name");
       }
-      const bytes = source ? source[index].bytes : await readPrivateFile(path, MAX_FILE_BYTES);
+      const bytes = index >= prefixCount && source
+        ? source[index - prefixCount].bytes
+        : await readPrivateFile(path, MAX_FILE_BYTES);
       total += bytes.length;
       if (total > MAX_TOTAL_BYTES) throw new Error("attachment total size limit exceeded");
       await writeFile(join(temporary, name), bytes, { flag: "wx", mode: 0o600 });
+      names.add(name);
       entries.push({ name, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") });
     }
     await writeFile(join(temporary, RETAINED_MANIFEST), JSON.stringify({ continuationId, entries }), { flag: "wx", mode: 0o600 });

@@ -889,6 +889,19 @@ export class BridgeDb {
       .run(surface, chatKey, msg.prompt, msg.chatId, msg.threadId ?? null, msg.chatType, msg.userId ?? null, JSON.stringify(msg.attachments ?? []), msg.scheduledOccurrenceKey ?? null).lastInsertRowid);
   }
 
+  /** Amend an accepted queued input under the exact live lane owner. */
+  prependQueuedMsg(handle: ExecutionLaneHandle, id: number, prompt: string, attachments: readonly string[]): boolean {
+    assertExecutionScope(handle.surface, handle.chatKey);
+    return this.runInTransaction(() => {
+      if (!this.ownsLock(handle)) return false;
+      return this.raw.prepare(`
+        UPDATE pending_messages SET prompt = ?, attachments_json = ?
+        WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'queued'
+          AND claim_run_id IS NULL AND claim_acquisition_id IS NULL
+      `).run(prompt, JSON.stringify(attachments), id, handle.surface, handle.chatKey).changes === 1;
+    });
+  }
+
   markExecutionCapacityNotified(id: number): boolean {
     return this.raw.prepare(`
       UPDATE pending_messages SET execution_capacity_notified = 1

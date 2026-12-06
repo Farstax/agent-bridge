@@ -9,7 +9,7 @@ import type { BridgeDb } from "./db.js";
 
 /** Containment of the lane's current execution. Steering never creates one. */
 export interface LaneCancellation {
-  mode: "interrupt" | "stop";
+  mode: "augment" | "interrupt" | "stop";
   promise: Promise<void>;
   /** Resolves once the lane's provider process tree is proven gone. */
   contained: Promise<void>;
@@ -27,6 +27,13 @@ export interface SteeredTurn {
   readonly prompt: string;
   /** The first injection already recorded the original prompt. */
   recorded: boolean;
+}
+
+/** Original objective held while an active Run may be amended. */
+export interface AugmentedTask {
+  prompt: string;
+  attachments: string[];
+  activeRowIds?: number[];
 }
 
 export interface LaneDrainer {
@@ -62,6 +69,7 @@ export class ExecutionLaneCoordinator {
   private readonly laneDrainers = new Map<string, LaneDrainer>();
   private readonly laneRecoveries = new Map<string, LaneRecoveryState>();
   private readonly finalDeliveryPhases = new Map<string, FinalDeliveryPhase>();
+  private readonly augmentedTasks = new Map<string, AugmentedTask>();
   private readonly steerings = new Map<string, LaneSteering>();
   private readonly steeringWork = new Map<string, Promise<void>>();
   private readonly abortedChats = new Set<string>();
@@ -197,6 +205,10 @@ export class ExecutionLaneCoordinator {
   clearFinalDelivery(lane: string, expected?: FinalDeliveryPhase): void {
     if (!expected || this.finalDeliveryPhases.get(lane) === expected) this.finalDeliveryPhases.delete(lane);
   }
+
+  setAugmentedTask(lane: string, task: AugmentedTask): void { this.augmentedTasks.set(lane, task); }
+  getAugmentedTask(lane: string): AugmentedTask | undefined { return this.augmentedTasks.get(lane); }
+  clearAugmentedTask(lane: string): void { this.augmentedTasks.delete(lane); }
 
   getSteering(lane: string): Omit<LaneSteering, "end"> | undefined { return this.steerings.get(lane); }
   /** An acknowledgement belongs to its turn: one that is still missing when the

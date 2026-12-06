@@ -88,25 +88,22 @@ describe("queue mode callback acceptance", () => {
     db.close(); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
   }, 8_000);
 
-  it("queues an unsteerable augment without cancelling or replaying the active instruction", async () => {
+  it("stops an unsteerable active augment and resumes the original instruction with the addition", async () => {
     const db = openDb(":memory:"); const c = client(); const ready = join(tmpdir(), `queue-mode-augment-${Date.now()}`);
     const successor = vi.fn().mockResolvedValue([JSON.stringify({ type: "text", data: "combined complete" }), JSON.stringify({ type: "end", sessionId: "cursor-combined", stopReason: "end_turn" })].join("\n") + "\n");
     const run = vi.fn().mockImplementationOnce((_command, _args, cwd, options) => realRunCli(process.execPath,
       ["-e", "const fs=require('node:fs');fs.writeFileSync(process.argv[1],'ready');setTimeout(()=>process.exit(71),5000);setInterval(()=>{if(fs.existsSync(process.argv[1]+'.finish')){console.log(JSON.stringify({type:'text',data:'first complete'}));console.log(JSON.stringify({type:'end',sessionId:'cursor-first',stopReason:'end_turn'}));process.exit(0)}},10)", ready], cwd, options)).mockImplementationOnce(successor);
-    const subject = engine(db, c, run, "queue");
-    await subject.handleCallback(callback("queue_mode:queue"));
-    expect(db.getSetting(busyMessageModeSettingKey("telegram:interactive", "100:7"))).toBe("queue");
+    const subject = engine(db, c, run, "augment");
     const first = subject.handleMessages([{ message_id: 1, chat: { id: 100, type: "private" }, from: { id: 42 }, message_thread_id: 7, text: "first" } as any]);
     await waitForFile(ready);
-    await subject.handleCallback(callback("queue_mode:augment"));
-    expect(run).toHaveBeenCalledOnce();
     await subject.handleMessages([{ message_id: 2, chat: { id: 100, type: "private" }, from: { id: 42 }, message_thread_id: 7, text: "second" } as any]);
-    expect(run).toHaveBeenCalledOnce();
     writeFileSync(`${ready}.finish`, "finish");
     await first;
     expect(successor).toHaveBeenCalledOnce();
+    expect(successor.mock.calls[0][1][1]).toContain("first");
     expect(successor.mock.calls[0][1][1]).toContain("second");
-    expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY started_at").all()).toEqual([{ status: "done" }, { status: "done" }]);
+    expect(successor.mock.calls[0][1][1]).toContain("inspect");
+    expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY started_at").all()).toEqual([{ status: "cancelled" }, { status: "done" }]);
     db.close(); rmSync(`${ready}.finish`, { force: true }); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
   }, 8_000);
 });

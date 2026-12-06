@@ -941,6 +941,7 @@ export class BridgeEngine {
     }
 
     this._assertLaneOwned(laneHandle);
+    const inputIds = () => [...claimedPendingIds];
     const executionLane = this._executionLane(chatKey);
     const lifecycleToken = manageLifecycle ? beginExecutionLifecycle(executionLane, laneHandle) : null;
     const lockHeartbeat = manageLifecycle ? setInterval(() => {
@@ -978,7 +979,9 @@ export class BridgeEngine {
       let settled: ReturnType<typeof EventStore.settleAcceptedRun>;
       try {
         settled = EventStore.settleAcceptedRun(this.db, {
-          lane: laneHandle!, runId, pendingIds: claimedPendingIds, correlationKeys: scheduledOccurrenceKeys, claimToken: ordinaryClaimToken,
+          lane: laneHandle!, runId,
+          pendingIds: inputIds(),
+          correlationKeys: scheduledOccurrenceKeys, claimToken: ordinaryClaimToken,
           terminal,
           stopped: () => this.laneCoordinator.isAborted(executionLane) ? "user" : null,
           project: (status) => { if (status === "done") options.commitResult?.(); },
@@ -1009,8 +1012,8 @@ export class BridgeEngine {
       // Establish the successor before the first provider instruction can run.
       // Admission and correlation either both commit or both roll back.
       this._runWithFence(laneHandle, () => this.db.runInTransaction(() => {
-        if (claimedPendingIds.some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
-        store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: claimedPendingIds });
+        if (inputIds().some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
+        store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
             this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);
@@ -1033,6 +1036,7 @@ export class BridgeEngine {
         }
       }));
       admissionCommitted = true;
+      this.laneCoordinator.setAugmentedTask(executionLane, { prompt, attachments: [...attachments], activeRowIds: [...claimedPendingIds] });
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
         executionCapacity: lease, executionMode, verificationOnly, turn,
@@ -1083,7 +1087,7 @@ export class BridgeEngine {
         // Admission rolled back or no host slot was free: no Run, no provider.
         outcome = await this._retainBeforeAdmission(error, {
           lane: laneHandle, message: { prompt, chatId, threadId, chatType, userId, attachments, scheduledOccurrenceKey: scheduledOccurrenceKeys[0] },
-          pendingIds: claimedPendingIds, wake: capacityContinuation ?? (ordinaryId && ordinaryClaimToken && !claimedPendingIds.length
+          pendingIds: inputIds(), wake: capacityContinuation ?? (ordinaryId && ordinaryClaimToken && !claimedPendingIds.length
             ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined), capacityWait: Boolean(capacityContinuation),
         });
         capacityPendingHeld = outcome === "queued";
@@ -1133,7 +1137,7 @@ export class BridgeEngine {
           exhausted: recoveryChainExhausted, opportunity: retry, authRequired: encounteredAuthRequired,
           resume: capacityContinuation ?? (ordinaryId && ordinaryClaimToken ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined),
           newWait: routing?.deferCapacity ? () => {
-            const ids = [...claimedPendingIds];
+            const ids = inputIds();
             if (!ids.length) ids.push(this.db.enqueueMsg(this.surfaceIdentity, chatKey, {
               prompt, chatId, threadId, chatType, userId, attachments,
               scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
@@ -1201,6 +1205,7 @@ export class BridgeEngine {
         // Local ownership ends here whatever the database did; the durable lock keeps its own recovery.
         if (lockHeartbeat) clearInterval(lockHeartbeat);
         if (lifecycleToken) completeExecutionLifecycle(executionLane, lifecycleToken);
+        if (!this.laneCoordinator.hasCancellation(executionLane)) this.laneCoordinator.clearAugmentedTask(executionLane);
       }
     }
   }
@@ -1441,12 +1446,33 @@ export class BridgeEngine {
    */
   private async _steerQueued(chatKey: string): Promise<void> {
     const executionLane = this._executionLane(chatKey);
+    let resumeAmendedTask = false;
     const unconfirmed = await this.laneCoordinator.steerInOrder(executionLane, async () => {
       const steering = this.laneCoordinator.getSteering(executionLane);
       const lane = getActiveLaneHandle(executionLane);
-      if (!steering || !lane || this._isCancelling(executionLane)) return null;
+      if (!lane || this._isCancelling(executionLane) || this.laneCoordinator.getFinalDelivery(executionLane)) return null;
+      const task = this.laneCoordinator.getAugmentedTask(executionLane);
+      if (!task || this.db.listRunningRuns(this.surfaceIdentity).every((run) => run.chat_id !== chatKey)) return null;
+      const activeIds = new Set(task.activeRowIds ?? []);
+      const pendingRows = () => this.db.dequeueMsgs(this.surfaceIdentity, chatKey).filter((row) =>
+        !activeIds.has(row.id) && row.scheduledOccurrenceKey !== BTW_PENDING_OCCURRENCE_KEY
+          && !row.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX));
+      const persistFallback = () => {
+        const first = pendingRows()[0];
+        if (!first) return false;
+        const prompt = prependProviderFallbackContinuation(`${task.prompt}\n\n${first.prompt}`);
+        return this.db.prependQueuedMsg(lane, first.id, prompt, [...task.attachments, ...first.attachments]);
+      };
+      const hasQueuedAttachments = () => pendingRows().some((row) => row.attachments.length > 0);
+      if (!steering) {
+        resumeAmendedTask = persistFallback();
+        return null;
+      }
       const rows = this.db.claimSteerableMsgs(lane);
-      if (!rows.length) return null;
+      if (!rows.length) {
+        resumeAmendedTask = hasQueuedAttachments() && persistFallback();
+        return null;
+      }
       const { turn } = steering;
       const ownerKey = this._conversationOwnerKey();
       const { verdict, owned, detachedTurn } = await steerClaimedMessages(this.db, {
@@ -1468,17 +1494,27 @@ export class BridgeEngine {
         void this._cancelLane(chatKey, "interrupt").promise
           .catch((error) => console.error(`[${this.kind}] detached steering containment failed`, error));
       }
+      if (verdict === "not_injected") resumeAmendedTask = persistFallback();
+      else if (verdict === "injected" && hasQueuedAttachments()) resumeAmendedTask = persistFallback();
       return verdict === "uncertain" && owned ? rows[0] : null;
     });
     if (unconfirmed) await this.sendText(unconfirmed.chatId, {
       text: "I could not confirm whether your added instruction reached the running task, so it was not sent again. Check the result before repeating it.",
       message_thread_id: unconfirmed.threadId ?? undefined,
     }).catch(() => undefined);
+    if (resumeAmendedTask && !this.laneCoordinator.getFinalDelivery(executionLane) && !this._isCancelling(executionLane)) {
+      await this._cancelLane(chatKey, "augment").promise;
+    }
   }
 
   /** Stop or interrupt owns the lane's current execution. */
   private _isCancelling(executionLane: string): boolean {
     return this.laneCoordinator.hasCancellation(executionLane) || this.laneCoordinator.isAborted(executionLane);
+  }
+
+  /** Shared Core fallback for a surface with an outer durable Run owner. */
+  async resumeAmendedObjective(chatKey: string, settlement?: Promise<void>): Promise<void> {
+    await this._cancelLane(chatKey, "augment", settlement).promise;
   }
 
   /** A lane that an earlier or foreign owner still holds has no local execution
@@ -1492,14 +1528,17 @@ export class BridgeEngine {
 
   /** Contain the lane's current execution. Starts at once: no steering call,
    * notice or (for Stop) delivery is awaited before the provider is aborted. */
-  private _cancelLane(chatKey: string, mode: "interrupt" | "stop"): LaneCancellation {
+  private _cancelLane(chatKey: string, mode: "augment" | "interrupt" | "stop", settlement?: Promise<void>): LaneCancellation {
     const executionLane = this._executionLane(chatKey);
+    const externalLaneOwner = settlement !== undefined;
     const existing = this.laneCoordinator.getCancellation(executionLane);
     if (existing) {
       if (mode === "stop" && existing.mode !== "stop") {
         existing.mode = "stop";
         this._installStopFence(chatKey, executionLane);
         existing.escalate();
+      } else if (mode === "interrupt" && existing.mode === "augment") {
+        existing.mode = "interrupt";
       }
       return existing;
     }
@@ -1524,16 +1563,21 @@ export class BridgeEngine {
         const finalDelivery = this.laneCoordinator.getFinalDelivery(executionLane);
         // The answered turn may still commit; only Stop discards it.
         if (finalDelivery && record.mode === "interrupt") await Promise.race([finalDelivery.promise, escalated]);
+        if (finalDelivery && record.mode === "augment") await finalDelivery.promise;
         this.laneCoordinator.markResetting(executionLane);
         this.laneCoordinator.markAborted(executionLane);
         handle = await abortExecutionAndWait(executionLane, confirm);
+        if (record.mode === "augment") await settlement;
         await this.laneCoordinator.getDrainer(executionLane)?.promise;
         finish();
-        if (handle) await this._drainQueueAndUnlock(handle, undefined, 0, false);
+        if (handle && !externalLaneOwner) await this._drainQueueAndUnlock(handle, undefined, 0, false, record.mode === "augment");
+        if (!this.db.listRunningRuns(this.surfaceIdentity).some((run) => run.chat_id === chatKey)) {
+          this.laneCoordinator.clearAugmentedTask(executionLane);
+        }
       } finally {
         finish();
         // A later cancellation that interrupted this drain may already be draining the same lane handle.
-        if (handle && !this.laneCoordinator.hasCancellation(executionLane) && !this.laneCoordinator.getDrainer(executionLane)
+        if (handle && !externalLaneOwner && !this.laneCoordinator.hasCancellation(executionLane) && !this.laneCoordinator.getDrainer(executionLane)
           && this.db.ownsLock(handle)) this.db.unlock(handle);
       }
     })();

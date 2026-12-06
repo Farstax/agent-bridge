@@ -134,7 +134,13 @@ should resend with the same `request-id` instead.
 `queue` for outward). `queue` stores the message. `interrupt` stores it, then
 stops the active Run, wherever its owner process is, and the stored message
 runs next. `augment` steers a live turn only when the owner is this process and
-the provider qualified for steering; otherwise it falls back to `queue` on every surface. The active Run finishes without replaying its original instruction. The row is
+the provider qualified for steering. When steering is unavailable or the
+provider definitively reports non-injection, Core contains the active
+invocation and resumes the amended objective from the original instruction
+and ordered additions, with inspect-first preservation guidance. The active
+instruction and attachments are retained through the existing lane and queue
+owners. If the Run has already finished, the addition runs normally. A lost or
+ambiguous acknowledgement remains `uncertain` and is never resubmitted. The row is
 marked before submission, on every surface: only the provider's explicit
 non-injection answer returns it to the queue, and a lost or ambiguous
 acknowledgement settles `uncertain` without a retry. Messages are steered one at

@@ -346,19 +346,23 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
   }, 10_000);
 
-  // Finding 2 (P1): augment never cancels/replays possibly executed original work
+  // Authorized augment fallback: stop the active invocation, then resume its
+  // durable original input together with only definitively unsubmitted additions.
   it.each(["promptRequired", "unavailable", "attachment", "uncertain-then-unsteerable"] as const)(
-    "never replays an executed active Run in augment mode on %s fallback",
+    "resumes an amended objective after %s steering cannot continue",
     async (scenario) => {
       const finishFirst = gate();
       const firstStarted = gate();
       let originalEffects = 0;
       let additionEffects = 0;
       let steerCalls = 0;
+      let amendedRunFinished = false;
       const seenAttachments: string[] = [];
+      const amendedPrompts: string[] = [];
 
       const h = harness(surface, async (prompt, opts, invocation) => {
-        if (prompt.includes("original-effect")) {
+        if (prompt.includes("original-effect") && prompt.includes("follow-up-addition")) amendedPrompts.push(prompt);
+        if (prompt.includes("original-effect") && !prompt.includes("follow-up-addition")) {
           originalEffects += 1;
           if (scenario !== "unavailable") {
             opts.onSteerReady?.(async () => {
@@ -370,16 +374,17 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
           }
           firstStarted.open();
           await finishFirst.wait;
-          return { text: "answer original", sessionId: "native-1" };
+          return { text: "", sessionId: "native-1", stopReason: "cancelled" };
         }
         if (prompt.includes("follow-up-addition")) {
           additionEffects += 1;
           for (const file of (invocation?.attachments ?? [])) {
             seenAttachments.push(readFileSync(file, "utf8"));
           }
+          amendedRunFinished = true;
         }
         return { text: "answer addition", sessionId: "native-2" };
-      }, { busy: "augment" });
+      }, { busy: "augment", cap: 1 });
 
       const first = h.submit("1", "original-effect");
       await firstStarted.wait;
@@ -398,12 +403,18 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
 
       if (scenario === "promptRequired") await vi.waitFor(() => expect(steerCalls).toBe(1));
       if (scenario === "uncertain-then-unsteerable") await vi.waitFor(() => expect(steerCalls).toBe(2));
+      await new Promise(resolve => setTimeout(resolve, 100));
       finishFirst.open();
       await Promise.all([first, second, ...(third ? [third] : [])]);
       await h.drain("1");
+      await vi.waitFor(() => expect(amendedRunFinished).toBe(true), { timeout: 3_000 });
 
       expect(originalEffects).toBe(1);
-      expect(additionEffects).toBe(1);
+      expect(amendedPrompts).toHaveLength(1);
+      expect(amendedPrompts[0]).toContain("original-effect");
+      expect(amendedPrompts[0]).toContain("follow-up-addition");
+      expect(amendedPrompts[0]).toContain("inspect");
+      expect(amendedPrompts[0]).not.toContain("uncertain-middle");
       if (scenario === "attachment") expect(seenAttachments).toEqual(["attached-content"]);
       expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
     },

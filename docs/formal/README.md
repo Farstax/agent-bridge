@@ -261,9 +261,11 @@ Removing the model's separate failure-mark guard also violates `NoReplaceDone`. 
 
 ## Review 6172990099 correction evidence
 
-QueueStop now names augmentation fallback as NotInjected: only the new instruction
-returns to the queue, while the original running instruction keeps its admission.
-There is no augmentation transfer/replay epoch in the implementation.
+QueueStop abstracts provider steering outcomes and does not model the authorized
+augment stop-and-resume path. In implementation, unavailable or definitively
+unsuccessful steering transfers the amended objective to the existing queue
+under the lane fence; uncertain acknowledgement remains non-replayable. The
+model does not cover augmentation prompt composition or attachment preservation.
 Provider cancellation is staged until Finish commits Run, queue and continuation
 state. The cross-surface SQLite test observes the pre-commit Run from a second
 connection, then verifies cancellation and wake retirement without a scanner.
