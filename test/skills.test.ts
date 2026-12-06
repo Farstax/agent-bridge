@@ -126,15 +126,19 @@ describe("shared skills catalog", () => {
     expect(listLocalCatalog(repoRoot)[0]?.description).toBe("First line of the description. Second line of the description.\n");
   });
 
-  it("keeps the bundled catalog in install defaults and retires the alias from upgrade defaults", () => {
+  it("keeps the bundled catalog in install and upgrade defaults and retires the alias", () => {
+    const catalogNames = listLocalCatalog().map((entry) => entry.name);
     const installScript = readFileSync("scripts/install.sh", "utf8");
-    for (const name of listLocalCatalog().map((entry) => entry.name)) {
+    for (const name of catalogNames) {
       expect(installScript).toContain(name);
     }
     expect(installScript).toContain("DEFAULT_AGENT_BRIDGE_SKILLS");
     expect(installScript).not.toContain(retiredRiskStrategyAlias);
 
     const upgradeScript = readFileSync("scripts/upgrade.sh", "utf8");
+    for (const name of catalogNames) {
+      expect(upgradeScript).toContain(name);
+    }
     expect(upgradeScript).toContain("DEFAULT_AGENT_BRIDGE_SKILLS");
     expect(upgradeScript).not.toContain(retiredRiskStrategyAlias);
   });
