@@ -13,6 +13,7 @@
 import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.js";
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition } from "./runOutcome.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
+import { persistAugmentFallback } from "./augmentFallback.js";
 import { randomUUID } from "node:crypto";
 import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -1473,8 +1474,7 @@ export class BridgeEngine {
       const persistFallback = () => {
         const first = pendingRows()[0];
         if (!first) return false;
-        const prompt = prependProviderFallbackContinuation(`${task.prompt}\n\n${first.prompt}`);
-        return this.db.prependQueuedMsg(lane, first.id, prompt, [...task.attachments, ...first.attachments]);
+        return persistAugmentFallback(this.db, lane, task.prompt, first, [...task.attachments, ...first.attachments]);
       };
       const hasQueuedAttachments = () => pendingRows().some((row) => row.attachments.length > 0);
       if (!steering) {

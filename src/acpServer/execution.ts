@@ -9,6 +9,7 @@
  */
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
+import { persistAugmentFallback } from "../augmentFallback.js";
 import { realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { abortCliProcess, abortCliProcessAndWait, toUserMessage } from "../cli.js";
@@ -1806,11 +1807,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     });
   }
 
-  /**
-   * Augment: inject into the live provider turn only when this process owns it
-   * and the provider qualified for steering. Otherwise the message stays
-   * durably queued (the documented safe fallback).
-   */
+  /** ACP-owned receipt and attachment handling around Core's augment policy. */
   private trySteerQueued(session: OutwardAcpSessionRecord, queueId: number): Promise<boolean> {
     const coordinator = executionLaneCoordinator(this.options.db, OUTWARD_ACP_SURFACE);
     return coordinator
@@ -1846,8 +1843,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
               await retainOutwardAcpAttachmentsForWait(session.cwd, amendedAttachments, retainedId, oldRetainedId ?? undefined, record.attachments.length);
             } catch { return false; }
           }
-          const combinedPrompt = prependProviderFallbackContinuation(`${record.prompt}\n\n${accepted.prompt}`);
-          const updated = this.options.db.prependQueuedMsg(record.lane, accepted.id, combinedPrompt,
+          const updated = persistAugmentFallback(this.options.db, record.lane, record.prompt, accepted,
             retainedId ? [`${RETAINED_ATTACHMENT_MARKER}${retainedId}`] : []);
           if (!updated) {
             if (retainedId) await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
