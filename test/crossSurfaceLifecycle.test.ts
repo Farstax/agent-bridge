@@ -200,7 +200,10 @@ describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
     expect(steered).toHaveLength(1);
     expect(started).toHaveLength(1);
     expect(h.db.pendingMsgCount(surface, h.chatKey("1"))).toBe(0);
-    if (surface === OUTWARD_ACP_SURFACE) expect((receipt as any)._meta["agent-bridge"]).toMatchObject({ status: "uncertain" });
+    if (surface === OUTWARD_ACP_SURFACE) {
+      expect((receipt as any)._meta["agent-bridge"]).toMatchObject({ status: "uncertain" });
+      expect(JSON.parse(h.db.getSetting("outward-queue-receipt:acp-request:s1:r2")!)).toMatchObject({ status: "uncertain", prompt: "delete the old table" });
+    }
     else expect(h.notices.filter((text) => text.includes("could not confirm"))).toHaveLength(1);
   }, 10_000);
 
