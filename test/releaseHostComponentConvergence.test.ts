@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -31,7 +31,7 @@ function releaseFixture(options: { declared?: boolean; installer?: boolean; comp
   writeFileSync(rolloutDb, "export {};\n");
   writeFileSync(rolloutImpl, "export {};\n");
   if (options.installer !== false) {
-    writeFileSync(installer, `#!/bin/sh\nset -eu\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = verify ]; then\n  [ -f "$HOST_COMPONENT_STATE" ] || exit 4\n  echo host_component_health=healthy\n  exit 0\nfi\nprintf '%s\\n' "\${AGENT_BRIDGE_STT_ROOT:-}" > "\${HOST_COMPONENT_STATE}.stt-root"\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = commit ] && [ ! -f "$HOST_COMPONENT_STATE" ]; then exit 7; fi\nif [ -f "$HOST_COMPONENT_STATE" ]; then\n  echo host_component_status=no_op\nelse\n  : > "$HOST_COMPONENT_STATE"\n  echo host_component_status=converged\nfi\n`);
+  writeFileSync(installer, `#!/bin/sh\nset -eu\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = verify ]; then\n  [ -f "$HOST_COMPONENT_STATE" ] || exit 4\n  echo host_component_health=healthy\n  exit 0\nfi\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = prepare ] && [ "\${HOST_COMPONENT_PREPARE_FAIL:-}" = 1 ]; then exit 8; fi\nprintf '%s\\n' "\${AGENT_BRIDGE_STT_ROOT:-}" > "\${HOST_COMPONENT_STATE}.stt-root"\nif [ "\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-}" = commit ] && [ ! -f "$HOST_COMPONENT_STATE" ]; then exit 7; fi\nif [ -f "$HOST_COMPONENT_STATE" ]; then\n  echo host_component_status=no_op\nelse\n  : > "$HOST_COMPONENT_STATE"\n  echo host_component_status=converged\nfi\n`);
   }
 
   const files = [
@@ -233,6 +233,48 @@ describe("active release host-component health", () => {
 });
 
 describe("prepared host-component receipts", () => {
+  it("accepts an already-healthy rollback component when its obsolete prepare phase fails", () => {
+    const fixture = releaseFixture();
+    writeFileSync(fixture.state, "ready\n");
+    chmodSync(fixture.root, 0o755);
+    const program = `
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('release_activate', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.production_mode = lambda: True
+m.validate_release_root = lambda path: path
+m.validate_release = lambda *args, **kwargs: None
+m.os.chown = lambda *args: None
+result = m.prepare_release_host_components(Path(sys.argv[2]), Path(sys.argv[3]), '${COMMIT}')
+print(json.dumps(result, sort_keys=True))
+`;
+    const result = JSON.parse(execFileSync("python3", ["-c", program, ACTIVATE, fixture.root, join(fixture.root, COMMIT)], {
+      encoding: "utf8", env: { ...process.env, HOST_COMPONENT_STATE: fixture.state, HOST_COMPONENT_PREPARE_FAIL: "1" },
+    })) as { status: string; components: string[] };
+    expect(result).toEqual({ status: "prepared", components: ["test-component"] });
+  });
+
+  it("does not create a rollback receipt when prepare and health verification both fail", () => {
+    const fixture = releaseFixture();
+    chmodSync(fixture.root, 0o755);
+    const program = `
+import importlib.util, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('release_activate', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.production_mode = lambda: True
+m.validate_release_root = lambda path: path
+m.validate_release = lambda *args, **kwargs: None
+m.os.chown = lambda *args: None
+m.prepare_release_host_components(Path(sys.argv[2]), Path(sys.argv[3]), '${COMMIT}')
+`;
+    expect(() => execFileSync("python3", ["-c", program, ACTIVATE, fixture.root, join(fixture.root, COMMIT)], {
+      encoding: "utf8", env: { ...process.env, HOST_COMPONENT_STATE: fixture.state, HOST_COMPONENT_PREPARE_FAIL: "1" },
+    })).toThrow();
+    expect(existsSync(join(fixture.root, ".host-components-prepared", `${COMMIT}.json`))).toBe(false);
+  });
+
   it("passes Cursor preparation the configured runtime user's home despite a preserved root HOME", () => {
     const fixture = releaseFixture({ componentId: "cursor-acp" });
     chmodSync(fixture.root, 0o755);
