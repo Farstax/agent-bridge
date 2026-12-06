@@ -78,10 +78,11 @@ correct and free of unnecessary transient state introduced by that operation.
 
 ## Temporary and persistent processes
 
-Bridge ends positively attributed Run-owned processes when the Run ends, after a normal
-answer as well as after Stop. This includes processes detached with `setsid`,
-`nohup` or `&`. Provider-native background work is complete only if the provider
-waits for it before it ends its turn; a task it leaves running ends with the Run.
+Bridge supervises the provider process and its process group. A detached tool
+may outlive a normally completed Run, and normal completion does not scan for or
+terminate descendants. On explicit cancellation, Bridge makes one bounded
+cleanup attempt for descendants that still carry the exact Run marker. Provider
+work outside the supervised group and without that marker can survive.
 
 A process that must keep running needs an owner other than the Run:
 
@@ -101,15 +102,12 @@ A process that must keep running needs an owner other than the Run:
 - **Authentication that waits for the user:** the recipes in the
   `cli-auth-telegram` Skill, which carry their own time limit and cleanup.
 
-This is a lifecycle rule, not a sandbox. Bridge recognises a Run's processes by
-either the marker in their environment or the inherited resource limit. Clearing
-the environment alone does not remove Run ownership. A previously unobserved process with an unreadable environment and no matching
-resource limit cannot be reliably attributed. It can survive Run cleanup; this
-is not proof of independent ownership or an intentional opt-out. Processes of
-another user and deliberate identity removal are also outside this proof.
-When established ownership becomes uncertain, the affected fence must remain
-until the process instance is resolved. An unavailable process table can
-require operator repair.
+This is process supervision, not a sandbox or a promise to contain every
+descendant. Ownership uses the Run marker and exact process-instance identity;
+the runtime does not require `prlimit` or infer ownership from resource limits.
+An absent marker means Bridge cannot safely attribute or signal that process.
+Marker-based discovery is best effort during the bounded cancellation attempt,
+and PID reuse between the final identity check and signal is not prevented.
 
 ## Bounded helpers do not reduce authority
 
