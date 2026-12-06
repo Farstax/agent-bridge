@@ -223,7 +223,7 @@ export async function retainOutwardAcpAttachmentsForWait(
   // retained path or a second unverified read after checking its digest.
   if (queuedSourceId && !queuedSourceId.startsWith("acp-queue-")) throw new Error("invalid queued attachment source");
   const source = queuedSourceId ? await readRetainedAttachmentSnapshot(workspace, queuedSourceId) : undefined;
-  const prefixCount = stagedPrefixCount ?? (source ? stagedPaths.length : 0);
+  const prefixCount = stagedPrefixCount ?? 0;
   if (!Number.isSafeInteger(prefixCount) || prefixCount < 0 || prefixCount > stagedPaths.length
       || (source && (source.length !== stagedPaths.length - prefixCount
         || source.some((entry, index) => entry.path !== stagedPaths[prefixCount + index])))) {

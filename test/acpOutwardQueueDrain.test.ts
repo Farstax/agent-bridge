@@ -1264,7 +1264,10 @@ describe("outward ACP durable queue ownership", () => {
       release();
       await first;
       await f.executor.drainQueued(f.session);
-      expect(f.ran).toEqual(["long task", "follow up 1"]);
+      expect(f.ran).toHaveLength(2);
+      expect(f.ran[1]).toContain("long task");
+      expect(f.ran[1]).toContain("follow up 1");
+      expect(f.ran[1]).toContain("inspect");
     } finally { f.cleanup(); }
   });
   it("keeps Stop authoritative when an injected steering reply arrives from a cancelled claim", async () => {

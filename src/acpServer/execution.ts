@@ -1394,6 +1394,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           db.unlock(lane);
         }
         laneReleased = true;
+        // The admitted Run is settled and its lane is released. A slow client
+        // update must not hold joined ingress or queued successor work.
+        active.finishDone();
+        if (!cancelled && !this.closing && !executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).hasCancellation(executionLane(input.session.conversationId))) {
+          this.scheduleDrain(input.session);
+        }
       }
       if (!cancelled && result.text && !previewEmitted) {
         enqueueUpdate({
@@ -1850,7 +1856,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // Do not await lane cancellation from inside steerInOrder: the active
           // provider's lifecycle waits for that steering operation to settle.
           await this.options.createEngine(session, result.resume.provider as BotKind)
-            .resumeAmendedObjective(session.conversationId, result.resume.done);
+            .resumeAmendedObjective?.(session.conversationId, result.resume.done);
         }
         return false;
       });
