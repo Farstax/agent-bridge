@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -237,6 +237,10 @@ describe("prepared host-component receipts", () => {
     const fixture = releaseFixture();
     writeFileSync(fixture.state, "ready\n");
     chmodSync(fixture.root, 0o755);
+    const previous = "b".repeat(40);
+    mkdirSync(join(fixture.root, previous));
+    unlinkSync(fixture.current);
+    symlinkSync(previous, fixture.current);
     const program = `
 import importlib.util, json, sys
 from pathlib import Path
@@ -246,13 +250,18 @@ m.production_mode = lambda: True
 m.validate_release_root = lambda path: path
 m.validate_release = lambda *args, **kwargs: None
 m.os.chown = lambda *args: None
-result = m.prepare_release_host_components(Path(sys.argv[2]), Path(sys.argv[3]), '${COMMIT}')
-print(json.dumps(result, sort_keys=True))
+prepared = m.prepare_release_host_components(Path(sys.argv[2]), Path(sys.argv[3]), '${COMMIT}')
+activated = m.activate(Path(sys.argv[2]), Path(sys.argv[4]), '${COMMIT}')
+print(json.dumps([prepared, activated], sort_keys=True))
 `;
-    const result = JSON.parse(execFileSync("python3", ["-c", program, ACTIVATE, fixture.root, join(fixture.root, COMMIT)], {
+    const result = JSON.parse(execFileSync("python3", ["-c", program, ACTIVATE, fixture.root, join(fixture.root, COMMIT), fixture.current], {
       encoding: "utf8", env: { ...process.env, HOST_COMPONENT_STATE: fixture.state, HOST_COMPONENT_PREPARE_FAIL: "1" },
-    })) as { status: string; components: string[] };
-    expect(result).toEqual({ status: "prepared", components: ["test-component"] });
+    })) as [{ status: string; components: string[] }, string];
+    expect(result).toEqual([
+      { status: "prepared", components: ["test-component"] },
+      `activated ${COMMIT} (previous ${previous})`,
+    ]);
+    expect(readlinkSync(fixture.current)).toBe(COMMIT);
   });
 
   it("does not create a rollback receipt when prepare and health verification both fail", () => {
