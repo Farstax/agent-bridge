@@ -553,7 +553,7 @@ with tempfile.TemporaryDirectory() as directory:
     const result = probe(`
 print(json.dumps({
   "timer": module.render_systemd_file("agent-bridge-tmp-cleanup.timer", "[Timer]\\n", "agentbridge"),
-  "service": module.render_systemd_file("agent-bridge-codex.service", "User=BRIDGE_USER\\n", "agentbridge"),
+  "service": module.render_systemd_file("agent-bridge-interactive.service", "User=BRIDGE_USER\\n", "agentbridge"),
 }))
 `) as { timer: string; service: string };
 

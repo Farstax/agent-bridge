@@ -1886,12 +1886,12 @@ if [ -e ${JSON.stringify(`${fixture.dbPaths[0]}-wal`)} ]; then printf '1\\n'; el
     expect(actions(fixture)).not.toMatch(/\scheckpoint\s|\sbackup\s|\smigrate\s/);
   }, 15_000);
 
-  it("attaches per-database resolving-units evidence, correctly collapsing the shared antigravity/claude/codex unit onto one database", () => {
+  it("attaches per-database resolving-units evidence, collapsing shared interactive units onto one database", () => {
     // Issue #135 Phase 4C.3: rollout-db.ts inspect gains a resolving-units
     // evidence field, sourced from the same unit->canonical-path resolution
     // rollout-agent-bridge.sh already proves (unit_databases), not
-    // re-derived. dbPaths[0] is shared by all three antigravity/claude/codex
-    // units in this fixture (see createFixture's env-file wiring above).
+    // re-derived. dbPaths[3] is shared by interactive and outward-capacity
+    // in this fixture (see createFixture's env-file wiring).
     const fixture = createFixture();
     const result = runRollout(fixture);
     expect(result.status, result.stderr).toBe(0);
@@ -1900,14 +1900,13 @@ if [ -e ${JSON.stringify(`${fixture.dbPaths[0]}-wal`)} ]; then printf '1\\n'; el
     const byPath: Record<string, string[]> = Object.fromEntries(
       evidence.databases.map((entry: { path: string; resolvingUnits: string[] }) => [entry.path, [...entry.resolvingUnits].sort()]),
     );
-    expect(byPath[fixture.dbPaths[0]]).toEqual([
-      "agent-bridge-antigravity.service",
-      "agent-bridge-claude.service",
-      "agent-bridge-codex.service",
-    ]);
+    expect(byPath[fixture.dbPaths[0]]).toEqual(["agent-bridge-slack-interactive.service"]);
     expect(byPath[fixture.dbPaths[1]]).toEqual(["agent-bridge-discord-interactive.service"]);
     expect(byPath[fixture.dbPaths[2]]).toEqual(["agent-bridge-health.service"]);
-    expect(byPath[fixture.dbPaths[3]]).toEqual(["agent-bridge-interactive.service"]);
+    expect(byPath[fixture.dbPaths[3]]).toEqual([
+      "agent-bridge-interactive.service",
+      "agent-bridge-outward-capacity.service",
+    ]);
   }, 15_000);
 
   it.each([
@@ -2291,11 +2290,11 @@ fi
 
   it("supports a fixed selected-unit subset and de-duplicates shared databases", () => {
     const fixture = createFixture();
-    const selected = ["agent-bridge-antigravity.service", "agent-bridge-codex.service"];
+    const selected = ["agent-bridge-interactive.service", "agent-bridge-outward-capacity.service"];
     rewriteConfig(fixture, (lines) => [
       ...lines.filter((line) => !line.startsWith("unit=") && !line.startsWith("database=")),
       ...selected.map((unit) => `unit=${unit}`),
-      `database=${fixture.dbPaths[0]}`,
+      `database=${fixture.dbPaths[3]}`,
     ]);
     writeFileSync(fixture.stateFile, `${selected.join("\n")}\n`);
 
@@ -2303,6 +2302,22 @@ fi
 
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
     expect(readFileSync(fixture.stateFile, "utf8").trim().split("\n")).toEqual(selected);
+  });
+
+  it.each([
+    "agent-bridge-codex.service",
+    "agent-bridge-claude.service",
+    "agent-bridge-antigravity.service",
+  ])("rejects retired provider-locked Telegram unit %s identically under test root", (retiredUnit) => {
+    const fixture = useMinimalInventory(createFixture());
+    rewriteConfig(fixture, (lines) => [
+      ...lines.filter((line) => !line.startsWith("unit=")),
+      `unit=${retiredUnit}`,
+    ]);
+    const result = runRollout(fixture);
+    expect(result.status).not.toBe(0);
+    expect(`${result.stdout}\n${result.stderr}`).toMatch(/not in the compiled allowlist/i);
+    expect(actions(fixture)).not.toContain("systemctl:stop");
   });
 
   it.each([
@@ -2316,7 +2331,7 @@ fi
     ["mismatched unit database", (fixture: Fixture) => writeFileSync(join(fixture.envDir, "agent-bridge-interactive"), `DB_PATH=${fixture.dbPaths[2]}\n`, { mode: 0o600 })],
     ["defaulted unit database", (fixture: Fixture) => {
       writeFileSync(join(fixture.envDir, "agent-bridge-shared"), "", { mode: 0o600 });
-      writeFileSync(join(fixture.envDir, "agent-bridge-codex"), "", { mode: 0o600 });
+      writeFileSync(join(fixture.envDir, "agent-bridge-slack-interactive"), "", { mode: 0o600 });
     }],
   ] as const)("aborts before stop for %s", (_name, mutate) => {
     const fixture = createFixture();

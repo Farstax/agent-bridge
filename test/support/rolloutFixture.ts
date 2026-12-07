@@ -39,12 +39,11 @@ export const sourceDir = fileURLToPath(new URL("../../src", import.meta.url));
 export const nodeModules = fileURLToPath(new URL("../../node_modules", import.meta.url));
 
 export const units = [
-  "agent-bridge-antigravity.service",
-  "agent-bridge-claude.service",
-  "agent-bridge-codex.service",
+  "agent-bridge-slack-interactive.service",
   "agent-bridge-discord-interactive.service",
   "agent-bridge-health.service",
   "agent-bridge-interactive.service",
+  "agent-bridge-outward-capacity.service",
 ];
 
 export interface Fixture {
@@ -669,7 +668,7 @@ export function createFixture(options: { pending?: number; unknownSchema?: boole
     let content = "";
     if (unit === "agent-bridge-discord-interactive.service") content = `DB_PATH=${dbPaths[1]}\n`;
     if (unit === "agent-bridge-health.service") content = `HEALTH_DB_PATH=${dbPaths[2]}\n`;
-    if (unit === "agent-bridge-interactive.service") content = `DB_PATH=${dbPaths[3]}\n`;
+    if (unit === "agent-bridge-interactive.service" || unit === "agent-bridge-outward-capacity.service") content = `DB_PATH=${dbPaths[3]}\n`;
     writeFileSync(join(envDir, name), content, { mode: 0o600 });
   }
 
