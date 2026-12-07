@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -16,6 +16,45 @@ function run(stagedExecutable: string) {
 }
 
 describe("explicit staged qualification entrypoint (issue 997)", () => {
+  it("emits a verdict from a standalone transient-resume qualification process", () => {
+    const root = mkdtempSync(join(tmpdir(), "qualification-entrypoint-verdict-"));
+    const executable = join(root, "codex-acp");
+    const evidence = join(root, "evidence.json");
+    const fixture = resolve("test/support/fakeQualificationAcpAgent.ts");
+    writeFileSync(executable, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo '@agentclientprotocol/codex-acp 2.12.1'; exit 0; fi
+exec "${process.execPath}" "${resolve("node_modules/tsx/dist/cli.mjs")}" "${fixture}"
+`);
+    chmodSync(executable, 0o755);
+
+    const result = spawnSync(tsx, [entrypoint, "--provider", "codex", "--expected-version", "2.12.1", "--evidence", evidence], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        HOME: root,
+        CODEX_ACP_COMMAND: executable,
+        FAKE_ACP_MODE: "resume_transient",
+        FAKE_ACP_VERSION: "2.12.1",
+        AGENT_BRIDGE_ENVIRONMENT_CLASS: "test",
+      },
+      timeout: 30_000,
+    });
+
+    expect(result.status).toBe(0);
+    const verdict = JSON.parse(result.stdout.trim().split("\n").at(-1)!);
+    expect(verdict.overall).toBe("degraded");
+    expect(verdict.checks.find((check: { name: string }) => check.name === "session_resume").status).toBe("transient");
+    expect(JSON.parse(readFileSync(evidence, "utf8")).providers.codex.overall).toBe("degraded");
+
+    const printEnv = spawnSync(tsx, [entrypoint, "--provider", "agy", "--print-env", "--runtime-env-dir", root], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: root, AGENT_BRIDGE_ENVIRONMENT_CLASS: "test" },
+      timeout: 10_000,
+    });
+    expect(printEnv.status).toBe(0);
+  }, 40_000);
+
   it("rejects a staged executable that is not absolute, executable or owner-only writable", () => {
     const root = mkdtempSync(join(tmpdir(), "staged-qualification-entrypoint-"));
     const plain = join(root, "plain");
