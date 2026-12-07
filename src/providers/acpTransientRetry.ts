@@ -29,10 +29,7 @@ async function defaultWait(delayMs: number, abortRequested: () => boolean): Prom
   while (remaining > 0) {
     if (abortRequested()) throw new AcpTransientRetryCancelledError();
     const slice = Math.min(RETRY_ABORT_POLL_MS, remaining);
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, slice);
-      timer.unref();
-    });
+    await new Promise<void>((resolve) => setTimeout(resolve, slice));
     remaining -= slice;
   }
   if (abortRequested()) throw new AcpTransientRetryCancelledError();

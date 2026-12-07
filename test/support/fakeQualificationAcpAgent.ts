@@ -1,7 +1,8 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 
 /**
@@ -80,6 +81,11 @@ acp.agent({ name: "fake-qualification-acp-agent" })
   .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
     const prompt = ctx.params.prompt.map((block) => block.type === "text" ? block.text : "").join("");
     const isGrounding = prompt.includes("Agent Bridge repository-grounding qualification.");
+    if (mode === "spawn_descendant" && !isGrounding) {
+      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
+      writeFileSync(join(process.cwd(), "qualification-descendant.pid"), String(child.pid));
+      child.unref();
+    }
 
     if (mode === "missing_session") {
       throw acp.RequestError.internalError({ message: "session identity missing from provider response" });

@@ -132,6 +132,7 @@ async function main(): Promise<void> {
     runtimeEnv[key] = staged;
   }
 
+  process.exitCode = 2;
   applyQualificationEntrypointEnvironment(runtimeEnv);
 
   const common = {
@@ -151,7 +152,7 @@ async function main(): Promise<void> {
     : { record: await qualifyProvider({ ...common, expectedVersion: args.expectedVersion }), ran: true };
 
   process.stdout.write(`${JSON.stringify({ ran: result.ran, ...result.record })}\n`);
-  if (result.record.overall === "fail") process.exitCode = 1;
+  process.exitCode = result.record.overall === "fail" ? 1 : 0;
 }
 
 main().catch((error) => {
