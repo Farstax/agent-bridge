@@ -62,17 +62,22 @@ acp.agent({ name: "fake-qualification-acp-agent" })
       ],
     },
   }))
-  .onRequest(acp.methods.agent.session.resume, async (ctx) => ({
-    sessionId: ctx.params.sessionId,
-    modes: {
-      currentModeId: "ask",
-      availableModes: [
-        { id: "agent", name: "Agent" },
-        { id: "plan", name: "Plan" },
-        { id: "ask", name: "Ask" },
-      ],
-    },
-  }))
+  .onRequest(acp.methods.agent.session.resume, async (ctx) => {
+    if (mode === "resume_transient") {
+      throw acp.RequestError.internalError({ message: "ECONNRESET: socket hang up" });
+    }
+    return {
+      sessionId: ctx.params.sessionId,
+      modes: {
+        currentModeId: "ask",
+        availableModes: [
+          { id: "agent", name: "Agent" },
+          { id: "plan", name: "Plan" },
+          { id: "ask", name: "Ask" },
+        ],
+      },
+    };
+  })
   // Cursor qualification selects the provider-owned execution mode before
   // prompting. Keep this protocol fixture aligned with the advertised modes
   // so it exercises the prompt/result contract rather than failing at the
