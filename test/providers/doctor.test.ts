@@ -6,7 +6,7 @@ const noneFound = () => false;
 const voiceReady = () => ({ status: "ready" as const, reasonCode: null });
 const acpInspectVersion = (executable: string): string | null => {
   if (executable.includes("codex-acp")) return "2.12.1";
-  if (executable.includes("claude-agent-acp")) return "0.113.0";
+  if (executable.includes("claude-agent-acp")) return "0.115.0";
   if (executable === "agy" || executable.includes("agy_acp_server") || executable.endsWith("/agy")) return "1.5.25";
   if (executable.includes("grok")) return "1.0.92";
   if (executable.includes("cursor-agent")) return "2026.11.22-e9042b2";
