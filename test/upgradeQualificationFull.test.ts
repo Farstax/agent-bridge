@@ -56,7 +56,7 @@ exec "${process.execPath}" "${join(process.cwd(), "node_modules/tsx/dist/cli.mjs
 `);
       script(agy, `
 printf '%s\\n' "$0 $*" >> "${qualificationLog}"
-if [ "\${1:-}" = --version ]; then echo 'agy 1.5.9'; exit 0; fi
+if [ "\${1:-}" = --version ]; then echo 'agy 1.5.25'; exit 0; fi
 exec "${process.execPath}" "${join(process.cwd(), "node_modules/tsx/dist/cli.mjs")}" "${join(process.cwd(), "test/support/fakeAcpAgent.ts")}"
 `);
       script(agyHarness, "exit 0\n");
@@ -152,7 +152,7 @@ exit 97
       expect(evidence.providers).toMatchObject({
         claude: { overall: "pass", providerVersion: "0.113.0" },
         codex: { overall: "pass", providerVersion: "2.12.1" },
-        agy: { overall: "pass", providerVersion: "1.5.9" },
+        agy: { overall: "pass", providerVersion: "1.5.25" },
         cursor: { overall: "pass", providerVersion: "2026.11.22-e9042b2" },
       });
     } finally {
