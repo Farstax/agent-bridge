@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import {
   TRANSIENT_RETRY_DELAY_MS,
@@ -5,6 +6,17 @@ import {
 } from "../src/providers/acpTransientRetry.js";
 
 describe("generic transient same-session retry (tier 1)", () => {
+  it("keeps a standalone retry alive until it can emit a failure verdict", () => {
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import { runWithAcpTransientRetry } from "./src/providers/acpTransientRetry.ts";
+      runWithAcpTransientRetry("codex", async (attempt) => {
+        if (attempt === 1) throw new Error("socket hang up");
+        throw new Error("fatal provider failure");
+      }, { abortRequested: () => false }).catch(() => { process.exitCode = 1; });
+    `], { cwd: process.cwd(), encoding: "utf8", timeout: 10_000 });
+    expect(child.status).toBe(1);
+  });
+
   it("retries once, on the same session, for any provider's transient error -- not just Claude's OAuth contention", async () => {
     const attempts: number[] = [];
     const waits: number[] = [];

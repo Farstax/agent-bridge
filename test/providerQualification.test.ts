@@ -25,7 +25,7 @@ type GroundingMode = "pass" | "omit_instruction" | "omit_source" | "capacity";
 const fakeAcpAgentPath = fileURLToPath(new URL("./support/fakeQualificationAcpAgent.ts", import.meta.url));
 const tsxCliPath = join(process.cwd(), "node_modules/tsx/dist/cli.mjs");
 
-type FakeAcpMode = "pass" | "missing_session" | "malformed" | "capacity" | "grounding_pass" | "grounding_omit_instruction" | "grounding_omit_source";
+type FakeAcpMode = "pass" | "missing_session" | "malformed" | "capacity" | "grounding_pass" | "grounding_omit_instruction" | "grounding_omit_source" | "spawn_descendant";
 
 /**
  * Every real provider is ACP-transport now. qualifyProvider()'s bounded
@@ -146,6 +146,29 @@ function passingRecord(overrides: Partial<ProviderQualificationRecord> = {}): Pr
 }
 
 describe("provider qualification contract", () => {
+  it("waits for each owned ACP probe descendant to exit before qualification returns", async () => {
+    const root = mkdtempSync(join(tmpdir(), "provider-qualification-owned-descendant-"));
+    const previousCommand = process.env.CODEX_ACP_COMMAND;
+    const previousArgs = process.env.CODEX_ACP_ARGS;
+    const acp = acpAgentExecutable(root, "spawn_descendant", "2.12.1");
+    process.env.CODEX_ACP_COMMAND = acp.path;
+    delete process.env.CODEX_ACP_ARGS;
+    try {
+      await qualifyProvider({
+        providerId: "codex", evidencePath: join(root, "qualification.json"), cwd: root,
+        homeDir: root, timeoutMs: 5_000, env: { ...process.env, ...acp.env, CODEX_ACP_COMMAND: acp.path },
+      });
+      const pid = Number(readFileSync(join(root, "qualification-descendant.pid"), "utf8"));
+      expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      if (previousCommand === undefined) delete process.env.CODEX_ACP_COMMAND;
+      else process.env.CODEX_ACP_COMMAND = previousCommand;
+      if (previousArgs === undefined) delete process.env.CODEX_ACP_ARGS;
+      else process.env.CODEX_ACP_ARGS = previousArgs;
+    }
+  }, 20_000);
+
   it("versions the Agy ACP executable used by production", async () => {
     const root = mkdtempSync(join(tmpdir(), "provider-qualification-agy-acp-version-"));
     const previousCommand = process.env.AGY_ACP_COMMAND;

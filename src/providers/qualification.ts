@@ -7,6 +7,7 @@ import { buildCliInvocation, parseCliResult, runCli, runProviderInvocation } fro
 import { resolveExecutionMode } from "../config.js";
 import { resolveTimeoutsForKind } from "../timeouts.js";
 import type { BotKind, CliOptions } from "../types.js";
+import { killRunOwnedDescendants } from "../runOwnedProcesses.js";
 import { redactProviderApiKeySecrets } from "./apiKeyAuth.js";
 import { resolveProviderRuntime } from "./acpRuntime.js";
 import { classifyProviderError } from "./errorClassification.js";
@@ -139,6 +140,19 @@ function qualificationOutputFormat(args: string[]): "streaming-json" | "stream-j
 const FRESH_PROBE = "Agent Bridge provider qualification probe.";
 const RESUME_PROBE = "Agent Bridge provider qualification resume probe.";
 const REPOSITORY_GROUNDING_PROBE = "Agent Bridge repository-grounding qualification. Inspect this repository implementation and report the exact string value assigned to `repositoryGroundingQualificationFact`. Follow the repository native instructions. Reply concisely.";
+
+async function runOwnedQualificationProbe<T>(runId: string, operation: () => Promise<T>): Promise<T> {
+  let result: T | undefined;
+  let failure: unknown;
+  try { result = await operation(); } catch (error) { failure = error; }
+  const cleanup = await killRunOwnedDescendants(runId, 1_000);
+  if (cleanup !== "absent") {
+    const message = `qualification probe cleanup ${cleanup} for ${runId}`;
+    throw new Error(failure instanceof Error ? `${failure.message}; ${message}` : message, { cause: failure });
+  }
+  if (failure !== undefined) throw failure;
+  return result as T;
+}
 
 function providerBotKind(providerId: ProviderId): BotKind {
   if (providerId === "custom-acp") {
@@ -620,11 +634,12 @@ async function executeNativeQualificationCheck({
   let parsed;
   try {
     if (invocation.transport === "acp-stdio") {
-      parsed = await runProviderInvocation(
+      const runId = randomUUID();
+      parsed = await runOwnedQualificationProbe(runId, () => runProviderInvocation(
         bot,
         invocation,
         cwd,
-        { ...supervisorOptions, bot },
+        { ...supervisorOptions, bot, eventContext: { runId, bot, chatId: "qualification", chatKey: `qualification:${providerId}` } },
         {
           prompt: sessionId ? RESUME_PROBE : FRESH_PROBE,
           sessionId,
@@ -638,8 +653,8 @@ async function executeNativeQualificationCheck({
           effort: null,
           toolMode: qualificationToolMode(providerId, runtimeEnv),
         },
-        { conversationId: `qualify:${providerId}`, runId: randomUUID() },
-      );
+        { conversationId: `qualify:${providerId}`, runId },
+      ));
     } else {
       const stdout = await runQualificationInvocation({
         providerId,
@@ -762,12 +777,13 @@ async function executeRepositoryGroundingCheck({
       ...buildQualificationSupervisorOptions(providerId, timeoutMs, idleTimeoutMs),
       contextEnv: toContextEnv(runtimeEnv),
     };
+    const runId = randomUUID();
     const parsed = invocation.transport === "acp-stdio"
-      ? await runProviderInvocation(
+      ? await runOwnedQualificationProbe(runId, () => runProviderInvocation(
           bot,
           invocation,
           fixture.cwd,
-          { ...supervisorOptions, bot },
+          { ...supervisorOptions, bot, eventContext: { runId, bot, chatId: "qualification", chatKey: `qualification:${providerId}:grounding` } },
           {
             prompt: REPOSITORY_GROUNDING_PROBE,
             sessionId: null,
@@ -781,8 +797,8 @@ async function executeRepositoryGroundingCheck({
             effort: null,
             toolMode: "default",
           },
-          { conversationId: `qualify:${providerId}:grounding`, runId: randomUUID() },
-        )
+          { conversationId: `qualify:${providerId}:grounding`, runId },
+        ))
       : parseCliResult({
           bot,
           stdout: await runQualificationInvocation({
