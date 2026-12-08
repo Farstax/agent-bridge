@@ -27,7 +27,11 @@ interface TaskPayload {
   destination: Endpoint;
   workspace: string;
   prompt: string;
+  taskId?: number;
+  questionId?: number;
 }
+
+type OperationKind = "task" | "question" | "reply";
 
 const endpoint = (session: OutwardAcpSessionRecord): Endpoint => ({
   surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId, sessionId: session.sessionId,
@@ -62,48 +66,123 @@ export function discoverWorkstreams(db: BridgeDb, authority: CollaborationRunAut
   });
 }
 
-/** Accept once in the same transaction as the durable queue row. A retry
- * cannot become a second task after ordinary ACP receipt expiry. */
+function operationPayload(authority: CollaborationRunAuthority, source: OutwardAcpSessionRecord,
+  target: OutwardAcpSessionRecord, operationId: string, prompt: string): TaskPayload {
+  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) throw new Error("invalid collaboration operation ID");
+  if (!prompt.trim() || Buffer.byteLength(prompt, "utf8") > 16 * 1024) throw new Error("invalid collaboration text");
+  return { version: 1, originRunId: authority.runId, operationId,
+    source: endpoint(source), destination: endpoint(target), workspace: source.cwd, prompt };
+}
+
+function authorisedTarget(db: BridgeDb, source: OutwardAcpSessionRecord, targetSessionId: string): OutwardAcpSessionRecord {
+  const target = new OutwardAcpSessionRepository(db.raw).get(targetSessionId);
+  if (!target || target.archivedAt || target.cwd !== source.cwd || target.sessionId === source.sessionId) {
+    throw new Error("collaboration destination is not an authorised active Workstream");
+  }
+  return target;
+}
+
+/** One durable admission for every operation; a reply closes its question only
+ * in the same transaction that admits the independent queue row. */
+function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload, question?: EventReceipt): EventReceipt {
+  const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([payload.source.chatKey, payload.operationId]);
+  const prior = db.getEventReceiptByIdempotencyKey(idempotencyKey);
+  if (prior) {
+    const accepted = JSON.parse(prior.payload_json) as TaskPayload;
+    if (prior.source !== "workstream-collaboration" || prior.event_kind !== kind || prior.authority_scope !== payload.workspace ||
+        JSON.stringify({ ...accepted, originRunId: payload.originRunId }) !== JSON.stringify(payload) ||
+        (question && (question.status !== "completed" || question.result_reference !== String(prior.id)))) {
+      throw new Error("collaboration operation ID already names different work");
+    }
+    return prior;
+  }
+  if (question && question.status !== "dispatching") throw new Error("question already answered or unavailable");
+  if (kind !== "question") {
+    if (db.getSetting("outward-stop-fence:" + payload.destination.chatKey)) throw new Error("destination Workstream is stopping");
+    if (db.pendingMsgCount(payload.destination.surfaceIdentity, payload.destination.chatKey) >= MAX_QUEUE_DEPTH) {
+      throw new Error("destination Workstream queue is full");
+    }
+  }
+  const now = new Date().toISOString();
+  const { receipt, created } = db.admitEventReceipt({
+    event_id: payload.operationId, source: "workstream-collaboration", event_kind: kind,
+    idempotency_key: idempotencyKey, received_at: now, occurred_at: now,
+    payload_json: JSON.stringify(payload), authority_scope: payload.workspace,
+  });
+  if (!created || !db.claimEventReceiptDispatch(receipt.id)) throw new Error("collaboration receipt admission lost");
+  if (kind !== "question") {
+    db.enqueueMsg(payload.destination.surfaceIdentity, payload.destination.chatKey, {
+      prompt: payload.prompt, chatId: payload.destination.sessionId, chatType: "acp",
+      scheduledOccurrenceKey: WORKSTREAM_COLLABORATION_PREFIX + receipt.id,
+    });
+  }
+  if (question) {
+    db.finishEventReceipt(question.id, { status: "completed", result_reference: String(receipt.id), preservePayload: true });
+    if (db.getEventReceipt(question.id)?.result_reference !== String(receipt.id)) throw new Error("question answer authority lost");
+  }
+  return db.getEventReceipt(receipt.id)!;
+}
+
+function taskReceipt(db: BridgeDb, taskId: number | undefined, workspace: string): { receipt: EventReceipt; payload: TaskPayload } {
+  const receipt = taskId === undefined ? null : db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + taskId);
+  if (!receipt || receipt.event_kind !== "task" || receipt.authority_scope !== workspace ||
+      !["run_created", "completed"].includes(receipt.status)) throw new Error("collaboration task unavailable");
+  return { receipt, payload: JSON.parse(receipt.payload_json) as TaskPayload };
+}
+
+function sameEndpoint(a: Endpoint, b: Endpoint): boolean {
+  return a.surfaceIdentity === b.surfaceIdentity && a.chatKey === b.chatKey && a.sessionId === b.sessionId;
+}
+
+/** Accept once in the same transaction as the durable queue row. */
 export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, input: {
   operationId: string; targetSessionId: string; prompt: string;
 }): EventReceipt {
-  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.operationId)) throw new Error("invalid collaboration operation ID");
-  if (!input.prompt.trim() || Buffer.byteLength(input.prompt, "utf8") > 16 * 1024) throw new Error("invalid collaboration task text");
   return db.runInTransaction(() => {
     const source = activeSource(db, authority);
-    const target = new OutwardAcpSessionRepository(db.raw).get(input.targetSessionId);
-    if (!target || target.archivedAt || target.cwd !== source.cwd || target.sessionId === source.sessionId) {
-      throw new Error("collaboration destination is not an authorised active Workstream");
+    const target = authorisedTarget(db, source, input.targetSessionId);
+    return acceptOperation(db, "task", operationPayload(authority, source, target, input.operationId, input.prompt));
+  });
+}
+
+export function askWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, operationId: string, prompt: string): EventReceipt {
+  return db.runInTransaction(() => {
+    const source = activeSource(db, authority);
+    const active = db.getActiveWorkstreamCollaborationForRun(authority.runId);
+    if (!active || !["task", "reply"].includes(active.event_kind)) throw new Error("questions require an active delegated task");
+    const current = JSON.parse(active.payload_json) as TaskPayload;
+    const task = taskReceipt(db, active.event_kind === "task" ? active.id : current.taskId, source.cwd);
+    const target = authorisedTarget(db, source, task.payload.source.sessionId);
+    if (!sameEndpoint(task.payload.destination, endpoint(source)) || !sameEndpoint(task.payload.source, endpoint(target))) {
+      throw new Error("question task authority lost");
     }
-    const payload: TaskPayload = {
-      version: 1, originRunId: authority.runId, operationId: input.operationId,
-      source: endpoint(source), destination: endpoint(target), workspace: source.cwd, prompt: input.prompt,
-    };
-    const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([source.conversationId, input.operationId]);
-    const prior = db.getEventReceiptByIdempotencyKey(idempotencyKey);
-    if (prior) {
-      const accepted = JSON.parse(prior.payload_json) as TaskPayload;
-      if (prior.source !== "workstream-collaboration" || prior.authority_scope !== source.cwd ||
-          JSON.stringify({ ...accepted, originRunId: authority.runId }) !== JSON.stringify(payload)) {
-        throw new Error("collaboration operation ID already names different work");
-      }
-      return prior;
-    }
-    if (db.pendingMsgCount(OUTWARD_ACP_SURFACE, target.conversationId) >= MAX_QUEUE_DEPTH) {
-      throw new Error("destination Workstream queue is full");
-    }
-    const now = new Date().toISOString();
-    const { receipt, created } = db.admitEventReceipt({
-      event_id: input.operationId, source: "workstream-collaboration", event_kind: "task",
-      idempotency_key: idempotencyKey, received_at: now, occurred_at: now,
-      payload_json: JSON.stringify(payload), authority_scope: source.cwd,
-    });
-    if (!created || !db.claimEventReceiptDispatch(receipt.id)) throw new Error("collaboration receipt admission lost");
-    db.enqueueMsg(OUTWARD_ACP_SURFACE, target.conversationId, {
-      prompt: input.prompt, chatId: target.sessionId, chatType: "acp",
-      scheduledOccurrenceKey: WORKSTREAM_COLLABORATION_PREFIX + receipt.id,
-    });
-    return db.getEventReceipt(receipt.id)!;
+    return acceptOperation(db, "question", { ...operationPayload(authority, source, target, operationId, prompt), taskId: task.receipt.id });
+  });
+}
+
+export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, operationId: string, questionId: string, answer: string): EventReceipt {
+  return db.runInTransaction(() => {
+    const source = activeSource(db, authority);
+    const question = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + questionId);
+    if (!question || question.event_kind !== "question" || question.authority_scope !== source.cwd) throw new Error("question unavailable");
+    const asked = JSON.parse(question.payload_json) as TaskPayload;
+    const task = taskReceipt(db, asked.taskId, source.cwd);
+    const target = authorisedTarget(db, source, asked.source.sessionId);
+    const askingRun = db.getRun(asked.originRunId);
+    if (!sameEndpoint(asked.destination, endpoint(source)) || !sameEndpoint(asked.source, endpoint(target)) ||
+        !sameEndpoint(task.payload.source, asked.destination) || !sameEndpoint(task.payload.destination, asked.source) ||
+        !askingRun || askingRun.surface_identity !== asked.source.surfaceIdentity || askingRun.chat_id !== asked.source.chatKey ||
+        !["running", "done"].includes(askingRun.status)) throw new Error("question reply authority lost");
+    if (!answer.trim() || Buffer.byteLength(answer, "utf8") > 16 * 1024) throw new Error("invalid collaboration reply");
+    const prompt = [
+      `[Workstream reply to task ${task.payload.operationId}, question ${asked.operationId}]`,
+      "Original delegated objective:", task.payload.prompt, "Question:", asked.prompt, "Reply:", answer,
+    ].join("\n");
+    // The individual fields were bounded when admitted; allow their combined
+    // prompt without increasing the ordinary single-field input limit.
+    return acceptOperation(db, "reply", {
+      ...operationPayload(authority, source, target, operationId, answer), prompt, taskId: task.receipt.id, questionId: question.id,
+    }, question);
   });
 }
 
@@ -119,7 +198,17 @@ export function authorisedOutwardCollaboration(
     const source = sessions.get(payload.source.sessionId);
     const target = sessions.get(payload.destination.sessionId);
     const origin = db.getRun(payload.originRunId);
-    return Boolean(payload.version === 1 && receipt.event_kind === "task" && source && target && origin &&
+    if (receipt.event_kind === "reply") {
+      const question = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId);
+      if (!question || question.event_kind !== "question" || question.status !== "completed" ||
+          question.result_reference !== String(receipt.id) || question.authority_scope !== payload.workspace) return false;
+      const asked = JSON.parse(question.payload_json) as TaskPayload;
+      const task = taskReceipt(db, payload.taskId, payload.workspace);
+      if (asked.taskId !== task.receipt.id || !sameEndpoint(asked.source, payload.destination) ||
+          !sameEndpoint(asked.destination, payload.source) || !sameEndpoint(task.payload.source, payload.source) ||
+          !sameEndpoint(task.payload.destination, payload.destination)) return false;
+    }
+    return Boolean(payload.version === 1 && ["task", "reply"].includes(receipt.event_kind) && source && target && origin &&
       receipt.authority_scope === payload.workspace && source.cwd === payload.workspace &&
       target.cwd === payload.workspace && canonicalWorkspace(payload.workspace) && !target.archivedAt &&
       payload.source.surfaceIdentity === OUTWARD_ACP_SURFACE &&
@@ -135,13 +224,22 @@ export function authorisedOutwardCollaboration(
 /** Passive reports are a read-only projection of immutable terminal receipts.
  * The stable task receipt ID is also the report ID; reload cannot publish a
  * second logical message and reporting never admits another Run. */
-export function listCollaborationReports(db: BridgeDb, session: OutwardAcpSessionRecord): Array<{
+export function listCollaborationMessages(db: BridgeDb, session: OutwardAcpSessionRecord): Array<{
   id: string; role: "assistant"; text: string; createdAt: string; state: "complete";
 }> {
   return new EventReceiptRepository(db.raw)
-    .listCollaborationReports(session.cwd, session.sessionId, session.conversationId)
+    .listCollaborationMessages(session.cwd, session.sessionId, session.conversationId)
     .map(receipt => {
       const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+      if (receipt.event_kind === "question") {
+        return {
+          id: "collaboration-question:" + receipt.id,
+          role: "assistant",
+          text: `[Workstream question ${receipt.id} (${receipt.status === "completed" ? "answered" : "open"})] From ${payload.source.sessionId}, task ${payload.taskId}:\n${payload.prompt}`,
+          createdAt: receipt.received_at,
+          state: "complete",
+        };
+      }
       const linked = receipt.result_reference ? db.getRun(receipt.result_reference) : null;
       const run = linked && linked.surface_identity === payload.destination.surfaceIdentity &&
         linked.chat_id === payload.destination.chatKey ? linked : null;
@@ -160,6 +258,7 @@ export function listCollaborationReports(db: BridgeDb, session: OutwardAcpSessio
         role: "assistant",
         text: [
           `[Workstream report] Task ${payload.operationId} from ${payload.destination.sessionId}: ${disposition}.`,
+          ...(payload.taskId ? [`Original task: ${payload.taskId}; question: ${payload.questionId}.`] : []),
           run ? `Settled Run: ${run.run_id}.` : "No settled Run reference available.",
           ...(evidence ? [`Provider/Run evidence (not independently verified):\n${evidence}`] : []),
         ].join("\n"),
@@ -196,13 +295,16 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
   try {
     const [command, operationId, targetSessionId, prompt] = args;
     if (command === "list" && args.length === 1) return JSON.stringify(discoverWorkstreams(db, authority));
-    if (command === "reports" && args.length === 1) {
-      return JSON.stringify(db.runInTransaction(() => listCollaborationReports(db, activeSource(db, authority))));
+    if (command === "inbox" && args.length === 1) {
+      return JSON.stringify(db.runInTransaction(() => listCollaborationMessages(db, activeSource(db, authority))));
     }
-    if (command === "delegate" && args.length === 4) {
-      const receipt = delegateWorkstream(db, authority, { operationId, targetSessionId, prompt });
-      return JSON.stringify({ operationId: receipt.event_id, receiptId: receipt.id, receiptStatus: receipt.status, runId: receipt.run_id });
-    }
-    throw new Error("expected list, reports or delegate OPERATION_ID SESSION_ID TASK_TEXT");
+    const receipt = command === "delegate" && args.length === 4
+      ? delegateWorkstream(db, authority, { operationId, targetSessionId, prompt })
+      : command === "ask" && args.length === 3
+        ? askWorkstream(db, authority, operationId, targetSessionId)
+        : command === "reply" && args.length === 4
+          ? replyWorkstream(db, authority, operationId, targetSessionId, prompt) : null;
+    if (!receipt) throw new Error("expected list, inbox, delegate OPERATION_ID SESSION_ID TASK_TEXT, ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
+    return JSON.stringify({ operationId: receipt.event_id, receiptId: receipt.id, receiptStatus: receipt.status, runId: receipt.run_id });
   } finally { db.close(); }
 }

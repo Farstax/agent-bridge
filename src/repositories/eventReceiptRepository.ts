@@ -82,14 +82,18 @@ export class EventReceiptRepository {
     ).get(source, status) as { n: number }).n);
   }
 
-  listCollaborationReports(workspace: string, sessionId: string, chatKey: string): EventReceipt[] {
+  listCollaborationMessages(workspace: string, sessionId: string, chatKey: string): EventReceipt[] {
     return this.db.prepare(`SELECT * FROM event_receipts
-      WHERE source = 'workstream-collaboration' AND event_kind = 'task'
-        AND authority_scope = ? AND status IN ('completed','failed','cancelled','ambiguous')
-        AND json_extract(payload_json, '$.source.sessionId') = ?
-        AND json_extract(payload_json, '$.source.chatKey') = ?
-        AND json_extract(payload_json, '$.source.surfaceIdentity') = 'acp:outward'
-      ORDER BY id`).all(workspace, sessionId, chatKey) as EventReceipt[];
+      WHERE source = 'workstream-collaboration' AND authority_scope = ? AND (
+        (event_kind IN ('task','reply') AND status IN ('completed','failed','cancelled','ambiguous')
+          AND json_extract(payload_json, '$.source.sessionId') = ?
+          AND json_extract(payload_json, '$.source.chatKey') = ?
+          AND json_extract(payload_json, '$.source.surfaceIdentity') = 'acp:outward')
+        OR (event_kind = 'question' AND status IN ('dispatching','completed')
+          AND json_extract(payload_json, '$.destination.sessionId') = ?
+          AND json_extract(payload_json, '$.destination.chatKey') = ?
+          AND json_extract(payload_json, '$.destination.surfaceIdentity') = 'acp:outward'))
+      ORDER BY id`).all(workspace, sessionId, chatKey, sessionId, chatKey) as EventReceipt[];
   }
 
   getActiveCollaborationForRun(runId: string): EventReceipt | null {

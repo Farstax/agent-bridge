@@ -1,6 +1,6 @@
 import type { BridgeDb } from "../db.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
-import { listCollaborationReports } from "../workstreamCollaboration.js";
+import { listCollaborationMessages } from "../workstreamCollaboration.js";
 
 // Display-only submitted prompts. These live in the guest's existing SQLite
 // settings table; they are never claimable queue work or provider context.
@@ -74,6 +74,6 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
   // Shared-role database fixtures and installations have no outward sessions.
   const session = db.raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outward_acp_sessions'").get()
     ? new OutwardAcpSessionRepository(db.raw).get(sessionId) : null;
-  return [...queued, ...(session ? listCollaborationReports(db, session) : [])]
+  return [...queued, ...(session ? listCollaborationMessages(db, session) : [])]
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 }
