@@ -79,6 +79,23 @@ describe("EventStore", () => {
     const accepted = JSON.parse(requestWorkstreamCollaboration(["delegate", request.operationId, target.sessionId, request.prompt], env));
     const receipt = db.getEventReceipt(accepted.receiptId)!;
     const payload = receipt.payload_json;
+    const { listQueuedDisplay } = await import("../src/acpServer/queuedDisplay.js");
+    const assertReport = (status: string, runId: string, detail?: string) => {
+      const reports = listQueuedDisplay(db, source.sessionId);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toMatchObject({ role: "assistant", state: "complete" });
+      for (const value of [request.operationId, target.sessionId, status, runId, detail].filter(Boolean)) {
+        expect(reports[0]!.text).toContain(value);
+      }
+      expect(listQueuedDisplay(db, target.sessionId)).toEqual([]);
+      expect(listQueuedDisplay(db, "other-workspace")).toEqual([]);
+      expect(db.getRecentConvTurns(source.conversationId, 20, undefined, originIdentity.surfaceIdentity)).toEqual([]);
+      expect(db.pendingMsgCount(originIdentity.surfaceIdentity, originIdentity.chatKey)).toBe(0);
+      const reopened = openDb(dbPath, { databaseRole: "interactive" });
+      try { expect(listQueuedDisplay(reopened, source.sessionId)).toEqual(reports); }
+      finally { reopened.close(); }
+    };
+    expect(listQueuedDisplay(db, source.sessionId)).toEqual([]);
     expect(delegateWorkstream(db, authority, request).id).toBe(receipt.id);
     expect(() => delegateWorkstream(db, authority, { ...request, prompt: "different" })).toThrow(/different work/);
     expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(1);
@@ -106,11 +123,13 @@ describe("EventStore", () => {
       expect(EventStore.settleAcceptedRun(db, { lane, runId: "delegated-run", pendingIds: [row], correlationKeys: [key], terminal: { status: "done", store } })).toEqual({ kind: "terminal", status: "done" });
       expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "run_created", run_id: "delegated-run", payload_json: payload });
       expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
+      expect(listQueuedDisplay(db, source.sessionId)).toEqual([]);
       await db.settleLaneRun(lane, "delegated-run");
       db.unlock(lane);
       if (outcome === "cancelled-wake") {
         expect(cancelPendingRunContinuation(db, "delegated-run", "user stop")).toBe(true);
         expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "delegated-run", payload_json: payload });
+        assertReport("cancelled", "delegated-run");
         return;
       }
       const claim = claimDueRunContinuation(db, "delegated-run", now + 5001)!;
@@ -124,12 +143,14 @@ describe("EventStore", () => {
         expect(db.getEventReceipt(receipt.id)?.status).toBe("run_created");
         expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "cancelled", reason: "user stop" } })).toEqual({ kind: "terminal", status: "cancelled" });
         expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "successor", payload_json: payload });
+        assertReport("cancelled", "successor");
         return;
       }
       recordRunOutcome(db, { runId: "successor", ...identity, provider: "codex", status: "complete", detail: "check finished", lock: successorLane });
       successor.queueCompleted(type.runCompleted({ runId: "successor", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "final result", sessionId: "specialist-native" }));
       expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "done", store: successor } })).toEqual({ kind: "terminal", status: "done" });
       expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "completed", result_reference: "successor", payload_json: payload });
+      assertReport("complete", "successor", "final result");
       return;
     }
     expect(EventStore.settleAcceptedRun(db, {
@@ -141,6 +162,7 @@ describe("EventStore", () => {
     expect(db.getEventReceiptByIdempotencyKey(receipt.idempotency_key)).toMatchObject({
       id: receipt.id, run_id: "delegated-run", status: "failed", payload_json: payload,
     });
+    assertReport("failed", "delegated-run", "provider failed");
   });
 
   it("collect(run.started) inserts the run row and start event", async () => {
