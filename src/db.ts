@@ -18,6 +18,14 @@ export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
 /** Durable correlation key prefix for ordinary continuation queue rows. */
 export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
+/** Collaboration operations have independent task authority, even in augment mode. */
+export const WORKSTREAM_COLLABORATION_PREFIX = "workstream-collaboration:v1:";
+
+export function requiresIndependentQueueRun(key: string | null | undefined): boolean {
+  return key === BTW_PENDING_OCCURRENCE_KEY
+    || key?.startsWith(RUN_CONTINUATION_PREFIX) === true
+    || key?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) === true;
+}
 import { AUGMENT_FALLBACK_SETTING_PREFIX } from "./augmentFallback.js";
 import { RunRepository, type RunningRun } from "./repositories/runRepository.js";
 import { SessionRepository } from "./repositories/sessionRepository.js";
@@ -893,6 +901,9 @@ export class BridgeDb {
     assertExecutionScope(handle.surface, handle.chatKey);
     return this.runInTransaction(() => {
       if (!this.ownsLock(handle)) return false;
+      const row = this.raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE id = ?")
+        .get(id) as { key: string | null } | undefined;
+      if (!row || requiresIndependentQueueRun(row.key)) return false;
       const update = this.raw.prepare(`
         UPDATE pending_messages SET attachments_json = ?
         WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'queued'
@@ -991,9 +1002,11 @@ export class BridgeDb {
   markPendingSteered(handle: ExecutionLaneHandle, ids: readonly number[]): boolean {
     if (!this.raw.inTransaction || !this.ownsLock(handle)) return false;
     const runs = this.runs.listRunningRuns(handle.surface).filter((run) => run.chat_id === handle.chatKey);
+    const readKey = this.raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE id = ?");
     if (runs.length !== 1 || ids.some((id) => {
       const admission = this.getPendingAdmission(handle, id);
-      return !admission || admission.admittedRunId || admission.steeredRunId;
+      const row = readKey.get(id) as { key: string | null } | undefined;
+      return !admission || admission.admittedRunId || admission.steeredRunId || !row || requiresIndependentQueueRun(row.key);
     })) return false;
     const mark = this.raw.prepare("UPDATE pending_messages SET steered_run_id = ? WHERE id = ?");
     for (const id of ids) mark.run(runs[0].run_id, id);
@@ -1183,10 +1196,8 @@ export class BridgeDb {
         }
         if (rows.length !== wanted.size) return [];
       }
-      // Side questions and ordinary wakes carry their own authority and
-      // cannot be merged into an unrelated augmented objective.
-      const boundary = rows.findIndex((row) => row.scheduledOccurrenceKey === BTW_PENDING_OCCURRENCE_KEY ||
-        row.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX));
+      // Independent operations carry their own authority and cannot be merged.
+      const boundary = rows.findIndex((row) => requiresIndependentQueueRun(row.scheduledOccurrenceKey));
       if (boundary >= 0) rows.splice(boundary === 0 ? 1 : boundary);
       if (rows.length === 0) return [];
       const claimedAt = new Date().toISOString();
@@ -1213,7 +1224,7 @@ export class BridgeDb {
         FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' ORDER BY id ASC
       `).all(handle.surface, handle.chatKey) as Array<{ id: number; key: string | null; attachments: string | null; admitted: string | null; steered: string | null }>;
       const boundary = queued.findIndex((row) => row.admitted || row.steered || JSON.parse(row.attachments || "[]").length > 0
-        || row.key === BTW_PENDING_OCCURRENCE_KEY || row.key?.startsWith(RUN_CONTINUATION_PREFIX));
+        || requiresIndependentQueueRun(row.key));
       const ids = (boundary < 0 ? queued : queued.slice(0, boundary)).map((row) => row.id);
       return ids.length ? this.claimPendingMsgs(handle, ids) : [];
     });
