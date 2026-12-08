@@ -46,6 +46,8 @@ describe("BridgeDb ordinary Run state", () => {
     expect(db.attachAugmentContext(lane, delegation, "unrelated active prompt", [])).toBe(false);
     expect(db.attachAugmentContext(lane, reply, "unrelated active prompt", [])).toBe(false);
     expect(db.claimPendingMsgs(lane).map(row => row.id)).toEqual([delegation]);
+    db.insertRun("active", { surfaceIdentity: surface, chatKey: chat }, "codex");
+    expect(db.runInTransaction(() => db.markPendingSteered(lane, [delegation]))).toBe(false);
     expect(db.completePendingMsgs(lane, [delegation])).toBe(true);
     expect(db.claimPendingMsgs(lane).map(row => row.id)).toEqual([reply]);
     expect(db.completePendingMsgs(lane, [reply])).toBe(true);

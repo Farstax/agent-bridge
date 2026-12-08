@@ -73,7 +73,7 @@ import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
 import { authoriseQueuedWake, retireAdmittedMessages, settleQueueCorrelation, steerClaimedMessages, type QueueProjection } from "./queueDisposition.js";
 import type { RunningRun } from "./repositories/runRepository.js";
-import { BTW_PENDING_OCCURRENCE_KEY, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
+import { BTW_PENDING_OCCURRENCE_KEY, requiresIndependentQueueRun, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity, type RunExecutionCapacity } from "./executionCapacity.js";
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
@@ -1475,9 +1475,11 @@ export class BridgeEngine {
       const task = this.laneCoordinator.getAugmentedTask(executionLane);
       if (!task || this.db.listRunningRuns(this.surfaceIdentity).every((run) => run.chat_id !== chatKey)) return null;
       const activeIds = new Set(task.activeRowIds ?? []);
-      const pendingRows = () => this.db.dequeueMsgs(this.surfaceIdentity, chatKey).filter((row) =>
-        !activeIds.has(row.id) && row.scheduledOccurrenceKey !== BTW_PENDING_OCCURRENCE_KEY
-          && !row.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX));
+      const pendingRows = () => {
+        const rows = this.db.dequeueMsgs(this.surfaceIdentity, chatKey).filter(row => !activeIds.has(row.id));
+        const boundary = rows.findIndex(row => requiresIndependentQueueRun(row.scheduledOccurrenceKey));
+        return boundary < 0 ? rows : rows.slice(0, boundary);
+      };
       const persistFallback = () => {
         const first = pendingRows()[0];
         if (!first) return false;
