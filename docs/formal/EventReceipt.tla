@@ -16,8 +16,8 @@ Duplicate == /\ status # "absent" /\ UNCHANGED vars
 Claim == /\ status = "received" /\ status' = "dispatching" /\ dispatches' = dispatches + 1
          /\ UNCHANGED <<kind, links, ambiguousEver, yielded, replies>>
 Link == /\ links = 0
-        /\ (kind = "ingress" /\ status \in {"received", "dispatching", "completed"}
-            \/ kind = "task" /\ status = "dispatching")
+        /\ ((kind = "ingress" /\ status \in {"received", "dispatching", "completed"})
+            \/ (kind = "task" /\ status = "dispatching"))
         /\ links' = 1 /\ status' = IF status = "completed" THEN status ELSE "run_created"
         /\ UNCHANGED <<kind, dispatches, ambiguousEver, yielded, replies>>
 Yield == /\ kind = "task" /\ status = "run_created" /\ ~yielded
@@ -41,7 +41,7 @@ TypeOK == /\ kind \in {"ingress", "task", "question"}
           /\ dispatches \in Nat /\ replies \in Nat
 OneDispatch == dispatches <= 1
 AmbiguityTerminal == ambiguousEver => status = "ambiguous"
-NoPrematureTaskCompletion == kind = "task" /\ status = "completed" => links > 0 /\ ~yielded
+NoPrematureTaskCompletion == (kind = "task" /\ status = "completed") => (links > 0 /\ ~yielded)
 OneQuestionReply == /\ replies <= 1
-                    /\ (kind = "question" /\ status = "completed") <=> replies = 1
+                    /\ ((kind = "question" /\ status = "completed") <=> (replies = 1))
 =============================================================================
