@@ -168,6 +168,49 @@ describe("outward ACP busy-message admission over real stdio", () => {
     }
   }, 60000);
 
+  it("keeps the queued receipt and original attachment when saving Augment context fails", async () => {
+    const client = agent();
+    await client.initialize();
+    const sid = await session(client);
+    await client.request("_agent-bridge/commands/run", {
+      sessionId: sid, cwd: root, command: "queue_mode", select: "queue_mode:augment",
+    });
+
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const conversationId = new OutwardAcpSessionRepository(db.raw).get(sid)!.conversationId;
+    db.raw.exec(`CREATE TRIGGER reject_augment_context BEFORE INSERT ON settings
+      WHEN NEW.key GLOB 'augment-fallback:v1:*'
+      BEGIN SELECT RAISE(ABORT, 'fixture Augment context write refused'); END;`);
+    const first = prompt(client, sid, "hold:original");
+    try {
+      await waitFor(() => executions().length === 1);
+      const meta = { ...OPT_IN, "agent-bridge/request-id": "augment-write-failure" };
+      const file = { type: "resource", resource: { uri: "file:///note.txt", mimeType: "text/plain", text: "original queue attachment" } };
+      const response = await prompt(client, sid, "follow-up", meta, [file]);
+      expect(response.error).toBeUndefined();
+      const [row] = db.dequeueMsgs("acp:outward", conversationId);
+      expect(response.result._meta["agent-bridge"]).toMatchObject({
+        outcome: "queued", mode: "augment", requestId: "augment-write-failure", queueId: row.id,
+      });
+      expect(row.prompt).toBe("follow-up\n\n[Attached file: 01-note.txt]");
+      expect(db.getAugmentContext(row.id)).toBeNull();
+      expect(readdirSync(root).filter((name) => name.startsWith(".agent-bridge-queued-attachments-"))).toHaveLength(1);
+      await waitFor(() => client.stderr.includes("fixture Augment context write refused"));
+      const replay = await prompt(client, sid, "follow-up", meta, [file]);
+      expect(replay.result._meta["agent-bridge"]).toMatchObject({ outcome: "queued", queueId: row.id });
+      expect(db.pendingMsgCount("acp:outward", conversationId)).toBe(1);
+
+      release("original");
+      expect((await first).result.stopReason).toBe("end_turn");
+      await waitFor(() => executions().length === 2);
+      expect(executions()[1]).toMatchObject({ prompt: row.prompt, attachments: ["original queue attachment"] });
+      await waitFor(() => readdirSync(root).every((name) => !name.startsWith(".agent-bridge-queued-attachments-")));
+    } finally {
+      release("original");
+      db.close();
+    }
+  }, 60000);
+
   it("requires a stable request ID when a client opts into busy-message admission", async () => {
     const client = agent(); await client.initialize();
     const sid = await session(client);
