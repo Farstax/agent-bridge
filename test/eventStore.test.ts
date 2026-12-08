@@ -43,7 +43,7 @@ describe("EventStore", () => {
     expect(db.hasAnyPendingMessageId(surfaceIdentity, identity.chatKey, [id])).toBe(false);
   });
 
-  it.each(["failed", "continued"])("correlates a delegated Workstream through %s settlement", async (outcome) => {
+  it.each(["failed", "continued", "cancelled-wake", "cancelled-successor"])("correlates a delegated Workstream through %s settlement", async (outcome) => {
     db.close();
     rmSync(dbPath, { force: true });
     db = openDb(dbPath, { databaseRole: "interactive" });
@@ -92,10 +92,10 @@ describe("EventStore", () => {
     expect(db.claimNextPendingMsg(lane)?.id).toBe(row);
     new EventStore(db, identity).admitRun("delegated-run", identity.chatKey, "codex", { handle: lane, ids: [row] });
     expect(db.getEventReceipt(receipt.id)).toMatchObject({ run_id: "delegated-run", status: "run_created" });
-    if (outcome === "continued") {
+    if (outcome !== "failed") {
       const { type } = await import("../src/events/types.js");
       const { recordRunOutcome } = await import("../src/runOutcome.js");
-      const { requestRunContinuation, claimDueRunContinuation, linkRunContinuationRun } = await import("../src/runContinuation.js");
+      const { requestRunContinuation, claimDueRunContinuation, linkRunContinuationRun, cancelPendingRunContinuation } = await import("../src/runContinuation.js");
       const { persistProviderSession } = await import("../src/providers/sessionRuntime.js");
       const now = Date.now();
       recordRunOutcome(db, { runId: "delegated-run", ...identity, provider: "codex", status: "continue", detail: "await check", lock: lane });
@@ -108,12 +108,24 @@ describe("EventStore", () => {
       expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
       await db.settleLaneRun(lane, "delegated-run");
       db.unlock(lane);
+      if (outcome === "cancelled-wake") {
+        expect(cancelPendingRunContinuation(db, "delegated-run", "user stop")).toBe(true);
+        expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "delegated-run", payload_json: payload });
+        return;
+      }
       const claim = claimDueRunContinuation(db, "delegated-run", now + 5001)!;
       expect(claim?.claimToken).toBeTruthy();
       const successorLane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
       const successor = new EventStore(db, identity);
       successor.admitRun("successor", identity.chatKey, "codex", { handle: successorLane, ids: [] });
       expect(linkRunContinuationRun(db, claim.id, "successor", claim.claimToken, "codex", successorLane)).toBe(true);
+      if (outcome === "cancelled-successor") {
+        expect(cancelPendingRunContinuation(db, claim.id, "user stop")).toBe(true);
+        expect(db.getEventReceipt(receipt.id)?.status).toBe("run_created");
+        expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "cancelled", reason: "user stop" } })).toEqual({ kind: "terminal", status: "cancelled" });
+        expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "successor", payload_json: payload });
+        return;
+      }
       recordRunOutcome(db, { runId: "successor", ...identity, provider: "codex", status: "complete", detail: "check finished", lock: successorLane });
       successor.queueCompleted(type.runCompleted({ runId: "successor", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "final result", sessionId: "specialist-native" }));
       expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "done", store: successor } })).toEqual({ kind: "terminal", status: "done" });
