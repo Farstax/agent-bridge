@@ -1,0 +1,128 @@
+import { realpathSync, statSync } from "node:fs";
+import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
+import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./repositories/outwardAcpSessionRepository.js";
+import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
+
+export interface CollaborationRunAuthority {
+  runId: string;
+  provider: string;
+  lane: ExecutionLaneHandle;
+  sessionId: string;
+}
+
+interface Endpoint {
+  surfaceIdentity: string;
+  chatKey: string;
+  sessionId: string;
+}
+
+interface TaskPayload {
+  version: 1;
+  originRunId: string;
+  operationId: string;
+  source: Endpoint;
+  destination: Endpoint;
+  workspace: string;
+  prompt: string;
+}
+
+const endpoint = (session: OutwardAcpSessionRecord): Endpoint => ({
+  surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId, sessionId: session.sessionId,
+});
+
+function canonicalWorkspace(cwd: string): boolean {
+  try { return realpathSync(cwd) === cwd && statSync(cwd).isDirectory(); }
+  catch { return false; }
+}
+
+/** Derive the outward client's workspace from the active Run, never from a
+ * caller-supplied cwd or actor ID. Native surfaces need explicit grants. */
+function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): OutwardAcpSessionRecord {
+  if (authority.lane.surface !== OUTWARD_ACP_SURFACE ||
+      !db.hasActiveRunFence(authority.runId, authority.provider, authority.lane)) {
+    throw new Error("collaboration requires an active authorised outward Run");
+  }
+  const source = new OutwardAcpSessionRepository(db.raw).get(authority.sessionId);
+  if (!source || source.archivedAt || source.conversationId !== authority.lane.chatKey ||
+      !canonicalWorkspace(source.cwd)) throw new Error("collaboration source Workstream authority lost");
+  return source;
+}
+
+export function discoverWorkstreams(db: BridgeDb, authority: CollaborationRunAuthority): Array<{ sessionId: string; title: string | null }> {
+  return db.runInTransaction(() => {
+    const source = activeSource(db, authority);
+    return new OutwardAcpSessionRepository(db.raw).list(source.cwd)
+      .filter(session => session.sessionId !== source.sessionId)
+      .map(session => ({ sessionId: session.sessionId, title: session.title ?? null }));
+  });
+}
+
+/** Accept once in the same transaction as the durable queue row. A retry
+ * cannot become a second task after ordinary ACP receipt expiry. */
+export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, input: {
+  operationId: string; targetSessionId: string; prompt: string;
+}): EventReceipt {
+  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.operationId)) throw new Error("invalid collaboration operation ID");
+  if (!input.prompt.trim() || Buffer.byteLength(input.prompt, "utf8") > 16 * 1024) throw new Error("invalid collaboration task text");
+  return db.runInTransaction(() => {
+    const source = activeSource(db, authority);
+    const target = new OutwardAcpSessionRepository(db.raw).get(input.targetSessionId);
+    if (!target || target.archivedAt || target.cwd !== source.cwd || target.sessionId === source.sessionId) {
+      throw new Error("collaboration destination is not an authorised active Workstream");
+    }
+    const payload: TaskPayload = {
+      version: 1, originRunId: authority.runId, operationId: input.operationId,
+      source: endpoint(source), destination: endpoint(target), workspace: source.cwd, prompt: input.prompt,
+    };
+    const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([source.conversationId, input.operationId]);
+    const prior = db.getEventReceiptByIdempotencyKey(idempotencyKey);
+    if (prior) {
+      const accepted = JSON.parse(prior.payload_json) as TaskPayload;
+      if (prior.source !== "workstream-collaboration" || prior.authority_scope !== source.cwd ||
+          JSON.stringify({ ...accepted, originRunId: authority.runId }) !== JSON.stringify(payload)) {
+        throw new Error("collaboration operation ID already names different work");
+      }
+      return prior;
+    }
+    if (db.pendingMsgCount(OUTWARD_ACP_SURFACE, target.conversationId) >= MAX_QUEUE_DEPTH) {
+      throw new Error("destination Workstream queue is full");
+    }
+    const now = new Date().toISOString();
+    const { receipt, created } = db.admitEventReceipt({
+      event_id: input.operationId, source: "workstream-collaboration", event_kind: "task",
+      idempotency_key: idempotencyKey, received_at: now, occurred_at: now,
+      payload_json: JSON.stringify(payload), authority_scope: source.cwd,
+    });
+    if (!created || !db.claimEventReceiptDispatch(receipt.id)) throw new Error("collaboration receipt admission lost");
+    db.enqueueMsg(OUTWARD_ACP_SURFACE, target.conversationId, {
+      prompt: input.prompt, chatId: target.sessionId, chatType: "acp",
+      scheduledOccurrenceKey: WORKSTREAM_COLLABORATION_PREFIX + receipt.id,
+    });
+    return db.getEventReceipt(receipt.id)!;
+  });
+}
+
+/** Archiving the source prevents new requests, not already accepted work. */
+export function authorisedOutwardCollaboration(
+  db: BridgeDb, key: string, session: OutwardAcpSessionRecord, prompt?: string,
+): boolean {
+  try {
+    const receipt = db.getWorkstreamCollaborationReceipt(key);
+    if (!receipt || !["dispatching", "run_created"].includes(receipt.status)) return false;
+    const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const source = sessions.get(payload.source.sessionId);
+    const target = sessions.get(payload.destination.sessionId);
+    const origin = db.getRun(payload.originRunId);
+    return Boolean(payload.version === 1 && receipt.event_kind === "task" && source && target && origin &&
+      receipt.authority_scope === payload.workspace && source.cwd === payload.workspace &&
+      target.cwd === payload.workspace && canonicalWorkspace(payload.workspace) && !target.archivedAt &&
+      payload.source.surfaceIdentity === OUTWARD_ACP_SURFACE &&
+      source.conversationId === payload.source.chatKey &&
+      origin.surface_identity === OUTWARD_ACP_SURFACE && origin.chat_id === source.conversationId &&
+      payload.destination.surfaceIdentity === OUTWARD_ACP_SURFACE &&
+      target.conversationId === payload.destination.chatKey &&
+      target.sessionId === session.sessionId && target.conversationId === session.conversationId && target.cwd === session.cwd &&
+      (prompt === undefined || payload.prompt === prompt));
+  } catch { return false; }
+}

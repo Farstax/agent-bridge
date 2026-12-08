@@ -18,7 +18,8 @@ import { acquireRunExecutionCapacity, openExecutionCapacityCoordinator, Provider
 import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import { prependAugmentContinuation, prependProviderFallbackContinuation } from "../promptWrapping.js";
 import { refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
-import type { BridgeDb, DiscardedPendingMessage } from "../db.js";
+import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type DiscardedPendingMessage } from "../db.js";
+import { authorisedOutwardCollaboration } from "../workstreamCollaboration.js";
 import type { ExecutionLaneHandle } from "../db.js";
 import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessage, type SurfaceNeutralTurnInput } from "../engine.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
@@ -1018,6 +1019,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       stopPoll = null;
       try { clearSetting(db, remoteStopKey(runId)); } catch { /* expiry sweep removes it */ }
     };
+    const collaborationKey = [idempotencyKey, capacityReceiptKey].find(key => key?.startsWith(WORKSTREAM_COLLABORATION_PREFIX));
     const correlationKeys = [...new Set([idempotencyKey, capacityReceiptKey,
       input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}` : undefined].filter((key): key is string => Boolean(key)))];
     const stopped = () => active?.augmentCancelled ? "user" : active?.cancelRequested ? active.cancelReason ?? "shutdown"
@@ -1111,6 +1113,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         // Run persistence belongs to the existing shared EventStore. Keep
         // ACP receipt/claim correlation in this same fenced transaction.
+        if (collaborationKey && !authorisedOutwardCollaboration(db, collaborationKey, input.session, queued ? input.prompt : undefined)) {
+          if (queued) {
+            refuseQueuedMessage(db, lane, { id: queued.id, chatKey: lane.chatKey, scheduledOccurrenceKey: queued.key },
+              { status: "failed", reason: "collaboration_authority_lost" });
+            return null;
+          }
+          throw new Error("collaboration Workstream authority changed");
+        }
         const admittedStore = new EventStore(db, identity);
         if (routineKey) {
           const current = this.options.lookupSession?.(input.session.sessionId);
@@ -1124,7 +1134,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         // Persist the Run -> queued row link with the Run, so a crash after this
         // point can never replay a prompt whose execution may have started.
-        if (idempotencyKey) {
+        if (idempotencyKey && !collaborationKey) {
           db.setSetting(queueRunLinkKey(idempotencyKey), runId);
           if (reservationToken) clearSetting(db, queueReservationKey(idempotencyKey));
         }
@@ -1572,6 +1582,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
 
   /** Core decided this row's disposition; record it on the ACP wire receipt. */
   projectQueueDisposition(key: string, disposition: QueueDisposition): void {
+    if (key.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) return;
     const { db } = this.options;
     const prior = db.getSetting(queueReceiptKey(key));
     // The first terminal receipt is the client's answer, whoever wrote it.
@@ -1593,6 +1604,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       refuseQueuedMessage(db, lane, message, disposition, (refused, result) => this.projectQueueDisposition(refused, result), claimToken, detail);
       return "deferred";
     };
+    if (key.startsWith(WORKSTREAM_COLLABORATION_PREFIX) &&
+        !authorisedOutwardCollaboration(db, key, session, message.prompt)) {
+      return refuse({ status: "failed", reason: "collaboration_authority_lost" });
+    }
     if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
       const current = this.options.lookupSession?.(session.sessionId);
       const evidence = parseScheduledOccurrenceEvidence(db.getSetting(key));

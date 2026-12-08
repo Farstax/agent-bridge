@@ -73,7 +73,7 @@ import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
 import { authoriseQueuedWake, retireAdmittedMessages, settleQueueCorrelation, steerClaimedMessages, type QueueProjection } from "./queueDisposition.js";
 import type { RunningRun } from "./repositories/runRepository.js";
-import { BTW_PENDING_OCCURRENCE_KEY, requiresIndependentQueueRun, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
+import { MAX_QUEUE_DEPTH, BTW_PENDING_OCCURRENCE_KEY, requiresIndependentQueueRun, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity, type RunExecutionCapacity } from "./executionCapacity.js";
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
@@ -245,7 +245,7 @@ export interface SurfaceNeutralTurnInput {
   mayContinueRecovery?: () => boolean;
 }
 
-export const MAX_QUEUE_DEPTH = 5;
+export { MAX_QUEUE_DEPTH } from "./db.js";
 const STOP_CONFIRMATION_MS = 6_000;
 const EXECUTION_CAPACITY_NOTICE = "All agents are currently busy. I've queued your request and will start automatically when capacity is available.";
 

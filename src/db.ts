@@ -20,6 +20,7 @@ export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
 export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
 /** Collaboration operations have independent task authority, even in augment mode. */
 export const WORKSTREAM_COLLABORATION_PREFIX = "workstream-collaboration:v1:";
+export const MAX_QUEUE_DEPTH = 5;
 
 export function requiresIndependentQueueRun(key: string | null | undefined): boolean {
   return key === BTW_PENDING_OCCURRENCE_KEY
@@ -734,6 +735,19 @@ export class BridgeDb {
     if (!Number.isSafeInteger(id) || id < 1 || String(id) !== suffix) return null;
     const receipt = this.getEventReceipt(id);
     return receipt?.source === "workstream-collaboration" ? receipt : null;
+  }
+
+  /** Validate a helper's exact live Run and acquisition without renewing its lease. */
+  hasActiveRunFence(runId: string, provider: string, handle: ExecutionLaneHandle): boolean {
+    return Boolean(this.raw.prepare(`
+      SELECT 1 FROM execution_locks AS lock
+      JOIN bridge_runs AS run ON run.run_id = lock.admitted_run_id
+      WHERE lock.surface = ? AND lock.chat_key = ? AND lock.service_id = ?
+        AND lock.run_id = ? AND lock.acquisition_id = ? AND lock.lease_expires_at > ?
+        AND run.run_id = ? AND run.status = 'running' AND run.bot = ?
+        AND run.surface_identity = lock.surface AND run.chat_id = lock.chat_key
+    `).get(handle.surface, handle.chatKey, handle.serviceId, handle.runId, handle.acquisitionId,
+      new Date().toISOString(), runId, provider));
   }
 
   getEventReceiptByIdempotencyKey(idempotencyKey: string): EventReceipt | null {
