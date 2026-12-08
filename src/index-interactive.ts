@@ -484,6 +484,7 @@ runContinuationRunner = scheduledActorId ? new RunContinuationRunner(
   },
   undefined,
   {
+    recoverPendingQueue: (chatKey) => engines[defaultPref].recoverPendingQueue(chatKey),
     onCapacityExpired: async (continuation) => {
       const delivery = continuation.delivery;
       if (!delivery) return;
