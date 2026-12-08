@@ -163,7 +163,10 @@ describe("resident outward worker", () => {
       await until(() => db.raw.prepare("SELECT 1 FROM bridge_runs WHERE surface_identity = ? AND chat_id = ? AND status = 'done'").get("acp:outward", "acp:a") !== undefined,
         `A Run did not settle: ${errors}`);
       expect(db.raw.prepare("SELECT COUNT(*) AS n FROM execution_locks WHERE surface = ? AND chat_key = ?").get("acp:outward", "acp:a")).toMatchObject({ n: 0 });
-      expect(db.executionCapacityCount()).toBe(0);
+      // B can claim its own slot as soon as A releases its lease.
+      expect(db.raw.prepare(`SELECT claims.execution_id FROM execution_capacity_claims AS claims
+        JOIN bridge_runs AS runs ON runs.run_id = claims.execution_id
+        WHERE runs.surface_identity = ? AND runs.chat_id = ?`).get("acp:outward", "acp:a")).toBeUndefined();
       expect(detachedExecuting(), "the detached tool should still be executing after A settles").toBe(true);
       await until(() => db.pendingMsgCount("acp:outward", "acp:b") === 0, `B was starved: ${errors}`);
       enqueue("c", "work C");
@@ -176,6 +179,7 @@ describe("resident outward worker", () => {
       const log = readFileSync(executionLog, "utf8");
       for (const prompt of ["DETACHED_CONTAINMENT_FIXTURE", "work B", "work C"]) expect(log.trim().split("\n").map((line) => JSON.parse(line) as string).filter((text) => text.includes(prompt))).toHaveLength(1);
       await until(() => db.pendingMsgCount("acp:outward", "acp:a") === 0, `A did not settle: ${errors}`);
+      expect(db.executionCapacityCount()).toBe(0);
       expect(child.exitCode).toBeNull();
       child.kill("SIGTERM");
       await until(() => child.exitCode !== null || child.signalCode !== null, "worker did not shut down", 5000);
