@@ -4,7 +4,7 @@
  * will admit one later ordinary Run against the same conversation/provider session.
  * This is intentionally not a scheduler or workflow engine.
  */
-import { RUN_CONTINUATION_PREFIX, type BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
+import { RUN_CONTINUATION_PREFIX, WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { randomUUID } from "node:crypto";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
@@ -462,6 +462,7 @@ function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, n
     ...wait, state, completedAt: new Date(nowMs).toISOString(),
     ...(failure ? { error: `successor Run ${failure}; inspect before re-execution` } : {}),
   }), key(wait.id));
+  settleCollaborationWake(db, wait, state, failure ? `successor Run ${failure}; inspect before re-execution` : undefined);
 }
 
 /** Accept only one exact persisted user turn with no later instructions. */
@@ -562,11 +563,20 @@ export function settleCollaborationTask(
 }
 
 function settleCollaborationWake(db: BridgeDb, wake: RunContinuation, outcome: "completed" | "failed" | "expired" | "cancelled", error?: string): void {
-  if (wake.capacityWait) return; // Capacity settlement retains its queue receipt.
-  const runId = wake.successorRunId ?? wake.originRunId;
-  const receipt = db.getActiveWorkstreamCollaborationForRun(runId);
-  if (!receipt) return;
+  const receipt = wake.capacityWait && wake.outward?.receiptKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)
+    ? db.getWorkstreamCollaborationReceipt(wake.outward.receiptKey)
+    : db.getActiveWorkstreamCollaborationForRun(wake.successorRunId ?? wake.originRunId);
+  if (!receipt || receipt.status !== "run_created" || !receipt.run_id) return;
+  const runId = receipt.run_id;
   const run = db.getRun(runId);
+  if (!run || run.surface_identity !== wake.surfaceIdentity || run.chat_id !== wake.chatKey) return;
+  // A capacity rejection is not a terminal task disposition. Its wait owns
+  // expiry/cancellation until the next admitted attempt supersedes it.
+  if (wake.capacityWait && !wake.successorRunId) {
+    if (outcome !== "completed" && run.status === "failed") settleCollaborationTask(db, receipt, outcome, runId, error ?? outcome);
+    return;
+  }
+  if (runId !== (wake.successorRunId ?? wake.originRunId)) return;
   // An active Run owns its own final disposition, including Stop.
   if (run?.status === "running") return;
   const status = run?.status === "failed" || run?.status === "cancelled" ? run.status
@@ -1098,6 +1108,16 @@ export function linkCapacityContinuationRun(db: BridgeDb, id: string, claimToken
     if (!current?.capacityWait || current.state !== "claimed" || current.claimToken !== claimToken ||
         !run || run.surface_identity !== current.surfaceIdentity || run.chat_id !== current.chatKey) return false;
     if (current.successorRunId && current.successorRunId !== runId) return false;
+    if (current.outward?.receiptKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) {
+      const receipt = db.getWorkstreamCollaborationReceipt(current.outward.receiptKey);
+      if (!receipt || receipt.status !== "run_created" || !receipt.run_id) return false;
+      if (receipt.run_id !== runId) {
+        const prior = db.getRun(receipt.run_id);
+        if (!prior || prior.status !== "failed" || prior.surface_identity !== current.surfaceIdentity ||
+            prior.chat_id !== current.chatKey) return false;
+        db.advanceWorkstreamCollaborationRun(receipt.run_id, runId);
+      }
+    }
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
       .run(JSON.stringify({ ...current, successorRunId: runId }), key(id));
     return true;
