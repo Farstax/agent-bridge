@@ -79,7 +79,7 @@ import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecut
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
 import { linkScheduledOccurrenceRun, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
-import { SCRATCHPAD_GUIDANCE, prependHandoffModel, prependProviderFallbackContinuation } from "./promptWrapping.js";
+import { SCRATCHPAD_GUIDANCE, prependAugmentContinuation, prependHandoffModel, prependProviderFallbackContinuation } from "./promptWrapping.js";
 import {
   executionLaneCoordinator,
   type ExecutionLaneCoordinator,
@@ -1044,11 +1044,18 @@ export class BridgeEngine {
         }
       }));
       admissionCommitted = true;
-      this.laneCoordinator.setAugmentedTask(executionLane, { prompt, attachments: [...attachments], activeRowIds: [...claimedPendingIds] });
+      const augmentContext = claimedPendingIds.map((id) => this.db.getAugmentContext(id)).find((value) => value !== null);
+      this.laneCoordinator.setAugmentedTask(executionLane, {
+        prompt: augmentContext ? `${augmentContext.activePrompt}\n\n${prompt}` : prompt,
+        attachments: [...attachments],
+        activeRowIds: [...claimedPendingIds],
+      });
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
         executionCapacity: lease, executionMode, verificationOnly, turn,
-        providerPrompt: capacityContinuation ? prependProviderFallbackContinuation(prompt) : undefined,
+        providerPrompt: augmentContext
+          ? prependAugmentContinuation(augmentContext.activePrompt, prompt)
+          : capacityContinuation ? prependProviderFallbackContinuation(prompt) : undefined,
         requireBoundProviderSession: Boolean(ordinaryId && !verificationOnly),
         routing: verificationOnly ? undefined : routing,
         commitDeliveredResult: (result, provider) => {
@@ -1516,7 +1523,8 @@ export class BridgeEngine {
       message_thread_id: unconfirmed.threadId ?? undefined,
     }).catch(() => undefined);
     if (resumeAmendedTask && !this.laneCoordinator.getFinalDelivery(executionLane) && !this._isCancelling(executionLane)) {
-      await this._cancelLane(chatKey, "augment").promise;
+      try { await this._cancelLane(chatKey, "augment").promise; }
+      catch (error) { console.warn(`[${this.kind}] augment cancellation containment failed; queued follow-up retained`, error); }
     }
   }
 
@@ -1581,7 +1589,9 @@ export class BridgeEngine {
         this.laneCoordinator.markAborted(executionLane);
         handle = await abortExecutionAndWait(executionLane, confirm);
         if (record.mode === "augment") await settlement;
-        await this.laneCoordinator.getDrainer(executionLane)?.promise;
+        // An external Run owner settles inside the drainer. Let that drainer
+        // keep its queue lease and advance after the cancellation clears.
+        if (!externalLaneOwner) await this.laneCoordinator.getDrainer(executionLane)?.promise;
         finish();
         if (handle && !externalLaneOwner) await this._drainQueueAndUnlock(handle, undefined, 0, false, record.mode === "augment");
         if (!this.db.listRunningRuns(this.surfaceIdentity).some((run) => run.chat_id === chatKey)) {

@@ -389,6 +389,15 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
 
     expect(steerCalls).toEqual(["second request"]);
     expect(mockRunProviderInvocation).toHaveBeenCalledTimes(2);
+    const turns = db.getRecentConvTurns("100:7", 20, undefined, "telegram:interactive");
+    expect(turns.filter((turn) => turn.role === "user").map((turn) => turn.text))
+      .toEqual(["second request"]);
+    expect(turns.map((turn) => turn.text).join("\n")).not.toContain("[Agent Bridge");
+    const providerInput = JSON.stringify(mockRunProviderInvocation.mock.calls[1][1]);
+    expect(providerInput).toContain("[Agent Bridge augment continuation]");
+    expect(providerInput).toContain("first request");
+    expect(providerInput).toContain("second request");
+    expect(providerInput).not.toContain("previous provider became unavailable");
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "second final")).toBe(true);

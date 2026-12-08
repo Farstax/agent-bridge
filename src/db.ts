@@ -18,6 +18,7 @@ export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
 /** Durable correlation key prefix for ordinary continuation queue rows. */
 export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
+import { AUGMENT_FALLBACK_SETTING_PREFIX } from "./augmentFallback.js";
 import { RunRepository, type RunningRun } from "./repositories/runRepository.js";
 import { SessionRepository } from "./repositories/sessionRepository.js";
 import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
@@ -888,16 +889,28 @@ export class BridgeDb {
   }
 
   /** Amend an accepted queued input under the exact live lane owner. */
-  prependQueuedMsg(handle: ExecutionLaneHandle, id: number, prompt: string, attachments: readonly string[]): boolean {
+  attachAugmentContext(handle: ExecutionLaneHandle, id: number, activePrompt: string, attachments: readonly string[]): boolean {
     assertExecutionScope(handle.surface, handle.chatKey);
     return this.runInTransaction(() => {
       if (!this.ownsLock(handle)) return false;
-      return this.raw.prepare(`
-        UPDATE pending_messages SET prompt = ?, attachments_json = ?
+      const update = this.raw.prepare(`
+        UPDATE pending_messages SET attachments_json = ?
         WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'queued'
           AND claim_run_id IS NULL AND claim_acquisition_id IS NULL
-      `).run(prompt, JSON.stringify(attachments), id, handle.surface, handle.chatKey).changes === 1;
+      `).run(JSON.stringify(attachments), id, handle.surface, handle.chatKey);
+      if (update.changes !== 1) return false;
+      this.setSetting(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`, JSON.stringify({ activePrompt }));
+      return true;
     });
+  }
+
+  getAugmentContext(id: number): { activePrompt: string } | null {
+    const value = this.getSetting(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
+    if (!value) return null;
+    try {
+      const parsed = JSON.parse(value) as { activePrompt?: unknown };
+      return typeof parsed.activePrompt === "string" ? { activePrompt: parsed.activePrompt } : null;
+    } catch { return null; }
   }
 
   markExecutionCapacityNotified(id: number): boolean {
@@ -930,6 +943,8 @@ export class BridgeDb {
       const rows = (this.raw.prepare(`SELECT id, state, steered_run_id AS steeredRunId, attachments_json AS attachmentsJson, scheduled_occurrence_key AS scheduledOccurrenceKey
         FROM pending_messages WHERE surface = ? AND chat_key = ? ORDER BY id ASC`).all(surface, chatKey) as any[])
         .map(({ attachmentsJson, ...row }) => ({ ...row, attachments: JSON.parse(attachmentsJson || "[]") }));
+      const removeContext = this.raw.prepare("DELETE FROM settings WHERE key = ?");
+      for (const row of rows) removeContext.run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${row.id}`);
       this.raw.prepare(`DELETE FROM pending_messages WHERE surface = ? AND chat_key = ?`).run(surface, chatKey);
       return rows;
     });
@@ -999,7 +1014,13 @@ export class BridgeDb {
   retireSteeredMsgs(handle: ExecutionLaneHandle, ids: readonly number[]): void {
     const remove = this.raw.prepare(`DELETE FROM pending_messages
       WHERE id = ? AND surface = ? AND chat_key = ? AND steered_run_id IS NOT NULL AND claim_acquisition_id = ?`);
-    for (const id of ids) remove.run(id, handle.surface, handle.chatKey, handle.acquisitionId);
+    this.runInTransaction(() => {
+      for (const id of ids) {
+        if (remove.run(id, handle.surface, handle.chatKey, handle.acquisitionId).changes === 1) {
+          this.raw.prepare("DELETE FROM settings WHERE key = ?").run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
+        }
+      }
+    });
   }
 
   /** The lane's current owner settles a Run whose previous owner never did. */
@@ -1034,7 +1055,11 @@ export class BridgeDb {
   }
 
   deletePendingMsg(id: number): void {
-    this.raw.prepare(`DELETE FROM pending_messages WHERE id = ?`).run(id);
+    this.runInTransaction(() => {
+      if (this.raw.prepare(`DELETE FROM pending_messages WHERE id = ?`).run(id).changes === 1) {
+        this.raw.prepare("DELETE FROM settings WHERE key = ?").run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
+      }
+    });
   }
 
   hasAnyPendingMessageId(surface: string, chatKey: string, ids: number[]): boolean {
@@ -1084,6 +1109,7 @@ export class BridgeDb {
             } catch {}
           }
           if (deleteStmt.run(id, surface, chatKey).changes !== 1) throw mismatch;
+          this.raw.prepare("DELETE FROM settings WHERE key = ?").run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
         }
         deleteQueuedAttachments(allAttachments);
         return true;
@@ -1194,15 +1220,7 @@ export class BridgeDb {
   }
 
   completePendingMsg(handle: ExecutionLaneHandle, id: number): boolean {
-    const { surface, chatKey } = handle;
-    assertExecutionScope(surface, chatKey);
-    return this.runInTransaction(() => {
-      if (!this.locks.owns(handle)) return false;
-      return this.raw.prepare(`
-        DELETE FROM pending_messages
-        WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ?
-      `).run(id, surface, chatKey, handle.runId, handle.acquisitionId).changes === 1;
-    });
+    return this.completePendingMsgs(handle, [id]);
   }
 
   /** A confirmed injection is part of the conversation from its accepted time,
@@ -1241,7 +1259,9 @@ export class BridgeDb {
         `).get(id, surface, chatKey, handle.runId, handle.acquisitionId);
         if (!owned) return false;
       }
+      const removeContext = this.raw.prepare("DELETE FROM settings WHERE key = ?");
       for (const id of ids) {
+        removeContext.run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
         statement.run(id, surface, chatKey, handle.runId, handle.acquisitionId);
       }
       return true;

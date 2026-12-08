@@ -13,6 +13,44 @@ import { openDb } from "../src/db.js";
 import { OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 
+import { createOutwardAcpAgent } from "../src/acpServer/app.js";
+import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
+
+it("distinguishes unexpected prompt execution errors from invalid attachments", async () => {
+  const root = mkdtempSync(join(tmpdir(), "outward-prompt-error-"));
+  const db = openDb(":memory:", { databaseRole: "interactive" });
+  try {
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const session = sessions.create({ sessionId: "errors", conversationId: "acp:errors", cwd: root });
+    let calls = 0;
+    const app = createOutwardAcpAgent({
+      sessions, workspaceRoot: root,
+      promptExecutor: {
+        async execute() { calls++; throw new Error("provider failed after validation"); },
+        async cancel() { return "confirmed"; },
+        async cancelActive() { return "confirmed"; },
+      },
+    });
+    await connectWithAcpInitialization(acp.client({ name: "error-test" }), app, async (client) => {
+      const request = (prompt: acp.ContentBlock[]) =>
+        client.request(acp.methods.agent.session.prompt, { sessionId: session.sessionId, prompt });
+      await expect(request([{ type: "image", mimeType: "image/png", data: "!" }]))
+        .rejects.toMatchObject({ code: -32602, data: { field: "prompt" } });
+      expect(calls).toBe(0);
+      for (const prompt of [
+        [{ type: "text", text: "work" }],
+        [{ type: "image", mimeType: "image/png", data: "AA==" }],
+      ] satisfies acp.ContentBlock[][]) {
+        await expect(request(prompt)).rejects.toMatchObject({ code: -32001 });
+      }
+      expect(calls).toBe(2);
+    });
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const fakeAgent = fileURLToPath(new URL("./support/fakeAcpAgent.ts", import.meta.url));
 
 type JsonRpcResponse = {
