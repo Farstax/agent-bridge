@@ -103,6 +103,11 @@ describe("queue mode callback acceptance", () => {
     expect(successor.mock.calls[0][1][1]).toContain("first");
     expect(successor.mock.calls[0][1][1]).toContain("second");
     expect(successor.mock.calls[0][1][1]).toContain("inspect");
+    expect(successor.mock.calls[0][1][1]).toContain("[Agent Bridge augment continuation]");
+    expect(successor.mock.calls[0][1][1]).not.toContain("previous provider became unavailable");
+    expect(db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'user' ORDER BY id").all())
+      .toEqual([{ text: "second" }]);
+    expect(db.raw.prepare("SELECT key FROM settings WHERE key GLOB 'augment-fallback:v1:*'").all()).toEqual([]);
     expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY started_at").all()).toEqual([{ status: "cancelled" }, { status: "done" }]);
     db.close(); rmSync(`${ready}.finish`, { force: true }); rmSync(ready, { force: true }); await shutdownCliProcessesAndWait();
   }, 8_000);

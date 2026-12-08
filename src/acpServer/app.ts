@@ -11,9 +11,9 @@ import type {
   NewOutwardAcpSession,
   OutwardAcpSessionRecord,
 } from "../repositories/outwardAcpSessionRepository.js";
-import type { OutwardAcpPromptExecutor, OutwardWorkstreamControl } from "./execution.js";
+import { OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type OutwardWorkstreamControl } from "./execution.js";
 import { type AcpCommands } from "./commands.js";
-import { stageOutwardAcpAttachments } from "./attachments.js";
+import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import { listDeskArtifacts, readDeskArtifact } from "./artifacts.js";
 import {
   bridgeAgentCapabilities,
@@ -493,7 +493,12 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       }));
     } catch (error) {
       if (error instanceof acp.RequestError) throw error;
-      throw acp.RequestError.invalidParams({ field: "prompt" }, error instanceof Error ? error.message : "invalid attachments");
+      if (error instanceof OutwardAttachmentValidationError) {
+        throw acp.RequestError.invalidParams({ field: "prompt" }, error.message);
+      }
+      throw new acp.RequestError(OUTWARD_ACP_EXECUTION_ERROR, "outward ACP prompt execution failed", {
+        sessionId: session.sessionId,
+      });
     }
   });
 

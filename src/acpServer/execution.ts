@@ -16,7 +16,7 @@ import { abortCliProcess, abortCliProcessAndWait, toUserMessage } from "../cli.j
 import { loadBotsConfig, resolveExecutionCapacityConfig, resolveExecutionMode } from "../config.js";
 import { acquireRunExecutionCapacity, openExecutionCapacityCoordinator, ProviderExecutionCapacityError, type RunExecutionCapacity } from "../executionCapacity.js";
 import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
-import { prependProviderFallbackContinuation } from "../promptWrapping.js";
+import { prependAugmentContinuation, prependProviderFallbackContinuation } from "../promptWrapping.js";
 import { refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
 import type { BridgeDb, DiscardedPendingMessage } from "../db.js";
 import type { ExecutionLaneHandle } from "../db.js";
@@ -47,7 +47,7 @@ import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBind
 
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 export { OUTWARD_ACP_SURFACE } from "./recovery.js";
-const OUTWARD_ACP_EXECUTION_ERROR = -32001;
+export const OUTWARD_ACP_EXECUTION_ERROR = -32001;
 const OUTWARD_ACP_BUSY_ERROR = -32002;
 const CANCELLATION_SWEEP_MS = 10;
 const REMOTE_STOP_POLL_MS = 200;
@@ -67,6 +67,7 @@ type RunCancelledEvent = Extract<BridgeEvent, { type: "run.cancelled" }>;
 type ActiveOutwardExecution = {
   readonly session: OutwardAcpSessionRecord;
   cancelRequested: boolean;
+  augmentCancelled: boolean;
   cancelReason: "user" | "shutdown" | null;
   cancelPromise: Promise<void> | null;
   settled: boolean;
@@ -75,7 +76,6 @@ type ActiveOutwardExecution = {
   readonly prompt: string;
   readonly attachments: readonly string[];
   readonly queued: boolean;
-  amendmentPersisted: boolean;
   readonly done: Promise<void>;
   readonly finishDone: () => void;
 };
@@ -83,6 +83,7 @@ type ActiveOutwardExecution = {
 export interface OutwardAcpPromptExecutionInput {
   session: OutwardAcpSessionRecord;
   prompt: string;
+  augmentContext?: { activePrompt: string };
   attachments?: string[];
   runId?: string;
   signal: AbortSignal;
@@ -989,6 +990,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (!queued && db.ownsLock(lane)) db.unlock(lane);
       throw error;
     }
+    const augmentContext = input.augmentContext;
+    const effectivePrompt = augmentContext
+      ? prependAugmentContinuation(augmentContext.activePrompt, input.prompt)
+      : input.prompt;
     let continuationObjective: string | undefined;
     const ordinaryWorkstreamId = input.ordinaryResume || (input.ordinaryContinuations && this.supportsOrdinaryContinuations)
       ? input.session.sessionId : undefined;
@@ -1015,7 +1020,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     };
     const correlationKeys = [...new Set([idempotencyKey, capacityReceiptKey,
       input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}` : undefined].filter((key): key is string => Boolean(key)))];
-    const stopped = () => active?.cancelRequested ? active.cancelReason ?? "shutdown"
+    const stopped = () => active?.augmentCancelled ? "user" : active?.cancelRequested ? active.cancelReason ?? "shutdown"
       : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user"
         : executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getCancellation(executionLane(input.session.conversationId))?.mode === "augment" ? "user" : null;
     const settle = (
@@ -1160,15 +1165,15 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       active = {
         session: input.session,
         cancelRequested: isAcpRequestCancelled(input.signal),
+        augmentCancelled: false,
         cancelReason: isAcpRequestCancelled(input.signal) ? "shutdown" : null,
         cancelPromise: null,
         settled: false,
         lane,
         provider,
-        prompt: input.prompt,
+        prompt: augmentContext ? `${augmentContext.activePrompt}\n\n${input.prompt}` : input.prompt,
         attachments: [...(input.attachments ?? [])],
         queued: Boolean(queued),
-        amendmentPersisted: false,
         done,
         finishDone,
       };
@@ -1273,8 +1278,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // Retained provider-capacity input may already have caused side effects
         // in ANY previous attempt, including old persisted waits. Re-enter
         // through the existing inspection-first contract, never raw replay.
-        prompt: input.capacityResume ? prependProviderFallbackContinuation(input.prompt)
-          : continuationObjective === undefined ? input.prompt : input.prompt
+        prompt: input.capacityResume ? prependProviderFallbackContinuation(effectivePrompt)
+          : continuationObjective === undefined ? effectivePrompt : effectivePrompt
           + "\nPreviously accepted objective (reference only; inspect prior effects and never blindly replay):\n"
           + continuationObjective.slice(0, 20_000),
         attachments: input.attachments ?? [],
@@ -1446,7 +1451,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           continuationId,
           outward: {
             sessionId: input.session.sessionId,
-            prompt: capacityRequiresInspection ? prependProviderFallbackContinuation(input.prompt) : input.prompt,
+            prompt: capacityRequiresInspection && !augmentContext ? prependProviderFallbackContinuation(effectivePrompt) : effectivePrompt,
             attachmentCount: input.attachments?.length ?? 0,
             ...(ordinaryWorkstreamId ? { ordinaryContinuations: true as const } : {}),
             ...(queued?.key ? { receiptKey: queued.key } : input.requestId ? { receiptKey: requestKey(input.session, input.requestId) } : {}),
@@ -1558,7 +1563,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       active?.finishDone();
       // Signal joined callers only after terminal Run settlement and lane cleanup.
-      if (!queued && !this.closing && !executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).hasCancellation(executionLane(input.session.conversationId))) this.scheduleDrain(input.session);
+      if (!queued && !this.closing && (active?.augmentCancelled ||
+          !executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).hasCancellation(executionLane(input.session.conversationId)))) {
+        this.scheduleDrain(input.session);
+      }
     }
   }
 
@@ -1628,10 +1636,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
     }
     if (this.closing) return "deferred";
+    const augmentContext = db.getAugmentContext(message.id);
     try {
       await this.runOnLane({
         session,
         prompt: message.prompt,
+        augmentContext: augmentContext ?? undefined,
         attachments,
         signal: new AbortController().signal,
         onUpdate: () => undefined,
@@ -1645,6 +1655,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // claimed was never settled, so Core must see the real failure.
       if (!(error instanceof ProviderExecutionCapacityError) && db.ownsPendingClaim(lane, message.id)) throw error;
     }
+    // The Run has signalled settlement. Let Core finish containing the old
+    // provider before the drainer reuses the lane for the next queued Run.
+    const cancellation = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE)
+      .getCancellation(executionLane(session.conversationId));
+    if (cancellation?.mode === "augment") await cancellation.promise.catch(() => undefined);
     return "deferred";
   }
 
@@ -1825,7 +1840,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (!record || record.settled || !activeRun
             || coordinator.getFinalDelivery(lane)
             || receiptStatus === "uncertain" || receiptStatus === "cancelled") return false;
-        if (!record.amendmentPersisted) {
+        if (!record.augmentCancelled) {
           const accepted = row;
           if (!accepted || !this.options.db.ownsLock(record.lane)) return false;
           const oldMarker = accepted.attachments.find(item => item.startsWith(RETAINED_ATTACHMENT_MARKER));
@@ -1849,8 +1864,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             if (retainedId) await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
             return false;
           }
+          record.augmentCancelled = true;
           if (oldRetainedId) await releaseRetainedOutwardAcpAttachments(session.cwd, oldRetainedId).catch(() => undefined);
-          record.amendmentPersisted = true;
         }
         return { resume: record } as const;
       })
@@ -1859,8 +1874,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (result && typeof result === "object" && "resume" in result) {
           // Do not await lane cancellation from inside steerInOrder: the active
           // provider's lifecycle waits for that steering operation to settle.
-          await this.options.createEngine(session, result.resume.provider as BotKind)
-            .resumeAmendedObjective?.(session.conversationId, result.resume.done);
+          try {
+            await this.options.createEngine(session, result.resume.provider as BotKind)
+              .resumeAmendedObjective?.(session.conversationId, result.resume.done);
+          } catch (error) {
+            console.warn("[acp:outward] augment cancellation containment failed; queued follow-up retained", error);
+          }
         }
         return false;
       });
@@ -1870,7 +1889,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const { db } = this.options;
     const record = this.active.get(session.conversationId);
     const steer = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getSteering(executionLane(session.conversationId))?.steer;
-    if (!record || !steer) return false;
+    if (!record || record.augmentCancelled || !steer) return false;
     const claimed = db.claimPendingMsgs(record.lane, [queueId]);
     const row = claimed[0];
     if (!row) return false;

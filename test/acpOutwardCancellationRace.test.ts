@@ -11,6 +11,7 @@ import {
 import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { markHandoffRequired, isHandoffRequired } from "../src/handoffState.js";
 import { type as eventType } from "../src/events/types.js";
+import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
 import { openDb } from "../src/db.js";
 import {
   BridgeOutwardAcpPromptExecutor,
@@ -19,6 +20,60 @@ import {
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 
 describe("outward ACP cancellation ownership", () => {
+  it("retains durable Augment admission and cancellation when containment rejects before unwinding", async () => {
+    const root = mkdtempSync(join(tmpdir(), "outward-augment-race-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "augment", conversationId: "acp:augment", cwd: root });
+    setLaneBusyMessageMode(db, OUTWARD_ACP_SURFACE, session.conversationId, "augment", "queue");
+    let entered!: () => void;
+    const ready = new Promise<void>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const containment = vi.fn().mockRejectedValue(new Error("containment failed"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const executor = new BridgeOutwardAcpPromptExecutor({
+      db, providerChain: ["codex"], runId: () => "superseded",
+      createEngine: () => ({
+        async executeSurfaceNeutralTurn() {
+          entered();
+          await gate;
+          throw new Error("execution lane ownership lost");
+        },
+        resumeAmendedObjective: containment,
+        recoverPendingQueue: async () => false,
+      }),
+    });
+    const submit = (prompt: string, requestId: string) => executor.execute({
+      session, prompt, requestId, busyMessages: true, signal: new AbortController().signal, onUpdate: () => undefined,
+    });
+    const first = submit("original objective", "first");
+    try {
+      await ready;
+      const receipt = await submit("additional instruction", "amendment");
+      const metadata = receipt._meta?.["agent-bridge"];
+      expect(metadata).toMatchObject({ outcome: "queued", mode: "augment", requestId: "amendment", queueId: expect.any(Number) });
+      expect(containment).toHaveBeenCalledOnce();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("augment cancellation containment failed"), expect.any(Error));
+      const [row] = db.dequeueMsgs(OUTWARD_ACP_SURFACE, session.conversationId);
+      expect(row.prompt).toBe("additional instruction");
+      expect(db.getAugmentContext(row.id)).toEqual({ activePrompt: "original objective" });
+      release();
+      await expect(first).resolves.toMatchObject({ stopReason: "cancelled" });
+      expect(db.getRun("superseded")?.status).toBe("cancelled");
+      expect(db.getRecentConvTurns(session.conversationId, 20, undefined, OUTWARD_ACP_SURFACE))
+        .toEqual([expect.objectContaining({ role: "user", text: "original objective" })]);
+      await expect(executor.cancel(session)).resolves.toBe("confirmed");
+      expect(db.raw.prepare("SELECT key FROM settings WHERE key GLOB 'augment-fallback:v1:*'").all()).toEqual([]);
+    } finally {
+      release();
+      await first.catch(() => undefined);
+      await executor.shutdown();
+      warn.mockRestore();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("does not publish a late successful provider response after Stop wins", async () => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-late-success-"));
     const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });

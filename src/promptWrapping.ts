@@ -35,6 +35,16 @@ export function prependProviderFallbackContinuation(prompt: string): string {
   ].join("\n");
 }
 
+/** Provider-only context for an Augment restart; never persist this as user text. */
+export function prependAugmentContinuation(activePrompt: string, followUpPrompt: string): string {
+  return [
+    "[Agent Bridge augment continuation]",
+    "The previous Run was interrupted to incorporate a new operator instruction. Inspect durable conversation and Run evidence, workspace/repository state, artifacts, and externally observable results. Preserve valid progress and complete the combined objective without repeating side effects blindly.",
+    "Prior objective:", activePrompt,
+    "New follow-up:", followUpPrompt,
+  ].join("\n\n");
+}
+
 
 export function prependHandoffModel(prompt: string, model: string | null): string {
   return [
