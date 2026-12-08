@@ -39,7 +39,7 @@ export function prependProviderFallbackContinuation(prompt: string): string {
 export function prependAugmentContinuation(activePrompt: string, followUpPrompt: string): string {
   return [
     "[Agent Bridge augment continuation]",
-    "The previous Run was interrupted to incorporate a new operator instruction. Inspect durable conversation and Run evidence, workspace/repository state, artifacts, and externally observable results. Preserve valid progress and complete the combined objective without repeating side effects blindly.",
+    "The previous Run was interrupted to incorporate a new operator instruction. Before continuing, inspect durable conversation and Run evidence, workspace/repository state, artifacts, and externally observable results. Preserve valid progress and complete the combined objective without repeating side effects blindly.",
     "Prior objective:", activePrompt,
     "New follow-up:", followUpPrompt,
   ].join("\n\n");

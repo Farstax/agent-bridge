@@ -1247,24 +1247,29 @@ describe("outward ACP durable queue ownership", () => {
       const first = f.executor.execute(base(f.session, "long task"));
       while (f.ran.length === 0) await new Promise((resolve) => setTimeout(resolve, 10));
 
-      // Not steerable: stays durably queued.
-      const queued = await f.executor.execute(base(f.session, "follow up 1", { busyMessages: true }));
-      expect((queued._meta as any)["agent-bridge"].outcome).toBe("queued");
-
       coordinator.setSteerHandle(lane, async (text) => { steered.push(text); return { outcome: "injected" }; });
-      const injected = await f.executor.execute(base(f.session, "follow up 2", { busyMessages: true, requestId: "r2" }));
+      const injected = await f.executor.execute(base(f.session, "live addition", { busyMessages: true, requestId: "r2" }));
       expect((injected._meta as any)["agent-bridge"].outcome).toBe("steered");
-      expect(steered).toEqual(["follow up 2"]);
-      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
-      const replay = await f.executor.execute(base(f.session, "follow up 2", { busyMessages: true, requestId: "r2" }));
+      expect(steered).toEqual(["live addition"]);
+      const replay = await f.executor.execute(base(f.session, "live addition", { busyMessages: true, requestId: "r2" }));
       expect((replay._meta as any)["agent-bridge"].outcome).toBe("settled");
       expect(steered).toHaveLength(1);
 
       coordinator.clearSteerHandle(lane);
+      const queued = await f.executor.execute(base(f.session, "follow up 1", { busyMessages: true }));
+      expect((queued._meta as any)["agent-bridge"].outcome).toBe("queued");
+      coordinator.setSteerHandle(lane, async (text) => { steered.push(text); return { outcome: "injected" }; });
+      const late = await f.executor.execute(base(f.session, "late addition", { busyMessages: true, requestId: "r3" }));
+      expect((late._meta as any)["agent-bridge"].outcome).toBe("queued");
+      expect(steered).toEqual(["live addition"]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(2);
+
+      coordinator.clearSteerHandle(lane);
       release();
-      await first;
+      await expect(first).resolves.toMatchObject({ stopReason: "cancelled" });
       await f.executor.drainQueued(f.session);
-      expect(f.ran).toHaveLength(2);
+      expect(f.ran).toHaveLength(3);
+      expect(f.ran[2]).toBe("late addition");
       expect(f.ran[1]).toContain("long task");
       expect(f.ran[1]).toContain("follow up 1");
       expect(f.ran[1]).toContain("inspect");
