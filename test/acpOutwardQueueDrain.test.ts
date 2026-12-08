@@ -84,6 +84,41 @@ function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: Pendin
 }
 
 describe("outward ACP durable queue ownership", () => {
+  it.each(["queue", "augment", "interrupt"] as const)("drains independently delegated work without disturbing an active %s Workstream", async (mode) => {
+    const f = fixture(undefined, 1);
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { listQueuedDisplay } = await import("../src/acpServer/queuedDisplay.js");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    f.hold(gate, "direct gated delivery");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    setLaneBusyMessageMode(f.db, OUTWARD_ACP_SURFACE, f.session.conversationId, mode);
+    const active = f.execute(async () => undefined);
+    try {
+      await vi.waitFor(() => expect(f.ran).toEqual(["direct gated delivery"]));
+      const receipt = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId },
+        { operationId: "review", targetSessionId: f.session.sessionId, prompt: "delegated review" });
+      f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
+      await f.db.settleLaneRun(lane, "orchestrator-run");
+      f.db.unlock(lane);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
+      expect(f.db.getEventReceipt(receipt.id)?.status).toBe("dispatching");
+      expect(f.ran).toEqual(["direct gated delivery"]);
+      expect(listQueuedDisplay(f.db, source.sessionId)).toEqual([]);
+      release();
+      await active;
+      await vi.waitFor(() => expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed"));
+      expect(f.ran).toEqual(["direct gated delivery", "delegated review"]);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
+      expect(listQueuedDisplay(f.db, source.sessionId)).toMatchObject([{ role: "assistant", state: "complete", text: expect.stringContaining("review") }]);
+      expect(f.db.getLatestRunForConversation(origin)?.run_id).toBe("orchestrator-run");
+    } finally { release(); await active.catch(() => undefined); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("does not let a legacy ACP prompt overtake an earlier durable queue row", async () => {
     const f = fixture();
     try {
