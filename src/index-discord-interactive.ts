@@ -178,7 +178,8 @@ for (const engine of Object.values(engines)) {
   });
 }
 
-await engines.codex.recoverPendingQueues();
+const startupQueueRecovery = engines.codex.recoverPendingQueues()
+  .catch((error) => console.error("[discord-interactive] startup queue recovery failed", error));
 
 const scheduledOwnerKey = deriveConversationOwnerKey("discord:interactive", engineAllowedUserIds);
 const scheduledActorId = allowedUserIds.values().next().value;
@@ -234,6 +235,7 @@ if (scheduledActorId) {
     },
     undefined,
     {
+      recoverPendingQueue: (chatKey) => engines.codex.recoverPendingQueue(chatKey),
       onCapacityExpired: async (continuation) => {
         await client.sendMessage({ chat_id: continuation.chatKey, text: "I could not retry your task before the provider recovery window expired. Please send it again when you are ready." });
       },
@@ -524,7 +526,7 @@ const shutdown = async (signal: string) => {
   runContinuationRunner?.stop();
   client.destroy();
   const containment = shutdownCliProcessesAndWait();
-  await Promise.all([containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
+  await Promise.all([containment, startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   db.close();
   process.exit(0);
 };

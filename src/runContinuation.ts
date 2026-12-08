@@ -1402,7 +1402,7 @@ export class RunContinuationRunner {
     private readonly surfaceIdentity: string,
     private readonly dispatch: (continuation: RunContinuation) => Promise<unknown>,
     private readonly scanMs = DEFAULT_SCAN_MS,
-    private readonly options?: ClaimRunContinuationOptions & { onCapacityExpired?: (continuation: RunContinuation) => Promise<void> | void },
+    private readonly options?: ClaimRunContinuationOptions & { recoverPendingQueue?: (chatKey: string) => Promise<unknown> },
   ) {}
 
   start(): void {
@@ -1410,16 +1410,30 @@ export class RunContinuationRunner {
     this.stopping = false;
     const tick = () => {
       if (this.stopping) return;
-      const operation = scanRunContinuations(this.db, this.surfaceIdentity, this.dispatch, Date.now(), {
-        ...this.options, shouldStop: () => this.stopping || this.options?.shouldStop?.() === true,
-      })
-        .catch((error) => console.error("[run-continuation] scan failed", error));
+      const operation = Promise.all([
+        scanRunContinuations(this.db, this.surfaceIdentity, this.dispatch, Date.now(), {
+          ...this.options, shouldStop: () => this.stopping || this.options?.shouldStop?.() === true,
+        }).catch((error) => console.error("[run-continuation] scan failed", error)),
+        this.recoverQueuedLanes().catch((error) => console.error("[queue-recovery] discovery failed", error)),
+      ]).then(() => undefined);
       this.inFlight.add(operation);
       void operation.finally(() => this.inFlight.delete(operation));
     };
     tick();
     this.timer = setInterval(tick, this.scanMs);
     this.timer.unref();
+  }
+
+  /** Discover work accepted by another process using the existing resident tick.
+   * Each lane keeps its own Core claim; an active drain never gates later scans. */
+  private async recoverQueuedLanes(): Promise<void> {
+    const recover = this.options?.recoverPendingQueue;
+    if (!recover) return;
+    await Promise.all(this.db.getPendingLaneKeys(this.surfaceIdentity).map(async (chatKey) => {
+      if (this.stopping || this.options?.shouldStop?.()) return;
+      try { await recover(chatKey); }
+      catch (error) { console.error("[queue-recovery] lane recovery failed", error); }
+    }));
   }
 
   stop(): void {
