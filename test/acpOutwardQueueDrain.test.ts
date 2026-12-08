@@ -109,6 +109,7 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("dispatching");
       expect(f.ran).toEqual(["direct gated delivery"]);
       expect(listQueuedDisplay(f.db, source.sessionId)).toEqual([]);
+      const beforeReport = f.executor.status(source);
       release();
       await active;
       await vi.waitFor(() => expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed"));
@@ -116,6 +117,10 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
       expect(listQueuedDisplay(f.db, source.sessionId)).toMatchObject([{ role: "assistant", state: "complete", text: expect.stringContaining("review") }]);
       expect(f.db.getLatestRunForConversation(origin)?.run_id).toBe("orchestrator-run");
+      const afterReport = f.executor.status(source);
+      expect(afterReport.lastRun).toEqual(beforeReport.lastRun);
+      expect(afterReport.historyRevision).not.toBe(beforeReport.historyRevision);
+      expect(f.executor.status(source).historyRevision).toBe(afterReport.historyRevision);
     } finally { release(); await active.catch(() => undefined); await f.executor.shutdown(); f.cleanup(); }
   });
 
