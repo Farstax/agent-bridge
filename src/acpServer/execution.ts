@@ -1383,7 +1383,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           db.addConvTurn(input.session.conversationId, "assistant", result.text, actualProvider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
           // An ordinary wake belongs to the existing selection. Its fallback
           // provider may schedule another wake without changing that selection.
-          if (!input.ordinaryResume && actualProvider !== provider) {
+          if (!input.ordinaryResume && !collaborationKey && actualProvider !== provider) {
             setUserCliPreference(db, this.identity(input.session), actualProvider as CliKind);
           }
         }
