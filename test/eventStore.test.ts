@@ -43,6 +43,43 @@ describe("EventStore", () => {
     expect(db.hasAnyPendingMessageId(surfaceIdentity, identity.chatKey, [id])).toBe(false);
   });
 
+  it("correlates a delegated Workstream receipt to its exact admitted Run and retains the original task after settlement", async () => {
+    const { EventStore } = await import("../src/events/store.js");
+    const { OutwardAcpSessionRepository } = await import("../src/repositories/outwardAcpSessionRepository.js");
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const source = sessions.create({ sessionId: "origin", conversationId: "acp:origin", cwd: tmpdir() });
+    const target = sessions.create({ sessionId: "specialist", conversationId: "acp:specialist", cwd: tmpdir() });
+    const identity = { surfaceIdentity: "acp:outward", chatKey: target.conversationId };
+    const payload = JSON.stringify({
+      version: 1, originRunId: "origin-run", operationId: "review-1",
+      source: { surfaceIdentity: "acp:outward", chatKey: source.conversationId, sessionId: source.sessionId },
+      destination: { ...identity, sessionId: target.sessionId },
+      workspace: tmpdir(), prompt: "review the changes",
+    });
+    db.insertRun("origin-run", { surfaceIdentity: "acp:outward", chatKey: source.conversationId }, "codex");
+    db.updateRunCompleted("origin-run", "delegated", "source-provider");
+    const receipt = db.admitEventReceipt({
+      event_id: "review-1", source: "workstream-collaboration", event_kind: "task",
+      idempotency_key: "delegated-review-1", authority_scope: tmpdir(),
+      received_at: new Date().toISOString(), occurred_at: new Date().toISOString(), payload_json: payload,
+    }).receipt;
+    expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+    const key = "workstream-collaboration:v1:" + receipt.id;
+    const row = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, {
+      prompt: "review the changes", chatId: target.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
+    });
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    expect(db.claimNextPendingMsg(lane)?.id).toBe(row);
+    new EventStore(db, identity).admitRun("delegated-run", identity.chatKey, "codex", { handle: lane, ids: [row] });
+    expect(db.getEventReceipt(receipt.id)).toMatchObject({ run_id: "delegated-run", status: "run_created" });
+    expect(EventStore.settleAcceptedRun(db, {
+      lane, runId: "delegated-run", pendingIds: [row], correlationKeys: [key],
+      terminal: { status: "failed", reason: "provider failed" },
+    })).toEqual({ kind: "terminal", status: "failed" });
+    expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "failed", run_id: "delegated-run", result_reference: "delegated-run", payload_json: payload });
+    expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
+  });
+
   it("collect(run.started) inserts the run row and start event", async () => {
     const { EventStore } = await import("../src/events/store.js");
     const store = new EventStore(db);
