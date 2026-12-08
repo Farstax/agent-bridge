@@ -1781,7 +1781,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     // Stop already owns cancellation. Do not cancel the newly accepted
     // successor or steer it into a provider being stopped.
     if (!input.ordinaryResume && !stopPendingAtAdmission && mode === "interrupt") await this.cancelRun(session);
-    else if (!input.ordinaryResume && !stopPendingAtAdmission && mode === "augment") steered = await this.trySteerQueued(session, queueId);
+    else if (!input.ordinaryResume && !stopPendingAtAdmission && mode === "augment") {
+      try {
+        steered = await this.trySteerQueued(session, queueId);
+      } catch (error) {
+        console.warn("[acp:outward] augment preparation failed after queue admission", error);
+      }
+    }
     this.scheduleDrain(session);
     // A late injected result after claim loss is uncertain, not a new queue
     // admission. Surface the durable verdict instead of claiming it is queued.
@@ -1851,19 +1857,19 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             catch { return false; }
           }
           let retainedId: string | null = null;
-          const amendedAttachments = [...record.attachments, ...queuedAttachments];
-          if (amendedAttachments.length) {
-            retainedId = `acp-queue-augment-${randomUUID()}`;
-            try {
+          let updated = false;
+          try {
+            const amendedAttachments = [...record.attachments, ...queuedAttachments];
+            if (amendedAttachments.length) {
+              retainedId = `acp-queue-augment-${randomUUID()}`;
               await retainOutwardAcpAttachmentsForWait(session.cwd, amendedAttachments, retainedId, oldRetainedId ?? undefined, record.attachments.length);
-            } catch { return false; }
+            }
+            updated = persistAugmentFallback(this.options.db, record.lane, record.prompt, accepted,
+              retainedId ? [`${RETAINED_ATTACHMENT_MARKER}${retainedId}`] : []);
+          } finally {
+            if (!updated && retainedId) await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
           }
-          const updated = persistAugmentFallback(this.options.db, record.lane, record.prompt, accepted,
-            retainedId ? [`${RETAINED_ATTACHMENT_MARKER}${retainedId}`] : []);
-          if (!updated) {
-            if (retainedId) await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
-            return false;
-          }
+          if (!updated) return false;
           record.augmentCancelled = true;
           if (oldRetainedId) await releaseRetainedOutwardAcpAttachments(session.cwd, oldRetainedId).catch(() => undefined);
         }
