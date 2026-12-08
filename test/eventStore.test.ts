@@ -44,6 +44,9 @@ describe("EventStore", () => {
   });
 
   it("correlates a delegated Workstream receipt to its exact admitted Run and retains the original task after settlement", async () => {
+    db.close();
+    rmSync(dbPath, { force: true });
+    db = openDb(dbPath, { databaseRole: "interactive" });
     const { EventStore } = await import("../src/events/store.js");
     const { OutwardAcpSessionRepository } = await import("../src/repositories/outwardAcpSessionRepository.js");
     const sessions = new OutwardAcpSessionRepository(db.raw);
