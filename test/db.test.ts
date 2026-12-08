@@ -30,6 +30,30 @@ describe("BridgeDb ordinary Run state", () => {
     expect(db.unlock(first!)).toBe(true);
   });
 
+  it("keeps collaborative queue operations separate from ordinary and augmented input", () => {
+    const surface = "telegram:interactive";
+    const chat = "chat-1";
+    const lane = db.acquireLock(surface, chat)!;
+    const enqueue = (prompt: string, scheduledOccurrenceKey?: string) =>
+      db.enqueueMsg(surface, chat, { prompt, chatId: 1, chatType: "private", scheduledOccurrenceKey });
+    const ordinary = enqueue("ordinary");
+    const delegation = enqueue("delegated objective", "workstream-collaboration:v1:task-1");
+    const reply = enqueue("reply to a question", "workstream-collaboration:v1:reply-1");
+    const later = enqueue("later ordinary message");
+    expect(db.claimSteerableMsgs(lane).map(row => row.id)).toEqual([ordinary]);
+    expect(db.completePendingMsgs(lane, [ordinary])).toBe(true);
+    expect(db.claimSteerableMsgs(lane)).toEqual([]);
+    expect(db.attachAugmentContext(lane, delegation, "unrelated active prompt", [])).toBe(false);
+    expect(db.attachAugmentContext(lane, reply, "unrelated active prompt", [])).toBe(false);
+    expect(db.claimPendingMsgs(lane).map(row => row.id)).toEqual([delegation]);
+    expect(db.completePendingMsgs(lane, [delegation])).toBe(true);
+    expect(db.claimPendingMsgs(lane).map(row => row.id)).toEqual([reply]);
+    expect(db.completePendingMsgs(lane, [reply])).toBe(true);
+    expect(db.claimPendingMsgs(lane).map(row => row.id)).toEqual([later]);
+    expect(db.completePendingMsgs(lane, [later])).toBe(true);
+    expect(db.unlock(lane)).toBe(true);
+  });
+
   it("persists an ordinary Run and its lifecycle events", () => {
     db.insertRun("run-1", { surfaceIdentity: "telegram:interactive", chatKey: "chat-1" }, "codex");
     db.insertEvent("run-1", 1, "provider_started", new Date().toISOString(), { provider: "codex" });
