@@ -3,6 +3,8 @@ import { realpathSync, statSync } from "node:fs";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
+import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
+import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 
 export interface CollaborationRunAuthority {
   runId: string;
@@ -130,6 +132,43 @@ export function authorisedOutwardCollaboration(
   } catch { return false; }
 }
 
+/** Passive reports are a read-only projection of immutable terminal receipts.
+ * The stable task receipt ID is also the report ID; reload cannot publish a
+ * second logical message and reporting never admits another Run. */
+export function listCollaborationReports(db: BridgeDb, session: OutwardAcpSessionRecord): Array<{
+  id: string; role: "assistant"; text: string; createdAt: string; state: "complete";
+}> {
+  return new EventReceiptRepository(db.raw)
+    .listCollaborationReports(session.cwd, session.sessionId, session.conversationId)
+    .map(receipt => {
+      const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+      const linked = receipt.result_reference ? db.getRun(receipt.result_reference) : null;
+      const run = linked && linked.surface_identity === payload.destination.surfaceIdentity &&
+        linked.chat_id === payload.destination.chatKey ? linked : null;
+      const uncertain = receipt.status === "ambiguous" || (receipt.status === "failed" &&
+        /interrupted|uncertain|ambiguous|fenced/i.test(receipt.error_class ?? ""));
+      const disposition = uncertain ? "uncertain execution outcome"
+        : receipt.status !== "completed" ? receipt.status
+        : run?.outcome_status === "complete" || run?.outcome_status === "blocked"
+          ? "provider claims " + run.outcome_status
+          : "exchange completed; objective unverified";
+      const reason = receipt.error_class ? sanitizeProviderFailureText(receipt.error_class) : "";
+      const evidence = receipt.status === "completed" && run
+        ? [run.outcome_detail, run.final_text_preview].filter(Boolean).join("\n") : reason;
+      return {
+        id: "collaboration-report:" + receipt.id,
+        role: "assistant",
+        text: [
+          `[Workstream report] Task ${payload.operationId} from ${payload.destination.sessionId}: ${disposition}.`,
+          run ? `Settled Run: ${run.run_id}.` : "No settled Run reference available.",
+          ...(evidence ? [`Provider/Run evidence (not independently verified):\n${evidence}`] : []),
+        ].join("\n"),
+        createdAt: run?.ended_at ?? receipt.received_at,
+        state: "complete",
+      };
+    });
+}
+
 /** Agent-facing commands use the same runtime-issued identity and lane
  * credentials as the existing context/outcome helpers. No identity or
  * filesystem scope is accepted as a command argument. */
@@ -157,10 +196,13 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
   try {
     const [command, operationId, targetSessionId, prompt] = args;
     if (command === "list" && args.length === 1) return JSON.stringify(discoverWorkstreams(db, authority));
+    if (command === "reports" && args.length === 1) {
+      return JSON.stringify(db.runInTransaction(() => listCollaborationReports(db, activeSource(db, authority))));
+    }
     if (command === "delegate" && args.length === 4) {
       const receipt = delegateWorkstream(db, authority, { operationId, targetSessionId, prompt });
       return JSON.stringify({ operationId: receipt.event_id, receiptId: receipt.id, receiptStatus: receipt.status, runId: receipt.run_id });
     }
-    throw new Error("expected list or delegate OPERATION_ID SESSION_ID TASK_TEXT");
+    throw new Error("expected list, reports or delegate OPERATION_ID SESSION_ID TASK_TEXT");
   } finally { db.close(); }
 }

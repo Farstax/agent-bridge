@@ -82,6 +82,16 @@ export class EventReceiptRepository {
     ).get(source, status) as { n: number }).n);
   }
 
+  listCollaborationReports(workspace: string, sessionId: string, chatKey: string): EventReceipt[] {
+    return this.db.prepare(`SELECT * FROM event_receipts
+      WHERE source = 'workstream-collaboration' AND event_kind = 'task'
+        AND authority_scope = ? AND status IN ('completed','failed','cancelled','ambiguous')
+        AND json_extract(payload_json, '$.source.sessionId') = ?
+        AND json_extract(payload_json, '$.source.chatKey') = ?
+        AND json_extract(payload_json, '$.source.surfaceIdentity') = 'acp:outward'
+      ORDER BY id`).all(workspace, sessionId, chatKey) as EventReceipt[];
+  }
+
   getActiveCollaborationForRun(runId: string): EventReceipt | null {
     return (this.db.prepare("SELECT * FROM event_receipts WHERE source = 'workstream-collaboration' AND status = 'run_created' AND run_id = ?")
       .get(runId) as EventReceipt | undefined) ?? null;

@@ -1,4 +1,6 @@
 import type { BridgeDb } from "../db.js";
+import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
+import { listCollaborationReports } from "../workstreamCollaboration.js";
 
 // Display-only submitted prompts. These live in the guest's existing SQLite
 // settings table; they are never claimable queue work or provider context.
@@ -44,20 +46,21 @@ export function clearQueuedDisplay(db: BridgeDb, sessionId: string): void {
     .run(prefix, `${prefix}\uffff`);
 }
 
-/** Scoped readback for Desk history only. Never insert into provider replay. */
+/** Scoped readback for Desk history only, including passive collaboration reports.
+ * Neither queued projections nor reports enter provider replay. */
 export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
   id: string;
-  role: "user";
+  role: "user" | "assistant";
   text: string;
   createdAt: string;
-  state: DisplayRecord["state"];
-  admitted: true;
+  state: DisplayRecord["state"] | "complete";
+  admitted?: true;
 }> {
   const prefix = sessionPrefix(sessionId);
   const rows = db.raw.prepare(
     "SELECT key, value FROM settings WHERE key >= ? AND key < ?",
   ).all(prefix, `${prefix}\uffff`) as Array<{ key: string; value: string }>;
-  return rows.map(({ key, value }) => {
+  const queued = rows.map(({ key, value }) => {
     const record = JSON.parse(value) as DisplayRecord;
     return {
       id: `user-${key.slice(prefix.length)}`,
@@ -67,5 +70,10 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
       state: record.state,
       admitted: true as const,
     };
-  }).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  });
+  // Shared-role database fixtures and installations have no outward sessions.
+  const session = db.raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outward_acp_sessions'").get()
+    ? new OutwardAcpSessionRepository(db.raw).get(sessionId) : null;
+  return [...queued, ...(session ? listCollaborationReports(db, session) : [])]
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 }
