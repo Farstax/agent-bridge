@@ -232,7 +232,8 @@ const receiptRuntime = createSlackReceiptRuntime({
   onAdmissionDegraded: (reason) => status.transition("connected", reason === "storage" ? "database_unavailable" : "socket_error"),
   onAdmissionRecovered: () => status.clearDegraded(),
 });
-await engines.codex.recoverPendingQueues();
+const startupQueueRecovery = engines.codex.recoverPendingQueues()
+  .catch((error) => console.error(`${TAG} startup queue recovery failed`, error));
 
 // ── Scheduled routines and continuations (previously established coordinates only) ──
 
@@ -257,6 +258,7 @@ runContinuationRunner = new RunContinuationRunner(db, surfaceIdentity, async (co
   const turn = buildTelegramRunContinuationTurn(continuation, scheduledActorId);
   return dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId, continuation.chatKey));
 }, undefined, {
+  recoverPendingQueue: (chatKey) => engines.codex.recoverPendingQueue(chatKey),
   onCapacityExpired: async (continuation) => {
     const { channel, thread } = nativeCoordinates(continuation.chatKey);
     await notifyNative(channel, thread, "I could not retry your task before the provider recovery window expired. Please send it again when you are ready.");
@@ -280,7 +282,7 @@ const socket = new VerifiedSocketModeClient(
       runContinuationRunner?.stop();
       void (async () => {
         const containment = shutdownCliProcessesAndWait();
-        await Promise.all([containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
+        await Promise.all([containment, startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
         try { db.close(); } catch { /* best effort */ }
         fail(code, "the app-level token does not belong to the verified app; refusing to serve events", status);
       })();
@@ -305,7 +307,7 @@ const shutdown = async (signal: string) => {
   const disconnected = socket.disconnect().catch(() => undefined);
   status.stop("disconnected");
   const containment = shutdownCliProcessesAndWait();
-  await Promise.all([disconnected, containment, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
+  await Promise.all([disconnected, containment, startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   db.close();
   process.exit(0);
 };
@@ -328,6 +330,8 @@ try {
 } catch (error) {
   const code = safeSlackErrorCode(error);
   console.error(`${TAG} socket start failed: ${code}`);
+  requestServiceShutdown();
+  await Promise.all([shutdownCliProcessesAndWait(), startupQueueRecovery]);
   if (isPermanentSlackFailure(error)) {
     status.transition("reconnect_required", "token_revoked");
     status.stop("reconnect_required");
@@ -343,8 +347,12 @@ receiptRuntime.recoverReceipts()
       runContinuationRunner?.start();
     }
   })
-  .catch((error) => {
+  .catch(async (error) => {
     console.error(`${TAG} startup recovery failed`, safeSlackErrorCode(error));
+    requestServiceShutdown();
+    scheduledRoutineRunner?.stop();
+    runContinuationRunner?.stop();
+    await Promise.all([shutdownCliProcessesAndWait(), startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
     fail("database_unavailable", "startup recovery failed", status, 1);
   });
 
