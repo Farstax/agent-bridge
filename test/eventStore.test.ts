@@ -81,6 +81,9 @@ describe("EventStore", () => {
     })).toEqual({ kind: "terminal", status: "failed" });
     expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "failed", run_id: "delegated-run", result_reference: "delegated-run", payload_json: payload });
     expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
+    expect(db.getEventReceiptByIdempotencyKey("delegated-review-1")).toMatchObject({
+      id: receipt.id, run_id: "delegated-run", status: "failed", payload_json: payload,
+    });
   });
 
   it("collect(run.started) inserts the run row and start event", async () => {

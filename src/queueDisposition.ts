@@ -7,7 +7,7 @@
  * Transports supply a projection (receipt, history) that commits with it.
  */
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
-import type { BridgeDb, ExecutionLaneHandle } from "./db.js";
+import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type ExecutionLaneHandle } from "./db.js";
 import { cancelPendingRunContinuation, listRunContinuations, ordinaryContinuationAdmission, ordinarySuccessorDisposition, RUN_CONTINUATION_PREFIX, settleRunContinuation, type RunContinuation } from "./runContinuation.js";
 import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 
@@ -30,7 +30,18 @@ export function settleQueueCorrelation(
   db: BridgeDb, correlationKey: string, disposition: QueueDisposition, claimToken?: string,
 ): QueueDisposition {
   const { status, runId, reason } = disposition;
-  if (correlationKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
+  if (correlationKey.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) {
+    const receipt = db.getWorkstreamCollaborationReceipt(correlationKey);
+    if (!receipt) return { ...disposition, status: "failed", reason: "collaboration_receipt_missing" };
+    // A collaboration receipt is durable task provenance, not a disposable
+    // transport acknowledgement. Retain the input for replies and recovery.
+    db.finishEventReceipt(receipt.id, {
+      status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : status === "uncertain" ? "ambiguous" : "failed",
+      preservePayload: true,
+      ...(runId ? { result_reference: runId } : {}),
+      ...(status !== "done" ? { error_class: reason ?? status } : {}),
+    });
+  } else if (correlationKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
     const receiptId = Number(correlationKey.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length));
     if (!Number.isSafeInteger(receiptId)) return disposition;
     if (runId) db.linkEventReceiptRun(receiptId, runId);

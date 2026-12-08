@@ -13,7 +13,7 @@ describe("schema v20 slack receipts (#943)", () => {
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
   it("upgrades a v19 database preserving health and autonomous receipts, then admits slack rows", () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(28);
+    expect(CURRENT_SCHEMA_VERSION).toBe(29);
     const path = join(dir, "bridge.sqlite");
     const raw = new Database(path);
     // Build a current v19 image by running the registered plan to v19 semantics.
@@ -64,7 +64,7 @@ describe("schema v20 slack receipts (#943)", () => {
     expect(migrationGrowthClass(19)).toBe("copy");
     expect(migrationGrowthClass(20)).toBe("copy");
     expect(migrationGrowthClass(26)).toBe("copy");
-    expect(migrationGrowthClass(27)).toBe("none");
+    expect(migrationGrowthClass(27)).toBe("copy");
   });
 
   it("accepts the slack database role", async () => {

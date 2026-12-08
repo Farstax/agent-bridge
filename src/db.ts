@@ -726,6 +726,16 @@ export class BridgeDb {
     return this.eventReceipts.getById(id);
   }
 
+  /** A collaboration key can never name a receipt owned by another ingress. */
+  getWorkstreamCollaborationReceipt(key: string): EventReceipt | null {
+    if (!key.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) return null;
+    const suffix = key.slice(WORKSTREAM_COLLABORATION_PREFIX.length);
+    const id = Number(suffix);
+    if (!Number.isSafeInteger(id) || id < 1 || String(id) !== suffix) return null;
+    const receipt = this.getEventReceipt(id);
+    return receipt?.source === "workstream-collaboration" ? receipt : null;
+  }
+
   getEventReceiptByIdempotencyKey(idempotencyKey: string): EventReceipt | null {
     return this.eventReceipts.getByIdempotencyKey(idempotencyKey);
   }
@@ -980,10 +990,31 @@ export class BridgeDb {
       UPDATE pending_messages SET admitted_run_id = ?
       WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
         AND claim_run_id = ? AND claim_acquisition_id = ? AND admitted_run_id IS NULL
+      RETURNING scheduled_occurrence_key AS correlationKey, prompt
     `);
     for (const id of new Set(ids)) {
-      if (link.run(runId, id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId).changes !== 1) {
-        throw new Error("pending admission receipt authority lost");
+      const row = link.get(runId, id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId) as
+        { correlationKey: string | null; prompt: string } | undefined;
+      if (!row) throw new Error("pending admission receipt authority lost");
+      if (!row.correlationKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) continue;
+      const receipt = this.getWorkstreamCollaborationReceipt(row.correlationKey);
+      if (!receipt || !["dispatching", "run_created"].includes(receipt.status)) {
+        throw new Error("collaboration receipt authority lost");
+      }
+      const payload = JSON.parse(receipt.payload_json);
+      if (payload.version !== 1 || payload.destination?.surfaceIdentity !== handle.surface ||
+          payload.destination?.chatKey !== handle.chatKey || payload.prompt !== row.prompt) {
+        throw new Error("collaboration destination authority lost");
+      }
+      if (!receipt.run_id) {
+        this.linkEventReceiptRun(receipt.id, runId);
+        if (this.getEventReceipt(receipt.id)?.run_id !== runId) throw new Error("collaboration Run correlation lost");
+      } else {
+        // Capacity transfer can release a queue row's admitted link, but
+        // the receipt continues to identify its original admitted Run.
+        const original = this.getRun(receipt.run_id);
+        if (!original || original.status !== "failed" || original.surface_identity !== handle.surface ||
+            original.chat_id !== handle.chatKey) throw new Error("collaboration receipt already admitted");
       }
     }
   }
