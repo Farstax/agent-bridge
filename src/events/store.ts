@@ -3,7 +3,7 @@ import { RunRepository } from "../repositories/runRepository.js";
 import { finalizeRunTelemetry } from "../runTelemetry.js";
 import type { BridgeEvent } from "./types.js";
 import type { ConversationIdentity } from "../conversationIdentity.js";
-import { cancelOriginatingOrdinaryContinuation, listRunContinuations, requestRunContinuation, requeueContinuationAfterCapacity, type RequestRunContinuationInput, type RunContinuation } from "../runContinuation.js";
+import { cancelOriginatingOrdinaryContinuation, listRunContinuations, requestRunContinuation, requeueContinuationAfterCapacity, settleCollaborationTask, type RequestRunContinuationInput, type RunContinuation } from "../runContinuation.js";
 import { providerCapacityWaitPolicy, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import type { RouteableBotKind } from "../types.js";
 import { settleQueueCorrelation, type QueueProjection } from "../queueDisposition.js";
@@ -231,6 +231,12 @@ export class EventStore {
           status, runId, ...(status === "failed" ? { reason: db.getRun(runId).error ?? undefined } : {}),
         }, input.claimToken);
         input.projectReceipt?.(key, disposition);
+      }
+      // Stop may already have retired the continuation before this Run settled.
+      // The exact linked Run still owns its collaboration receipt.
+      if (status === "cancelled") {
+        const receipt = db.getActiveWorkstreamCollaborationForRun(runId);
+        if (receipt) settleCollaborationTask(db, receipt, status, runId, db.getRun(runId).error ?? undefined);
       }
       if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
       return { kind: "terminal", status };
