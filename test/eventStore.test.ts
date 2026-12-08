@@ -165,6 +165,96 @@ describe("EventStore", () => {
     assertReport("failed", "delegated-run", "provider failed");
   });
 
+  it("accepts independent correlated questions and replies once, including across a restart", async () => {
+    db.close();
+    rmSync(dbPath, { force: true });
+    db = openDb(dbPath, { databaseRole: "interactive" });
+    const { EventStore } = await import("../src/events/store.js");
+    const { type } = await import("../src/events/types.js");
+    const { OutwardAcpSessionRepository } = await import("../src/repositories/outwardAcpSessionRepository.js");
+    const { requestWorkstreamCollaboration, authorisedOutwardCollaboration } = await import("../src/workstreamCollaboration.js");
+    const { recordRunOutcome } = await import("../src/runOutcome.js");
+    const { listQueuedDisplay } = await import("../src/acpServer/queuedDisplay.js");
+    const { MAX_QUEUE_DEPTH } = await import("../src/db.js");
+    const { realpathSync } = await import("node:fs");
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const cwd = realpathSync(tmpdir());
+    const source = sessions.create({ sessionId: "origin", conversationId: "acp:origin", cwd });
+    const target = sessions.create({ sessionId: "specialist", conversationId: "acp:specialist", cwd });
+    const unrelated = sessions.create({ sessionId: "unrelated", conversationId: "acp:unrelated", cwd });
+    const surfaceIdentity = "acp:outward";
+    const begin = (session: typeof source, runId: string, queued = false) => {
+      const identity = { surfaceIdentity, chatKey: session.conversationId };
+      const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
+      const row = queued ? db.claimNextPendingMsg(lane)! : null;
+      const store = new EventStore(db, identity);
+      store.admitRun(runId, identity.chatKey, "codex", { handle: lane, ids: row ? [row.id] : [] });
+      const command = (...args: string[]) => JSON.parse(requestWorkstreamCollaboration(args, {
+        AGENT_BRIDGE_CONTEXT_DB: dbPath, AGENT_BRIDGE_RUN_ID: runId, AGENT_BRIDGE_PROVIDER: "codex",
+        AGENT_BRIDGE_OUTWARD_SESSION_ID: session.sessionId, AGENT_BRIDGE_SURFACE_IDENTITY: surfaceIdentity,
+        AGENT_BRIDGE_CHAT_KEY: identity.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId,
+        AGENT_BRIDGE_LOCK_RUN_ID: lane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId,
+      }));
+      const finish = async () => {
+        recordRunOutcome(db, { runId, ...identity, provider: "codex", status: "blocked", detail: "waiting for reply", lock: lane });
+        store.queueCompleted(type.runCompleted({ runId, bot: "codex", chatId: session.sessionId, chatKey: identity.chatKey, text: "waiting", sessionId: runId + "-native" }));
+        expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: row ? [row.id] : [], correlationKeys: row ? [row.scheduledOccurrenceKey!] : [], terminal: { status: "done", store } })).toMatchObject({ kind: "terminal", status: "done" });
+        await db.settleLaneRun(lane, runId);
+        db.unlock(lane);
+      };
+      return { command, finish };
+    };
+    const origin = begin(source, "origin-run");
+    const task = origin.command("delegate", "task-1", target.sessionId, "review the change");
+    await origin.finish();
+    const specialist = begin(target, "specialist-run", true);
+    const first = specialist.command("ask", "question-1", "Which branch?");
+    const second = specialist.command("ask", "question-2", "Which deadline?");
+    expect(first.receiptId).not.toBe(second.receiptId);
+    expect(specialist.command("ask", "question-1", "Which branch?").receiptId).toBe(first.receiptId);
+    expect(() => specialist.command("ask", "question-1", "Different question")).toThrow();
+    expect(listQueuedDisplay(db, source.sessionId).map(message => message.text).join(" ")).toContain("Which deadline?");
+    expect(listQueuedDisplay(db, source.sessionId)).toHaveLength(2);
+    expect(db.pendingMsgCount(surfaceIdentity, source.conversationId)).toBe(0);
+    await specialist.finish();
+    expect(db.listRunningRuns(surfaceIdentity)).toEqual([]);
+    expect(db.pendingMsgCount(surfaceIdentity, target.conversationId)).toBe(0);
+    db.close();
+    db = openDb(dbPath, { databaseRole: "interactive" });
+    const wrong = begin(unrelated, "wrong-run");
+    expect(() => wrong.command("reply", "forged", String(first.receiptId), "wrong")).toThrow();
+    await wrong.finish();
+    const replying = begin(source, "replying-run");
+    for (let i = 0; i < MAX_QUEUE_DEPTH; i++) db.enqueueMsg(surfaceIdentity, target.conversationId, { prompt: "ordinary " + i, chatId: target.sessionId, chatType: "acp" });
+    expect(() => replying.command("reply", "reply-2", String(second.receiptId), "Friday")).toThrow(/queue is full/);
+    expect(db.getEventReceipt(second.receiptId)?.status).toBe("dispatching");
+    const drain = db.acquireLock(surfaceIdentity, target.conversationId)!;
+    const ordinary = db.claimPendingMsgs(drain);
+    expect(db.completePendingMsgs(drain, ordinary.map(row => row.id))).toBe(true);
+    db.unlock(drain);
+    const answer2 = replying.command("reply", "reply-2", String(second.receiptId), "Friday");
+    const answer1 = replying.command("reply", "reply-1", String(first.receiptId), "main");
+    expect(replying.command("reply", "reply-1", String(first.receiptId), "main").receiptId).toBe(answer1.receiptId);
+    expect(() => replying.command("reply", "another-reply", String(first.receiptId), "different")).toThrow();
+    expect(db.getEventReceipt(first.receiptId)).toMatchObject({ status: "completed", result_reference: String(answer1.receiptId) });
+    expect(db.getEventReceipt(second.receiptId)).toMatchObject({ status: "completed", result_reference: String(answer2.receiptId) });
+    expect(db.pendingMsgCount(surfaceIdentity, target.conversationId)).toBe(2);
+    await replying.finish();
+    const lane = db.acquireLock(surfaceIdentity, target.conversationId)!;
+    for (const [answer, value, question] of [[answer2, "Friday", second], [answer1, "main", first]] as const) {
+      const rows = db.claimPendingMsgs(lane);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.scheduledOccurrenceKey).toBe("workstream-collaboration:v1:" + answer.receiptId);
+      expect(rows[0]!.prompt).toContain(value);
+      expect(authorisedOutwardCollaboration(db, rows[0]!.scheduledOccurrenceKey!, target, rows[0]!.prompt)).toBe(true);
+      expect(JSON.parse(db.getEventReceipt(answer.receiptId)!.payload_json)).toMatchObject({ taskId: task.receiptId, questionId: question.receiptId });
+      expect(db.completePendingMsgs(lane, [rows[0]!.id])).toBe(true);
+    }
+    db.unlock(lane);
+    expect(db.pendingMsgCount(surfaceIdentity, target.conversationId)).toBe(0);
+    expect(listQueuedDisplay(db, unrelated.sessionId)).toEqual([]);
+  });
+
   it("collect(run.started) inserts the run row and start event", async () => {
     const { EventStore } = await import("../src/events/store.js");
     const store = new EventStore(db);
