@@ -737,6 +737,23 @@ export class BridgeDb {
     return receipt?.source === "workstream-collaboration" ? receipt : null;
   }
 
+  getActiveWorkstreamCollaborationForRun(runId: string): EventReceipt | null {
+    return this.eventReceipts.getActiveCollaborationForRun(runId);
+  }
+
+  /** Called in the existing successor admission transaction, not by an agent. */
+  advanceWorkstreamCollaborationRun(previousRunId: string, runId: string): void {
+    const receipt = this.getActiveWorkstreamCollaborationForRun(previousRunId);
+    if (!receipt) return;
+    const previous = this.getRun(previousRunId);
+    const successor = this.getRun(runId);
+    if (!this.raw.inTransaction || !previous || !successor || successor.status !== "running" ||
+        previous.surface_identity !== successor.surface_identity || previous.chat_id !== successor.chat_id ||
+        !this.eventReceipts.advanceCollaborationRun(receipt.id, previousRunId, runId)) {
+      throw new Error("collaboration successor authority lost");
+    }
+  }
+
   /** Validate a helper's exact live Run and acquisition without renewing its lease. */
   hasActiveRunFence(runId: string, provider: string, handle: ExecutionLaneHandle): boolean {
     return Boolean(this.raw.prepare(`
@@ -1024,11 +1041,12 @@ export class BridgeDb {
         this.linkEventReceiptRun(receipt.id, runId);
         if (this.getEventReceipt(receipt.id)?.run_id !== runId) throw new Error("collaboration Run correlation lost");
       } else {
-        // Capacity transfer can release a queue row's admitted link, but
-        // the receipt continues to identify its original admitted Run.
+        // Only the existing capacity transfer can release an admitted row
+        // for a new Run. Carry the logical receipt with that row.
         const original = this.getRun(receipt.run_id);
         if (!original || original.status !== "failed" || original.surface_identity !== handle.surface ||
             original.chat_id !== handle.chatKey) throw new Error("collaboration receipt already admitted");
+        this.advanceWorkstreamCollaborationRun(receipt.run_id, runId);
       }
     }
   }

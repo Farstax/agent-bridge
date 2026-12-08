@@ -82,6 +82,17 @@ export class EventReceiptRepository {
     ).get(source, status) as { n: number }).n);
   }
 
+  getActiveCollaborationForRun(runId: string): EventReceipt | null {
+    return (this.db.prepare("SELECT * FROM event_receipts WHERE source = 'workstream-collaboration' AND status = 'run_created' AND run_id = ?")
+      .get(runId) as EventReceipt | undefined) ?? null;
+  }
+
+  /** Only an accepted successor may move the existing logical task receipt. */
+  advanceCollaborationRun(id: number, previousRunId: string, runId: string): boolean {
+    return this.db.prepare("UPDATE event_receipts SET run_id = ? WHERE id = ? AND source = 'workstream-collaboration' AND status = 'run_created' AND run_id = ?")
+      .run(runId, id, previousRunId).changes === 1;
+  }
+
   getById(id: number): EventReceipt | null {
     return (this.db.prepare(`SELECT * FROM event_receipts WHERE id = ?`).get(id) as EventReceipt | undefined) ?? null;
   }

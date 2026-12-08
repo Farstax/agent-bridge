@@ -4,7 +4,7 @@
  * will admit one later ordinary Run against the same conversation/provider session.
  * This is intentionally not a scheduler or workflow engine.
  */
-import { RUN_CONTINUATION_PREFIX, type BridgeDb, type ExecutionLaneHandle } from "./db.js";
+import { RUN_CONTINUATION_PREFIX, type BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { randomUUID } from "node:crypto";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
@@ -536,6 +536,44 @@ export function ordinaryWakeBindingAuthorised(db: BridgeDb, wake: RunContinuatio
   return provenReselectedOriginBinding(db, wake, boundSessionId);
 }
 
+/** A collaboration receipt follows the accepted logical objective, not each
+ * provider exchange. Ordinary continuation state remains the authority. */
+export function settleCollaborationTask(
+  db: BridgeDb, receipt: EventReceipt, status: "done" | "failed" | "cancelled" | "expired" | "uncertain",
+  runId?: string, reason?: string,
+): void {
+  if (receipt.source !== "workstream-collaboration") return;
+  const run = runId ? db.getRun(runId) : null;
+  if (status === "done" && run?.outcome_status === "continue") {
+    const wake = parse(db.getSetting(key(runId!)) ?? "");
+    if (wake && !wake.capacityWait && wake.originRunId === runId &&
+        wake.surfaceIdentity === run.surface_identity && wake.chatKey === run.chat_id &&
+        wake.provider === run.bot && wake.reason === run.outcome_detail &&
+        (wake.state === "pending" || wake.state === "claimed")) return;
+    status = "failed";
+    reason = "ordinary continuation unavailable";
+  }
+  db.finishEventReceipt(receipt.id, {
+    status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : status === "uncertain" ? "ambiguous" : "failed",
+    preservePayload: true,
+    ...(runId ? { result_reference: runId } : {}),
+    ...(status !== "done" ? { error_class: reason ?? status } : {}),
+  });
+}
+
+function settleCollaborationWake(db: BridgeDb, wake: RunContinuation, outcome: "completed" | "failed" | "expired" | "cancelled", error?: string): void {
+  if (wake.capacityWait) return; // Capacity settlement retains its queue receipt.
+  const runId = wake.successorRunId ?? wake.originRunId;
+  const receipt = db.getActiveWorkstreamCollaborationForRun(runId);
+  if (!receipt) return;
+  const run = db.getRun(runId);
+  // An active Run owns its own final disposition, including Stop.
+  if (run?.status === "running") return;
+  const status = run?.status === "failed" || run?.status === "cancelled" ? run.status
+    : outcome === "completed" ? "done" : outcome;
+  settleCollaborationTask(db, receipt, status, runId, run?.error ?? error);
+}
+
 /** Follow durable successor links to the Run holding the accepted-turn link, never timestamps. */
 function acceptedObjectiveRunId(db: BridgeDb, wake: RunContinuation): string | null {
   if (wake.surfaceIdentity !== "acp:outward" || !wake.outwardSessionId) return null;
@@ -628,6 +666,7 @@ export function claimDueRunContinuation(
       const expired = { ...current, state: "expired" as const };
       if (current.outwardSessionId) retireAcceptedObjectiveLink(db, current);
       db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(expired), key(id));
+      settleCollaborationWake(db, expired, "expired");
       return null;
     }
     const cancel = (error: string, terminalState: "cancelled" | "failed" = "cancelled"): null => {
@@ -639,6 +678,7 @@ export function claimDueRunContinuation(
       };
       if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
       db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(cancelled), key(id));
+      settleCollaborationWake(db, cancelled, terminalState, error);
       return null;
     };
 
@@ -899,6 +939,7 @@ export function cancelPendingRunContinuation(
     };
     if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(cancelled), key(id));
+    settleCollaborationWake(db, cancelled, "cancelled", reason);
     return true;
   });
 }
@@ -968,6 +1009,7 @@ export function settleRunContinuation(
     };
     if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(settled), key(id));
+    settleCollaborationWake(db, settled, outcome, error);
   });
 }
 
@@ -1040,6 +1082,7 @@ export function linkRunContinuationRun(db: BridgeDb, id: string, runId: string, 
           successor.chat_id !== current.chatKey || successor.bot !== (authorisedProvider ?? current.provider)) return false;
     }
     if (current.successorRunId === runId) return true;
+    db.advanceWorkstreamCollaborationRun(current.originRunId, runId);
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
       .run(JSON.stringify({ ...current, successorRunId: runId }), key(id));
     return true;
