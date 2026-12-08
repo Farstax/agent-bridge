@@ -330,6 +330,8 @@ try {
 } catch (error) {
   const code = safeSlackErrorCode(error);
   console.error(`${TAG} socket start failed: ${code}`);
+  requestServiceShutdown();
+  await Promise.all([shutdownCliProcessesAndWait(), startupQueueRecovery]);
   if (isPermanentSlackFailure(error)) {
     status.transition("reconnect_required", "token_revoked");
     status.stop("reconnect_required");
@@ -345,8 +347,12 @@ receiptRuntime.recoverReceipts()
       runContinuationRunner?.start();
     }
   })
-  .catch((error) => {
+  .catch(async (error) => {
     console.error(`${TAG} startup recovery failed`, safeSlackErrorCode(error));
+    requestServiceShutdown();
+    scheduledRoutineRunner?.stop();
+    runContinuationRunner?.stop();
+    await Promise.all([shutdownCliProcessesAndWait(), startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
     fail("database_unavailable", "startup recovery failed", status, 1);
   });
 
