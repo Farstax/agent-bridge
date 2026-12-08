@@ -2016,6 +2016,7 @@ export class BridgeEngine {
       && (this.surfaceIdentity !== "acp:outward" || ordinaryWorkstreamId));
     const canOutcome = canContinue && outcomeEligible;
     const canScratch = Boolean(dbPath && runId && laneHandle);
+    const canCollaborate = canOutcome && canScratch && this.surfaceIdentity === "acp:outward" && Boolean(ordinaryWorkstreamId);
     const routineWorkstreamId = canScratch && this.surfaceIdentity === "acp:outward" &&
       this.opts.outwardRoutineWorkstreamId === chatId ? this.opts.outwardRoutineWorkstreamId : undefined;
     const scratchCommandPath = join(process.cwd(), "bin", "agent-bridge-scratch");
@@ -2053,7 +2054,9 @@ export class BridgeEngine {
     ].join("\n") : "";
     return {
       prompt: contextPrompt,
-      continuationPrompt: continuationPrompt + outcomePrompt + (routineWorkstreamId
+      continuationPrompt: continuationPrompt + outcomePrompt + (canCollaborate
+        ? '[Agent Bridge Workstreams] Delegate only work authorised by the current user objective. Discover existing specialists with "$AGENT_BRIDGE_WORKSTREAM_COMMAND" list. Submit independent queued work with "$AGENT_BRIDGE_WORKSTREAM_COMMAND" delegate OPERATION_ID SESSION_ID "task text". Use a distinct stable operation ID per task; retry the same ID only for identical work. Receipt acceptance is not completion.\n\n'
+        : "") + (routineWorkstreamId
         ? "[Agent Bridge scheduled routines] This Workstream supports the scheduled-routines Skill. Create or change future routines only after explicit owner confirmation.\n\n" : ""),
       env: {
         ...((hasContext || canContinue || canScratch) ? {
@@ -2090,6 +2093,7 @@ export class BridgeEngine {
             ...(threadId !== undefined ? { AGENT_BRIDGE_DELIVERY_THREAD_ID: String(threadId) } : {}),
           } : {}),
         } : {}),
+        ...(canCollaborate ? { AGENT_BRIDGE_WORKSTREAM_COMMAND: join(process.cwd(), "bin", "agent-bridge-workstream") } : {}),
         ...(canOutcome ? { AGENT_BRIDGE_OUTCOME_COMMAND: outcomeCommandPath,
           ...(ordinaryWorkstreamId && this.surfaceIdentity === "acp:outward"
             ? { AGENT_BRIDGE_OUTWARD_SESSION_ID: ordinaryWorkstreamId } : {}),

@@ -49,7 +49,7 @@ describe("EventStore", () => {
     db = openDb(dbPath, { databaseRole: "interactive" });
     const { EventStore } = await import("../src/events/store.js");
     const { OutwardAcpSessionRepository } = await import("../src/repositories/outwardAcpSessionRepository.js");
-    const { delegateWorkstream, discoverWorkstreams } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, discoverWorkstreams, requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
     const { realpathSync } = await import("node:fs");
     const sessions = new OutwardAcpSessionRepository(db.raw);
     const cwd = realpathSync(tmpdir());
@@ -68,7 +68,16 @@ describe("EventStore", () => {
     expect(() => delegateWorkstream(db, { ...authority, lane: { ...originLane, acquisitionId: "forged" } }, request)).toThrow(/active authorised/);
     expect(() => delegateWorkstream(db, authority, { ...request, targetSessionId: "other-workspace" })).toThrow(/destination/);
     expect(() => delegateWorkstream(db, authority, { ...request, targetSessionId: "archived" })).toThrow(/destination/);
-    const receipt = delegateWorkstream(db, authority, request);
+    const env = {
+      AGENT_BRIDGE_CONTEXT_DB: dbPath, AGENT_BRIDGE_RUN_ID: authority.runId,
+      AGENT_BRIDGE_PROVIDER: authority.provider, AGENT_BRIDGE_OUTWARD_SESSION_ID: source.sessionId,
+      AGENT_BRIDGE_SURFACE_IDENTITY: originLane.surface, AGENT_BRIDGE_CHAT_KEY: originLane.chatKey,
+      AGENT_BRIDGE_LOCK_SERVICE_ID: originLane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: originLane.runId,
+      AGENT_BRIDGE_LOCK_ACQUISITION_ID: originLane.acquisitionId,
+    };
+    expect(JSON.parse(requestWorkstreamCollaboration(["list"], env))).toEqual([{ sessionId: target.sessionId, title: null }]);
+    const accepted = JSON.parse(requestWorkstreamCollaboration(["delegate", request.operationId, target.sessionId, request.prompt], env));
+    const receipt = db.getEventReceipt(accepted.receiptId)!;
     const payload = receipt.payload_json;
     expect(delegateWorkstream(db, authority, request).id).toBe(receipt.id);
     expect(() => delegateWorkstream(db, authority, { ...request, prompt: "different" })).toThrow(/different work/);

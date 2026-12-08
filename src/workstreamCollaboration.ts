@@ -1,5 +1,6 @@
+import Database from "better-sqlite3";
 import { realpathSync, statSync } from "node:fs";
-import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
+import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
 
@@ -39,7 +40,9 @@ function canonicalWorkspace(cwd: string): boolean {
  * caller-supplied cwd or actor ID. Native surfaces need explicit grants. */
 function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): OutwardAcpSessionRecord {
   if (authority.lane.surface !== OUTWARD_ACP_SURFACE ||
-      !db.hasActiveRunFence(authority.runId, authority.provider, authority.lane)) {
+      !db.hasActiveRunFence(authority.runId, authority.provider, authority.lane) ||
+      db.getSetting("outward-stop-fence:" + authority.lane.chatKey) ||
+      db.getSetting("outward-cancel:" + authority.runId)) {
     throw new Error("collaboration requires an active authorised outward Run");
   }
   const source = new OutwardAcpSessionRepository(db.raw).get(authority.sessionId);
@@ -125,4 +128,39 @@ export function authorisedOutwardCollaboration(
       target.sessionId === session.sessionId && target.conversationId === session.conversationId && target.cwd === session.cwd &&
       (prompt === undefined || payload.prompt === prompt));
   } catch { return false; }
+}
+
+/** Agent-facing commands use the same runtime-issued identity and lane
+ * credentials as the existing context/outcome helpers. No identity or
+ * filesystem scope is accepted as a command argument. */
+export function requestWorkstreamCollaboration(args: string[], env: Record<string, string | undefined> = process.env): string {
+  const required = (key: string): string => {
+    const value = env[key]?.trim();
+    if (!value) throw new Error(key + " is required");
+    return value;
+  };
+  const authority: CollaborationRunAuthority = {
+    runId: required("AGENT_BRIDGE_RUN_ID"),
+    provider: required("AGENT_BRIDGE_PROVIDER"),
+    sessionId: required("AGENT_BRIDGE_OUTWARD_SESSION_ID"),
+    lane: {
+      surface: required("AGENT_BRIDGE_SURFACE_IDENTITY"),
+      chatKey: required("AGENT_BRIDGE_CHAT_KEY"),
+      serviceId: required("AGENT_BRIDGE_LOCK_SERVICE_ID"),
+      runId: required("AGENT_BRIDGE_LOCK_RUN_ID"),
+      acquisitionId: required("AGENT_BRIDGE_LOCK_ACQUISITION_ID"),
+    },
+  };
+  const raw = new Database(required("AGENT_BRIDGE_CONTEXT_DB"), { fileMustExist: true });
+  raw.pragma("foreign_keys = ON");
+  const db = new BridgeDb(raw, { serviceId: "workstream-collaboration-helper", runId: authority.runId, leaseMs: 90_000 });
+  try {
+    const [command, operationId, targetSessionId, prompt] = args;
+    if (command === "list" && args.length === 1) return JSON.stringify(discoverWorkstreams(db, authority));
+    if (command === "delegate" && args.length === 4) {
+      const receipt = delegateWorkstream(db, authority, { operationId, targetSessionId, prompt });
+      return JSON.stringify({ operationId: receipt.event_id, receiptId: receipt.id, receiptStatus: receipt.status, runId: receipt.run_id });
+    }
+    throw new Error("expected list or delegate OPERATION_ID SESSION_ID TASK_TEXT");
+  } finally { db.close(); }
 }

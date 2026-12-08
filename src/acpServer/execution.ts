@@ -1134,7 +1134,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         // Persist the Run -> queued row link with the Run, so a crash after this
         // point can never replay a prompt whose execution may have started.
-        if (idempotencyKey && !collaborationKey) {
+        if (idempotencyKey) {
           db.setSetting(queueRunLinkKey(idempotencyKey), runId);
           if (reservationToken) clearSetting(db, queueReservationKey(idempotencyKey));
         }
@@ -1582,7 +1582,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
 
   /** Core decided this row's disposition; record it on the ACP wire receipt. */
   projectQueueDisposition(key: string, disposition: QueueDisposition): void {
-    if (key.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) return;
     const { db } = this.options;
     const prior = db.getSetting(queueReceiptKey(key));
     // The first terminal receipt is the client's answer, whoever wrote it.
@@ -1662,7 +1661,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         onUpdate: () => undefined,
         deferCapacity: this.supportsDeferredCapacity,
         busyMessages: true,
-        ordinaryContinuations: Boolean(ordinaryResume) || db.getSetting(ordinaryConsentKey(key)) === "1",
+        ordinaryContinuations: Boolean(ordinaryResume) || key.startsWith(WORKSTREAM_COLLABORATION_PREFIX) ||
+          db.getSetting(ordinaryConsentKey(key)) === "1",
         ...(ordinaryResume ? { ordinaryResume } : {}),
       }, lane, { id: message.id, key, retainedId });
     } catch (error) {
