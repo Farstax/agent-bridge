@@ -1,6 +1,11 @@
 import Database from "better-sqlite3";
 import type { EventReceipt } from "../db.js";
 
+export interface CollaborationMessageFilter {
+  receiptId?: number;
+  unclaimedDeliveryPrefix?: string;
+}
+
 export class EventReceiptRepository {
   constructor(private readonly db: Database.Database) {}
 
@@ -86,7 +91,7 @@ export class EventReceiptRepository {
     ).get(source, status) as { n: number }).n);
   }
 
-  private collaborationMessageRows<T>(columns: string, workspace: string, sessionId: string, chatKey: string, surface = "acp:outward"): T[] {
+  private collaborationMessageRows<T>(columns: string, workspace: string, sessionId: string, chatKey: string, surface = "acp:outward", filter?: CollaborationMessageFilter): T[] {
     return this.db.prepare(`SELECT ${columns} FROM event_receipts
       WHERE source = 'workstream-collaboration' AND authority_scope = ? AND (
         (event_kind IN ('task','reply') AND status IN ('completed','failed','cancelled','ambiguous')
@@ -97,11 +102,17 @@ export class EventReceiptRepository {
           AND json_extract(payload_json, '$.destination.sessionId') = ?
           AND json_extract(payload_json, '$.destination.chatKey') = ?
           AND json_extract(payload_json, '$.destination.surfaceIdentity') = ?))
-      ORDER BY id`).all(workspace, sessionId, chatKey, surface, sessionId, chatKey, surface) as T[];
+      ${filter?.receiptId !== undefined ? "AND id = ?" : ""}
+      ${filter?.unclaimedDeliveryPrefix ? `AND NOT EXISTS (SELECT 1 FROM event_receipts sent
+        WHERE sent.idempotency_key = ? || json_array('delivery', ?, 'collaboration-' || CASE event_receipts.event_kind
+          WHEN 'question' THEN 'question:' ELSE 'report:' END || event_receipts.id))` : ""}
+      ORDER BY id`).all(workspace, sessionId, chatKey, surface, sessionId, chatKey, surface,
+        ...(filter?.receiptId !== undefined ? [filter.receiptId] : []),
+        ...(filter?.unclaimedDeliveryPrefix ? [filter.unclaimedDeliveryPrefix, sessionId] : [])) as T[];
   }
 
-  listCollaborationMessages(workspace: string, sessionId: string, chatKey: string, surface = "acp:outward"): EventReceipt[] {
-    return this.collaborationMessageRows<EventReceipt>("*", workspace, sessionId, chatKey, surface);
+  listCollaborationMessages(workspace: string, sessionId: string, chatKey: string, surface = "acp:outward", filter?: CollaborationMessageFilter): EventReceipt[] {
+    return this.collaborationMessageRows<EventReceipt>("*", workspace, sessionId, chatKey, surface, filter);
   }
 
   collaborationMessageRevision(workspace: string, sessionId: string, chatKey: string): unknown[] {

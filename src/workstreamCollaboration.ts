@@ -4,7 +4,7 @@ import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
-import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
+import { EventReceiptRepository, type CollaborationMessageFilter } from "./repositories/eventReceiptRepository.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 import { configuredOutwardProviderChain, interactiveChainKinds } from "./providers/selection.js";
 import { getStoredCliPreference } from "./interactiveBot.js";
@@ -214,6 +214,11 @@ function authorisedTarget(db: BridgeDb, source: CollaborationConversation, targe
   return target;
 }
 
+/** A retry names the original request, not its mutable execution state. */
+function operationIdentity({ originRunId, effectiveProvider, originTaskId, originScope, originConfig, executionConfig, resumeCancelled, ...request }: TaskPayload): string {
+  return JSON.stringify(request);
+}
+
 /** One durable admission for every operation; a reply closes its question only
  * in the same transaction that admits the independent queue row. */
 function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload, question?: EventReceipt): EventReceipt {
@@ -223,7 +228,7 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload
     if (prior.payload_json === "{}") throw new Error("collaboration operation ID is retired");
     const accepted = JSON.parse(prior.payload_json) as TaskPayload;
     if (prior.source !== "workstream-collaboration" || prior.event_kind !== kind || prior.authority_scope !== payload.workspace ||
-        JSON.stringify({ ...accepted, originRunId: payload.originRunId, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, executionConfig: undefined, resumeCancelled: undefined }) !== JSON.stringify({ ...payload, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, executionConfig: undefined, resumeCancelled: undefined }) ||
+        operationIdentity(accepted) !== operationIdentity(payload) ||
         (question && (question.status !== "completed" || question.result_reference !== String(prior.id)))) {
       throw new Error("collaboration operation ID already names different work");
     }
@@ -338,7 +343,7 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
 /** Read selection from the original task receipt, including explicit replies. */
 export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExecutionSelection & { sessionChatKey?: string; resumeProvider?: BotKind }) | undefined {
   const receipt = db.getWorkstreamCollaborationReceipt(key);
-  if (!receipt) throw new Error("collaboration receipt unavailable");
+  if (!receipt || receipt.payload_json === "{}") throw new Error("collaboration receipt unavailable");
   const payload = JSON.parse(receipt.payload_json) as TaskPayload;
   if (receipt.event_kind === "resume") {
     const root = taskReceipt(db, payload.taskId, payload.workspace);
@@ -352,7 +357,7 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExec
   const asked = question ? JSON.parse(question.payload_json) as TaskPayload : null;
   const resumeProvider = asked ? asked.effectiveProvider ?? db.getRun(asked.originRunId)?.bot as BotKind | undefined : undefined;
   const selection = checkedExecution(root.payload.execution ?? {});
-  const snapshot = receipt.payload_json === "{}" ? undefined : payload.executionConfig ?? asked?.executionConfig;
+  const snapshot = payload.executionConfig ?? asked?.executionConfig;
   // A successor uses the actual provider configuration of the Run it resumes.
   // Explicit selection still applies before the first successful invocation.
   // Existing mode seeds retained history; fresh mode excludes it. Both use
@@ -594,61 +599,66 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string, now
   }
 }
 
-/** Passive reports are a read-only projection of immutable terminal receipts.
- * The stable task receipt ID is also the report ID; reload cannot publish a
- * second logical message and reporting never admits another Run. */
-export function listCollaborationMessages(db: BridgeDb, session: CollaborationConversation): Array<{
-  id: string; role: "assistant"; text: string; createdAt: string; state: "complete"; delivery?: Endpoint["delivery"];
-}> {
+function visibleCollaborationRows(db: BridgeDb, session: CollaborationConversation, filter?: CollaborationMessageFilter) {
   return new EventReceiptRepository(db.raw)
-    .listCollaborationMessages(session.cwd, session.sessionId, session.conversationId, endpoint(session).surfaceIdentity)
-    .filter(receipt => {
+    .listCollaborationMessages(session.cwd, session.sessionId, session.conversationId, endpoint(session).surfaceIdentity, filter)
+    .flatMap(receipt => {
       const payload = JSON.parse(receipt.payload_json) as TaskPayload;
-      return [payload.source, payload.destination].every(address => {
+      const authorised = [payload.source, payload.destination].every(address => {
         if (address.surfaceIdentity === OUTWARD_ACP_SURFACE) return true;
         const current = nativeConversation(db, address.sessionId);
         return current?.cwd === payload.workspace && sameEndpoint(endpoint(current), address);
       });
-    })
-    .map(receipt => {
-      const payload = JSON.parse(receipt.payload_json) as TaskPayload;
-      if (receipt.event_kind === "question") {
-        return {
-          id: "collaboration-question:" + receipt.id,
-          role: "assistant",
-          text: `[Workstream question ${receipt.id} (${receipt.status === "completed" ? "answered" : receipt.status === "cancelled" ? "cancelled" : "open"})] From ${payload.source.sessionId}, task ${payload.taskId}:\n${payload.prompt}`,
-          createdAt: receipt.received_at,
-          state: "complete",
-          ...(payload.destination.delivery ? { delivery: payload.destination.delivery } : {}),
-        };
-      }
-      const linked = receipt.result_reference ? db.getRun(receipt.result_reference) : null;
-      const run = linked && linked.surface_identity === payload.destination.surfaceIdentity &&
-        linked.chat_id === payload.destination.chatKey ? linked : null;
-      const uncertain = receipt.status === "ambiguous" || (receipt.status === "failed" &&
-        /interrupted|uncertain|ambiguous|fenced/i.test(receipt.error_class ?? ""));
-      const disposition = uncertain ? "uncertain execution outcome"
-        : receipt.status !== "completed" ? receipt.status
-        : run?.outcome_status === "complete" || run?.outcome_status === "blocked"
-          ? "provider claims " + run.outcome_status
-          : "exchange completed; objective unverified";
-      const reason = receipt.error_class ? sanitizeProviderFailureText(receipt.error_class) : "";
-      const evidence = receipt.status === "completed" && run
-        ? [run.outcome_detail, run.final_text_preview].filter(Boolean).join("\n") : reason;
-      return {
-        id: "collaboration-report:" + receipt.id,
-        role: "assistant",
-        text: [
-          `[Workstream report] Task ${payload.operationId} from ${payload.destination.sessionId}: ${disposition}.`,
-          ...(payload.taskId ? [`Original task: ${payload.taskId}; question: ${payload.questionId}.`] : []),
-          run ? `Settled Run: ${run.run_id}.` : "No settled Run reference available.",
-          ...(evidence ? [`Provider/Run evidence (not independently verified):\n${evidence}`] : []),
-        ].join("\n"),
-        createdAt: run?.ended_at ?? receipt.received_at,
-        state: "complete",
-        ...(payload.source.delivery ? { delivery: payload.source.delivery } : {}),
-      };
+      return authorised ? [{ receipt, payload }] : [];
     });
+}
+
+function projectCollaborationMessage(db: BridgeDb, receipt: EventReceipt, payload: TaskPayload): {
+  id: string; role: "assistant"; text: string; createdAt: string; state: "complete"; delivery?: Endpoint["delivery"];
+} {
+  if (receipt.event_kind === "question") {
+    return {
+      id: "collaboration-question:" + receipt.id,
+      role: "assistant",
+      text: `[Workstream question ${receipt.id} (${receipt.status === "completed" ? "answered" : receipt.status === "cancelled" ? "cancelled" : "open"})] From ${payload.source.sessionId}, task ${payload.taskId}:\n${payload.prompt}`,
+      createdAt: receipt.received_at,
+      state: "complete",
+      ...(payload.destination.delivery ? { delivery: payload.destination.delivery } : {}),
+    };
+  }
+  const linked = receipt.result_reference ? db.getRun(receipt.result_reference) : null;
+  const run = linked && linked.surface_identity === payload.destination.surfaceIdentity &&
+    linked.chat_id === payload.destination.chatKey ? linked : null;
+  const uncertain = receipt.status === "ambiguous" || (receipt.status === "failed" &&
+    /interrupted|uncertain|ambiguous|fenced/i.test(receipt.error_class ?? ""));
+  const disposition = uncertain ? "uncertain execution outcome"
+    : receipt.status !== "completed" ? receipt.status
+    : run?.outcome_status === "complete" || run?.outcome_status === "blocked"
+      ? "provider claims " + run.outcome_status
+      : "exchange completed; objective unverified";
+  const reason = receipt.error_class ? sanitizeProviderFailureText(receipt.error_class) : "";
+  const evidence = receipt.status === "completed" && run
+    ? [run.outcome_detail, run.final_text_preview].filter(Boolean).join("\n") : reason;
+  return {
+    id: "collaboration-report:" + receipt.id,
+    role: "assistant",
+    text: [
+      `[Workstream report] Task ${payload.operationId} from ${payload.destination.sessionId}: ${disposition}.`,
+      ...(payload.taskId ? [`Original task: ${payload.taskId}; question: ${payload.questionId}.`] : []),
+      run ? `Settled Run: ${run.run_id}.` : "No settled Run reference available.",
+      ...(evidence ? [`Provider/Run evidence (not independently verified):\n${evidence}`] : []),
+    ].join("\n"),
+    createdAt: run?.ended_at ?? receipt.received_at,
+    state: "complete",
+    ...(payload.source.delivery ? { delivery: payload.source.delivery } : {}),
+  };
+}
+
+/** Passive reports are a read-only projection of immutable terminal receipts.
+ * The stable task receipt ID is also the report ID; reload cannot publish a
+ * second logical message and reporting never admits another Run. */
+export function listCollaborationMessages(db: BridgeDb, session: CollaborationConversation) {
+  return visibleCollaborationRows(db, session).map(({ receipt, payload }) => projectCollaborationMessage(db, receipt, payload));
 }
 
 /** The existing resident queue scan also projects passive native messages.
@@ -659,12 +669,18 @@ export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: 
   for (const grant of nativeGrants().filter(g => g.surfaceIdentity === surface && allowed.has(g.actorId))) {
     const session = nativeConversation(db, nativeId(surface, grant.chatKey));
     if (!session?.native) continue;
-    for (const message of listCollaborationMessages(db, session)) {
-      const now = new Date().toISOString();
-      const receipt = db.runInTransaction(() => {
+    for (const { receipt: event, payload } of visibleCollaborationRows(db, session, { unclaimedDeliveryPrefix: WORKSTREAM_COLLABORATION_PREFIX })) {
+      const message = projectCollaborationMessage(db, event, payload);
+      // Recheck the single event and current grant at both consequential boundaries.
+      // Do not reconstruct the retained inbox or read unrelated Run evidence.
+      const authorised = () => {
         const current = nativeConversation(db, session.sessionId);
-        if (!current?.native || !allowed.has(current.native.actorId) ||
-            !listCollaborationMessages(db, current).some(item => item.id === message.id)) return null;
+        return current?.native && allowed.has(current.native.actorId) &&
+          visibleCollaborationRows(db, current, { receiptId: event.id }).length ? current.native : undefined;
+      };
+      const receipt = db.runInTransaction(() => {
+        if (!authorised()) return null;
+        const now = new Date().toISOString();
         const { receipt, created } = db.admitEventReceipt({
           source: "workstream-collaboration", event_kind: "delivery", event_id: message.id,
           idempotency_key: WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify(["delivery", session.sessionId, message.id]),
@@ -674,13 +690,12 @@ export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: 
       });
       if (!receipt) continue;
       try {
-        const current = nativeConversation(db, session.sessionId);
-        if (!current?.native || !allowed.has(current.native.actorId) ||
-            !listCollaborationMessages(db, current).some(item => item.id === message.id)) {
+        const current = authorised();
+        if (!current) {
           db.finishEventReceipt(receipt.id, { status: "cancelled", error_class: "collaboration authority revoked" });
           continue;
         }
-        const coordinates = message.delivery ?? current.native;
+        const coordinates = message.delivery ?? current;
         await send(coordinates.chatId, coordinates.threadId, message.text);
         db.finishEventReceipt(receipt.id, { status: "completed" });
       } catch {
