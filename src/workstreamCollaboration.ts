@@ -448,7 +448,7 @@ export function requestCollaborationResumption(db: BridgeDb, event: EventReceipt
 function resumptionAuthority(db: BridgeDb, payload: TaskPayload): boolean {
   const task = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.taskId);
   const event = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId);
-  if (!task || task.event_kind !== "task" || !event) return false;
+  if (!task || task.event_kind !== "task" || !event || (event.event_kind === "question" && event.status === "cancelled")) return false;
   const root = JSON.parse(task.payload_json) as TaskPayload;
   const origin = db.getRun(root.originRunId);
   return Boolean(root.resumeOn && !root.resumeCancelled && root.originScope && origin?.status === "done" &&
@@ -492,6 +492,21 @@ export function cancelCollaborationResumptions(db: BridgeDb, identity: Conversat
       AND json_extract(payload_json, '$.source.surfaceIdentity') = ?
       AND json_extract(payload_json, '$.source.chatKey') = ? AND json_extract(payload_json, '$.resumeOn') IS NOT NULL`)
     .run(identity.surfaceIdentity, identity.chatKey);
+}
+
+/** Explicit reset/archive retires the task's context and its unanswered
+ * questions together. Ordinary turns and Stop do not destroy that context. */
+export function retireCollaborationContext(db: BridgeDb, identity: ConversationIdentity): void {
+  db.runInTransaction(() => {
+    cancelCollaborationResumptions(db, identity);
+    clearWorkstreamTaskSessions(db, identity);
+    const questions = db.raw.prepare(`SELECT id FROM event_receipts
+      WHERE source = 'workstream-collaboration' AND event_kind = 'question' AND status = 'dispatching'
+        AND ((json_extract(payload_json, '$.source.surfaceIdentity') = ? AND json_extract(payload_json, '$.source.chatKey') = ?)
+          OR (json_extract(payload_json, '$.destination.surfaceIdentity') = ? AND json_extract(payload_json, '$.destination.chatKey') = ?))`)
+      .all(identity.surfaceIdentity, identity.chatKey, identity.surfaceIdentity, identity.chatKey) as Array<{ id: number }>;
+    for (const { id } of questions) db.finishEventReceipt(id, { status: "cancelled", error_class: "Workstream context retired", preservePayload: true });
+  });
 }
 
 function taskScope(destination: Endpoint, id: number): string {
@@ -601,7 +616,7 @@ export function listCollaborationMessages(db: BridgeDb, session: CollaborationCo
         return {
           id: "collaboration-question:" + receipt.id,
           role: "assistant",
-          text: `[Workstream question ${receipt.id} (${receipt.status === "completed" ? "answered" : "open"})] From ${payload.source.sessionId}, task ${payload.taskId}:\n${payload.prompt}`,
+          text: `[Workstream question ${receipt.id} (${receipt.status === "completed" ? "answered" : receipt.status === "cancelled" ? "cancelled" : "open"})] From ${payload.source.sessionId}, task ${payload.taskId}:\n${payload.prompt}`,
           createdAt: receipt.received_at,
           state: "complete",
           ...(payload.destination.delivery ? { delivery: payload.destination.delivery } : {}),
