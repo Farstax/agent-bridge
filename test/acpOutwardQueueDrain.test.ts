@@ -168,6 +168,38 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it("authorises and pins task provider selection at durable admission", async () => {
+    const f = fixture();
+    const { requestWorkstreamCollaboration, collaborationTaskExecution } = await import("../src/workstreamCollaboration.js");
+    const { setUserCliPreference } = await import("../src/interactiveBot.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
+    const destination = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    const env = {
+      AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"), AGENT_BRIDGE_RUN_ID: "orchestrator-run",
+      AGENT_BRIDGE_PROVIDER: "codex", AGENT_BRIDGE_OUTWARD_SESSION_ID: source.sessionId,
+      AGENT_BRIDGE_SURFACE_IDENTITY: lane.surface, AGENT_BRIDGE_CHAT_KEY: lane.chatKey,
+      AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lane.runId,
+      AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId, INTERACTIVE_CLI_CHAIN: "codex,claude",
+    };
+    const command = (id: string, selection: object, extra = {}) => JSON.parse(requestWorkstreamCollaboration(
+      ["delegate", id, f.session.sessionId, "review", JSON.stringify(selection)], { ...env, ...extra }));
+    try {
+      expect(() => command("forbidden", { provider: "claude" }, { BRIDGE_PROVIDER_LOCK: "codex" })).toThrow(/configured/);
+      expect(f.db.pendingMsgCount(destination.surfaceIdentity, destination.chatKey)).toBe(0);
+      setUserCliPreference(f.db, destination, "claude");
+      const accepted = command("review", { model: "opus", effort: "low" });
+      setUserCliPreference(f.db, destination, "codex");
+      expect(command("review", { model: "opus", effort: "low" }).receiptId).toBe(accepted.receiptId);
+      expect(collaborationTaskExecution(f.db, "workstream-collaboration:v1:" + accepted.receiptId))
+        .toMatchObject({ provider: "claude", model: "opus", effort: "low" });
+      expect(f.db.pendingMsgCount(destination.surfaceIdentity, destination.chatKey)).toBe(1);
+    } finally { await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("applies delegated provider and configuration to the real engine without changing ordinary preferences", async () => {
     const f = fixture();
     const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
