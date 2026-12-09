@@ -1054,7 +1054,7 @@ export class BridgeEngine {
         if (inputIds().some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
         if (!collaborationAuthorised()) throw new LostExecutionLeaseError();
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
-        bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, userId);
+        bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, userId, chatId, chatType, threadId);
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
             this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);

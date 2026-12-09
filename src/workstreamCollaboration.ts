@@ -26,6 +26,7 @@ interface Endpoint {
   chatKey: string;
   sessionId: string;
   actorId?: string;
+  delivery?: { chatId: string; chatType: string; threadId?: string };
 }
 
 export interface TaskExecutionSelection {
@@ -109,7 +110,8 @@ export function observeNativeCollaboration(db: BridgeDb, turn: InteractiveTurnIn
   if (!grant || grant.workspace !== workspace || grant.actorId !== turn.actorId) return;
   const chatId = String(turn.delivery.chatId);
   const threadId = turn.threadId;
-  if (turn.chatKey !== (threadId ? chatId + ":" + threadId : chatId)) return;
+  const slackDirect = turn.surfaceIdentity.startsWith("slack:") && turn.delivery.chatType === "private";
+  if (turn.chatKey !== (threadId && !slackDirect ? chatId + ":" + threadId : chatId)) return;
   const evidence: NativeEvidence = { ...grant, chatId, chatType: turn.delivery.chatType, ...(threadId ? { threadId } : {}) };
   db.setSetting(nativeEvidenceKey(nativeId(turn.surfaceIdentity, turn.chatKey)), JSON.stringify(evidence));
 }
@@ -132,25 +134,29 @@ function conversation(db: BridgeDb, id: string): CollaborationConversation | nul
 const endpoint = (session: CollaborationConversation): Endpoint => ({
   surfaceIdentity: session.native?.surfaceIdentity ?? OUTWARD_ACP_SURFACE,
   chatKey: session.conversationId, sessionId: session.sessionId,
-  ...(session.native ? { actorId: session.native.actorId } : {}),
+  ...(session.native ? { actorId: session.native.actorId, delivery: { chatId: session.native.chatId, chatType: session.native.chatType, threadId: session.native.threadId } } : {}),
 });
 
-function delivery(session: CollaborationConversation) {
-  return session.native ? { chatId: session.native.chatId, chatType: session.native.chatType,
-    userId: session.native.actorId, ...(session.native.threadId ? { threadId: session.native.threadId } : {}) }
+function delivery(session: CollaborationConversation, address: Endpoint) {
+  const coordinates = address.delivery ?? session.native;
+  return session.native && coordinates ? { chatId: coordinates.chatId, chatType: coordinates.chatType,
+    userId: session.native.actorId, ...(coordinates.threadId ? { threadId: coordinates.threadId } : {}) }
     : { chatId: session.sessionId, chatType: "acp" };
 }
 
-export function bindNativeCollaborationRun(db: BridgeDb, surface: string, chatKey: string, runId: string, actorId: string | number | undefined): void {
+export function bindNativeCollaborationRun(db: BridgeDb, surface: string, chatKey: string, runId: string, actorId: string | number | undefined,
+  chatId: string | number, chatType: string, threadId?: string | number | null): void {
   const id = nativeId(surface, chatKey);
   const native = nativeConversation(db, id)?.native;
-  if (native && native.actorId === String(actorId)) db.setSetting(nativeRunKey(id), JSON.stringify([runId, native.actorId]));
+  if (native && native.actorId === String(actorId)) db.setSetting(nativeRunKey(id), JSON.stringify({ runId, actorId: native.actorId,
+    delivery: { chatId: String(chatId), chatType, ...(threadId == null ? {} : { threadId: String(threadId) }) } }));
 }
 
 export function nativeCollaborationRunSession(db: BridgeDb, surface: string, chatKey: string, runId: string): string | undefined {
   const id = nativeId(surface, chatKey);
   const native = nativeConversation(db, id)?.native;
-  return native && db.getSetting(nativeRunKey(id)) === JSON.stringify([runId, native.actorId]) ? id : undefined;
+  const binding = JSON.parse(db.getSetting(nativeRunKey(id)) ?? "null");
+  return native && binding?.runId === runId && binding.actorId === native.actorId ? id : undefined;
 }
 
 function canonicalWorkspace(cwd: string): boolean {
@@ -171,6 +177,10 @@ function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): Colla
       endpoint(source).surfaceIdentity !== authority.lane.surface ||
       (source.native && nativeCollaborationRunSession(db, authority.lane.surface, authority.lane.chatKey, authority.runId) !== authority.sessionId) ||
       !canonicalWorkspace(source.cwd)) throw new Error("collaboration source Workstream authority lost");
+  if (source.native) {
+    const binding = JSON.parse(db.getSetting(nativeRunKey(source.sessionId))!);
+    return { ...source, native: { ...source.native, ...binding.delivery, threadId: binding.delivery.threadId } };
+  }
   return source;
 }
 
@@ -234,7 +244,7 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload
     const target = conversation(db, payload.destination.sessionId);
     if (!target || !sameEndpoint(endpoint(target), payload.destination)) throw new Error("collaboration destination authority lost");
     db.enqueueMsg(payload.destination.surfaceIdentity, payload.destination.chatKey, {
-      prompt: payload.prompt, ...delivery(target),
+      prompt: payload.prompt, ...delivery(target, payload.destination),
       scheduledOccurrenceKey: WORKSTREAM_COLLABORATION_PREFIX + receipt.id,
     });
   }
@@ -290,7 +300,7 @@ export function askWorkstream(db: BridgeDb, authority: CollaborationRunAuthority
     if (!sameEndpoint(task.payload.destination, endpoint(source)) || !sameEndpoint(task.payload.source, endpoint(target))) {
       throw new Error("question task authority lost");
     }
-    const question = acceptOperation(db, "question", { ...operationPayload(authority, source, target, operationId, prompt), taskId: task.receipt.id, effectiveProvider: authority.provider as BotKind });
+    const question = acceptOperation(db, "question", { ...operationPayload(authority, source, target, operationId, prompt), destination: task.payload.source, taskId: task.receipt.id, effectiveProvider: authority.provider as BotKind });
     requestCollaborationResumption(db, question);
     return question;
   });
@@ -317,7 +327,7 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
     // The individual fields were bounded when admitted; allow their combined
     // prompt without increasing the ordinary single-field input limit.
     return acceptOperation(db, "reply", {
-      ...operationPayload(authority, source, target, operationId, answer), prompt, taskId: task.receipt.id, questionId: question.id,
+      ...operationPayload(authority, source, target, operationId, answer), destination: asked.source, prompt, taskId: task.receipt.id, questionId: question.id,
     }, question);
   });
 }
@@ -398,9 +408,11 @@ export function authorisedNativeCollaboration(db: BridgeDb, key: string, surface
 }, allowed: ReadonlySet<string>): boolean {
   const session = nativeConversation(db, nativeId(surface, row.chatKey));
   const native = session?.native;
-  return Boolean(session && native && allowed.has(native.actorId) && native.actorId === String(row.userId) &&
-    native.chatId === String(row.chatId) && native.chatType === row.chatType &&
-    (native.threadId ?? "") === String(row.threadId ?? "") && authorisedCollaboration(db, key, session, row.prompt));
+  const receipt = db.getWorkstreamCollaborationReceipt(key);
+  const coordinates = receipt ? (JSON.parse(receipt.payload_json) as TaskPayload).destination.delivery ?? native : native;
+  return Boolean(session && native && coordinates && allowed.has(native.actorId) && native.actorId === String(row.userId) &&
+    coordinates.chatId === String(row.chatId) && coordinates.chatType === row.chatType &&
+    (coordinates.threadId ?? "") === String(row.threadId ?? "") && authorisedCollaboration(db, key, session, row.prompt));
 }
 
 /** Correlated resumption uses the existing receipt and queue. The passive
@@ -489,7 +501,7 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string): vo
       if (db.getSetting("outward-stop-fence:" + payload.destination.chatKey) ||
           db.pendingMsgCount(surface, payload.destination.chatKey) >= MAX_QUEUE_DEPTH) return;
       if (!db.claimEventReceiptDispatch(receipt.id)) return;
-      db.enqueueMsg(surface, payload.destination.chatKey, { prompt: payload.prompt, ...delivery(target),
+      db.enqueueMsg(surface, payload.destination.chatKey, { prompt: payload.prompt, ...delivery(target, payload.destination),
         scheduledOccurrenceKey: WORKSTREAM_COLLABORATION_PREFIX + receipt.id });
     });
   }
@@ -499,7 +511,7 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string): vo
  * The stable task receipt ID is also the report ID; reload cannot publish a
  * second logical message and reporting never admits another Run. */
 export function listCollaborationMessages(db: BridgeDb, session: CollaborationConversation): Array<{
-  id: string; role: "assistant"; text: string; createdAt: string; state: "complete";
+  id: string; role: "assistant"; text: string; createdAt: string; state: "complete"; delivery?: Endpoint["delivery"];
 }> {
   return new EventReceiptRepository(db.raw)
     .listCollaborationMessages(session.cwd, session.sessionId, session.conversationId, endpoint(session).surfaceIdentity)
@@ -520,6 +532,7 @@ export function listCollaborationMessages(db: BridgeDb, session: CollaborationCo
           text: `[Workstream question ${receipt.id} (${receipt.status === "completed" ? "answered" : "open"})] From ${payload.source.sessionId}, task ${payload.taskId}:\n${payload.prompt}`,
           createdAt: receipt.received_at,
           state: "complete",
+          ...(payload.destination.delivery ? { delivery: payload.destination.delivery } : {}),
         };
       }
       const linked = receipt.result_reference ? db.getRun(receipt.result_reference) : null;
@@ -546,6 +559,7 @@ export function listCollaborationMessages(db: BridgeDb, session: CollaborationCo
         ].join("\n"),
         createdAt: run?.ended_at ?? receipt.received_at,
         state: "complete",
+        ...(payload.source.delivery ? { delivery: payload.source.delivery } : {}),
       };
     });
 }
@@ -579,7 +593,8 @@ export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: 
           db.finishEventReceipt(receipt.id, { status: "cancelled", error_class: "collaboration authority revoked" });
           continue;
         }
-        await send(current.native.chatId, current.native.threadId, message.text);
+        const coordinates = message.delivery ?? current.native;
+        await send(coordinates.chatId, coordinates.threadId, message.text);
         db.finishEventReceipt(receipt.id, { status: "completed" });
       } catch {
         db.finishEventReceipt(receipt.id, { status: "ambiguous", error_class: "native collaboration delivery unconfirmed" });
