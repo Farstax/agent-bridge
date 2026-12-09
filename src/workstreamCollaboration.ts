@@ -542,27 +542,22 @@ function retireSettledCollaboration(db: BridgeDb, nowMs: number): void {
       WHERE receipt.source = 'workstream-collaboration' AND receipt.event_kind IN ('task','reply','question','resume')
         AND receipt.payload_json <> '{}'`).all(cutoff, cutoff) as Array<Pick<EventReceipt, "id" | "event_kind" | "status" | "payload_json"> & { recent: number }>;
     const entries = rows.map(row => ({ ...row, payload: JSON.parse(row.payload_json) as TaskPayload }));
-    const groups = new Map<number, typeof entries>();
-    for (const row of entries) {
-      const rootId = row.event_kind === "task" ? row.id : row.payload.taskId;
-      if (rootId === undefined) continue;
-      const group = groups.get(rootId) ?? [];
-      group.push(row);
-      groups.set(rootId, group);
-    }
+    const familyId = (row: typeof entries[number]) => row.event_kind === "task" ? row.id : row.payload.taskId;
+    const tasks = entries.filter(row => row.event_kind === "task");
+    const liveFamilies = new Set(entries.filter(row => row.recent ||
+      !["completed", "failed", "cancelled", "ambiguous"].includes(row.status)).map(familyId));
+    const candidates = tasks.filter(row => !liveFamilies.has(row.id));
+    const retired = new Set<number | undefined>(candidates.map(root => root.id));
     const scopes = (row: typeof entries[number]) => [
       { endpoint: row.payload.destination, scope: taskScope(row.payload.destination.chatKey, row.id) },
       ...(row.payload.originScope ? [{ endpoint: row.payload.source, scope: row.payload.originScope }] : []),
     ];
-    const candidates = entries.filter(row => row.event_kind === "task" &&
-      groups.get(row.id)!.every(item => !item.recent && ["completed", "failed", "cancelled", "ambiguous"].includes(item.status)));
-    const retired = new Set(candidates.map(root => root.id));
     const compact = db.raw.prepare("UPDATE event_receipts SET payload_json = '{}' WHERE id = ?");
-    for (const root of candidates) {
-      for (const item of groups.get(root.id)!) compact.run(item.id);
+    for (const row of entries) {
+      if (retired.has(familyId(row))) compact.run(row.id);
     }
     const scopeKey = (item: ReturnType<typeof scopes>[number]) => JSON.stringify([item.endpoint.surfaceIdentity, item.scope]);
-    const retainedScopes = new Set(entries.filter(row => row.event_kind === "task" && !retired.has(row.id)).flatMap(row => scopes(row).map(scopeKey)));
+    const retainedScopes = new Set(tasks.filter(row => !retired.has(row.id)).flatMap(row => scopes(row).map(scopeKey)));
     for (const root of candidates) {
       for (const item of scopes(root)) {
         if (!retainedScopes.has(scopeKey(item))) clearWorkstreamTaskSessions(db, item.endpoint, item.scope);

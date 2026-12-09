@@ -571,9 +571,9 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it("executes the Chief of Staff objective across native and dynamically created ACP specialists", async () => {
+  it.each([false, true])("executes the Chief of Staff objective across native and dynamically created ACP specialists (compact settled parent=%s)", async (compactParent) => {
     const f = fixture(undefined, 2);
-    const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages, collaborationTaskExecution, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
     const { getActiveLaneHandle } = await import("../src/cli.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
@@ -682,6 +682,17 @@ describe("outward ACP durable queue ownership", () => {
       await engines[2].recoverPendingQueues();
       expect(questions).toHaveLength(2);
       expect(f.db.executionCapacityCount()).toBe(0);
+      const slackTask = f.db.listEventReceipts("workstream-collaboration", ["completed"]).find(receipt => receipt.event_id === "native-2")!;
+      const slackScope = { surfaceIdentity: natives[2].surfaceIdentity,
+        chatKey: collaborationTaskExecution(f.db, "workstream-collaboration:v1:" + slackTask.id).sessionChatKey };
+      if (compactParent) {
+        const old = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString();
+        f.db.raw.prepare("UPDATE event_receipts SET received_at = ? WHERE id = ?").run(old, slackTask.id);
+        f.db.raw.prepare("UPDATE bridge_runs SET ended_at = ? WHERE run_id = ?").run(old, slackTask.run_id);
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 24 * 60 * 60 * 1000);
+        expect(listCollaborationMessages(f.db, f.session).some(message => message.text.includes("native-2"))).toBe(false);
+        expect(lookupProviderSession(f.db, slackScope, "codex")).toBe("specialist-native-2");
+      }
       for (let i = 0; i < 4; i++) {
         await worker.drainAllQueued();
         for (const engine of engines) await engine.recoverPendingQueues();
@@ -693,16 +704,21 @@ describe("outward ACP durable queue ownership", () => {
         const actual = calls.filter(call => call.surface === native.surfaceIdentity);
         expect(actual[0]).toMatchObject({ provider: native.provider, model: native.model, effort: "high", sessionId: null });
         expect(actual).toHaveLength(i === 0 ? 3 : i === 2 ? 2 : 1);
-        expect(actual.slice(1).every(call => call.sessionId === "specialist-native-" + i && call.model === native.model)).toBe(true);
+        expect(actual.slice(1).every(call => call.sessionId === "specialist-native-" + i && call.model === native.model && call.effort === "high")).toBe(true);
         expect(lookupProviderSession(f.db, native, native.provider)).toBe("ordinary-native-" + i);
       }
       const review = calls.find(call => call.prompt.includes("Independent review") && !call.prompt.includes("Nested independent review"))!;
       expect(review).toMatchObject({ provider: "claude", model: "opus", effort: "low", sessionId: null });
       expect(review.prompt).not.toContain("PRIVATE_PREVIOUS_REVIEW");
       expect(questions.every(id => f.db.getEventReceipt(id)?.status === "completed")).toBe(true);
-      expect(listCollaborationMessages(f.db, f.session)).toHaveLength(8);
+      expect(listCollaborationMessages(f.db, f.session)).toHaveLength(compactParent ? 7 : 8);
       expect(f.db.executionCapacityCount()).toBe(0);
       expect(f.db.raw.prepare("SELECT count(*) AS count FROM event_receipts WHERE source = 'workstream-collaboration' AND status IN ('received', 'run_created', 'dispatching')").get()).toEqual({ count: 0 });
+      if (compactParent) {
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 40 * 24 * 60 * 60 * 1000);
+        expect(lookupProviderSession(f.db, slackScope, "codex")).toBeNull();
+        expect(lookupProviderSession(f.db, natives[2], "codex")).toBe("ordinary-native-2");
+      }
     } finally { release(); vi.unstubAllEnvs(); await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
