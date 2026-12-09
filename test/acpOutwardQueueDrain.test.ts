@@ -750,6 +750,7 @@ describe("outward ACP durable queue ownership", () => {
     const invocations: Array<{ provider: string; model: string | null; effort: string | null; modelRequired?: boolean; effortRequired?: boolean; prompt: string; sessionId: string | null }> = [];
     let worker!: BridgeOutwardAcpPromptExecutor;
     let questionId: string;
+    let resetQuestionId: string;
     let activeTurn: import("../src/engine.js").SurfaceNeutralTurnInput;
     const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
       (key, disposition) => worker.projectQueueDisposition(key, disposition));
@@ -766,6 +767,7 @@ describe("outward ACP durable queue ownership", () => {
           invocations.push({ provider: kind, ...request });
           if (invocations.length === 1) {
             questionId = String(askWorkstream(f.db, { runId: activeTurn.runId, provider: kind, lane: activeTurn.laneHandle, sessionId: f.session.sessionId }, "question", "Which criterion?").id);
+            if (fresh) resetQuestionId = String(askWorkstream(f.db, { runId: activeTurn.runId, provider: kind, lane: activeTurn.laneHandle, sessionId: f.session.sessionId }, "reset-question", "A second outstanding question").id);
           }
           return { text: "reviewed", sessionId: invocations.length === 2 ? "ordinary-next-session" : "task-session", stopReason: "end_turn" };
         },
@@ -821,6 +823,12 @@ describe("outward ACP durable queue ownership", () => {
       if (fresh) {
         const { handleCommand } = await import("../src/commands.js");
         handleCommand("claude", "/reset", { db: f.db, chatId: destination.chatKey, surfaceIdentity: destination.surfaceIdentity, config: {} as import("../src/types.js").BridgeConfig });
+        const resetLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+        new EventStore(f.db, origin).admitRun("after-reset-run", origin.chatKey, "codex", { handle: resetLane, ids: [] });
+        expect(() => replyWorkstream(f.db, { runId: "after-reset-run", provider: "codex", lane: resetLane, sessionId: source.sessionId }, "stale-answer", resetQuestionId!, "Do not replay")).toThrow(/question/);
+        expect(f.db.pendingMsgCount(destination.surfaceIdentity, destination.chatKey)).toBe(0);
+        expect(f.db.getEventReceipt(Number(resetQuestionId!))?.status).toBe("cancelled");
+        f.db.unlock(resetLane);
       } else {
         const { listQueuedDisplay } = await import("../src/acpServer/queuedDisplay.js");
         const revision = worker.status(source).historyRevision;
