@@ -219,6 +219,8 @@ describe("outward ACP durable queue ownership", () => {
         if (calls.length === 1) {
           requestRunContinuation(f.db, { originRunId: identities.runId, ...native, provider, reason: "resume review", afterSeconds: 60, delivery });
           recordRunOutcome(f.db, { runId: identities.runId, ...native, provider, status: "continue", detail: "resume review", lock });
+        } else if (calls.length === 3) {
+          recordRunOutcome(f.db, { runId: identities.runId, ...native, provider, status: "complete", detail: "review complete", lock });
         }
         return { text: "review result", sessionId: calls.length === 2 ? "ordinary-next" : "delegated-session", stopReason: "end_turn" };
       },
