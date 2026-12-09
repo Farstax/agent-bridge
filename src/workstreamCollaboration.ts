@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
@@ -24,6 +25,7 @@ interface Endpoint {
   surfaceIdentity: string;
   chatKey: string;
   sessionId: string;
+  actorId?: string;
 }
 
 export interface TaskExecutionSelection {
@@ -65,9 +67,91 @@ interface TaskPayload {
 
 type OperationKind = "task" | "question" | "reply";
 
-const endpoint = (session: OutwardAcpSessionRecord): Endpoint => ({
-  surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId, sessionId: session.sessionId,
+interface NativeGrant {
+  workspace: string;
+  surfaceIdentity: string;
+  chatKey: string;
+  actorId: string;
+}
+interface NativeEvidence extends NativeGrant {
+  chatId: string;
+  chatType: string;
+  threadId?: string;
+}
+type CollaborationConversation = OutwardAcpSessionRecord & { native?: NativeEvidence };
+
+const nativeId = (surface: string, chatKey: string) => "native:" + JSON.stringify([surface, chatKey]);
+const nativeEvidenceKey = (id: string) => "collaboration-conversation:" + id;
+const nativeRunKey = (id: string) => "collaboration-run:" + id;
+
+function nativeGrants(): NativeGrant[] {
+  try {
+    const file = process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE;
+    if (!file?.startsWith("/")) return [];
+    const grants: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(grants)) return [];
+    return grants.filter((g): g is NativeGrant => g && typeof g.workspace === "string" &&
+      typeof g.surfaceIdentity === "string" && /^(telegram:interactive|discord:interactive|slack:[^:]+:[^:]+)$/.test(g.surfaceIdentity) &&
+      typeof g.chatKey === "string" && Boolean(g.chatKey) && typeof g.actorId === "string" && Boolean(g.actorId) &&
+      canonicalWorkspace(g.workspace));
+  } catch { return []; }
+}
+
+function grantFor(surface: string, chatKey: string): NativeGrant | undefined {
+  const matches = nativeGrants().filter(g => g.surfaceIdentity === surface && g.chatKey === chatKey);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Called only at the authenticated interactive ingress boundary, never from a tool argument. */
+export function observeNativeCollaboration(db: BridgeDb, turn: InteractiveTurnInput, workspace: string): void {
+  if (!process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE) return;
+  const grant = grantFor(turn.surfaceIdentity, turn.chatKey);
+  if (!grant || grant.workspace !== workspace || grant.actorId !== turn.actorId) return;
+  const chatId = String(turn.delivery.chatId);
+  const threadId = turn.threadId;
+  if (turn.chatKey !== (threadId ? chatId + ":" + threadId : chatId)) return;
+  const evidence: NativeEvidence = { ...grant, chatId, chatType: turn.delivery.chatType, ...(threadId ? { threadId } : {}) };
+  db.setSetting(nativeEvidenceKey(nativeId(turn.surfaceIdentity, turn.chatKey)), JSON.stringify(evidence));
+}
+
+function nativeConversation(db: BridgeDb, id: string): CollaborationConversation | null {
+  if (!id.startsWith("native:")) return null;
+  try {
+    const evidence = JSON.parse(db.getSetting(nativeEvidenceKey(id)) ?? "null") as NativeEvidence | null;
+    if (!evidence || id !== nativeId(evidence.surfaceIdentity, evidence.chatKey)) return null;
+    const grant = grantFor(evidence.surfaceIdentity, evidence.chatKey);
+    if (!grant || grant.workspace !== evidence.workspace || grant.actorId !== evidence.actorId) return null;
+    return { sessionId: id, conversationId: evidence.chatKey, cwd: evidence.workspace, createdAt: "", native: evidence };
+  } catch { return null; }
+}
+
+function conversation(db: BridgeDb, id: string): CollaborationConversation | null {
+  return id.startsWith("native:") ? nativeConversation(db, id) : new OutwardAcpSessionRepository(db.raw).get(id);
+}
+
+const endpoint = (session: CollaborationConversation): Endpoint => ({
+  surfaceIdentity: session.native?.surfaceIdentity ?? OUTWARD_ACP_SURFACE,
+  chatKey: session.conversationId, sessionId: session.sessionId,
+  ...(session.native ? { actorId: session.native.actorId } : {}),
 });
+
+function delivery(session: CollaborationConversation) {
+  return session.native ? { chatId: session.native.chatId, chatType: session.native.chatType,
+    userId: session.native.actorId, ...(session.native.threadId ? { threadId: session.native.threadId } : {}) }
+    : { chatId: session.sessionId, chatType: "acp" };
+}
+
+export function bindNativeCollaborationRun(db: BridgeDb, surface: string, chatKey: string, runId: string, actorId: string | number | undefined): void {
+  const id = nativeId(surface, chatKey);
+  const native = nativeConversation(db, id)?.native;
+  if (native && native.actorId === String(actorId)) db.setSetting(nativeRunKey(id), JSON.stringify([runId, native.actorId]));
+}
+
+export function nativeCollaborationRunSession(db: BridgeDb, surface: string, chatKey: string, runId: string): string | undefined {
+  const id = nativeId(surface, chatKey);
+  const native = nativeConversation(db, id)?.native;
+  return native && db.getSetting(nativeRunKey(id)) === JSON.stringify([runId, native.actorId]) ? id : undefined;
+}
 
 function canonicalWorkspace(cwd: string): boolean {
   try { return realpathSync(cwd) === cwd && statSync(cwd).isDirectory(); }
@@ -76,15 +160,16 @@ function canonicalWorkspace(cwd: string): boolean {
 
 /** Derive the outward client's workspace from the active Run, never from a
  * caller-supplied cwd or actor ID. Native surfaces need explicit grants. */
-function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): OutwardAcpSessionRecord {
-  if (authority.lane.surface !== OUTWARD_ACP_SURFACE ||
-      !db.hasActiveRunFence(authority.runId, authority.provider, authority.lane) ||
+function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): CollaborationConversation {
+  if (!db.hasActiveRunFence(authority.runId, authority.provider, authority.lane) ||
       db.getSetting("outward-stop-fence:" + authority.lane.chatKey) ||
       db.getSetting("outward-cancel:" + authority.runId)) {
     throw new Error("collaboration requires an active authorised outward Run");
   }
-  const source = new OutwardAcpSessionRepository(db.raw).get(authority.sessionId);
+  const source = conversation(db, authority.sessionId);
   if (!source || source.archivedAt || source.conversationId !== authority.lane.chatKey ||
+      endpoint(source).surfaceIdentity !== authority.lane.surface ||
+      (source.native && nativeCollaborationRunSession(db, authority.lane.surface, authority.lane.chatKey, authority.runId) !== authority.sessionId) ||
       !canonicalWorkspace(source.cwd)) throw new Error("collaboration source Workstream authority lost");
   return source;
 }
@@ -92,22 +177,25 @@ function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): Outwa
 export function discoverWorkstreams(db: BridgeDb, authority: CollaborationRunAuthority): Array<{ sessionId: string; title: string | null }> {
   return db.runInTransaction(() => {
     const source = activeSource(db, authority);
-    return new OutwardAcpSessionRepository(db.raw).list(source.cwd)
+    const native = nativeGrants().filter(g => g.workspace === source.cwd)
+      .map(g => nativeConversation(db, nativeId(g.surfaceIdentity, g.chatKey)))
+      .filter((session): session is CollaborationConversation => session !== null);
+    return [...new OutwardAcpSessionRepository(db.raw).list(source.cwd), ...native]
       .filter(session => session.sessionId !== source.sessionId)
       .map(session => ({ sessionId: session.sessionId, title: session.title ?? null }));
   });
 }
 
-function operationPayload(authority: CollaborationRunAuthority, source: OutwardAcpSessionRecord,
-  target: OutwardAcpSessionRecord, operationId: string, prompt: string): TaskPayload {
+function operationPayload(authority: CollaborationRunAuthority, source: CollaborationConversation,
+  target: CollaborationConversation, operationId: string, prompt: string): TaskPayload {
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) throw new Error("invalid collaboration operation ID");
   if (!prompt.trim() || Buffer.byteLength(prompt, "utf8") > 16 * 1024) throw new Error("invalid collaboration text");
   return { version: 1, originRunId: authority.runId, operationId,
     source: endpoint(source), destination: endpoint(target), workspace: source.cwd, prompt };
 }
 
-function authorisedTarget(db: BridgeDb, source: OutwardAcpSessionRecord, targetSessionId: string): OutwardAcpSessionRecord {
-  const target = new OutwardAcpSessionRepository(db.raw).get(targetSessionId);
+function authorisedTarget(db: BridgeDb, source: CollaborationConversation, targetSessionId: string): CollaborationConversation {
+  const target = conversation(db, targetSessionId);
   if (!target || target.archivedAt || target.cwd !== source.cwd || target.sessionId === source.sessionId) {
     throw new Error("collaboration destination is not an authorised active Workstream");
   }
@@ -117,7 +205,7 @@ function authorisedTarget(db: BridgeDb, source: OutwardAcpSessionRecord, targetS
 /** One durable admission for every operation; a reply closes its question only
  * in the same transaction that admits the independent queue row. */
 function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload, question?: EventReceipt): EventReceipt {
-  const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([payload.source.chatKey, payload.operationId]);
+  const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([payload.source.surfaceIdentity === OUTWARD_ACP_SURFACE ? payload.source.chatKey : payload.source.sessionId, payload.operationId]);
   const prior = db.getEventReceiptByIdempotencyKey(idempotencyKey);
   if (prior) {
     const accepted = JSON.parse(prior.payload_json) as TaskPayload;
@@ -143,8 +231,10 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload
   });
   if (!created || !db.claimEventReceiptDispatch(receipt.id)) throw new Error("collaboration receipt admission lost");
   if (kind !== "question") {
+    const target = conversation(db, payload.destination.sessionId);
+    if (!target || !sameEndpoint(endpoint(target), payload.destination)) throw new Error("collaboration destination authority lost");
     db.enqueueMsg(payload.destination.surfaceIdentity, payload.destination.chatKey, {
-      prompt: payload.prompt, chatId: payload.destination.sessionId, chatType: "acp",
+      prompt: payload.prompt, ...delivery(target),
       scheduledOccurrenceKey: WORKSTREAM_COLLABORATION_PREFIX + receipt.id,
     });
   }
@@ -163,7 +253,7 @@ function taskReceipt(db: BridgeDb, taskId: number | undefined, workspace: string
 }
 
 function sameEndpoint(a: Endpoint, b: Endpoint): boolean {
-  return a.surfaceIdentity === b.surfaceIdentity && a.chatKey === b.chatKey && a.sessionId === b.sessionId;
+  return a.surfaceIdentity === b.surfaceIdentity && a.chatKey === b.chatKey && a.sessionId === b.sessionId && a.actorId === b.actorId;
 }
 
 /** Accept once in the same transaction as the durable queue row. */
@@ -265,16 +355,15 @@ export function collaborationBindingIdentity(db: BridgeDb, identity: Conversatio
 }
 
 /** Archiving the source prevents new requests, not already accepted work. */
-export function authorisedOutwardCollaboration(
-  db: BridgeDb, key: string, session: OutwardAcpSessionRecord, prompt?: string,
+function authorisedCollaboration(
+  db: BridgeDb, key: string, session: CollaborationConversation, prompt?: string,
 ): boolean {
   try {
     const receipt = db.getWorkstreamCollaborationReceipt(key);
     if (!receipt || !["dispatching", "run_created"].includes(receipt.status)) return false;
     const payload = JSON.parse(receipt.payload_json) as TaskPayload;
-    const sessions = new OutwardAcpSessionRepository(db.raw);
-    const source = sessions.get(payload.source.sessionId);
-    const target = sessions.get(payload.destination.sessionId);
+    const source = conversation(db, payload.source.sessionId);
+    const target = conversation(db, payload.destination.sessionId);
     const origin = db.getRun(payload.originRunId);
     if (receipt.event_kind === "resume") {
       if (!resumptionAuthority(db, payload)) return false;
@@ -292,14 +381,26 @@ export function authorisedOutwardCollaboration(
     return Boolean(payload.version === 1 && ["task", "reply", "resume"].includes(receipt.event_kind) && source && !source.archivedAt && target && origin &&
       receipt.authority_scope === payload.workspace && source.cwd === payload.workspace &&
       target.cwd === payload.workspace && canonicalWorkspace(payload.workspace) && !target.archivedAt &&
-      payload.source.surfaceIdentity === OUTWARD_ACP_SURFACE &&
-      source.conversationId === payload.source.chatKey &&
-      origin.surface_identity === OUTWARD_ACP_SURFACE && origin.chat_id === source.conversationId &&
-      payload.destination.surfaceIdentity === OUTWARD_ACP_SURFACE &&
-      target.conversationId === payload.destination.chatKey &&
-      target.sessionId === session.sessionId && target.conversationId === session.conversationId && target.cwd === session.cwd &&
+      sameEndpoint(endpoint(source), payload.source) &&
+      origin.surface_identity === payload.source.surfaceIdentity && origin.chat_id === source.conversationId &&
+      sameEndpoint(endpoint(target), payload.destination) &&
+      sameEndpoint(endpoint(target), endpoint(session)) && target.cwd === session.cwd &&
       (prompt === undefined || payload.prompt === prompt));
   } catch { return false; }
+}
+
+export function authorisedOutwardCollaboration(db: BridgeDb, key: string, session: OutwardAcpSessionRecord, prompt?: string): boolean {
+  return authorisedCollaboration(db, key, session, prompt);
+}
+
+export function authorisedNativeCollaboration(db: BridgeDb, key: string, surface: string, row: {
+  chatKey: string; chatId: string | number; chatType: string; threadId?: string | number | null; userId?: string | number | null; prompt: string;
+}, allowed: ReadonlySet<string>): boolean {
+  const session = nativeConversation(db, nativeId(surface, row.chatKey));
+  const native = session?.native;
+  return Boolean(session && native && allowed.has(native.actorId) && native.actorId === String(row.userId) &&
+    native.chatId === String(row.chatId) && native.chatType === row.chatType &&
+    (native.threadId ?? "") === String(row.threadId ?? "") && authorisedCollaboration(db, key, session, row.prompt));
 }
 
 /** Correlated resumption uses the existing receipt and queue. The passive
@@ -380,15 +481,15 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string): vo
       const root = task && JSON.parse(task.payload_json) as TaskPayload;
       const origin = root && db.getRun(root.originRunId);
       if (origin?.status === "running" && !root?.resumeCancelled) return;
-      const target = new OutwardAcpSessionRepository(db.raw).get(payload.destination.sessionId);
-      if (!root || !target || target.archivedAt || !resumptionAuthority(db, payload)) {
+      const target = conversation(db, payload.destination.sessionId);
+      if (!root || !target || target.archivedAt || !sameEndpoint(endpoint(target), payload.destination) || !resumptionAuthority(db, payload)) {
         if (db.claimEventReceiptDispatch(receipt.id)) db.finishEventReceipt(receipt.id, { status: "cancelled", error_class: "originating context unavailable", preservePayload: true });
         return;
       }
       if (db.getSetting("outward-stop-fence:" + payload.destination.chatKey) ||
           db.pendingMsgCount(surface, payload.destination.chatKey) >= MAX_QUEUE_DEPTH) return;
       if (!db.claimEventReceiptDispatch(receipt.id)) return;
-      db.enqueueMsg(surface, payload.destination.chatKey, { prompt: payload.prompt, chatId: target.sessionId, chatType: "acp",
+      db.enqueueMsg(surface, payload.destination.chatKey, { prompt: payload.prompt, ...delivery(target),
         scheduledOccurrenceKey: WORKSTREAM_COLLABORATION_PREFIX + receipt.id });
     });
   }
@@ -457,7 +558,7 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
     const sessions = new OutwardAcpSessionRepository(db.raw);
     const payload = { version: 1, source: endpoint(source), workspace: source.cwd, command, operationId,
       ...(creating ? {} : { targetSessionId: targetOrTitle }), title, provider };
-    const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([source.conversationId, operationId]);
+    const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([source.native ? source.sessionId : source.conversationId, operationId]);
     const prior = db.getEventReceiptByIdempotencyKey(idempotencyKey);
     if (prior) {
       if (prior.source !== "workstream-collaboration" || prior.event_kind !== command || prior.status !== "completed" ||
@@ -469,6 +570,7 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
     const session = creating
       ? sessions.get(createOutwardWorkstream(sessions, source.cwd, MANAGED_WORKSTREAM_LIMIT))!
       : authorisedTarget(db, source, targetOrTitle);
+    if ("native" in session && session.native) throw new Error("native conversation configuration belongs to its existing surface");
     if (provider) control.selectProvider(session, provider);
     updateOutwardWorkstream(sessions, control, session, { title, ...(archiving ? { archived: true } : {}) });
     const now = new Date().toISOString();
@@ -493,7 +595,8 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
   const authority: CollaborationRunAuthority = {
     runId: required("AGENT_BRIDGE_RUN_ID"),
     provider: required("AGENT_BRIDGE_PROVIDER"),
-    sessionId: required("AGENT_BRIDGE_OUTWARD_SESSION_ID"),
+    sessionId: required("AGENT_BRIDGE_SURFACE_IDENTITY") === OUTWARD_ACP_SURFACE ? required("AGENT_BRIDGE_OUTWARD_SESSION_ID")
+      : nativeId(required("AGENT_BRIDGE_SURFACE_IDENTITY"), required("AGENT_BRIDGE_CHAT_KEY")),
     lane: {
       surface: required("AGENT_BRIDGE_SURFACE_IDENTITY"),
       chatKey: required("AGENT_BRIDGE_CHAT_KEY"),

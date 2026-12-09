@@ -13,6 +13,7 @@
 import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.js";
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition } from "./runOutcome.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
+import { observeNativeCollaboration, bindNativeCollaborationRun, nativeCollaborationRunSession, authorisedNativeCollaboration, cancelCollaborationResumptions, admitCollaborationResumptions } from "./workstreamCollaboration.js";
 import { persistAugmentFallback } from "./augmentFallback.js";
 import { randomUUID } from "node:crypto";
 import { dirname, join, sep } from "node:path";
@@ -71,9 +72,9 @@ import type { BridgeEvent } from "./events/types.js";
 import { type as eventType } from "./events/types.js";
 import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
-import { authoriseQueuedWake, retireAdmittedMessages, settleQueueCorrelation, steerClaimedMessages, type QueueProjection } from "./queueDisposition.js";
+import { authoriseQueuedWake, refuseQueuedMessage, retireAdmittedMessages, settleQueueCorrelation, steerClaimedMessages, type QueueProjection } from "./queueDisposition.js";
 import type { RunningRun } from "./repositories/runRepository.js";
-import { MAX_QUEUE_DEPTH, BTW_PENDING_OCCURRENCE_KEY, requiresIndependentQueueRun, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
+import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BTW_PENDING_OCCURRENCE_KEY, requiresIndependentQueueRun, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity, type RunExecutionCapacity } from "./executionCapacity.js";
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
@@ -430,6 +431,7 @@ export class BridgeEngine {
   /** Startup recovery: abandoned lanes first, then accepted input in every lane. */
   async recoverPendingQueues(): Promise<void> {
     if (isShutdownRequested()) return;
+    admitCollaborationResumptions(this.db, this.surfaceIdentity);
     this._announceInterrupted(this.db.recoverSurfaceLanes(this.surfaceIdentity));
     const lanes = new Set([...this.db.getPendingLaneKeys(this.surfaceIdentity), ...this.db.heldLaneKeys(this.surfaceIdentity)]);
     await Promise.all([...lanes].map(async (chatKey) => {
@@ -510,6 +512,7 @@ export class BridgeEngine {
     const rawText = turn.text.trim().toLowerCase();
     if (rawText === "/stop" || rawText === "/cancel") {
       cancelPendingRunContinuationsForChat(this.db, this.surfaceIdentity, turn.chatKey, "originating Run cancelled by user");
+      cancelCollaborationResumptions(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: turn.chatKey });
       const stopping = this._cancelLane(turn.chatKey, "stop");
       void stopping.promise.catch((error) => console.error(`[${this.kind}] stop cleanup failed`, error));
       const say = (text: string) => this.sendText(turn.delivery.chatId, { text, message_thread_id: turn.threadId });
@@ -550,6 +553,10 @@ export class BridgeEngine {
       throw new Error("interactive media group crossed surface or conversation boundary");
     }
 
+    if (process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE && !primaryMessage.queueOnly &&
+        (!primaryMessage.scheduledOccurrenceKey || primaryMessage.scheduledOccurrenceKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX))) {
+      observeNativeCollaboration(this.db, primaryMessage, realpathSync(this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir()));
+    }
     const routing = primaryMessage.providerRouting;
     const initialThreadId = primaryMessage.threadId;
     const initialRawText = primaryMessage.text.trim();
@@ -583,6 +590,7 @@ export class BridgeEngine {
           try { resetHandle = await abortExecutionAndWait(executionLane); }
           finally { clearTimeout(unconfirmed); }
           this._discardPendingMessages(chatKey);
+          cancelCollaborationResumptions(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey });
         }
         const commandResponse = handleCommand(this.kind, commandText, { db: this.db, chatId: chatKey, config: this._effectiveConfig(), surfaceIdentity: this.surfaceIdentity, defaultBusyMessageMode: this.opts.busyMessageMode ?? "augment" });
         if (commandResponse) {
@@ -1024,6 +1032,7 @@ export class BridgeEngine {
       this._runWithFence(laneHandle, () => this.db.runInTransaction(() => {
         if (inputIds().some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
+        bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, userId);
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
             this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);
@@ -1759,6 +1768,14 @@ export class BridgeEngine {
         this._scheduleQueueRecovery(chatKey, recoveryAttempt + 1);
         return;
       }
+      const collaboration = claimed.find(row => row.scheduledOccurrenceKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX));
+      if (collaboration && !authorisedNativeCollaboration(this.db, collaboration.scheduledOccurrenceKey!, this.surfaceIdentity, collaboration, this.opts.allowedUserIds)) {
+        refuseQueuedMessage(this.db, handle, collaboration, { status: "cancelled", reason: "collaboration authority revoked" }, this.hooks.onQueueDisposition);
+        for (const row of claimed) if (row.id !== collaboration.id) this.db.releasePendingClaim(handle, row.id);
+        if (!activeContinuationId) continue;
+        if (this.db.ownsLock(handle)) this.db.unlock(handle);
+        return;
+      }
       // claimPendingMsgs never merges a wake with other input.
       const wake = claimed.length ? authoriseQueuedWake(this.db, handle, claimed[0], this.hooks.onQueueDisposition) : { kind: "none" as const };
       if (wake.kind === "refused") continue;
@@ -2018,7 +2035,8 @@ export class BridgeEngine {
       && (this.surfaceIdentity !== "acp:outward" || ordinaryWorkstreamId));
     const canOutcome = canContinue && outcomeEligible;
     const canScratch = Boolean(dbPath && runId && laneHandle);
-    const canCollaborate = canOutcome && canScratch && this.surfaceIdentity === "acp:outward" && Boolean(ordinaryWorkstreamId);
+    const canCollaborate = canOutcome && canScratch && (this.surfaceIdentity === "acp:outward" ? Boolean(ordinaryWorkstreamId)
+      : Boolean(runId && nativeCollaborationRunSession(this.db, this.surfaceIdentity, chatKey, runId)));
     const routineWorkstreamId = canScratch && this.surfaceIdentity === "acp:outward" &&
       this.opts.outwardRoutineWorkstreamId === chatId ? this.opts.outwardRoutineWorkstreamId : undefined;
     const scratchCommandPath = join(process.cwd(), "bin", "agent-bridge-scratch");
