@@ -801,6 +801,8 @@ describe("outward ACP durable queue ownership", () => {
       await worker.execute(base(f.session, "Ordinary intervening objective"));
       expect(invocations[1].sessionId).toBe("ordinary-native-session");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
+      // An ordinary provider preference change is not a task configuration change.
+      f.db.setSetting("claude", "haiku");
       const replyLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
       new EventStore(f.db, origin).admitRun("reply-run", origin.chatKey, "codex", { handle: replyLane, ids: [] });
       const reply = replyWorkstream(f.db, { runId: "reply-run", provider: "codex", lane: replyLane, sessionId: source.sessionId }, "answer", questionId!, "Use the security criterion");
