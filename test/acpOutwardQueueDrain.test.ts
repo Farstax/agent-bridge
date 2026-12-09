@@ -168,6 +168,50 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it("applies delegated provider and configuration to the real engine without changing ordinary preferences", async () => {
+    const f = fixture();
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { getStoredCliPreference } = await import("../src/interactiveBot.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
+    const destination = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    const invocations: Array<{ provider: string; model: string | null; effort: string | null; modelRequired?: boolean; effortRequired?: boolean }> = [];
+    let worker!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
+      (key, disposition) => worker.projectQueueDisposition(key, disposition));
+    worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex", "claude"],
+      lookupSession: id => sessions.get(id),
+      createEngine: (_session, provider) => new BridgeEngine({
+        kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
+        botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
+        executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+      }, f.db, NO_DELIVERY, {
+        runProviderInvocation: async (kind, _invocation, _cwd, _options, request) => {
+          invocations.push({ provider: kind, ...request });
+          return { text: "reviewed", sessionId: "task-session", stopReason: "end_turn" };
+        },
+      }),
+    });
+    try {
+      f.db.setSetting("claude", "sonnet");
+      const request = { operationId: "review", targetSessionId: f.session.sessionId, prompt: "delegated review",
+        execution: { provider: "claude" as const, model: "opus", effort: "low" } };
+      const receipt = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId }, request);
+      f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
+      await f.db.settleLaneRun(lane, "orchestrator-run");
+      f.db.unlock(lane);
+      await core.recoverPendingQueue(destination.chatKey);
+      expect(invocations).toMatchObject([{ provider: "claude", model: "opus", effort: "low", modelRequired: true, effortRequired: true }]);
+      expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
+      expect(f.db.getSetting("claude")).toBe("sonnet");
+      expect(getStoredCliPreference(f.db, destination)).toBeFalsy();
+    } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("does not let a legacy ACP prompt overtake an earlier durable queue row", async () => {
     const f = fixture();
     try {
