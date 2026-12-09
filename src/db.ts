@@ -315,9 +315,10 @@ export class BridgeDb {
       this.raw.exec(`UPDATE bridge_state
         SET ${bot}_session_id = NULL, ${bot}_session_created_at = NULL
         WHERE ${bot}_session_created_at IS NOT NULL
-          AND ${bot}_session_created_at < datetime('now', '-7 days')`);
+          AND ${bot}_session_created_at < datetime('now', '-7 days')
+          AND chat_id NOT GLOB 'workstream-task:*'`);
     }
-    this.raw.exec("DELETE FROM acp_session_bindings WHERE updated_at < datetime('now', '-7 days')");
+    this.raw.exec("DELETE FROM acp_session_bindings WHERE updated_at < datetime('now', '-7 days') AND conversation_id NOT GLOB 'workstream-task:*'");
   }
 
   getAcpSessionBinding(identity: ConversationIdentity, providerId: string): AcpSessionBinding | null {
