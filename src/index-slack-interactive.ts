@@ -259,6 +259,7 @@ runContinuationRunner = new RunContinuationRunner(db, surfaceIdentity, async (co
   return dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId, continuation.chatKey));
 }, undefined, {
   recoverPendingQueue: (chatKey) => engines.codex.recoverPendingQueue(chatKey),
+  recoverPendingQueues: () => engines.codex.recoverPendingQueues(),
   onCapacityExpired: async (continuation) => {
     const { channel, thread } = nativeCoordinates(continuation.chatKey);
     await notifyNative(channel, thread, "I could not retry your task before the provider recovery window expired. Please send it again when you are ready.");

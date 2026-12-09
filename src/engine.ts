@@ -432,13 +432,13 @@ export class BridgeEngine {
   async recoverPendingQueues(): Promise<void> {
     if (isShutdownRequested()) return;
     admitCollaborationResumptions(this.db, this.surfaceIdentity);
-    if (process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE && this.surfaceIdentity !== "acp:outward") {
-      await deliverNativeCollaborationMessages(this.db, this.surfaceIdentity, this.opts.allowedUserIds,
-        (chatId, threadId, text) => this.sendText(chatId, { text, message_thread_id: threadId }));
-    }
+    const passive = process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE && this.surfaceIdentity !== "acp:outward"
+      ? deliverNativeCollaborationMessages(this.db, this.surfaceIdentity, this.opts.allowedUserIds,
+          (chatId, threadId, text) => this.sendText(chatId, { text, message_thread_id: threadId }))
+      : Promise.resolve();
     this._announceInterrupted(this.db.recoverSurfaceLanes(this.surfaceIdentity));
     const lanes = new Set([...this.db.getPendingLaneKeys(this.surfaceIdentity), ...this.db.heldLaneKeys(this.surfaceIdentity)]);
-    await Promise.all([...lanes].map(async (chatKey) => {
+    await Promise.all([passive, ...[...lanes].map(async (chatKey) => {
       if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey)) return;
       const handle = this.db.pendingMsgCount(this.surfaceIdentity, chatKey) > 0 ? this._acquireLane(chatKey) : null;
       if (handle) {
@@ -446,7 +446,7 @@ export class BridgeEngine {
         return;
       }
       this._scheduleDurableQueueRecovery(chatKey);
-    }));
+    })]);
   }
 
   async recoverPendingQueue(chatKey: string, activeContinuationId?: string, capacityClaimToken?: string): Promise<boolean> {
@@ -2835,7 +2835,7 @@ export class BridgeEngine {
       // _handleCircuitBreaker, which itself can throw LostExecutionLeaseError
       // for a fenced lane (e.g. a "killed by signal" message) and would
       // otherwise skip straight past any cleanup placed after it.
-      if (!canPublish) await this._cleanTerminalOutputDir(outDir, "terminal provider attempt");
+      if (!canDeliver) await this._cleanTerminalOutputDir(outDir, "terminal provider attempt");
       // Quota/authentication availability is not evidence that the native
       // conversation vanished. In particular a bound ordinary wake must be
       // able to survive repeated quota windows without losing its authority.

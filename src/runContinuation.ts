@@ -1469,7 +1469,10 @@ export class RunContinuationRunner {
     private readonly surfaceIdentity: string,
     private readonly dispatch: (continuation: RunContinuation) => Promise<unknown>,
     private readonly scanMs = DEFAULT_SCAN_MS,
-    private readonly options?: ClaimRunContinuationOptions & { recoverPendingQueue?: (chatKey: string) => Promise<unknown> },
+    private readonly options?: ClaimRunContinuationOptions & {
+      recoverPendingQueue?: (chatKey: string) => Promise<unknown>;
+      recoverPendingQueues?: () => Promise<unknown>;
+    },
   ) {}
 
   start(): void {
@@ -1494,6 +1497,10 @@ export class RunContinuationRunner {
   /** Discover work accepted by another process using the existing resident tick.
    * Each lane keeps its own Core claim; an active drain never gates later scans. */
   private async recoverQueuedLanes(): Promise<void> {
+    if (this.options?.recoverPendingQueues) {
+      await this.options.recoverPendingQueues();
+      return;
+    }
     const recover = this.options?.recoverPendingQueue;
     if (!recover) return;
     await Promise.all(this.db.getPendingLaneKeys(this.surfaceIdentity).map(async (chatKey) => {

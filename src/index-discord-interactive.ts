@@ -236,6 +236,7 @@ if (scheduledActorId) {
     undefined,
     {
       recoverPendingQueue: (chatKey) => engines.codex.recoverPendingQueue(chatKey),
+      recoverPendingQueues: () => engines.codex.recoverPendingQueues(),
       onCapacityExpired: async (continuation) => {
         await client.sendMessage({ chat_id: continuation.chatKey, text: "I could not retry your task before the provider recovery window expired. Please send it again when you are ready." });
       },
