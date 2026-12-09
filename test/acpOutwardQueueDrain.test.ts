@@ -178,7 +178,7 @@ describe("outward ACP durable queue ownership", () => {
     const destination = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
     const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
     new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
-    const invocations: Array<{ provider: string; model: string | null; effort: string | null; modelRequired?: boolean; effortRequired?: boolean }> = [];
+    const invocations: Array<{ provider: string; model: string | null; effort: string | null; modelRequired?: boolean; effortRequired?: boolean; prompt: string; sessionId: string | null }> = [];
     let worker!: BridgeOutwardAcpPromptExecutor;
     const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
       (key, disposition) => worker.projectQueueDisposition(key, disposition));
@@ -198,8 +198,10 @@ describe("outward ACP durable queue ownership", () => {
     });
     try {
       f.db.setSetting("claude", "sonnet");
+      persistProviderSession(f.db, destination, "claude", "ordinary-native-session");
+      f.db.addConvTurn(destination.chatKey, "user", "ORDINARY_PRIVATE_HISTORY_MARKER", "claude", { surfaceIdentity: destination.surfaceIdentity });
       const request = { operationId: "review", targetSessionId: f.session.sessionId, prompt: "delegated review",
-        execution: { provider: "claude" as const, model: "opus", effort: "low" } };
+        execution: { provider: "claude" as const, model: "opus", effort: "low", context: "fresh" as const } };
       const receipt = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId }, request);
       f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
       await f.db.settleLaneRun(lane, "orchestrator-run");
@@ -208,6 +210,10 @@ describe("outward ACP durable queue ownership", () => {
       expect(invocations).toMatchObject([{ provider: "claude", model: "opus", effort: "low", modelRequired: true, effortRequired: true }]);
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
       expect(f.db.getSetting("claude")).toBe("sonnet");
+      const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
+      expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-native-session");
+      expect(invocations[0].sessionId).toBeNull();
+      expect(invocations[0].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(getStoredCliPreference(f.db, destination)).toBeFalsy();
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
