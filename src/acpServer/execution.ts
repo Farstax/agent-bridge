@@ -19,7 +19,7 @@ import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type Ca
 import { prependAugmentContinuation, prependProviderFallbackContinuation } from "../promptWrapping.js";
 import { refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type DiscardedPendingMessage } from "../db.js";
-import { admitCollaborationResumptions, cancelCollaborationResumptions, retireCollaborationContext, authorisedOutwardCollaboration, collaborationTaskExecution, collaborationBindingIdentity } from "../workstreamCollaboration.js";
+import { admitCollaborationResumptions, cancelCollaborationResumptions, authorisedOutwardCollaboration, collaborationTaskExecution, collaborationBindingIdentity } from "../workstreamCollaboration.js";
 import type { ExecutionLaneHandle } from "../db.js";
 import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessage, type SurfaceNeutralTurnInput } from "../engine.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
@@ -30,20 +30,21 @@ import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../platform.j
 import { configuredOutwardProviderChain } from "../providers/selection.js";
 import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
-import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
+import type { OutwardAcpSessionRecord, OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
+import { withIdleOutwardWorkstreamLane, selectOutwardWorkstreamProvider, updateOutwardWorkstream, cleanupArchivedWorkstream } from "./workstreamLifecycle.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
 import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { fetchCodexCapacityResetAt } from "../codexUsage.js";
 import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
-import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
+import { getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
 import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
@@ -164,9 +165,8 @@ export interface OutwardWorkstreamControl {
   status(session: OutwardAcpSessionRecord): OutwardWorkstreamStatus;
   /** Read shared durable continuation state once when projecting a Workstream list. */
   statusMany?(sessions: readonly OutwardAcpSessionRecord[]): OutwardWorkstreamStatus[];
-  /** Existing lane-fenced mutation path, reused for safe archive cleanup. */
-  withIdleLane?<T>(session: OutwardAcpSessionRecord, operation: () => T): T;
-  retireTaskContext?(session: OutwardAcpSessionRecord): void;
+  updateWorkstream(sessions: Pick<OutwardAcpSessionRepository, "get" | "update">, session: OutwardAcpSessionRecord,
+    change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null;
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus;
   cancelDeferred?(session: OutwardAcpSessionRecord): Promise<OutwardWorkstreamStatus>;
   readonly supportsSchedules?: boolean;
@@ -453,34 +453,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     };
   }
 
-  /**
-   * Durable per-Workstream provider switch. Holds the conversation lane for
-   * the write, so it never retargets an in-flight Run: a busy Workstream
-   * fails transparently and the caller may retry after the Run settles.
-   */
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus {
-    const { db, providerChain } = this.options;
-    const target = providerChain.find((candidate) => candidate === provider);
-    if (!target) {
-      throw acp.RequestError.invalidParams({ field: "provider" }, "provider is not configured for this workspace");
-    }
-    // Desk has already authorised a Connected provider. Runtime availability
-    // remains an execution-time concern, never a second selection gate.
-    this.withIdleLane(session, () => {
-      const identity = this.identity(session);
-      const stored = getStoredCliPreference(db, identity);
-      if (stored !== target) {
-        // First-use selection is not a manual handoff from another provider.
-        if (!stored && !db.getLatestRunForConversation(identity)) {
-          setUserCliPreference(db, identity, target as CliKind);
-        } else {
-          applyManualCliSwitchHandoff(db, identity, target as CliKind);
-        }
-        const revision = outwardSelectionRevision(db, session.conversationId);
-        if (revision >= Number.MAX_SAFE_INTEGER) throw new Error("outward selection revision exhausted");
-        db.setSetting(outwardSelectionRevisionKey(session.conversationId), String(revision + 1));
-      }
-    });
+    selectOutwardWorkstreamProvider(this.options.db, this.options.providerChain, session, provider);
     return this.status(session);
   }
 
@@ -614,29 +588,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
   }
 
-  /** Called by the common archive lifecycle under the existing idle lane fence. */
-  retireTaskContext(session: OutwardAcpSessionRecord): void {
-    retireCollaborationContext(this.options.db, this.identity(session));
+  /** Commands share the existing Workstream mutation fence. */
+  withIdleLane<T>(session: OutwardAcpSessionRecord, operation: () => T): T {
+    return withIdleOutwardWorkstreamLane(this.options.db, session, operation);
   }
 
-  /** Run a Workstream mutation under its lane fence; busy when a Run holds the lane. */
-  withIdleLane<T>(session: OutwardAcpSessionRecord, operation: () => T): T {
-    const { db } = this.options;
-    if (hasPendingCapacityWait(db, OUTWARD_ACP_SURFACE, session.conversationId)) {
-      throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Workstream has a deferred task", { sessionId: session.sessionId });
-    }
-    const lane = db.acquireLock(OUTWARD_ACP_SURFACE, session.conversationId);
-    if (!lane) {
-      throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP session is busy", { sessionId: session.sessionId });
-    }
-    try {
-      if (db.listRunningRuns(OUTWARD_ACP_SURFACE).some((run) => run.chat_id === session.conversationId)) {
-        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP session is busy", { sessionId: session.sessionId });
-      }
-      return db.runWithLockFence(lane, operation);
-    } finally {
-      db.unlock(lane);
-    }
+  updateWorkstream(sessions: Pick<OutwardAcpSessionRepository, "get" | "update">, session: OutwardAcpSessionRecord,
+    change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null {
+    const updated = updateOutwardWorkstream(sessions, this.options.db, session, change);
+    if (change.archived === true) cleanupArchivedWorkstream(sessions, this.options.db, session.sessionId);
+    return updated;
   }
 
   get btw(): ((session: OutwardAcpSessionRecord, provider: BotKind, prompt: string) => Promise<string>) | undefined {

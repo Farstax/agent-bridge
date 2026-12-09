@@ -10,8 +10,7 @@ import { configuredOutwardProviderChain, interactiveChainKinds } from "./provide
 import { getStoredCliPreference } from "./interactiveBot.js";
 import type { BotKind } from "./types.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
-import { BridgeOutwardAcpPromptExecutor } from "./acpServer/execution.js";
-import { createOutwardWorkstream, updateOutwardWorkstream, cleanupArchivedWorkstream, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
+import { createOutwardWorkstream, updateOutwardWorkstream, cleanupArchivedWorkstream, selectOutwardWorkstreamProvider, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
 import { lookupProviderSession, persistProviderSession, clearWorkstreamTaskSessions } from "./providers/sessionRuntime.js";
 import { deleteConversationDirectory } from "./conversationDirectory.js";
 
@@ -711,8 +710,6 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
   let newSession: OutwardAcpSessionRecord | undefined;
   const sessions = new OutwardAcpSessionRepository(db.raw);
   const chain = configuredOutwardProviderChain(env);
-  const control = new BridgeOutwardAcpPromptExecutor({ db, providerChain: chain, lookupSession: id => sessions.get(id),
-    createEngine: () => { throw new Error("management cannot execute a provider"); } });
   const execute = () => {
     const source = activeSource(db, authority);
     const [command, operationId, targetOrTitle, titleOrProvider, providerArg] = args;
@@ -735,8 +732,8 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
       ? (newSession = sessions.get(createOutwardWorkstream(sessions, source.cwd, MANAGED_WORKSTREAM_LIMIT))!)
       : authorisedTarget(db, source, targetOrTitle);
     if ("native" in session && session.native) throw new Error("native conversation configuration belongs to its existing surface");
-    if (provider) control.selectProvider(session, provider);
-    updateOutwardWorkstream(sessions, control, session, { title, ...(archiving ? { archived: true } : {}) });
+    if (provider) selectOutwardWorkstreamProvider(db, chain, session, provider);
+    updateOutwardWorkstream(sessions, db, session, { title, ...(archiving ? { archived: true } : {}) });
     const now = new Date().toISOString();
     const { receipt, created } = db.admitEventReceipt({ event_id: operationId, source: "workstream-collaboration",
       event_kind: command, idempotency_key: idempotencyKey, received_at: now, occurred_at: now,
@@ -755,7 +752,7 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
     }
     throw error;
   }
-  if (args[0] === "archive") cleanupArchivedWorkstream(sessions, control, sessionId);
+  if (args[0] === "archive") cleanupArchivedWorkstream(sessions, db, sessionId);
   return JSON.stringify({ sessionId });
 }
 
