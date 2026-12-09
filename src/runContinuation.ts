@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
 import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/sessionRuntime.js";
-import { requestCollaborationResumption, collaborationBindingIdentity } from "./workstreamCollaboration.js";
+import { requestCollaborationResumption, collaborationBindingIdentity, cancelCollaborationResumptions } from "./workstreamCollaboration.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
@@ -980,6 +980,7 @@ export function cancelPendingRunContinuationsForChat(
   ordinaryWorkstreamId?: string,
 ): number {
   return db.runInTransaction(() => {
+    cancelCollaborationResumptions(db, { surfaceIdentity, chatKey });
     const continuations = listRunContinuations(db, surfaceIdentity).filter(
       (c) => c.chatKey === chatKey && (c.state === "pending" || c.state === "claimed") &&
         (ordinaryWorkstreamId === undefined || (!c.capacityWait && c.outwardSessionId === ordinaryWorkstreamId)),

@@ -74,12 +74,12 @@ interface NativeGrant {
   chatKey: string;
   actorId: string;
 }
-interface NativeEvidence extends NativeGrant {
+interface NativeEvidence extends Pick<NativeGrant, "workspace" | "actorId"> {
   chatId: string;
   chatType: string;
   threadId?: string;
 }
-type CollaborationConversation = OutwardAcpSessionRecord & { native?: NativeEvidence };
+type CollaborationConversation = OutwardAcpSessionRecord & { native?: NativeGrant & NativeEvidence };
 
 const nativeId = (surface: string, chatKey: string) => "native:" + JSON.stringify([surface, chatKey]);
 const nativeEvidenceKey = (id: string) => "collaboration-conversation:" + id;
@@ -98,32 +98,32 @@ function nativeGrants(): NativeGrant[] {
   } catch { return []; }
 }
 
-function grantFor(surface: string, chatKey: string, grants = nativeGrants()): NativeGrant | undefined {
-  const matches = grants.filter(g => g.surfaceIdentity === surface && g.chatKey === chatKey);
+function grantFor(id: string, grants = nativeGrants()): NativeGrant | undefined {
+  const matches = grants.filter(g => nativeId(g.surfaceIdentity, g.chatKey) === id);
   return matches.length === 1 ? matches[0] : undefined;
 }
 
 /** Called only at the authenticated interactive ingress boundary, never from a tool argument. */
 export function observeNativeCollaboration(db: BridgeDb, turn: InteractiveTurnInput, workspace: string): void {
   if (!process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE) return;
-  const grant = grantFor(turn.surfaceIdentity, turn.chatKey);
+  const id = nativeId(turn.surfaceIdentity, turn.chatKey);
+  const grant = grantFor(id);
   if (!grant || grant.workspace !== workspace || grant.actorId !== turn.actorId) return;
   const chatId = String(turn.delivery.chatId);
   const threadId = turn.threadId;
   const slackDirect = turn.surfaceIdentity.startsWith("slack:") && turn.delivery.chatType === "private";
   if (turn.chatKey !== (threadId && !slackDirect ? chatId + ":" + threadId : chatId)) return;
-  const evidence: NativeEvidence = { ...grant, chatId, chatType: turn.delivery.chatType, ...(threadId ? { threadId } : {}) };
-  db.setSetting(nativeEvidenceKey(nativeId(turn.surfaceIdentity, turn.chatKey)), JSON.stringify(evidence));
+  const evidence: NativeEvidence = { workspace, actorId: grant.actorId, chatId, chatType: turn.delivery.chatType, ...(threadId ? { threadId } : {}) };
+  db.setSetting(nativeEvidenceKey(id), JSON.stringify(evidence));
 }
 
 function nativeConversation(db: BridgeDb, id: string, grants?: NativeGrant[]): CollaborationConversation | null {
   if (!id.startsWith("native:")) return null;
   try {
     const evidence = JSON.parse(db.getSetting(nativeEvidenceKey(id)) ?? "null") as NativeEvidence | null;
-    if (!evidence || id !== nativeId(evidence.surfaceIdentity, evidence.chatKey)) return null;
-    const grant = grantFor(evidence.surfaceIdentity, evidence.chatKey, grants);
-    if (!grant || grant.workspace !== evidence.workspace || grant.actorId !== evidence.actorId) return null;
-    return { sessionId: id, conversationId: evidence.chatKey, cwd: evidence.workspace, createdAt: "", native: evidence };
+    const grant = grantFor(id, grants);
+    if (!evidence || !grant || grant.workspace !== evidence.workspace || grant.actorId !== evidence.actorId) return null;
+    return { sessionId: id, conversationId: grant.chatKey, cwd: grant.workspace, createdAt: "", native: { ...evidence, ...grant } };
   } catch { return null; }
 }
 

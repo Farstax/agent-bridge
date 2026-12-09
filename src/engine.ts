@@ -13,7 +13,7 @@
 import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.js";
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition } from "./runOutcome.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
-import { observeNativeCollaboration, bindNativeCollaborationRun, nativeCollaborationRunSession, authorisedNativeCollaboration, cancelCollaborationResumptions, admitCollaborationResumptions, collaborationTaskExecution, deliverNativeCollaborationMessages } from "./workstreamCollaboration.js";
+import { observeNativeCollaboration, bindNativeCollaborationRun, nativeCollaborationRunSession, authorisedNativeCollaboration, admitCollaborationResumptions, collaborationTaskExecution, deliverNativeCollaborationMessages } from "./workstreamCollaboration.js";
 import { persistAugmentFallback } from "./augmentFallback.js";
 import { randomUUID } from "node:crypto";
 import { dirname, join, sep } from "node:path";
@@ -518,7 +518,6 @@ export class BridgeEngine {
     const rawText = turn.text.trim().toLowerCase();
     if (rawText === "/stop" || rawText === "/cancel") {
       cancelPendingRunContinuationsForChat(this.db, this.surfaceIdentity, turn.chatKey, "originating Run cancelled by user");
-      cancelCollaborationResumptions(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: turn.chatKey });
       const stopping = this._cancelLane(turn.chatKey, "stop");
       void stopping.promise.catch((error) => console.error(`[${this.kind}] stop cleanup failed`, error));
       const say = (text: string) => this.sendText(turn.delivery.chatId, { text, message_thread_id: turn.threadId });
@@ -596,7 +595,6 @@ export class BridgeEngine {
           try { resetHandle = await abortExecutionAndWait(executionLane); }
           finally { clearTimeout(unconfirmed); }
           this._discardPendingMessages(chatKey);
-          cancelCollaborationResumptions(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey });
         }
         const commandResponse = handleCommand(this.kind, commandText, { db: this.db, chatId: chatKey, config: this._effectiveConfig(), surfaceIdentity: this.surfaceIdentity, defaultBusyMessageMode: this.opts.busyMessageMode ?? "augment" });
         if (commandResponse) {
