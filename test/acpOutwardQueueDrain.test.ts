@@ -221,7 +221,15 @@ describe("outward ACP durable queue ownership", () => {
         delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual(["review"]);
-      await Promise.all([engine.recoverPendingQueues(), createEngine().recoverPendingQueues()]);
+      const owners = [engine, createEngine()].map(owner => new RunContinuationRunner(f.db, surfaceIdentity,
+        async () => { throw new Error("passive report started a provider wake"); }, 10, {
+          recoverPendingQueue: chatKey => owner.recoverPendingQueue(chatKey),
+          recoverPendingQueues: () => owner.recoverPendingQueues(),
+        }));
+      try {
+        owners.forEach(owner => owner.start());
+        await vi.waitFor(() => expect(deliveries.filter(text => text.includes("[Workstream report]"))).toHaveLength(1), { timeout: 1000 });
+      } finally { await Promise.all(owners.map(owner => owner.stopAndWait())); }
       expect(deliveries.filter(text => text.includes("[Workstream report]"))).toHaveLength(1);
       expect(invocations).toHaveLength(1);
       expect(f.db.pendingMsgCount(surfaceIdentity, chatKey)).toBe(0);
