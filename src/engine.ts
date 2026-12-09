@@ -2477,7 +2477,8 @@ export class BridgeEngine {
       if (modelFallback) {
         result.text = `⚠️ Fell back to ${modelFallback.model} (${modelFallback.from || "default"} at capacity)\n\n${result.text}`;
       }
-      let stagedResult: StagedCliResult = { ...this._stageResultState(result), nativeSessionMode };
+      let stagedResult: StagedCliResult = { ...this._stageResultState(result), nativeSessionMode,
+        effectiveConfig: { model: result.effectiveConfig?.model ?? model ?? undefined, effort: result.effectiveConfig?.effort ?? effort ?? undefined } };
       if (stagedResult.stopReason === "cancelled") {
         // The provider ended the turn itself (ACP session/cancel resolving
         // gracefully, not a process kill) — this must never look like a

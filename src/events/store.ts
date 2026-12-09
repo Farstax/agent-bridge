@@ -31,7 +31,7 @@ interface AcceptedRunSettlement {
   claimToken?: string;
   terminal:
     /** `store` holds the staged completion or cancellation event. */
-    | { status: "done"; store: EventStore }
+    | { status: "done"; store: EventStore; effectiveConfig?: { model?: string; effort?: string } }
     | { status: "cancelled"; reason: string; store?: EventStore }
     | { status: "failed"; reason: string; capacity?: CapacityFailureDisposition; store?: EventStore };
   /** Stop evidence, re-read inside the settlement transaction; it outranks every outcome. */
@@ -226,7 +226,7 @@ export class EventStore {
       }
       if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
       const status: SettledStatus = db.getRun(runId).status;
-      if (status === "done") captureCollaborationOriginSession(db, runId);
+      if (status === "done") captureCollaborationOriginSession(db, runId, terminal.status === "done" ? terminal.effectiveConfig : undefined);
       for (const key of input.correlationKeys) {
         // Settle first: an absent projection must never skip the durable origin.
         const disposition = settleQueueCorrelation(db, key, {

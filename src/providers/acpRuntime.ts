@@ -779,8 +779,13 @@ export async function runResolvedAcpProviderTurn(
     }
   }
   observeSettledTurn?.(result);
+  const effectiveValue = (category: string) => {
+    const value = result.configOptions.find(option => option.category === category)?.currentValue;
+    return typeof value === "string" && value ? value : undefined;
+  };
   return {
     ...parsed,
+    effectiveConfig: { model: effectiveValue("model"), effort: effectiveValue("thought_level") },
     text: redactProviderApiKeySecrets(parsed.text, redactionEnv),
   };
 }

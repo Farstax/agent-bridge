@@ -57,6 +57,7 @@ interface TaskPayload {
   resumeOn?: "question" | "report" | "both";
   originTaskId?: number;
   originScope?: string;
+  originConfig?: { model?: string; effort?: string };
   resumeCancelled?: true;
   /** Provider selected at admission for model/effort-only overrides; actual asking provider on a question. */
   effectiveProvider?: BotKind;
@@ -121,7 +122,7 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload
   if (prior) {
     const accepted = JSON.parse(prior.payload_json) as TaskPayload;
     if (prior.source !== "workstream-collaboration" || prior.event_kind !== kind || prior.authority_scope !== payload.workspace ||
-        JSON.stringify({ ...accepted, originRunId: payload.originRunId, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, resumeCancelled: undefined }) !== JSON.stringify({ ...payload, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, resumeCancelled: undefined }) ||
+        JSON.stringify({ ...accepted, originRunId: payload.originRunId, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, resumeCancelled: undefined }) !== JSON.stringify({ ...payload, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, resumeCancelled: undefined }) ||
         (question && (question.status !== "completed" || question.result_reference !== String(prior.id)))) {
       throw new Error("collaboration operation ID already names different work");
     }
@@ -241,7 +242,7 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExec
     const origin = db.getRun(root.payload.originRunId);
     if (!origin || !root.payload.originScope) throw new Error("originating task context unavailable");
     const parentSelection = root.payload.originTaskId ? collaborationTaskExecution(db, WORKSTREAM_COLLABORATION_PREFIX + root.payload.originTaskId) : undefined;
-    return { ...parentSelection, sessionChatKey: root.payload.originScope, resumeProvider: origin.bot as BotKind };
+    return { ...parentSelection, ...root.payload.originConfig, provider: origin.bot as BotKind, sessionChatKey: root.payload.originScope, resumeProvider: origin.bot as BotKind };
   }
   const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, payload.workspace) : { receipt, payload };
   const question = receipt.event_kind === "reply" ? db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId) : null;
@@ -341,17 +342,19 @@ function resumptionAuthority(db: BridgeDb, payload: TaskPayload): boolean {
 
 /** Capture the actual origin session before another ordinary Run can change
  * its binding. No new session or retained execution slot is created. */
-export function captureCollaborationOriginSession(db: BridgeDb, runId: string): void {
+export function captureCollaborationOriginSession(db: BridgeDb, runId: string, effectiveConfig?: TaskPayload["originConfig"]): void {
   const run = db.getRun(runId);
   if (run?.status !== "done" || !run.session_id) return;
-  const tasks = db.raw.prepare(`SELECT payload_json FROM event_receipts WHERE source = 'workstream-collaboration'
+  const tasks = db.raw.prepare(`SELECT id, payload_json FROM event_receipts WHERE source = 'workstream-collaboration'
     AND event_kind = 'task' AND json_extract(payload_json, '$.originRunId') = ?
-    AND json_extract(payload_json, '$.resumeOn') IS NOT NULL`).all(runId) as Array<{payload_json: string}>;
+    AND json_extract(payload_json, '$.resumeOn') IS NOT NULL`).all(runId) as Array<{id: number; payload_json: string}>;
   for (const row of tasks) {
     const root = JSON.parse(row.payload_json) as TaskPayload;
-    if (root.resumeCancelled || !root.originScope || root.originTaskId) continue;
+    if (root.resumeCancelled || !root.originScope) continue;
     if (run.surface_identity !== root.source.surfaceIdentity || run.chat_id !== root.source.chatKey) continue;
     persistProviderSession(db, { surfaceIdentity: root.source.surfaceIdentity, chatKey: root.originScope }, run.bot, run.session_id, runId);
+    if (effectiveConfig) db.raw.prepare("UPDATE event_receipts SET payload_json = ? WHERE id = ?")
+      .run(JSON.stringify({ ...root, originConfig: effectiveConfig }), row.id);
   }
 }
 

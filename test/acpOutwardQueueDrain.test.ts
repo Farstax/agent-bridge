@@ -168,15 +168,17 @@ describe("outward ACP durable queue ownership", () => {
     try {
       worker.selectProvider(source, "claude");
       f.db.setSetting("claude", "opus");
+      f.db.setSetting("effort:claude", "low");
       await worker.execute(base(source, "orchestrate"));
       expect(f.db.executionCapacityCount()).toBe(0);
       expect(invocations[0]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus" });
       f.db.setSetting("claude", "sonnet");
+      f.db.setSetting("effort:claude", "high");
       await core.recoverPendingQueue(f.session.conversationId);
       await worker.drainAllQueued();
       await worker.drainAllQueued();
       expect(invocations).toHaveLength(3);
-      expect(invocations[2]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus", sessionId: "orchestrator-native" });
+      expect(invocations[2]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus", effort: "low", sessionId: "orchestrator-native" });
       expect(invocations[2].prompt).toContain("verified report");
       const resumed = f.db.raw.prepare("SELECT status FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all();
       expect(resumed).toEqual([{ status: "completed" }]);
