@@ -205,6 +205,7 @@ describe("outward ACP durable queue ownership", () => {
       },
     });
     try {
+      worker.selectProvider(f.session, "claude");
       f.db.setSetting("claude", "sonnet");
       persistProviderSession(f.db, destination, "claude", "ordinary-native-session");
       f.db.addConvTurn(destination.chatKey, "user", "ORDINARY_PRIVATE_HISTORY_MARKER", "claude", { surfaceIdentity: destination.surfaceIdentity });
@@ -222,8 +223,7 @@ describe("outward ACP durable queue ownership", () => {
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-native-session");
       expect(invocations[0].sessionId).toBeNull();
       expect(invocations[0].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
-      expect(getStoredCliPreference(f.db, destination)).toBeFalsy();
-      worker.selectProvider(f.session, "claude");
+      expect(getStoredCliPreference(f.db, destination)).toBe("claude");
       await worker.execute(base(f.session, "Ordinary intervening objective"));
       expect(invocations[1].sessionId).toBe("ordinary-native-session");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
