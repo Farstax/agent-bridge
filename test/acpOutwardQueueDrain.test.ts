@@ -130,30 +130,58 @@ describe("outward ACP durable queue ownership", () => {
     } finally { release(); await active.catch(() => undefined); await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it("queues an opted-in report exactly once in the originating provider context", async () => {
+  it("executes an opted-in report once in the originating provider context", async () => {
     const f = fixture();
-    const { delegateWorkstream, captureCollaborationOriginSession } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
     const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
-    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
-    new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    const invocations: Array<{ chatKey: string; provider: string; model: string | null; sessionId: string | null; prompt: string }> = [];
+    let worker!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
+      (key, disposition) => worker.projectQueueDisposition(key, disposition));
+    worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex", "claude"], lookupSession: id => sessions.get(id),
+      maxConcurrentExecutions: 1, executionCapacityDb: f.db,
+      createEngine: (session, provider) => {
+        let turn: import("../src/engine.js").SurfaceNeutralTurnInput;
+        const engine = new BridgeEngine({
+          kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
+          botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
+          executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+        }, f.db, NO_DELIVERY, {
+          runProviderInvocation: async (kind, _invocation, _cwd, _options, request) => {
+            invocations.push({ chatKey: turn.chatKey, provider: kind, ...request });
+            if (turn.prompt === "orchestrate") {
+              delegateWorkstream(f.db, { runId: turn.runId, provider: kind, lane: turn.laneHandle, sessionId: session.sessionId },
+                { operationId: "review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report" });
+            }
+            return { text: turn.prompt === "review" ? "verified report" : "objective result",
+              sessionId: session.sessionId + "-native", stopReason: "end_turn" };
+          },
+        });
+        return { executeSurfaceNeutralTurn: async input => { turn = input; return engine.executeSurfaceNeutralTurn(input); },
+          recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
+      },
+    });
     try {
-      const task = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId },
-        { operationId: "review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report" });
-      persistProviderSession(f.db, origin, "codex", "origin-session", "orchestrator-run");
-      f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
-      captureCollaborationOriginSession(f.db, "orchestrator-run");
-      await f.db.settleLaneRun(lane, "orchestrator-run");
-      f.db.unlock(lane);
-      await f.executor.drainAllQueued();
-      expect(f.db.getEventReceipt(task.id)?.status).toBe("completed");
-      const resumed = f.db.raw.prepare("SELECT * FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all();
-      expect(resumed).toHaveLength(1);
-      await f.executor.drainAllQueued();
-      await f.executor.drainAllQueued();
-      expect(f.db.raw.prepare("SELECT * FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all()).toHaveLength(1);
-    } finally { f.db.unlock(lane); await f.executor.shutdown(); f.cleanup(); }
+      worker.selectProvider(source, "claude");
+      f.db.setSetting("claude", "opus");
+      await worker.execute(base(source, "orchestrate"));
+      expect(f.db.executionCapacityCount()).toBe(0);
+      expect(invocations[0]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus" });
+      f.db.setSetting("claude", "sonnet");
+      await core.recoverPendingQueue(f.session.conversationId);
+      await worker.drainAllQueued();
+      await worker.drainAllQueued();
+      expect(invocations).toHaveLength(3);
+      expect(invocations[2]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus", sessionId: "orchestrator-native" });
+      expect(invocations[2].prompt).toContain("verified report");
+      const resumed = f.db.raw.prepare("SELECT status FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all();
+      expect(resumed).toEqual([{ status: "completed" }]);
+      expect(f.db.executionCapacityCount()).toBe(0);
+      expect(f.db.getSetting("claude")).toBe("sonnet");
+    } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
   it("does not change the destination's permanent provider preference when delegated work falls back", async () => {
