@@ -426,6 +426,8 @@ describe("outward ACP Workstreams (#1101)", () => {
       if (i === 55) f.db.setSetting(OUTWARD_USER_TURN_OPERATION_PREFIX + id, "op-known-55");
       f.db.addConvTurn("acp:history-1", "assistant", `answer ${i}`, undefined, { surfaceIdentity: OUTWARD_ACP_SURFACE });
     }
+    const notice = { id: "display:notice", role: "assistant" as const, text: "Retained notice", createdAt: new Date().toISOString(), state: "complete" as const };
+    f.sessions.queuedDisplay = () => [notice];
     const app = agent(f, { workstreams: executor(f.db, []) });
     const init = await connectWithAcpInitialization(acp.client({ name: "desk" }), app, (peer) =>
       peer.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
@@ -433,14 +435,16 @@ describe("outward ACP Workstreams (#1101)", () => {
     const first = await call<{ messages: Array<{ id: string; text: string }>; nextCursor: number | null; turnCount: number }>(
       app, WORKSTREAM_METHODS.historyPage, { sessionId: "history-1", cwd: f.root },
     );
-    expect(first.messages).toHaveLength(100);
+    expect(first.messages).toHaveLength(101);
+    expect(first.messages.at(-1)).toEqual({ ...notice, displayOnly: true });
     expect(first.messages[0]).toMatchObject({ id: "history-1:user:55", text: "question 55", operationId: "op-known-55" });
     expect(first.messages[1]).not.toHaveProperty("operationId");
-    expect(first.messages.at(-1)).toMatchObject({ id: "history-1:assistant:104", text: "answer 104" });
+    expect(first.messages.at(-2)).toMatchObject({ id: "history-1:assistant:104", text: "answer 104" });
     expect(first.turnCount).toBe(105);
     const second = await call<typeof first>(app, WORKSTREAM_METHODS.historyPage,
       { sessionId: "history-1", cwd: f.root, beforeId: first.nextCursor });
     expect(second.messages[0]?.id).toBe("history-1:user:5");
+    expect(second.messages.some(message => message.id === notice.id)).toBe(false);
     await expect(call(app, WORKSTREAM_METHODS.historyPage,
       { sessionId: "history-1", cwd: "/not-this-workspace" })).rejects.toMatchObject({ code: -32602 });
     await expect(call(app, WORKSTREAM_METHODS.historyPage,
