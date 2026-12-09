@@ -19,7 +19,7 @@ import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type Ca
 import { prependAugmentContinuation, prependProviderFallbackContinuation } from "../promptWrapping.js";
 import { refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type DiscardedPendingMessage } from "../db.js";
-import { authorisedOutwardCollaboration } from "../workstreamCollaboration.js";
+import { authorisedOutwardCollaboration, collaborationTaskExecution, type TaskExecutionSelection } from "../workstreamCollaboration.js";
 import type { ExecutionLaneHandle } from "../db.js";
 import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessage, type SurfaceNeutralTurnInput } from "../engine.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
@@ -983,12 +983,19 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let capacityReceiptKey: string | undefined;
     let routineKey: string | undefined;
     let provider: BotKind;
+    let collaborationKey: string | undefined;
+    let taskExecution: TaskExecutionSelection | undefined;
     try {
       capacityReceiptKey = input.capacityResume ? listRunContinuations(db, OUTWARD_ACP_SURFACE)
         .find((wait) => wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
           wait.chatKey === input.session.conversationId && wait.outward?.sessionId === input.session.sessionId)?.outward?.receiptKey : undefined;
       routineKey = [queued?.key, capacityReceiptKey].find((key) => key?.startsWith(SCHEDULED_OCCURRENCE_PREFIX));
+      collaborationKey = [idempotencyKey, capacityReceiptKey].find((key): key is string => Boolean(key?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)));
       provider = input.ordinaryResume?.provider ?? this.selectedProvider(input.session);
+      if (collaborationKey) {
+        taskExecution = collaborationTaskExecution(db, collaborationKey);
+        if (taskExecution?.provider) provider = taskExecution.provider;
+      }
     } catch (error) {
       executionCapacity.release();
       if (!queued && db.ownsLock(lane)) db.unlock(lane);
@@ -1022,7 +1029,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       stopPoll = null;
       try { clearSetting(db, remoteStopKey(runId)); } catch { /* expiry sweep removes it */ }
     };
-    const collaborationKey = [idempotencyKey, capacityReceiptKey].find(key => key?.startsWith(WORKSTREAM_COLLABORATION_PREFIX));
     const correlationKeys = [...new Set([idempotencyKey, capacityReceiptKey,
       input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}` : undefined].filter((key): key is string => Boolean(key)))];
     const stopped = () => active?.augmentCancelled ? "user" : active?.cancelRequested ? active.cancelReason ?? "shutdown"
@@ -1116,7 +1122,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         // Run persistence belongs to the existing shared EventStore. Keep
         // ACP receipt/claim correlation in this same fenced transaction.
-        if (collaborationKey && !authorisedOutwardCollaboration(db, collaborationKey, input.session, queued ? input.prompt : undefined)) {
+        if (collaborationKey && (!this.options.providerChain.includes(provider) || !authorisedOutwardCollaboration(db, collaborationKey, input.session, queued ? input.prompt : undefined))) {
           if (queued) {
             refuseQueuedMessage(db, lane, { id: queued.id, chatKey: lane.chatKey, scheduledOccurrenceKey: queued.key },
               { status: "failed", reason: "collaboration_authority_lost" });
@@ -1311,6 +1317,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         onProviderExecutionSettled: executionCapacity.release,
         ...(ordinaryWorkstreamId ? { ordinaryWorkstreamId } : {}),
         contextWorkstreamId: input.session.sessionId,
+        ...(taskExecution ? { taskSelection: { ...taskExecution, provider: taskExecution.provider ?? provider } } : {}),
         ...(input.ordinaryResume?.providerSessionId && continuationObjective === undefined ? { requireBoundProviderSession: true } : {}),
         // A disconnected client lost delivery, not the authority of its
         // already admitted Run. Only an explicit request cancellation or

@@ -237,6 +237,8 @@ export interface SurfaceNeutralTurnInput {
   ordinaryWorkstreamId?: string;
   /** Stable, workspace-owned Workstream ID for optional on-demand context sources. */
   contextWorkstreamId?: string;
+  /** Required selection for this provider attempt; never a persisted preference. */
+  taskSelection?: { provider: RouteableBotKind; model?: string; effort?: string };
   /** A claimed ordinary wake must not silently abandon its bound native session. */
   requireBoundProviderSession?: boolean;
   /** Retry/handoff must create its own native session, not reuse an abandoned one. */
@@ -2213,6 +2215,7 @@ export class BridgeEngine {
           onOutputArtifacts: input.onOutputArtifacts,
           ordinaryWorkstreamId: input.ordinaryWorkstreamId,
           contextWorkstreamId: input.contextWorkstreamId,
+          taskSelection: input.taskSelection,
           executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true,
           suppressTransientRetry: input.suppressTransientRetry, reconciliation: input.reconciliation },
@@ -2239,6 +2242,8 @@ export class BridgeEngine {
       prompt: string;
       sessionId: string | null;
       model: string | null;
+      modelRequired?: boolean;
+      effortRequired?: boolean;
       executionMode: "safe" | "trusted";
       soulContext: string | null;
       includeResponseContract?: boolean;
@@ -2257,6 +2262,8 @@ export class BridgeEngine {
         sessionId: acpRequest.sessionId,
         command: invocation.command,
         model: acpRequest.model,
+        modelRequired: acpRequest.modelRequired,
+        effortRequired: acpRequest.effortRequired,
         executionMode: acpRequest.executionMode,
         outputFormat: "json",
         soulContext: acpRequest.soulContext,
@@ -2320,7 +2327,10 @@ export class BridgeEngine {
     const configuredModel = isRouteableKind(this.kind)
       ? (this.db.getSetting(this.kind) || this.opts.botConfig.modelPreference[0] || null)
       : (this.opts.botConfig.modelPreference[0] || null);
-    const model = modelFallback?.model ?? configuredModel;
+    const selection: SurfaceNeutralTurnInput["taskSelection"] = body.taskSelection;
+    const taskSelection = selection?.provider === executionKind ? selection : undefined;
+    const model = modelFallback?.model ?? taskSelection?.model ?? configuredModel;
+    const effort = taskSelection?.effort ?? resolveEffort(executionKind, this.db);
 
     const logFile: string | null = null;
     const executionMode = (body as { executionMode?: "safe" | "trusted" }).executionMode ?? this.opts.executionMode;
@@ -2341,7 +2351,7 @@ export class BridgeEngine {
       bot: executionKind,
       command: this.opts.botConfig.command,
       model,
-      effort: resolveEffort(executionKind, this.db),
+      effort,
       prompt: "",
       sessionId,
       executionMode,
@@ -2358,7 +2368,7 @@ export class BridgeEngine {
       bot: executionKind,
       command: this.opts.botConfig.command,
       model,
-      effort: resolveEffort(executionKind, this.db),
+      effort,
       prompt: promptForCli.prompt,
       sessionId,
       executionMode,
@@ -2433,7 +2443,9 @@ export class BridgeEngine {
             includeResponseContract: promptForCli.includeResponseContract,
             attachments,
             outputDir: outDir,
-            effort: resolveEffort(executionKind, this.db),
+            effort,
+            modelRequired: Boolean(taskSelection?.model),
+            effortRequired: Boolean(taskSelection?.effort),
             preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
           },
           { conversationId: chatKey, runId: runId ?? randomUUID() },
@@ -2529,7 +2541,7 @@ export class BridgeEngine {
           bot: executionKind,
           command: this.opts.botConfig.command,
           model,
-          effort: resolveEffort(executionKind, this.db),
+          effort,
           prompt: followup.prompt,
           sessionId: stagedResult.sessionId,
           executionMode,
@@ -2575,8 +2587,10 @@ export class BridgeEngine {
                 soulContext: followup.soulContext,
                 includeResponseContract: followup.includeResponseContract,
                 attachments: [], outputDir: outDir,
-                effort: resolveEffort(executionKind, this.db),
-                preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
+                effort,
+                modelRequired: Boolean(taskSelection?.model),
+            effortRequired: Boolean(taskSelection?.effort),
+            preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
               },
               { conversationId: chatKey, runId: runId! },
             ),
@@ -2735,7 +2749,7 @@ export class BridgeEngine {
       }
       // One bounded same-provider alternate-model attempt; the alternate attempt
       // never falls back again.
-      if (mayRetry && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && !modelFallback && recovery.capacityExhausted && this.opts.botConfig.modelPreference.length > 1) {
+      if (mayRetry && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && !modelFallback && !taskSelection?.model && recovery.capacityExhausted && this.opts.botConfig.modelPreference.length > 1) {
         const fallbackModel = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
         if (fallbackModel) {
           this._discardAbandonedAttemptOutcome(laneHandle, runId);

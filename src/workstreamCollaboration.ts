@@ -5,6 +5,8 @@ import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./rep
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
+import { interactiveChainKinds } from "./providers/selection.js";
+import type { BotKind } from "./types.js";
 
 export interface CollaborationRunAuthority {
   runId: string;
@@ -19,6 +21,21 @@ interface Endpoint {
   sessionId: string;
 }
 
+export interface TaskExecutionSelection {
+  provider?: BotKind;
+  model?: string;
+  effort?: string;
+}
+
+function checkedExecution(value: TaskExecutionSelection): TaskExecutionSelection {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !["provider", "model", "effort"].includes(key))) throw new Error("invalid task execution selection");
+  if (value.provider !== undefined && (value.provider === ("custom-acp" as string) || !interactiveChainKinds().includes(value.provider))) throw new Error("unsupported task provider");
+  for (const entry of [value.model, value.effort]) {
+    if (entry !== undefined && (typeof entry !== "string" || !entry.trim() || entry !== entry.trim() || entry.length > 256)) throw new Error("invalid task model or effort");
+  }
+  return { ...(value.provider ? { provider: value.provider } : {}), ...(value.model ? { model: value.model } : {}), ...(value.effort ? { effort: value.effort } : {}) };
+}
+
 interface TaskPayload {
   version: 1;
   originRunId: string;
@@ -29,6 +46,7 @@ interface TaskPayload {
   prompt: string;
   taskId?: number;
   questionId?: number;
+  execution?: TaskExecutionSelection;
 }
 
 type OperationKind = "task" | "question" | "reply";
@@ -136,12 +154,14 @@ function sameEndpoint(a: Endpoint, b: Endpoint): boolean {
 
 /** Accept once in the same transaction as the durable queue row. */
 export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, input: {
-  operationId: string; targetSessionId: string; prompt: string;
+  operationId: string; targetSessionId: string; prompt: string; execution?: TaskExecutionSelection;
 }): EventReceipt {
   return db.runInTransaction(() => {
     const source = activeSource(db, authority);
     const target = authorisedTarget(db, source, input.targetSessionId);
-    return acceptOperation(db, "task", operationPayload(authority, source, target, input.operationId, input.prompt));
+    const execution = input.execution ? checkedExecution(input.execution) : undefined;
+    return acceptOperation(db, "task", { ...operationPayload(authority, source, target, input.operationId, input.prompt),
+      ...(execution && Object.keys(execution).length ? { execution } : {}) });
   });
 }
 
@@ -184,6 +204,15 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
       ...operationPayload(authority, source, target, operationId, answer), prompt, taskId: task.receipt.id, questionId: question.id,
     }, question);
   });
+}
+
+/** Read selection from the original task receipt, including explicit replies. */
+export function collaborationTaskExecution(db: BridgeDb, key: string): TaskExecutionSelection | undefined {
+  const receipt = db.getWorkstreamCollaborationReceipt(key);
+  if (!receipt) throw new Error("collaboration receipt unavailable");
+  const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+  const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, payload.workspace).payload : payload;
+  return root.execution ? checkedExecution(root.execution) : undefined;
 }
 
 /** Archiving the source prevents new requests, not already accepted work. */
@@ -298,13 +327,13 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
     if (command === "inbox" && args.length === 1) {
       return JSON.stringify(db.runInTransaction(() => listCollaborationMessages(db, activeSource(db, authority))));
     }
-    const receipt = command === "delegate" && args.length === 4
-      ? delegateWorkstream(db, authority, { operationId, targetSessionId, prompt })
+    const receipt = command === "delegate" && (args.length === 4 || args.length === 5)
+      ? delegateWorkstream(db, authority, { operationId, targetSessionId, prompt, ...(args.length === 5 ? { execution: JSON.parse(args[4]) } : {}) })
       : command === "ask" && args.length === 3
         ? askWorkstream(db, authority, operationId, targetSessionId)
         : command === "reply" && args.length === 4
           ? replyWorkstream(db, authority, operationId, targetSessionId, prompt) : null;
-    if (!receipt) throw new Error("expected list, inbox, delegate OPERATION_ID SESSION_ID TASK_TEXT, ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
+    if (!receipt) throw new Error("expected list, inbox, delegate OPERATION_ID SESSION_ID TASK_TEXT [EXECUTION_JSON], ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
     return JSON.stringify({ operationId: receipt.event_id, receiptId: receipt.id, receiptStatus: receipt.status, runId: receipt.run_id });
   } finally { db.close(); }
 }

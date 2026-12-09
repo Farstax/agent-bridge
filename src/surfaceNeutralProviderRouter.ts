@@ -111,6 +111,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         let attemptStarted = false;
         const providerInput: SurfaceNeutralTurnInput = {
           ...input,
+          taskSelection: input.taskSelection?.provider === provider ? input.taskSelection : undefined,
           prompt: failures.length === 0 ? input.prompt : (attemptMode === "fallback" ? prependProviderFallbackContinuation : (prompt: string) => prompt)([
             "[Agent Bridge provider recovery]",
             "Original objective follows below. Inspect previous tool actions, repository state, artifacts and durable outcomes before any side effect. Inspect earlier tool effects and reconcile them against the original objective.",
