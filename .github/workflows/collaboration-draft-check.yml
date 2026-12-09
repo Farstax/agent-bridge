@@ -55,3 +55,11 @@ jobs:
           node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed as allowed} from "./src/interactiveEnv.ts"; assert.equal(allowed("telegram:interactive","99999"),false); assert.equal(allowed("discord:interactive","88888"),false);'
           sudo rm /etc/default/agent-bridge-native-actors
           node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed as allowed} from "./src/interactiveEnv.ts"; assert.equal(allowed("telegram:interactive","12345"),false); assert.equal(allowed("discord:interactive","23456"),false);'
+      - name: Existing formal models
+        run: |
+          curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar -o "$RUNNER_TEMP/tla2tools.jar"
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+          cd docs/formal
+          for model in EventReceipt OrdinaryContinuation CapacityWait QueueStop ResidentDiscovery; do
+            java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers 1 -config "$model.cfg" "$model.tla"
+          done

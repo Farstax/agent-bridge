@@ -270,7 +270,9 @@ read_convergence_env_key() {
 environment_files_are_supported() {
   local actual="$1" base="$2" provider_files
   provider_files="/var/lib/agent-bridge/provider-api-keys/codex.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/claude.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/antigravity.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/grok.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/cursor.env (ignore_errors=yes)"
-  [[ "$actual" == "$base" || "$actual" == "$base"$'\n'"$provider_files" ]]
+  local actor_files="$defaults_dir/agent-bridge-native-actors (ignore_errors=yes)"
+  [[ "$actual" == "$base" || "$actual" == "$base"$'\n'"$provider_files" ||
+     "$actual" == "$base"$'\n'"$actor_files" || "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files" ]]
 }
 
 # The notification and provider drop-ins are owned by the Platform appliance
@@ -319,9 +321,7 @@ converge_deployer_autonomy_config() {
   local expected_environment_files actual_environment_files explicit_environment
   expected_environment_files="$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$unit_env (ignore_errors=no)"
   actual_environment_files="$("$systemctl_cmd" show "$autonomy_unit" --property=EnvironmentFiles --value)"
-  environment_files_are_supported "$actual_environment_files" "$expected_environment_files" || \
-    environment_files_are_supported "$actual_environment_files" "$expected_environment_files"$'\n'"$defaults_dir/agent-bridge-native-actors (ignore_errors=yes)" || \
-    die "effective EnvironmentFiles mismatch for $autonomy_unit during autonomy config convergence"
+  environment_files_are_supported "$actual_environment_files" "$expected_environment_files" || die "effective EnvironmentFiles mismatch for $autonomy_unit during autonomy config convergence"
   explicit_environment="$("$systemctl_cmd" show "$autonomy_unit" --property=Environment --value)"
   [[ " $explicit_environment " != *" AGENT_BRIDGE_AUTONOMY_DB_PATH="* ]] || die "explicit systemd AGENT_BRIDGE_AUTONOMY_DB_PATH override is unsupported for $autonomy_unit"
   [[ " $explicit_environment " != *" DB_PATH="* ]] || die "explicit systemd DB_PATH override is unsupported for $autonomy_unit"
