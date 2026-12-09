@@ -120,7 +120,13 @@ describe("outward ACP durable queue ownership", () => {
       const afterReport = f.executor.status(source);
       expect(afterReport.lastRun).toEqual(beforeReport.lastRun);
       expect(afterReport.historyRevision).not.toBe(beforeReport.historyRevision);
-      expect(f.executor.status(source).historyRevision).toBe(afterReport.historyRevision);
+      const getRun = vi.spyOn(f.db, "getRun");
+      try {
+        expect(f.executor.status(source).historyRevision).toBe(afterReport.historyRevision);
+        expect(getRun).not.toHaveBeenCalled();
+      } finally { getRun.mockRestore(); }
+      f.db.pruneSettledEventReceipts("workstream-collaboration", new Date(Date.now() + 1000).toISOString());
+      expect(f.executor.status(source).historyRevision).not.toBe(afterReport.historyRevision);
     } finally { release(); await active.catch(() => undefined); await f.executor.shutdown(); f.cleanup(); }
   });
 
