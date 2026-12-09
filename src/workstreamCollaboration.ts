@@ -366,11 +366,12 @@ export function collaborationBindingIdentity(db: BridgeDb, identity: Conversatio
 
 /** Archiving the source prevents new requests, not already accepted work. */
 function authorisedCollaboration(
-  db: BridgeDb, key: string, session: CollaborationConversation, prompt?: string,
+  db: BridgeDb, key: string, session: CollaborationConversation, prompt?: string, completedRunId?: string,
 ): boolean {
   try {
     const receipt = db.getWorkstreamCollaborationReceipt(key);
-    if (!receipt || !["dispatching", "run_created"].includes(receipt.status)) return false;
+    if (!receipt || (!["dispatching", "run_created"].includes(receipt.status) &&
+        !(completedRunId && receipt.status === "completed" && receipt.result_reference === completedRunId))) return false;
     const payload = JSON.parse(receipt.payload_json) as TaskPayload;
     const source = conversation(db, payload.source.sessionId);
     const target = conversation(db, payload.destination.sessionId);
@@ -399,8 +400,8 @@ function authorisedCollaboration(
   } catch { return false; }
 }
 
-export function authorisedOutwardCollaboration(db: BridgeDb, key: string, session: OutwardAcpSessionRecord, prompt?: string): boolean {
-  return authorisedCollaboration(db, key, session, prompt);
+export function authorisedOutwardCollaboration(db: BridgeDb, key: string, session: OutwardAcpSessionRecord, prompt?: string, completedRunId?: string): boolean {
+  return authorisedCollaboration(db, key, session, prompt, completedRunId);
 }
 
 export function authorisedNativeCollaboration(db: BridgeDb, key: string, surface: string, row: {
