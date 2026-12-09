@@ -39,7 +39,9 @@ export function updateOutwardWorkstream(
       const recreated = ensureConversationDirectory(session.cwd, identity);
       if (recreated !== session.executionCwd) throw new Error("conversation directory ownership changed");
     }
-    return sessions.update(session.sessionId, { title, archived });
+    const updated = sessions.update(session.sessionId, { title, archived });
+    if (updated && archived === true) control.retireTaskContext?.(session);
+    return updated;
   };
   const updated = archived !== undefined && control.withIdleLane
     ? control.withIdleLane(session, modify) : modify();
