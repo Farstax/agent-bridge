@@ -688,20 +688,24 @@ describe("outward ACP durable queue ownership", () => {
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const target = sessions.create({ sessionId: "specialist", conversationId: "acp:specialist", cwd: f.root });
     const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
-    const calls: Array<{ provider: string; selection: import("../src/engine.js").SurfaceNeutralTurnInput["taskSelection"]; sessionId: string | null | undefined }> = [];
+    const calls: Array<{ provider: string; model: string | null; effort: string | null; sessionId: string | null | undefined }> = [];
     let worker!: BridgeOutwardAcpPromptExecutor;
     const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
       (key, disposition) => worker.projectQueueDisposition(key, disposition));
     worker = new BridgeOutwardAcpPromptExecutor({
       db: f.db, providerChain: ["codex", "claude"], lookupSession: id => sessions.get(id),
       enableDeferredCapacity: true, isProviderAvailable: () => true,
-      createEngine: (session, provider) => ({
-        executeSurfaceNeutralTurn: async input => {
+      createEngine: (session, provider) => {
+        let input: import("../src/engine.js").SurfaceNeutralTurnInput;
+        const engine = new BridgeEngine({
+          kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
+          botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
+          executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+        }, f.db, NO_DELIVERY, {
+          runProviderInvocation: async (_kind, _invocation, _cwd, _options, request) => {
           const initial = input.prompt === "delegate review";
           const resumed = input.prompt.includes("[Correlated Workstream report;");
-          if (session.sessionId === f.session.sessionId) calls.push({ provider, selection: input.taskSelection, sessionId: input.sessionId });
-          input.collect(eventType.runStarted({ runId: input.runId, bot: provider, chatId: String(input.chatId),
-            chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+          if (session.sessionId === f.session.sessionId) calls.push({ provider, model: request.model, effort: request.effort, sessionId: request.sessionId });
           if (initial) delegateWorkstream(f.db, { runId: input.runId, provider, lane: input.laneHandle, sessionId: session.sessionId },
             { operationId: "delegate", targetSessionId: target.sessionId, prompt: "review", resumeOn: "report" });
           if (resumed && provider === "codex") throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
@@ -712,13 +716,13 @@ describe("outward ACP durable queue ownership", () => {
               detail: resumed ? "check result" : "complete", lock: input.laneHandle });
           }
           const sessionId = session.sessionId + "-" + provider;
-          input.collect(eventType.runCompleted({ runId: input.runId, bot: provider, chatId: String(input.chatId), chatKey: input.chatKey,
-            text: "done", sessionId, requestedConfig: { model: initial ? "gpt-original" : "sonnet", effort: "low" },
-            effectiveConfig: { model: initial ? "gpt-original" : "opus", effort: initial ? "low" : "high" } }));
-          return { text: "done", sessionId, stopReason: "end_turn" as const };
-        },
-        recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey),
-      }),
+          return { text: "done", sessionId, stopReason: "end_turn" as const,
+            effectiveConfig: { model: initial ? "gpt-original" : "opus", effort: initial ? "low" : "high" } };
+          },
+        });
+        return { executeSurfaceNeutralTurn: async turn => { input = turn; return engine.executeSurfaceNeutralTurn(turn); },
+          recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
+      },
     });
     try {
       worker.selectProvider(f.session, "codex");
@@ -727,13 +731,76 @@ describe("outward ACP durable queue ownership", () => {
       expect(calls.map(call => call.provider)).toEqual(["codex", "codex", "claude"]);
       const wake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(item => item.state === "pending")!;
       expect(wake?.provider).toBe("claude");
+      f.db.setSetting("claude", "haiku");
+      f.db.setSetting("effort:claude", "low");
       const claimed = claimDueRunContinuation(f.db, wake.id, Date.parse(wake.dueAt) + 1)!;
       await resumeOutwardOrdinaryContinuation(f.db, id => sessions.get(id), worker, claimed);
       expect(calls[3]).toMatchObject({ provider: "claude", sessionId: "s1-claude",
-        selection: { provider: "claude", model: "opus", effort: "high" } });
+        model: "opus", effort: "high" });
       expect(getStoredCliPreference(f.db, origin)).toBe("codex");
       expect(f.db.pendingMsgCount(origin.surfaceIdentity, origin.chatKey)).toBe(0);
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
+  it("continues a native resumed Run with its own negotiated model, effort and isolated binding", async () => {
+    const f = fixture();
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { getActiveLaneHandle } = await import("../src/cli.js");
+    const { buildTelegramRunContinuationTurn } = await import("../src/runContinuation.js");
+    const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
+    const native = { surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345" };
+    const nativeSession = "native:" + JSON.stringify([native.surfaceIdentity, native.chatKey]);
+    const grantFile = join(f.root, "grants.json");
+    const calls: Array<{provider: string; model: string | null; effort: string | null; sessionId: string | null}> = [];
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const makeEngine = () => new BridgeEngine({
+      kind: "codex", surfaceIdentity: native.surfaceIdentity, botConfig: { command: "codex", modelPreference: ["gpt-5.4"] },
+      allowedUserIds: new Set([native.actorId]), executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+      hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
+    }, f.db, NO_DELIVERY, {
+      runProviderInvocation: async (provider, _invocation, _cwd, _options, request, identities) => {
+        calls.push({provider, model: request.model, effort: request.effort, sessionId: request.sessionId});
+        const lane = getActiveLaneHandle(JSON.stringify([native.surfaceIdentity, native.chatKey]))!;
+        if (calls.length === 1) {
+          delegateWorkstream(f.db, {runId: identities.runId, provider, lane, sessionId: nativeSession},
+            {operationId: "native-review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report"});
+        } else if (calls.length === 2) {
+          requestRunContinuation(f.db, {originRunId: identities.runId, ...native, provider, reason: "finish review", afterSeconds: 60});
+          recordRunOutcome(f.db, {runId: identities.runId, ...native, provider, status: "continue", detail: "finish review", lock: lane});
+        }
+        return {text: "done", sessionId: calls.length === 1 ? "ordinary-origin" : "resumed-binding", stopReason: "end_turn" as const,
+          effectiveConfig: {model: calls.length === 1 ? "gpt-5.4" : "gpt-5.4-mini", effort: calls.length === 1 ? "low" : "high"}};
+      },
+    });
+    const engine = makeEngine();
+    try {
+      writeFileSync(grantFile, JSON.stringify([{workspace: f.root, ...native}]));
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", native.actorId);
+      f.db.setSetting("codex", "gpt-5.4");
+      f.db.setSetting("effort:codex", "low");
+      const turn = (messageId: string, text: string) => ({...native, messageId, text,
+        delivery: {chatId: native.chatKey, chatType: "private" as const}, attachments: []});
+      await engine.handleInteractiveTurn(turn("authenticated", "/help"));
+      await engine.handleInteractiveTurn(turn("initial", "Delegate the review"));
+      await f.executor.drainAllQueued();
+      await engine.recoverPendingQueues();
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({provider: "codex", model: "gpt-5.4", effort: "low", sessionId: "ordinary-origin"});
+      const wake = listRunContinuations(f.db, native.surfaceIdentity).find(item => item.state === "pending")!;
+      expect(wake).toBeTruthy();
+      f.db.setSetting("codex", "unrelated-ordinary-model");
+      f.db.setSetting("effort:codex", "medium");
+      // A new engine instance has no invocation-local selection state.
+      const restarted = makeEngine();
+      await scanRunContinuations(f.db, native.surfaceIdentity,
+        c => restarted.handleInteractiveTurn(buildTelegramRunContinuationTurn(c, native.actorId)), Date.parse(wake.dueAt) + 1);
+      expect(calls[2]).toEqual({provider: "codex", model: "gpt-5.4-mini", effort: "high", sessionId: "resumed-binding"});
+      expect(f.db.getSetting("codex")).toBe("unrelated-ordinary-model");
+      expect(f.db.getSetting("effort:codex")).toBe("medium");
+      expect(lookupProviderSession(f.db, native, "codex")).toBe("ordinary-origin");
+      expect(f.db.pendingMsgCount(native.surfaceIdentity, native.chatKey)).toBe(0);
+    } finally { vi.unstubAllEnvs(); await f.executor.shutdown(); f.cleanup(); }
   });
 
   it.each([false, true])("executes the Chief of Staff objective across native and dynamically created ACP specialists (compact settled parent=%s)", async (compactParent) => {
