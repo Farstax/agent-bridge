@@ -638,7 +638,9 @@ def configure_host(
         shared["AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH"] = str(database_path(state_root, coordinator_service))
     # Split only native actor IDs from private runtime configuration. This is
     # the actual adapter allowlist, not a copy of credentials or Run grants.
-    actors = {key: env[key] for key in NATIVE_ACTOR_KEYS if env.get(key, "") != ""}
+    selected_adapters = {service[3].replace("-interactive", "") if service[3] != "interactive" else "telegram" for service in selected}
+    actors = {key: env[key] for key in NATIVE_ACTOR_KEYS
+              if key.split("_", 1)[0].lower() in selected_adapters and env.get(key, "") != ""}
     if not actors:
         fail("an allowed Telegram, Discord or Slack user ID must be configured")
     actors_path = DEFAULTS_DIR / "agent-bridge-native-actors"
