@@ -12,7 +12,7 @@ import type { BotKind } from "./types.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
 import { BridgeOutwardAcpPromptExecutor } from "./acpServer/execution.js";
 import { createOutwardWorkstream, updateOutwardWorkstream, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
-import { lookupProviderSession, persistProviderSession } from "./providers/sessionRuntime.js";
+import { lookupProviderSession, persistProviderSession, clearWorkstreamTaskSessions } from "./providers/sessionRuntime.js";
 import { deleteConversationDirectory } from "./conversationDirectory.js";
 
 export interface CollaborationRunAuthority {
@@ -219,6 +219,7 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload
   const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([payload.source.surfaceIdentity === OUTWARD_ACP_SURFACE ? payload.source.chatKey : payload.source.sessionId, payload.operationId]);
   const prior = db.getEventReceiptByIdempotencyKey(idempotencyKey);
   if (prior) {
+    if (prior.payload_json === "{}") throw new Error("collaboration operation ID is retired");
     const accepted = JSON.parse(prior.payload_json) as TaskPayload;
     if (prior.source !== "workstream-collaboration" || prior.event_kind !== kind || prior.authority_scope !== payload.workspace ||
         JSON.stringify({ ...accepted, originRunId: payload.originRunId, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, resumeCancelled: undefined }) !== JSON.stringify({ ...payload, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, resumeCancelled: undefined }) ||
@@ -258,7 +259,7 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload
 
 function taskReceipt(db: BridgeDb, taskId: number | undefined, workspace: string): { receipt: EventReceipt; payload: TaskPayload } {
   const receipt = taskId === undefined ? null : db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + taskId);
-  if (!receipt || receipt.event_kind !== "task" || receipt.authority_scope !== workspace ||
+  if (!receipt || receipt.payload_json === "{}" || receipt.event_kind !== "task" || receipt.authority_scope !== workspace ||
       !["run_created", "completed"].includes(receipt.status)) throw new Error("collaboration task unavailable");
   return { receipt, payload: JSON.parse(receipt.payload_json) as TaskPayload };
 }
@@ -311,7 +312,7 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
   return db.runInTransaction(() => {
     const source = activeSource(db, authority);
     const question = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + questionId);
-    if (!question || question.event_kind !== "question" || question.authority_scope !== source.cwd) throw new Error("question unavailable");
+    if (!question || question.payload_json === "{}" || question.event_kind !== "question" || question.authority_scope !== source.cwd) throw new Error("question unavailable");
     const asked = JSON.parse(question.payload_json) as TaskPayload;
     const task = taskReceipt(db, asked.taskId, source.cwd);
     const target = authorisedTarget(db, source, asked.source.sessionId);
@@ -352,7 +353,7 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExec
   const selection = checkedExecution(root.payload.execution ?? {});
   // Existing mode seeds retained history; fresh mode excludes it. Both use
   // the same isolated task binding so an ordinary turn cannot steal a reply.
-  return { ...selection, ...(resumeProvider ? { resumeProvider } : {}), ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), sessionChatKey: "workstream-task:" + JSON.stringify([root.payload.destination.chatKey, root.receipt.id]) };
+  return { ...selection, ...(resumeProvider ? { resumeProvider } : {}), ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), sessionChatKey: taskScope(root.payload.destination, root.receipt.id) };
 }
 
 /** Resolve an active task before its receipt moves to the successor Run. */
@@ -479,9 +480,66 @@ export function cancelCollaborationResumptions(db: BridgeDb, identity: Conversat
     .run(identity.surfaceIdentity, identity.chatKey);
 }
 
+function taskScope(destination: Endpoint, id: number): string {
+  return "workstream-task:" + JSON.stringify([destination.chatKey, id]);
+}
+
+// Retain settled family history for 30 days. Unresolved questions, pending
+// work and dependent nested resumptions retain their correlation indefinitely.
+// The small immutable receipt key survives compaction: an expired operation
+// cannot be re-admitted, and no task binding survives after its last reference.
+function retireSettledCollaboration(db: BridgeDb, nowMs: number): void {
+  const day = new Date(nowMs).toISOString().slice(0, 10);
+  const key = "workstream-collaboration-retention-day";
+  if (db.getSetting(key) === day) return;
+  const cutoff = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+  db.runInTransaction(() => {
+    if (db.getSetting(key) === day) return;
+    const rows = db.raw.prepare(`SELECT receipt.id, receipt.event_kind, receipt.status, receipt.payload_json,
+      (julianday(receipt.received_at) >= julianday(?) OR COALESCE(julianday(run.ended_at), 0) >= julianday(?)) AS recent
+      FROM event_receipts receipt LEFT JOIN bridge_runs run ON run.run_id = receipt.run_id
+      WHERE receipt.source = 'workstream-collaboration' AND receipt.event_kind IN ('task','reply','question','resume')
+        AND receipt.payload_json <> '{}'`).all(cutoff, cutoff) as Array<Pick<EventReceipt, "id" | "event_kind" | "status" | "payload_json"> & { recent: number }>;
+    const entries = rows.map(row => ({ ...row, payload: JSON.parse(row.payload_json) as TaskPayload }));
+    const byId = new Map(entries.map(row => [row.id, row]));
+    const protectedRoots = new Set(entries.flatMap(row => {
+      const parent = row.payload.originTaskId && byId.get(row.payload.originTaskId);
+      return parent ? [parent.event_kind === "task" ? parent.id : parent.payload.taskId!] : [];
+    }));
+    const groups = new Map<number, typeof entries>();
+    for (const row of entries) {
+      const rootId = row.event_kind === "task" ? row.id : row.payload.taskId;
+      if (rootId === undefined) continue;
+      const group = groups.get(rootId) ?? [];
+      group.push(row);
+      groups.set(rootId, group);
+    }
+    const retired = new Set<number>();
+    const scopes = (row: typeof entries[number]) => [
+      { endpoint: row.payload.destination, scope: taskScope(row.payload.destination, row.id) },
+      ...(row.payload.originScope ? [{ endpoint: row.payload.source, scope: row.payload.originScope }] : []),
+    ];
+    const candidates = entries.filter(row => row.event_kind === "task" && !protectedRoots.has(row.id) &&
+      groups.get(row.id)!.every(item => !item.recent && ["completed", "failed", "cancelled", "ambiguous"].includes(item.status)));
+    const compact = db.raw.prepare("UPDATE event_receipts SET payload_json = '{}' WHERE id = ?");
+    for (const root of candidates) {
+      for (const item of groups.get(root.id)!) { compact.run(item.id); retired.add(item.id); }
+    }
+    const scopeKey = (item: ReturnType<typeof scopes>[number]) => JSON.stringify([item.endpoint.surfaceIdentity, item.scope]);
+    const retainedScopes = new Set(entries.filter(row => row.event_kind === "task" && !retired.has(row.id)).flatMap(row => scopes(row).map(scopeKey)));
+    for (const root of candidates) {
+      for (const item of scopes(root)) {
+        if (!retainedScopes.has(scopeKey(item))) clearWorkstreamTaskSessions(db, item.endpoint, item.scope);
+      }
+    }
+    db.setSetting(key, day);
+  });
+}
+
 /** The existing resident queue-discovery tick admits deferred correlated
  * events. A full queue delays admission; it never loses the accepted event. */
-export function admitCollaborationResumptions(db: BridgeDb, surface: string): void {
+export function admitCollaborationResumptions(db: BridgeDb, surface: string, nowMs = Date.now()): void {
+  retireSettledCollaboration(db, nowMs);
   for (const receipt of db.listEventReceipts("workstream-collaboration", ["received"])) {
     if (receipt.event_kind !== "resume") continue;
     const payload = JSON.parse(receipt.payload_json) as TaskPayload;
