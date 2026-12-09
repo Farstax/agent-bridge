@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { rm, writeFile } from "node:fs/promises";
-import { createOutwardWorkstream, updateOutwardWorkstream, titleParam } from "./workstreamLifecycle.js";
+import { createOutwardWorkstream, updateOutwardWorkstream, cleanupArchivedWorkstream, titleParam } from "./workstreamLifecycle.js";
 import { createWhisperCppTranscriber, prepareVoiceTurn, type VoiceTranscriber } from "../voiceIngress.js";
 import type { InteractiveTurnInput } from "../interactiveIngress.js";
 import type {
@@ -267,6 +267,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           throw acp.RequestError.invalidParams({ field: "params" }, "nothing to update");
         }
         const updated = updateOutwardWorkstream({ update: (id, change) => sessions.update!(id, change) }, control, session, { title, archived });
+        if (archived === true) cleanupArchivedWorkstream({ get: id => sessions.get!(id) }, control, session.sessionId);
         return { workstream: workstreamView(updated!) };
       })
       .onRequest(WORKSTREAM_METHODS.status, objectParams, (ctx) => {
