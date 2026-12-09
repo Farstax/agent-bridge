@@ -130,6 +130,31 @@ describe("outward ACP durable queue ownership", () => {
     } finally { release(); await active.catch(() => undefined); await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it("queues an opted-in report exactly once in the originating provider context", async () => {
+    const f = fixture();
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    try {
+      const task = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId },
+        { operationId: "review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report" } as any);
+      persistProviderSession(f.db, origin, "codex", "origin-session", "orchestrator-run");
+      f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
+      await f.db.settleLaneRun(lane, "orchestrator-run");
+      f.db.unlock(lane);
+      await f.executor.drainAllQueued();
+      expect(f.db.getEventReceipt(task.id)?.status).toBe("completed");
+      const resumed = f.db.raw.prepare("SELECT * FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all();
+      expect(resumed).toHaveLength(1);
+      await f.executor.drainAllQueued();
+      await f.executor.drainAllQueued();
+      expect(f.db.raw.prepare("SELECT * FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all()).toHaveLength(1);
+    } finally { f.db.unlock(lane); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("does not change the destination's permanent provider preference when delegated work falls back", async () => {
     const f = fixture();
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
