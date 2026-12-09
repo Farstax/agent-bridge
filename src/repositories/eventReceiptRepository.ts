@@ -63,6 +63,10 @@ export class EventReceiptRepository {
 
   /** Retention for settled receipts; returns the number removed. */
   pruneSettled(source: string, olderThanIso: string): number {
+    // Collaboration receipts are durable task/operation identity and history,
+    // not transient ingress delivery deduplication records. Ordinary receipt
+    // expiry must not remove their reply, resumption or management authority.
+    if (source === "workstream-collaboration") return 0;
     return this.db.prepare(
       `DELETE FROM event_receipts
        WHERE source = ? AND status IN ('completed','failed','cancelled','ambiguous') AND received_at < ?`
