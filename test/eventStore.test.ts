@@ -216,7 +216,7 @@ describe("EventStore", () => {
     assertReport("failed", "delegated-run", "provider failed");
   });
 
-  it("accepts independent correlated questions and replies once, including across a restart", async () => {
+  it.each(["done", "failed", "cancelled"] as const)("settles independent correlated questions across a restart (%s)", async (outcome) => {
     db.close();
     rmSync(dbPath, { force: true });
     db = openDb(dbPath, { databaseRole: "interactive" });
@@ -246,10 +246,14 @@ describe("EventStore", () => {
         AGENT_BRIDGE_CHAT_KEY: identity.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId,
         AGENT_BRIDGE_LOCK_RUN_ID: lane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId,
       }));
-      const finish = async () => {
+      const finish = async (status: "done" | "failed" | "cancelled" = "done") => {
+        if (status === "done") {
         recordRunOutcome(db, { runId, ...identity, provider: "codex", status: "blocked", detail: "waiting for reply", lock: lane });
         store.queueCompleted(type.runCompleted({ runId, bot: "codex", chatId: session.sessionId, chatKey: identity.chatKey, text: "waiting", sessionId: runId + "-native" }));
         expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: row ? [row.id] : [], correlationKeys: row ? [row.scheduledOccurrenceKey!] : [], terminal: { status: "done", store } })).toMatchObject({ kind: "terminal", status: "done" });
+        } else {
+          expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: row ? [row.id] : [], correlationKeys: row ? [row.scheduledOccurrenceKey!] : [], terminal: { status, reason: "asking Run ended" } })).toMatchObject({ kind: "terminal", status });
+        }
         await db.settleLaneRun(lane, runId);
         db.unlock(lane);
       };
@@ -267,7 +271,12 @@ describe("EventStore", () => {
     expect(listQueuedDisplay(db, source.sessionId).map(message => message.text).join(" ")).toContain("Which deadline?");
     expect(listQueuedDisplay(db, source.sessionId)).toHaveLength(2);
     expect(db.pendingMsgCount(surfaceIdentity, source.conversationId)).toBe(0);
-    await specialist.finish();
+    await specialist.finish(outcome);
+    if (outcome !== "done") {
+      expect(db.getEventReceipt(first.receiptId)?.status).toBe("cancelled");
+      expect(db.getEventReceipt(second.receiptId)?.status).toBe("cancelled");
+      return;
+    }
     expect(db.listRunningRuns(surfaceIdentity)).toEqual([]);
     expect(db.pendingMsgCount(surfaceIdentity, target.conversationId)).toBe(0);
     db.close();

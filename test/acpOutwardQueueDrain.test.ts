@@ -571,6 +571,56 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it.each(["failed", "cancelled", "ambiguous", "before-execution"] as const)("resumes terminal %s reports without obstructing ordinary work", async (outcome) => {
+    const f = fixture();
+    const { delegateWorkstream, listCollaborationMessages, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
+    const { settleQueueCorrelation } = await import("../src/queueDisposition.js");
+    const target = new OutwardAcpSessionRepository(f.db.raw).create({ sessionId: "specialist", conversationId: "acp:specialist", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    const store = new EventStore(f.db, origin, "origin-run");
+    store.admitRun("origin-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    try {
+      const task = delegateWorkstream(f.db, { runId: "origin-run", provider: "codex", lane, sessionId: f.session.sessionId }, {
+        operationId: "terminal-report", targetSessionId: target.sessionId, prompt: "review", resumeOn: "report",
+      });
+      store.queueCompleted(eventType.runCompleted({ runId: "origin-run", bot: "codex", chatId: f.session.sessionId, chatKey: origin.chatKey, text: "delegated", sessionId: "origin-native" }));
+      expect(EventStore.settleAcceptedRun(f.db, { lane, runId: "origin-run", pendingIds: [], correlationKeys: [], terminal: { status: "done", store } }).kind).toBe("terminal");
+      await f.db.settleLaneRun(lane, "origin-run");
+      f.db.unlock(lane);
+      const dest = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: target.conversationId };
+      const targetLane = f.db.acquireLock(dest.surfaceIdentity, dest.chatKey)!;
+      const row = f.db.claimNextPendingMsg(targetLane)!;
+      const key = row.scheduledOccurrenceKey!;
+      if (outcome === "before-execution") {
+        settleQueueCorrelation(f.db, key, { status: "failed", reason: "destination unavailable" });
+        f.db.completePendingMsgs(targetLane, [row.id]);
+      } else {
+        const specialist = new EventStore(f.db, dest, "specialist-run");
+        specialist.admitRun("specialist-run", dest.chatKey, "codex", { handle: targetLane, ids: [row.id] });
+        if (outcome === "ambiguous") {
+          f.db.updateRunFailed("specialist-run", "interrupted");
+          settleQueueCorrelation(f.db, key, { status: "failed", runId: "specialist-run", reason: "interrupted; outcome ambiguous" });
+          f.db.completePendingMsgs(targetLane, [row.id]);
+        } else {
+          expect(EventStore.settleAcceptedRun(f.db, { lane: targetLane, runId: "specialist-run", pendingIds: [row.id], correlationKeys: [key], terminal: { status: outcome, reason: "specialist stopped" } }).kind).toBe("terminal");
+        }
+        await f.db.settleLaneRun(targetLane, "specialist-run");
+      }
+      f.db.unlock(targetLane);
+      expect(f.db.getEventReceipt(task.id)?.status).not.toBe("dispatching");
+      const report = listCollaborationMessages(f.db, f.session)[0]!.text;
+      admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
+      f.db.enqueueMsg(origin.surfaceIdentity, origin.chatKey, { prompt: "younger ordinary objective", chatId: f.session.sessionId, chatType: "acp" });
+      await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(2);
+      expect(f.ran[0]).toContain(report);
+      expect(f.ran[1]).toContain("younger ordinary objective");
+      expect(f.db.pendingMsgCount(origin.surfaceIdentity, origin.chatKey)).toBe(0);
+      expect(f.db.raw.prepare("SELECT status FROM event_receipts WHERE event_kind = 'resume'").all()).toEqual([{ status: "completed" }]);
+    } finally { await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it.each([false, true])("executes the Chief of Staff objective across native and dynamically created ACP specialists (compact settled parent=%s)", async (compactParent) => {
     const f = fixture(undefined, 2);
     const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages, collaborationTaskExecution, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
