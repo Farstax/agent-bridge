@@ -93,7 +93,7 @@ export class EventReceiptRepository {
           AND json_extract(payload_json, '$.source.sessionId') = ?
           AND json_extract(payload_json, '$.source.chatKey') = ?
           AND json_extract(payload_json, '$.source.surfaceIdentity') = ?)
-        OR (event_kind = 'question' AND status IN ('dispatching','completed')
+        OR (event_kind = 'question' AND status IN ('dispatching','completed','cancelled')
           AND json_extract(payload_json, '$.destination.sessionId') = ?
           AND json_extract(payload_json, '$.destination.chatKey') = ?
           AND json_extract(payload_json, '$.destination.surfaceIdentity') = ?))
