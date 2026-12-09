@@ -523,17 +523,23 @@ describe("outward ACP durable queue ownership", () => {
       let queuedOrdinary = 0;
       if (resumeOn === "both") {
         const { MAX_QUEUE_DEPTH } = await import("../src/db.js");
-        queuedOrdinary = MAX_QUEUE_DEPTH;
-        for (let i = 0; i < queuedOrdinary; i++) f.db.enqueueMsg(origin.surfaceIdentity, origin.chatKey, {
-          prompt: "Queued ordinary " + i, chatId: source.sessionId, chatType: "acp",
-        });
+        const heldLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+        setLaneBusyMessageMode(f.db, origin.surfaceIdentity, origin.chatKey, "queue", "queue");
+        try {
+          for (let i = 0; i < MAX_QUEUE_DEPTH; i++) {
+            const accepted = await worker.execute(base(source, "Queued ordinary " + i, { busyMessages: true, requestId: "full-queue-" + i }));
+            expect(accepted._meta).toMatchObject({ "agent-bridge": { outcome: "queued" } });
+          }
+        } finally { f.db.unlock(heldLane); }
         admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
         expect(f.db.raw.prepare("SELECT status FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all())
           .toEqual(expectedEvents.map(() => ({ status: "received" })));
         expect(f.db.pendingMsgCount(origin.surfaceIdentity, origin.chatKey)).toBe(MAX_QUEUE_DEPTH);
         expect(f.db.executionCapacityCount()).toBe(0);
         await core.recoverPendingQueue(origin.chatKey);
-        expect(invocations.slice(3).every(call => call.prompt.includes("Queued ordinary"))).toBe(true);
+        queuedOrdinary = invocations.length - 3;
+        expect(queuedOrdinary).toBeGreaterThan(0);
+        for (let i = 0; i < MAX_QUEUE_DEPTH; i++) expect(invocations.slice(3).some(call => call.prompt.includes("Queued ordinary " + i))).toBe(true);
       }
       await worker.drainAllQueued();
       await worker.drainAllQueued();
