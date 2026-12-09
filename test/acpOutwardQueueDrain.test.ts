@@ -206,6 +206,47 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it("creates, configures and archives ordinary specialist Workstreams through authorised agent commands", async () => {
+    const f = fixture();
+    const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    const env = {
+      AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"), AGENT_BRIDGE_RUN_ID: "orchestrator-run",
+      AGENT_BRIDGE_PROVIDER: "codex", AGENT_BRIDGE_OUTWARD_SESSION_ID: f.session.sessionId,
+      AGENT_BRIDGE_SURFACE_IDENTITY: lane.surface, AGENT_BRIDGE_CHAT_KEY: lane.chatKey,
+      AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lane.runId,
+      AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId, INTERACTIVE_CLI_CHAIN: "codex,claude",
+    };
+    const command = (...args: string[]) => JSON.parse(requestWorkstreamCollaboration(args, env));
+    try {
+      const created = command("create", "create-reviewer", "Security reviewer", "claude");
+      expect(command("create", "create-reviewer", "Security reviewer", "claude")).toEqual(created);
+      expect(sessions.list(f.root)).toHaveLength(2);
+      const specialist = sessions.get(created.sessionId)!;
+      expect(specialist).toMatchObject({ title: "Security reviewer", cwd: f.root });
+      expect(specialist.executionCwd).toBeTruthy();
+      const { getStoredCliPreference } = await import("../src/interactiveBot.js");
+      const target = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: specialist.conversationId };
+      expect(getStoredCliPreference(f.db, target)).toBe("claude");
+      expect(command("list")).toContainEqual({ sessionId: created.sessionId, title: "Security reviewer" });
+      command("configure", "rename-reviewer", created.sessionId, "Independent reviewer", "codex");
+      expect(sessions.get(created.sessionId)?.title).toBe("Independent reviewer");
+      expect(getStoredCliPreference(f.db, target)).toBe("codex");
+      const specialistLane = f.db.acquireLock(target.surfaceIdentity, target.chatKey)!;
+      try { expect(() => command("archive", "retire-reviewer", created.sessionId)).toThrow(/busy/i); }
+      finally { f.db.unlock(specialistLane); }
+      const archived = command("archive", "retire-reviewer", created.sessionId);
+      expect(command("archive", "retire-reviewer", created.sessionId)).toEqual(archived);
+      expect(sessions.get(created.sessionId)?.archivedAt).toBeTruthy();
+      expect(command("list")).toEqual([]);
+      expect(() => command("create", "unauthorised-provider", "Forbidden", "grok")).toThrow(/configured/);
+      expect(sessions.list(f.root, { includeArchived: true })).toHaveLength(2);
+    } finally { await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("resumes the actual asking provider and its isolated binding after task fallback", async () => {
     const f = fixture();
     const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
