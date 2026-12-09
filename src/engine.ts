@@ -1769,7 +1769,7 @@ export class BridgeEngine {
         return;
       }
       const collaboration = claimed.find(row => row.scheduledOccurrenceKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX));
-      if (collaboration && !authorisedNativeCollaboration(this.db, collaboration.scheduledOccurrenceKey!, this.surfaceIdentity, collaboration, this.opts.allowedUserIds)) {
+      if (this.surfaceIdentity !== "acp:outward" && collaboration && !authorisedNativeCollaboration(this.db, collaboration.scheduledOccurrenceKey!, this.surfaceIdentity, collaboration, this.opts.allowedUserIds)) {
         refuseQueuedMessage(this.db, handle, collaboration, { status: "cancelled", reason: "collaboration authority revoked" }, this.hooks.onQueueDisposition);
         for (const row of claimed) if (row.id !== collaboration.id) this.db.releasePendingClaim(handle, row.id);
         if (!activeContinuationId) continue;
