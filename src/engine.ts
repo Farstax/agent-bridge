@@ -914,7 +914,7 @@ export class BridgeEngine {
       (collaborationWake ? WORKSTREAM_COLLABORATION_PREFIX + collaborationWake.id : undefined);
     const collaborationAuthorised = () => !collaborationKey || authorisedNativeCollaboration(this.db, collaborationKey, this.surfaceIdentity,
       { chatKey, chatId, chatType, threadId, userId, prompt: collaborationWake ? undefined : rawPrompt }, this.opts.allowedUserIds);
-    const taskExecution = collaborationKey ? collaborationTaskExecution(this.db, collaborationKey) : undefined;
+    const taskExecution = collaborationKey && collaborationAuthorised() ? collaborationTaskExecution(this.db, collaborationKey) : undefined;
     const taskSelection = taskExecution ? { ...taskExecution, provider: collaborationWake ? ordinaryWake!.provider : taskExecution.provider ?? this._executionKind() } : undefined;
     const selectedProvider = collaborationWake ? ordinaryWake!.provider : taskExecution?.resumeProvider ?? taskExecution?.provider;
     const bindingChatKey = taskSelection?.sessionChatKey ?? chatKey;
