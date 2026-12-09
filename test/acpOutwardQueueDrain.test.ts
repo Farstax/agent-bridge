@@ -681,6 +681,61 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it("uses the successful resumed Run configuration for its next timed invocation", async () => {
+    const f = fixture();
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { getStoredCliPreference } = await import("../src/interactiveBot.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const target = sessions.create({ sessionId: "specialist", conversationId: "acp:specialist", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const calls: Array<{ provider: string; selection: import("../src/engine.js").SurfaceNeutralTurnInput["taskSelection"]; sessionId: string | null | undefined }> = [];
+    let worker!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
+      (key, disposition) => worker.projectQueueDisposition(key, disposition));
+    worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex", "claude"], lookupSession: id => sessions.get(id),
+      enableDeferredCapacity: true, isProviderAvailable: () => true,
+      createEngine: (session, provider) => ({
+        executeSurfaceNeutralTurn: async input => {
+          const initial = input.prompt === "delegate review";
+          const resumed = input.prompt.includes("[Correlated Workstream report;");
+          if (session.sessionId === f.session.sessionId) calls.push({ provider, selection: input.taskSelection, sessionId: input.sessionId });
+          input.collect(eventType.runStarted({ runId: input.runId, bot: provider, chatId: String(input.chatId),
+            chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+          if (initial) delegateWorkstream(f.db, { runId: input.runId, provider, lane: input.laneHandle, sessionId: session.sessionId },
+            { operationId: "delegate", targetSessionId: target.sessionId, prompt: "review", resumeOn: "report" });
+          if (resumed && provider === "codex") throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+          if (!initial) {
+            const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.chatKey };
+            if (resumed) requestRunContinuation(f.db, { originRunId: input.runId, ...identity, provider, reason: "check result", afterSeconds: 60, outwardSessionId: session.sessionId });
+            recordRunOutcome(f.db, { runId: input.runId, ...identity, provider, status: resumed ? "continue" : "complete",
+              detail: resumed ? "check result" : "complete", lock: input.laneHandle });
+          }
+          const sessionId = session.sessionId + "-" + provider;
+          input.collect(eventType.runCompleted({ runId: input.runId, bot: provider, chatId: String(input.chatId), chatKey: input.chatKey,
+            text: "done", sessionId, requestedConfig: { model: initial ? "gpt-original" : "sonnet", effort: "low" },
+            effectiveConfig: { model: initial ? "gpt-original" : "opus", effort: initial ? "low" : "high" } }));
+          return { text: "done", sessionId, stopReason: "end_turn" as const };
+        },
+        recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey),
+      }),
+    });
+    try {
+      worker.selectProvider(f.session, "codex");
+      await worker.execute(base(f.session, "delegate review"));
+      for (let i = 0; i < 3; i++) await worker.drainAllQueued();
+      expect(calls.map(call => call.provider)).toEqual(["codex", "codex", "claude"]);
+      const wake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(item => item.state === "pending")!;
+      expect(wake?.provider).toBe("claude");
+      const claimed = claimDueRunContinuation(f.db, wake.id, Date.parse(wake.dueAt) + 1)!;
+      await resumeOutwardOrdinaryContinuation(f.db, id => sessions.get(id), worker, claimed);
+      expect(calls[3]).toMatchObject({ provider: "claude", sessionId: "s1-claude",
+        selection: { provider: "claude", model: "opus", effort: "high" } });
+      expect(getStoredCliPreference(f.db, origin)).toBe("codex");
+      expect(f.db.pendingMsgCount(origin.surfaceIdentity, origin.chatKey)).toBe(0);
+    } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it.each([false, true])("executes the Chief of Staff objective across native and dynamically created ACP specialists (compact settled parent=%s)", async (compactParent) => {
     const f = fixture(undefined, 2);
     const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages, collaborationTaskExecution, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
@@ -975,7 +1030,7 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it("resumes the actual asking provider and its isolated binding after task fallback", async () => {
+  it.each([false, true])("resumes the actual asking provider and its isolated binding after task fallback (abandoned questions=%s)", async (abandoned) => {
     const f = fixture();
     const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
@@ -986,6 +1041,8 @@ describe("outward ACP durable queue ownership", () => {
     const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
     new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
     let questionId: string;
+    let abandonedQuestion: number | undefined;
+    let acceptedReply: number | undefined;
     let worker!: BridgeOutwardAcpPromptExecutor;
     const attempted: Array<{ provider: string; sessionId: string | null | undefined; requestedProvider?: string }> = [];
     const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
@@ -998,7 +1055,19 @@ describe("outward ACP durable queue ownership", () => {
           input.collect(eventType.runStarted({ runId: input.runId, bot: provider, chatId: String(input.chatId),
             chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
           if (attempted.length === 1) {
-            throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+            if (abandoned) {
+              const authority = { runId: input.runId, provider, lane: input.laneHandle, sessionId: f.session.sessionId };
+              abandonedQuestion = askWorkstream(f.db, authority, "abandoned-open", "Which obsolete criterion?").id;
+              const answered = askWorkstream(f.db, authority, "abandoned-answered", "Which obsolete scope?");
+              const replyLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+              new EventStore(f.db, origin).admitRun("early-reply-run", origin.chatKey, "codex", { handle: replyLane, ids: [] });
+              acceptedReply = replyWorkstream(f.db, { runId: "early-reply-run", provider: "codex", lane: replyLane, sessionId: source.sessionId },
+                "early-answer", String(answered.id), "Old scope").id;
+              f.db.updateRunCompleted("early-reply-run", "answered", "origin-session");
+              await f.db.settleLaneRun(replyLane, "early-reply-run");
+              f.db.unlock(replyLane);
+            }
+            throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: abandoned });
           }
           if (attempted.length === 2) {
             questionId = String(askWorkstream(f.db, { runId: input.runId, provider, lane: input.laneHandle, sessionId: f.session.sessionId }, "question", "Which criterion?").id);
@@ -1020,6 +1089,10 @@ describe("outward ACP durable queue ownership", () => {
       await f.db.settleLaneRun(lane, "orchestrator-run");
       f.db.unlock(lane);
       await core.recoverPendingQueue(destination.chatKey);
+      if (abandoned) {
+        expect(f.db.getEventReceipt(abandonedQuestion!)?.status).toBe("cancelled");
+        expect(f.db.getEventReceipt(acceptedReply!)?.status).toBe("cancelled");
+      }
       expect(attempted).toEqual([
         { provider: "codex", sessionId: null, requestedProvider: "codex" },
         { provider: "claude", sessionId: null, requestedProvider: "codex" },
@@ -1027,6 +1100,8 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.getEventReceipt(task.id)?.status).toBe("completed");
       const replyLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
       new EventStore(f.db, origin).admitRun("reply-run", origin.chatKey, "codex", { handle: replyLane, ids: [] });
+      if (abandoned) expect(() => replyWorkstream(f.db, { runId: "reply-run", provider: "codex", lane: replyLane, sessionId: source.sessionId },
+        "late-answer", String(abandonedQuestion), "Old criterion")).toThrow();
       const reply = replyWorkstream(f.db, { runId: "reply-run", provider: "codex", lane: replyLane, sessionId: source.sessionId }, "answer", questionId!, "Use security");
       f.db.updateRunCompleted("reply-run", "answered", "origin-session");
       await f.db.settleLaneRun(replyLane, "reply-run");

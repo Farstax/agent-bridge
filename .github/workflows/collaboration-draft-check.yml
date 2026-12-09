@@ -1,0 +1,22 @@
+name: Collaboration draft checks (temporary)
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  contents: read
+jobs:
+  focused:
+    if: github.event.pull_request.number == 1353 && github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npm test -- test/acpOutwardQueueDrain.test.ts -t 'successful resumed Run configuration|actual asking provider'
