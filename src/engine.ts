@@ -244,6 +244,8 @@ export interface SurfaceNeutralTurnInput {
   requireBoundProviderSession?: boolean;
   /** Retry/handoff must create its own native session, not reuse an abandoned one. */
   freshProviderSession?: boolean;
+  /** Current collaboration authority, checked at the real provider and publication boundaries. */
+  collaborationAuthorised?: () => boolean;
   /** Stop/Reset and ownership are checked by the original lane owner before any retry. */
   mayContinueRecovery?: () => boolean;
 }
@@ -2271,6 +2273,7 @@ export class BridgeEngine {
           ordinaryWorkstreamId: input.ordinaryWorkstreamId,
           contextWorkstreamId: input.contextWorkstreamId,
           taskSelection: input.taskSelection,
+          collaborationAuthorised: input.collaborationAuthorised,
           executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true,
           suppressTransientRetry: input.suppressTransientRetry, reconciliation: input.reconciliation },
@@ -2469,6 +2472,7 @@ export class BridgeEngine {
       let parsedAcp: CliResult | null = null;
       try {
         (body as { onProviderExecutionStarted?: () => void }).onProviderExecutionStarted?.();
+        if (body.collaborationAuthorised?.() === false) throw new LostExecutionLeaseError();
         const invoked = await this._withExecutionCapacity(runId ?? `${executionLane}:${randomUUID()}`, laneHandle.acquisitionId, () => {
           this.laneCoordinator.markAborted(executionLane);
           abortCliProcess(executionLane);
@@ -2620,6 +2624,7 @@ export class BridgeEngine {
         // already have happened in the successfully settled first turn.
         let reconciled: Awaited<ReturnType<typeof this._runNativeOrAcp>> | null = null;
         try {
+          if (body.collaborationAuthorised?.() === false) throw new LostExecutionLeaseError();
           reconciled = await this._withExecutionCapacity(
             runId!, laneHandle.acquisitionId,
             () => {
