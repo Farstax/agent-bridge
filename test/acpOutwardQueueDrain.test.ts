@@ -341,6 +341,12 @@ describe("outward ACP durable queue ownership", () => {
       expect(invocations[2].prompt).toContain("Use the security criterion");
       expect(invocations[2].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
+      const { collaborationTaskExecution } = await import("../src/workstreamCollaboration.js");
+      const scope = collaborationTaskExecution(f.db, "workstream-collaboration:v1:" + receipt.id)!.sessionChatKey!;
+      expect(lookupProviderSession(f.db, { ...destination, chatKey: scope }, "claude")).toBe("task-session");
+      const { handleCommand } = await import("../src/commands.js");
+      handleCommand("claude", "/reset", { db: f.db, chatId: destination.chatKey, surfaceIdentity: destination.surfaceIdentity, config: {} as import("../src/types.js").BridgeConfig });
+      expect(lookupProviderSession(f.db, { ...destination, chatKey: scope }, "claude")).toBeNull();
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
