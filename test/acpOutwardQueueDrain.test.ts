@@ -731,7 +731,7 @@ describe("outward ACP durable queue ownership", () => {
 
   it.each([true, false])("isolates delegated task context from ordinary preferences (fresh=%s)", async (fresh) => {
     const f = fixture();
-    const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, askWorkstream, replyWorkstream, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
     const { getStoredCliPreference } = await import("../src/interactiveBot.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
@@ -786,6 +786,10 @@ describe("outward ACP durable queue ownership", () => {
       if (fresh) expect(invocations[0].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       else expect(invocations[0].prompt).toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(getStoredCliPreference(f.db, destination)).toBe("claude");
+      const future = Date.now() + 40 * 24 * 60 * 60 * 1000;
+      admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, future);
+      expect(f.db.getEventReceipt(Number(questionId!))?.status).toBe("dispatching");
+      expect(f.db.getEventReceipt(receipt.id)?.payload_json).toContain("delegated review");
       await worker.execute(base(f.session, "Ordinary intervening objective"));
       expect(invocations[1].sessionId).toBe("ordinary-native-session");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
@@ -804,8 +808,24 @@ describe("outward ACP durable queue ownership", () => {
       const { collaborationTaskExecution } = await import("../src/workstreamCollaboration.js");
       const scope = collaborationTaskExecution(f.db, "workstream-collaboration:v1:" + receipt.id)!.sessionChatKey!;
       expect(lookupProviderSession(f.db, { ...destination, chatKey: scope }, "claude")).toBe("task-session");
-      const { handleCommand } = await import("../src/commands.js");
-      handleCommand("claude", "/reset", { db: f.db, chatId: destination.chatKey, surfaceIdentity: destination.surfaceIdentity, config: {} as import("../src/types.js").BridgeConfig });
+      if (fresh) {
+        const { handleCommand } = await import("../src/commands.js");
+        handleCommand("claude", "/reset", { db: f.db, chatId: destination.chatKey, surfaceIdentity: destination.surfaceIdentity, config: {} as import("../src/types.js").BridgeConfig });
+      } else {
+        const { listQueuedDisplay } = await import("../src/acpServer/queuedDisplay.js");
+        const revision = worker.status(source).historyRevision;
+        expect(listQueuedDisplay(f.db, source.sessionId)).toHaveLength(3);
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, future + 24 * 60 * 60 * 1000);
+        expect(listQueuedDisplay(f.db, source.sessionId)).toEqual([]);
+        expect(worker.status(source).historyRevision).not.toBe(revision);
+        expect(f.db.getEventReceipt(receipt.id)).toMatchObject({ status: "completed", payload_json: "{}" });
+        const retryLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+        new EventStore(f.db, origin).admitRun("expired-operation-retry", origin.chatKey, "codex", { handle: retryLane, ids: [] });
+        expect(() => delegateWorkstream(f.db, { runId: "expired-operation-retry", provider: "codex", lane: retryLane, sessionId: source.sessionId }, request)).toThrow(/expired|retired|different work/);
+        expect(f.db.pendingMsgCount(destination.surfaceIdentity, destination.chatKey)).toBe(0);
+        f.db.unlock(retryLane);
+        expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
+      }
       expect(lookupProviderSession(f.db, { ...destination, chatKey: scope }, "claude")).toBeNull();
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
