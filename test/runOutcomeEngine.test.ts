@@ -160,6 +160,25 @@ describe("ordinary Run objective settlement", () => {
     db.close();
   });
 
+  it.each([undefined, { model: "negotiated-final", effort: "low" }])("records only confirmed configuration after reconciliation (%j)", async finalConfig => {
+    const { db, engine, handle, invocation } = fixture("complete-after-retry");
+    try {
+      db.setSetting("claude", "requested-model");
+      db.setSetting("effort:claude", "high");
+      const invoke = invocation.getMockImplementation()!;
+      invocation.mockImplementation(async (...args) => {
+        const result = await invoke(...args);
+        return { ...result, effectiveConfig: invocation.mock.calls.length === 1
+          ? { model: "negotiated-first", effort: "medium" } : finalConfig };
+      });
+      const result = await engine.executePromptAsync("Fix and verify", null, "chat", {}, () => {}, [],
+        undefined, "run-one", null, "chat", handle);
+      expect(invocation).toHaveBeenCalledTimes(2);
+      expect(result.effectiveConfig).toEqual(finalConfig);
+      expect((result as { requestedConfig?: unknown }).requestedConfig).toEqual({ model: "requested-model", effort: "high" });
+    } finally { db.close(); }
+  });
+
   it("preserves a recorded disposition when the provider returns no final answer", async () => {
     const { db, engine, handle, invocation } = fixture("report-first-empty", "acp:outward");
     const result = await engine.executePromptAsync(
