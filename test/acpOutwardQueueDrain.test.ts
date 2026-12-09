@@ -611,7 +611,12 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.getEventReceipt(task.id)?.status).not.toBe("dispatching");
       const report = listCollaborationMessages(f.db, f.session)[0]!.text;
       admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
-      f.db.enqueueMsg(origin.surfaceIdentity, origin.chatKey, { prompt: "younger ordinary objective", chatId: f.session.sessionId, chatType: "acp" });
+      const heldLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+      try {
+        setLaneBusyMessageMode(f.db, origin.surfaceIdentity, origin.chatKey, "queue", "queue");
+        const accepted = await f.executor.execute(base(f.session, "younger ordinary objective", { busyMessages: true, requestId: "younger-ordinary" }));
+        expect(accepted._meta).toMatchObject({ "agent-bridge": { outcome: "queued" } });
+      } finally { f.db.unlock(heldLane); }
       await f.executor.drainAllQueued();
       expect(f.ran).toHaveLength(2);
       expect(f.ran[0]).toContain(report);
