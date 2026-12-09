@@ -172,14 +172,14 @@ describe("EventStore", () => {
       const store = new EventStore(db, identity, "delegated-run");
       store.queueCompleted(type.runCompleted({ runId: "delegated-run", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "intermediate progress", sessionId: "specialist-native" }));
       expect(EventStore.settleAcceptedRun(db, { lane, runId: "delegated-run", pendingIds: [row], correlationKeys: [key], terminal: { status: "done", store } })).toEqual({ kind: "terminal", status: "done" });
-      expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "run_created", run_id: "delegated-run", payload_json: payload });
+      expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "run_created", run_id: "delegated-run", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "delegated-run" }) });
       expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
       expect(listQueuedDisplay(db, source.sessionId)).toEqual([]);
       await db.settleLaneRun(lane, "delegated-run");
       db.unlock(lane);
       if (outcome === "cancelled-wake") {
         expect(cancelPendingRunContinuation(db, "delegated-run", "user stop")).toBe(true);
-        expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "delegated-run", payload_json: payload });
+        expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "delegated-run", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "delegated-run" }) });
         assertReport("cancelled", "delegated-run");
         return;
       }
@@ -193,14 +193,14 @@ describe("EventStore", () => {
         expect(cancelPendingRunContinuation(db, claim.id, "user stop")).toBe(true);
         expect(db.getEventReceipt(receipt.id)?.status).toBe("run_created");
         expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "cancelled", reason: "user stop" } })).toEqual({ kind: "terminal", status: "cancelled" });
-        expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "successor", payload_json: payload });
+        expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "successor", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "delegated-run" }) });
         assertReport("cancelled", "successor");
         return;
       }
       recordRunOutcome(db, { runId: "successor", ...identity, provider: "codex", status: "complete", detail: "check finished", lock: successorLane });
       successor.queueCompleted(type.runCompleted({ runId: "successor", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "final result", sessionId: "specialist-native" }));
       expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "done", store: successor } })).toEqual({ kind: "terminal", status: "done" });
-      expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "completed", result_reference: "successor", payload_json: payload });
+      expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "completed", result_reference: "successor", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "successor" }) });
       assertReport("complete", "successor", "final result");
       return;
     }

@@ -23,6 +23,7 @@ jobs:
       - run: npm run typecheck
       - run: bash scripts/arch-lint.sh src
       - name: Installed actor authority with generated configuration as non-root
+        if: always()
         run: |
           sudo python3 - <<'PY'
           import importlib.util, os, pwd, sys
