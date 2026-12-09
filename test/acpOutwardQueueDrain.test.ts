@@ -456,6 +456,13 @@ describe("outward ACP durable queue ownership", () => {
       const afterReport = f.executor.status(source);
       expect(afterReport.lastRun).toEqual(beforeReport.lastRun);
       expect(afterReport.historyRevision).not.toBe(beforeReport.historyRevision);
+      const receiptQueries = vi.spyOn(f.db.raw, "prepare");
+      try {
+        const statuses = f.executor.statusMany([source, f.session]);
+        expect(statuses[0].historyRevision).toBe(afterReport.historyRevision);
+        expect(statuses[1].historyRevision).not.toBe(afterReport.historyRevision);
+        expect(receiptQueries.mock.calls.filter(([sql]) => sql.includes("FROM event_receipts"))).toHaveLength(1);
+      } finally { receiptQueries.mockRestore(); }
       const getRun = vi.spyOn(f.db, "getRun");
       try {
         expect(f.executor.status(source).historyRevision).toBe(afterReport.historyRevision);
