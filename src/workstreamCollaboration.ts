@@ -62,7 +62,7 @@ interface TaskPayload {
   /** Latest successfully configured Run; survives failed capacity successors. */
   configurationRunId?: string;
   resumeCancelled?: true;
-  /** Provider selected at admission for model/effort-only overrides; actual asking provider on a question. */
+  /** Provider selected at admission for model/effort-only overrides. */
   effectiveProvider?: BotKind;
 }
 
@@ -309,14 +309,25 @@ export function askWorkstream(db: BridgeDb, authority: CollaborationRunAuthority
   return db.runInTransaction(() => {
     const source = activeSource(db, authority);
     const active = db.getActiveWorkstreamCollaborationForRun(authority.runId);
-    if (!active || !["task", "reply"].includes(active.event_kind)) throw new Error("questions require an active delegated task");
+    if (!active || !["task", "reply", "resume"].includes(active.event_kind)) throw new Error("questions require an active delegated task");
     const current = JSON.parse(active.payload_json) as TaskPayload;
-    const task = taskReceipt(db, active.event_kind === "task" ? active.id : current.taskId, source.cwd);
+    let taskId = active.event_kind === "task" ? active.id : current.taskId;
+    if (active.event_kind === "resume") {
+      // A nested resume already carries the originating task's binding scope.
+      // An ordinary originating Run has a string ID, not an upstream task.
+      const scope = retainedTask(db, taskId, source.cwd).payload.originScope;
+      const [chatKey, id] = JSON.parse(scope?.slice("workstream-task:".length) ?? "[]");
+      if (chatKey !== source.conversationId || !Number.isSafeInteger(id) || scope !== taskScope(chatKey, id)) {
+        throw new Error("questions require an active delegated task");
+      }
+      taskId = id;
+    }
+    const task = taskReceipt(db, taskId, source.cwd);
     const target = authorisedTarget(db, source, task.payload.source.sessionId);
     if (!sameEndpoint(task.payload.destination, endpoint(source)) || !sameEndpoint(task.payload.source, endpoint(target))) {
       throw new Error("question task authority lost");
     }
-    const question = acceptOperation(db, "question", source.cwd, operationId, { ...operationPayload(authority, source, target, operationId, prompt), destination: task.payload.source, taskId: task.receipt.id, effectiveProvider: authority.provider as BotKind });
+    const question = acceptOperation(db, "question", source.cwd, operationId, { ...operationPayload(authority, source, target, operationId, prompt), destination: task.payload.source, taskId: task.receipt.id });
     requestCollaborationResumption(db, question);
     return question;
   });
@@ -377,7 +388,7 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): TaskExecu
   const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, receipt.authority_scope) : { receipt, payload };
   const question = receipt.event_kind === "reply" ? db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId) : null;
   const asked = question ? JSON.parse(question.payload_json) as TaskPayload : null;
-  const resumeProvider = asked ? asked.effectiveProvider ?? db.getRun(asked.originRunId)?.bot as BotKind | undefined : undefined;
+  const resumeProvider = asked ? db.getRun(asked.originRunId)?.bot as BotKind | undefined : undefined;
   const selection = checkedExecution(root.payload.execution ?? {});
   const snapshot = runConfiguration(db, payload.configurationRunId) ?? runConfiguration(db, asked?.originRunId);
   // A successor uses the actual provider configuration of the Run it resumes.
@@ -498,14 +509,17 @@ export function captureCollaborationOriginSession(db: BridgeDb, runId: string): 
     db.raw.prepare("UPDATE event_receipts SET payload_json = json_set(payload_json, '$.configurationRunId', ?) WHERE id = ?")
       .run(runId, active.id);
   }
-  const tasks = db.raw.prepare(`SELECT id, payload_json FROM event_receipts WHERE source = 'workstream-collaboration'
-    AND event_kind = 'task' AND json_extract(payload_json, '$.originRunId') = ?
-    AND json_extract(payload_json, '$.resumeOn') IS NOT NULL`).all(runId) as Array<{id: number; payload_json: string}>;
-  for (const row of tasks) {
-    const root = JSON.parse(row.payload_json) as TaskPayload;
-    if (root.resumeCancelled || !root.originScope) continue;
-    if (run.surface_identity !== root.source.surfaceIdentity || run.chat_id !== root.source.chatKey) continue;
-    persistProviderSession(db, { surfaceIdentity: root.source.surfaceIdentity, chatKey: root.originScope }, run.bot, run.session_id, runId);
+  const scopes = db.raw.prepare(`SELECT DISTINCT json_extract(payload_json, '$.originScope') AS scope
+    FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'task'
+      AND json_extract(payload_json, '$.originRunId') = ?
+      AND json_extract(payload_json, '$.source.surfaceIdentity') = ?
+      AND json_extract(payload_json, '$.source.chatKey') = ?
+      AND json_extract(payload_json, '$.resumeCancelled') IS NULL
+      AND json_extract(payload_json, '$.resumeOn') IS NOT NULL
+      AND json_extract(payload_json, '$.originScope') IS NOT NULL`)
+    .all(runId, run.surface_identity, run.chat_id) as Array<{ scope: string }>;
+  for (const { scope } of scopes) {
+    persistProviderSession(db, { surfaceIdentity: run.surface_identity, chatKey: scope }, run.bot, run.session_id, runId);
   }
 }
 
@@ -522,7 +536,6 @@ export function cancelCollaborationResumptions(db: BridgeDb, identity: Conversat
  * questions together. Ordinary turns and Stop do not destroy that context. */
 export function retireCollaborationContext(db: BridgeDb, identity: ConversationIdentity): void {
   db.runInTransaction(() => {
-    cancelCollaborationResumptions(db, identity);
     clearWorkstreamTaskSessions(db, identity);
     const questions = db.raw.prepare(`SELECT id FROM event_receipts
       WHERE source = 'workstream-collaboration' AND event_kind = 'question' AND status = 'dispatching'
@@ -559,7 +572,12 @@ function retireSettledCollaboration(db: BridgeDb, nowMs: number): void {
     const tasks = entries.filter(row => row.event_kind === "task");
     const liveFamilies = new Set(entries.filter(row => row.recent ||
       !["completed", "failed", "cancelled", "ambiguous"].includes(row.status)).map(familyId));
-    const candidates = tasks.filter(row => !liveFamilies.has(row.id));
+    // A retained originating scope is also the upstream question authority.
+    // Keep the referenced task until the last child receipt is retired.
+    const referencedScopes = new Set(tasks.flatMap(row => row.payload.originScope
+      ? [JSON.stringify([row.payload.source.surfaceIdentity, row.payload.originScope])] : []));
+    const candidates = tasks.filter(row => !liveFamilies.has(row.id) &&
+      !referencedScopes.has(JSON.stringify([row.payload.destination.surfaceIdentity, taskScope(row.payload.destination.chatKey, row.id)])));
     const retired = new Set<number | undefined>(candidates.map(root => root.id));
     const scopes = (row: typeof entries[number]) => [
       { endpoint: row.payload.destination, scope: taskScope(row.payload.destination.chatKey, row.id) },
@@ -584,10 +602,11 @@ function retireSettledCollaboration(db: BridgeDb, nowMs: number): void {
  * events. A full queue delays admission; it never loses the accepted event. */
 export function admitCollaborationResumptions(db: BridgeDb, surface: string, nowMs = Date.now()): void {
   retireSettledCollaboration(db, nowMs);
-  for (const receipt of db.listEventReceipts("workstream-collaboration", ["received"])) {
-    if (receipt.event_kind !== "resume") continue;
+  const resumes = db.raw.prepare(`SELECT * FROM event_receipts WHERE source = 'workstream-collaboration'
+    AND event_kind = 'resume' AND status = 'received' AND json_extract(payload_json, '$.destination.surfaceIdentity') = ?
+    ORDER BY id`).all(surface) as EventReceipt[];
+  for (const receipt of resumes) {
     const payload = JSON.parse(receipt.payload_json) as TaskPayload;
-    if (payload.destination.surfaceIdentity !== surface) continue;
     db.runInTransaction(() => {
       const current = db.getEventReceipt(receipt.id);
       if (current?.status !== "received") return;

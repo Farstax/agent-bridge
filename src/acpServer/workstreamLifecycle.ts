@@ -7,7 +7,7 @@ import type { BotKind } from "../types.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import { hasPendingCapacityWait, listRunContinuations, outwardSelectionRevision, outwardSelectionRevisionKey } from "../runContinuation.js";
 import { listScheduledRoutines, outwardRoutineOwnerKey } from "../scheduledRoutines.js";
-import { retireCollaborationContext } from "../workstreamCollaboration.js";
+import { cancelCollaborationResumptions, retireCollaborationContext } from "../workstreamCollaboration.js";
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 
 export const MANAGED_WORKSTREAM_LIMIT = 100;
@@ -92,7 +92,10 @@ export function updateOutwardWorkstream(
       if (recreated !== session.executionCwd) throw new Error("conversation directory ownership changed");
     }
     const updated = sessions.update(session.sessionId, { title, archived });
-    if (updated && archived === true) retireCollaborationContext(db, identity);
+    if (updated && archived === true) {
+      cancelCollaborationResumptions(db, identity);
+      retireCollaborationContext(db, identity);
+    }
     return updated;
   };
   return archived !== undefined ? withIdleOutwardWorkstreamLane(db, session, modify) : modify();
