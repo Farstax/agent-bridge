@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
+import { currentNativeActorAllowed } from "./interactiveEnv.js";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
@@ -122,7 +123,8 @@ function nativeConversation(db: BridgeDb, id: string, grants?: NativeGrant[]): C
   try {
     const evidence = JSON.parse(db.getSetting(nativeEvidenceKey(id)) ?? "null") as NativeEvidence | null;
     const grant = grantFor(id, grants);
-    if (!evidence || !grant || grant.workspace !== evidence.workspace || grant.actorId !== evidence.actorId) return null;
+    if (!evidence || !grant || grant.workspace !== evidence.workspace || grant.actorId !== evidence.actorId ||
+        !currentNativeActorAllowed(grant.surfaceIdentity, grant.actorId)) return null;
     return { sessionId: id, conversationId: grant.chatKey, cwd: grant.workspace, createdAt: "", native: { ...evidence, ...grant } };
   } catch { return null; }
 }
