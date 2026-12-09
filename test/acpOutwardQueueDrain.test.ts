@@ -101,6 +101,7 @@ describe("outward ACP durable queue ownership", () => {
     const engine = new BridgeEngine({
       kind: "codex", surfaceIdentity, botConfig: { command: "", modelPreference: [] },
       allowedUserIds: new Set([actorId]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
+      hooks: { onCommand: async (command) => command === "/help" ? { text: "help" } : null },
     }, f.db, NO_DELIVERY);
     const turn = { surfaceIdentity, chatKey, actorId, messageId: "authenticated-message", text: "/help", delivery: { chatId, chatType: "private" }, threadId, attachments: [] };
     try {
