@@ -56,9 +56,8 @@ interface TaskPayload {
   questionId?: number;
   execution?: TaskExecutionSelection;
   resumeOn?: "question" | "report" | "both";
-  originTaskId?: number;
   originScope?: string;
-  originConfig?: { model?: string; effort?: string };
+  originConfig?: Omit<TaskExecutionSelection, "provider">;
   executionConfig?: { provider: BotKind; model?: string; effort?: string };
   resumeCancelled?: true;
   /** Provider selected at admission for model/effort-only overrides; actual asking provider on a question. */
@@ -215,7 +214,7 @@ function authorisedTarget(db: BridgeDb, source: CollaborationConversation, targe
 }
 
 /** A retry names the original request, not its mutable execution state. */
-function operationIdentity({ originRunId, effectiveProvider, originTaskId, originScope, originConfig, executionConfig, resumeCancelled, ...request }: TaskPayload): string {
+function operationIdentity({ originRunId, effectiveProvider, originScope, originConfig, executionConfig, resumeCancelled, ...request }: TaskPayload): string {
   return JSON.stringify(request);
 }
 
@@ -284,7 +283,9 @@ export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuth
     const execution = input.execution ? checkedExecution(input.execution) : undefined;
     if (input.resumeOn !== undefined && !["question", "report", "both"].includes(input.resumeOn)) throw new Error("invalid originating task resumption");
     const parent = input.resumeOn ? db.getActiveWorkstreamCollaborationForRun(authority.runId) : null;
-    const originScope = input.resumeOn ? (parent ? collaborationTaskExecution(db, WORKSTREAM_COLLABORATION_PREFIX + parent.id).sessionChatKey : taskScope(source.conversationId, "origin:" + authority.runId)) : undefined;
+    const origin = parent ? collaborationTaskExecution(db, WORKSTREAM_COLLABORATION_PREFIX + parent.id) : undefined;
+    const originScope = input.resumeOn ? origin?.sessionChatKey ?? taskScope(source.conversationId, "origin:" + authority.runId) : undefined;
+    const originConfig = origin && { model: origin.model, effort: origin.effort, context: origin.context };
     const chain = configuredOutwardProviderChain(env);
     if (execution?.provider && !chain.includes(execution.provider)) throw new Error("task provider is not configured for this workspace");
     const selected = getStoredCliPreference(db, endpoint(target));
@@ -293,7 +294,7 @@ export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuth
     return acceptOperation(db, "task", source.cwd, input.operationId, { ...operationPayload(authority, source, target, input.operationId, input.prompt),
       ...(execution && Object.keys(execution).length ? { execution } : {}),
       ...(effectiveProvider ? { effectiveProvider } : {}),
-      ...(input.resumeOn ? { resumeOn: input.resumeOn, originScope, ...(parent ? { originTaskId: parent.id } : {}) } : {}) });
+      ...(input.resumeOn ? { resumeOn: input.resumeOn, originScope, ...(originConfig ? { originConfig } : {}) } : {}) });
   });
 }
 
@@ -348,8 +349,7 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): TaskExecu
     const root = taskReceipt(db, payload.taskId, receipt.authority_scope);
     const origin = db.getRun(root.payload.originRunId);
     if (!origin || !root.payload.originScope) throw new Error("originating task context unavailable");
-    const parentSelection = root.payload.originTaskId ? collaborationTaskExecution(db, WORKSTREAM_COLLABORATION_PREFIX + root.payload.originTaskId) : undefined;
-    return { ...parentSelection, ...root.payload.originConfig, provider: origin.bot as BotKind, sessionChatKey: root.payload.originScope, resumeProvider: origin.bot as BotKind };
+    return { ...root.payload.originConfig, provider: origin.bot as BotKind, sessionChatKey: root.payload.originScope, resumeProvider: origin.bot as BotKind };
   }
   const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, receipt.authority_scope) : { receipt, payload };
   const question = receipt.event_kind === "reply" ? db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId) : null;
@@ -465,7 +465,7 @@ function resumptionAuthority(db: BridgeDb, receipt: EventReceipt, payload: TaskP
 
 /** Capture the actual origin session before another ordinary Run can change
  * its binding. No new session or retained execution slot is created. */
-export function captureCollaborationOriginSession(db: BridgeDb, runId: string, effectiveConfig?: TaskPayload["originConfig"]): void {
+export function captureCollaborationOriginSession(db: BridgeDb, runId: string, effectiveConfig?: Pick<TaskExecutionSelection, "model" | "effort">): void {
   const run = db.getRun(runId);
   if (run?.status !== "done" || !run.session_id) return;
   if (effectiveConfig) {
@@ -487,7 +487,7 @@ export function captureCollaborationOriginSession(db: BridgeDb, runId: string, e
     if (run.surface_identity !== root.source.surfaceIdentity || run.chat_id !== root.source.chatKey) continue;
     persistProviderSession(db, { surfaceIdentity: root.source.surfaceIdentity, chatKey: root.originScope }, run.bot, run.session_id, runId);
     if (effectiveConfig) db.raw.prepare("UPDATE event_receipts SET payload_json = ? WHERE id = ?")
-      .run(JSON.stringify({ ...root, originConfig: effectiveConfig }), row.id);
+      .run(JSON.stringify({ ...root, originConfig: { ...root.originConfig, ...effectiveConfig } }), row.id);
   }
 }
 
@@ -519,7 +519,8 @@ function taskScope(chatKey: string, id: number | string): string {
 }
 
 // Retain settled family history for 30 days. Unresolved questions, pending
-// work and dependent nested resumptions retain their correlation indefinitely.
+// work retain their correlation indefinitely; shared binding scopes remain
+// until the last referencing task is retired.
 // The small immutable receipt key survives compaction: an expired operation
 // cannot be re-admitted, and no task binding survives after its last reference.
 function retireSettledCollaboration(db: BridgeDb, nowMs: number): void {
@@ -535,11 +536,6 @@ function retireSettledCollaboration(db: BridgeDb, nowMs: number): void {
       WHERE receipt.source = 'workstream-collaboration' AND receipt.event_kind IN ('task','reply','question','resume')
         AND receipt.payload_json <> '{}'`).all(cutoff, cutoff) as Array<Pick<EventReceipt, "id" | "event_kind" | "status" | "payload_json"> & { recent: number }>;
     const entries = rows.map(row => ({ ...row, payload: JSON.parse(row.payload_json) as TaskPayload }));
-    const byId = new Map(entries.map(row => [row.id, row]));
-    const protectedRoots = new Set(entries.flatMap(row => {
-      const parent = row.payload.originTaskId && byId.get(row.payload.originTaskId);
-      return parent ? [parent.event_kind === "task" ? parent.id : parent.payload.taskId!] : [];
-    }));
     const groups = new Map<number, typeof entries>();
     for (const row of entries) {
       const rootId = row.event_kind === "task" ? row.id : row.payload.taskId;
@@ -552,7 +548,7 @@ function retireSettledCollaboration(db: BridgeDb, nowMs: number): void {
       { endpoint: row.payload.destination, scope: taskScope(row.payload.destination.chatKey, row.id) },
       ...(row.payload.originScope ? [{ endpoint: row.payload.source, scope: row.payload.originScope }] : []),
     ];
-    const candidates = entries.filter(row => row.event_kind === "task" && !protectedRoots.has(row.id) &&
+    const candidates = entries.filter(row => row.event_kind === "task" &&
       groups.get(row.id)!.every(item => !item.recent && ["completed", "failed", "cancelled", "ambiguous"].includes(item.status)));
     const retired = new Set(candidates.map(root => root.id));
     const compact = db.raw.prepare("UPDATE event_receipts SET payload_json = '{}' WHERE id = ?");
