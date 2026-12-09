@@ -78,6 +78,9 @@ describe("EventStore", () => {
     expect(JSON.parse(requestWorkstreamCollaboration(["list"], env))).toEqual([{ sessionId: target.sessionId, title: null }]);
     const accepted = JSON.parse(requestWorkstreamCollaboration(["delegate", request.operationId, target.sessionId, request.prompt], env));
     const receipt = db.getEventReceipt(accepted.receiptId)!;
+    expect(receipt).toMatchObject({ event_id: request.operationId, authority_scope: cwd });
+    expect(JSON.parse(receipt.payload_json)).not.toHaveProperty("operationId");
+    expect(JSON.parse(receipt.payload_json)).not.toHaveProperty("workspace");
     const payload = receipt.payload_json;
     const { listQueuedDisplay } = await import("../src/acpServer/queuedDisplay.js");
     const assertReport = (status: string, runId: string, detail?: string) => {
