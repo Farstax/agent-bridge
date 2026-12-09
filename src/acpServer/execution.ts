@@ -1048,7 +1048,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     };
     const correlationKeys = [...new Set([idempotencyKey, capacityReceiptKey,
       input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}` : undefined].filter((key): key is string => Boolean(key)))];
-    const stopped = () => active?.augmentCancelled ? "user" : active?.cancelRequested ? active.cancelReason ?? "shutdown"
+    const collaborationAuthorised = (completedRunId?: string) => !collaborationKey ||
+      authorisedOutwardCollaboration(db, collaborationKey, input.session, queued && !input.ordinaryResume ? input.prompt : undefined, completedRunId);
+    const stopped = () => db.getRun(runId)?.status === "running" && !collaborationAuthorised()
+      ? "collaboration authority revoked"
+      : active?.augmentCancelled ? "user" : active?.cancelRequested ? active.cancelReason ?? "shutdown"
       : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user"
         : executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getCancellation(executionLane(input.session.conversationId))?.mode === "augment" ? "user" : null;
     const settle = (
@@ -1140,7 +1144,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         // Run persistence belongs to the existing shared EventStore. Keep
         // ACP receipt/claim correlation in this same fenced transaction.
-        if (collaborationKey && (!this.options.providerChain.includes(provider) || (taskExecution?.resumeProvider && taskExecution.sessionChatKey && !lookupProviderSession(db, { ...identity, chatKey: taskExecution.sessionChatKey }, provider)) || !authorisedOutwardCollaboration(db, collaborationKey, input.session, queued && !input.ordinaryResume ? input.prompt : undefined))) {
+        if (collaborationKey && (!this.options.providerChain.includes(provider) || (taskExecution?.resumeProvider && taskExecution.sessionChatKey && !lookupProviderSession(db, { ...identity, chatKey: taskExecution.sessionChatKey }, provider)) || !collaborationAuthorised())) {
           if (queued) {
             refuseQueuedMessage(db, lane, { id: queued.id, chatKey: lane.chatKey, scheduledOccurrenceKey: queued.key },
               { status: "failed", reason: "collaboration_authority_lost" });
@@ -1262,7 +1266,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const enqueueUpdate = (update: OutwardUpdate): void => {
         updateChain = updateChain.then(() => db.getLatestRunForConversation({
           surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.session.conversationId,
-        })?.run_id === runId
+        })?.run_id === runId && collaborationAuthorised(runId)
           ? sendUpdate(update) : undefined).catch(() => undefined);
       };
       let previewEmitted = false;
@@ -1340,7 +1344,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // A disconnected client lost delivery, not the authority of its
         // already admitted Run. Only an explicit request cancellation or
         // the durable Stop/ownership fence suppresses recovery.
-        mayContinueRecovery: () => !active?.cancelRequested && !isAcpRequestCancelled(input.signal)
+        ...(collaborationKey ? { collaborationAuthorised: () => collaborationAuthorised() } : {}),
+        mayContinueRecovery: () => collaborationAuthorised() && !active?.cancelRequested && !isAcpRequestCancelled(input.signal)
           && !db.getSetting(stopFenceKey(input.session.conversationId)) && db.ownsLock(lane),
         onProviderExecutionStarted: resetAttemptPresentation,
         onAnswerDelta: input.answerPreview === true ? (delta) => {
