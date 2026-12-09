@@ -998,7 +998,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let routineKey: string | undefined;
     let provider: BotKind;
     let collaborationKey: string | undefined;
-    let taskExecution: ReturnType<typeof collaborationTaskExecution>;
+    let taskExecution: ReturnType<typeof collaborationTaskExecution> | undefined;
     try {
       capacityReceiptKey = input.capacityResume ? listRunContinuations(db, OUTWARD_ACP_SURFACE)
         .find((wait) => wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
