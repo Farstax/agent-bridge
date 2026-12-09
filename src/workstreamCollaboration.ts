@@ -11,7 +11,7 @@ import { getStoredCliPreference } from "./interactiveBot.js";
 import type { BotKind } from "./types.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
 import { BridgeOutwardAcpPromptExecutor } from "./acpServer/execution.js";
-import { createOutwardWorkstream, updateOutwardWorkstream, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
+import { createOutwardWorkstream, updateOutwardWorkstream, cleanupArchivedWorkstream, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
 import { lookupProviderSession, persistProviderSession, clearWorkstreamTaskSessions } from "./providers/sessionRuntime.js";
 import { deleteConversationDirectory } from "./conversationDirectory.js";
 
@@ -665,6 +665,10 @@ export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: 
  * Workstream controls as Desk; the receipt makes each command idempotent. */
 function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, args: string[], env: NodeJS.ProcessEnv): string {
   let newSession: OutwardAcpSessionRecord | undefined;
+  const sessions = new OutwardAcpSessionRepository(db.raw);
+  const chain = configuredOutwardProviderChain(env);
+  const control = new BridgeOutwardAcpPromptExecutor({ db, providerChain: chain, lookupSession: id => sessions.get(id),
+    createEngine: () => { throw new Error("management cannot execute a provider"); } });
   const execute = () => {
     const source = activeSource(db, authority);
     const [command, operationId, targetOrTitle, titleOrProvider, providerArg] = args;
@@ -673,9 +677,7 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
     const archiving = command === "archive";
     const title = archiving ? undefined : titleParam({ title: creating ? targetOrTitle : titleOrProvider });
     const provider = creating ? titleOrProvider : providerArg;
-    const chain = configuredOutwardProviderChain(env);
     if (provider && !chain.includes(provider as BotKind)) throw new Error("provider is not configured for this workspace");
-    const sessions = new OutwardAcpSessionRepository(db.raw);
     const payload = { version: 1, source: endpoint(source), workspace: source.cwd, command, operationId,
       ...(creating ? {} : { targetSessionId: targetOrTitle }), title, provider };
     const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([source.native ? source.sessionId : source.conversationId, operationId]);
@@ -683,10 +685,8 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
     if (prior) {
       if (prior.source !== "workstream-collaboration" || prior.event_kind !== command || prior.status !== "completed" ||
           prior.payload_json !== JSON.stringify(payload) || !prior.result_reference) throw new Error("collaboration operation ID already names different work");
-      return JSON.stringify({ sessionId: prior.result_reference });
+      return prior.result_reference;
     }
-    const control = new BridgeOutwardAcpPromptExecutor({ db, providerChain: chain, lookupSession: id => sessions.get(id),
-      createEngine: () => { throw new Error("management cannot execute a provider"); } });
     const session = creating
       ? (newSession = sessions.get(createOutwardWorkstream(sessions, source.cwd, MANAGED_WORKSTREAM_LIMIT))!)
       : authorisedTarget(db, source, targetOrTitle);
@@ -699,9 +699,10 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
       payload_json: JSON.stringify(payload), authority_scope: source.cwd });
     if (!created || !db.claimEventReceiptDispatch(receipt.id)) throw new Error("management receipt authority lost");
     db.finishEventReceipt(receipt.id, { status: "completed", result_reference: session.sessionId, preservePayload: true });
-    return JSON.stringify({ sessionId: session.sessionId });
+    return session.sessionId;
   };
-  try { return db.runInTransaction(execute); }
+  let sessionId: string;
+  try { sessionId = db.runInTransaction(execute); }
   catch (error) {
     // The filesystem is outside SQLite rollback. Reclaim only the directory
     // of a newly created session whose persistence did not survive.
@@ -710,6 +711,8 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
     }
     throw error;
   }
+  if (args[0] === "archive") cleanupArchivedWorkstream(sessions, control, sessionId);
+  return JSON.stringify({ sessionId });
 }
 
 /** Agent-facing commands use the same runtime-issued identity and lane
