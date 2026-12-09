@@ -11,7 +11,7 @@ import type { BotKind } from "./types.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
 import { BridgeOutwardAcpPromptExecutor } from "./acpServer/execution.js";
 import { createOutwardWorkstream, updateOutwardWorkstream, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
-import { lookupProviderSession, persistProviderSession, clearWorkstreamTaskSessions } from "./providers/sessionRuntime.js";
+import { lookupProviderSession, persistProviderSession } from "./providers/sessionRuntime.js";
 
 export interface CollaborationRunAuthority {
   runId: string;
@@ -468,7 +468,6 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
       : authorisedTarget(db, source, targetOrTitle);
     if (provider) control.selectProvider(session, provider);
     updateOutwardWorkstream(sessions, control, session, { title, ...(archiving ? { archived: true } : {}) });
-    if (archiving) clearWorkstreamTaskSessions(db, endpoint(session));
     const now = new Date().toISOString();
     const { receipt, created } = db.admitEventReceipt({ event_id: operationId, source: "workstream-collaboration",
       event_kind: command, idempotency_key: idempotencyKey, received_at: now, occurred_at: now,
