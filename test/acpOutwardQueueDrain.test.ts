@@ -125,8 +125,11 @@ describe("outward ACP durable queue ownership", () => {
         expect(f.executor.status(source).historyRevision).toBe(afterReport.historyRevision);
         expect(getRun).not.toHaveBeenCalled();
       } finally { getRun.mockRestore(); }
-      f.db.pruneSettledEventReceipts("workstream-collaboration", new Date(Date.now() + 1000).toISOString());
-      expect(f.executor.status(source).historyRevision).not.toBe(afterReport.historyRevision);
+      // The ordinary ingress receipt expiry must not erase task identity,
+      // durable reports or the operation-id deduplication authority.
+      expect(f.db.pruneSettledEventReceipts("workstream-collaboration", new Date(Date.now() + 1000).toISOString())).toBe(0);
+      expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
+      expect(f.executor.status(source).historyRevision).toBe(afterReport.historyRevision);
     } finally { release(); await active.catch(() => undefined); await f.executor.shutdown(); f.cleanup(); }
   });
 
