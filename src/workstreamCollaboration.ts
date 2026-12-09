@@ -9,6 +9,9 @@ import { configuredOutwardProviderChain, interactiveChainKinds } from "./provide
 import { getStoredCliPreference } from "./interactiveBot.js";
 import type { BotKind } from "./types.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
+import { BridgeOutwardAcpPromptExecutor } from "./acpServer/execution.js";
+import { createOutwardWorkstream, updateOutwardWorkstream, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
+import { clearWorkstreamTaskSessions } from "./providers/sessionRuntime.js";
 
 export interface CollaborationRunAuthority {
   runId: string;
@@ -325,6 +328,47 @@ export function listCollaborationMessages(db: BridgeDb, session: OutwardAcpSessi
     });
 }
 
+/** Agent management reuses ordinary session creation and the same fenced
+ * Workstream controls as Desk; the receipt makes each command idempotent. */
+function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, args: string[], env: NodeJS.ProcessEnv): string {
+  return db.runInTransaction(() => {
+    const source = activeSource(db, authority);
+    const [command, operationId, targetOrTitle, titleOrProvider, providerArg] = args;
+    if (!/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) throw new Error("invalid collaboration operation ID");
+    const creating = command === "create";
+    const archiving = command === "archive";
+    const title = archiving ? undefined : titleParam({ title: creating ? targetOrTitle : titleOrProvider });
+    const provider = creating ? titleOrProvider : providerArg;
+    const chain = configuredOutwardProviderChain(env);
+    if (provider && !chain.includes(provider as BotKind)) throw new Error("provider is not configured for this workspace");
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const payload = { version: 1, source: endpoint(source), workspace: source.cwd, command, operationId,
+      ...(creating ? {} : { targetSessionId: targetOrTitle }), title, provider };
+    const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([source.conversationId, operationId]);
+    const prior = db.getEventReceiptByIdempotencyKey(idempotencyKey);
+    if (prior) {
+      if (prior.source !== "workstream-collaboration" || prior.event_kind !== command || prior.status !== "completed" ||
+          prior.payload_json !== JSON.stringify(payload) || !prior.result_reference) throw new Error("collaboration operation ID already names different work");
+      return JSON.stringify({ sessionId: prior.result_reference });
+    }
+    const control = new BridgeOutwardAcpPromptExecutor({ db, providerChain: chain, lookupSession: id => sessions.get(id),
+      createEngine: () => { throw new Error("management cannot execute a provider"); } });
+    const session = creating
+      ? sessions.get(createOutwardWorkstream(sessions, source.cwd, MANAGED_WORKSTREAM_LIMIT))!
+      : authorisedTarget(db, source, targetOrTitle);
+    if (provider) control.selectProvider(session, provider);
+    updateOutwardWorkstream(sessions, control, session, { title, ...(archiving ? { archived: true } : {}) });
+    if (archiving) clearWorkstreamTaskSessions(db, endpoint(session));
+    const now = new Date().toISOString();
+    const { receipt, created } = db.admitEventReceipt({ event_id: operationId, source: "workstream-collaboration",
+      event_kind: command, idempotency_key: idempotencyKey, received_at: now, occurred_at: now,
+      payload_json: JSON.stringify(payload), authority_scope: source.cwd });
+    if (!created || !db.claimEventReceiptDispatch(receipt.id)) throw new Error("management receipt authority lost");
+    db.finishEventReceipt(receipt.id, { status: "completed", result_reference: session.sessionId, preservePayload: true });
+    return JSON.stringify({ sessionId: session.sessionId });
+  });
+}
+
 /** Agent-facing commands use the same runtime-issued identity and lane
  * credentials as the existing context/outcome helpers. No identity or
  * filesystem scope is accepted as a command argument. */
@@ -355,13 +399,16 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
     if (command === "inbox" && args.length === 1) {
       return JSON.stringify(db.runInTransaction(() => listCollaborationMessages(db, activeSource(db, authority))));
     }
+    if ((command === "create" && (args.length === 3 || args.length === 4)) ||
+        (command === "configure" && (args.length === 4 || args.length === 5)) ||
+        (command === "archive" && args.length === 3)) return manageWorkstream(db, authority, args, env);
     const receipt = command === "delegate" && (args.length === 4 || args.length === 5)
       ? delegateWorkstream(db, authority, { operationId, targetSessionId, prompt, ...(args.length === 5 ? { execution: JSON.parse(args[4]) } : {}) }, env)
       : command === "ask" && args.length === 3
         ? askWorkstream(db, authority, operationId, targetSessionId)
         : command === "reply" && args.length === 4
           ? replyWorkstream(db, authority, operationId, targetSessionId, prompt) : null;
-    if (!receipt) throw new Error("expected list, inbox, delegate OPERATION_ID SESSION_ID TASK_TEXT [EXECUTION_JSON], ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
+    if (!receipt) throw new Error("expected list, inbox, create OPERATION_ID TITLE [PROVIDER], configure OPERATION_ID SESSION_ID TITLE [PROVIDER], archive OPERATION_ID SESSION_ID, delegate OPERATION_ID SESSION_ID TASK_TEXT [EXECUTION_JSON], ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
     return JSON.stringify({ operationId: receipt.event_id, receiptId: receipt.id, receiptStatus: receipt.status, runId: receipt.run_id });
   } finally { db.close(); }
 }
