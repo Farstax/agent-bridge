@@ -6,6 +6,13 @@ export interface CollaborationMessageFilter {
   unclaimedDeliveryPrefix?: string;
 }
 
+// A question is visible to its destination; a report to its source.
+const recipient = "CASE WHEN event_kind = 'question' THEN '$.destination' ELSE '$.source' END";
+const visibleMessage = `source = 'workstream-collaboration' AND (
+  (event_kind IN ('task','reply') AND status IN ('completed','failed','cancelled','ambiguous'))
+  OR (event_kind = 'question' AND status IN ('dispatching','completed','cancelled')))`;
+const recipientField = (field: string) => `json_extract(payload_json, (${recipient}) || '.${field}')`;
+
 export class EventReceiptRepository {
   constructor(private readonly db: Database.Database) {}
 
@@ -91,34 +98,33 @@ export class EventReceiptRepository {
     ).get(source, status) as { n: number }).n);
   }
 
-  private collaborationMessageRows<T>(columns: string, workspace: string, sessionId: string, chatKey: string, surface = "acp:outward", filter?: CollaborationMessageFilter): T[] {
-    return this.db.prepare(`SELECT ${columns} FROM event_receipts
-      WHERE source = 'workstream-collaboration' AND authority_scope = ? AND (
-        (event_kind IN ('task','reply') AND status IN ('completed','failed','cancelled','ambiguous')
-          AND json_extract(payload_json, '$.source.sessionId') = ?
-          AND json_extract(payload_json, '$.source.chatKey') = ?
-          AND json_extract(payload_json, '$.source.surfaceIdentity') = ?)
-        OR (event_kind = 'question' AND status IN ('dispatching','completed','cancelled')
-          AND json_extract(payload_json, '$.destination.sessionId') = ?
-          AND json_extract(payload_json, '$.destination.chatKey') = ?
-          AND json_extract(payload_json, '$.destination.surfaceIdentity') = ?))
+  listCollaborationMessages(workspace: string, sessionId: string, chatKey: string, surface = "acp:outward", filter?: CollaborationMessageFilter): EventReceipt[] {
+    return this.db.prepare(`SELECT * FROM event_receipts
+      WHERE ${visibleMessage} AND authority_scope = ?
+        AND ${recipientField("sessionId")} = ? AND ${recipientField("chatKey")} = ? AND ${recipientField("surfaceIdentity")} = ?
       ${filter?.receiptId !== undefined ? "AND id = ?" : ""}
       ${filter?.unclaimedDeliveryPrefix ? `AND NOT EXISTS (SELECT 1 FROM event_receipts sent
         WHERE sent.idempotency_key = ? || json_array('delivery', ?, 'collaboration-' || CASE event_receipts.event_kind
           WHEN 'question' THEN 'question:' ELSE 'report:' END || event_receipts.id))` : ""}
-      ORDER BY id`).all(workspace, sessionId, chatKey, surface, sessionId, chatKey, surface,
+      ORDER BY id`).all(workspace, sessionId, chatKey, surface,
         ...(filter?.receiptId !== undefined ? [filter.receiptId] : []),
-        ...(filter?.unclaimedDeliveryPrefix ? [filter.unclaimedDeliveryPrefix, sessionId] : [])) as T[];
+        ...(filter?.unclaimedDeliveryPrefix ? [filter.unclaimedDeliveryPrefix, sessionId] : [])) as EventReceipt[];
   }
 
-  listCollaborationMessages(workspace: string, sessionId: string, chatKey: string, surface = "acp:outward", filter?: CollaborationMessageFilter): EventReceipt[] {
-    return this.collaborationMessageRows<EventReceipt>("*", workspace, sessionId, chatKey, surface, filter);
-  }
-
-  collaborationMessageRevision(workspace: string, sessionId: string, chatKey: string): unknown[] {
-    // Receipt payloads and terminal Run evidence are immutable. Status changes
-    // (including answered questions) and retained row deletion change this key.
-    return this.collaborationMessageRows("id, status, result_reference", workspace, sessionId, chatKey);
+  collaborationMessageRevisions(sessions: readonly { sessionId: string; conversationId: string; cwd: string }[]): unknown[][] {
+    // One scan for the requested list, projecting only revision evidence and
+    // recipient identity; do not return receipt payloads or Run evidence.
+    const scopeKey = (cwd: string, sessionId: string, chatKey: string) => JSON.stringify([cwd, sessionId, chatKey]);
+    const revisions = new Map(sessions.map(session => [scopeKey(session.cwd, session.sessionId, session.conversationId), [] as unknown[]]));
+    const workspaces = JSON.stringify([...new Set(sessions.map(session => session.cwd))]);
+    const rows = this.db.prepare(`SELECT authority_scope AS cwd, ${recipientField("sessionId")} AS sessionId,
+      ${recipientField("chatKey")} AS chatKey, id, status, result_reference FROM event_receipts
+      WHERE ${visibleMessage} AND authority_scope IN (SELECT value FROM json_each(?))
+        AND ${recipientField("surfaceIdentity")} = 'acp:outward' ORDER BY id`).all(workspaces) as Array<{
+          cwd: string; sessionId: string; chatKey: string; id: number; status: string; result_reference: string | null;
+        }>;
+    for (const { cwd, sessionId, chatKey, ...revision } of rows) revisions.get(scopeKey(cwd, sessionId, chatKey))?.push(revision);
+    return sessions.map(session => revisions.get(scopeKey(session.cwd, session.sessionId, session.conversationId))!);
   }
 
   getActiveCollaborationForRun(runId: string): EventReceipt | null {

@@ -40,7 +40,7 @@ import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
-import { queuedHistoryRevision, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
+import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
@@ -366,7 +366,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const continuations = listRunContinuations(this.options.db, OUTWARD_ACP_SURFACE)
       .filter((item) => item.chatKey === session.conversationId && (item.outward?.sessionId === session.sessionId || item.outwardSessionId === session.sessionId));
     return this.statusWithContinuations(session, continuations, this.availableProviderSnapshot(),
-      this.options.db.pendingMsgQueuedCount(OUTWARD_ACP_SURFACE, session.conversationId));
+      this.options.db.pendingMsgQueuedCount(OUTWARD_ACP_SURFACE, session.conversationId), queuedHistoryRevisions(this.options.db, [session])[0]);
   }
 
   statusMany(sessions: readonly OutwardAcpSessionRecord[]): OutwardWorkstreamStatus[] {
@@ -382,11 +382,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (group) group.push(item);
       else byWorkstream.set(key, [item]);
     }
-    return sessions.map((session) => this.statusWithContinuations(
+    const historyRevisions = queuedHistoryRevisions(this.options.db, sessions);
+    return sessions.map((session, index) => this.statusWithContinuations(
       session,
       byWorkstream.get(`${session.conversationId}\0${session.sessionId}`) ?? [],
       availableProviders,
-      queuedCounts.get(session.conversationId) ?? 0,
+      queuedCounts.get(session.conversationId) ?? 0, historyRevisions[index],
     ));
   }
 
@@ -399,6 +400,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     continuations: readonly RunContinuation[],
     availableProviders: ReadonlySet<BotKind> | null,
     queued: number,
+    historyRevision: string,
   ): OutwardWorkstreamStatus {
     const { db, providerChain, isProviderAvailable } = this.options;
     const providerIsAvailable = (provider: BotKind): boolean => availableProviders
@@ -426,7 +428,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       ? storedProvider as BotKind : providerChain[0];
     return {
       state,
-      historyRevision: queuedHistoryRevision(db, session),
+      historyRevision,
       queued,
       selectedProvider,
       hasProviderPreference: storedProvider !== null,

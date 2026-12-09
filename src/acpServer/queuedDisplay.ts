@@ -82,12 +82,11 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
 
 /** Status polls need only immutable display row identities and mutable states.
  * Do not load report bodies, reconstruct evidence or fetch each settled Run. */
-export function queuedHistoryRevision(db: BridgeDb, session: { sessionId: string; conversationId: string; cwd: string }): string {
-  const prefix = sessionPrefix(session.sessionId);
-  const queued = db.raw.prepare(
-    "SELECT key, json_extract(value, '$.state') AS state FROM settings WHERE key >= ? AND key < ? ORDER BY key",
-  ).all(prefix, `${prefix}\uffff`);
-  const receipts = new EventReceiptRepository(db.raw)
-    .collaborationMessageRevision(session.cwd, session.sessionId, session.conversationId);
-  return createHash("sha256").update(JSON.stringify([queued, receipts])).digest("hex");
+export function queuedHistoryRevisions(db: BridgeDb, sessions: readonly { sessionId: string; conversationId: string; cwd: string }[]): string[] {
+  const receipts = new EventReceiptRepository(db.raw).collaborationMessageRevisions(sessions);
+  const queued = db.raw.prepare("SELECT key, json_extract(value, '$.state') AS state FROM settings WHERE key >= ? AND key < ? ORDER BY key");
+  return sessions.map((session, index) => {
+    const prefix = sessionPrefix(session.sessionId);
+    return createHash("sha256").update(JSON.stringify([queued.all(prefix, `${prefix}\uffff`), receipts[index]])).digest("hex");
+  });
 }
