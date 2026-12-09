@@ -410,6 +410,7 @@ export class BridgeDb {
       reason: "interrupted_owner", errorMessage: "Process interrupted by bridge restart",
       reconciledAt: now, processState: "absent", lockState: "absent",
     })) throw new ReconciliationLostRace();
+    this.cancelCollaborationQuestions("originRunId", run.run_id);
     this._auditRecovery("run", run.run_id, { status: "running", processState: "absent", containmentState: "proven" }, { status: "failed" });
   }
 
@@ -549,11 +550,19 @@ export class BridgeDb {
   }
 
   updateRunFailed(runId: string, error: string): boolean {
-    return this.runs.updateRunFailed(runId, error);
+    return this.runInTransaction(() => {
+      if (!this.runs.updateRunFailed(runId, error)) return false;
+      this.cancelCollaborationQuestions("originRunId", runId);
+      return true;
+    });
   }
 
   updateRunCancelled(runId: string, reason: string): boolean {
-    return this.runs.updateRunCancelled(runId, reason);
+    return this.runInTransaction(() => {
+      if (!this.runs.updateRunCancelled(runId, reason)) return false;
+      this.cancelCollaborationQuestions("originRunId", runId);
+      return true;
+    });
   }
 
   insertEvent(runId: string, seq: number, type: string, timestamp: string, payload: any): void {
@@ -708,6 +717,10 @@ export class BridgeDb {
     return this.eventReceipts.claimDispatch(id);
   }
 
+  cancelCollaborationQuestions(scope: "originRunId" | "taskId", id: string | number): void {
+    this.eventReceipts.cancelCollaborationQuestions(scope, id);
+  }
+
   finishEventReceipt(id: number, input: Parameters<EventReceiptRepository["finish"]>[1]): void {
     this.eventReceipts.finish(id, input);
   }
@@ -843,6 +856,7 @@ export class BridgeDb {
         if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
           reason: options.reason, reconciledAt: now, processState: "absent", lockState: "absent",
         })) throw new ReconciliationLostRace();
+        this.cancelCollaborationQuestions("originRunId", run.run_id);
         reconciled.push(run.run_id);
         // Reconciliation executes while the all-role idle fence is held.
         // Continuation settings are intentionally write-fenced until a

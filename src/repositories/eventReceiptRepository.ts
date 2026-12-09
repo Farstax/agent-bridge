@@ -73,6 +73,13 @@ export class EventReceiptRepository {
     ).run(input.status, input.result_reference ?? null, input.error_class ?? null, id);
   }
 
+  /** Retire only unanswered questions whose exact Run or root task lost reply authority. */
+  cancelCollaborationQuestions(scope: "originRunId" | "taskId", id: string | number): void {
+    this.db.prepare(`UPDATE event_receipts SET status = 'cancelled', result_reference = NULL, error_class = 'asking task unavailable'
+      WHERE source = 'workstream-collaboration' AND event_kind = 'question' AND status = 'dispatching'
+        AND json_extract(payload_json, ?) = ?`).run("$." + scope, id);
+  }
+
   /** Retention for settled receipts; returns the number removed. */
   pruneSettled(source: string, olderThanIso: string): number {
     // Collaboration receipts are durable task/operation identity and history,

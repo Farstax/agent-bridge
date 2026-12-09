@@ -564,13 +564,8 @@ export function settleCollaborationTask(
   });
   const settled = db.getEventReceipt(receipt.id);
   if (settled && ["completed", "cancelled", "failed", "ambiguous"].includes(settled.status)) {
-    if (settled.status !== "completed") {
-      const questions = db.raw.prepare(`SELECT id FROM event_receipts
-        WHERE source = 'workstream-collaboration' AND event_kind = 'question' AND status = 'dispatching'
-          AND (json_extract(payload_json, '$.originRunId') = ?
-            OR (? = 'task' AND json_extract(payload_json, '$.taskId') = ?))`)
-        .all(runId ?? null, settled.event_kind, settled.id) as Array<{ id: number }>;
-      for (const { id } of questions) db.finishEventReceipt(id, { status: "cancelled", error_class: "asking task unavailable", preservePayload: true });
+    if (settled.status !== "completed" && settled.event_kind === "task") {
+      db.cancelCollaborationQuestions("taskId", settled.id);
     }
     requestCollaborationResumption(db, settled);
   }
