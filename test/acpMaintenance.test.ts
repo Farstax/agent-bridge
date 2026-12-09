@@ -22,6 +22,12 @@ describe("ACP maintenance owner", () => {
       const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:s" };
       db.setSession(identity, "codex", "expired");
       db.raw.prepare("UPDATE bridge_state SET codex_session_created_at = datetime('now', '-8 days')").run();
+      const task = { ...identity, chatKey: 'workstream-task:["acp:s",1]' };
+      db.setSession(task, "codex", "task-native");
+      db.putAcpSessionBinding({ surfaceIdentity: task.surfaceIdentity, conversationId: task.chatKey, providerId: "claude", acpSessionId: "task-acp", runId: null });
+      db.putAcpSessionBinding({ surfaceIdentity: identity.surfaceIdentity, conversationId: identity.chatKey, providerId: "claude", acpSessionId: "ordinary-acp", runId: null });
+      db.raw.prepare("UPDATE bridge_state SET codex_session_created_at = datetime('now', '-8 days')").run();
+      db.raw.prepare("UPDATE acp_session_bindings SET updated_at = datetime('now', '-8 days')").run();
       db.close();
       const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
       const staging = join(child, ".agent-bridge-attachments-stale");
@@ -51,7 +57,10 @@ describe("ACP maintenance owner", () => {
       expect(existsSync(otherStaging)).toBe(false);
       const check = openDb(database, { databaseRole: "interactive" });
       try {
-        expect(check.raw.prepare("SELECT codex_session_id FROM bridge_state").get()).toEqual({ codex_session_id: null });
+        expect(check.getSession(identity, "codex")).toBeNull();
+        expect(check.getAcpSessionBinding(identity, "claude")).toBeNull();
+        expect(check.getSession(task, "codex")).toBe("task-native");
+        expect(check.getAcpSessionBinding(task, "claude")?.acpSessionId).toBe("task-acp");
       } finally { check.close(); }
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
