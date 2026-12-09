@@ -973,7 +973,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (receipt) collaborationKey = WORKSTREAM_COLLABORATION_PREFIX + receipt.id;
       }
       if (collaborationKey) taskExecution = collaborationTaskExecution(db, collaborationKey);
-      provider = input.ordinaryResume?.provider ?? taskExecution?.resumeProvider ?? taskExecution?.provider ?? this.selectedProvider(input.session);
+      provider = input.ordinaryResume?.provider ?? taskExecution?.provider ?? this.selectedProvider(input.session);
     } catch (error) {
       executionCapacity.release();
       if (!queued && db.ownsLock(lane)) db.unlock(lane);

@@ -915,8 +915,8 @@ export class BridgeEngine {
     const collaborationAuthorised = () => !collaborationKey || authorisedNativeCollaboration(this.db, collaborationKey, this.surfaceIdentity,
       { chatKey, chatId, chatType, threadId, userId, prompt: collaborationWake ? undefined : rawPrompt }, this.opts.allowedUserIds);
     const taskExecution = collaborationKey && collaborationAuthorised() ? collaborationTaskExecution(this.db, collaborationKey) : undefined;
-    const taskSelection = taskExecution ? { ...taskExecution, provider: collaborationWake ? ordinaryWake!.provider : taskExecution.provider ?? this._executionKind() } : undefined;
-    const selectedProvider = collaborationWake ? ordinaryWake!.provider : taskExecution?.resumeProvider ?? taskExecution?.provider;
+    const taskSelection = taskExecution ? { ...taskExecution, provider: taskExecution.provider ?? this._executionKind() } : undefined;
+    const selectedProvider = collaborationWake ? ordinaryWake!.provider : taskExecution?.provider;
     const bindingChatKey = taskSelection?.sessionChatKey ?? chatKey;
     const sessionId = isRouteableKind(this.kind) ? lookupEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, this.kind) : null;
     if (collaborationKey && (!collaborationAuthorised() || (selectedProvider && selectedProvider !== this._executionKind()) ||

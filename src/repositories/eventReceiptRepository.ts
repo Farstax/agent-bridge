@@ -73,8 +73,16 @@ export class EventReceiptRepository {
     ).run(input.status, input.result_reference ?? null, input.error_class ?? null, id);
   }
 
-  /** Retire only unanswered questions whose exact Run or root task lost reply authority. */
+  /** Retire questions and their unstarted replies when the asking context is lost. */
   cancelCollaborationQuestions(scope: "originRunId" | "taskId", id: string | number): void {
+    this.db.prepare(`UPDATE event_receipts AS reply SET status = 'cancelled', error_class = 'asking context unavailable'
+      WHERE reply.source = 'workstream-collaboration' AND reply.event_kind = 'reply' AND reply.status = 'dispatching'
+        AND EXISTS (SELECT 1 FROM event_receipts AS question
+          WHERE question.id = json_extract(reply.payload_json, '$.questionId')
+            AND question.source = reply.source AND question.authority_scope = reply.authority_scope
+            AND question.event_kind = 'question' AND question.status = 'completed'
+            AND question.result_reference = CAST(reply.id AS TEXT)
+            AND json_extract(question.payload_json, ?) = ?)`).run("$." + scope, id);
     this.db.prepare(`UPDATE event_receipts SET status = 'cancelled', result_reference = NULL, error_class = 'asking task unavailable'
       WHERE source = 'workstream-collaboration' AND event_kind = 'question' AND status = 'dispatching'
         AND json_extract(payload_json, ?) = ?`).run("$." + scope, id);

@@ -367,13 +367,12 @@ function runConfiguration(db: BridgeDb, runId: string | undefined): TaskExecutio
   if (run?.status !== "done") return undefined;
   const event = db.raw.prepare("SELECT payload_json FROM bridge_events WHERE run_id = ? AND type = 'run.completed' ORDER BY seq DESC LIMIT 1")
     .get(runId) as { payload_json: string } | undefined;
-  if (!event) return undefined;
-  const { requestedConfig, effectiveConfig } = JSON.parse(event.payload_json) as RunCompletedEvent;
-  return requestedConfig || effectiveConfig ? {
+  const { requestedConfig, effectiveConfig } = event ? JSON.parse(event.payload_json) as RunCompletedEvent : {};
+  return {
     provider: run.bot as BotKind,
     model: effectiveConfig?.model ?? requestedConfig?.model,
     effort: effectiveConfig?.effort ?? requestedConfig?.effort,
-  } : undefined;
+  };
 }
 
 /** Read selection from the original task receipt, including explicit replies. */
@@ -381,23 +380,22 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): TaskExecu
   const receipt = db.getWorkstreamCollaborationReceipt(key);
   if (!receipt || receipt.payload_json === "{}") throw new Error("collaboration receipt unavailable");
   const payload = JSON.parse(receipt.payload_json) as TaskPayload;
-  if (receipt.event_kind === "resume") {
-    const root = retainedTask(db, payload.taskId, receipt.authority_scope);
-    const origin = db.getRun(root.payload.originRunId);
-    if (!origin || !root.payload.originScope) throw new Error("originating task context unavailable");
-    return { ...(root.payload.originContext ? { context: root.payload.originContext } : {}), ...runConfiguration(db, root.payload.originRunId), provider: origin.bot as BotKind, sessionChatKey: root.payload.originScope, resumeProvider: origin.bot as BotKind };
-  }
-  const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, receipt.authority_scope) : { receipt, payload };
-  const question = receipt.event_kind === "reply" ? db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId) : null;
+  const resume = receipt.event_kind === "resume";
+  const reply = receipt.event_kind === "reply";
+  const root = resume ? retainedTask(db, payload.taskId, receipt.authority_scope)
+    : reply ? taskReceipt(db, payload.taskId, receipt.authority_scope) : { receipt, payload };
+  const question = reply ? db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId) : null;
   const asked = question ? JSON.parse(question.payload_json) as TaskPayload : null;
-  const resumeProvider = asked ? db.getRun(asked.originRunId)?.bot as BotKind | undefined : undefined;
-  const selection = checkedExecution(root.payload.execution ?? {});
-  const snapshot = runConfiguration(db, payload.configurationRunId) ?? runConfiguration(db, asked?.originRunId);
-  // A successor uses the actual provider configuration of the Run it resumes.
-  // Explicit selection still applies before the first successful invocation.
-  // Existing mode seeds retained history; fresh mode excludes it. Both use
-  // the same isolated task binding so an ordinary turn cannot steal a reply.
-  return { ...selection, ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), ...snapshot, ...(resumeProvider ? { resumeProvider } : {}), sessionChatKey: taskScope(root.payload.destination.chatKey, root.receipt.id) };
+  const originRunId = resume ? root.payload.originRunId : asked?.originRunId;
+  const sessionChatKey = resume ? root.payload.originScope : taskScope(root.payload.destination.chatKey, root.receipt.id);
+  if (!sessionChatKey || (resume && !db.getRun(root.payload.originRunId))) throw new Error("originating task context unavailable");
+  const selection: TaskExecutionSelection = resume ? { context: root.payload.originContext } : checkedExecution(root.payload.execution ?? {});
+  // Origin evidence selects the first reply/resumption; subsequent Runs use
+  // the latest successful configuration of this receipt, regardless of kind.
+  const snapshot = runConfiguration(db, payload.configurationRunId) ?? runConfiguration(db, originRunId);
+  const provider = snapshot?.provider ?? (originRunId ? db.getRun(originRunId)?.bot as BotKind | undefined
+    : root.payload.effectiveProvider ?? selection.provider);
+  return { ...selection, ...snapshot, provider, ...(originRunId && provider ? { resumeProvider: provider } : {}), sessionChatKey };
 }
 
 /** Resolve an active task before its receipt moves to the successor Run. */
