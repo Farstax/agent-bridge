@@ -76,6 +76,12 @@ const NO_DELIVERY: MessagingPlatform = {
   async answerCallbackQuery() { return {}; }, async setMyCommands() { return {}; }, async sendDocument() {}, async sendPhoto() {},
 };
 
+// These are the standalone adapter allowlists, independent of collaboration grants.
+function nativeAllowlistKey(surfaceIdentity: string): string {
+  return surfaceIdentity.startsWith("telegram:") ? "TELEGRAM_ALLOWED_USER_IDS"
+    : surfaceIdentity.startsWith("discord:") ? "DISCORD_ALLOWED_USER_IDS" : "SLACK_ALLOWED_USER_IDS";
+}
+
 function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: PendingMessage) => Promise<ExecutionOutcome>, project: QueueProjection) {
   return new BridgeEngine({
     kind: "codex", surfaceIdentity: OUTWARD_ACP_SURFACE, botConfig: { command: "", modelPreference: [] },
@@ -107,6 +113,7 @@ describe("outward ACP durable queue ownership", () => {
     try {
       writeFileSync(grantFile, JSON.stringify([grant]));
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
       await expect(engine.handleInteractiveTurn({ ...turn, actorId: "not-authorised" })).resolves.toBe("failed");
       expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
@@ -115,6 +122,10 @@ describe("outward ACP durable queue ownership", () => {
       const receipt = delegateWorkstream(f.db, authority, { operationId: "native-review", targetSessionId: targetId, prompt: "review the objective" });
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("dispatching");
       expect(f.db.dequeueMsgs(surfaceIdentity, chatKey)).toMatchObject([{ prompt: "review the objective", chatId: String(chatId), chatType: "private" }]);
+      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "other");
+      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
+      expect(() => delegateWorkstream(f.db, authority, { operationId: "actor-revoked", targetSessionId: targetId, prompt: "must not admit" })).toThrow();
+      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       writeFileSync(grantFile, "[]");
       expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
       expect(() => delegateWorkstream(f.db, authority, { operationId: "revoked", targetSessionId: targetId, prompt: "must not admit" })).toThrow();
@@ -164,6 +175,7 @@ describe("outward ACP durable queue ownership", () => {
     try {
       writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       await engine.handleInteractiveTurn(turn);
       persistProviderSession(f.db, native, "codex", "ordinary-session");
       const receipt = delegateWorkstream(f.db, authority, { operationId: "native-task", targetSessionId: targetId, prompt: "review",
@@ -228,6 +240,7 @@ describe("outward ACP durable queue ownership", () => {
     try {
       writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       const turn = { ...native, actorId, messageId: "authenticate", text: "/help", delivery, attachments: [] };
       await engine.handleInteractiveTurn(turn);
       persistProviderSession(f.db, native, "codex", "ordinary-session");
@@ -280,6 +293,7 @@ describe("outward ACP durable queue ownership", () => {
     try {
       writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       const engine = createEngine();
       await expect(engine.handleInteractiveTurn({ ...native, actorId, messageId: "objective", text: "Coordinate a review",
         delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
@@ -311,7 +325,9 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
-  it.each(["answer", "fallback"] as const)("revokes a native origin's authority during actual outward execution (%s)", async mode => {
+  it.each([
+    ["answer", "grant"], ["fallback", "grant"], ["answer", "actor"], ["fallback", "actor"], ["queued", "actor"],
+  ] as const)("revokes a native origin's authority during actual outward execution (%s, %s)", async (mode, revoke) => {
     const f = fixture(undefined, 1);
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
     const { getActiveLaneHandle } = await import("../src/cli.js");
@@ -336,7 +352,8 @@ describe("outward ACP durable queue ownership", () => {
         }, f.db, NO_DELIVERY, {
           runProviderInvocation: async kind => {
             invocations.push(kind);
-            writeFileSync(grantFile, "[]");
+            if (revoke === "grant") writeFileSync(grantFile, "[]");
+            else vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "other");
             if (mode === "fallback" && invocations.length === 1) {
               throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
             }
@@ -352,23 +369,31 @@ describe("outward ACP durable queue ownership", () => {
       allowedUserIds: new Set([actorId]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
     }, f.db, NO_DELIVERY, {
       runProviderInvocation: async (kind, _invocation, _cwd, _options, _request, identities) => {
-        taskId = delegateWorkstream(f.db, { runId: identities.runId, provider: kind,
-          lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId },
+        const authority = { runId: identities.runId, provider: kind,
+          lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId };
+        taskId = delegateWorkstream(f.db, authority,
           { operationId: "revoked-origin", targetSessionId: f.session.sessionId, prompt: "review" }).id;
+        if (mode === "queued") {
+          vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "other");
+          expect(() => delegateWorkstream(f.db, authority,
+            { operationId: "revoked-active-source", targetSessionId: f.session.sessionId, prompt: "must not admit" })).toThrow();
+        }
         return { text: "delegated", sessionId: "native-origin-session", stopReason: "end_turn" };
       },
     });
     try {
       writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       await expect(origin.handleInteractiveTurn({ ...native, actorId, messageId: "objective", text: "Coordinate a review",
         delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
       await worker.drainAllQueued();
       const receipt = f.db.getEventReceipt(taskId);
-      expect(invocations).toEqual(["codex"]);
-      expect(receipt?.status).toBe("cancelled");
+      expect(invocations).toEqual(mode === "queued" ? [] : ["codex"]);
+      expect(receipt?.status).toBe(mode === "queued" ? "failed" : "cancelled");
       const run = f.db.getLatestRunForConversation({ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId });
-      expect(run?.status).toBe("cancelled");
+      if (mode === "queued") expect(run).toBeNull();
+      else expect(run?.status).toBe("cancelled");
       expect(run?.final_text_preview ?? "").not.toContain("REVOKED_COLLABORATION_RESULT");
       expect(f.db.executionCapacityCount()).toBe(0);
     } finally {
@@ -403,6 +428,7 @@ describe("outward ACP durable queue ownership", () => {
     try {
       writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       const turn = { ...native, actorId, messageId: "objective", text: "Coordinate a review",
         delivery: { chatId: chatKey, chatType: "private" }, threadId: "111.001", attachments: [] };
       await expect(engine.handleInteractiveTurn(turn)).resolves.toBe("committed");
@@ -726,6 +752,7 @@ describe("outward ACP durable queue ownership", () => {
     try {
       writeFileSync(grantFile, JSON.stringify(natives.map(native => ({ workspace: f.root, ...native }))));
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      for (const native of natives) vi.stubEnv(nativeAllowlistKey(native.surfaceIdentity), native.actorId);
       for (const [i, native] of natives.entries()) {
         await expect(engines[i].handleInteractiveTurn({ ...native, messageId: "authenticated", text: "/help",
           delivery: { chatId: native.chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
