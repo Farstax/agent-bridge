@@ -17,7 +17,7 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/eventStore.test.ts test/slackReceiptsMigration.test.ts test/telegramReceiptsMigration.test.ts test/acpOutwardQueueDrain.test.ts test/acpOutwardCapacityRecovery.test.ts test/runContinuation.test.ts test/acpSessionConfig.test.ts
+      - run: npm test -- test/eventStore.test.ts test/slackReceiptsMigration.test.ts test/telegramReceiptsMigration.test.ts test/acpOutwardQueueDrain.test.ts test/acpOutwardCapacityRecovery.test.ts test/runContinuation.test.ts test/acpSessionConfig.test.ts test/acpOutwardWorkstreams.test.ts test/acpOutwardCommands.test.ts test/claimedInteractiveFallback.test.ts test/queueStartupRecovery.test.ts
       - run: npm run typecheck
       - run: bash scripts/arch-lint.sh src
       - name: Check affected receipt model with pinned TLC
