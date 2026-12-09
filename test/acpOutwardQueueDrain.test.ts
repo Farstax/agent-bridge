@@ -1,5 +1,5 @@
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
-import { mkdtempSync, realpathSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -84,6 +84,47 @@ function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: Pendin
 }
 
 describe("outward ACP durable queue ownership", () => {
+  it.each([
+    ["telegram:interactive", "12345", "12345", 12345, undefined],
+    ["discord:interactive", "23456", "34567", "23456", undefined],
+    ["slack:T123:A123", "D123", "U123", "D123", undefined],
+  ] as const)("discovers only explicitly granted authenticated native conversations on %s", async (surfaceIdentity, chatKey, actorId, chatId, threadId) => {
+    const f = fixture();
+    const { discoverWorkstreams, delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const grantFile = join(f.root, "collaboration-grants.json");
+    const grant = { workspace: f.root, surfaceIdentity, chatKey, actorId };
+    const targetId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
+    const source = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(source.surfaceIdentity, source.chatKey)!;
+    new EventStore(f.db, source).admitRun("native-discovery-origin", source.chatKey, "codex", { handle: lane, ids: [] });
+    const authority = { runId: "native-discovery-origin", provider: "codex", lane, sessionId: f.session.sessionId };
+    const engine = new BridgeEngine({
+      kind: "codex", surfaceIdentity, botConfig: { command: "", modelPreference: [] },
+      allowedUserIds: new Set([actorId]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
+    }, f.db, NO_DELIVERY);
+    const turn = { surfaceIdentity, chatKey, actorId, messageId: "authenticated-message", text: "/help", delivery: { chatId, chatType: "private" }, threadId, attachments: [] };
+    try {
+      writeFileSync(grantFile, JSON.stringify([grant]));
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
+      await expect(engine.handleInteractiveTurn({ ...turn, actorId: "not-authorised" })).resolves.toBe("failed");
+      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
+      await expect(engine.handleInteractiveTurn(turn)).resolves.toBe("committed");
+      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).toContain(targetId);
+      const receipt = delegateWorkstream(f.db, authority, { operationId: "native-review", targetSessionId: targetId, prompt: "review the objective" });
+      expect(f.db.getEventReceipt(receipt.id)?.status).toBe("dispatching");
+      expect(f.db.dequeueMsgs(surfaceIdentity, chatKey)).toMatchObject([{ prompt: "review the objective", chatId: String(chatId), chatType: "private" }]);
+      writeFileSync(grantFile, "[]");
+      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
+      expect(() => delegateWorkstream(f.db, authority, { operationId: "revoked", targetSessionId: targetId, prompt: "must not admit" })).toThrow();
+      expect(f.db.pendingMsgCount(surfaceIdentity, chatKey)).toBe(1);
+    } finally {
+      vi.unstubAllEnvs();
+      await f.executor.shutdown();
+      f.cleanup();
+    }
+  });
+
   it.each(["queue", "augment", "interrupt"] as const)("drains independently delegated work without disturbing an active %s Workstream", async (mode) => {
     const f = fixture(undefined, 1);
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
