@@ -306,6 +306,74 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
+  it.each(["answer", "fallback"] as const)("revokes a native origin's authority during actual outward execution (%s)", async mode => {
+    const f = fixture(undefined, 1);
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { getActiveLaneHandle } = await import("../src/cli.js");
+    const surfaceIdentity = "discord:interactive", chatKey = "23456", actorId = "34567";
+    const native = { surfaceIdentity, chatKey };
+    const grantFile = join(f.root, "collaboration-grants.json");
+    const sessionId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
+    let taskId!: number;
+    const invocations: string[] = [];
+    let worker!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
+      (key, disposition) => worker.projectQueueDisposition(key, disposition));
+    worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex", "claude"], lookupSession: id => new OutwardAcpSessionRepository(f.db.raw).get(id),
+      maxConcurrentExecutions: 1, executionCapacityDb: f.db,
+      createEngine: (_session, provider) => {
+        const engine = new BridgeEngine({
+          kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
+          botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
+          executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+          maxConcurrentExecutions: 1, executionCapacityDb: f.db,
+        }, f.db, NO_DELIVERY, {
+          runProviderInvocation: async kind => {
+            invocations.push(kind);
+            writeFileSync(grantFile, "[]");
+            if (mode === "fallback" && invocations.length === 1) {
+              throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+            }
+            return { text: "REVOKED_COLLABORATION_RESULT", sessionId: "revoked-task-session", stopReason: "end_turn" };
+          },
+        });
+        return { executeSurfaceNeutralTurn: input => engine.executeSurfaceNeutralTurn(input),
+          recoverPendingQueue: key => core.recoverPendingQueue(key) };
+      },
+    });
+    const origin = new BridgeEngine({
+      kind: "codex", surfaceIdentity, botConfig: { command: "codex", modelPreference: [] },
+      allowedUserIds: new Set([actorId]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
+    }, f.db, NO_DELIVERY, {
+      runProviderInvocation: async (kind, _invocation, _cwd, _options, _request, identities) => {
+        taskId = delegateWorkstream(f.db, { runId: identities.runId, provider: kind,
+          lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId },
+          { operationId: "revoked-origin", targetSessionId: f.session.sessionId, prompt: "review" }).id;
+        return { text: "delegated", sessionId: "native-origin-session", stopReason: "end_turn" };
+      },
+    });
+    try {
+      writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      await expect(origin.handleInteractiveTurn({ ...native, actorId, messageId: "objective", text: "Coordinate a review",
+        delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
+      await worker.drainAllQueued();
+      const receipt = f.db.getEventReceipt(taskId);
+      expect(invocations).toEqual(["codex"]);
+      expect(receipt?.status).toBe("cancelled");
+      const run = f.db.getLatestRunForConversation({ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId });
+      expect(run?.status).toBe("cancelled");
+      expect(run?.final_text_preview ?? "").not.toContain("REVOKED_COLLABORATION_RESULT");
+      expect(f.db.executionCapacityCount()).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+      await worker.shutdown();
+      await f.executor.shutdown();
+      f.cleanup();
+    }
+  });
+
   it("delivers a native passive report to the original Slack DM thread despite intervening ingress", async () => {
     const f = fixture();
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
