@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
@@ -29,3 +31,47 @@ jobs:
             java -XX:+UseParallelGC -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers 1 -config "$model.cfg" "$model.tla"
           done
 
+
+      - name: Reproduce equivalent retained-history polling before and after batching
+        run: |
+          set -Eeuo pipefail
+          before="$RUNNER_TEMP/history-before"
+          mkdir "$before"
+          git archive 5535827537e05f53431b39d0e760836f05dd7bcf | tar -x -C "$before"
+          cmp package-lock.json "$before/package-lock.json"
+          cat > "$RUNNER_TEMP/history-poll.mjs" <<'JS'
+          import { mkdtempSync, rmSync } from 'node:fs';
+          import { tmpdir } from 'node:os';
+          import { join } from 'node:path';
+          import { openDb } from './src/db.ts';
+          import { OutwardAcpSessionRepository } from './src/repositories/outwardAcpSessionRepository.ts';
+          import { BridgeOutwardAcpPromptExecutor } from './src/acpServer/execution.ts';
+          const root = mkdtempSync(join(tmpdir(), 'history-poll-'));
+          const db = openDb(join(root, 'bridge.sqlite'), { databaseRole: 'interactive' });
+          try {
+            const repository = new OutwardAcpSessionRepository(db.raw);
+            const sessions = Array.from({ length: 100 }, (_, i) => repository.create({ sessionId: 'desk-' + i, conversationId: 'acp:desk-' + i, cwd: root }));
+            const insert = db.raw.prepare("INSERT INTO event_receipts (event_id, source, event_kind, idempotency_key, received_at, occurred_at, payload_json, authority_scope, status) VALUES (?, 'workstream-collaboration', ?, ?, ?, ?, ?, ?, 'completed')");
+            const at = new Date().toISOString();
+            db.raw.transaction(() => {
+              for (const session of sessions) for (let i = 0; i < 100; i++) {
+                const id = session.sessionId + ':' + i;
+                const address = { sessionId: session.sessionId, chatKey: session.conversationId, surfaceIdentity: 'acp:outward' };
+                insert.run(id, i % 2 ? 'task' : 'question', 'benchmark:' + id, at, at, JSON.stringify({ source: address, destination: address, prompt: 'x'.repeat(4096) }), root);
+              }
+            })();
+            const executor = new BridgeOutwardAcpPromptExecutor({ db, providerChain: ['codex'], createEngine: () => { throw Error('unexpected provider invocation'); } });
+            const durations = [];
+            for (let i = 0; i < 3; i++) {
+              const start = performance.now();
+              const statuses = executor.statusMany(sessions);
+              durations.push(Math.round((performance.now() - start) * 100) / 100);
+              if (statuses.length !== sessions.length || statuses.some(status => !status.historyRevision)) throw Error('missing history revision');
+            }
+            console.log('HISTORY_POLL_MEASUREMENT', JSON.stringify({ workstreams: 100, receipts: 10000, promptBytes: 4096, durationsMs: durations }));
+          } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+          JS
+          echo "BEFORE 5535827537e05f53431b39d0e760836f05dd7bcf"
+          (cd "$before"; npm ci; node --import tsx --input-type=module < "$RUNNER_TEMP/history-poll.mjs")
+          echo "AFTER $(git rev-parse HEAD)"
+          node --import tsx --input-type=module < "$RUNNER_TEMP/history-poll.mjs"
