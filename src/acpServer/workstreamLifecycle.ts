@@ -33,9 +33,7 @@ export function updateOutwardWorkstream(
       throw new acp.RequestError(-32002, "Pause Workstream routines before archiving");
     }
     const identity = { surfaceIdentity: "acp:outward", chatKey: session.conversationId };
-    if (archived === true && session.executionCwd) {
-      deleteConversationDirectory(session.cwd, identity, session.executionCwd);
-    } else if (archived === false && session.executionCwd && session.archivedAt) {
+    if (archived === false && session.executionCwd && session.archivedAt) {
       const recreated = ensureConversationDirectory(session.cwd, identity);
       if (recreated !== session.executionCwd) throw new Error("conversation directory ownership changed");
     }
@@ -46,6 +44,25 @@ export function updateOutwardWorkstream(
   const updated = archived !== undefined && control.withIdleLane
     ? control.withIdleLane(session, modify) : modify();
   return updated;
+}
+
+/** Directory deletion cannot roll back with SQLite. Retire it only after
+ * archive state and any management receipt commit, rechecking under the lane
+ * fence so a concurrent restore cannot lose its directory. Retry is harmless. */
+export function cleanupArchivedWorkstream(
+  sessions: { get(sessionId: string): OutwardAcpSessionRecord | null },
+  control: OutwardWorkstreamControl, sessionId: string,
+): void {
+  const session = sessions.get(sessionId);
+  if (!session?.archivedAt || !session.executionCwd) return;
+  const cleanup = () => {
+    const current = sessions.get(sessionId);
+    if (current?.archivedAt && current.executionCwd) {
+      deleteConversationDirectory(current.cwd, { surfaceIdentity: "acp:outward", chatKey: current.conversationId }, current.executionCwd);
+    }
+  };
+  if (control.withIdleLane) control.withIdleLane(session, cleanup);
+  else cleanup();
 }
 
 const WORKSTREAM_TITLE_MAX = 200;
