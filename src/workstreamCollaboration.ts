@@ -62,6 +62,7 @@ interface TaskPayload {
   originTaskId?: number;
   originScope?: string;
   originConfig?: { model?: string; effort?: string };
+  executionConfig?: { provider: BotKind; model?: string; effort?: string };
   resumeCancelled?: true;
   /** Provider selected at admission for model/effort-only overrides; actual asking provider on a question. */
   effectiveProvider?: BotKind;
@@ -222,7 +223,7 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload
     if (prior.payload_json === "{}") throw new Error("collaboration operation ID is retired");
     const accepted = JSON.parse(prior.payload_json) as TaskPayload;
     if (prior.source !== "workstream-collaboration" || prior.event_kind !== kind || prior.authority_scope !== payload.workspace ||
-        JSON.stringify({ ...accepted, originRunId: payload.originRunId, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, resumeCancelled: undefined }) !== JSON.stringify({ ...payload, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, resumeCancelled: undefined }) ||
+        JSON.stringify({ ...accepted, originRunId: payload.originRunId, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, executionConfig: undefined, resumeCancelled: undefined }) !== JSON.stringify({ ...payload, effectiveProvider: undefined, originTaskId: undefined, originScope: undefined, originConfig: undefined, executionConfig: undefined, resumeCancelled: undefined }) ||
         (question && (question.status !== "completed" || question.result_reference !== String(prior.id)))) {
       throw new Error("collaboration operation ID already names different work");
     }
@@ -351,9 +352,12 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExec
   const asked = question ? JSON.parse(question.payload_json) as TaskPayload : null;
   const resumeProvider = asked ? asked.effectiveProvider ?? db.getRun(asked.originRunId)?.bot as BotKind | undefined : undefined;
   const selection = checkedExecution(root.payload.execution ?? {});
+  const snapshot = receipt.payload_json === "{}" ? undefined : payload.executionConfig ?? asked?.executionConfig;
+  // A successor uses the actual provider configuration of the Run it resumes.
+  // Explicit selection still applies before the first successful invocation.
   // Existing mode seeds retained history; fresh mode excludes it. Both use
   // the same isolated task binding so an ordinary turn cannot steal a reply.
-  return { ...selection, ...(resumeProvider ? { resumeProvider } : {}), ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), sessionChatKey: taskScope(root.payload.destination, root.receipt.id) };
+  return { ...selection, ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), ...snapshot, ...(resumeProvider ? { resumeProvider } : {}), sessionChatKey: taskScope(root.payload.destination, root.receipt.id) };
 }
 
 /** Resolve an active task before its receipt moves to the successor Run. */
@@ -459,6 +463,16 @@ function resumptionAuthority(db: BridgeDb, payload: TaskPayload): boolean {
 export function captureCollaborationOriginSession(db: BridgeDb, runId: string, effectiveConfig?: TaskPayload["originConfig"]): void {
   const run = db.getRun(runId);
   if (run?.status !== "done" || !run.session_id) return;
+  if (effectiveConfig) {
+    const active = db.getActiveWorkstreamCollaborationForRun(runId);
+    const snapshot = JSON.stringify({ provider: run.bot, ...effectiveConfig });
+    // Preserve the real execution configuration for timed successors and
+    // independently correlated questions, even if ordinary settings change.
+    db.raw.prepare(`UPDATE event_receipts SET payload_json = json_set(payload_json, '$.executionConfig', json(?))
+      WHERE source = 'workstream-collaboration' AND (id = ? OR
+        (event_kind = 'question' AND json_extract(payload_json, '$.originRunId') = ?))`)
+      .run(snapshot, active?.id ?? -1, runId);
+  }
   const tasks = db.raw.prepare(`SELECT id, payload_json FROM event_receipts WHERE source = 'workstream-collaboration'
     AND event_kind = 'task' AND json_extract(payload_json, '$.originRunId') = ?
     AND json_extract(payload_json, '$.resumeOn') IS NOT NULL`).all(runId) as Array<{id: number; payload_json: string}>;
