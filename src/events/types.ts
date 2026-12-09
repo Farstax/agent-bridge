@@ -36,6 +36,8 @@ export interface RunCompletedEvent extends BridgeEventBase {
   text: string;
   sessionId: string | null;
   telemetry?: RunTelemetry;
+  /** Configuration actually used by the completed provider invocation. */
+  effectiveConfig?: { model?: string; effort?: string };
 }
 
 export interface RunFailedEvent extends BridgeEventBase {
@@ -144,6 +146,7 @@ export const type = {
     text: string;
     sessionId: string | null;
     telemetry?: RunTelemetry;
+    effectiveConfig?: RunCompletedEvent["effectiveConfig"];
     threadId?: string;
   }): RunCompletedEvent {
     return {
@@ -152,6 +155,7 @@ export const type = {
       text: fields.text,
       sessionId: fields.sessionId,
       ...(fields.telemetry ? { telemetry: fields.telemetry } : {}),
+      ...(fields.effectiveConfig ? { effectiveConfig: fields.effectiveConfig } : {}),
     };
   },
 

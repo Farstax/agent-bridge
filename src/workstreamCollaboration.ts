@@ -9,6 +9,7 @@ import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.j
 import { configuredOutwardProviderChain, interactiveChainKinds } from "./providers/selection.js";
 import { getStoredCliPreference } from "./interactiveBot.js";
 import type { BotKind } from "./types.js";
+import type { RunCompletedEvent } from "./events/types.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
 import { createOutwardWorkstream, updateOutwardWorkstream, cleanupArchivedWorkstream, selectOutwardWorkstreamProvider, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
 import { lookupProviderSession, persistProviderSession, clearWorkstreamTaskSessions } from "./providers/sessionRuntime.js";
@@ -57,8 +58,9 @@ interface TaskPayload {
   execution?: TaskExecutionSelection;
   resumeOn?: "question" | "report" | "both";
   originScope?: string;
-  originConfig?: Omit<TaskExecutionSelection, "provider">;
-  executionConfig?: { provider: BotKind; model?: string; effort?: string };
+  originContext?: TaskExecutionSelection["context"];
+  /** Latest successfully configured Run; survives failed capacity successors. */
+  configurationRunId?: string;
   resumeCancelled?: true;
   /** Provider selected at admission for model/effort-only overrides; actual asking provider on a question. */
   effectiveProvider?: BotKind;
@@ -214,7 +216,7 @@ function authorisedTarget(db: BridgeDb, source: CollaborationConversation, targe
 }
 
 /** A retry names the original request, not its mutable execution state. */
-function operationIdentity({ originRunId, effectiveProvider, originScope, originConfig, executionConfig, resumeCancelled, ...request }: TaskPayload): string {
+function operationIdentity({ originRunId, effectiveProvider, originScope, originContext, configurationRunId, resumeCancelled, ...request }: TaskPayload): string {
   return JSON.stringify(request);
 }
 
@@ -285,7 +287,7 @@ export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuth
     const parent = input.resumeOn ? db.getActiveWorkstreamCollaborationForRun(authority.runId) : null;
     const origin = parent ? collaborationTaskExecution(db, WORKSTREAM_COLLABORATION_PREFIX + parent.id) : undefined;
     const originScope = input.resumeOn ? origin?.sessionChatKey ?? taskScope(source.conversationId, "origin:" + authority.runId) : undefined;
-    const originConfig = origin && { model: origin.model, effort: origin.effort, context: origin.context };
+    const originContext = origin?.context;
     const chain = configuredOutwardProviderChain(env);
     if (execution?.provider && !chain.includes(execution.provider)) throw new Error("task provider is not configured for this workspace");
     const selected = getStoredCliPreference(db, endpoint(target));
@@ -294,7 +296,7 @@ export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuth
     return acceptOperation(db, "task", source.cwd, input.operationId, { ...operationPayload(authority, source, target, input.operationId, input.prompt),
       ...(execution && Object.keys(execution).length ? { execution } : {}),
       ...(effectiveProvider ? { effectiveProvider } : {}),
-      ...(input.resumeOn ? { resumeOn: input.resumeOn, originScope, ...(originConfig ? { originConfig } : {}) } : {}) });
+      ...(input.resumeOn ? { resumeOn: input.resumeOn, originScope, ...(originContext ? { originContext } : {}) } : {}) });
   });
 }
 
@@ -340,6 +342,17 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
   });
 }
 
+/** The terminal Run event is the authority for actual provider configuration. */
+function runConfiguration(db: BridgeDb, runId: string | undefined): TaskExecutionSelection | undefined {
+  if (!runId) return undefined;
+  const run = db.getRun(runId);
+  if (run?.status !== "done") return undefined;
+  const event = db.raw.prepare("SELECT payload_json FROM bridge_events WHERE run_id = ? AND type = 'run.completed' ORDER BY seq DESC LIMIT 1")
+    .get(runId) as { payload_json: string } | undefined;
+  const configuration = event && (JSON.parse(event.payload_json) as RunCompletedEvent).effectiveConfig;
+  return configuration ? { provider: run.bot as BotKind, ...configuration } : undefined;
+}
+
 /** Read selection from the original task receipt, including explicit replies. */
 export function collaborationTaskExecution(db: BridgeDb, key: string): TaskExecutionSelection & { sessionChatKey: string; resumeProvider?: BotKind } {
   const receipt = db.getWorkstreamCollaborationReceipt(key);
@@ -349,14 +362,14 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): TaskExecu
     const root = taskReceipt(db, payload.taskId, receipt.authority_scope);
     const origin = db.getRun(root.payload.originRunId);
     if (!origin || !root.payload.originScope) throw new Error("originating task context unavailable");
-    return { ...root.payload.originConfig, provider: origin.bot as BotKind, sessionChatKey: root.payload.originScope, resumeProvider: origin.bot as BotKind };
+    return { ...(root.payload.originContext ? { context: root.payload.originContext } : {}), ...runConfiguration(db, root.payload.originRunId), provider: origin.bot as BotKind, sessionChatKey: root.payload.originScope, resumeProvider: origin.bot as BotKind };
   }
   const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, receipt.authority_scope) : { receipt, payload };
   const question = receipt.event_kind === "reply" ? db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId) : null;
   const asked = question ? JSON.parse(question.payload_json) as TaskPayload : null;
   const resumeProvider = asked ? asked.effectiveProvider ?? db.getRun(asked.originRunId)?.bot as BotKind | undefined : undefined;
   const selection = checkedExecution(root.payload.execution ?? {});
-  const snapshot = payload.executionConfig ?? asked?.executionConfig;
+  const snapshot = runConfiguration(db, payload.configurationRunId) ?? runConfiguration(db, asked?.originRunId);
   // A successor uses the actual provider configuration of the Run it resumes.
   // Explicit selection still applies before the first successful invocation.
   // Existing mode seeds retained history; fresh mode excludes it. Both use
@@ -465,18 +478,13 @@ function resumptionAuthority(db: BridgeDb, receipt: EventReceipt, payload: TaskP
 
 /** Capture the actual origin session before another ordinary Run can change
  * its binding. No new session or retained execution slot is created. */
-export function captureCollaborationOriginSession(db: BridgeDb, runId: string, effectiveConfig?: Pick<TaskExecutionSelection, "model" | "effort">): void {
+export function captureCollaborationOriginSession(db: BridgeDb, runId: string): void {
   const run = db.getRun(runId);
   if (run?.status !== "done" || !run.session_id) return;
-  if (effectiveConfig) {
-    const active = db.getActiveWorkstreamCollaborationForRun(runId);
-    const snapshot = JSON.stringify({ provider: run.bot, ...effectiveConfig });
-    // Preserve the real execution configuration for timed successors and
-    // independently correlated questions, even if ordinary settings change.
-    db.raw.prepare(`UPDATE event_receipts SET payload_json = json_set(payload_json, '$.executionConfig', json(?))
-      WHERE source = 'workstream-collaboration' AND (id = ? OR
-        (event_kind = 'question' AND json_extract(payload_json, '$.originRunId') = ?))`)
-      .run(snapshot, active?.id ?? -1, runId);
+  const active = db.getActiveWorkstreamCollaborationForRun(runId);
+  if (active && runConfiguration(db, runId)) {
+    db.raw.prepare("UPDATE event_receipts SET payload_json = json_set(payload_json, '$.configurationRunId', ?) WHERE id = ?")
+      .run(runId, active.id);
   }
   const tasks = db.raw.prepare(`SELECT id, payload_json FROM event_receipts WHERE source = 'workstream-collaboration'
     AND event_kind = 'task' AND json_extract(payload_json, '$.originRunId') = ?
@@ -486,8 +494,6 @@ export function captureCollaborationOriginSession(db: BridgeDb, runId: string, e
     if (root.resumeCancelled || !root.originScope) continue;
     if (run.surface_identity !== root.source.surfaceIdentity || run.chat_id !== root.source.chatKey) continue;
     persistProviderSession(db, { surfaceIdentity: root.source.surfaceIdentity, chatKey: root.originScope }, run.bot, run.session_id, runId);
-    if (effectiveConfig) db.raw.prepare("UPDATE event_receipts SET payload_json = ? WHERE id = ?")
-      .run(JSON.stringify({ ...root, originConfig: { ...root.originConfig, ...effectiveConfig } }), row.id);
   }
 }
 

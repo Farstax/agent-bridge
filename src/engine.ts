@@ -1096,7 +1096,7 @@ export class BridgeEngine {
         routing: verificationOnly ? undefined : routing,
         commitDeliveredResult: (result, provider) => {
           try {
-            settle({ status: "done", store, effectiveConfig: result.effectiveConfig }, { commitResult: () => this._commitResultState(laneHandle!, turn, result, runId, provider, bindingChatKey) });
+            settle({ status: "done", store }, { commitResult: () => this._commitResultState(laneHandle!, turn, result, runId, provider, bindingChatKey) });
           } catch (error) {
             deliverySettlementError = error;
             throw error;
@@ -2761,6 +2761,7 @@ export class BridgeEngine {
           sessionId: stagedResult.sessionId ?? null,
           text: stagedResult.text,
           ...(stagedResult.telemetry ? { telemetry: stagedResult.telemetry } : {}),
+          ...(stagedResult.effectiveConfig ? { effectiveConfig: stagedResult.effectiveConfig } : {}),
         });
       }
       return stagedResult;

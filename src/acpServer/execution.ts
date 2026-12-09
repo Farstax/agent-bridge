@@ -1359,13 +1359,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       cancelled = cancelled || stopped() !== null;
       if (cancelled) { resetCommentary(); resetPreview(); }
 
-      eventStore.queueCompleted(completed ?? eventType.runCompleted({
+      eventStore.queueCompleted({ ...(completed ?? eventType.runCompleted({
         runId, bot: actualProvider, chatId: input.session.sessionId, chatKey: input.session.conversationId,
         text: result.text, sessionId: result.sessionId, ...(result.telemetry ? { telemetry: result.telemetry } : {}),
-      }));
+      })), ...(result.effectiveConfig ? { effectiveConfig: result.effectiveConfig } : {}) });
       // Stop admission and settlement serialize in SQLite: Core re-reads Stop
       // evidence inside this transaction, including from another process.
-      const settled = settle(result.stopReason === "cancelled" ? { status: "cancelled", reason: "provider" } : { status: "done", store: eventStore, effectiveConfig: result.effectiveConfig }, (status, store) => {
+      const settled = settle(result.stopReason === "cancelled" ? { status: "cancelled", reason: "provider" } : { status: "done", store: eventStore }, (status, store) => {
         const stopReason = stopped();
         if (status === "cancelled") {
           store.collect(stopReason ? cancelledEvent(runId, actualProvider, input.session, stopReason === "user" ? "user" : "shutdown")
