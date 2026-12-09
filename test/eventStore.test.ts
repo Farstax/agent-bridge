@@ -216,7 +216,7 @@ describe("EventStore", () => {
     assertReport("failed", "delegated-run", "provider failed");
   });
 
-  it.each(["done", "failed", "cancelled"] as const)("settles independent correlated questions across a restart (%s)", async (outcome) => {
+  it.each(["done", "failed", "cancelled", "deferred"] as const)("settles independent correlated questions across a restart (%s)", async (outcome) => {
     db.close();
     rmSync(dbPath, { force: true });
     db = openDb(dbPath, { databaseRole: "interactive" });
@@ -246,11 +246,16 @@ describe("EventStore", () => {
         AGENT_BRIDGE_CHAT_KEY: identity.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId,
         AGENT_BRIDGE_LOCK_RUN_ID: lane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId,
       }));
-      const finish = async (status: "done" | "failed" | "cancelled" = "done") => {
+      const finish = async (status: "done" | "failed" | "cancelled" | "deferred" = "done") => {
         if (status === "done") {
         recordRunOutcome(db, { runId, ...identity, provider: "codex", status: "blocked", detail: "waiting for reply", lock: lane });
         store.queueCompleted(type.runCompleted({ runId, bot: "codex", chatId: session.sessionId, chatKey: identity.chatKey, text: "waiting", sessionId: runId + "-native" }));
         expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: row ? [row.id] : [], correlationKeys: row ? [row.scheduledOccurrenceKey!] : [], terminal: { status: "done", store } })).toMatchObject({ kind: "terminal", status: "done" });
+        } else if (status === "deferred") {
+          expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: [row!.id], correlationKeys: [row!.scheduledOccurrenceKey!], terminal: { status: "failed", reason: "quota", capacity: {
+            exhausted: true, authRequired: false, opportunity: { retryAfterSeconds: 5 },
+            newWait: () => ({ continuationId: "asking-capacity", outward: { sessionId: session.sessionId, prompt: row!.prompt, attachmentCount: 0, receiptKey: row!.scheduledOccurrenceKey! } }),
+          } } })).toMatchObject({ kind: "deferred" });
         } else {
           expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: row ? [row.id] : [], correlationKeys: row ? [row.scheduledOccurrenceKey!] : [], terminal: { status, reason: "asking Run ended" } })).toMatchObject({ kind: "terminal", status });
         }
@@ -273,6 +278,7 @@ describe("EventStore", () => {
     expect(db.pendingMsgCount(surfaceIdentity, source.conversationId)).toBe(0);
     await specialist.finish(outcome);
     if (outcome !== "done") {
+      if (outcome === "deferred") expect(db.getEventReceipt(task.receiptId)?.status).toBe("run_created");
       expect(db.getEventReceipt(first.receiptId)?.status).toBe("cancelled");
       expect(db.getEventReceipt(second.receiptId)?.status).toBe("cancelled");
       return;
