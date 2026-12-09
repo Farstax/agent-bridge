@@ -8,7 +8,7 @@ import { connectWithAcpInitialization } from "./support/initializedAcpClient.js"
 import { openDb, type BridgeDb } from "../src/db.js";
 import { type as eventType } from "../src/events/types.js";
 import { getHandoffReason } from "../src/handoffState.js";
-import { persistProviderSession } from "../src/providers/sessionRuntime.js";
+import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { claimDueRunContinuation, linkRunContinuationRun, listRunContinuations, requestRunContinuation, settleRunContinuation } from "../src/runContinuation.js";
 import { createScheduledRoutine, listScheduledRoutines, outwardRoutineOwnerKey, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
@@ -243,7 +243,11 @@ describe("outward ACP Workstreams (#1101)", () => {
 
     await call(app, acp.methods.agent.session.prompt, { sessionId: created.sessionId, prompt: [{ type: "text", text: "First Run" }] });
     expect(seen).toEqual([created.sessionId]);
+    const taskIdentity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "workstream-task:" + JSON.stringify([f.repo.get(created.sessionId)!.conversationId, 1]) };
+    persistProviderSession(f.db, taskIdentity, "codex", "isolated-task-session");
+    expect(lookupProviderSession(f.db, taskIdentity, "codex")).toBe("isolated-task-session");
     await call(app, WORKSTREAM_METHODS.update, { sessionId: created.sessionId, cwd: f.root, archived: true });
+    expect(lookupProviderSession(f.db, taskIdentity, "codex")).toBeNull();
     expect(existsSync(contextFile)).toBe(true);
     await call(app, WORKSTREAM_METHODS.update, { sessionId: created.sessionId, cwd: f.root, archived: false });
     await call(app, acp.methods.agent.session.prompt, { sessionId: created.sessionId, prompt: [{ type: "text", text: "Second Run" }] });
