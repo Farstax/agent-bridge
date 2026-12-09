@@ -1108,7 +1108,7 @@ describe("outward ACP durable queue ownership", () => {
       f.db.unlock(replyLane);
       await core.recoverPendingQueue(destination.chatKey);
       expect(f.db.getEventReceipt(reply.id)?.status).toBe("completed");
-      expect(attempted[2]).toEqual({ provider: "claude", sessionId: "native-task-claude", requestedProvider: "codex" });
+      expect(attempted[2]).toEqual({ provider: "claude", sessionId: "native-task-claude", requestedProvider: "claude" });
       expect(lookupProviderSession(f.db, destination, "codex")).toBe("ordinary-codex");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-claude");
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }

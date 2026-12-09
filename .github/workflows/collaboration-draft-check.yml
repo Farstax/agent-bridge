@@ -19,4 +19,24 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/acpOutwardQueueDrain.test.ts -t 'successful resumed Run configuration|actual asking provider'
+      - run: npm test -- test/acpOutwardQueueDrain.test.ts test/interactiveEnv.test.ts test/acpMaintenance.test.ts test/db.test.ts test/eventStore.test.ts test/runOutcomeEngine.test.ts test/queueDurableRecovery.test.ts test/retainedConversationScope.test.ts test/acpOutwardWorkstreams.test.ts test/acpSessionConfig.test.ts test/runContinuation.test.ts test/runContinuationChainEngine.test.ts test/crossEngineQueueRecovery.test.ts test/telegramReceiptsMigration.test.ts test/slackReceiptsMigration.test.ts
+      - run: npm run typecheck
+      - run: bash scripts/arch-lint.sh src
+      - name: Installed actor authority with generated configuration as non-root
+        run: |
+          sudo python3 - <<'PY'
+          import importlib.util, os, pwd, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("installer", "scripts/agent-bridge-install.py")
+          installer = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(installer)
+          env = {"TELEGRAM_BOT_TOKEN_INTERACTIVE": "test-token", "TELEGRAM_ALLOWED_USER_IDS": "12345", "DISCORD_BOT_TOKEN": "test-discord", "DISCORD_APPLICATION_ID": "123456789012345678", "DISCORD_ALLOWED_USER_IDS": "23456"}
+          installer.SYSTEMD_DIR = Path(os.environ["RUNNER_TEMP"]) / "actor-test-units" if "RUNNER_TEMP" in os.environ else Path("/tmp/actor-test-units")
+          installer.ROLLOUT_CONFIG = Path("/tmp/actor-test-config/rollout.conf")
+          installer.HELPERS = tuple((src, Path("/tmp/actor-test-helpers") / dest.name, key) for src,dest,key in installer.HELPERS)
+          installer.configure_host(Path.cwd(), pwd.getpwnam("runner"), Path("/usr/bin/node"), installer.selected_services(env), env, Path("/tmp/actor-test-release"), Path("/tmp/actor-test-state"), Path("/tmp/actor-test-backups"), Path("/tmp/actor-test-logs"), "test")
+          PY
+          test "$(id -u)" != 0
+          test ! -r /etc/default/agent-bridge-interactive
+          test ! -r /etc/default/agent-bridge-discord-interactive
+          node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed} from "./src/interactiveEnv.ts"; assert.equal(currentNativeActorAllowed("telegram:interactive","12345"),true); assert.equal(currentNativeActorAllowed("discord:interactive","23456"),true);'
