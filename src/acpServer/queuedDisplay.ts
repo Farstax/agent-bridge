@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { EventReceiptRepository } from "../repositories/eventReceiptRepository.js";
 import type { BridgeDb } from "../db.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
 import { listCollaborationMessages } from "../workstreamCollaboration.js";
@@ -76,4 +78,16 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
     ? new OutwardAcpSessionRepository(db.raw).get(sessionId) : null;
   return [...queued, ...(session ? listCollaborationMessages(db, session) : [])]
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+}
+
+/** Status polls need only immutable display row identities and mutable states.
+ * Do not load report bodies, reconstruct evidence or fetch each settled Run. */
+export function queuedHistoryRevision(db: BridgeDb, session: { sessionId: string; conversationId: string; cwd: string }): string {
+  const prefix = sessionPrefix(session.sessionId);
+  const queued = db.raw.prepare(
+    "SELECT key, json_extract(value, '$.state') AS state FROM settings WHERE key >= ? AND key < ? ORDER BY key",
+  ).all(prefix, `${prefix}\uffff`);
+  const receipts = new EventReceiptRepository(db.raw)
+    .collaborationMessageRevision(session.cwd, session.sessionId, session.conversationId);
+  return createHash("sha256").update(JSON.stringify([queued, receipts])).digest("hex");
 }

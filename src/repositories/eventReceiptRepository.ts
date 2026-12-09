@@ -82,8 +82,8 @@ export class EventReceiptRepository {
     ).get(source, status) as { n: number }).n);
   }
 
-  listCollaborationMessages(workspace: string, sessionId: string, chatKey: string): EventReceipt[] {
-    return this.db.prepare(`SELECT * FROM event_receipts
+  private collaborationMessageRows<T>(columns: string, workspace: string, sessionId: string, chatKey: string): T[] {
+    return this.db.prepare(`SELECT ${columns} FROM event_receipts
       WHERE source = 'workstream-collaboration' AND authority_scope = ? AND (
         (event_kind IN ('task','reply') AND status IN ('completed','failed','cancelled','ambiguous')
           AND json_extract(payload_json, '$.source.sessionId') = ?
@@ -93,7 +93,17 @@ export class EventReceiptRepository {
           AND json_extract(payload_json, '$.destination.sessionId') = ?
           AND json_extract(payload_json, '$.destination.chatKey') = ?
           AND json_extract(payload_json, '$.destination.surfaceIdentity') = 'acp:outward'))
-      ORDER BY id`).all(workspace, sessionId, chatKey, sessionId, chatKey) as EventReceipt[];
+      ORDER BY id`).all(workspace, sessionId, chatKey, sessionId, chatKey) as T[];
+  }
+
+  listCollaborationMessages(workspace: string, sessionId: string, chatKey: string): EventReceipt[] {
+    return this.collaborationMessageRows<EventReceipt>("*", workspace, sessionId, chatKey);
+  }
+
+  collaborationMessageRevision(workspace: string, sessionId: string, chatKey: string): unknown[] {
+    // Receipt payloads and terminal Run evidence are immutable. Status changes
+    // (including answered questions) and retained row deletion change this key.
+    return this.collaborationMessageRows("id, status, result_reference", workspace, sessionId, chatKey);
   }
 
   getActiveCollaborationForRun(runId: string): EventReceipt | null {
