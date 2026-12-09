@@ -120,7 +120,8 @@ export class EventReceiptRepository {
     const rows = this.db.prepare(`SELECT authority_scope AS cwd, ${recipientField("sessionId")} AS sessionId,
       ${recipientField("chatKey")} AS chatKey, id, status, result_reference FROM event_receipts
       WHERE ${visibleMessage} AND authority_scope IN (SELECT value FROM json_each(?))
-        AND ${recipientField("surfaceIdentity")} = 'acp:outward' ORDER BY id`).all(workspaces) as Array<{
+        AND ${recipientField("surfaceIdentity")} = 'acp:outward'
+        AND ${recipientField("sessionId")} IN (SELECT value FROM json_each(?)) ORDER BY id`).all(workspaces, JSON.stringify(sessions.map(session => session.sessionId))) as Array<{
           cwd: string; sessionId: string; chatKey: string; id: number; status: string; result_reference: string | null;
         }>;
     for (const { cwd, sessionId, chatKey, ...revision } of rows) revisions.get(scopeKey(cwd, sessionId, chatKey))?.push(revision);
