@@ -349,12 +349,10 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExec
   const question = receipt.event_kind === "reply" ? db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId) : null;
   const asked = question ? JSON.parse(question.payload_json) as TaskPayload : null;
   const resumeProvider = asked ? asked.effectiveProvider ?? db.getRun(asked.originRunId)?.bot as BotKind | undefined : undefined;
-  if (!root.payload.execution) return resumeProvider ? { resumeProvider } : undefined;
-  const selection = checkedExecution(root.payload.execution);
-  // Explicit configuration must not modify an ordinary provider session. Existing
-  // mode may seed retained history; fresh mode never seeds that history.
-  const isolated = selection.context === "fresh" || selection.provider || selection.model || selection.effort;
-  return { ...selection, ...(resumeProvider ? { resumeProvider } : {}), ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), ...(isolated ? { sessionChatKey: "workstream-task:" + JSON.stringify([root.payload.destination.chatKey, root.receipt.id]) } : {}) };
+  const selection = checkedExecution(root.payload.execution ?? {});
+  // Existing mode seeds retained history; fresh mode excludes it. Both use
+  // the same isolated task binding so an ordinary turn cannot steal a reply.
+  return { ...selection, ...(resumeProvider ? { resumeProvider } : {}), ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), sessionChatKey: "workstream-task:" + JSON.stringify([root.payload.destination.chatKey, root.receipt.id]) };
 }
 
 /** Resolve an active task before its receipt moves to the successor Run. */
