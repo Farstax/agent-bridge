@@ -538,6 +538,141 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it("executes the Chief of Staff objective across native and dynamically created ACP specialists", async () => {
+    const f = fixture(undefined, 2);
+    const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const { getActiveLaneHandle } = await import("../src/cli.js");
+    const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const natives = [
+      { surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345", provider: "codex" as const, model: "gpt-5.4" },
+      { surfaceIdentity: "discord:interactive", chatKey: "23456", actorId: "34567", provider: "claude" as const, model: "opus" },
+      { surfaceIdentity: "slack:T123:A123", chatKey: "D123", actorId: "U123", provider: "codex" as const, model: "gpt-5.4" },
+    ].map(item => ({ ...item, sessionId: "native:" + JSON.stringify([item.surfaceIdentity, item.chatKey]) }));
+    const calls: Array<{ surface: string; chatKey: string; provider: string; prompt: string; sessionId: string | null; model: string | null; effort: string | null }> = [];
+    const questions: number[] = [];
+    const grantFile = join(f.root, "collaboration-grants.json");
+    let specialistId: string;
+    let worker!: BridgeOutwardAcpPromptExecutor;
+    let activeNative = 0, peakNative = 0;
+    let release!: () => void;
+    const simultaneous = new Promise<void>(resolve => { release = resolve; });
+    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
+      (key, disposition) => worker.projectQueueDisposition(key, disposition));
+    worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex", "claude"], lookupSession: id => sessions.get(id),
+      maxConcurrentExecutions: 2, executionCapacityDb: f.db,
+      createEngine: (session, provider) => {
+        let turn: import("../src/engine.js").SurfaceNeutralTurnInput;
+        const engine = new BridgeEngine({
+          kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
+          botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
+          executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+          maxConcurrentExecutions: 2, executionCapacityDb: f.db,
+        }, f.db, NO_DELIVERY, {
+          runProviderInvocation: async (kind, _invocation, _cwd, _options, request) => {
+            calls.push({ surface: OUTWARD_ACP_SURFACE, chatKey: turn.chatKey, provider: kind, ...request });
+            const authority = { runId: turn.runId, provider: kind, lane: turn.laneHandle, sessionId: session.sessionId };
+            if (turn.prompt === "Chief objective") {
+              const env = { ...process.env, AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"),
+                AGENT_BRIDGE_RUN_ID: turn.runId, AGENT_BRIDGE_PROVIDER: kind,
+                AGENT_BRIDGE_OUTWARD_SESSION_ID: session.sessionId, AGENT_BRIDGE_SURFACE_IDENTITY: turn.laneHandle.surface,
+                AGENT_BRIDGE_CHAT_KEY: turn.laneHandle.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: turn.laneHandle.serviceId,
+                AGENT_BRIDGE_LOCK_RUN_ID: turn.laneHandle.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: turn.laneHandle.acquisitionId,
+                INTERACTIVE_CLI_CHAIN: "codex,claude" };
+              const command = (...args: string[]) => JSON.parse(requestWorkstreamCollaboration(args, env));
+              expect(command("list").map((item: {sessionId: string}) => item.sessionId).sort()).toEqual(natives.map(item => item.sessionId).sort());
+              specialistId = command("create", "create-specialist", "Reviewer", "codex").sessionId;
+              command("configure", "configure-specialist", specialistId, "Independent reviewer", "claude");
+              expect(command("list")).toContainEqual({ sessionId: specialistId, title: "Independent reviewer" });
+              const specialist = sessions.get(specialistId)!;
+              f.db.addConvTurn(specialist.conversationId, "user", "PRIVATE_PREVIOUS_REVIEW", "claude", { surfaceIdentity: OUTWARD_ACP_SURFACE });
+              for (const [i, native] of natives.entries()) command("delegate", "native-" + i, native.sessionId, "Review " + i,
+                JSON.stringify({ provider: native.provider, model: native.model, effort: "high", context: "fresh", ...(i === 0 ? { resumeOn: "both" } : {}) }));
+              command("delegate", "independent-review", specialistId, "Independent review", JSON.stringify({ provider: "claude", model: "opus", effort: "low", context: "fresh" }));
+            } else if (turn.prompt.startsWith("[Correlated Workstream question;")) {
+              const id = questions.find(id => turn.prompt.includes("event " + id + "]"))!;
+              expect(id).toBeTruthy();
+              replyWorkstream(f.db, authority, "answer-" + id, String(id), "Answer for " + id);
+            }
+            return { text: session.sessionId === specialistId ? "Independent findings" : turn.prompt.includes("report;") ? "Consolidated outcome" : "Objective progressed",
+              sessionId: session.sessionId + "-provider-session", stopReason: "end_turn" };
+          },
+        });
+        return { executeSurfaceNeutralTurn: async input => { turn = input; return engine.executeSurfaceNeutralTurn(input); },
+          recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
+      },
+    });
+    const engines = natives.map((native, i) => new BridgeEngine({
+      kind: native.provider, executionKind: native.provider, surfaceIdentity: native.surfaceIdentity,
+      botConfig: { command: native.provider, modelPreference: [] }, allowedUserIds: new Set([native.actorId]),
+      executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+      maxConcurrentExecutions: 2, executionCapacityDb: f.db,
+      hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
+    }, f.db, NO_DELIVERY, {
+      runProviderInvocation: async (kind, _invocation, _cwd, _options, request, identities) => {
+        calls.push({ surface: native.surfaceIdentity, chatKey: native.chatKey, provider: kind, ...request });
+        if (request.prompt.includes("Review " + i) && !request.sessionId) {
+          if (i < 2) {
+            peakNative = Math.max(peakNative, ++activeNative);
+            if (activeNative === 2) release();
+            await simultaneous;
+            --activeNative;
+          }
+          const authority = { runId: identities.runId, provider: kind,
+            lane: getActiveLaneHandle(JSON.stringify([native.surfaceIdentity, native.chatKey]))!, sessionId: native.sessionId };
+          if (i === 0) questions.push(askWorkstream(f.db, authority, "criterion", "Which criterion?").id,
+            askWorkstream(f.db, authority, "scope", "Which scope?").id);
+          if (i === 2) delegateWorkstream(f.db, authority, { operationId: "nested-review", targetSessionId: specialistId,
+            prompt: "Nested independent review", resumeOn: "report" });
+        }
+        return { text: "Native finding " + i, sessionId: "specialist-native-" + i, stopReason: "end_turn" };
+      },
+    }));
+    try {
+      writeFileSync(grantFile, JSON.stringify(natives.map(native => ({ workspace: f.root, ...native }))));
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      for (const [i, native] of natives.entries()) {
+        await expect(engines[i].handleInteractiveTurn({ ...native, messageId: "authenticated", text: "/help",
+          delivery: { chatId: native.chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
+        persistProviderSession(f.db, native, native.provider, "ordinary-native-" + i);
+      }
+      worker.selectProvider(f.session, "claude");
+      f.db.setSetting("claude", "sonnet");
+      f.db.setSetting("effort:claude", "low");
+      await worker.execute(base(f.session, "Chief objective"));
+      expect(f.db.executionCapacityCount()).toBe(0);
+      const nativeRuns = Promise.all(engines.slice(0, 2).map(engine => engine.recoverPendingQueues()));
+      try { await vi.waitFor(() => expect(peakNative).toBe(2), { timeout: 2000 }); }
+      finally { release(); await nativeRuns; }
+      await engines[2].recoverPendingQueues();
+      expect(questions).toHaveLength(2);
+      expect(f.db.executionCapacityCount()).toBe(0);
+      for (let i = 0; i < 4; i++) {
+        await worker.drainAllQueued();
+        for (const engine of engines) await engine.recoverPendingQueues();
+      }
+      const originCalls = calls.filter(call => call.chatKey === origin.chatKey);
+      expect(originCalls).toHaveLength(6); // ordinary objective, two questions, three reports
+      expect(originCalls.slice(1).every(call => call.provider === "claude" && call.model === "sonnet" && call.effort === "low" && call.sessionId === f.session.sessionId + "-provider-session")).toBe(true);
+      for (const [i, native] of natives.entries()) {
+        const actual = calls.filter(call => call.surface === native.surfaceIdentity);
+        expect(actual[0]).toMatchObject({ provider: native.provider, model: native.model, effort: "high", sessionId: null });
+        expect(actual).toHaveLength(i === 0 ? 3 : i === 2 ? 2 : 1);
+        expect(actual.slice(1).every(call => call.sessionId === "specialist-native-" + i && call.model === native.model)).toBe(true);
+        expect(lookupProviderSession(f.db, native, native.provider)).toBe("ordinary-native-" + i);
+      }
+      const review = calls.find(call => call.prompt.includes("Independent review") && !call.prompt.includes("Nested independent review"))!;
+      expect(review).toMatchObject({ provider: "claude", model: "opus", effort: "low", sessionId: null });
+      expect(review.prompt).not.toContain("PRIVATE_PREVIOUS_REVIEW");
+      expect(questions.every(id => f.db.getEventReceipt(id)?.status === "completed")).toBe(true);
+      expect(listCollaborationMessages(f.db, f.session)).toHaveLength(8);
+      expect(f.db.executionCapacityCount()).toBe(0);
+      expect(f.db.raw.prepare("SELECT count(*) AS count FROM event_receipts WHERE source = 'workstream-collaboration' AND status IN ('received', 'run_created', 'dispatching')").get()).toEqual({ count: 0 });
+    } finally { release(); vi.unstubAllEnvs(); await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("does not change the destination's permanent provider preference when delegated work falls back", async () => {
     const f = fixture();
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
