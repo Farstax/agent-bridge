@@ -692,8 +692,9 @@ export function listCollaborationMessages(db: BridgeDb, session: CollaborationCo
 }
 
 /** The existing resident queue scan also projects passive native messages.
- * Claim the external delivery once before sending. An interrupted or uncertain
- * send is not retried, because the transport may already have accepted it. */
+ * Claim the external delivery once before sending. A surviving dispatching
+ * claim means delivery is unconfirmed, not completed; an uncertain response
+ * is ambiguous. Neither is retried because the transport may have accepted it. */
 export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: string, allowed: ReadonlySet<string>,
   send: (chatId: string, threadId: string | undefined, text: string) => Promise<unknown>): Promise<void> {
   for (const grant of nativeGrants().filter(g => g.surfaceIdentity === surface && allowed.has(g.actorId))) {

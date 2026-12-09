@@ -268,9 +268,9 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
-  it("delivers a native originating Workstream's report passively once across resident owners", async () => {
+  it.each(["normal", "interrupted-before", "interrupted-after", "ambiguous"] as const)("does not blindly resend a native report across resident owners (%s)", async deliveryMode => {
     const f = fixture();
-    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, deliverNativeCollaborationMessages } = await import("../src/workstreamCollaboration.js");
     const { getActiveLaneHandle } = await import("../src/cli.js");
     const surfaceIdentity = "discord:interactive", chatKey = "23456", actorId = "34567";
     const grantFile = join(f.root, "collaboration-grants.json");
@@ -299,6 +299,35 @@ describe("outward ACP durable queue ownership", () => {
         delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual(["review"]);
+      if (deliveryMode !== "normal") {
+        // A lost settlement after the claim models the durable state left by
+        // process death, whether or not the transport accepted the send.
+        const interrupted = deliveryMode.startsWith("interrupted");
+        const finish = interrupted ? vi.spyOn(f.db, "finishEventReceipt").mockImplementation(() => {
+          throw new Error("process interrupted before delivery settlement");
+        }) : undefined;
+        try {
+          const attempt = deliverNativeCollaborationMessages(f.db, surfaceIdentity, new Set([actorId]), async (_chat, _thread, text) => {
+            if (deliveryMode !== "interrupted-before") deliveries.push(text);
+            if (deliveryMode !== "interrupted-after") throw new Error("transport acceptance unknown");
+          });
+          if (interrupted) await expect(attempt).rejects.toThrow("process interrupted");
+          else await attempt;
+        } finally { finish?.mockRestore(); }
+        const expected = deliveryMode === "interrupted-before" ? 0 : 1;
+        const recovered = openDb(join(f.root, "bridge.sqlite"), { databaseRole: "interactive" });
+        try {
+          expect(recovered.raw.prepare("SELECT status FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'delivery'").all())
+            .toEqual([{ status: interrupted ? "dispatching" : "ambiguous" }]);
+          await deliverNativeCollaborationMessages(recovered, surfaceIdentity, new Set([actorId]), async (_chat, _thread, text) => {
+            deliveries.push(text);
+          });
+          expect(deliveries.filter(text => text.includes("[Workstream report]"))).toHaveLength(expected);
+          expect(recovered.pendingMsgCount(surfaceIdentity, chatKey)).toBe(0);
+          expect(invocations).toHaveLength(1);
+        } finally { recovered.close(); }
+        return;
+      }
       const owners = [engine, createEngine()].map(owner => new RunContinuationRunner(f.db, surfaceIdentity,
         async () => { throw new Error("passive report started a provider wake"); }, 10, {
           recoverPendingQueue: chatKey => owner.recoverPendingQueue(chatKey),
