@@ -266,7 +266,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         if (title === undefined && archived === undefined) {
           throw acp.RequestError.invalidParams({ field: "params" }, "nothing to update");
         }
-        const updated = updateOutwardWorkstream({ update: sessions.update! }, control, session, { title, archived });
+        const updated = updateOutwardWorkstream({ update: (id, change) => sessions.update!(id, change) }, control, session, { title, archived });
         return { workstream: workstreamView(updated!) };
       })
       .onRequest(WORKSTREAM_METHODS.status, objectParams, (ctx) => {

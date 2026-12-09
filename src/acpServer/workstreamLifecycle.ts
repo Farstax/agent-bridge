@@ -10,7 +10,8 @@ export function createOutwardWorkstream(sessions: { create(session: NewOutwardAc
   const sessionId = randomUUID();
   const conversationId = `acp:${randomUUID()}`;
   const executionCwd = ensureConversationDirectory(cwd, { surfaceIdentity: "acp:outward", chatKey: conversationId });
-  sessions.create({ sessionId, conversationId, cwd, executionCwd, maxActive });
+  try { sessions.create({ sessionId, conversationId, cwd, executionCwd, maxActive }); }
+  catch (error) { deleteConversationDirectory(cwd, { surfaceIdentity: "acp:outward", chatKey: conversationId }, executionCwd); throw error; }
   return sessionId;
 }
 

@@ -19,7 +19,7 @@ import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type Ca
 import { prependAugmentContinuation, prependProviderFallbackContinuation } from "../promptWrapping.js";
 import { refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type DiscardedPendingMessage } from "../db.js";
-import { authorisedOutwardCollaboration, collaborationTaskExecution, collaborationBindingIdentity } from "../workstreamCollaboration.js";
+import { admitCollaborationResumptions, cancelCollaborationResumptions, authorisedOutwardCollaboration, collaborationTaskExecution, collaborationBindingIdentity } from "../workstreamCollaboration.js";
 import type { ExecutionLaneHandle } from "../db.js";
 import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessage, type SurfaceNeutralTurnInput } from "../engine.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
@@ -647,6 +647,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // racing Stop is either admitted first and removed here, or observes the
       // fence and is rejected; it cannot slip into the queue after Stop.
       db.setSetting(stopFenceKey(session.conversationId), new Date().toISOString());
+      cancelCollaborationResumptions(db, this.identity(session));
       // The same durable Stop admission fence cancels ordinary pending and
       // claimed wakes. Capacity waits retain their separate recovery proof.
       cancelPendingRunContinuationsForChat(db, OUTWARD_ACP_SURFACE, session.conversationId,
@@ -2104,6 +2105,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (this.closing) return;
     this.reconcileStopFences();
     if (!lookupSession) return;
+    admitCollaborationResumptions(db, OUTWARD_ACP_SURFACE);
     const rows = db.raw.prepare("SELECT DISTINCT chat_id AS chatId FROM pending_messages WHERE surface = ?")
       .all(OUTWARD_ACP_SURFACE) as Array<{ chatId: string }>;
     await Promise.all(rows.map(async ({ chatId }) => {

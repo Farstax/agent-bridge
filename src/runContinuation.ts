@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
 import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/sessionRuntime.js";
-import { collaborationBindingIdentity } from "./workstreamCollaboration.js";
+import { requestCollaborationResumption, collaborationBindingIdentity } from "./workstreamCollaboration.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
@@ -562,6 +562,8 @@ export function settleCollaborationTask(
     ...(runId ? { result_reference: runId } : {}),
     ...(status !== "done" ? { error_class: reason ?? status } : {}),
   });
+  const settled = db.getEventReceipt(receipt.id);
+  if (settled && ["completed", "cancelled", "failed", "ambiguous"].includes(settled.status)) requestCollaborationResumption(db, settled);
 }
 
 function settleCollaborationWake(db: BridgeDb, wake: RunContinuation, outcome: "completed" | "failed" | "expired" | "cancelled", error?: string): void {

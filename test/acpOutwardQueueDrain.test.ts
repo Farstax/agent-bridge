@@ -132,7 +132,7 @@ describe("outward ACP durable queue ownership", () => {
 
   it("queues an opted-in report exactly once in the originating provider context", async () => {
     const f = fixture();
-    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, captureCollaborationOriginSession } = await import("../src/workstreamCollaboration.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
     const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
@@ -140,9 +140,10 @@ describe("outward ACP durable queue ownership", () => {
     new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
     try {
       const task = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId },
-        { operationId: "review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report" } as any);
+        { operationId: "review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report" });
       persistProviderSession(f.db, origin, "codex", "origin-session", "orchestrator-run");
       f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
+      captureCollaborationOriginSession(f.db, "orchestrator-run");
       await f.db.settleLaneRun(lane, "orchestrator-run");
       f.db.unlock(lane);
       await f.executor.drainAllQueued();
