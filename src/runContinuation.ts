@@ -1054,7 +1054,7 @@ export function ordinaryContinuationAdmission(
           !provenPostRolloutAudit(db, wake.originRunId) || getRunOwnedProcessState(wake.originRunId) !== "absent") return null;
     } else if (origin.status !== "done" || !origin.session_id ||
         !ordinaryWakeBindingAuthorised(db, wake, origin.session_id,
-          lookupProviderSession(db, identity, wake.provider))) return null;
+          lookupProviderSession(db, collaborationBindingIdentity(db, identity, wake.originRunId), wake.provider))) return null;
   }
   return wake;
 }

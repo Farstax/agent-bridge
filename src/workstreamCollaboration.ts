@@ -394,7 +394,7 @@ export function authorisedOutwardCollaboration(db: BridgeDb, key: string, sessio
 }
 
 export function authorisedNativeCollaboration(db: BridgeDb, key: string, surface: string, row: {
-  chatKey: string; chatId: string | number; chatType: string; threadId?: string | number | null; userId?: string | number | null; prompt: string;
+  chatKey: string; chatId: string | number; chatType: string; threadId?: string | number | null; userId?: string | number | null; prompt?: string;
 }, allowed: ReadonlySet<string>): boolean {
   const session = nativeConversation(db, nativeId(surface, row.chatKey));
   const native = session?.native;

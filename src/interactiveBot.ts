@@ -368,7 +368,8 @@ function interactiveRoute(
     ? listRunContinuations(db, identity.surfaceIdentity).find(item => item.id === ordinaryKey.slice(RUN_CONTINUATION_PREFIX.length))
     : undefined;
   const collaboration = ordinaryKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) ? collaborationTaskExecution(db, ordinaryKey) : undefined;
-  const independent = Boolean(ordinaryKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX));
+  const independent = Boolean(ordinaryKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) ||
+    (wake && db.getActiveWorkstreamCollaborationForRun(wake.originRunId)));
   if (!independent) {
     fallbackChain.resetToHead(chatKey);
     fallbackChain.setActiveCli(chatKey, wake?.provider ?? getUserCliPreference(db, identity));
