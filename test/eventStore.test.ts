@@ -164,7 +164,8 @@ describe("EventStore", () => {
       const now = Date.now();
       recordRunOutcome(db, { runId: "delegated-run", ...identity, provider: "codex", status: "continue", detail: "await check", lock: lane });
       requestRunContinuation(db, { originRunId: "delegated-run", ...identity, provider: "codex", reason: "await check", afterSeconds: 5, outwardSessionId: target.sessionId }, now);
-      persistProviderSession(db, identity, "codex", "specialist-native", "delegated-run");
+      const { collaborationBindingIdentity } = await import("../src/workstreamCollaboration.js");
+      persistProviderSession(db, collaborationBindingIdentity(db, identity, "delegated-run"), "codex", "specialist-native", "delegated-run");
       const store = new EventStore(db, identity, "delegated-run");
       store.queueCompleted(type.runCompleted({ runId: "delegated-run", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "intermediate progress", sessionId: "specialist-native" }));
       expect(EventStore.settleAcceptedRun(db, { lane, runId: "delegated-run", pendingIds: [row], correlationKeys: [key], terminal: { status: "done", store } })).toEqual({ kind: "terminal", status: "done" });
