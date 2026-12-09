@@ -464,13 +464,18 @@ describe("outward ACP durable queue ownership", () => {
     } finally { release(); await active.catch(() => undefined); await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it("executes an opted-in report once in the originating provider context", async () => {
+  it.each([
+    { resumeOn: undefined, expectedEvents: [] },
+    { resumeOn: "question", expectedEvents: ["Which criterion?", "Which scope?"] },
+    { resumeOn: "report", expectedEvents: ["verified report"] },
+    { resumeOn: "both", expectedEvents: ["Which criterion?", "Which scope?", "verified report"] },
+  ] as const)("resumes only explicitly selected collaboration events in the originating provider context ($resumeOn)", async ({ resumeOn, expectedEvents }) => {
     const f = fixture();
-    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, askWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
     const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
-    const invocations: Array<{ chatKey: string; provider: string; model: string | null; sessionId: string | null; prompt: string }> = [];
+    const invocations: Array<{ chatKey: string; provider: string; model: string | null; effort: string | null; sessionId: string | null; prompt: string }> = [];
     let worker!: BridgeOutwardAcpPromptExecutor;
     const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
       (key, disposition) => worker.projectQueueDisposition(key, disposition));
@@ -489,10 +494,14 @@ describe("outward ACP durable queue ownership", () => {
             invocations.push({ chatKey: turn.chatKey, provider: kind, ...request });
             if (turn.prompt === "orchestrate") {
               delegateWorkstream(f.db, { runId: turn.runId, provider: kind, lane: turn.laneHandle, sessionId: session.sessionId },
-                { operationId: "review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report" });
+                { operationId: "review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn });
+            } else if (turn.prompt === "review") {
+              const authority = { runId: turn.runId, provider: kind, lane: turn.laneHandle, sessionId: session.sessionId };
+              askWorkstream(f.db, authority, "criterion", "Which criterion?");
+              askWorkstream(f.db, authority, "scope", "Which scope?");
             }
             return { text: turn.prompt === "review" ? "verified report" : "objective result",
-              sessionId: session.sessionId + "-native", stopReason: "end_turn" };
+              sessionId: session.sessionId + (turn.prompt === "Intervening user turn" ? "-ordinary-next" : "-native"), stopReason: "end_turn" };
           },
         });
         return { executeSurfaceNeutralTurn: async input => { turn = input; return engine.executeSurfaceNeutralTurn(input); },
@@ -508,14 +517,22 @@ describe("outward ACP durable queue ownership", () => {
       expect(invocations[0]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus" });
       f.db.setSetting("claude", "sonnet");
       f.db.setSetting("effort:claude", "high");
+      await worker.execute(base(source, "Intervening user turn"));
+      expect(invocations[1]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "sonnet", effort: "high", sessionId: "orchestrator-native" });
       await core.recoverPendingQueue(f.session.conversationId);
       await worker.drainAllQueued();
       await worker.drainAllQueued();
-      expect(invocations).toHaveLength(3);
-      expect(invocations[2]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus", effort: "low", sessionId: "orchestrator-native" });
-      expect(invocations[2].prompt).toContain("verified report");
+      expect(invocations).toHaveLength(3 + expectedEvents.length);
+      expect(invocations[2].chatKey).toBe(f.session.conversationId);
+      for (const [index, event] of expectedEvents.entries()) {
+        expect(invocations[index + 3]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus", effort: "low", sessionId: "orchestrator-native" });
+        expect(invocations[index + 3].prompt).toContain(event);
+      }
+      expect(listCollaborationMessages(f.db, source)).toHaveLength(3);
       const resumed = f.db.raw.prepare("SELECT status FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all();
-      expect(resumed).toEqual([{ status: "completed" }]);
+      expect(resumed).toEqual(expectedEvents.map(() => ({ status: "completed" })));
+      const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
+      expect(lookupProviderSession(f.db, origin, "claude")).toBe("orchestrator-ordinary-next");
       expect(f.db.executionCapacityCount()).toBe(0);
       expect(f.db.getSetting("claude")).toBe("sonnet");
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
