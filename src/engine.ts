@@ -238,7 +238,7 @@ export interface SurfaceNeutralTurnInput {
   /** Stable, workspace-owned Workstream ID for optional on-demand context sources. */
   contextWorkstreamId?: string;
   /** Required selection for this provider attempt; never a persisted preference. */
-  taskSelection?: { provider: RouteableBotKind; model?: string; effort?: string };
+  taskSelection?: { provider: RouteableBotKind; model?: string; effort?: string; context?: "existing" | "fresh"; sessionChatKey?: string };
   /** A claimed ordinary wake must not silently abandon its bound native session. */
   requireBoundProviderSession?: boolean;
   /** Retry/handoff must create its own native session, not reuse an abandoned one. */
@@ -2007,10 +2007,10 @@ export class BridgeEngine {
     return ctx ? `${ctx}${prompt}` : prompt;
   }
 
-  private _buildContextAccess(chatKey: string, runId: string | null, executionKind: RouteableBotKind, chatId?: number | string, threadId?: number | string, laneHandle?: ExecutionLaneHandle, outcomeEligible = false, ordinaryWorkstreamId?: string): { prompt: string; continuationPrompt: string; env: Record<string, string> } | null {
+  private _buildContextAccess(chatKey: string, runId: string | null, executionKind: RouteableBotKind, chatId?: number | string, threadId?: number | string, laneHandle?: ExecutionLaneHandle, outcomeEligible = false, ordinaryWorkstreamId?: string, excludeHistory = false): { prompt: string; continuationPrompt: string; env: Record<string, string> } | null {
     const dbPath = this.opts.fullConfig?.dbPath;
     const status = this.db.getConvStatus(chatKey, this.surfaceIdentity);
-    const hasContext = !!dbPath && status.turnCount > 0;
+    const hasContext = !excludeHistory && !!dbPath && status.turnCount > 0;
     const commandPath = join(process.cwd(), "bin", "agent-bridge-context");
     const waitCommandPath = join(process.cwd(), "bin", "agent-bridge-wait");
     const outcomeCommandPath = join(process.cwd(), "bin", "agent-bridge-outcome");
@@ -2104,11 +2104,11 @@ export class BridgeEngine {
     };
   }
 
-  private async _buildPromptForCli(chatKey: string, prompt: string, nativeSessionMode: "fresh" | "resume", model: string | null, runId: string | null, executionKind: RouteableBotKind, chatId?: number | string, threadId?: number | string, laneHandle?: ExecutionLaneHandle, outcomeEligible = false, ordinaryWorkstreamId?: string, contextWorkstreamId?: string): Promise<{ prompt: string; contextEnv?: Record<string, string>; soulContext: string | null; includeResponseContract: boolean }> {
-    const contextMode = this._contextMode(chatKey, nativeSessionMode);
+  private async _buildPromptForCli(chatKey: string, prompt: string, nativeSessionMode: "fresh" | "resume", model: string | null, runId: string | null, executionKind: RouteableBotKind, chatId?: number | string, threadId?: number | string, laneHandle?: ExecutionLaneHandle, outcomeEligible = false, ordinaryWorkstreamId?: string, contextWorkstreamId?: string, selection?: SurfaceNeutralTurnInput["taskSelection"]): Promise<{ prompt: string; contextEnv?: Record<string, string>; soulContext: string | null; includeResponseContract: boolean }> {
+    const contextMode = selection?.context === "fresh" && nativeSessionMode === "fresh" ? "fresh_without_history" : this._contextMode(chatKey, nativeSessionMode);
     const includeFreshContext = contextMode !== "resume";
     const contextPrompt = this._buildRecentContextPrompt(chatKey, prompt, contextMode);
-    const access = this._buildContextAccess(chatKey, runId, executionKind, chatId, threadId, laneHandle, outcomeEligible, ordinaryWorkstreamId);
+    const access = this._buildContextAccess(chatKey, runId, executionKind, chatId, threadId, laneHandle, outcomeEligible, ordinaryWorkstreamId, selection?.context === "fresh");
     const managedWorkspacePrompt = this.opts.workspaceContext === undefined
       ? prependWorkspaceContext(contextPrompt, process.env, { includeManagedContext: includeFreshContext })
       : (includeFreshContext && this.opts.workspaceContext
@@ -2124,7 +2124,7 @@ export class BridgeEngine {
         : `The source checkout is ${sourceDir}. For coding tasks, create and manage a separate Git worktree within this conversation directory; do not edit the shared checkout.`;
       workspacePrompt = `[Conversation working directory]\nYou are executing in ${isolatedDir}. ${sourceGuidance}\n\n${managedWorkspacePrompt}`;
     }
-    const fallbackPrompt = nativeSessionMode === "fresh" && isRouteableKind(this.kind) && isProviderFallbackHandoffRequired(this.db, this.surfaceIdentity, chatKey, this.kind)
+    const fallbackPrompt = nativeSessionMode === "fresh" && isRouteableKind(this.kind) && isProviderFallbackHandoffRequired(this.db, this.surfaceIdentity, selection?.sessionChatKey ?? chatKey, this.kind)
       ? prependProviderFallbackContinuation(workspacePrompt)
       : workspacePrompt;
     const handoffPrompt = includeFreshContext ? prependHandoffModel(fallbackPrompt, model) : fallbackPrompt;
@@ -2244,6 +2244,7 @@ export class BridgeEngine {
       model: string | null;
       modelRequired?: boolean;
       effortRequired?: boolean;
+      taskScoped?: boolean;
       executionMode: "safe" | "trusted";
       soulContext: string | null;
       includeResponseContract?: boolean;
@@ -2264,6 +2265,7 @@ export class BridgeEngine {
         model: acpRequest.model,
         modelRequired: acpRequest.modelRequired,
         effortRequired: acpRequest.effortRequired,
+        taskScoped: acpRequest.taskScoped,
         executionMode: acpRequest.executionMode,
         outputFormat: "json",
         soulContext: acpRequest.soulContext,
@@ -2328,6 +2330,7 @@ export class BridgeEngine {
       ? (this.db.getSetting(this.kind) || this.opts.botConfig.modelPreference[0] || null)
       : (this.opts.botConfig.modelPreference[0] || null);
     const selection: SurfaceNeutralTurnInput["taskSelection"] = body.taskSelection;
+    const bindingChatKey = selection?.sessionChatKey ?? chatKey;
     const taskSelection = selection?.provider === executionKind ? selection : undefined;
     const model = modelFallback?.model ?? taskSelection?.model ?? configuredModel;
     const effort = taskSelection?.effort ?? resolveEffort(executionKind, this.db);
@@ -2363,7 +2366,7 @@ export class BridgeEngine {
       outputDir: null,
     }).nativeSessionMode;
     // Read-only verification turns get no scratch helper: its write and clear are mutations.
-    const promptForCli = await this._buildPromptForCli(chatKey, prompt, nativeSessionMode, model, runId, executionKind, chatId, threadId, isVerificationOnly ? undefined : laneHandle, authorisedOutcome && !isVerificationOnly && this.kind !== "autonomous" && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath), ordinaryWorkstreamId, contextWorkstreamId);
+    const promptForCli = await this._buildPromptForCli(chatKey, prompt, nativeSessionMode, model, runId, executionKind, chatId, threadId, isVerificationOnly ? undefined : laneHandle, authorisedOutcome && !isVerificationOnly && this.kind !== "autonomous" && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath), ordinaryWorkstreamId, contextWorkstreamId, selection);
     const invocation = buildCliInvocation({
       bot: executionKind,
       command: this.opts.botConfig.command,
@@ -2446,9 +2449,10 @@ export class BridgeEngine {
             effort,
             modelRequired: Boolean(taskSelection?.model),
             effortRequired: Boolean(taskSelection?.effort),
+            taskScoped: Boolean(selection?.sessionChatKey),
             preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
           },
-          { conversationId: chatKey, runId: runId ?? randomUUID() },
+          { conversationId: bindingChatKey, runId: runId ?? randomUUID() },
         ), body.executionCapacityClaim).catch((error: unknown) => {
           const recovered = recordedOutcomeWithoutAnswer(error);
           if (!recovered) throw error;
@@ -2489,7 +2493,7 @@ export class BridgeEngine {
         const kind = this.kind;
         if (stagedResult.sessionId && isRouteableKind(kind)) {
           try {
-            this._runWithFence(laneHandle, () => persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, kind, stagedResult.sessionId, runId));
+            this._runWithFence(laneHandle, () => persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, kind, stagedResult.sessionId, runId));
           } catch (error) {
             if (error instanceof LostExecutionLeaseError) throw error;
             console.warn(`[${this.kind}] failed to persist ACP session binding after provider cancellation`, error);
@@ -2535,7 +2539,7 @@ export class BridgeEngine {
         ].join("\n");
         const followup = await this._buildPromptForCli(
           chatKey, reconcilePrompt, "resume", model, runId, executionKind,
-          chatId, threadId, laneHandle, true, ordinaryWorkstreamId, contextWorkstreamId,
+          chatId, threadId, laneHandle, true, ordinaryWorkstreamId, contextWorkstreamId, selection,
         );
         const followupInvocation = buildCliInvocation({
           bot: executionKind,
@@ -2589,10 +2593,11 @@ export class BridgeEngine {
                 attachments: [], outputDir: outDir,
                 effort,
                 modelRequired: Boolean(taskSelection?.model),
-            effortRequired: Boolean(taskSelection?.effort),
-            preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
+                effortRequired: Boolean(taskSelection?.effort),
+                taskScoped: Boolean(selection?.sessionChatKey),
+                preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
               },
-              { conversationId: chatKey, runId: runId! },
+              { conversationId: bindingChatKey, runId: runId! },
             ),
             body.executionCapacityClaim,
           );
@@ -2611,7 +2616,7 @@ export class BridgeEngine {
           stagedResult = { ...reconciledResult, nativeSessionMode: "resume" };
           if (stagedResult.sessionId) {
             this._runWithFence(laneHandle, () => persistEngineProviderSession(
-              this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, executionKind,
+              this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, executionKind,
               stagedResult.sessionId, runId,
             ));
           }
@@ -2744,7 +2749,7 @@ export class BridgeEngine {
         console.warn(`[${this.kind}] session ID invalid, retrying with fresh session...`);
         const kind = this.kind;
         this._discardAbandonedAttemptOutcome(laneHandle, runId);
-        if (isRouteableKind(kind)) this._runWithFence(laneHandle, () => persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, kind, null));
+        if (isRouteableKind(kind)) this._runWithFence(laneHandle, () => persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, kind, null));
         return this.executePromptAsync(recoveryPrompt(), null, chatId, body, onProgress, attachments, eventContext, runId, collect, chatKey, laneHandle);
       }
       // One bounded same-provider alternate-model attempt; the alternate attempt
@@ -2782,7 +2787,7 @@ export class BridgeEngine {
       // A positively identified invalid session still follows the existing
       // invalidation path.
       if (mayRetry && (isInvalidProviderSessionError(error) || (!recovery.capacityExhausted && !recovery.authRequired))) {
-        this._handleCircuitBreaker(error as Error, chatKey, laneHandle);
+        this._handleCircuitBreaker(error as Error, bindingChatKey, laneHandle);
       }
       throw error;
     }

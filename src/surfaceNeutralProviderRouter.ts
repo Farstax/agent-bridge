@@ -111,7 +111,6 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         let attemptStarted = false;
         const providerInput: SurfaceNeutralTurnInput = {
           ...input,
-          taskSelection: input.taskSelection?.provider === provider ? input.taskSelection : undefined,
           prompt: failures.length === 0 ? input.prompt : (attemptMode === "fallback" ? prependProviderFallbackContinuation : (prompt: string) => prompt)([
             "[Agent Bridge provider recovery]",
             "Original objective follows below. Inspect previous tool actions, repository state, artifacts and durable outcomes before any side effect. Inspect earlier tool effects and reconcile them against the original objective.",
@@ -209,7 +208,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             : summarizedError;
           failures.push(errorContext.slice(0, 1_000));
           const handoff = (target: P, reason: string): void => {
-            const identity = { surfaceIdentity: options.surfaceIdentity, chatKey: input.chatKey };
+            const identity = { surfaceIdentity: options.surfaceIdentity, chatKey: input.taskSelection?.sessionChatKey ?? input.chatKey };
             if (options.db.getRun(input.runId)?.status === "running") {
               options.db.runWithLockFence(input.laneHandle, () =>
                 prepareProviderHandoff(options.db, identity, target, reason, input.runId, true));
@@ -271,7 +270,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           if (input.mayContinueRecovery?.() === false) throw error;
           if (decision.transportReason === "provider_stall" && !input.requireBoundProviderSession && options.db.getRun(input.runId)?.status === "running") {
             options.db.runWithLockFence(input.laneHandle, () => persistProviderSession(options.db,
-              { surfaceIdentity: options.surfaceIdentity, chatKey: input.chatKey }, provider, null));
+              { surfaceIdentity: options.surfaceIdentity, chatKey: input.taskSelection?.sessionChatKey ?? input.chatKey }, provider, null));
           }
           handoff(next, `fallback_from_${provider}`);
           fallback.setActiveCli(input.chatKey, next);

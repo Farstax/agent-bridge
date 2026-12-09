@@ -8,6 +8,7 @@ import { isAbsolute } from "node:path";
 import { openProductionDb, type BridgeDb } from "../db.js";
 import { ContinuationAuthorityError, RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, capacityCompletionProven, type RunContinuation } from "../runContinuation.js";
 import { lookupProviderSession } from "../providers/sessionRuntime.js";
+import { collaborationBindingIdentity } from "../workstreamCollaboration.js";
 import { ScheduledRoutineRunner } from "../scheduledRoutines.js";
 import { prepareInteractiveCliAuth } from "../interactiveCliAuth.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
@@ -79,7 +80,7 @@ export async function resumeOutwardOrdinaryContinuation(
   }
   const origin = db.getRun(wake.originRunId);
   const providerSessionId = lookupProviderSession(db,
-    { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: wake.chatKey }, wake.provider);
+    collaborationBindingIdentity(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: wake.chatKey }, wake.originRunId), wake.provider);
   const recovery = wake.rolloutRecoveryOnly ? rolloutRecoveryProviderAuthority(db, wake) : null;
   const ordinary = !wake.rolloutRecoveryOnly && origin?.status === "done"
     && ordinaryWakeBindingAuthorised(db, wake, origin.session_id, providerSessionId);

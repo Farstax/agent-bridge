@@ -7,6 +7,7 @@ import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 import { interactiveChainKinds } from "./providers/selection.js";
 import type { BotKind } from "./types.js";
+import type { ConversationIdentity } from "./conversationIdentity.js";
 
 export interface CollaborationRunAuthority {
   runId: string;
@@ -25,15 +26,17 @@ export interface TaskExecutionSelection {
   provider?: BotKind;
   model?: string;
   effort?: string;
+  context?: "existing" | "fresh";
 }
 
 function checkedExecution(value: TaskExecutionSelection): TaskExecutionSelection {
-  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !["provider", "model", "effort"].includes(key))) throw new Error("invalid task execution selection");
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !["provider", "model", "effort", "context"].includes(key))) throw new Error("invalid task execution selection");
   if (value.provider !== undefined && (value.provider === ("custom-acp" as string) || !interactiveChainKinds().includes(value.provider))) throw new Error("unsupported task provider");
   for (const entry of [value.model, value.effort]) {
     if (entry !== undefined && (typeof entry !== "string" || !entry.trim() || entry !== entry.trim() || entry.length > 256)) throw new Error("invalid task model or effort");
   }
-  return { ...(value.provider ? { provider: value.provider } : {}), ...(value.model ? { model: value.model } : {}), ...(value.effort ? { effort: value.effort } : {}) };
+  if (value.context !== undefined && value.context !== "existing" && value.context !== "fresh") throw new Error("invalid task context");
+  return { ...(value.provider ? { provider: value.provider } : {}), ...(value.model ? { model: value.model } : {}), ...(value.effort ? { effort: value.effort } : {}), ...(value.context ? { context: value.context } : {}) };
 }
 
 interface TaskPayload {
@@ -207,12 +210,25 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
 }
 
 /** Read selection from the original task receipt, including explicit replies. */
-export function collaborationTaskExecution(db: BridgeDb, key: string): TaskExecutionSelection | undefined {
+export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExecutionSelection & { sessionChatKey?: string }) | undefined {
   const receipt = db.getWorkstreamCollaborationReceipt(key);
   if (!receipt) throw new Error("collaboration receipt unavailable");
   const payload = JSON.parse(receipt.payload_json) as TaskPayload;
-  const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, payload.workspace).payload : payload;
-  return root.execution ? checkedExecution(root.execution) : undefined;
+  const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, payload.workspace) : { receipt, payload };
+  if (!root.payload.execution) return undefined;
+  const selection = checkedExecution(root.payload.execution);
+  // Explicit configuration must not modify an ordinary provider session. Existing
+  // mode may seed retained history; fresh mode never seeds that history.
+  const isolated = selection.context === "fresh" || selection.provider || selection.model || selection.effort;
+  return { ...selection, ...(isolated ? { sessionChatKey: "workstream-task:" + JSON.stringify([root.payload.destination.chatKey, root.receipt.id]) } : {}) };
+}
+
+/** Resolve an active task before its receipt moves to the successor Run. */
+export function collaborationBindingIdentity(db: BridgeDb, identity: ConversationIdentity, runId: string): ConversationIdentity {
+  const receipt = db.getActiveWorkstreamCollaborationForRun(runId);
+  if (!receipt) return identity;
+  const scope = collaborationTaskExecution(db, WORKSTREAM_COLLABORATION_PREFIX + receipt.id)?.sessionChatKey;
+  return scope ? { ...identity, chatKey: scope } : identity;
 }
 
 /** Archiving the source prevents new requests, not already accepted work. */

@@ -9,6 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
 import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/sessionRuntime.js";
+import { collaborationBindingIdentity } from "./workstreamCollaboration.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
@@ -494,9 +495,9 @@ export function rolloutRecoveryProviderAuthority(
   if (!origin || origin.status !== "failed" || origin.error !== "interrupted_by_controlled_rollout"
     || origin.surface_identity !== wake.surfaceIdentity
     || origin.chat_id !== wake.chatKey || origin.bot !== wake.provider) return null;
-  const bound = lookupProviderSession(db, {
+  const bound = lookupProviderSession(db, collaborationBindingIdentity(db, {
     surfaceIdentity: wake.surfaceIdentity, chatKey: wake.chatKey,
-  }, wake.provider);
+  }, wake.originRunId), wake.provider);
   if (!bound) return { rolloutRecovery: true };
   const previouslySettled = db.raw.prepare(`
     SELECT 1 FROM bridge_runs WHERE session_id = ? AND status = 'done'
@@ -531,6 +532,7 @@ export function ordinaryWakeBindingAuthorised(db: BridgeDb, wake: RunContinuatio
   originSessionId: string | null | undefined, boundSessionId: string | null): boolean {
   if (!originSessionId) return false;
   if (boundSessionId === originSessionId) return true;
+  if (db.getActiveWorkstreamCollaborationForRun(wake.originRunId)) return false;
   const switched = Boolean(wake.outwardSessionId) && wake.selectionRevision !== undefined &&
     outwardSelectionRevision(db, wake.chatKey) > wake.selectionRevision;
   if (switched && !boundSessionId) return Boolean(acceptedContinuationObjective(db, wake));
@@ -896,7 +898,7 @@ export function claimDueRunContinuation(
       return claimed;
     }
 
-    const boundSessionId = lookupProviderSession(db, { surfaceIdentity: current.surfaceIdentity, chatKey: current.chatKey }, current.provider);
+    const boundSessionId = lookupProviderSession(db, collaborationBindingIdentity(db, { surfaceIdentity: current.surfaceIdentity, chatKey: current.chatKey }, current.originRunId), current.provider);
     if (
       originRun.status !== "done"
       || originRun.surface_identity !== current.surfaceIdentity
