@@ -13,6 +13,7 @@ import type { ConversationIdentity } from "./conversationIdentity.js";
 import { BridgeOutwardAcpPromptExecutor } from "./acpServer/execution.js";
 import { createOutwardWorkstream, updateOutwardWorkstream, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
 import { lookupProviderSession, persistProviderSession } from "./providers/sessionRuntime.js";
+import { deleteConversationDirectory } from "./conversationDirectory.js";
 
 export interface CollaborationRunAuthority {
   runId: string;
@@ -607,7 +608,8 @@ export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: 
 /** Agent management reuses ordinary session creation and the same fenced
  * Workstream controls as Desk; the receipt makes each command idempotent. */
 function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, args: string[], env: NodeJS.ProcessEnv): string {
-  return db.runInTransaction(() => {
+  let newSession: OutwardAcpSessionRecord | undefined;
+  const execute = () => {
     const source = activeSource(db, authority);
     const [command, operationId, targetOrTitle, titleOrProvider, providerArg] = args;
     if (!/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) throw new Error("invalid collaboration operation ID");
@@ -630,7 +632,7 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
     const control = new BridgeOutwardAcpPromptExecutor({ db, providerChain: chain, lookupSession: id => sessions.get(id),
       createEngine: () => { throw new Error("management cannot execute a provider"); } });
     const session = creating
-      ? sessions.get(createOutwardWorkstream(sessions, source.cwd, MANAGED_WORKSTREAM_LIMIT))!
+      ? (newSession = sessions.get(createOutwardWorkstream(sessions, source.cwd, MANAGED_WORKSTREAM_LIMIT))!)
       : authorisedTarget(db, source, targetOrTitle);
     if ("native" in session && session.native) throw new Error("native conversation configuration belongs to its existing surface");
     if (provider) control.selectProvider(session, provider);
@@ -642,7 +644,16 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
     if (!created || !db.claimEventReceiptDispatch(receipt.id)) throw new Error("management receipt authority lost");
     db.finishEventReceipt(receipt.id, { status: "completed", result_reference: session.sessionId, preservePayload: true });
     return JSON.stringify({ sessionId: session.sessionId });
-  });
+  };
+  try { return db.runInTransaction(execute); }
+  catch (error) {
+    // The filesystem is outside SQLite rollback. Reclaim only the directory
+    // of a newly created session whose persistence did not survive.
+    if (newSession?.executionCwd && !new OutwardAcpSessionRepository(db.raw).get(newSession.sessionId)) {
+      deleteConversationDirectory(newSession.cwd, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: newSession.conversationId }, newSession.executionCwd);
+    }
+    throw error;
+  }
 }
 
 /** Agent-facing commands use the same runtime-issued identity and lane
