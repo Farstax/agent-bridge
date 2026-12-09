@@ -126,6 +126,114 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
+  it.each([
+    ["telegram:interactive", "12345", "12345"],
+    ["discord:interactive", "23456", "34567"],
+    ["slack:T123:A123", "D123", "U123"],
+  ] as const)("executes native task and independent replies in the selected fresh provider context on %s", async (surfaceIdentity, chatKey, actorId) => {
+    const f = fixture(undefined, 1);
+    const { delegateWorkstream, askWorkstream, replyWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const { getActiveLaneHandle } = await import("../src/cli.js");
+    const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
+    const grantFile = join(f.root, "collaboration-grants.json");
+    const native = { surfaceIdentity, chatKey };
+    const targetId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
+    const source = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(source.surfaceIdentity, source.chatKey)!;
+    new EventStore(f.db, source).admitRun("native-task-origin", source.chatKey, "codex", { handle: lane, ids: [] });
+    const authority = { runId: "native-task-origin", provider: "codex", lane, sessionId: f.session.sessionId };
+    const invocations: Array<{ model: string | null; sessionId: string | null; effort: string | null }> = [];
+    const questions: number[] = [];
+    const engine = new BridgeEngine({
+      kind: "codex", surfaceIdentity, botConfig: { command: "codex", modelPreference: ["ordinary-model"] },
+      allowedUserIds: new Set([actorId]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
+      maxConcurrentExecutions: 1, executionCapacityDb: f.db,
+      hooks: { onCommand: async (command) => command === "/help" ? { text: "help" } : null },
+    }, f.db, NO_DELIVERY, {
+      runProviderInvocation: async (kind, _invocation, _cwd, _options, request, identities) => {
+        invocations.push({ model: request.model, sessionId: request.sessionId, effort: request.effort });
+        if (invocations.length === 1) {
+          const taskAuthority = { runId: identities.runId, provider: kind, lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId: targetId };
+          questions.push(askWorkstream(f.db, taskAuthority, "criterion", "Which criterion?").id,
+            askWorkstream(f.db, taskAuthority, "scope", "Which scope?").id);
+        }
+        return { text: "reviewed", sessionId: "delegated-session", stopReason: "end_turn" };
+      },
+    });
+    const turn = { ...native, actorId, messageId: "authenticated-message", text: "/help", delivery: { chatId: chatKey, chatType: "private" }, attachments: [] };
+    try {
+      writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      await engine.handleInteractiveTurn(turn);
+      persistProviderSession(f.db, native, "codex", "ordinary-session");
+      const receipt = delegateWorkstream(f.db, authority, { operationId: "native-task", targetSessionId: targetId, prompt: "review",
+        execution: { provider: "codex", model: "gpt-5.4", effort: "high", context: "fresh" } });
+      await engine.recoverPendingQueues();
+      expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
+      expect(invocations).toEqual([{ model: "gpt-5.4", effort: "high", sessionId: null }]);
+      expect(questions).toHaveLength(2);
+      expect(f.db.executionCapacityCount()).toBe(0);
+      expect(listCollaborationMessages(f.db, f.session).filter(m => m.id.startsWith("collaboration-question:"))).toHaveLength(2);
+      replyWorkstream(f.db, authority, "answer-scope", String(questions[1]), "Scope B");
+      replyWorkstream(f.db, authority, "answer-criterion", String(questions[0]), "Criterion A");
+      await engine.recoverPendingQueues();
+      expect(invocations).toEqual([
+        { model: "gpt-5.4", effort: "high", sessionId: null },
+        { model: "gpt-5.4", effort: "high", sessionId: "delegated-session" },
+        { model: "gpt-5.4", effort: "high", sessionId: "delegated-session" },
+      ]);
+      expect(lookupProviderSession(f.db, native, "codex")).toBe("ordinary-session");
+      expect(f.db.executionCapacityCount()).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+      await f.executor.shutdown();
+      f.cleanup();
+    }
+  });
+
+  it("delivers a native originating Workstream's report passively once across resident owners", async () => {
+    const f = fixture();
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { getActiveLaneHandle } = await import("../src/cli.js");
+    const surfaceIdentity = "discord:interactive", chatKey = "23456", actorId = "34567";
+    const grantFile = join(f.root, "collaboration-grants.json");
+    const native = { surfaceIdentity, chatKey };
+    const sessionId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
+    const deliveries: string[] = [];
+    const invocations: string[] = [];
+    const client = { ...NO_DELIVERY, async sendMessage(body: any) { deliveries.push(body.text ?? ""); return { id: "delivered" }; } };
+    const createEngine = () => new BridgeEngine({
+      kind: "codex", surfaceIdentity, botConfig: { command: "codex", modelPreference: [] },
+      allowedUserIds: new Set([actorId]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
+    }, f.db, client, {
+      runProviderInvocation: async (kind, _invocation, _cwd, _options, request, identities) => {
+        invocations.push(request.prompt);
+        delegateWorkstream(f.db, { runId: identities.runId, provider: kind, lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId },
+          { operationId: "native-origin", targetSessionId: f.session.sessionId, prompt: "review" });
+        return { text: "delegated", sessionId: "origin-native-session", stopReason: "end_turn" };
+      },
+    });
+    try {
+      writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      const engine = createEngine();
+      await expect(engine.handleInteractiveTurn({ ...native, actorId, messageId: "objective", text: "Coordinate a review",
+        delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
+      await f.executor.drainAllQueued();
+      expect(f.ran).toEqual(["review"]);
+      await Promise.all([engine.recoverPendingQueues(), createEngine().recoverPendingQueues()]);
+      expect(deliveries.filter(text => text.includes("[Workstream report]"))).toHaveLength(1);
+      expect(invocations).toHaveLength(1);
+      expect(f.db.pendingMsgCount(surfaceIdentity, chatKey)).toBe(0);
+      await createEngine().recoverPendingQueues();
+      expect(deliveries.filter(text => text.includes("[Workstream report]"))).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+      await f.executor.shutdown();
+      f.cleanup();
+    }
+  });
+
   it.each(["queue", "augment", "interrupt"] as const)("drains independently delegated work without disturbing an active %s Workstream", async (mode) => {
     const f = fixture(undefined, 1);
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
