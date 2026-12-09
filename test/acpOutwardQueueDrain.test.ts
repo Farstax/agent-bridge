@@ -149,6 +149,7 @@ describe("outward ACP durable queue ownership", () => {
           kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
           botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
           executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+          maxConcurrentExecutions: 1, executionCapacityDb: f.db,
         }, f.db, NO_DELIVERY, {
           runProviderInvocation: async (kind, _invocation, _cwd, _options, request) => {
             invocations.push({ chatKey: turn.chatKey, provider: kind, ...request });
