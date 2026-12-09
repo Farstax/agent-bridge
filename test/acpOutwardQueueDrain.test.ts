@@ -297,8 +297,13 @@ describe("outward ACP durable queue ownership", () => {
       expect(deliveries.filter(text => text.includes("[Workstream report]"))).toHaveLength(1);
       expect(invocations).toHaveLength(1);
       expect(f.db.pendingMsgCount(surfaceIdentity, chatKey)).toBe(0);
-      await createEngine().recoverPendingQueues();
-      expect(deliveries.filter(text => text.includes("[Workstream report]"))).toHaveLength(1);
+      // A resident tick with no new delivery must not reconstruct old Run evidence.
+      const reads = vi.spyOn(f.db, "getRun");
+      try {
+        await createEngine().recoverPendingQueues();
+        expect(deliveries.filter(text => text.includes("[Workstream report]"))).toHaveLength(1);
+        expect(reads).not.toHaveBeenCalled();
+      } finally { reads.mockRestore(); }
     } finally {
       vi.unstubAllEnvs();
       await f.executor.shutdown();
