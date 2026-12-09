@@ -233,7 +233,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           throw acp.RequestError.invalidParams({ field: "beforeId" }, "invalid history cursor");
         }
         const page = sessions.historyPage(session.conversationId, beforeId as number | undefined);
-        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string }> = [];
+        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true }> = [];
         for (const turn of page.turns) {
           const id = `${session.sessionId}:${turn.role}:${turn.ordinal}`;
           const last = messages.at(-1);
@@ -244,7 +244,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         }
         // Display-only messages are separate from provider-facing conversation_turns.
         // Present it on the newest page; transcript cursors/ordinals remain unchanged.
-        if (beforeId === undefined) messages.push(...(sessions.queuedDisplay?.(session.sessionId) ?? []));
+        if (beforeId === undefined) messages.push(...(sessions.queuedDisplay?.(session.sessionId) ?? []).map(message => ({ ...message, displayOnly: true as const })));
         return { messages, nextCursor: page.nextCursor, hasMore: page.nextCursor !== null, turnCount: page.turnCount };
       })
       .onRequest(WORKSTREAM_METHODS.list, objectParams, (ctx) => {
