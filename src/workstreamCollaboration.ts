@@ -347,15 +347,20 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
   });
 }
 
-/** The terminal Run event is the authority for actual provider configuration. */
+/** Resume from exact Run evidence: confirmed values take precedence over requests. */
 function runConfiguration(db: BridgeDb, runId: string | undefined): TaskExecutionSelection | undefined {
   if (!runId) return undefined;
   const run = db.getRun(runId);
   if (run?.status !== "done") return undefined;
   const event = db.raw.prepare("SELECT payload_json FROM bridge_events WHERE run_id = ? AND type = 'run.completed' ORDER BY seq DESC LIMIT 1")
     .get(runId) as { payload_json: string } | undefined;
-  const configuration = event && (JSON.parse(event.payload_json) as RunCompletedEvent).effectiveConfig;
-  return configuration ? { provider: run.bot as BotKind, ...configuration } : undefined;
+  if (!event) return undefined;
+  const { requestedConfig, effectiveConfig } = JSON.parse(event.payload_json) as RunCompletedEvent;
+  return requestedConfig || effectiveConfig ? {
+    provider: run.bot as BotKind,
+    model: effectiveConfig?.model ?? requestedConfig?.model,
+    effort: effectiveConfig?.effort ?? requestedConfig?.effort,
+  } : undefined;
 }
 
 /** Read selection from the original task receipt, including explicit replies. */

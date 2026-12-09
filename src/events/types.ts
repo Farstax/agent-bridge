@@ -36,7 +36,8 @@ export interface RunCompletedEvent extends BridgeEventBase {
   text: string;
   sessionId: string | null;
   telemetry?: RunTelemetry;
-  /** Configuration actually used by the completed provider invocation. */
+  /** Requested selection and independently confirmed provider configuration. */
+  requestedConfig?: { model?: string; effort?: string };
   effectiveConfig?: { model?: string; effort?: string };
 }
 
@@ -146,6 +147,7 @@ export const type = {
     text: string;
     sessionId: string | null;
     telemetry?: RunTelemetry;
+    requestedConfig?: RunCompletedEvent["requestedConfig"];
     effectiveConfig?: RunCompletedEvent["effectiveConfig"];
     threadId?: string;
   }): RunCompletedEvent {

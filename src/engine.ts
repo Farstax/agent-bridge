@@ -2537,7 +2537,7 @@ export class BridgeEngine {
         result.text = `⚠️ Fell back to ${modelFallback.model} (${modelFallback.from || "default"} at capacity)\n\n${result.text}`;
       }
       let stagedResult: StagedCliResult = { ...this._stageResultState(result), nativeSessionMode,
-        effectiveConfig: { model: result.effectiveConfig?.model ?? model ?? undefined, effort: result.effectiveConfig?.effort ?? effort ?? undefined } };
+        requestedConfig: { model: model ?? undefined, effort: effort ?? undefined } };
       if (stagedResult.stopReason === "cancelled") {
         // The provider ended the turn itself (ACP session/cancel resolving
         // gracefully, not a process kill) — this must never look like a
@@ -2670,8 +2670,12 @@ export class BridgeEngine {
           else outcomeUnconfirmed();
         }
         this._renewLaneOrThrow(laneHandle);
+        // A reconciliation is a distinct invocation: earlier negotiation is
+        // not evidence of its configuration, including a lost final response.
+        stagedResult.effectiveConfig = undefined;
         if (reconciled) {
         const reconciledResult: CliResult = reconciled.parsed ?? parseCliResult({ bot: executionKind, stdout: reconciled.stdout });
+        stagedResult.effectiveConfig = reconciledResult.effectiveConfig;
         if (reconciledResult.stopReason === "cancelled") {
           // Do not turn a provider cancellation into a missing-outcome failure.
           stagedResult = { ...reconciledResult, nativeSessionMode: "resume" };
@@ -2759,6 +2763,7 @@ export class BridgeEngine {
           sessionId: stagedResult.sessionId ?? null,
           text: stagedResult.text,
           ...(stagedResult.telemetry ? { telemetry: stagedResult.telemetry } : {}),
+          ...(stagedResult.requestedConfig ? { requestedConfig: stagedResult.requestedConfig } : {}),
           ...(stagedResult.effectiveConfig ? { effectiveConfig: stagedResult.effectiveConfig } : {}),
         });
       }

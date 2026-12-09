@@ -214,7 +214,9 @@ export interface RunTelemetry {
  * CLI Invocation result.
  */
 export interface CliResult {
-  /** Effective provider selection, when exposed by the provider or explicitly requested. */
+  /** Selection requested for the terminal invocation; not proof of negotiation. */
+  requestedConfig?: { model?: string; effort?: string };
+  /** Configuration confirmed by the provider, when exposed. */
   effectiveConfig?: { model?: string; effort?: string };
   text: string;
   sessionId: string | null;
