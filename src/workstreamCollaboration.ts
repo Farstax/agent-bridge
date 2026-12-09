@@ -51,7 +51,7 @@ interface TaskPayload {
   taskId?: number;
   questionId?: number;
   execution?: TaskExecutionSelection;
-  /** Provider selected at admission for model/effort-only overrides. */
+  /** Provider selected at admission for model/effort-only overrides; actual asking provider on a question. */
   effectiveProvider?: BotKind;
 }
 
@@ -188,7 +188,7 @@ export function askWorkstream(db: BridgeDb, authority: CollaborationRunAuthority
     if (!sameEndpoint(task.payload.destination, endpoint(source)) || !sameEndpoint(task.payload.source, endpoint(target))) {
       throw new Error("question task authority lost");
     }
-    return acceptOperation(db, "question", { ...operationPayload(authority, source, target, operationId, prompt), taskId: task.receipt.id });
+    return acceptOperation(db, "question", { ...operationPayload(authority, source, target, operationId, prompt), taskId: task.receipt.id, effectiveProvider: authority.provider as BotKind });
   });
 }
 
@@ -219,17 +219,20 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
 }
 
 /** Read selection from the original task receipt, including explicit replies. */
-export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExecutionSelection & { sessionChatKey?: string }) | undefined {
+export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExecutionSelection & { sessionChatKey?: string; resumeProvider?: BotKind }) | undefined {
   const receipt = db.getWorkstreamCollaborationReceipt(key);
   if (!receipt) throw new Error("collaboration receipt unavailable");
   const payload = JSON.parse(receipt.payload_json) as TaskPayload;
   const root = receipt.event_kind === "reply" ? taskReceipt(db, payload.taskId, payload.workspace) : { receipt, payload };
-  if (!root.payload.execution) return undefined;
+  const question = receipt.event_kind === "reply" ? db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId) : null;
+  const asked = question ? JSON.parse(question.payload_json) as TaskPayload : null;
+  const resumeProvider = asked ? asked.effectiveProvider ?? db.getRun(asked.originRunId)?.bot as BotKind | undefined : undefined;
+  if (!root.payload.execution) return resumeProvider ? { resumeProvider } : undefined;
   const selection = checkedExecution(root.payload.execution);
   // Explicit configuration must not modify an ordinary provider session. Existing
   // mode may seed retained history; fresh mode never seeds that history.
   const isolated = selection.context === "fresh" || selection.provider || selection.model || selection.effort;
-  return { ...selection, ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), ...(isolated ? { sessionChatKey: "workstream-task:" + JSON.stringify([root.payload.destination.chatKey, root.receipt.id]) } : {}) };
+  return { ...selection, ...(resumeProvider ? { resumeProvider } : {}), ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), ...(isolated ? { sessionChatKey: "workstream-task:" + JSON.stringify([root.payload.destination.chatKey, root.receipt.id]) } : {}) };
 }
 
 /** Resolve an active task before its receipt moves to the successor Run. */

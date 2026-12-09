@@ -1004,7 +1004,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (receipt) collaborationKey = WORKSTREAM_COLLABORATION_PREFIX + receipt.id;
       }
       if (collaborationKey) taskExecution = collaborationTaskExecution(db, collaborationKey);
-      provider = input.ordinaryResume?.provider ?? taskExecution?.provider ?? this.selectedProvider(input.session);
+      provider = input.ordinaryResume?.provider ?? taskExecution?.resumeProvider ?? taskExecution?.provider ?? this.selectedProvider(input.session);
     } catch (error) {
       executionCapacity.release();
       if (!queued && db.ownsLock(lane)) db.unlock(lane);
@@ -1303,7 +1303,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       };
 
       activeProvider = provider;
-      const result = await this.routerFor(input.session, provider, Boolean(input.ordinaryResume || taskExecution?.provider)).executeSurfaceNeutralTurn({
+      const result = await this.routerFor(input.session, provider, Boolean(input.ordinaryResume || taskExecution?.resumeProvider || taskExecution?.provider)).executeSurfaceNeutralTurn({
         // Retained provider-capacity input may already have caused side effects
         // in ANY previous attempt, including old persisted waits. Re-enter
         // through the existing inspection-first contract, never raw replay.
