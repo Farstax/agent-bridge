@@ -71,9 +71,9 @@ describe("current installed native actor authority", () => {
     ["discord:interactive", "discord-interactive.env", "DISCORD_ALLOWED_USER_IDS"],
     ["slack:workspace:channel", "slack-interactive.env", "SLACK_ALLOWED_USER_IDS"],
   ])("rereads the Platform service allowlist for %s without trusting stale ambient permission", (surface, file, key) => {
-    vi.stubEnv("DB_PATH", "/var/lib/agent-bridge/interactive.sqlite");
     vi.stubEnv(key, "old");
     const path = "/etc/agent-bridge/" + file;
+    vi.stubEnv("BRIDGE_" + key.split("_")[0] + "_ACTOR_FILES", path + ":-/etc/agent-bridge/workspace.env:-/etc/agent-bridge/installation.env");
     installedFiles.set(path, key + "=old");
     expect(currentNativeActorAllowed(surface, "old")).toBe(true);
     installedFiles.set("/etc/agent-bridge/installation.env", key + "=new");
@@ -85,14 +85,25 @@ describe("current installed native actor authority", () => {
     expect(currentNativeActorAllowed(surface, "old")).toBe(false);
   });
 
-  it("uses OSS installed file precedence and never falls back to stale process permission", () => {
-    vi.stubEnv("DB_PATH", "/tmp/interactive.sqlite");
+  it("uses the explicit host authority source instead of inferring guest topology", () => {
+    vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", "/opt/agent-bridge/releases/current");
     vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "old");
-    installedFiles.set("/etc/default/agent-bridge-release", "TELEGRAM_ALLOWED_USER_IDS=old");
-    installedFiles.set("/etc/default/agent-bridge-interactive", "TELEGRAM_ALLOWED_USER_IDS=new");
+    vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", "/etc/default/agent-bridge-native-actors");
+    installedFiles.set("/etc/agent-bridge", "");
+    installedFiles.set("/etc/default/agent-bridge-native-actors", "TELEGRAM_ALLOWED_USER_IDS=new");
     expect(currentNativeActorAllowed("telegram:interactive", "old")).toBe(false);
     expect(currentNativeActorAllowed("telegram:interactive", "new")).toBe(true);
-    installedFiles.delete("/etc/default/agent-bridge-interactive");
+    installedFiles.delete("/etc/default/agent-bridge-native-actors");
+    expect(currentNativeActorAllowed("telegram:interactive", "old")).toBe(false);
+  });
+
+  it("uses standalone configured environment, but denies unconfigured managed authority", () => {
+    vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "old");
+    vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", undefined);
+    vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", undefined);
+    vi.stubEnv("AGENT_BRIDGE_INSTALLATION_ID", undefined);
+    expect(currentNativeActorAllowed("telegram:interactive", "old")).toBe(true);
+    vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", "/opt/agent-bridge/current");
     expect(currentNativeActorAllowed("telegram:interactive", "old")).toBe(false);
   });
 });

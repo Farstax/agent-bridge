@@ -6,7 +6,7 @@
 
 import { join } from "node:path";
 import { getBridgeProjectDir } from "./bridge.js";
-import { loadInteractiveEnvFile } from "./interactiveEnv.js";
+import { loadInteractiveEnvFile, nativeActorIds } from "./interactiveEnv.js";
 import { openProductionDb } from "./db.js";
 import { TelegramClient } from "./telegram.js";
 import { BridgeEngine } from "./engine.js";
@@ -79,10 +79,7 @@ const configuredCliChain = parseCliChain(
 const token = process.env.TELEGRAM_BOT_TOKEN_INTERACTIVE;
 if (!token) throw new Error("TELEGRAM_BOT_TOKEN_INTERACTIVE is required");
 
-const allowedUserIds = new Set(
-  (process.env.TELEGRAM_ALLOWED_USER_IDS || process.env.TELEGRAM_ALLOWED_USER_ID || "")
-    .split(",").map(s => s.trim()).filter(Boolean)
-);
+const allowedUserIds = new Set(nativeActorIds("telegram:interactive"));
 
 const dbPath = process.env.DB_PATH || `${getBridgeProjectDir()}/.data/bridge.sqlite`;
 const pollIntervalMs = Number(process.env.POLL_INTERVAL_MS || 1000);

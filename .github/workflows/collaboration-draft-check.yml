@@ -40,4 +40,18 @@ jobs:
           test "$(id -u)" != 0
           test ! -r /etc/default/agent-bridge-interactive
           test ! -r /etc/default/agent-bridge-discord-interactive
-          node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed} from "./src/interactiveEnv.ts"; assert.equal(currentNativeActorAllowed("telegram:interactive","12345"),true); assert.equal(currentNativeActorAllowed("discord:interactive","23456"),true);'
+          test "$(stat -c %a /etc/default/agent-bridge-native-actors)" = 644
+          test "$(stat -c %u /etc/default/agent-bridge-native-actors)" = 0
+          # systemd loads these settings before dropping privileges.
+          export BRIDGE_TELEGRAM_ACTOR_FILES="$(sudo sed -n 's/^BRIDGE_TELEGRAM_ACTOR_FILES=//p' /etc/default/agent-bridge-shared)"
+          export BRIDGE_DISCORD_ACTOR_FILES="$(sudo sed -n 's/^BRIDGE_DISCORD_ACTOR_FILES=//p' /etc/default/agent-bridge-shared)"
+          export TELEGRAM_ALLOWED_USER_IDS=12345 DISCORD_ALLOWED_USER_IDS=23456
+          node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed as allowed} from "./src/interactiveEnv.ts"; assert.equal(allowed("telegram:interactive","12345"),true); assert.equal(allowed("discord:interactive","23456"),true);'
+          sudo sed -i 's/TELEGRAM_ALLOWED_USER_IDS=12345/TELEGRAM_ALLOWED_USER_IDS=99999/' /etc/default/agent-bridge-native-actors
+          node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed as allowed} from "./src/interactiveEnv.ts"; assert.equal(allowed("telegram:interactive","12345"),false); assert.equal(allowed("telegram:interactive","99999"),true); assert.equal(allowed("discord:interactive","23456"),true);'
+          sudo sed -i 's/DISCORD_ALLOWED_USER_IDS=23456/DISCORD_ALLOWED_USER_IDS=88888/' /etc/default/agent-bridge-native-actors
+          node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed as allowed} from "./src/interactiveEnv.ts"; assert.equal(allowed("telegram:interactive","99999"),true); assert.equal(allowed("discord:interactive","23456"),false); assert.equal(allowed("discord:interactive","88888"),true);'
+          sudo chmod 000 /etc/default/agent-bridge-native-actors
+          node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed as allowed} from "./src/interactiveEnv.ts"; assert.equal(allowed("telegram:interactive","99999"),false); assert.equal(allowed("discord:interactive","88888"),false);'
+          sudo rm /etc/default/agent-bridge-native-actors
+          node --import tsx --input-type=module -e 'import assert from "node:assert/strict"; import {currentNativeActorAllowed as allowed} from "./src/interactiveEnv.ts"; assert.equal(allowed("telegram:interactive","12345"),false); assert.equal(allowed("discord:interactive","23456"),false);'

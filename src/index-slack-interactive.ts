@@ -48,6 +48,8 @@ import { createSlackCliCommandHandler, createSlackReceiptRuntime } from "./slack
 import { SlackStatusWriter, type SlackStatusErrorCode } from "./slackStatus.js";
 import type { BridgeDb } from "./db.js";
 
+import { nativeActorIds } from "./interactiveEnv.js";
+
 dotenv.config({ path: process.env.BRIDGE_ENV_FILE || ".env.slack-interactive", override: false });
 
 const TAG = "[slack-interactive]";
@@ -85,7 +87,7 @@ let slackConfig: ReturnType<typeof loadSlackConfig>;
 const status = new SlackStatusWriter(process.env.SLACK_STATUS_FILE?.trim() || null);
 status.start();
 try {
-  slackConfig = loadSlackConfig(process.env);
+  slackConfig = loadSlackConfig({ ...process.env, SLACK_ALLOWED_USER_IDS: nativeActorIds("slack:").join(",") });
 } catch (error) {
   fail("token_invalid", error instanceof SlackConfigError ? error.message : "invalid Slack configuration", status);
 }
