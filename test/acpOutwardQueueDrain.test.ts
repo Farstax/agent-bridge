@@ -656,7 +656,15 @@ describe("outward ACP durable queue ownership", () => {
       const specialistLane = f.db.acquireLock(target.surfaceIdentity, target.chatKey)!;
       try { expect(() => command("archive", "retire-reviewer", created.sessionId)).toThrow(/busy/i); }
       finally { f.db.unlock(specialistLane); }
+      const marker = join(specialist.executionCwd!, "work-in-progress.txt");
+      writeFileSync(marker, "retain until archive commits");
+      f.db.raw.exec("CREATE TRIGGER fail_collaboration_archive BEFORE INSERT ON event_receipts WHEN NEW.event_kind = 'archive' BEGIN SELECT RAISE(ABORT, 'injected archive receipt failure'); END");
+      expect(() => command("archive", "retire-reviewer", created.sessionId)).toThrow(/injected archive receipt failure/);
+      expect(sessions.get(created.sessionId)?.archivedAt).toBeNull();
+      expect(readFileSync(marker, "utf8")).toBe("retain until archive commits");
+      f.db.raw.exec("DROP TRIGGER fail_collaboration_archive");
       const archived = command("archive", "retire-reviewer", created.sessionId);
+      expect(() => readFileSync(marker)).toThrow();
       expect(command("archive", "retire-reviewer", created.sessionId)).toEqual(archived);
       expect(sessions.get(created.sessionId)?.archivedAt).toBeTruthy();
       expect(command("list")).toEqual([]);
