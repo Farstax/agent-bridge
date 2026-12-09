@@ -200,6 +200,70 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it("resumes the actual asking provider and its isolated binding after task fallback", async () => {
+    const f = fixture();
+    const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
+    const destination = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    let questionId: string;
+    let worker!: BridgeOutwardAcpPromptExecutor;
+    const attempted: Array<{ provider: string; sessionId: string | null | undefined; requestedProvider?: string }> = [];
+    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
+      (key, disposition) => worker.projectQueueDisposition(key, disposition));
+    worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex", "claude"], lookupSession: id => sessions.get(id),
+      createEngine: (_session, provider) => ({
+        executeSurfaceNeutralTurn: async input => {
+          attempted.push({ provider, sessionId: input.sessionId, requestedProvider: input.taskSelection?.provider });
+          input.collect(eventType.runStarted({ runId: input.runId, bot: provider, chatId: String(input.chatId),
+            chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+          if (attempted.length === 1) {
+            throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+          }
+          if (attempted.length === 2) {
+            questionId = String(askWorkstream(f.db, { runId: input.runId, provider, lane: input.laneHandle, sessionId: f.session.sessionId }, "question", "Which criterion?").id);
+          }
+          input.collect(eventType.runCompleted({ runId: input.runId, bot: provider, chatId: String(input.chatId),
+            chatKey: input.chatKey, text: "ok", sessionId: "native-task-" + provider }));
+          return { text: "ok", sessionId: "native-task-" + provider, stopReason: "end_turn" as const };
+        },
+        recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey),
+      }),
+    });
+    try {
+      worker.selectProvider(f.session, "codex");
+      persistProviderSession(f.db, destination, "codex", "ordinary-codex");
+      persistProviderSession(f.db, destination, "claude", "ordinary-claude");
+      const task = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId },
+        { operationId: "review", targetSessionId: f.session.sessionId, prompt: "review", execution: { provider: "codex", model: "gpt", effort: "low", context: "fresh" } });
+      f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
+      await f.db.settleLaneRun(lane, "orchestrator-run");
+      f.db.unlock(lane);
+      await core.recoverPendingQueue(destination.chatKey);
+      expect(attempted).toEqual([
+        { provider: "codex", sessionId: null, requestedProvider: "codex" },
+        { provider: "claude", sessionId: null, requestedProvider: "codex" },
+      ]);
+      expect(f.db.getEventReceipt(task.id)?.status).toBe("completed");
+      const replyLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+      new EventStore(f.db, origin).admitRun("reply-run", origin.chatKey, "codex", { handle: replyLane, ids: [] });
+      const reply = replyWorkstream(f.db, { runId: "reply-run", provider: "codex", lane: replyLane, sessionId: source.sessionId }, "answer", questionId!, "Use security");
+      f.db.updateRunCompleted("reply-run", "answered", "origin-session");
+      await f.db.settleLaneRun(replyLane, "reply-run");
+      f.db.unlock(replyLane);
+      await core.recoverPendingQueue(destination.chatKey);
+      expect(f.db.getEventReceipt(reply.id)?.status).toBe("completed");
+      expect(attempted[2]).toEqual({ provider: "claude", sessionId: "native-task-claude", requestedProvider: "codex" });
+      expect(lookupProviderSession(f.db, destination, "codex")).toBe("ordinary-codex");
+      expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-claude");
+    } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("applies delegated provider and configuration to the real engine without changing ordinary preferences", async () => {
     const f = fixture();
     const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
