@@ -630,6 +630,16 @@ describe("outward ACP durable queue ownership", () => {
     };
     const command = (...args: string[]) => JSON.parse(requestWorkstreamCollaboration(args, env));
     try {
+      // A failure after the owned directory and session have been created
+      // must roll back both, not leak a directory on each retry.
+      const { conversationDirectoryPath } = await import("../src/conversationDirectory.js");
+      const { dirname } = await import("node:path");
+      const directoryRoot = dirname(conversationDirectoryPath(f.root, origin));
+      f.db.raw.exec("CREATE TRIGGER fail_collaboration_create BEFORE INSERT ON event_receipts WHEN NEW.event_kind = 'create' BEGIN SELECT RAISE(ABORT, 'injected create receipt failure'); END");
+      expect(() => command("create", "create-reviewer", "Security reviewer", "claude")).toThrow(/injected create receipt failure/);
+      expect(sessions.list(f.root)).toHaveLength(1);
+      expect(readdirSync(directoryRoot)).toEqual([]);
+      f.db.raw.exec("DROP TRIGGER fail_collaboration_create");
       const created = command("create", "create-reviewer", "Security reviewer", "claude");
       expect(command("create", "create-reviewer", "Security reviewer", "claude")).toEqual(created);
       expect(sessions.list(f.root)).toHaveLength(2);
