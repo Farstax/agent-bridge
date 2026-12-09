@@ -729,7 +729,7 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it("applies delegated provider and configuration to the real engine without changing ordinary preferences", async () => {
+  it.each([true, false])("isolates delegated task context from ordinary preferences (fresh=%s)", async (fresh) => {
     const f = fixture();
     const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
     const { getStoredCliPreference } = await import("../src/interactiveBot.js");
@@ -771,19 +771,20 @@ describe("outward ACP durable queue ownership", () => {
       persistProviderSession(f.db, destination, "claude", "ordinary-native-session");
       f.db.addConvTurn(destination.chatKey, "user", "ORDINARY_PRIVATE_HISTORY_MARKER", "claude", { surfaceIdentity: destination.surfaceIdentity });
       const request = { operationId: "review", targetSessionId: f.session.sessionId, prompt: "delegated review",
-        execution: { provider: "claude" as const, model: "opus", effort: "low", context: "fresh" as const } };
+        ...(fresh ? { execution: { provider: "claude" as const, model: "opus", effort: "low", context: "fresh" as const } } : {}) };
       const receipt = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId }, request);
       f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
       await f.db.settleLaneRun(lane, "orchestrator-run");
       f.db.unlock(lane);
       await core.recoverPendingQueue(destination.chatKey);
-      expect(invocations).toMatchObject([{ provider: "claude", model: "opus", effort: "low", modelRequired: true, effortRequired: true }]);
+      expect(invocations).toMatchObject([{ provider: "claude", model: fresh ? "opus" : "sonnet", modelRequired: fresh, effortRequired: fresh, ...(fresh ? { effort: "low" } : {}) }]);
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
       expect(f.db.getSetting("claude")).toBe("sonnet");
       const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-native-session");
       expect(invocations[0].sessionId).toBeNull();
-      expect(invocations[0].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
+      if (fresh) expect(invocations[0].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
+      else expect(invocations[0].prompt).toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(getStoredCliPreference(f.db, destination)).toBe("claude");
       await worker.execute(base(f.session, "Ordinary intervening objective"));
       expect(invocations[1].sessionId).toBe("ordinary-native-session");
@@ -796,7 +797,7 @@ describe("outward ACP durable queue ownership", () => {
       f.db.unlock(replyLane);
       await core.recoverPendingQueue(destination.chatKey);
       expect(f.db.getEventReceipt(reply.id)?.status).toBe("completed");
-      expect(invocations[2]).toMatchObject({ provider: "claude", model: "opus", effort: "low", sessionId: "task-session" });
+      expect(invocations[2]).toMatchObject({ provider: "claude", model: fresh ? "opus" : "sonnet", effort: invocations[0].effort, sessionId: "task-session" });
       expect(invocations[2].prompt).toContain("Use the security criterion");
       expect(invocations[2].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
