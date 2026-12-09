@@ -135,6 +135,49 @@ describe("negotiated ACP session configuration", () => {
     setAcpProviderDefaultIntent("claude", "thought_level", false);
   });
 
+  it("negotiates a required task effort despite the permanent provider default", async () => {
+    const calls: Array<[string, string]> = [];
+    let prompts = 0;
+    const agent = acp.agent({ name: "required-task-config" })
+      .onRequest(acp.methods.agent.initialize, async () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+        agentCapabilities: { loadSession: false },
+      }))
+      .onRequest(acp.methods.agent.session.new, async () => ({
+        sessionId: "task-session",
+        configOptions,
+      }))
+      .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
+        calls.push([ctx.params.configId, String(ctx.params.value)]);
+        return { configOptions: configOptions.map((option) =>
+          option.id === ctx.params.configId ? { ...option, currentValue: String(ctx.params.value) } : option) };
+      })
+      .onRequest(acp.methods.agent.session.prompt, async () => {
+        prompts++;
+        return { stopReason: "end_turn" };
+      });
+
+    setAcpProviderDefaultIntent("claude", "thought_level", true);
+    try {
+      const run = (effort: string) => {
+        const request = { model: null, effort, effortRequired: true };
+        return runAcpTurn({
+          peer: agent, cwd: process.cwd(), conversationId: "task", runId: "run-task",
+          existingAcpSessionId: null, prompt: "review", executionMode: "safe",
+          sessionConfig: acpSessionConfigIntents("claude", request),
+        });
+      };
+      await run("low");
+      expect(calls).toEqual([["reasoning", "low"]]);
+      expect(prompts).toBe(1);
+      await expect(run("unsupported")).rejects.toThrow(/does not support value/);
+      expect(prompts).toBe(1);
+      expect(hasAcpProviderDefaultIntent("claude", "thought_level")).toBe(true);
+    } finally {
+      setAcpProviderDefaultIntent("claude", "thought_level", false);
+    }
+  });
+
   it("degrades gracefully when an agent exposes no matching selector", () => {
     expect(planAcpSessionConfig([], [
       { category: "model", preferredValues: ["opus"] },
