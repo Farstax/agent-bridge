@@ -72,3 +72,17 @@ export function persistProviderSession(
     db.setSession(identity, kind, sessionId);
   }
 }
+
+/** Task bindings use a scoped conversation key but the ordinary lane remains
+ * their lifecycle owner. Reset cannot leave a resumable isolated conversation. */
+export function clearWorkstreamTaskSessions(db: BridgeDb, identity: ConversationIdentity): void {
+  const prefix = "workstream-task:" + JSON.stringify([identity.chatKey]).slice(0, -1) + ",";
+  db.runInTransaction(() => {
+    db.raw.prepare("DELETE FROM acp_session_bindings WHERE surface_identity = ? AND conversation_id >= ? AND conversation_id < ?")
+      .run(identity.surfaceIdentity, prefix, prefix + "\uffff");
+    db.raw.prepare("DELETE FROM bridge_state WHERE surface_identity = ? AND chat_id >= ? AND chat_id < ?")
+      .run(identity.surfaceIdentity, prefix, prefix + "\uffff");
+    const handoff = `handoff_required:${identity.surfaceIdentity}:${prefix}`;
+    db.raw.prepare("DELETE FROM settings WHERE key >= ? AND key < ?").run(handoff, handoff + "\uffff");
+  });
+}

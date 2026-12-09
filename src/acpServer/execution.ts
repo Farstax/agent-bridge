@@ -1132,7 +1132,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         // Run persistence belongs to the existing shared EventStore. Keep
         // ACP receipt/claim correlation in this same fenced transaction.
-        if (collaborationKey && (!this.options.providerChain.includes(provider) || !authorisedOutwardCollaboration(db, collaborationKey, input.session, queued && !input.ordinaryResume ? input.prompt : undefined))) {
+        if (collaborationKey && (!this.options.providerChain.includes(provider) || (taskExecution?.resumeProvider && taskExecution.sessionChatKey && !lookupProviderSession(db, { ...identity, chatKey: taskExecution.sessionChatKey }, provider)) || !authorisedOutwardCollaboration(db, collaborationKey, input.session, queued && !input.ordinaryResume ? input.prompt : undefined))) {
           if (queued) {
             refuseQueuedMessage(db, lane, { id: queued.id, chatKey: lane.chatKey, scheduledOccurrenceKey: queued.key },
               { status: "failed", reason: "collaboration_authority_lost" });
@@ -1328,7 +1328,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         ...(ordinaryWorkstreamId ? { ordinaryWorkstreamId } : {}),
         contextWorkstreamId: input.session.sessionId,
         ...(taskExecution ? { taskSelection: { ...taskExecution, provider: taskExecution.provider ?? provider } } : {}),
-        ...(input.ordinaryResume?.providerSessionId && continuationObjective === undefined ? { requireBoundProviderSession: true } : {}),
+        ...((input.ordinaryResume?.providerSessionId && continuationObjective === undefined || taskExecution?.resumeProvider && taskExecution.sessionChatKey) ? { requireBoundProviderSession: true } : {}),
         // A disconnected client lost delivery, not the authority of its
         // already admitted Run. Only an explicit request cancellation or
         // the durable Stop/ownership fence suppresses recovery.

@@ -17,7 +17,7 @@ import { isAcpProviderDefaultSelected } from "./acp/sessionConfig.js";
 import { listLocalCatalog } from "./skills.js";
 import { buildEffortKeyboard, buildEffortText, resolveEffort } from "./effort.js";
 import { buildBusyMessageModeKeyboard, resolveLaneBusyMessageMode, type BusyMessageMode } from "./busyMessageMode.js";
-import { persistProviderSession } from "./providers/sessionRuntime.js";
+import { clearWorkstreamTaskSessions, persistProviderSession } from "./providers/sessionRuntime.js";
 import { cancelPendingRunContinuationsForChat } from "./runContinuation.js";
 
 export type CommandResult =
@@ -225,6 +225,7 @@ export function handleCommand(
   if (text === "/reset") {
     cancelPendingRunContinuationsForChat(db, surfaceIdentity, chatId, "session reset by user");
     persistProviderSession(db, { surfaceIdentity, chatKey: chatId }, kind, null);
+    clearWorkstreamTaskSessions(db, { surfaceIdentity, chatKey: chatId });
     resetScratch(db.raw, { surfaceIdentity, chatKey: chatId });
     return { kind: "message", text: `${kind} session reset. Pending work and working notes cleared. Conversation history retained.` };
   }
