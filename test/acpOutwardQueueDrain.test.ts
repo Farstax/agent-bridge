@@ -471,7 +471,7 @@ describe("outward ACP durable queue ownership", () => {
     { resumeOn: "both", expectedEvents: ["Which criterion?", "Which scope?", "verified report"] },
   ] as const)("resumes only explicitly selected collaboration events in the originating provider context ($resumeOn)", async ({ resumeOn, expectedEvents }) => {
     const f = fixture();
-    const { delegateWorkstream, askWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, askWorkstream, listCollaborationMessages, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
     const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
@@ -501,7 +501,7 @@ describe("outward ACP durable queue ownership", () => {
               askWorkstream(f.db, authority, "scope", "Which scope?");
             }
             return { text: turn.prompt === "review" ? "verified report" : "objective result",
-              sessionId: session.sessionId + (turn.prompt === "Intervening user turn" ? "-ordinary-next" : "-native"), stopReason: "end_turn" };
+              sessionId: session.sessionId + ((turn.prompt === "Intervening user turn" || turn.prompt.startsWith("Queued ordinary")) ? "-ordinary-next" : "-native"), stopReason: "end_turn" };
           },
         });
         return { executeSurfaceNeutralTurn: async input => { turn = input; return engine.executeSurfaceNeutralTurn(input); },
@@ -520,13 +520,28 @@ describe("outward ACP durable queue ownership", () => {
       await worker.execute(base(source, "Intervening user turn"));
       expect(invocations[1]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "sonnet", effort: "high", sessionId: "orchestrator-native" });
       await core.recoverPendingQueue(f.session.conversationId);
+      let queuedOrdinary = 0;
+      if (resumeOn === "both") {
+        const { MAX_QUEUE_DEPTH } = await import("../src/db.js");
+        queuedOrdinary = MAX_QUEUE_DEPTH;
+        for (let i = 0; i < queuedOrdinary; i++) f.db.enqueueMsg(origin.surfaceIdentity, origin.chatKey, {
+          prompt: "Queued ordinary " + i, chatId: source.sessionId, chatType: "acp",
+        });
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
+        expect(f.db.raw.prepare("SELECT status FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all())
+          .toEqual(expectedEvents.map(() => ({ status: "received" })));
+        expect(f.db.pendingMsgCount(origin.surfaceIdentity, origin.chatKey)).toBe(MAX_QUEUE_DEPTH);
+        expect(f.db.executionCapacityCount()).toBe(0);
+        await core.recoverPendingQueue(origin.chatKey);
+        expect(invocations.slice(3).every(call => call.prompt.includes("Queued ordinary"))).toBe(true);
+      }
       await worker.drainAllQueued();
       await worker.drainAllQueued();
-      expect(invocations).toHaveLength(3 + expectedEvents.length);
+      expect(invocations).toHaveLength(3 + queuedOrdinary + expectedEvents.length);
       expect(invocations[2].chatKey).toBe(f.session.conversationId);
       for (const [index, event] of expectedEvents.entries()) {
-        expect(invocations[index + 3]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus", effort: "low", sessionId: "orchestrator-native" });
-        expect(invocations[index + 3].prompt).toContain(event);
+        expect(invocations[index + 3 + queuedOrdinary]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "opus", effort: "low", sessionId: "orchestrator-native" });
+        expect(invocations[index + 3 + queuedOrdinary].prompt).toContain(event);
       }
       expect(listCollaborationMessages(f.db, source)).toHaveLength(3);
       const resumed = f.db.raw.prepare("SELECT status FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all();
