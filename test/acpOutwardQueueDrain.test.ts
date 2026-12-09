@@ -306,6 +306,47 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
+  it("delivers a native passive report to the original Slack DM thread despite intervening ingress", async () => {
+    const f = fixture();
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { getActiveLaneHandle } = await import("../src/cli.js");
+    const surfaceIdentity = "slack:T123:A123", chatKey = "D123", actorId = "U123";
+    const native = { surfaceIdentity, chatKey };
+    const sessionId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
+    const grantFile = join(f.root, "collaboration-grants.json");
+    const deliveries: Array<{ text: string; thread?: string }> = [];
+    const client = { ...NO_DELIVERY, async sendMessage(body: any) { deliveries.push({ text: body.text ?? "", thread: body.message_thread_id }); return { id: "delivered" }; } };
+    const engine = new BridgeEngine({
+      kind: "codex", surfaceIdentity, botConfig: { command: "codex", modelPreference: [] },
+      allowedUserIds: new Set([actorId]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
+      hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
+    }, f.db, client, {
+      runProviderInvocation: async (kind, _invocation, _cwd, _options, _request, identities) => {
+        delegateWorkstream(f.db, { runId: identities.runId, provider: kind, lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId },
+          { operationId: "threaded-origin", targetSessionId: f.session.sessionId, prompt: "review" });
+        return { text: "delegated", sessionId: "origin-native-session", stopReason: "end_turn" };
+      },
+    });
+    try {
+      writeFileSync(grantFile, JSON.stringify([{ workspace: f.root, ...native, actorId }]));
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      const turn = { ...native, actorId, messageId: "objective", text: "Coordinate a review",
+        delivery: { chatId: chatKey, chatType: "private" }, threadId: "111.001", attachments: [] };
+      await expect(engine.handleInteractiveTurn(turn)).resolves.toBe("committed");
+      await engine.handleInteractiveTurn({ ...turn, messageId: "next", threadId: "222.002", text: "/help" });
+      await f.executor.drainAllQueued();
+      expect(f.ran).toEqual(["review"]);
+      await engine.recoverPendingQueues();
+      const reports = deliveries.filter(message => message.text.includes("[Workstream report]"));
+      expect(reports).toHaveLength(1);
+      expect(reports[0].thread).toBe("111.001");
+    } finally {
+      vi.unstubAllEnvs();
+      await f.executor.shutdown();
+      f.cleanup();
+    }
+  });
+
   it.each(["queue", "augment", "interrupt"] as const)("drains independently delegated work without disturbing an active %s Workstream", async (mode) => {
     const f = fixture(undefined, 1);
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
