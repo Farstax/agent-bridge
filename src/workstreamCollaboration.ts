@@ -498,11 +498,19 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string): vo
 /** Passive reports are a read-only projection of immutable terminal receipts.
  * The stable task receipt ID is also the report ID; reload cannot publish a
  * second logical message and reporting never admits another Run. */
-export function listCollaborationMessages(db: BridgeDb, session: OutwardAcpSessionRecord): Array<{
+export function listCollaborationMessages(db: BridgeDb, session: CollaborationConversation): Array<{
   id: string; role: "assistant"; text: string; createdAt: string; state: "complete";
 }> {
   return new EventReceiptRepository(db.raw)
-    .listCollaborationMessages(session.cwd, session.sessionId, session.conversationId)
+    .listCollaborationMessages(session.cwd, session.sessionId, session.conversationId, endpoint(session).surfaceIdentity)
+    .filter(receipt => {
+      const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+      return [payload.source, payload.destination].every(address => {
+        if (address.surfaceIdentity === OUTWARD_ACP_SURFACE) return true;
+        const current = nativeConversation(db, address.sessionId);
+        return current?.cwd === payload.workspace && sameEndpoint(endpoint(current), address);
+      });
+    })
     .map(receipt => {
       const payload = JSON.parse(receipt.payload_json) as TaskPayload;
       if (receipt.event_kind === "question") {
@@ -540,6 +548,44 @@ export function listCollaborationMessages(db: BridgeDb, session: OutwardAcpSessi
         state: "complete",
       };
     });
+}
+
+/** The existing resident queue scan also projects passive native messages.
+ * Claim the external delivery once before sending. An interrupted or uncertain
+ * send is not retried, because the transport may already have accepted it. */
+export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: string, allowed: ReadonlySet<string>,
+  send: (chatId: string, threadId: string | undefined, text: string) => Promise<unknown>): Promise<void> {
+  for (const grant of nativeGrants().filter(g => g.surfaceIdentity === surface && allowed.has(g.actorId))) {
+    const session = nativeConversation(db, nativeId(surface, grant.chatKey));
+    if (!session?.native) continue;
+    for (const message of listCollaborationMessages(db, session)) {
+      const now = new Date().toISOString();
+      const receipt = db.runInTransaction(() => {
+        const current = nativeConversation(db, session.sessionId);
+        if (!current?.native || !allowed.has(current.native.actorId) ||
+            !listCollaborationMessages(db, current).some(item => item.id === message.id)) return null;
+        const { receipt, created } = db.admitEventReceipt({
+          source: "workstream-collaboration", event_kind: "delivery", event_id: message.id,
+          idempotency_key: WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify(["delivery", session.sessionId, message.id]),
+          received_at: now, occurred_at: now, authority_scope: session.cwd, payload_json: "{}",
+        });
+        return created && db.claimEventReceiptDispatch(receipt.id) ? receipt : null;
+      });
+      if (!receipt) continue;
+      try {
+        const current = nativeConversation(db, session.sessionId);
+        if (!current?.native || !allowed.has(current.native.actorId) ||
+            !listCollaborationMessages(db, current).some(item => item.id === message.id)) {
+          db.finishEventReceipt(receipt.id, { status: "cancelled", error_class: "collaboration authority revoked" });
+          continue;
+        }
+        await send(current.native.chatId, current.native.threadId, message.text);
+        db.finishEventReceipt(receipt.id, { status: "completed" });
+      } catch {
+        db.finishEventReceipt(receipt.id, { status: "ambiguous", error_class: "native collaboration delivery unconfirmed" });
+      }
+    }
+  }
 }
 
 /** Agent management reuses ordinary session creation and the same fenced

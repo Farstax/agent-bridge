@@ -13,7 +13,7 @@
 import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.js";
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition } from "./runOutcome.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
-import { observeNativeCollaboration, bindNativeCollaborationRun, nativeCollaborationRunSession, authorisedNativeCollaboration, cancelCollaborationResumptions, admitCollaborationResumptions } from "./workstreamCollaboration.js";
+import { observeNativeCollaboration, bindNativeCollaborationRun, nativeCollaborationRunSession, authorisedNativeCollaboration, cancelCollaborationResumptions, admitCollaborationResumptions, collaborationTaskExecution, deliverNativeCollaborationMessages } from "./workstreamCollaboration.js";
 import { persistAugmentFallback } from "./augmentFallback.js";
 import { randomUUID } from "node:crypto";
 import { dirname, join, sep } from "node:path";
@@ -432,6 +432,10 @@ export class BridgeEngine {
   async recoverPendingQueues(): Promise<void> {
     if (isShutdownRequested()) return;
     admitCollaborationResumptions(this.db, this.surfaceIdentity);
+    if (process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE && this.surfaceIdentity !== "acp:outward") {
+      await deliverNativeCollaborationMessages(this.db, this.surfaceIdentity, this.opts.allowedUserIds,
+        (chatId, threadId, text) => this.sendText(chatId, { text, message_thread_id: threadId }));
+    }
     this._announceInterrupted(this.db.recoverSurfaceLanes(this.surfaceIdentity));
     const lanes = new Set([...this.db.getPendingLaneKeys(this.surfaceIdentity), ...this.db.heldLaneKeys(this.surfaceIdentity)]);
     await Promise.all([...lanes].map(async (chatKey) => {
@@ -904,7 +908,21 @@ export class BridgeEngine {
       return "deferred";
     }
 
-    const sessionId = isRouteableKind(this.kind) ? lookupEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, this.kind) : null;
+    const collaborationKey = scheduledOccurrenceKeys.find(key => key.startsWith(WORKSTREAM_COLLABORATION_PREFIX));
+    const collaborationAuthorised = () => !collaborationKey || authorisedNativeCollaboration(this.db, collaborationKey, this.surfaceIdentity,
+      { chatKey, chatId, chatType, threadId, userId, prompt: rawPrompt }, this.opts.allowedUserIds);
+    const taskExecution = collaborationKey ? collaborationTaskExecution(this.db, collaborationKey) : undefined;
+    const taskSelection = taskExecution ? { ...taskExecution, provider: taskExecution.provider ?? this._executionKind() } : undefined;
+    const selectedProvider = taskExecution?.resumeProvider ?? taskExecution?.provider;
+    const bindingChatKey = taskSelection?.sessionChatKey ?? chatKey;
+    const sessionId = isRouteableKind(this.kind) ? lookupEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, this.kind) : null;
+    if (collaborationKey && (!collaborationAuthorised() || (selectedProvider && selectedProvider !== this._executionKind()) ||
+        (taskExecution?.resumeProvider && !sessionId))) {
+      if (laneHandle && claimedPendingIds.length === 1) refuseQueuedMessage(this.db, laneHandle, { id: claimedPendingIds[0], chatKey, scheduledOccurrenceKey: collaborationKey }, {
+        status: "cancelled", reason: "collaboration authority or selected provider session unavailable",
+      }, this.hooks.onQueueDisposition);
+      return "failed";
+    }
     let runSettled = false;
     // Direct capacity failures have no durable receipt yet. Preserve the
     // original admission before the existing fallback dispatcher takes over.
@@ -1031,6 +1049,7 @@ export class BridgeEngine {
       // Admission and correlation either both commit or both roll back.
       this._runWithFence(laneHandle, () => this.db.runInTransaction(() => {
         if (inputIds().some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
+        if (!collaborationAuthorised()) throw new LostExecutionLeaseError();
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
         bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, userId);
         for (const key of scheduledOccurrenceKeys) {
@@ -1067,11 +1086,12 @@ export class BridgeEngine {
         providerPrompt: augmentContext
           ? prependAugmentContinuation(augmentContext.activePrompt, prompt)
           : capacityContinuation ? prependProviderFallbackContinuation(prompt) : undefined,
-        requireBoundProviderSession: Boolean(ordinaryId && !verificationOnly),
+        requireBoundProviderSession: Boolean(ordinaryId && !verificationOnly || taskExecution?.resumeProvider),
+        taskSelection, collaborationAuthorised: collaborationKey ? collaborationAuthorised : undefined,
         routing: verificationOnly ? undefined : routing,
         commitDeliveredResult: (result, provider) => {
           try {
-            settle({ status: "done", store }, { commitResult: () => this._commitResultState(laneHandle!, turn, result, runId, provider) });
+            settle({ status: "done", store, effectiveConfig: result.effectiveConfig }, { commitResult: () => this._commitResultState(laneHandle!, turn, result, runId, provider, bindingChatKey) });
           } catch (error) {
             deliverySettlementError = error;
             throw error;
@@ -1088,6 +1108,10 @@ export class BridgeEngine {
             .catch(error => console.warn("[bridge] fallback notice failed", error));
         },
       });
+      if (collaborationKey && !collaborationAuthorised() && !runSettled) {
+        settle({ status: "cancelled", reason: "collaboration authority revoked" });
+        return outcome = "failed";
+      }
       if (!result) {
         outcome = "fenced";
         return "fenced";
@@ -1121,6 +1145,10 @@ export class BridgeEngine {
         return outcome;
       }
       console.error(`[${this.kind}] prompt execution failed`, error);
+      if (collaborationKey && !collaborationAuthorised()) {
+        settle({ status: "cancelled", reason: "collaboration authority revoked" });
+        return outcome = "failed";
+      }
       if (deliverySettlementError !== undefined) {
         // Delivery already crossed its external boundary. A failed history or
         // session transaction is not a provider failure and must never produce
@@ -1291,6 +1319,8 @@ export class BridgeEngine {
     executionMode?: "safe" | "trusted";
     verificationOnly?: boolean;
     requireBoundProviderSession?: boolean;
+    taskSelection?: SurfaceNeutralTurnInput["taskSelection"];
+    collaborationAuthorised?: () => boolean;
     routing?: InteractiveProviderRouting;
     onProviderCapacity?: SurfaceNeutralTurnInput["onProviderCapacity"];
     onProviderRecoveryDecision?: SurfaceNeutralTurnInput["onProviderRecoveryDecision"];
@@ -1313,8 +1343,9 @@ export class BridgeEngine {
         // Unlike a lease-loss/user-stop abort, this input was still fully
         // consumed by the provider, so the caller must retire it (see the
         // non-null return below) rather than leave it queued for retry.
-        isAborted: () => this.laneCoordinator.isAborted(this._executionLane(input.chatKey)) || !this.db.ownsLock(input.laneHandle) || result?.stopReason === "cancelled",
+        isAborted: () => input.collaborationAuthorised?.() === false || this.laneCoordinator.isAborted(this._executionLane(input.chatKey)) || !this.db.ownsLock(input.laneHandle) || result?.stopReason === "cancelled",
         beforeFinalDelivery: () => {
+          if (input.collaborationAuthorised?.() === false) return false;
           finalDeliveryPhase = this._claimFinalDeliveryPhase(input.laneHandle);
           return finalDeliveryPhase !== null;
         },
@@ -1337,7 +1368,7 @@ export class BridgeEngine {
               return {
                 executeSurfaceNeutralTurn: turn => engine.executePromptAsync(
                   turn.prompt, turn.freshProviderSession ? null : provider === initialProvider ? input.sessionId
-                    : lookupEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: input.chatKey }, provider),
+                    : lookupEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: input.taskSelection?.sessionChatKey ?? input.chatKey }, provider),
                   input.chatId, {
                     message_thread_id: input.threadId,
                     onAnswerDelta: supportsProvisionalAnswers(provider) ? onAnswerDelta : undefined,
@@ -1349,6 +1380,8 @@ export class BridgeEngine {
                     executionMode: input.executionMode,
                     verificationOnly: input.verificationOnly,
                     requireBoundProviderSession: turn.requireBoundProviderSession,
+                    taskSelection: turn.taskSelection,
+                    collaborationAuthorised: input.collaborationAuthorised,
                   }, onProgress, input.attachments, turn.eventContext, input.runId, turn.collect, input.chatKey, input.laneHandle,
                 ),
               };
@@ -1362,9 +1395,10 @@ export class BridgeEngine {
             attachments: input.attachments, executionCapacityClaim: input.executionCapacity?.claim,
             onProviderExecutionSettled: input.executionCapacity?.release,
             requireBoundProviderSession: input.requireBoundProviderSession,
+            taskSelection: input.taskSelection,
             suppressTransientRetry: input.suppressTransientRetry,
             beforeProviderRecovery: abandonAttempt,
-            mayContinueRecovery: () => !this._isCancelling(this._executionLane(input.chatKey)) && this.db.ownsLock(input.laneHandle),
+            mayContinueRecovery: () => input.collaborationAuthorised?.() !== false && !this._isCancelling(this._executionLane(input.chatKey)) && this.db.ownsLock(input.laneHandle),
             onProviderCapacity: input.onProviderCapacity,
             deferCapacity: Boolean(input.routing?.deferCapacity),
             onProviderRecoveryDecision: input.onProviderRecoveryDecision,
@@ -1959,14 +1993,14 @@ export class BridgeEngine {
     return { ...result };
   }
 
-  private _commitResultState(handle: ExecutionLaneHandle, turn: SteeredTurn, result: StagedCliResult, runId: string | null = null, provider = this._executionKind()): void {
+  private _commitResultState(handle: ExecutionLaneHandle, turn: SteeredTurn, result: StagedCliResult, runId: string | null = null, provider = this._executionKind(), bindingChatKey = handle.chatKey): void {
     const chatKey = handle.chatKey;
     this._runWithFence(handle, () => {
       if (result.sessionId && isRouteableKind(this.kind)) {
-        persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey }, provider, result.sessionId, runId);
-        if (result.nativeSessionMode === "fresh") clearHandoffRequired(this.db, this.surfaceIdentity, chatKey, provider);
+        persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, provider, result.sessionId, runId);
+        if (result.nativeSessionMode === "fresh") clearHandoffRequired(this.db, this.surfaceIdentity, bindingChatKey, provider);
       }
-      if (isManagedBotKind(provider)) this.db.resetFailures({ surfaceIdentity: this.surfaceIdentity, chatKey }, provider);
+      if (isManagedBotKind(provider)) this.db.resetFailures({ surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, provider);
       if (isRouteableKind(this.kind)) this._rememberTurn(chatKey, turn.prompt, result.text, turn.recorded, provider);
     });
   }
@@ -2343,6 +2377,8 @@ export class BridgeEngine {
     const reconciliation: NonNullable<SurfaceNeutralTurnInput["reconciliation"]> = body.reconciliation;
     const threadId = body.message_thread_id;
     const publishArtifacts = (body as { publishArtifacts?: boolean }).publishArtifacts !== false;
+    const canPublish = () => this._canPublish(laneHandle) && body.collaborationAuthorised?.() !== false;
+    if (!canPublish()) throw new LostExecutionLeaseError();
     const executionKind = this._executionKind();
     const configuredModel = isRouteableKind(this.kind)
       ? (this.db.getSetting(this.kind) || this.opts.botConfig.modelPreference[0] || null)
@@ -2684,7 +2720,7 @@ export class BridgeEngine {
       }
       this._renewLaneOrThrow(laneHandle);
       if (!publishArtifacts) {
-        if (typeof body.onOutputArtifacts === "function" && this._canPublish(laneHandle)) {
+        if (typeof body.onOutputArtifacts === "function" && canPublish()) {
           try {
             const delivery: { retained: number; discarded: number } = await body.onOutputArtifacts(outDir);
             if (delivery.discarded > 0) {
@@ -2698,8 +2734,8 @@ export class BridgeEngine {
         } else {
           await this._cleanTerminalOutputDir(outDir, "non-messaging Run");
         }
-      } else if (this._canPublish(laneHandle)) {
-        await uploadOutputFiles(outDir, chatId, this.client, fileSendOptions, () => this._canPublish(laneHandle)).catch((err) =>
+      } else if (canPublish()) {
+        await uploadOutputFiles(outDir, chatId, this.client, fileSendOptions, canPublish).catch((err) =>
           console.error(`[${this.kind}] output file upload failed`, err)
         );
       }
@@ -2747,16 +2783,16 @@ export class BridgeEngine {
       if ((body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt
         && readProviderFailureEvidence(error)?.promptSubmitted !== false) reconciliation.used = true;
       const providerFallbackReason = recovery.transportReason;
-      const canPublish = this._canPublish(laneHandle);
+      const canDeliver = canPublish();
       // Only terminal execution may release here. Recoverable failures keep
       // the exact slot through model/session/provider attempts.
-      const mayRetry = !reconciliation.used && recovery.reason !== null && canPublish
+      const mayRetry = !reconciliation.used && recovery.reason !== null && canDeliver
         && !(runId && hasAuthoritativeRunOutcome(this.db, runId, ordinaryWorkstreamId));
       if (!mayRetry) body.onProviderExecutionSettled?.();
       if (providerFallbackReason || !publishArtifacts) {
         await this._cleanTerminalOutputDir(outDir, providerFallbackReason ? "provider fallback" : "non-messaging Run");
-      } else if (canPublish) {
-        await uploadOutputFiles(outDir, chatId, this.client, fileSendOptions, () => this._canPublish(laneHandle)).catch(() => {});
+      } else if (canDeliver) {
+        await uploadOutputFiles(outDir, chatId, this.client, fileSendOptions, canPublish).catch(() => {});
       }
       const recoveryPrompt = () => {
         if (readProviderFailureEvidence(error)?.promptSubmitted === false) return prompt;
