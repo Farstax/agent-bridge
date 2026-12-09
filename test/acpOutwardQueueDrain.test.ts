@@ -1030,7 +1030,9 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it.each([false, true])("resumes the actual asking provider and its isolated binding after task fallback (abandoned questions=%s)", async (abandoned) => {
+  it.each(["pre-submission", "cross-provider", "fresh-session"] as const)("resumes the actual asking provider after %s recovery", async (mode) => {
+    const abandoned = mode !== "pre-submission";
+    const expectedProvider = mode === "fresh-session" ? "codex" : "claude";
     const f = fixture();
     const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
@@ -1049,11 +1051,15 @@ describe("outward ACP durable queue ownership", () => {
       (key, disposition) => worker.projectQueueDisposition(key, disposition));
     worker = new BridgeOutwardAcpPromptExecutor({
       db: f.db, providerChain: ["codex", "claude"], lookupSession: id => sessions.get(id),
-      createEngine: (_session, provider) => ({
-        executeSurfaceNeutralTurn: async input => {
-          attempted.push({ provider, sessionId: input.sessionId, requestedProvider: input.taskSelection?.provider });
-          input.collect(eventType.runStarted({ runId: input.runId, bot: provider, chatId: String(input.chatId),
-            chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+      createEngine: (_session, provider) => {
+        let input: import("../src/engine.js").SurfaceNeutralTurnInput;
+        const engine = new BridgeEngine({
+          kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
+          botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
+          executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+        }, f.db, NO_DELIVERY, {
+          runProviderInvocation: async (kind, _invocation, _cwd, _options, request) => {
+          attempted.push({ provider: kind, sessionId: request.sessionId, requestedProvider: input.taskSelection?.provider });
           if (attempted.length === 1) {
             if (abandoned) {
               const authority = { runId: input.runId, provider, lane: input.laneHandle, sessionId: f.session.sessionId };
@@ -1067,17 +1073,17 @@ describe("outward ACP durable queue ownership", () => {
               await f.db.settleLaneRun(replyLane, "early-reply-run");
               f.db.unlock(replyLane);
             }
-            throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: abandoned });
+            throw attachProviderFailureEvidence(new Error(mode === "fresh-session" ? "Selected model is at capacity. Please try a different model." : "MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: abandoned });
           }
           if (attempted.length === 2) {
             questionId = String(askWorkstream(f.db, { runId: input.runId, provider, lane: input.laneHandle, sessionId: f.session.sessionId }, "question", "Which criterion?").id);
           }
-          input.collect(eventType.runCompleted({ runId: input.runId, bot: provider, chatId: String(input.chatId),
-            chatKey: input.chatKey, text: "ok", sessionId: "native-task-" + provider }));
           return { text: "ok", sessionId: "native-task-" + provider, stopReason: "end_turn" as const };
-        },
-        recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey),
-      }),
+          },
+        });
+        return { executeSurfaceNeutralTurn: async turn => { input = turn; return engine.executeSurfaceNeutralTurn(turn); },
+          recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
+      },
     });
     try {
       worker.selectProvider(f.session, "codex");
@@ -1095,7 +1101,7 @@ describe("outward ACP durable queue ownership", () => {
       }
       expect(attempted).toEqual([
         { provider: "codex", sessionId: null, requestedProvider: "codex" },
-        { provider: "claude", sessionId: null, requestedProvider: "codex" },
+        { provider: expectedProvider, sessionId: null, requestedProvider: "codex" },
       ]);
       expect(f.db.getEventReceipt(task.id)?.status).toBe("completed");
       const replyLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
@@ -1108,7 +1114,7 @@ describe("outward ACP durable queue ownership", () => {
       f.db.unlock(replyLane);
       await core.recoverPendingQueue(destination.chatKey);
       expect(f.db.getEventReceipt(reply.id)?.status).toBe("completed");
-      expect(attempted[2]).toEqual({ provider: "claude", sessionId: "native-task-claude", requestedProvider: "claude" });
+      expect(attempted[2]).toEqual({ provider: expectedProvider, sessionId: "native-task-" + expectedProvider, requestedProvider: expectedProvider });
       expect(lookupProviderSession(f.db, destination, "codex")).toBe("ordinary-codex");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-claude");
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }

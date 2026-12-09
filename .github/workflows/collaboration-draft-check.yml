@@ -19,7 +19,7 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/acpOutwardQueueDrain.test.ts test/interactiveEnv.test.ts test/acpMaintenance.test.ts test/db.test.ts test/eventStore.test.ts test/runOutcomeEngine.test.ts test/queueDurableRecovery.test.ts test/retainedConversationScope.test.ts test/acpOutwardWorkstreams.test.ts test/acpSessionConfig.test.ts test/runContinuation.test.ts test/runContinuationChainEngine.test.ts test/crossEngineQueueRecovery.test.ts test/telegramReceiptsMigration.test.ts test/slackReceiptsMigration.test.ts
+      - run: npm test -- test/acpOutwardQueueDrain.test.ts test/interactiveEnv.test.ts test/acpMaintenance.test.ts test/db.test.ts test/eventStore.test.ts test/runOutcomeEngine.test.ts test/queueDurableRecovery.test.ts test/retainedConversationScope.test.ts test/acpOutwardWorkstreams.test.ts test/acpSessionConfig.test.ts test/runContinuation.test.ts test/runContinuationChainEngine.test.ts test/crossEngineQueueRecovery.test.ts test/telegramReceiptsMigration.test.ts test/slackReceiptsMigration.test.ts test/initialInstall.test.ts test/rolloutHelper.test.ts test/rolloutAutonomyDb.test.ts test/outwardCapacityHostInstall.test.ts
       - run: npm run typecheck
       - run: bash scripts/arch-lint.sh src
       - name: Installed actor authority with generated configuration as non-root
