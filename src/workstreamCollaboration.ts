@@ -5,7 +5,8 @@ import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./rep
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
 import { EventReceiptRepository } from "./repositories/eventReceiptRepository.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
-import { interactiveChainKinds } from "./providers/selection.js";
+import { configuredOutwardProviderChain, interactiveChainKinds } from "./providers/selection.js";
+import { getStoredCliPreference } from "./interactiveBot.js";
 import type { BotKind } from "./types.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
 
@@ -50,6 +51,8 @@ interface TaskPayload {
   taskId?: number;
   questionId?: number;
   execution?: TaskExecutionSelection;
+  /** Provider selected at admission for model/effort-only overrides. */
+  effectiveProvider?: BotKind;
 }
 
 type OperationKind = "task" | "question" | "reply";
@@ -111,7 +114,7 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, payload: TaskPayload
   if (prior) {
     const accepted = JSON.parse(prior.payload_json) as TaskPayload;
     if (prior.source !== "workstream-collaboration" || prior.event_kind !== kind || prior.authority_scope !== payload.workspace ||
-        JSON.stringify({ ...accepted, originRunId: payload.originRunId }) !== JSON.stringify(payload) ||
+        JSON.stringify({ ...accepted, originRunId: payload.originRunId, effectiveProvider: undefined }) !== JSON.stringify({ ...payload, effectiveProvider: undefined }) ||
         (question && (question.status !== "completed" || question.result_reference !== String(prior.id)))) {
       throw new Error("collaboration operation ID already names different work");
     }
@@ -158,13 +161,19 @@ function sameEndpoint(a: Endpoint, b: Endpoint): boolean {
 /** Accept once in the same transaction as the durable queue row. */
 export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, input: {
   operationId: string; targetSessionId: string; prompt: string; execution?: TaskExecutionSelection;
-}): EventReceipt {
+}, env: NodeJS.ProcessEnv = process.env): EventReceipt {
   return db.runInTransaction(() => {
     const source = activeSource(db, authority);
     const target = authorisedTarget(db, source, input.targetSessionId);
     const execution = input.execution ? checkedExecution(input.execution) : undefined;
+    const chain = configuredOutwardProviderChain(env);
+    if (execution?.provider && !chain.includes(execution.provider)) throw new Error("task provider is not configured for this workspace");
+    const selected = getStoredCliPreference(db, endpoint(target));
+    const effectiveProvider = !execution?.provider && (execution?.model || execution?.effort)
+      ? chain.find(provider => provider === selected) ?? chain[0] : undefined;
     return acceptOperation(db, "task", { ...operationPayload(authority, source, target, input.operationId, input.prompt),
-      ...(execution && Object.keys(execution).length ? { execution } : {}) });
+      ...(execution && Object.keys(execution).length ? { execution } : {}),
+      ...(effectiveProvider ? { effectiveProvider } : {}) });
   });
 }
 
@@ -220,7 +229,7 @@ export function collaborationTaskExecution(db: BridgeDb, key: string): (TaskExec
   // Explicit configuration must not modify an ordinary provider session. Existing
   // mode may seed retained history; fresh mode never seeds that history.
   const isolated = selection.context === "fresh" || selection.provider || selection.model || selection.effort;
-  return { ...selection, ...(isolated ? { sessionChatKey: "workstream-task:" + JSON.stringify([root.payload.destination.chatKey, root.receipt.id]) } : {}) };
+  return { ...selection, ...(root.payload.effectiveProvider ? { provider: root.payload.effectiveProvider } : {}), ...(isolated ? { sessionChatKey: "workstream-task:" + JSON.stringify([root.payload.destination.chatKey, root.receipt.id]) } : {}) };
 }
 
 /** Resolve an active task before its receipt moves to the successor Run. */
@@ -344,7 +353,7 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
       return JSON.stringify(db.runInTransaction(() => listCollaborationMessages(db, activeSource(db, authority))));
     }
     const receipt = command === "delegate" && (args.length === 4 || args.length === 5)
-      ? delegateWorkstream(db, authority, { operationId, targetSessionId, prompt, ...(args.length === 5 ? { execution: JSON.parse(args[4]) } : {}) })
+      ? delegateWorkstream(db, authority, { operationId, targetSessionId, prompt, ...(args.length === 5 ? { execution: JSON.parse(args[4]) } : {}) }, env)
       : command === "ask" && args.length === 3
         ? askWorkstream(db, authority, operationId, targetSessionId)
         : command === "reply" && args.length === 4

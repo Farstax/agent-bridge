@@ -27,7 +27,7 @@ import { EventStore } from "../events/store.js";
 import { type as eventType, type BridgeEvent, type RunCompletedEvent } from "../events/types.js";
 import { executionLaneCoordinator } from "../executionLaneCoordinator.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../platform.js";
-import { interactiveChainKinds, parseCliChain } from "../providers/selection.js";
+import { configuredOutwardProviderChain } from "../providers/selection.js";
 import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
@@ -2212,40 +2212,11 @@ const NO_DELIVERY_PLATFORM: MessagingPlatform = {
  * (a single-provider ACP instance) yields a single-entry chain --
  * the router still works, it just never has anywhere to fall back to.
  */
-/**
- * "custom-acp" has no fixed CLI binary: interactive chat surfaces load its
- * command/model per conversation via slash commands
- * (interactiveAcpConfig.ts). Outward ACP builds one BridgeEngine per
- * provider for the whole process from a static loadBotsConfig() lookup,
- * which has no "custom-acp" entry and no per-session config channel — so it
- * must never be selected here. Fail closed before admission rather than
- * construct a BridgeEngine with an undefined bot config (#1114 gap item 7).
- */
-function configuredProviderChain(env: NodeJS.ProcessEnv): readonly BotKind[] {
-  const allowed = (interactiveChainKinds() as RouteableBotKind[]).filter((kind): kind is BotKind => kind !== "custom-acp");
-  const locked = env.BRIDGE_PROVIDER_LOCK?.trim();
-  if (locked) {
-    if (locked === "custom-acp") {
-      throw new Error("outward ACP does not support a custom-acp provider lock: no per-session ACP configuration exists outside interactive chat chains");
-    }
-    if (!allowed.includes(locked as BotKind)) {
-      throw new Error(`unsupported outward ACP provider lock: ${locked}`);
-    }
-    return [locked as BotKind];
-  }
-  if (env.INTERACTIVE_CLI_CHAIN?.split(",").some((kind) => kind.trim() === "custom-acp")) {
-    throw new Error("outward ACP does not support custom-acp in the configured provider chain");
-  }
-  const fallback = (["codex", "claude", "antigravity", "grok", "cursor"] as BotKind[])
-    .filter((kind) => allowed.includes(kind));
-  const chain = parseCliChain(env.INTERACTIVE_CLI_CHAIN, { allowed, fallback });
-  if (chain.length === 0) throw new Error("no interactive provider is configured for outward ACP");
-  return chain;
-}
+
 
 /** Settings view for outward ACP commands (/models reads provider bot config). */
 export function outwardCommandConfig(dbPath: string, env: NodeJS.ProcessEnv = process.env): BridgeConfig {
-  const head = configuredProviderChain(env)[0];
+  const head = configuredOutwardProviderChain(env)[0];
   return {
     allowedUserIds: new Set<string>(),
     serviceEnvFile: env.BRIDGE_ENV_FILE ?? null,
@@ -2263,7 +2234,7 @@ export function createProductionOutwardAcpPromptExecutor(
   env: NodeJS.ProcessEnv = process.env,
   lookupSession?: (sessionId: string) => OutwardAcpSessionRecord | null,
 ): BridgeOutwardAcpPromptExecutor {
-  const providerChain = configuredProviderChain(env);
+  const providerChain = configuredOutwardProviderChain(env);
   const bots = loadBotsConfig(env);
   const capacity = resolveExecutionCapacityConfig(env);
   const executionCapacityDb = openExecutionCapacityCoordinator(capacity, dbPath, db, {
