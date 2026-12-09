@@ -170,7 +170,7 @@ describe("outward ACP durable queue ownership", () => {
 
   it("applies delegated provider and configuration to the real engine without changing ordinary preferences", async () => {
     const f = fixture();
-    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, askWorkstream, replyWorkstream } = await import("../src/workstreamCollaboration.js");
     const { getStoredCliPreference } = await import("../src/interactiveBot.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
@@ -180,21 +180,29 @@ describe("outward ACP durable queue ownership", () => {
     new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
     const invocations: Array<{ provider: string; model: string | null; effort: string | null; modelRequired?: boolean; effortRequired?: boolean; prompt: string; sessionId: string | null }> = [];
     let worker!: BridgeOutwardAcpPromptExecutor;
+    let questionId: string;
+    let activeTurn: import("../src/engine.js").SurfaceNeutralTurnInput;
     const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
       (key, disposition) => worker.projectQueueDisposition(key, disposition));
     worker = new BridgeOutwardAcpPromptExecutor({
       db: f.db, providerChain: ["codex", "claude"],
       lookupSession: id => sessions.get(id),
-      createEngine: (_session, provider) => new BridgeEngine({
+      createEngine: (_session, provider) => {
+        const engine = new BridgeEngine({
         kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
         botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
         executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
       }, f.db, NO_DELIVERY, {
         runProviderInvocation: async (kind, _invocation, _cwd, _options, request) => {
           invocations.push({ provider: kind, ...request });
-          return { text: "reviewed", sessionId: "task-session", stopReason: "end_turn" };
+          if (invocations.length === 1) {
+            questionId = String(askWorkstream(f.db, { runId: activeTurn.runId, provider: kind, lane: activeTurn.laneHandle, sessionId: f.session.sessionId }, "question", "Which criterion?").id);
+          }
+          return { text: "reviewed", sessionId: invocations.length === 2 ? "ordinary-next-session" : "task-session", stopReason: "end_turn" };
         },
-      }),
+      });
+        return { executeSurfaceNeutralTurn: async input => { activeTurn = input; return engine.executeSurfaceNeutralTurn(input); }, recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
+      },
     });
     try {
       f.db.setSetting("claude", "sonnet");
@@ -215,6 +223,22 @@ describe("outward ACP durable queue ownership", () => {
       expect(invocations[0].sessionId).toBeNull();
       expect(invocations[0].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(getStoredCliPreference(f.db, destination)).toBeFalsy();
+      worker.selectProvider(f.session, "claude");
+      await worker.execute(base(f.session, "Ordinary intervening objective"));
+      expect(invocations[1].sessionId).toBe("ordinary-native-session");
+      expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
+      const replyLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+      new EventStore(f.db, origin).admitRun("reply-run", origin.chatKey, "codex", { handle: replyLane, ids: [] });
+      const reply = replyWorkstream(f.db, { runId: "reply-run", provider: "codex", lane: replyLane, sessionId: source.sessionId }, "answer", questionId!, "Use the security criterion");
+      f.db.updateRunCompleted("reply-run", "answered", "origin-session");
+      await f.db.settleLaneRun(replyLane, "reply-run");
+      f.db.unlock(replyLane);
+      await core.recoverPendingQueue(destination.chatKey);
+      expect(f.db.getEventReceipt(reply.id)?.status).toBe("completed");
+      expect(invocations[2]).toMatchObject({ provider: "claude", model: "opus", effort: "low", sessionId: "task-session" });
+      expect(invocations[2].prompt).toContain("Use the security criterion");
+      expect(invocations[2].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
+      expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
