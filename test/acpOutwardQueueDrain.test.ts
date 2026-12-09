@@ -677,7 +677,7 @@ describe("outward ACP durable queue ownership", () => {
               const specialist = sessions.get(specialistId)!;
               f.db.addConvTurn(specialist.conversationId, "user", "PRIVATE_PREVIOUS_REVIEW", "claude", { surfaceIdentity: OUTWARD_ACP_SURFACE });
               for (const [i, native] of natives.entries()) command("delegate", "native-" + i, native.sessionId, "Review " + i,
-                JSON.stringify({ provider: native.provider, model: native.model, effort: "high", context: "fresh", ...(i === 0 ? { resumeOn: "both" } : {}) }));
+                JSON.stringify({ provider: native.provider, model: native.model, effort: "high", context: "fresh", ...(i === 0 ? { resumeOn: "both" } : i === 2 ? { resumeOn: "question" } : {}) }));
               command("delegate", "independent-review", specialistId, "Independent review", JSON.stringify({ provider: "claude", model: "opus", effort: "low", context: "fresh" }));
             } else if (turn.prompt.startsWith("[Correlated Workstream question;")) {
               const id = questions.find(id => turn.prompt.includes("event " + id + "]"))!;
@@ -715,6 +715,11 @@ describe("outward ACP durable queue ownership", () => {
           if (i === 2) delegateWorkstream(f.db, authority, { operationId: "nested-review", targetSessionId: specialistId,
             prompt: "Nested independent review", resumeOn: "report" });
         }
+        if (i === 2 && request.prompt.includes("[Correlated Workstream report;")) {
+          const authority = { runId: identities.runId, provider: kind,
+            lane: getActiveLaneHandle(JSON.stringify([native.surfaceIdentity, native.chatKey]))!, sessionId: native.sessionId };
+          questions.push(askWorkstream(f.db, authority, "nested-question", "May I use the nested findings?").id);
+        }
         return { text: "Native finding " + i, sessionId: "specialist-native-" + i, stopReason: "end_turn" };
       },
     }));
@@ -745,7 +750,7 @@ describe("outward ACP durable queue ownership", () => {
         f.db.raw.prepare("UPDATE event_receipts SET received_at = ? WHERE id = ?").run(old, slackTask.id);
         f.db.raw.prepare("UPDATE bridge_runs SET ended_at = ? WHERE run_id = ?").run(old, slackTask.run_id);
         admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 24 * 60 * 60 * 1000);
-        expect(listCollaborationMessages(f.db, f.session).some(message => message.text.includes("native-2"))).toBe(false);
+        expect(listCollaborationMessages(f.db, f.session).some(message => message.text.includes("native-2"))).toBe(true);
         expect(lookupProviderSession(f.db, slackScope, "codex")).toBe("specialist-native-2");
       }
       for (let i = 0; i < 4; i++) {
@@ -753,12 +758,12 @@ describe("outward ACP durable queue ownership", () => {
         for (const engine of engines) await engine.recoverPendingQueues();
       }
       const originCalls = calls.filter(call => call.chatKey === origin.chatKey);
-      expect(originCalls).toHaveLength(6); // ordinary objective, two questions, three reports
+      expect(originCalls).toHaveLength(7); // ordinary objective, three questions, three reports
       expect(originCalls.slice(1).every(call => call.provider === "claude" && call.model === "sonnet" && call.effort === "low" && call.sessionId === f.session.sessionId + "-provider-session")).toBe(true);
       for (const [i, native] of natives.entries()) {
         const actual = calls.filter(call => call.surface === native.surfaceIdentity);
         expect(actual[0]).toMatchObject({ provider: native.provider, model: native.model, effort: "high", sessionId: null });
-        expect(actual).toHaveLength(i === 0 ? 3 : i === 2 ? 2 : 1);
+        expect(actual).toHaveLength(i === 0 || i === 2 ? 3 : 1);
         expect(actual.slice(1).every(call => call.sessionId === "specialist-native-" + i && call.model === native.model && call.effort === "high")).toBe(true);
         expect(lookupProviderSession(f.db, native, native.provider)).toBe("ordinary-native-" + i);
       }
@@ -766,11 +771,13 @@ describe("outward ACP durable queue ownership", () => {
       expect(review).toMatchObject({ provider: "claude", model: "opus", effort: "low", sessionId: null });
       expect(review.prompt).not.toContain("PRIVATE_PREVIOUS_REVIEW");
       expect(questions.every(id => f.db.getEventReceipt(id)?.status === "completed")).toBe(true);
-      expect(listCollaborationMessages(f.db, f.session)).toHaveLength(compactParent ? 7 : 8);
+      expect(questions).toHaveLength(3);
+      expect(listCollaborationMessages(f.db, f.session)).toHaveLength(10);
       expect(f.db.executionCapacityCount()).toBe(0);
       expect(f.db.raw.prepare("SELECT count(*) AS count FROM event_receipts WHERE source = 'workstream-collaboration' AND status IN ('received', 'run_created', 'dispatching')").get()).toEqual({ count: 0 });
       if (compactParent) {
         admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 40 * 24 * 60 * 60 * 1000);
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 41 * 24 * 60 * 60 * 1000);
         expect(lookupProviderSession(f.db, slackScope, "codex")).toBeNull();
         expect(lookupProviderSession(f.db, natives[2], "codex")).toBe("ordinary-native-2");
       }
