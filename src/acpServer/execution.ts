@@ -29,7 +29,7 @@ import { executionLaneCoordinator } from "../executionLaneCoordinator.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../platform.js";
 import { configuredOutwardProviderChain } from "../providers/selection.js";
 import { clearHandoffRequired } from "../handoffState.js";
-import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
+import { clearWorkstreamTaskSessions, lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
@@ -166,6 +166,7 @@ export interface OutwardWorkstreamControl {
   statusMany?(sessions: readonly OutwardAcpSessionRecord[]): OutwardWorkstreamStatus[];
   /** Existing lane-fenced mutation path, reused for safe archive cleanup. */
   withIdleLane?<T>(session: OutwardAcpSessionRecord, operation: () => T): T;
+  retireTaskContext?(session: OutwardAcpSessionRecord): void;
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus;
   cancelDeferred?(session: OutwardAcpSessionRecord): Promise<OutwardWorkstreamStatus>;
   readonly supportsSchedules?: boolean;
@@ -609,6 +610,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === id);
       if (wake?.state !== "cancelled") throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "continuation has already settled");
     }
+  }
+
+  /** Called by the common archive lifecycle under the existing idle lane fence. */
+  retireTaskContext(session: OutwardAcpSessionRecord): void {
+    cancelCollaborationResumptions(this.options.db, this.identity(session));
+    clearWorkstreamTaskSessions(this.options.db, this.identity(session));
   }
 
   /** Run a Workstream mutation under its lane fence; busy when a Run holds the lane. */
