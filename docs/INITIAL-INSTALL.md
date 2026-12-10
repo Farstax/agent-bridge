@@ -5,6 +5,11 @@ Initial installation and guarded rollout have separate responsibilities:
 - `agent-bridge-install.py` turns a fresh host into an Agent Bridge installation once.
 - `agent-bridge-deploy` moves an existing installation between exact releases.
 
+Native messaging actor allowlists for installer-managed standalone services live in
+`/etc/default/agent-bridge-native-actors`. The guarded deploy path migrates the
+previous effective allowlists on upgrade; edit this non-secret file to change or
+revoke actors. Credentials remain in their existing private configuration.
+
 Do not use guarded rollout to create a missing baseline. Do not use the source-oriented `scripts/install.sh` as the production release activator.
 
 ## Inputs

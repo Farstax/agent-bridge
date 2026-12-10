@@ -997,21 +997,40 @@ def publish(path, text, mode):
         finally:
             temp.unlink(missing_ok=True)
 
-publish(actors_path, "".join(f"{key}={value}\n" for key, value in sorted(actors.items())), 0o644)
-subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
-for path, text in unit_updates.items():
-    publish(path, text, stat.S_IMODE(path.stat().st_mode))
-subprocess.run([systemctl, "daemon-reload"], check=True)
-# Only after all units load the canonical source can legacy copies be removed
-# without changing the previous runtime's effective ordinary messaging policy.
-for path, (kept, values) in parsed.items():
-    if path != shared and values:
-        publish(path, kept, stat.S_IMODE(path.stat().st_mode))
-kept = parsed.get(shared, ("", {}))[0]
-if kept and not kept.endswith("\n"):
-    kept += "\n"
-kept += "".join(f"{key}={actors_path}\n" for key in sorted(source_keys))
-publish(shared, kept, stat.S_IMODE(shared.stat().st_mode) if shared.exists() else 0o600)
+# Keep original configuration in memory until publication succeeds. On a
+# failed update restore in reverse order, leaving the canonical actor file
+# available until the old defaults and unit fragments are restored.
+changed = []
+
+def update(path, text, mode):
+    original = (read_owned(path), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
+    changed.append((path, original))
+    publish(path, text, mode)
+
+try:
+    update(actors_path, "".join(f"{key}={value}\n" for key, value in sorted(actors.items())), 0o644)
+    subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
+    for path, text in unit_updates.items():
+        update(path, text, stat.S_IMODE(path.stat().st_mode))
+    subprocess.run([systemctl, "daemon-reload"], check=True)
+    # Only after all units load the canonical source can legacy copies be removed
+    # without changing the previous runtime's effective ordinary messaging policy.
+    for path, (kept, values) in parsed.items():
+        if path != shared and values:
+            update(path, kept, stat.S_IMODE(path.stat().st_mode))
+    kept = parsed.get(shared, ("", {}))[0]
+    if kept and not kept.endswith("\n"):
+        kept += "\n"
+    kept += "".join(f"{key}={actors_path}\n" for key in sorted(source_keys))
+    update(shared, kept, stat.S_IMODE(shared.stat().st_mode) if shared.exists() else 0o600)
+except Exception:
+    for path, original in reversed(changed):
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            publish(path, *original)
+    subprocess.run([systemctl, "daemon-reload"], check=True)
+    raise
 print("converged standalone native actor configuration")
 PY
 }
