@@ -279,7 +279,7 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
         async answerCallbackQuery() { return {}; }, async setMyCommands() { return {}; }, async sendDocument() {}, async sendPhoto() {},
       };
       const engine = new BridgeEngine({
-        kind: "codex", surfaceIdentity: "telegram:interactive", botConfig: { command: "", modelPreference: [] },
+        kind: "codex", surfaceIdentity: "telegram:interactive", botConfig: { command: "codex", modelPreference: [] },
         allowedUserIds: new Set(nativeActorIds("telegram:interactive", env)), workingDir: fixture.root,
         executionMode: "safe", pollIntervalMs: 1000, hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
       }, db, platform, {
