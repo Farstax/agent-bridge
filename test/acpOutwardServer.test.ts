@@ -356,6 +356,77 @@ async function waitForRunningRun(dbPath: string, conversationId: string, timeout
 }
 
 describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
+  it("preserves authenticated specialist collaboration through the resident worker without a Desk client", async () => {
+    const root = mkdtempSync(join(tmpdir(), "outward-resident-collaboration-"));
+    const dbPath = join(root, "bridge.sqlite");
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const env = providerEnv(join(root, "provider-store.json"), {
+      FAKE_ACP_COLLABORATION: "1", FAKE_ACP_REPORT_OUTCOME: "1",
+      AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS: "1", AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH: dbPath,
+    });
+    const desk = startOutwardAcpProcess(dbPath, { ...env, BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED: "1" });
+    let worker: ChildProcessWithoutNullStreams | undefined;
+    let workerOutput = "";
+    const receipts = () => db.raw.prepare("SELECT id, event_kind, status, run_id, payload_json FROM event_receipts WHERE source = 'workstream-collaboration' ORDER BY id").all() as Array<{
+      id: number; event_kind: string; status: string; run_id: string | null; payload_json: string;
+    }>;
+    const wait = async (predicate: () => boolean, timeoutMs = 25_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate() && Date.now() < deadline) await delay(50);
+      expect(predicate(), `worker output=${workerOutput} receipts=${JSON.stringify(receipts())}`).toBe(true);
+    };
+    try {
+      expect((await initialize(desk, 1)).result).toBeTruthy();
+      const origin = (await newSession(desk, 2, root)).result!.sessionId!;
+      const specialist = (await newSession(desk, 3, root)).result!.sessionId!;
+      writePromptSession(desk, 4, origin, "BRIDGE_FIXTURE_DELEGATE " + specialist, { "agent-bridge/ordinary-continuations": 1 });
+      const result = await readThroughResponse(desk, 4);
+      expect(result.response.result?.stopReason, desk.stderr()).toBe("end_turn");
+      await stopProcess(desk);
+      expect(receipts()).toHaveLength(1);
+      const task = receipts()[0];
+      expect(task).toMatchObject({ event_kind: "task", status: "dispatching" });
+      expect(db.pendingMsgCount(OUTWARD_ACP_SURFACE, sessions.get(specialist)!.conversationId)).toBe(1);
+      worker = spawn(process.execPath, ["--import", "tsx", "src/acpServer/continuationWorker.ts"], {
+        cwd: process.cwd(),
+        env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("AGENT_BRIDGE_") && key !== "BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED")),
+          ...env, HOME: authHome, DB_PATH: dbPath, BRIDGE_PROJECT_DIR: root, NODE_ENV: "test", AGENT_BRIDGE_INSTALLATION_ID: "" },
+      });
+      worker.stderr.on("data", data => { workerOutput += String(data); });
+      worker.stdout.on("data", data => { workerOutput += String(data); });
+      // Wait for the actual provider boundary to settle, even on the broken build.
+      await wait(() => ["completed", "failed", "ambiguous", "cancelled"].includes(db.getEventReceipt(task.id)?.status ?? ""));
+      const question = receipts().find(row => row.event_kind === "question");
+      expect(question, workerOutput).toBeDefined();
+      expect(JSON.parse(question!.payload_json)).toMatchObject({
+        taskId: task.id, source: { sessionId: specialist }, destination: { sessionId: origin }, prompt: "Which criterion?",
+      });
+      await wait(() => receipts().filter(row => ["reply", "resume"].includes(row.event_kind) && row.status === "completed").length === 2);
+      expect(receipts().map(row => row.event_kind).sort()).toEqual(["question", "reply", "resume", "task"]);
+      expect(receipts().every(row => row.status === "completed")).toBe(true);
+      const reply = receipts().find(row => row.event_kind === "reply")!;
+      expect(JSON.parse(reply.payload_json)).toMatchObject({ taskId: task.id, questionId: question!.id,
+        source: { sessionId: origin }, destination: { sessionId: specialist } });
+      const resume = receipts().find(row => row.event_kind === "resume")!;
+      expect(db.getRun(resume.run_id!)).toMatchObject({ chat_id: sessions.get(origin)!.conversationId, status: "done" });
+      expect(db.getRun(reply.run_id!)).toMatchObject({ chat_id: sessions.get(specialist)!.conversationId, status: "done" });
+      expect(db.getRun(db.getEventReceipt(task.id)!.run_id!)).toMatchObject({ chat_id: sessions.get(specialist)!.conversationId, status: "done" });
+      expect(db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs WHERE surface_identity = ?").get(OUTWARD_ACP_SURFACE)).toEqual({ n: 4 });
+      await wait(() => db.executionCapacityCount() === 0 && db.pendingMessageCounts(OUTWARD_ACP_SURFACE).size === 0);
+    } finally {
+      await stopProcess(desk);
+      if (worker && !processExited(worker)) {
+        const exited = once(worker, "exit");
+        worker.kill("SIGTERM");
+        await Promise.race([exited, delay(5_000)]);
+        if (!processExited(worker)) { worker.kill("SIGKILL"); await exited; }
+      }
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it("keeps a crashed ACP lane fenced while its provider child is still alive", async () => {
     const root = mkdtempSync(join(tmpdir(), "acp-live-child-"));
     const database = join(root, "bridge.sqlite");
