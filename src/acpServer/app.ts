@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { rm, writeFile } from "node:fs/promises";
-import { deleteConversationDirectory, ensureConversationDirectory } from "../conversationDirectory.js";
+import { createOutwardWorkstream, titleParam } from "./workstreamLifecycle.js";
 import { createWhisperCppTranscriber, prepareVoiceTurn, type VoiceTranscriber } from "../voiceIngress.js";
 import type { InteractiveTurnInput } from "../interactiveIngress.js";
 import type {
@@ -40,8 +40,8 @@ export interface OutwardAcpSessionStore {
     nextCursor: number | null;
     turnCount: number;
   };
-  /** Display-only pending/cancelled queued submissions, never ACP session/load replay. */
-  queuedDisplay?(sessionId: string): ReadonlyArray<{ id: string; role: "user"; text: string; createdAt: string; state: "pending" | "cancelled" | "failed"; admitted: true }>;
+  /** Display-only queued submissions and passive messages, never session/load replay. */
+  queuedDisplay?(sessionId: string): ReadonlyArray<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "pending" | "cancelled" | "failed" | "complete"; admitted?: true }>;
   list?(cwd: string, options: { includeArchived?: boolean }): OutwardAcpSessionRecord[];
   update?(sessionId: string, change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null;
 }
@@ -53,6 +53,7 @@ export interface OutwardAcpAgentOptions {
   commands?: AcpCommands;
   /** Trusted process-local root; client-supplied cwd values are confined beneath it. */
   workspaceRoot?: string;
+  maxWorkstreams?: number;
   /** Test override; production reuses the pinned local Whisper runtime. */
   voiceTranscriber?: VoiceTranscriber;
 }
@@ -79,7 +80,6 @@ export const WORKSTREAM_METHODS = {
   readArtifact: "_agent-bridge/artifacts/read",
 } as const;
 
-const WORKSTREAM_TITLE_MAX = 200;
 
 function objectParams(params: unknown): Record<string, unknown> {
   if (!params || typeof params !== "object" || Array.isArray(params)) {
@@ -103,16 +103,7 @@ function optionalBoolean(params: Record<string, unknown>, field: string): boolea
   return value;
 }
 
-function titleParam(params: Record<string, unknown>): string | undefined {
-  if (params.title === undefined) return undefined;
-  const title = typeof params.title === "string" ? params.title.trim() : "";
-  // Control characters are rejected rather than stripped so stored titles
-  // always equal what the owner submitted.
-  if (!title || title.length > WORKSTREAM_TITLE_MAX || /[\u0000-\u001f\u007f]/.test(title)) {
-    throw acp.RequestError.invalidParams({ field: "title" }, `title must be 1-${WORKSTREAM_TITLE_MAX} printable characters`);
-  }
-  return title;
-}
+
 
 function optionalString(params: Record<string, unknown>, field: string, maxLength: number): string | undefined {
   if (params[field] === undefined) return undefined;
@@ -242,7 +233,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           throw acp.RequestError.invalidParams({ field: "beforeId" }, "invalid history cursor");
         }
         const page = sessions.historyPage(session.conversationId, beforeId as number | undefined);
-        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string }> = [];
+        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true }> = [];
         for (const turn of page.turns) {
           const id = `${session.sessionId}:${turn.role}:${turn.ordinal}`;
           const last = messages.at(-1);
@@ -251,9 +242,9 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
             last.createdAt = turn.createdAt;
           } else messages.push({ id, role: turn.role, text: turn.text, createdAt: turn.createdAt, state: "complete", ...(turn.role === "user" && turn.operationId ? { operationId: turn.operationId } : {}) });
         }
-        // Queued-only text is separate from provider-facing conversation_turns.
+        // Display-only messages are separate from provider-facing conversation_turns.
         // Present it on the newest page; transcript cursors/ordinals remain unchanged.
-        if (beforeId === undefined) messages.push(...(sessions.queuedDisplay?.(session.sessionId) ?? []));
+        if (beforeId === undefined) messages.push(...(sessions.queuedDisplay?.(session.sessionId) ?? []).map(message => ({ ...message, displayOnly: true as const })));
         return { messages, nextCursor: page.nextCursor, hasMore: page.nextCursor !== null, turnCount: page.turnCount };
       })
       .onRequest(WORKSTREAM_METHODS.list, objectParams, (ctx) => {
@@ -275,29 +266,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         if (title === undefined && archived === undefined) {
           throw acp.RequestError.invalidParams({ field: "params" }, "nothing to update");
         }
-        const modify = () => {
-          const state = control.status(session);
-          if (state.state === "waiting" || (archived === true && (state.state === "running" || state.queued > 0))) {
-            throw new acp.RequestError(-32002, "Workstream has active or queued work; Stop it before archiving");
-          }
-          // The client may have just paused routines, but another authorised
-          // action could have resumed one since that readback. Check under the
-          // existing Workstream lane transaction before deleting its directory.
-          if (archived === true && supportsSchedules &&
-              control.listSchedules!([session]).routines.some((routine) => routine.enabled)) {
-            throw new acp.RequestError(-32002, "Pause Workstream routines before archiving");
-          }
-          const identity = { surfaceIdentity: "acp:outward", chatKey: session.conversationId };
-          if (archived === true && session.executionCwd) {
-            deleteConversationDirectory(session.cwd, identity, session.executionCwd);
-          } else if (archived === false && session.executionCwd && session.archivedAt) {
-            const recreated = ensureConversationDirectory(session.cwd, identity);
-            if (recreated !== session.executionCwd) throw new Error("conversation directory ownership changed");
-          }
-          return sessions.update!(session.sessionId, { title, archived });
-        };
-        const updated = archived !== undefined && control.withIdleLane
-          ? control.withIdleLane(session, modify) : modify();
+        const updated = control.updateWorkstream({ get: id => sessions.get!(id), update: (id, change) => sessions.update!(id, change) }, session, { title, archived });
         return { workstream: workstreamView(updated!) };
       })
       .onRequest(WORKSTREAM_METHODS.status, objectParams, (ctx) => {
@@ -371,12 +340,8 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
 
   app = app.onRequest(acp.methods.agent.session.new, (ctx) => {
     assertConservativeSessionParams(ctx.params);
-    const sessionId = randomUUID();
-    const conversationId = `acp:${randomUUID()}`;
     const cwd = authorizeWorkspacePath(ctx.params.cwd, workspaceRoot);
-    const executionCwd = ensureConversationDirectory(cwd, { surfaceIdentity: "acp:outward", chatKey: conversationId });
-    sessions.create({ sessionId, conversationId, cwd, executionCwd });
-    return { sessionId };
+    return { sessionId: createOutwardWorkstream(sessions, cwd, options.maxWorkstreams) };
   });
 
   if (supportsLoad) {

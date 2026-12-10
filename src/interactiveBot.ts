@@ -4,7 +4,8 @@
  * NEIGHBORS: src/index-interactive.ts, src/db.ts, src/engine.ts
  */
 
-import type { BridgeDb } from "./db.js";
+import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb } from "./db.js";
+import { collaborationTaskExecution } from "./workstreamCollaboration.js";
 import type { TelegramUpdate } from "./types.js";
 import { buildTelegramCommands } from "./commands.js";
 import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
@@ -366,9 +367,18 @@ function interactiveRoute(
   const wake = ordinaryKey?.startsWith(RUN_CONTINUATION_PREFIX)
     ? listRunContinuations(db, identity.surfaceIdentity).find(item => item.id === ordinaryKey.slice(RUN_CONTINUATION_PREFIX.length))
     : undefined;
-  fallbackChain.resetToHead(chatKey);
-  fallbackChain.setActiveCli(chatKey, wake?.provider ?? getUserCliPreference(db, identity));
-  const provider = wake?.provider ?? fallbackChain.getActiveCli(chatKey) as CliKind;
+  const collaboration = ordinaryKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) ? collaborationTaskExecution(db, ordinaryKey) : undefined;
+  const independent = Boolean(ordinaryKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) ||
+    (wake && db.getActiveWorkstreamCollaborationForRun(wake.originRunId)));
+  if (!independent) {
+    fallbackChain.resetToHead(chatKey);
+    fallbackChain.setActiveCli(chatKey, wake?.provider ?? getUserCliPreference(db, identity));
+  }
+  const selected = collaboration?.resumeProvider ?? collaboration?.provider;
+  const provider = wake?.provider ?? (independent
+    ? (selected && engines[selected] && fallbackChain.configuredChain().includes(selected) ? selected
+      : fallbackChain.getChain().find(candidate => candidate === getStoredCliPreference(db, identity)) ?? fallbackChain.getChain()[0] ?? fallbackChain.configuredChain()[0])
+    : fallbackChain.getActiveCli(chatKey)) as CliKind;
   const engine = engines[provider];
   if (!engine) throw new Error(`No engine configured for CLI ${provider}`);
   const deferCapacity = deps.deferCapacity === true;
@@ -382,6 +392,7 @@ function interactiveRoute(
     },
     deferCapacity, notify: deps.notify, fetchCodexCapacityResetAt: deps.fetchCodexCapacityResetAt,
     onFallback: async (reason, from, to) => {
+      if (independent) return;
       fallbackChain.setActiveCli(chatKey, to);
       if (reason !== "capacity" || !deferCapacity) {
         const notice = reason === "auth_required"

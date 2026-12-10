@@ -54,6 +54,10 @@ export interface ProviderInvocationRequest {
    * interactive user override.
    */
   modelRequired?: boolean;
+  /** Explicit caller reasoning selection must be negotiated or rejected. */
+  effortRequired?: boolean;
+  /** Task-scoped sessions must not publish ordinary interactive config state. */
+  taskScoped?: boolean;
   /** Outward Desk ACP uses the provider-native default absent an explicit user choice. */
   preferProviderDefaults?: boolean;
   executionMode: "safe" | "trusted";

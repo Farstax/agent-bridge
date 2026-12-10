@@ -20,6 +20,7 @@ export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
 export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
 /** Collaboration operations have independent task authority, even in augment mode. */
 export const WORKSTREAM_COLLABORATION_PREFIX = "workstream-collaboration:v1:";
+export const MAX_QUEUE_DEPTH = 5;
 
 export function requiresIndependentQueueRun(key: string | null | undefined): boolean {
   return key === BTW_PENDING_OCCURRENCE_KEY
@@ -314,9 +315,10 @@ export class BridgeDb {
       this.raw.exec(`UPDATE bridge_state
         SET ${bot}_session_id = NULL, ${bot}_session_created_at = NULL
         WHERE ${bot}_session_created_at IS NOT NULL
-          AND ${bot}_session_created_at < datetime('now', '-7 days')`);
+          AND ${bot}_session_created_at < datetime('now', '-7 days')
+          AND chat_id NOT GLOB 'workstream-task:*'`);
     }
-    this.raw.exec("DELETE FROM acp_session_bindings WHERE updated_at < datetime('now', '-7 days')");
+    this.raw.exec("DELETE FROM acp_session_bindings WHERE updated_at < datetime('now', '-7 days') AND conversation_id NOT GLOB 'workstream-task:*'");
   }
 
   getAcpSessionBinding(identity: ConversationIdentity, providerId: string): AcpSessionBinding | null {
@@ -408,6 +410,7 @@ export class BridgeDb {
       reason: "interrupted_owner", errorMessage: "Process interrupted by bridge restart",
       reconciledAt: now, processState: "absent", lockState: "absent",
     })) throw new ReconciliationLostRace();
+    this.cancelCollaborationQuestions("originRunId", run.run_id);
     this._auditRecovery("run", run.run_id, { status: "running", processState: "absent", containmentState: "proven" }, { status: "failed" });
   }
 
@@ -547,11 +550,19 @@ export class BridgeDb {
   }
 
   updateRunFailed(runId: string, error: string): boolean {
-    return this.runs.updateRunFailed(runId, error);
+    return this.runInTransaction(() => {
+      if (!this.runs.updateRunFailed(runId, error)) return false;
+      this.cancelCollaborationQuestions("originRunId", runId);
+      return true;
+    });
   }
 
   updateRunCancelled(runId: string, reason: string): boolean {
-    return this.runs.updateRunCancelled(runId, reason);
+    return this.runInTransaction(() => {
+      if (!this.runs.updateRunCancelled(runId, reason)) return false;
+      this.cancelCollaborationQuestions("originRunId", runId);
+      return true;
+    });
   }
 
   insertEvent(runId: string, seq: number, type: string, timestamp: string, payload: any): void {
@@ -706,6 +717,10 @@ export class BridgeDb {
     return this.eventReceipts.claimDispatch(id);
   }
 
+  cancelCollaborationQuestions(scope: "originRunId" | "taskId", id: string | number): void {
+    this.eventReceipts.cancelCollaborationQuestions(scope, id);
+  }
+
   finishEventReceipt(id: number, input: Parameters<EventReceiptRepository["finish"]>[1]): void {
     this.eventReceipts.finish(id, input);
   }
@@ -724,6 +739,46 @@ export class BridgeDb {
 
   getEventReceipt(id: number): EventReceipt | null {
     return this.eventReceipts.getById(id);
+  }
+
+  /** A collaboration key can never name a receipt owned by another ingress. */
+  getWorkstreamCollaborationReceipt(key: string): EventReceipt | null {
+    if (!key.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) return null;
+    const suffix = key.slice(WORKSTREAM_COLLABORATION_PREFIX.length);
+    const id = Number(suffix);
+    if (!Number.isSafeInteger(id) || id < 1 || String(id) !== suffix) return null;
+    const receipt = this.getEventReceipt(id);
+    return receipt?.source === "workstream-collaboration" ? receipt : null;
+  }
+
+  getActiveWorkstreamCollaborationForRun(runId: string): EventReceipt | null {
+    return this.eventReceipts.getActiveCollaborationForRun(runId);
+  }
+
+  /** Called in the existing successor admission transaction, not by an agent. */
+  advanceWorkstreamCollaborationRun(previousRunId: string, runId: string): void {
+    const receipt = this.getActiveWorkstreamCollaborationForRun(previousRunId);
+    if (!receipt) return;
+    const previous = this.getRun(previousRunId);
+    const successor = this.getRun(runId);
+    if (!this.raw.inTransaction || !previous || !successor || successor.status !== "running" ||
+        previous.surface_identity !== successor.surface_identity || previous.chat_id !== successor.chat_id ||
+        !this.eventReceipts.advanceCollaborationRun(receipt.id, previousRunId, runId)) {
+      throw new Error("collaboration successor authority lost");
+    }
+  }
+
+  /** Validate a helper's exact live Run and acquisition without renewing its lease. */
+  hasActiveRunFence(runId: string, provider: string, handle: ExecutionLaneHandle): boolean {
+    return Boolean(this.raw.prepare(`
+      SELECT 1 FROM execution_locks AS lock
+      JOIN bridge_runs AS run ON run.run_id = lock.admitted_run_id
+      WHERE lock.surface = ? AND lock.chat_key = ? AND lock.service_id = ?
+        AND lock.run_id = ? AND lock.acquisition_id = ? AND lock.lease_expires_at > ?
+        AND run.run_id = ? AND run.status = 'running' AND run.bot = ?
+        AND run.surface_identity = lock.surface AND run.chat_id = lock.chat_key
+    `).get(handle.surface, handle.chatKey, handle.serviceId, handle.runId, handle.acquisitionId,
+      new Date().toISOString(), runId, provider));
   }
 
   getEventReceiptByIdempotencyKey(idempotencyKey: string): EventReceipt | null {
@@ -801,6 +856,7 @@ export class BridgeDb {
         if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
           reason: options.reason, reconciledAt: now, processState: "absent", lockState: "absent",
         })) throw new ReconciliationLostRace();
+        this.cancelCollaborationQuestions("originRunId", run.run_id);
         reconciled.push(run.run_id);
         // Reconciliation executes while the all-role idle fence is held.
         // Continuation settings are intentionally write-fenced until a
@@ -980,10 +1036,32 @@ export class BridgeDb {
       UPDATE pending_messages SET admitted_run_id = ?
       WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
         AND claim_run_id = ? AND claim_acquisition_id = ? AND admitted_run_id IS NULL
+      RETURNING scheduled_occurrence_key AS correlationKey, prompt
     `);
     for (const id of new Set(ids)) {
-      if (link.run(runId, id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId).changes !== 1) {
-        throw new Error("pending admission receipt authority lost");
+      const row = link.get(runId, id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId) as
+        { correlationKey: string | null; prompt: string } | undefined;
+      if (!row) throw new Error("pending admission receipt authority lost");
+      if (!row.correlationKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) continue;
+      const receipt = this.getWorkstreamCollaborationReceipt(row.correlationKey);
+      if (!receipt || !["dispatching", "run_created"].includes(receipt.status)) {
+        throw new Error("collaboration receipt authority lost");
+      }
+      const payload = JSON.parse(receipt.payload_json);
+      if (payload.version !== 1 || payload.destination?.surfaceIdentity !== handle.surface ||
+          payload.destination?.chatKey !== handle.chatKey || payload.prompt !== row.prompt) {
+        throw new Error("collaboration destination authority lost");
+      }
+      if (!receipt.run_id) {
+        this.linkEventReceiptRun(receipt.id, runId);
+        if (this.getEventReceipt(receipt.id)?.run_id !== runId) throw new Error("collaboration Run correlation lost");
+      } else {
+        // Only the existing capacity transfer can release an admitted row
+        // for a new Run. Carry the logical receipt with that row.
+        const original = this.getRun(receipt.run_id);
+        if (!original || original.status !== "failed" || original.surface_identity !== handle.surface ||
+            original.chat_id !== handle.chatKey) throw new Error("collaboration receipt already admitted");
+        this.advanceWorkstreamCollaborationRun(receipt.run_id, runId);
       }
     }
   }

@@ -1,23 +1,79 @@
 --------------------------- MODULE EventReceipt ---------------------------
 EXTENDS Naturals, TLC
-\* Telegram/Slack receipt abstraction for one idempotency key. Retention and
-\* underlying transaction semantics are assumed; external effects are separate.
-VARIABLES status, linked, dispatches, ambiguousEver
-vars == <<status, linked, dispatches, ambiguousEver>>
-Init == /\ status = "absent" /\ linked = FALSE /\ dispatches = 0 /\ ambiguousEver = FALSE
-Receive == /\ status = "absent" /\ status' = "received" /\ UNCHANGED <<linked, dispatches, ambiguousEver>>
+\* One retained event receipt, its independent reply receipt and opted-in
+\* resumption. Actual SQLite transactions and external effects are tested at
+\* their owning boundaries. "done" origin abstracts a usable retained binding.
+VARIABLES kind, status, links, dispatches, ambiguousEver, yielded,
+          replyReceipt, origin, resume, resumeClaims
+vars == <<kind, status, links, dispatches, ambiguousEver, yielded,
+          replyReceipt, origin, resume, resumeClaims>>
+Terminal == {"completed", "failed", "cancelled", "ambiguous"}
+Init == /\ kind \in {"ingress", "task", "question"}
+        /\ status = "absent" /\ links = 0 /\ dispatches = 0
+        /\ ambiguousEver = FALSE /\ yielded = FALSE
+        /\ replyReceipt = "absent" /\ origin = "running"
+        /\ resume = "absent" /\ resumeClaims = 0
+Receive == /\ status = "absent" /\ status' = "received"
+           /\ UNCHANGED <<kind, links, dispatches, ambiguousEver, yielded, replyReceipt, origin, resume, resumeClaims>>
 Duplicate == /\ status # "absent" /\ UNCHANGED vars
-Claim == /\ status = "received" /\ status' = "dispatching" /\ dispatches' = dispatches + 1 /\ UNCHANGED <<linked, ambiguousEver>>
-Link == /\ ~linked /\ status \in {"received", "dispatching", "completed"}
-        /\ linked' = TRUE /\ status' = IF status = "completed" THEN status ELSE "run_created"
-        /\ UNCHANGED <<dispatches, ambiguousEver>>
-Finish(s) == /\ status \in {"dispatching", "run_created"} /\ s \in {"completed", "failed", "cancelled", "ambiguous"}
+Claim == /\ status = "received" /\ status' = "dispatching" /\ dispatches' = dispatches + 1
+         /\ UNCHANGED <<kind, links, ambiguousEver, yielded, replyReceipt, origin, resume, resumeClaims>>
+Link == /\ links = 0
+        /\ ((kind = "ingress" /\ status \in {"received", "dispatching", "completed"})
+            \/ (kind = "task" /\ status = "dispatching"))
+        /\ links' = 1 /\ status' = IF status = "completed" THEN status ELSE "run_created"
+        /\ UNCHANGED <<kind, dispatches, ambiguousEver, yielded, replyReceipt, origin, resume, resumeClaims>>
+Yield == /\ kind = "task" /\ status = "run_created" /\ ~yielded
+         /\ yielded' = TRUE /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, replyReceipt, origin, resume, resumeClaims>>
+Advance == /\ kind = "task" /\ status = "run_created" /\ yielded /\ links < 2
+           /\ links' = links + 1 /\ yielded' = FALSE
+           /\ UNCHANGED <<kind, status, dispatches, ambiguousEver, replyReceipt, origin, resume, resumeClaims>>
+Finish(s) == /\ kind # "question" /\ status \in {"dispatching", "run_created"} /\ s \in Terminal
+             /\ (kind # "task" \/ s # "completed" \/ (links > 0 /\ ~yielded))
              /\ status' = s /\ ambiguousEver' = (ambiguousEver \/ (s = "ambiguous"))
-             /\ UNCHANGED <<linked, dispatches>>
-Next == Receive \/ Duplicate \/ Claim \/ Link \/ (\E s \in {"completed", "failed", "cancelled", "ambiguous"}: Finish(s))
+             /\ UNCHANGED <<kind, links, dispatches, yielded, replyReceipt, origin, resume, resumeClaims>>
+\* A full/refused queue leaves both receipts unchanged. A successful reply
+\* atomically closes its question and creates the separate durable queue row.
+Reply == /\ kind = "question" /\ status = "dispatching" /\ replyReceipt = "absent"
+         /\ status' = "completed" /\ replyReceipt' = "queued"
+         /\ UNCHANGED <<kind, links, dispatches, ambiguousEver, yielded, origin, resume, resumeClaims>>
+AdmitReply == /\ replyReceipt = "queued" /\ replyReceipt' = "admitted"
+              /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, origin, resume, resumeClaims>>
+SettleReply == /\ replyReceipt \in {"queued", "admitted"} /\ replyReceipt' = "terminal"
+               /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, origin, resume, resumeClaims>>
+CancelQuestion == /\ kind = "question" /\ status = "dispatching" /\ status' = "cancelled"
+                  /\ UNCHANGED <<kind, links, dispatches, ambiguousEver, yielded, replyReceipt, origin, resume, resumeClaims>>
+ResumeEligible == (kind = "task" /\ status \in Terminal) \/
+                  (kind = "question" /\ status \in {"dispatching", "completed"})
+RequestResume == /\ ResumeEligible /\ resume = "absent" /\ resume' = "received"
+                 /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, replyReceipt, origin, resumeClaims>>
+SettleOrigin == /\ origin = "running" /\ origin' \in {"done", "invalid"}
+                /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, replyReceipt, resume, resumeClaims>>
+RevokeOrigin == /\ origin = "done" /\ origin' = "invalid"
+                /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, replyReceipt, resume, resumeClaims>>
+AdmitResume == /\ resume = "received" /\ origin = "done" /\ ResumeEligible
+               /\ resume' = "queued" /\ resumeClaims' = resumeClaims + 1
+               /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, replyReceipt, origin>>
+RefuseResume == /\ resume \in {"received", "queued"}
+                /\ (origin = "invalid" \/ ~ResumeEligible) /\ resume' = "refused"
+                /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, replyReceipt, origin, resumeClaims>>
+ExecuteResume == /\ resume = "queued" /\ origin = "done" /\ ResumeEligible /\ resume' = "terminal"
+                 /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, replyReceipt, origin, resumeClaims>>
+Next == Receive \/ Duplicate \/ Claim \/ Link \/ Yield \/ Advance \/ Reply \/ AdmitReply \/ SettleReply \/ CancelQuestion
+        \/ RequestResume \/ SettleOrigin \/ RevokeOrigin \/ AdmitResume \/ RefuseResume \/ ExecuteResume
+        \/ (\E s \in Terminal: Finish(s))
 Spec == Init /\ [][Next]_vars
-TypeOK == /\ status \in {"absent", "received", "dispatching", "run_created", "completed", "failed", "cancelled", "ambiguous"}
-          /\ linked \in BOOLEAN /\ ambiguousEver \in BOOLEAN /\ dispatches \in Nat
+TypeOK == /\ kind \in {"ingress", "task", "question"}
+          /\ status \in {"absent", "received", "dispatching", "run_created"} \cup Terminal
+          /\ links \in 0..2 /\ ambiguousEver \in BOOLEAN /\ yielded \in BOOLEAN
+          /\ dispatches \in Nat /\ replyReceipt \in {"absent", "queued", "admitted", "terminal"}
+          /\ origin \in {"running", "done", "invalid"}
+          /\ resume \in {"absent", "received", "queued", "refused", "terminal"} /\ resumeClaims \in Nat
 OneDispatch == dispatches <= 1
 AmbiguityTerminal == ambiguousEver => status = "ambiguous"
+NoPrematureTaskCompletion == (kind = "task" /\ status = "completed") => (links > 0 /\ ~yielded)
+OneQuestionReply == (kind = "question" /\ status = "completed") <=> (replyReceipt # "absent")
+OneResume == /\ resumeClaims <= 1
+             /\ (kind = "task" /\ resume # "absent" => status \in Terminal)
+             /\ (resume \in {"queued", "terminal"} => resumeClaims = 1)
 =============================================================================

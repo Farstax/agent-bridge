@@ -18,7 +18,8 @@ import { acquireRunExecutionCapacity, openExecutionCapacityCoordinator, Provider
 import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import { prependAugmentContinuation, prependProviderFallbackContinuation } from "../promptWrapping.js";
 import { refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
-import type { BridgeDb, DiscardedPendingMessage } from "../db.js";
+import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type DiscardedPendingMessage } from "../db.js";
+import { admitCollaborationResumptions, authorisedOutwardCollaboration, collaborationTaskExecution, collaborationBindingIdentity } from "../workstreamCollaboration.js";
 import type { ExecutionLaneHandle } from "../db.js";
 import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessage, type SurfaceNeutralTurnInput } from "../engine.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
@@ -26,23 +27,24 @@ import { EventStore } from "../events/store.js";
 import { type as eventType, type BridgeEvent, type RunCompletedEvent } from "../events/types.js";
 import { executionLaneCoordinator } from "../executionLaneCoordinator.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../platform.js";
-import { interactiveChainKinds, parseCliChain } from "../providers/selection.js";
+import { configuredOutwardProviderChain } from "../providers/selection.js";
 import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
-import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
+import type { OutwardAcpSessionRecord, OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
+import { withIdleOutwardWorkstreamLane, selectOutwardWorkstreamProvider, updateOutwardWorkstream, cleanupArchivedWorkstream } from "./workstreamLifecycle.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
 import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { fetchCodexCapacityResetAt } from "../codexUsage.js";
 import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
-import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
+import { getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
-import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
+import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, outwardSelectionRevisionKey, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
@@ -133,6 +135,8 @@ export type OutwardWorkstreamState = "running" | "waiting" | "attention" | "fail
 
 export interface OutwardWorkstreamStatus {
   state: OutwardWorkstreamState;
+  /** Changes when retained display-only history changes, even without a new Run. */
+  historyRevision?: string;
   /** Durably accepted messages that have not started executing (busy-message queue). */
   queued: number;
   /** Durable per-Workstream selection (the chain head when none was chosen). */
@@ -161,8 +165,8 @@ export interface OutwardWorkstreamControl {
   status(session: OutwardAcpSessionRecord): OutwardWorkstreamStatus;
   /** Read shared durable continuation state once when projecting a Workstream list. */
   statusMany?(sessions: readonly OutwardAcpSessionRecord[]): OutwardWorkstreamStatus[];
-  /** Existing lane-fenced mutation path, reused for safe archive cleanup. */
-  withIdleLane?<T>(session: OutwardAcpSessionRecord, operation: () => T): T;
+  updateWorkstream(sessions: Pick<OutwardAcpSessionRepository, "get" | "update">, session: OutwardAcpSessionRecord,
+    change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null;
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus;
   cancelDeferred?(session: OutwardAcpSessionRecord): Promise<OutwardWorkstreamStatus>;
   readonly supportsSchedules?: boolean;
@@ -346,7 +350,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       surfaceIdentity: OUTWARD_ACP_SURFACE,
       initialProvider,
       providerChain,
-      engineForProvider: (attemptProvider) => createEngine(session, attemptProvider),
+      engineForProvider: (attemptProvider) => ({
+        executeSurfaceNeutralTurn: (turn) => createEngine(session, attemptProvider).executeSurfaceNeutralTurn({
+          ...turn,
+          sessionId: turn.freshProviderSession ? null : lookupProviderSession(db, {
+            surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: turn.taskSelection?.sessionChatKey ?? session.conversationId,
+          }, attemptProvider),
+        }),
+      }),
       fetchCodexCapacityResetAt: this.options.fetchCodexCapacityResetAt,
     });
   }
@@ -355,7 +366,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const continuations = listRunContinuations(this.options.db, OUTWARD_ACP_SURFACE)
       .filter((item) => item.chatKey === session.conversationId && (item.outward?.sessionId === session.sessionId || item.outwardSessionId === session.sessionId));
     return this.statusWithContinuations(session, continuations, this.availableProviderSnapshot(),
-      this.options.db.pendingMsgQueuedCount(OUTWARD_ACP_SURFACE, session.conversationId));
+      this.options.db.pendingMsgQueuedCount(OUTWARD_ACP_SURFACE, session.conversationId), queuedHistoryRevisions(this.options.db, [session])[0]);
   }
 
   statusMany(sessions: readonly OutwardAcpSessionRecord[]): OutwardWorkstreamStatus[] {
@@ -371,11 +382,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (group) group.push(item);
       else byWorkstream.set(key, [item]);
     }
-    return sessions.map((session) => this.statusWithContinuations(
+    const historyRevisions = queuedHistoryRevisions(this.options.db, sessions);
+    return sessions.map((session, index) => this.statusWithContinuations(
       session,
       byWorkstream.get(`${session.conversationId}\0${session.sessionId}`) ?? [],
       availableProviders,
-      queuedCounts.get(session.conversationId) ?? 0,
+      queuedCounts.get(session.conversationId) ?? 0, historyRevisions[index],
     ));
   }
 
@@ -388,6 +400,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     continuations: readonly RunContinuation[],
     availableProviders: ReadonlySet<BotKind> | null,
     queued: number,
+    historyRevision: string,
   ): OutwardWorkstreamStatus {
     const { db, providerChain, isProviderAvailable } = this.options;
     const providerIsAvailable = (provider: BotKind): boolean => availableProviders
@@ -415,6 +428,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       ? storedProvider as BotKind : providerChain[0];
     return {
       state,
+      historyRevision,
       queued,
       selectedProvider,
       hasProviderPreference: storedProvider !== null,
@@ -439,34 +453,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     };
   }
 
-  /**
-   * Durable per-Workstream provider switch. Holds the conversation lane for
-   * the write, so it never retargets an in-flight Run: a busy Workstream
-   * fails transparently and the caller may retry after the Run settles.
-   */
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus {
-    const { db, providerChain } = this.options;
-    const target = providerChain.find((candidate) => candidate === provider);
-    if (!target) {
-      throw acp.RequestError.invalidParams({ field: "provider" }, "provider is not configured for this workspace");
-    }
-    // Desk has already authorised a Connected provider. Runtime availability
-    // remains an execution-time concern, never a second selection gate.
-    this.withIdleLane(session, () => {
-      const identity = this.identity(session);
-      const stored = getStoredCliPreference(db, identity);
-      if (stored !== target) {
-        // First-use selection is not a manual handoff from another provider.
-        if (!stored && !db.getLatestRunForConversation(identity)) {
-          setUserCliPreference(db, identity, target as CliKind);
-        } else {
-          applyManualCliSwitchHandoff(db, identity, target as CliKind);
-        }
-        const revision = outwardSelectionRevision(db, session.conversationId);
-        if (revision >= Number.MAX_SAFE_INTEGER) throw new Error("outward selection revision exhausted");
-        db.setSetting(outwardSelectionRevisionKey(session.conversationId), String(revision + 1));
-      }
-    });
+    selectOutwardWorkstreamProvider(this.options.db, this.options.providerChain, session, provider);
     return this.status(session);
   }
 
@@ -600,24 +588,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
   }
 
-  /** Run a Workstream mutation under its lane fence; busy when a Run holds the lane. */
+  /** Commands share the existing Workstream mutation fence. */
   withIdleLane<T>(session: OutwardAcpSessionRecord, operation: () => T): T {
-    const { db } = this.options;
-    if (hasPendingCapacityWait(db, OUTWARD_ACP_SURFACE, session.conversationId)) {
-      throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Workstream has a deferred task", { sessionId: session.sessionId });
-    }
-    const lane = db.acquireLock(OUTWARD_ACP_SURFACE, session.conversationId);
-    if (!lane) {
-      throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP session is busy", { sessionId: session.sessionId });
-    }
-    try {
-      if (db.listRunningRuns(OUTWARD_ACP_SURFACE).some((run) => run.chat_id === session.conversationId)) {
-        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP session is busy", { sessionId: session.sessionId });
-      }
-      return db.runWithLockFence(lane, operation);
-    } finally {
-      db.unlock(lane);
-    }
+    return withIdleOutwardWorkstreamLane(this.options.db, session, operation);
+  }
+
+  updateWorkstream(sessions: Pick<OutwardAcpSessionRepository, "get" | "update">, session: OutwardAcpSessionRecord,
+    change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null {
+    const updated = updateOutwardWorkstream(sessions, this.options.db, session, change);
+    if (change.archived === true) cleanupArchivedWorkstream(sessions, this.options.db, session.sessionId);
+    return updated;
   }
 
   get btw(): ((session: OutwardAcpSessionRecord, provider: BotKind, prompt: string) => Promise<string>) | undefined {
@@ -979,12 +959,21 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let capacityReceiptKey: string | undefined;
     let routineKey: string | undefined;
     let provider: BotKind;
+    let collaborationKey: string | undefined;
+    let taskExecution: ReturnType<typeof collaborationTaskExecution> | undefined;
     try {
       capacityReceiptKey = input.capacityResume ? listRunContinuations(db, OUTWARD_ACP_SURFACE)
         .find((wait) => wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
           wait.chatKey === input.session.conversationId && wait.outward?.sessionId === input.session.sessionId)?.outward?.receiptKey : undefined;
       routineKey = [queued?.key, capacityReceiptKey].find((key) => key?.startsWith(SCHEDULED_OCCURRENCE_PREFIX));
-      provider = input.ordinaryResume?.provider ?? this.selectedProvider(input.session);
+      collaborationKey = [idempotencyKey, capacityReceiptKey].find((key): key is string => Boolean(key?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)));
+      if (input.ordinaryResume) {
+        const wake = listRunContinuations(db, OUTWARD_ACP_SURFACE).find(item => item.id === input.ordinaryResume!.id && item.claimToken === input.ordinaryResume!.claimToken);
+        const receipt = wake && db.getActiveWorkstreamCollaborationForRun(wake.originRunId);
+        if (receipt) collaborationKey = WORKSTREAM_COLLABORATION_PREFIX + receipt.id;
+      }
+      if (collaborationKey) taskExecution = collaborationTaskExecution(db, collaborationKey);
+      provider = input.ordinaryResume?.provider ?? taskExecution?.provider ?? this.selectedProvider(input.session);
     } catch (error) {
       executionCapacity.release();
       if (!queued && db.ownsLock(lane)) db.unlock(lane);
@@ -1020,7 +1009,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     };
     const correlationKeys = [...new Set([idempotencyKey, capacityReceiptKey,
       input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}` : undefined].filter((key): key is string => Boolean(key)))];
-    const stopped = () => active?.augmentCancelled ? "user" : active?.cancelRequested ? active.cancelReason ?? "shutdown"
+    const collaborationAuthorised = (completedRunId?: string) => !collaborationKey ||
+      authorisedOutwardCollaboration(db, collaborationKey, input.session, queued && !input.ordinaryResume ? input.prompt : undefined, completedRunId);
+    const stopped = () => db.getRun(runId)?.status === "running" && !collaborationAuthorised()
+      ? "collaboration authority revoked"
+      : active?.augmentCancelled ? "user" : active?.cancelRequested ? active.cancelReason ?? "shutdown"
       : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user"
         : executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getCancellation(executionLane(input.session.conversationId))?.mode === "augment" ? "user" : null;
     const settle = (
@@ -1065,7 +1058,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         if (input.ordinaryResume) {
           const current = this.options.lookupSession?.(input.session.sessionId);
-          const boundProvider = lookupProviderSession(db, identity, input.ordinaryResume.provider);
+          const bindingIdentity = { ...identity, chatKey: taskExecution?.sessionChatKey ?? identity.chatKey };
+          const boundProvider = lookupProviderSession(db, bindingIdentity, input.ordinaryResume.provider);
           const claimed = ordinaryContinuationAdmission(db, identity, input.ordinaryResume.id, input.ordinaryResume.claimToken, queued?.id);
           if (!claimed || claimed.outwardSessionId !== input.session.sessionId ||
               claimed.provider !== input.ordinaryResume.provider ||
@@ -1083,7 +1077,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             : (input.ordinaryResume.providerSessionId ?? null) === boundProvider &&
               ordinaryWakeBindingAuthorised(db, claimed, origin.session_id, boundProvider);
           const revision = outwardSelectionRevision(db, input.session.conversationId);
-          const switched = claimed?.selectionRevision !== undefined && revision > claimed.selectionRevision;
+          const switched = !collaborationKey && claimed?.selectionRevision !== undefined && revision > claimed.selectionRevision;
           if (switched && !input.ordinaryResume.rolloutRecovery) {
             const selected = getStoredCliPreference(db, identity);
             const objective = claimed && acceptedContinuationObjective(db, claimed);
@@ -1102,15 +1096,23 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           if (!current || current.conversationId !== input.session.conversationId ||
               current.cwd !== input.session.cwd || !isAbsolute(current.cwd) ||
               realpathSync(current.cwd) !== current.cwd ||
-              (claimed?.selectionRevision === undefined
+              (!collaborationKey && claimed?.selectionRevision === undefined
                 ? this.selectedProvider(current) !== provider
-                : claimed.selectionRevision > outwardSelectionRevision(db, current.conversationId)) ||
+                : !collaborationKey && claimed.selectionRevision !== undefined && claimed.selectionRevision > outwardSelectionRevision(db, current.conversationId)) ||
               !bindingMatches) {
             throw new OrdinaryWakeRefused("outward ordinary continuation Workstream or provider authority changed");
           }
         }
         // Run persistence belongs to the existing shared EventStore. Keep
         // ACP receipt/claim correlation in this same fenced transaction.
+        if (collaborationKey && (!this.options.providerChain.includes(provider) || (taskExecution?.resumeProvider && taskExecution.sessionChatKey && !lookupProviderSession(db, { ...identity, chatKey: taskExecution.sessionChatKey }, provider)) || !collaborationAuthorised())) {
+          if (queued) {
+            refuseQueuedMessage(db, lane, { id: queued.id, chatKey: lane.chatKey, scheduledOccurrenceKey: queued.key },
+              { status: "failed", reason: "collaboration_authority_lost" });
+            return null;
+          }
+          throw new Error("collaboration Workstream authority changed");
+        }
         const admittedStore = new EventStore(db, identity);
         if (routineKey) {
           const current = this.options.lookupSession?.(input.session.sessionId);
@@ -1225,7 +1227,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const enqueueUpdate = (update: OutwardUpdate): void => {
         updateChain = updateChain.then(() => db.getLatestRunForConversation({
           surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.session.conversationId,
-        })?.run_id === runId
+        })?.run_id === runId && collaborationAuthorised(runId)
           ? sendUpdate(update) : undefined).catch(() => undefined);
       };
       let previewEmitted = false;
@@ -1274,7 +1276,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       };
 
       activeProvider = provider;
-      const result = await this.routerFor(input.session, provider, Boolean(input.ordinaryResume)).executeSurfaceNeutralTurn({
+      const result = await this.routerFor(input.session, provider, Boolean(input.ordinaryResume || taskExecution?.resumeProvider || taskExecution?.provider)).executeSurfaceNeutralTurn({
         // Retained provider-capacity input may already have caused side effects
         // in ANY previous attempt, including old persisted waits. Re-enter
         // through the existing inspection-first contract, never raw replay.
@@ -1298,11 +1300,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         onProviderExecutionSettled: executionCapacity.release,
         ...(ordinaryWorkstreamId ? { ordinaryWorkstreamId } : {}),
         contextWorkstreamId: input.session.sessionId,
-        ...(input.ordinaryResume?.providerSessionId && continuationObjective === undefined ? { requireBoundProviderSession: true } : {}),
+        ...(taskExecution ? { taskSelection: { ...taskExecution, provider: taskExecution.provider ?? provider } } : {}),
+        ...((input.ordinaryResume?.providerSessionId && continuationObjective === undefined || taskExecution?.resumeProvider && taskExecution.sessionChatKey) ? { requireBoundProviderSession: true } : {}),
         // A disconnected client lost delivery, not the authority of its
         // already admitted Run. Only an explicit request cancellation or
         // the durable Stop/ownership fence suppresses recovery.
-        mayContinueRecovery: () => !active?.cancelRequested && !isAcpRequestCancelled(input.signal)
+        ...(collaborationKey ? { collaborationAuthorised: () => collaborationAuthorised() } : {}),
+        mayContinueRecovery: () => collaborationAuthorised() && !active?.cancelRequested && !isAcpRequestCancelled(input.signal)
           && !db.getSetting(stopFenceKey(input.session.conversationId)) && db.ownsLock(lane),
         onProviderExecutionStarted: resetAttemptPresentation,
         onAnswerDelta: input.answerPreview === true ? (delta) => {
@@ -1354,10 +1358,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       cancelled = cancelled || stopped() !== null;
       if (cancelled) { resetCommentary(); resetPreview(); }
 
-      eventStore.queueCompleted(completed ?? eventType.runCompleted({
+      eventStore.queueCompleted({ ...(completed ?? eventType.runCompleted({
         runId, bot: actualProvider, chatId: input.session.sessionId, chatKey: input.session.conversationId,
         text: result.text, sessionId: result.sessionId, ...(result.telemetry ? { telemetry: result.telemetry } : {}),
-      }));
+      })), ...(result.requestedConfig ? { requestedConfig: result.requestedConfig } : {}), ...(result.effectiveConfig ? { effectiveConfig: result.effectiveConfig } : {}) });
       // Stop admission and settlement serialize in SQLite: Core re-reads Stop
       // evidence inside this transaction, including from another process.
       const settled = settle(result.stopReason === "cancelled" ? { status: "cancelled", reason: "provider" } : { status: "done", store: eventStore }, (status, store) => {
@@ -1368,17 +1372,17 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         }
         // A provider-reported cancellation keeps its native session; only a
         // Stop that won settlement must not leave a late binding behind.
-        if (!stopReason) persistProviderSession(db, this.identity(input.session), actualProvider, result.sessionId, runId);
+        if (!stopReason) persistProviderSession(db, { ...this.identity(input.session), chatKey: taskExecution?.sessionChatKey ?? input.session.conversationId }, actualProvider, result.sessionId, runId);
         if (status === "done" && result.text) {
           db.addConvTurn(input.session.conversationId, "assistant", result.text, actualProvider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
           // An ordinary wake belongs to the existing selection. Its fallback
           // provider may schedule another wake without changing that selection.
-          if (!input.ordinaryResume && actualProvider !== provider) {
+          if (!input.ordinaryResume && !collaborationKey && actualProvider !== provider) {
             setUserCliPreference(db, this.identity(input.session), actualProvider as CliKind);
           }
         }
         if (status === "done" && result.sessionId && result.nativeSessionMode === "fresh") {
-          clearHandoffRequired(db, OUTWARD_ACP_SURFACE, input.session.conversationId, actualProvider);
+          clearHandoffRequired(db, OUTWARD_ACP_SURFACE, taskExecution?.sessionChatKey ?? input.session.conversationId, actualProvider);
         }
         // A pending ordinary wake needs this exact accepted-turn provenance
         // after the originating Run finishes, including through later wakes.
@@ -1593,6 +1597,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       refuseQueuedMessage(db, lane, message, disposition, (refused, result) => this.projectQueueDisposition(refused, result), claimToken, detail);
       return "deferred";
     };
+    if (key.startsWith(WORKSTREAM_COLLABORATION_PREFIX) &&
+        !authorisedOutwardCollaboration(db, key, session, message.prompt)) {
+      return refuse({ status: "failed", reason: "collaboration_authority_lost" });
+    }
     if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
       const current = this.options.lookupSession?.(session.sessionId);
       const evidence = parseScheduledOccurrenceEvidence(db.getSetting(key));
@@ -1607,11 +1615,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (message.ordinaryWake) {
       const { wake, claimToken } = message.ordinaryWake;
       const origin = db.getRun(wake.originRunId);
-      const providerSessionId = lookupProviderSession(db, this.identity(session), wake.provider);
+      const providerSessionId = lookupProviderSession(db, collaborationBindingIdentity(db, this.identity(session), wake.originRunId), wake.provider);
       const recovery = wake.rolloutRecoveryOnly ? rolloutRecoveryProviderAuthority(db, wake) : null;
       const regular = !wake.rolloutRecoveryOnly && origin?.status === "done"
         && ordinaryWakeBindingAuthorised(db, wake, origin.session_id, providerSessionId);
-      const selected = wake.selectionRevision === undefined
+      const selected = db.getActiveWorkstreamCollaborationForRun(wake.originRunId)
+        ? this.options.providerChain.includes(wake.provider as BotKind)
+        : wake.selectionRevision === undefined
         ? this.selectedProvider(session) === wake.provider
         : wake.selectionRevision <= outwardSelectionRevision(db, session.conversationId);
       if (wake.provider === "custom-acp" || wake.outwardSessionId !== session.sessionId || !selected || !(regular || recovery)) {
@@ -1647,7 +1657,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         onUpdate: () => undefined,
         deferCapacity: this.supportsDeferredCapacity,
         busyMessages: true,
-        ordinaryContinuations: Boolean(ordinaryResume) || db.getSetting(ordinaryConsentKey(key)) === "1",
+        ordinaryContinuations: Boolean(ordinaryResume) || key.startsWith(WORKSTREAM_COLLABORATION_PREFIX) ||
+          db.getSetting(ordinaryConsentKey(key)) === "1",
         ...(ordinaryResume ? { ordinaryResume } : {}),
       }, lane, { id: message.id, key, retainedId });
     } catch (error) {
@@ -2067,6 +2078,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     if (this.closing) return;
     this.reconcileStopFences();
     if (!lookupSession) return;
+    admitCollaborationResumptions(db, OUTWARD_ACP_SURFACE);
     const rows = db.raw.prepare("SELECT DISTINCT chat_id AS chatId FROM pending_messages WHERE surface = ?")
       .all(OUTWARD_ACP_SURFACE) as Array<{ chatId: string }>;
     await Promise.all(rows.map(async ({ chatId }) => {
@@ -2175,40 +2187,11 @@ const NO_DELIVERY_PLATFORM: MessagingPlatform = {
  * (a single-provider ACP instance) yields a single-entry chain --
  * the router still works, it just never has anywhere to fall back to.
  */
-/**
- * "custom-acp" has no fixed CLI binary: interactive chat surfaces load its
- * command/model per conversation via slash commands
- * (interactiveAcpConfig.ts). Outward ACP builds one BridgeEngine per
- * provider for the whole process from a static loadBotsConfig() lookup,
- * which has no "custom-acp" entry and no per-session config channel — so it
- * must never be selected here. Fail closed before admission rather than
- * construct a BridgeEngine with an undefined bot config (#1114 gap item 7).
- */
-function configuredProviderChain(env: NodeJS.ProcessEnv): readonly BotKind[] {
-  const allowed = (interactiveChainKinds() as RouteableBotKind[]).filter((kind): kind is BotKind => kind !== "custom-acp");
-  const locked = env.BRIDGE_PROVIDER_LOCK?.trim();
-  if (locked) {
-    if (locked === "custom-acp") {
-      throw new Error("outward ACP does not support a custom-acp provider lock: no per-session ACP configuration exists outside interactive chat chains");
-    }
-    if (!allowed.includes(locked as BotKind)) {
-      throw new Error(`unsupported outward ACP provider lock: ${locked}`);
-    }
-    return [locked as BotKind];
-  }
-  if (env.INTERACTIVE_CLI_CHAIN?.split(",").some((kind) => kind.trim() === "custom-acp")) {
-    throw new Error("outward ACP does not support custom-acp in the configured provider chain");
-  }
-  const fallback = (["codex", "claude", "antigravity", "grok", "cursor"] as BotKind[])
-    .filter((kind) => allowed.includes(kind));
-  const chain = parseCliChain(env.INTERACTIVE_CLI_CHAIN, { allowed, fallback });
-  if (chain.length === 0) throw new Error("no interactive provider is configured for outward ACP");
-  return chain;
-}
+
 
 /** Settings view for outward ACP commands (/models reads provider bot config). */
 export function outwardCommandConfig(dbPath: string, env: NodeJS.ProcessEnv = process.env): BridgeConfig {
-  const head = configuredProviderChain(env)[0];
+  const head = configuredOutwardProviderChain(env)[0];
   return {
     allowedUserIds: new Set<string>(),
     serviceEnvFile: env.BRIDGE_ENV_FILE ?? null,
@@ -2226,7 +2209,7 @@ export function createProductionOutwardAcpPromptExecutor(
   env: NodeJS.ProcessEnv = process.env,
   lookupSession?: (sessionId: string) => OutwardAcpSessionRecord | null,
 ): BridgeOutwardAcpPromptExecutor {
-  const providerChain = configuredProviderChain(env);
+  const providerChain = configuredOutwardProviderChain(env);
   const bots = loadBotsConfig(env);
   const capacity = resolveExecutionCapacityConfig(env);
   const executionCapacityDb = openExecutionCapacityCoordinator(capacity, dbPath, db, {
@@ -2296,14 +2279,8 @@ export function createProductionOutwardAcpPromptExecutor(
     createEngine: (session, attemptProvider) => {
       const engine = buildEngine(session, attemptProvider);
       return {
-        // Each fallback candidate has its own distinct provider-session
-        // binding (acp_session_bindings keyed by provider); resolve it fresh
-        // per attempt rather than trusting whatever sessionId the router
-        // forwards for a different provider's turn input.
         executeSurfaceNeutralTurn: (turnInput) => engine.executeSurfaceNeutralTurn({
           ...turnInput,
-          sessionId: turnInput.freshProviderSession ? null
-            : lookupProviderSession(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId }, attemptProvider),
           onOutputArtifacts: (outDir) => {
             const turnCount = db.getConvHistoryPage(session.conversationId, 1, undefined, OUTWARD_ACP_SURFACE).turnCount;
             return retainDeskArtifacts(outDir, session.conversationId, turnInput.runId, Math.max(0, turnCount - 1));

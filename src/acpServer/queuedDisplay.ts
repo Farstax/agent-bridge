@@ -1,4 +1,8 @@
+import { createHash } from "node:crypto";
+import { EventReceiptRepository } from "../repositories/eventReceiptRepository.js";
 import type { BridgeDb } from "../db.js";
+import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
+import { listCollaborationMessages } from "../workstreamCollaboration.js";
 
 // Display-only submitted prompts. These live in the guest's existing SQLite
 // settings table; they are never claimable queue work or provider context.
@@ -44,20 +48,21 @@ export function clearQueuedDisplay(db: BridgeDb, sessionId: string): void {
     .run(prefix, `${prefix}\uffff`);
 }
 
-/** Scoped readback for Desk history only. Never insert into provider replay. */
+/** Scoped readback for Desk history only, including passive collaboration reports.
+ * Neither queued projections nor reports enter provider replay. */
 export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
   id: string;
-  role: "user";
+  role: "user" | "assistant";
   text: string;
   createdAt: string;
-  state: DisplayRecord["state"];
-  admitted: true;
+  state: DisplayRecord["state"] | "complete";
+  admitted?: true;
 }> {
   const prefix = sessionPrefix(sessionId);
   const rows = db.raw.prepare(
     "SELECT key, value FROM settings WHERE key >= ? AND key < ?",
   ).all(prefix, `${prefix}\uffff`) as Array<{ key: string; value: string }>;
-  return rows.map(({ key, value }) => {
+  const queued = rows.map(({ key, value }) => {
     const record = JSON.parse(value) as DisplayRecord;
     return {
       id: `user-${key.slice(prefix.length)}`,
@@ -67,5 +72,21 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
       state: record.state,
       admitted: true as const,
     };
-  }).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+  });
+  // Shared-role database fixtures and installations have no outward sessions.
+  const session = db.raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'outward_acp_sessions'").get()
+    ? new OutwardAcpSessionRepository(db.raw).get(sessionId) : null;
+  return [...queued, ...(session ? listCollaborationMessages(db, session) : [])]
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+}
+
+/** Status polls need only immutable display row identities and mutable states.
+ * Do not load report bodies, reconstruct evidence or fetch each settled Run. */
+export function queuedHistoryRevisions(db: BridgeDb, sessions: readonly { sessionId: string; conversationId: string; cwd: string }[]): string[] {
+  const receipts = new EventReceiptRepository(db.raw).collaborationMessageRevisions(sessions);
+  const queued = db.raw.prepare("SELECT key, json_extract(value, '$.state') AS state FROM settings WHERE key >= ? AND key < ? ORDER BY key");
+  return sessions.map((session, index) => {
+    const prefix = sessionPrefix(session.sessionId);
+    return createHash("sha256").update(JSON.stringify([queued.all(prefix, `${prefix}\uffff`), receipts[index]])).digest("hex");
+  });
 }

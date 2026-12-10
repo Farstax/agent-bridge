@@ -22,6 +22,7 @@ export function providerRuntimeEnvironmentFiles(
     { path: join(directory, "agent-bridge-shared"), optional: true },
     { path: join(directory, "agent-bridge-release"), optional: false },
     { path: join(directory, "agent-bridge-interactive"), optional: false },
+    { path: join(directory, "agent-bridge-native-actors"), optional: true },
   ];
 }
 
@@ -34,7 +35,7 @@ export interface LoadProviderRuntimeEnvironmentOptions {
  * Load the OSS-owned interactive provider environment without logging values.
  *
  * `baseEnv` is an explicit injection hook for tests/callers. Service files are
- * applied after it in unit order: shared < release < interactive.
+ * applied after it in unit order: shared < release < interactive < native actors.
  */
 export function loadProviderRuntimeEnvironment(
   providerId: ProviderId,

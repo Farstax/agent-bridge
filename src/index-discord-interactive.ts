@@ -50,6 +50,8 @@ import { ScheduledRoutineRunner, buildScheduledInteractiveTurn } from "./schedul
 import { RunContinuationRunner, buildDiscordRunContinuationTurn, cancelPendingRunContinuationsForChat } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
 
+import { nativeActorIds } from "./interactiveEnv.js";
+
 dotenv.config({
   path: process.env.BRIDGE_ENV_FILE || ".env.discord-interactive",
   override: false,
@@ -64,10 +66,7 @@ if (!token) throw new Error("DISCORD_BOT_TOKEN is required");
 const applicationId = process.env.DISCORD_APPLICATION_ID;
 if (!applicationId) throw new Error("DISCORD_APPLICATION_ID is required");
 
-const allowedUserIds = new Set(
-  (process.env.DISCORD_ALLOWED_USER_IDS || "")
-    .split(",").map((s) => s.trim()).filter(Boolean),
-);
+const allowedUserIds = new Set(nativeActorIds("discord:interactive"));
 const engineAllowedUserIds = new Set<string>(allowedUserIds);
 
 const dbPath = process.env.DB_PATH || `${getBridgeProjectDir()}/.data/bridge.sqlite`;
@@ -236,6 +235,7 @@ if (scheduledActorId) {
     undefined,
     {
       recoverPendingQueue: (chatKey) => engines.codex.recoverPendingQueue(chatKey),
+      recoverPendingQueues: () => engines.codex.recoverPendingQueues(),
       onCapacityExpired: async (continuation) => {
         await client.sendMessage({ chat_id: continuation.chatKey, text: "I could not retry your task before the provider recovery window expired. Please send it again when you are ready." });
       },

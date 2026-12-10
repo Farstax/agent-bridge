@@ -1,6 +1,18 @@
 import Database from "better-sqlite3";
 import type { EventReceipt } from "../db.js";
 
+export interface CollaborationMessageFilter {
+  receiptId?: number;
+  unclaimedDeliveryPrefix?: string;
+}
+
+// A question is visible to its destination; a report to its source.
+const recipient = "CASE WHEN event_kind = 'question' THEN '$.destination' ELSE '$.source' END";
+const visibleMessage = `source = 'workstream-collaboration' AND (
+  (event_kind IN ('task','reply') AND status IN ('completed','failed','cancelled','ambiguous'))
+  OR (event_kind = 'question' AND status IN ('dispatching','completed','cancelled')))`;
+const recipientField = (field: string) => `json_extract(payload_json, (${recipient}) || '.${field}')`;
+
 export class EventReceiptRepository {
   constructor(private readonly db: Database.Database) {}
 
@@ -61,8 +73,27 @@ export class EventReceiptRepository {
     ).run(input.status, input.result_reference ?? null, input.error_class ?? null, id);
   }
 
+  /** Retire questions and their unstarted replies when the asking context is lost. */
+  cancelCollaborationQuestions(scope: "originRunId" | "taskId", id: string | number): void {
+    this.db.prepare(`UPDATE event_receipts AS reply SET status = 'cancelled', error_class = 'asking context unavailable'
+      WHERE reply.source = 'workstream-collaboration' AND reply.event_kind = 'reply' AND reply.status = 'dispatching'
+        AND EXISTS (SELECT 1 FROM event_receipts AS question
+          WHERE question.id = json_extract(reply.payload_json, '$.questionId')
+            AND question.source = reply.source AND question.authority_scope = reply.authority_scope
+            AND question.event_kind = 'question' AND question.status = 'completed'
+            AND question.result_reference = CAST(reply.id AS TEXT)
+            AND json_extract(question.payload_json, ?) = ?)`).run("$." + scope, id);
+    this.db.prepare(`UPDATE event_receipts SET status = 'cancelled', result_reference = NULL, error_class = 'asking task unavailable'
+      WHERE source = 'workstream-collaboration' AND event_kind = 'question' AND status = 'dispatching'
+        AND json_extract(payload_json, ?) = ?`).run("$." + scope, id);
+  }
+
   /** Retention for settled receipts; returns the number removed. */
   pruneSettled(source: string, olderThanIso: string): number {
+    // Collaboration receipts are durable task/operation identity and history,
+    // not transient ingress delivery deduplication records. Ordinary receipt
+    // expiry must not remove their reply, resumption or management authority.
+    if (source === "workstream-collaboration") return 0;
     return this.db.prepare(
       `DELETE FROM event_receipts
        WHERE source = ? AND status IN ('completed','failed','cancelled','ambiguous') AND received_at < ?`
@@ -80,6 +111,47 @@ export class EventReceiptRepository {
     return Number((this.db.prepare(
       `SELECT COUNT(*) AS n FROM event_receipts WHERE source = ? AND status = ?`
     ).get(source, status) as { n: number }).n);
+  }
+
+  listCollaborationMessages(workspace: string, sessionId: string, chatKey: string, surface = "acp:outward", filter?: CollaborationMessageFilter): EventReceipt[] {
+    return this.db.prepare(`SELECT * FROM event_receipts
+      WHERE ${visibleMessage} AND authority_scope = ?
+        AND ${recipientField("sessionId")} = ? AND ${recipientField("chatKey")} = ? AND ${recipientField("surfaceIdentity")} = ?
+      ${filter?.receiptId !== undefined ? "AND id = ?" : ""}
+      ${filter?.unclaimedDeliveryPrefix ? `AND NOT EXISTS (SELECT 1 FROM event_receipts sent
+        WHERE sent.idempotency_key = ? || json_array('delivery', ?, 'collaboration-' || CASE event_receipts.event_kind
+          WHEN 'question' THEN 'question:' ELSE 'report:' END || event_receipts.id))` : ""}
+      ORDER BY id`).all(workspace, sessionId, chatKey, surface,
+        ...(filter?.receiptId !== undefined ? [filter.receiptId] : []),
+        ...(filter?.unclaimedDeliveryPrefix ? [filter.unclaimedDeliveryPrefix, sessionId] : [])) as EventReceipt[];
+  }
+
+  collaborationMessageRevisions(sessions: readonly { sessionId: string; conversationId: string; cwd: string }[]): unknown[][] {
+    // One scan for the requested list, projecting only revision evidence and
+    // recipient identity; do not return receipt payloads or Run evidence.
+    const scopeKey = (cwd: string, sessionId: string, chatKey: string) => JSON.stringify([cwd, sessionId, chatKey]);
+    const revisions = new Map(sessions.map(session => [scopeKey(session.cwd, session.sessionId, session.conversationId), [] as unknown[]]));
+    const workspaces = JSON.stringify([...new Set(sessions.map(session => session.cwd))]);
+    const rows = this.db.prepare(`SELECT authority_scope AS cwd, ${recipientField("sessionId")} AS sessionId,
+      ${recipientField("chatKey")} AS chatKey, id, status, result_reference FROM event_receipts
+      WHERE ${visibleMessage} AND authority_scope IN (SELECT value FROM json_each(?))
+        AND ${recipientField("surfaceIdentity")} = 'acp:outward'
+        AND ${recipientField("sessionId")} IN (SELECT value FROM json_each(?)) ORDER BY id`).all(workspaces, JSON.stringify(sessions.map(session => session.sessionId))) as Array<{
+          cwd: string; sessionId: string; chatKey: string; id: number; status: string; result_reference: string | null;
+        }>;
+    for (const { cwd, sessionId, chatKey, ...revision } of rows) revisions.get(scopeKey(cwd, sessionId, chatKey))?.push(revision);
+    return sessions.map(session => revisions.get(scopeKey(session.cwd, session.sessionId, session.conversationId))!);
+  }
+
+  getActiveCollaborationForRun(runId: string): EventReceipt | null {
+    return (this.db.prepare("SELECT * FROM event_receipts WHERE source = 'workstream-collaboration' AND status = 'run_created' AND run_id = ?")
+      .get(runId) as EventReceipt | undefined) ?? null;
+  }
+
+  /** Only an accepted successor may move the existing logical task receipt. */
+  advanceCollaborationRun(id: number, previousRunId: string, runId: string): boolean {
+    return this.db.prepare("UPDATE event_receipts SET run_id = ? WHERE id = ? AND source = 'workstream-collaboration' AND status = 'run_created' AND run_id = ?")
+      .run(runId, id, previousRunId).changes === 1;
   }
 
   getById(id: number): EventReceipt | null {

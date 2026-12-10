@@ -1,3 +1,4 @@
+import { retireCollaborationContext } from "./workstreamCollaboration.js";
 /**
  * PURPOSE: Telegram bot commands routing and utility generation.
  * INPUTS: Chat messages and bot kind, configuration, and database instances.
@@ -225,6 +226,7 @@ export function handleCommand(
   if (text === "/reset") {
     cancelPendingRunContinuationsForChat(db, surfaceIdentity, chatId, "session reset by user");
     persistProviderSession(db, { surfaceIdentity, chatKey: chatId }, kind, null);
+    retireCollaborationContext(db, { surfaceIdentity, chatKey: chatId });
     resetScratch(db.raw, { surfaceIdentity, chatKey: chatId });
     return { kind: "message", text: `${kind} session reset. Pending work and working notes cleared. Conversation history retained.` };
   }

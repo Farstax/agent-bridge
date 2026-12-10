@@ -18,7 +18,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseEnv } from "node:util";
+import { nativeActorIds } from "../src/interactiveEnv.js";
+import { bindNativeCollaborationRun, nativeCollaborationRunSession } from "../src/workstreamCollaboration.js";
+import { BridgeEngine } from "../src/engine.js";
+import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../src/platform.js";
 import { openDb } from "../src/db.js";
 import { CURRENT_SCHEMA_VERSION } from "../src/db/schema.js";
 import {
@@ -144,6 +149,164 @@ function runAuthorizedRollout(fixture: Fixture, authorizationFile: string, overr
 }
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
+
+  it.each([false, true, "configuration"] as const)("converges existing standalone native authority across release activation (rollback=%s)", async (rollback) => {
+    const fixture = createFixture();
+    const nativeUnits = units.filter(unit => unit !== "agent-bridge-health.service");
+    const actorFile = join(fixture.envDir, "agent-bridge-native-actors");
+    const shared = join(fixture.envDir, "agent-bridge-shared");
+    const release = join(fixture.envDir, "agent-bridge-release");
+    const adapter = join(fixture.envDir, "agent-bridge-interactive");
+    const worker = join(fixture.envDir, "agent-bridge-outward-capacity");
+    const discord = join(fixture.envDir, "agent-bridge-discord-interactive");
+    const slack = join(fixture.envDir, "agent-bridge-slack-interactive");
+    const privateFiles = [shared, release, adapter, worker, discord, slack];
+    const fragments = join(fixture.root, "systemd");
+    mkdirSync(fragments, { recursive: true });
+    const legacyRoot = process.env.AGENT_BRIDGE_TEST_LEGACY_INSTALLER;
+    for (const unit of nativeUnits) {
+      const template = readFileSync(join("systemd", unit), "utf8");
+      writeFileSync(join(fixture.project, "systemd", unit), template);
+      const legacy = legacyRoot ? readFileSync(join(legacyRoot, "systemd", unit), "utf8")
+        : template.replace("EnvironmentFile=-/etc/default/agent-bridge-native-actors\n", "");
+      writeFileSync(join(fragments, unit), legacy.replaceAll("BRIDGE_USER", "rollout-test"), { mode: 0o644 });
+    }
+    const { currentPointer, releaseDir } = prepareImmutableRelease(fixture, fixture.previousCommit);
+    for (const unit of nativeUnits) {
+      const path = join(dirname(releaseDir), fixture.previousCommit, "systemd", unit);
+      chmodSync(path, 0o644);
+      writeFileSync(path, readFileSync(join(fragments, unit), "utf8").replace("User=rollout-test\n", "User=BRIDGE_USER\n"));
+      chmodSync(path, 0o444);
+    }
+    if (legacyRoot) {
+      // Exercise the real pre-feature configure_host output, not a new installer over active state.
+      execFileSync("python3", ["-c", [
+        "import importlib.util, os, pathlib, pwd, sys",
+        "root, repo, node = map(pathlib.Path, sys.argv[1:])",
+        "spec = importlib.util.spec_from_file_location('legacy', repo / 'scripts/agent-bridge-install.py')",
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+        "m.os.chown = lambda *args: None",
+        "m.DEFAULTS_DIR = root / 'etc/default'; m.SYSTEMD_DIR = root / 'systemd'",
+        "m.ROLLOUT_CONFIG = root / 'legacy-config/rollout.conf'",
+        "m.HELPERS = tuple((src, root / 'legacy-helpers' / dest.name, key) for src,dest,key in m.HELPERS)",
+        "env = {'TELEGRAM_BOT_TOKEN_INTERACTIVE': 'private-token', 'TELEGRAM_ALLOWED_USER_IDS': '10000', 'DISCORD_BOT_TOKEN': 'private-discord', 'DISCORD_APPLICATION_ID': '123', 'DISCORD_ALLOWED_USER_IDS': '20000', 'SLACK_BOT_TOKEN_FILE': '/private/bot', 'SLACK_APP_TOKEN_FILE': '/private/app', 'SLACK_ALLOWED_USER_IDS': 'U30000'}",
+        "m.configure_host(repo, pwd.getpwuid(os.getuid()), node, m.selected_services(env), env, root / 'releases', root / 'legacy-state', root / 'backups', root / 'logs', 'test')",
+      ].join("\n"), fixture.root, legacyRoot, process.execPath]);
+      for (const unit of nativeUnits) {
+        const path = join(fragments, unit);
+        writeFileSync(path, readFileSync(path, "utf8").replace("User=" + execFileSync("id", ["-un"], { encoding: "utf8" }).trim() + "\n", "User=rollout-test\n"));
+      }
+    } else {
+      // Minimal pre-feature generated configuration; actual historical generation
+      // is additionally exercised by the bounded hosted upgrade regression.
+      writeFileSync(shared, "TELEGRAM_ALLOWED_USER_IDS=10000\n", { mode: 0o600 });
+      writeFileSync(adapter, "TELEGRAM_BOT_TOKEN_INTERACTIVE=private-token\n", { mode: 0o600 });
+      writeFileSync(worker, "", { mode: 0o600 });
+      writeFileSync(discord, "DISCORD_BOT_TOKEN=private-discord\nDISCORD_ALLOWED_USER_IDS=20000\n", { mode: 0o600 });
+      writeFileSync(slack, "SLACK_BOT_TOKEN_FILE=/private/bot\nSLACK_APP_TOKEN_FILE=/private/app\nSLACK_ALLOWED_USER_IDS=U30000\n", { mode: 0o600 });
+    }
+    const dbPath = join(fixture.root, "databases", "interactive", "bridge.sqlite");
+    mkdirSync(dirname(dbPath), { recursive: true });
+    renameSync(fixture.dbPaths[3], dbPath);
+    // Keep the existing rollout fixture's admitted database and private-helper pins.
+    for (const path of [shared, adapter, worker, discord, slack]) {
+      writeFileSync(path, readFileSync(path, "utf8").replace(/^DB_PATH=.*\n/gm, "") + "DB_PATH=" + dbPath + "\n");
+    }
+    writeFileSync(release, "BRIDGE_CURRENT_RELEASE_DIR=" + currentPointer + "\nTELEGRAM_ALLOWED_USER_IDS=11000\n", { mode: 0o600 });
+    writeFileSync(adapter, readFileSync(adapter, "utf8") + "TELEGRAM_ALLOWED_USER_IDS=12345, 12346\n");
+    writeFileSync(discord, readFileSync(discord, "utf8") + "DISCORD_ALLOWED_USER_IDS=23456\n");
+    writeFileSync(slack, readFileSync(slack, "utf8") + "SLACK_ALLOWED_USER_IDS=U34567\n");
+    rewriteConfig(fixture, lines => [
+      ...lines.filter(line => !line.startsWith("unit=") && !line.startsWith("database=")),
+      ...nativeUnits.map(unit => "unit=" + unit), "database=" + dbPath,
+    ]);
+    writeFileSync(fixture.stateFile, nativeUnits.join("\n") + "\n");
+    expect(existsSync(actorFile)).toBe(false);
+    const originalConfig = new Map([...privateFiles, ...nativeUnits.map(unit => join(fragments, unit))].map(path => [path, readFileSync(path, "utf8")]));
+    const result = runRollout(fixture, rollback === "configuration" ? "native-actors-reload" : rollback ? "cleanup-timer" : undefined, undefined, {
+      AGENT_BRIDGE_DEPLOYER_MODE: "1",
+      AGENT_BRIDGE_DEPLOY_ARTIFACT_SHA256: "b".repeat(64),
+      AGENT_BRIDGE_DEPLOY_ENVIRONMENT: "production-content-crawler",
+      AGENT_BRIDGE_DEPLOY_APPROVAL_REFERENCE: "test-standalone-upgrade",
+    });
+    const output = result.stdout + "\n" + result.stderr;
+    if (rollback) {
+      expect(result.status, output).not.toBe(0);
+      expect(output).toContain("FAILED_RESTORED");
+    } else expect(result.status, output).toBe(0);
+    expect(readlinkSync(currentPointer)).toBe(rollback ? fixture.previousCommit : fixture.expectedCommit);
+    if (rollback === "configuration") {
+      expect(existsSync(join(fixture.root, "native-actors-reload-failed"))).toBe(true);
+      expect(existsSync(actorFile)).toBe(false);
+      for (const [path, original] of originalConfig) expect(readFileSync(path, "utf8")).toBe(original);
+      return;
+    }
+    expect(existsSync(actorFile), "standalone rollout did not establish the canonical native actor source").toBe(true);
+    expect(statSync(actorFile).mode & 0o777).toBe(0o644);
+    expect(readFileSync(actorFile, "utf8")).not.toContain("private");
+    for (const unit of nativeUnits) {
+      expect(readFileSync(join(fragments, unit), "utf8")).toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
+    }
+    for (const path of privateFiles) {
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+      expect(readFileSync(path, "utf8")).not.toMatch(/^(?:TELEGRAM|DISCORD|SLACK)_ALLOWED_USER_IDS?=/m);
+    }
+    expect(readFileSync(adapter, "utf8")).toContain("TELEGRAM_BOT_TOKEN_INTERACTIVE=private-token");
+    expect(readFileSync(discord, "utf8")).toContain("DISCORD_BOT_TOKEN=private-discord");
+    expect(readFileSync(slack, "utf8")).toContain("SLACK_BOT_TOKEN_FILE=/private/bot");
+    const env = Object.assign({}, ...[shared, release, adapter, actorFile].map(path => parseEnv(readFileSync(path, "utf8"))));
+    // The previous runtime reads these effective startup values on rollback.
+    expect(env.TELEGRAM_ALLOWED_USER_IDS).toBe("12345, 12346");
+    expect(env.DISCORD_ALLOWED_USER_IDS).toBe("23456");
+    expect(env.SLACK_ALLOWED_USER_IDS).toBe("U34567");
+    expect(nativeActorIds("discord:interactive", env, true)).toEqual(["23456"]);
+    expect(nativeActorIds("slack:T123:A123", env, true)).toEqual(["U34567"]);
+    expect(nativeActorIds("telegram:interactive", env)).toEqual(["12345", "12346"]);
+    expect(env.BRIDGE_TELEGRAM_ACTOR_FILES).toBe(actorFile);
+    expect(nativeActorIds("telegram:interactive", env, true)).toEqual(["12345", "12346"]);
+    const grantFile = join(fixture.root, "grants.json");
+    writeFileSync(grantFile, JSON.stringify([{ workspace: fixture.root, surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345" }]));
+    const db = openDb(dbPath, { serviceId: "telegram:interactive", runId: "native-actor-upgrade" });
+    const owner = `${process.getuid!()}:${process.getgid!()}`;
+    try {
+      expect(process.getuid!()).not.toBe(0);
+      execFileSync("sudo", ["-n", "chown", "root:root", ...privateFiles, actorFile]);
+      expect(statSync(actorFile).uid).toBe(0);
+      for (const path of privateFiles) expect(() => readFileSync(path)).toThrow(/EACCES/);
+      expect(nativeActorIds("telegram:interactive", env, true)).toEqual(["12345", "12346"]);
+      for (const key of ["BRIDGE_CURRENT_RELEASE_DIR", "BRIDGE_TELEGRAM_ACTOR_FILES", "TELEGRAM_ALLOWED_USER_IDS"]) vi.stubEnv(key, env[key]);
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      const platform: MessagingPlatform = {
+        capabilities: SAFE_SURFACE_CAPABILITIES,
+        async sendMessage() { return {}; }, async editMessageText() { return {}; }, async sendChatAction() { return {}; },
+        async answerCallbackQuery() { return {}; }, async setMyCommands() { return {}; }, async sendDocument() {}, async sendPhoto() {},
+      };
+      const engine = new BridgeEngine({
+        kind: "codex", surfaceIdentity: "telegram:interactive", botConfig: { command: "", modelPreference: [] },
+        allowedUserIds: new Set(nativeActorIds("telegram:interactive", env)), workingDir: fixture.root,
+        executionMode: "safe", pollIntervalMs: 1000, hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
+      }, db, platform);
+      await expect(engine.handleInteractiveTurn({ surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345",
+        messageId: "authenticated", text: "/help", delivery: { chatId: "12345", chatType: "private" }, attachments: [] })).resolves.toBe("committed");
+      bindNativeCollaborationRun(db, "telegram:interactive", "12345", "existing-actor-run", "12345", "12345", "private");
+      const session = () => nativeCollaborationRunSession(db, "telegram:interactive", "12345", "existing-actor-run");
+      expect(session()).toBe('native:["telegram:interactive","12345"]');
+      execFileSync("sudo", ["-n", "tee", actorFile], { input: "TELEGRAM_ALLOWED_USER_IDS=12346\n" });
+      expect(session()).toBeUndefined();
+      execFileSync("sudo", ["-n", "tee", actorFile], { input: "TELEGRAM_ALLOWED_USER_IDS=12345\n" });
+      execFileSync("sudo", ["-n", "chmod", "000", actorFile]);
+      expect(session()).toBeUndefined();
+      execFileSync("sudo", ["-n", "rm", actorFile]);
+      expect(session()).toBeUndefined();
+    } finally {
+      execFileSync("sudo", ["-n", "chown", owner, ...privateFiles, ...(existsSync(actorFile) ? [actorFile] : [])]);
+      vi.unstubAllEnvs();
+      db.close();
+      execFileSync("find", [dirname(releaseDir), "-type", "d", "-exec", "chmod", "u+w", "{}", "+"]);
+    }
+  }, 45_000);
+
+
   describe("protected all-role idle fence (#1207)", () => {
     it.each(["deferred_busy", "unknown"] as const)("never stops services when all-role admission is %s", (state) => {
       const fixture = createFixture();
