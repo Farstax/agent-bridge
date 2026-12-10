@@ -21,7 +21,9 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseEnv } from "node:util";
 import { nativeActorIds } from "../src/interactiveEnv.js";
-import { observeNativeCollaboration, bindNativeCollaborationRun, nativeCollaborationRunSession } from "../src/workstreamCollaboration.js";
+import { bindNativeCollaborationRun, nativeCollaborationRunSession } from "../src/workstreamCollaboration.js";
+import { BridgeEngine } from "../src/engine.js";
+import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../src/platform.js";
 import { openDb } from "../src/db.js";
 import { CURRENT_SCHEMA_VERSION } from "../src/db/schema.js";
 import {
@@ -148,14 +150,17 @@ function runAuthorizedRollout(fixture: Fixture, authorizationFile: string, overr
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
 
-  it.each([false, true])("converges existing standalone native authority across release activation (rollback=%s)", (rollback) => {
+  it.each([false, true])("converges existing standalone native authority across release activation (rollback=%s)", async (rollback) => {
     const fixture = createFixture();
-    const nativeUnits = ["agent-bridge-interactive.service", "agent-bridge-outward-capacity.service"];
+    const nativeUnits = units.filter(unit => unit !== "agent-bridge-health.service");
     const actorFile = join(fixture.envDir, "agent-bridge-native-actors");
     const shared = join(fixture.envDir, "agent-bridge-shared");
     const release = join(fixture.envDir, "agent-bridge-release");
     const adapter = join(fixture.envDir, "agent-bridge-interactive");
     const worker = join(fixture.envDir, "agent-bridge-outward-capacity");
+    const discord = join(fixture.envDir, "agent-bridge-discord-interactive");
+    const slack = join(fixture.envDir, "agent-bridge-slack-interactive");
+    const privateFiles = [shared, release, adapter, worker, discord, slack];
     const fragments = join(fixture.root, "systemd");
     mkdirSync(fragments, { recursive: true });
     const legacyRoot = process.env.AGENT_BRIDGE_TEST_LEGACY_INSTALLER;
@@ -184,7 +189,7 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
         "m.DEFAULTS_DIR = root / 'etc/default'; m.SYSTEMD_DIR = root / 'systemd'",
         "m.ROLLOUT_CONFIG = root / 'legacy-config/rollout.conf'",
         "m.HELPERS = tuple((src, root / 'legacy-helpers' / dest.name, key) for src,dest,key in m.HELPERS)",
-        "env = {'TELEGRAM_BOT_TOKEN_INTERACTIVE': 'private-token', 'TELEGRAM_ALLOWED_USER_IDS': '10000'}",
+        "env = {'TELEGRAM_BOT_TOKEN_INTERACTIVE': 'private-token', 'TELEGRAM_ALLOWED_USER_IDS': '10000', 'DISCORD_BOT_TOKEN': 'private-discord', 'DISCORD_APPLICATION_ID': '123', 'DISCORD_ALLOWED_USER_IDS': '20000', 'SLACK_BOT_TOKEN_FILE': '/private/bot', 'SLACK_APP_TOKEN_FILE': '/private/app', 'SLACK_ALLOWED_USER_IDS': 'U30000'}",
         "m.configure_host(repo, pwd.getpwuid(os.getuid()), node, m.selected_services(env), env, root / 'releases', root / 'legacy-state', root / 'backups', root / 'logs', 'test')",
       ].join("\n"), fixture.root, legacyRoot, process.execPath]);
       for (const unit of nativeUnits) {
@@ -197,14 +202,20 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       writeFileSync(shared, "TELEGRAM_ALLOWED_USER_IDS=10000\n", { mode: 0o600 });
       writeFileSync(adapter, "TELEGRAM_BOT_TOKEN_INTERACTIVE=private-token\n", { mode: 0o600 });
       writeFileSync(worker, "", { mode: 0o600 });
+      writeFileSync(discord, "DISCORD_BOT_TOKEN=private-discord\nDISCORD_ALLOWED_USER_IDS=20000\n", { mode: 0o600 });
+      writeFileSync(slack, "SLACK_BOT_TOKEN_FILE=/private/bot\nSLACK_APP_TOKEN_FILE=/private/app\nSLACK_ALLOWED_USER_IDS=U30000\n", { mode: 0o600 });
     }
-    const dbPath = fixture.dbPaths[3];
+    const dbPath = join(fixture.root, "databases", "interactive", "bridge.sqlite");
+    mkdirSync(dirname(dbPath), { recursive: true });
+    renameSync(fixture.dbPaths[3], dbPath);
     // Keep the existing rollout fixture's admitted database and private-helper pins.
-    for (const path of [shared, adapter, worker]) {
+    for (const path of [shared, adapter, worker, discord, slack]) {
       writeFileSync(path, readFileSync(path, "utf8").replace(/^DB_PATH=.*\n/gm, "") + "DB_PATH=" + dbPath + "\n");
     }
     writeFileSync(release, "BRIDGE_CURRENT_RELEASE_DIR=" + currentPointer + "\nTELEGRAM_ALLOWED_USER_IDS=11000\n", { mode: 0o600 });
     writeFileSync(adapter, readFileSync(adapter, "utf8") + "TELEGRAM_ALLOWED_USER_IDS=12345, 12346\n");
+    writeFileSync(discord, readFileSync(discord, "utf8") + "DISCORD_ALLOWED_USER_IDS=23456\n");
+    writeFileSync(slack, readFileSync(slack, "utf8") + "SLACK_ALLOWED_USER_IDS=U34567\n");
     rewriteConfig(fixture, lines => [
       ...lines.filter(line => !line.startsWith("unit=") && !line.startsWith("database=")),
       ...nativeUnits.map(unit => "unit=" + unit), "database=" + dbPath,
@@ -225,39 +236,63 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     expect(readlinkSync(currentPointer)).toBe(rollback ? fixture.previousCommit : fixture.expectedCommit);
     expect(existsSync(actorFile), "standalone rollout did not establish the canonical native actor source").toBe(true);
     expect(statSync(actorFile).mode & 0o777).toBe(0o644);
-    expect(readFileSync(actorFile, "utf8")).not.toContain("private-token");
+    expect(readFileSync(actorFile, "utf8")).not.toContain("private");
     for (const unit of nativeUnits) {
       expect(readFileSync(join(fragments, unit), "utf8")).toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
     }
-    for (const path of [shared, release, adapter, worker]) {
+    for (const path of privateFiles) {
       expect(statSync(path).mode & 0o777).toBe(0o600);
-      expect(readFileSync(path, "utf8")).not.toMatch(/^TELEGRAM_ALLOWED_USER_IDS?=/m);
+      expect(readFileSync(path, "utf8")).not.toMatch(/^(?:TELEGRAM|DISCORD|SLACK)_ALLOWED_USER_IDS?=/m);
     }
     expect(readFileSync(adapter, "utf8")).toContain("TELEGRAM_BOT_TOKEN_INTERACTIVE=private-token");
+    expect(readFileSync(discord, "utf8")).toContain("DISCORD_BOT_TOKEN=private-discord");
+    expect(readFileSync(slack, "utf8")).toContain("SLACK_BOT_TOKEN_FILE=/private/bot");
     const env = Object.assign({}, ...[shared, release, adapter, actorFile].map(path => parseEnv(readFileSync(path, "utf8"))));
+    // The previous runtime reads these effective startup values on rollback.
+    expect(env.TELEGRAM_ALLOWED_USER_IDS).toBe("12345, 12346");
+    expect(env.DISCORD_ALLOWED_USER_IDS).toBe("23456");
+    expect(env.SLACK_ALLOWED_USER_IDS).toBe("U34567");
+    expect(nativeActorIds("discord:interactive", env, true)).toEqual(["23456"]);
+    expect(nativeActorIds("slack:T123:A123", env, true)).toEqual(["U34567"]);
     expect(nativeActorIds("telegram:interactive", env)).toEqual(["12345", "12346"]);
     expect(env.BRIDGE_TELEGRAM_ACTOR_FILES).toBe(actorFile);
     expect(nativeActorIds("telegram:interactive", env, true)).toEqual(["12345", "12346"]);
     const grantFile = join(fixture.root, "grants.json");
     writeFileSync(grantFile, JSON.stringify([{ workspace: fixture.root, surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345" }]));
     const db = openDb(dbPath, { serviceId: "telegram:interactive", runId: "native-actor-upgrade" });
+    const owner = `${process.getuid!()}:${process.getgid!()}`;
     try {
+      expect(process.getuid!()).not.toBe(0);
+      execFileSync("sudo", ["-n", "chown", "root:root", ...privateFiles, actorFile]);
+      expect(statSync(actorFile).uid).toBe(0);
+      for (const path of privateFiles) expect(() => readFileSync(path)).toThrow(/EACCES/);
+      expect(nativeActorIds("telegram:interactive", env, true)).toEqual(["12345", "12346"]);
       for (const key of ["BRIDGE_CURRENT_RELEASE_DIR", "BRIDGE_TELEGRAM_ACTOR_FILES", "TELEGRAM_ALLOWED_USER_IDS"]) vi.stubEnv(key, env[key]);
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
-      observeNativeCollaboration(db, { surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345",
-        messageId: "authenticated", text: "/help", delivery: { chatId: "12345", chatType: "private" }, attachments: [] }, fixture.root);
+      const platform: MessagingPlatform = {
+        capabilities: SAFE_SURFACE_CAPABILITIES,
+        async sendMessage() { return {}; }, async editMessageText() { return {}; }, async sendChatAction() { return {}; },
+        async answerCallbackQuery() { return {}; }, async setMyCommands() { return {}; }, async sendDocument() {}, async sendPhoto() {},
+      };
+      const engine = new BridgeEngine({
+        kind: "codex", surfaceIdentity: "telegram:interactive", botConfig: { command: "", modelPreference: [] },
+        allowedUserIds: new Set(nativeActorIds("telegram:interactive", env)), workingDir: fixture.root,
+        executionMode: "safe", pollIntervalMs: 1000, hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
+      }, db, platform);
+      await expect(engine.handleInteractiveTurn({ surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345",
+        messageId: "authenticated", text: "/help", delivery: { chatId: "12345", chatType: "private" }, attachments: [] })).resolves.toBe("committed");
       bindNativeCollaborationRun(db, "telegram:interactive", "12345", "existing-actor-run", "12345", "12345", "private");
       const session = () => nativeCollaborationRunSession(db, "telegram:interactive", "12345", "existing-actor-run");
       expect(session()).toBe('native:["telegram:interactive","12345"]');
-      writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=12346\n");
+      execFileSync("sudo", ["-n", "tee", actorFile], { input: "TELEGRAM_ALLOWED_USER_IDS=12346\n" });
       expect(session()).toBeUndefined();
-      writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=12345\n");
-      chmodSync(actorFile, 0o000);
+      execFileSync("sudo", ["-n", "tee", actorFile], { input: "TELEGRAM_ALLOWED_USER_IDS=12345\n" });
+      execFileSync("sudo", ["-n", "chmod", "000", actorFile]);
       expect(session()).toBeUndefined();
-      chmodSync(actorFile, 0o644);
-      rmSync(actorFile);
+      execFileSync("sudo", ["-n", "rm", actorFile]);
       expect(session()).toBeUndefined();
     } finally {
+      execFileSync("sudo", ["-n", "chown", owner, ...privateFiles, ...(existsSync(actorFile) ? [actorFile] : [])]);
       vi.unstubAllEnvs();
       db.close();
       execFileSync("find", [dirname(releaseDir), "-type", "d", "-exec", "chmod", "u+w", "{}", "+"]);
