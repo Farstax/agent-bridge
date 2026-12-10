@@ -197,7 +197,10 @@ jobs:
           archive="$RUNNER_TEMP/agent-bridge-${commit}.tar.gz"
           checks_json='["test","typecheck","architecture-lint","compile","manifest"]'
           qualification_source_json='{"kind":"release_gate"}'
-          if [[ "${{ steps.main_reuse.outputs.reuse }}" == "true" ]]; then
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            checks_json='["compile","manifest"]'
+            qualification_source_json='{"kind":"pr_artifact_check"}'
+          elif [[ "${{ steps.main_reuse.outputs.reuse }}" == "true" ]]; then
             qualification_source_json="$(node -e 'process.stdout.write(JSON.stringify({kind:"reused_main_release",run_id:Number(process.argv[1]),attempt:Number(process.argv[2]),head_sha:process.argv[3]}))' \
               "${{ steps.main_reuse.outputs.source_run_id }}" "${{ steps.main_reuse.outputs.source_run_attempt }}" \
               "${{ steps.main_reuse.outputs.source_head_sha }}")"
@@ -209,7 +212,7 @@ jobs:
           mkdir -p "$root"
           cp -a dist src package.json package-lock.json node_modules "$root/"
           mkdir -p "$root/scripts" "$root/bin" "$root/skills"
-          cp -a scripts/rollout-db.ts scripts/rollout-db-impl.ts scripts/idle-maintenance.ts scripts/upgrade.sh scripts/provider-qualification.ts scripts/agent-bridge-context.ts scripts/agent-bridge-routines.ts scripts/agent-bridge-wait.ts scripts/agent-bridge-outcome.ts scripts/agent-bridge-scratch.ts scripts/agent-bridge-sensors.ts scripts/agent-bridge-inspect.ts scripts/skill-manager.ts scripts/autonomous-goal-operator.ts scripts/release-stage.py scripts/rollout-restore.py "$root/scripts/"
+          cp -a scripts/rollout-db.ts scripts/rollout-db-impl.ts scripts/idle-maintenance.ts scripts/upgrade.sh scripts/provider-qualification.ts scripts/agent-bridge-context.ts scripts/agent-bridge-routines.ts scripts/agent-bridge-wait.ts scripts/agent-bridge-outcome.ts scripts/agent-bridge-scratch.ts scripts/agent-bridge-sensors.ts scripts/agent-bridge-inspect.ts scripts/agent-bridge-workstream.ts scripts/skill-manager.ts scripts/autonomous-goal-operator.ts scripts/release-stage.py scripts/rollout-restore.py "$root/scripts/"
           cp -a scripts/agent-bridge-install.py scripts/agent-bridge-deploy.py scripts/rollout-agent-bridge.sh scripts/host-component-retention.sh scripts/rollout-sentinel-clear.sh scripts/release-activate.py scripts/rollout-authorization.py scripts/rollout-acceptance.py scripts/install-voice-stt.sh scripts/install-agy-acp.sh scripts/install-cursor-acp.sh scripts/install-outward-capacity.sh "$root/scripts/"
           cp -a scripts/reap-tmp-artifacts.sh scripts/load-interactive-telegram-credential.sh scripts/qualify-logical-messages.ts "$root/scripts/"
           test -f "$root/scripts/autonomous-goal-operator.ts"
@@ -236,11 +239,11 @@ jobs:
           mkdir -p "$root/systemd"
           cp -a systemd/agent-bridge-discord-interactive.service systemd/agent-bridge-slack-interactive.service systemd/agent-bridge-interactive.service systemd/agent-bridge-outward-capacity.service "$root/systemd/"
           cp -a systemd/agent-bridge-tmp-cleanup.service systemd/agent-bridge-tmp-cleanup.timer "$root/systemd/"
-          cp -a bin/agent-bridge-context bin/agent-bridge-routines bin/agent-bridge-wait bin/agent-bridge-outcome bin/agent-bridge-scratch bin/agent-bridge-sensors bin/agent-bridge-inspect "$root/bin/"
+          cp -a bin/agent-bridge-context bin/agent-bridge-routines bin/agent-bridge-wait bin/agent-bridge-outcome bin/agent-bridge-scratch bin/agent-bridge-sensors bin/agent-bridge-inspect bin/agent-bridge-workstream "$root/bin/"
           chmod 0755 "$root/bin/agent-bridge-wait"
           chmod 0755 "$root/bin/agent-bridge-outcome"
           chmod 0755 "$root/bin/agent-bridge-scratch"
-          chmod 0755 "$root/bin/agent-bridge-sensors"
+          chmod 0755 "$root/bin/agent-bridge-sensors" "$root/bin/agent-bridge-workstream"
           test -f "$root/bin/agent-bridge-routines"
           test -x "$root/bin/agent-bridge-wait"
           test -x "$root/bin/agent-bridge-outcome"
@@ -307,12 +310,6 @@ jobs:
           test -f "$verify_root/scripts/rollout-sentinel-clear.sh"
           test -f "$verify_root/scripts/load-interactive-telegram-credential.sh"
           test -f "$verify_root/scripts/qualify-logical-messages.ts"
-          test -f "$verify_root/scripts/agent-bridge-wait.ts"
-          test -x "$verify_root/bin/agent-bridge-wait"
-          test -f "$verify_root/scripts/agent-bridge-outcome.ts"
-          test -x "$verify_root/bin/agent-bridge-outcome"
-          test -f "$verify_root/scripts/agent-bridge-scratch.ts"
-          test -x "$verify_root/bin/agent-bridge-scratch"
           # Exercise each shipped Run command from the extracted production-only tree.
           # An absent Run context must reach the command's own rejection, not fail to launch.
           (
@@ -320,8 +317,8 @@ jobs:
             test "$(id -u)" -ne 0
             for helper in context routines wait outcome scratch sensors inspect workstream; do
               command="agent-bridge-$helper"
-              test -f "scripts/$command.ts"
-              test -x "bin/$command"
+              test -f "scripts/$command.ts" || { echo "missing archived entry point: scripts/$command.ts" >&2; exit 1; }
+              test -x "bin/$command" || { echo "missing or non-executable archived command: bin/$command" >&2; exit 1; }
               status=0
               output="$(timeout 30s env -i PATH="$PATH" HOME="$verify_root" "./bin/$command" 2>&1)" || status=$?
               if [[ "$status" != 1 || "$output" != "$command: "* ]]; then
@@ -334,6 +331,52 @@ jobs:
             output="$(timeout 30s env -i PATH="$PATH" HOME="$verify_root" ./bin/agent-bridge-workstream list 2>&1)" || status=$?
             test "$status" = 1
             test "$output" = "agent-bridge-workstream: AGENT_BRIDGE_RUN_ID is required"
+            # Create a disposable real database and admit a Run using the archived
+            # runtime's existing owners; no provider credentials or source tree.
+            env -i PATH="$PATH" HOME="$verify_root" node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { spawnSync } from "node:child_process";
+          import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+          import { tmpdir } from "node:os";
+          import { join } from "node:path";
+          import { openDb } from "./dist/db.js";
+          import { OutwardAcpSessionRepository } from "./dist/repositories/outwardAcpSessionRepository.js";
+          const workspace = realpathSync(mkdtempSync(join(tmpdir(), "release-workstream-")));
+          try {
+            const dbPath = join(workspace, "bridge.sqlite");
+            const db = openDb(dbPath, { databaseRole: "interactive" });
+            try {
+              const sessions = new OutwardAcpSessionRepository(db.raw);
+              const source = sessions.create({ sessionId: "source", conversationId: "acp:source", cwd: workspace });
+              const target = sessions.create({ sessionId: "target", conversationId: "acp:target", cwd: workspace });
+              const surface = "acp:outward";
+              const runId = "release-smoke";
+              const lane = db.acquireLock(surface, source.conversationId);
+              assert.ok(lane);
+              db.insertRun(runId, { surfaceIdentity: surface, chatKey: source.conversationId }, "codex", lane);
+              const env = {
+                PATH: process.env.PATH, HOME: process.env.HOME,
+                AGENT_BRIDGE_CONTEXT_DB: dbPath, AGENT_BRIDGE_RUN_ID: runId,
+                AGENT_BRIDGE_PROVIDER: "codex", AGENT_BRIDGE_SURFACE_IDENTITY: surface,
+                AGENT_BRIDGE_CHAT_KEY: source.conversationId, AGENT_BRIDGE_OUTWARD_SESSION_ID: source.sessionId,
+                AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lane.runId,
+                AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId,
+              };
+              const list = (env) => spawnSync("./bin/agent-bridge-workstream", ["list"], { env, encoding: "utf8", timeout: 30000 });
+              const accepted = list(env);
+              assert.equal(accepted.status, 0, accepted.stderr || String(accepted.error));
+              assert.deepEqual(JSON.parse(accepted.stdout), [{ sessionId: target.sessionId, title: null }]);
+              const rejected = list({ ...env, AGENT_BRIDGE_LOCK_ACQUISITION_ID: "not-current" });
+              assert.equal(rejected.status, 1, rejected.stderr || String(rejected.error));
+              assert.match(rejected.stderr, /collaboration requires an active authorised outward Run/);
+              console.log("archived Workstream discovery: PASS; stale authority rejected");
+            } finally {
+              db.close();
+            }
+          } finally {
+            rmSync(workspace, { recursive: true, force: true });
+          }
+          NODE
           )
           test ! -e "$verify_root/bin/agent-bridge-review"
           test ! -e "$verify_root/dist/acpReview.js"
