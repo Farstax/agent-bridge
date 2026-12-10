@@ -94,7 +94,7 @@ describe("outward ACP durable queue ownership", () => {
     ["telegram:interactive", "12345", "12345", 12345, undefined],
     ["discord:interactive", "23456", "34567", "23456", undefined],
     ["slack:T123:A123", "D123", "U123", "D123", undefined],
-  ] as const)("discovers only explicitly granted authenticated native conversations on %s", async (surfaceIdentity, chatKey, actorId, chatId, threadId) => {
+  ] as const)("discovers only currently authorised authenticated native conversations on %s without grants", async (surfaceIdentity, chatKey, actorId, chatId, threadId) => {
     const f = fixture();
     const { discoverWorkstreams, delegateWorkstream } = await import("../src/workstreamCollaboration.js");
     const grantFile = join(f.root, "collaboration-grants.json");
@@ -111,8 +111,7 @@ describe("outward ACP durable queue ownership", () => {
     }, f.db, NO_DELIVERY);
     const turn = { surfaceIdentity, chatKey, actorId, messageId: "authenticated-message", text: "/help", delivery: { chatId, chatType: "private" }, threadId, attachments: [] };
     try {
-      writeFileSync(grantFile, JSON.stringify([grant]));
-      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", undefined);
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
       await expect(engine.handleInteractiveTurn({ ...turn, actorId: "not-authorised" })).resolves.toBe("failed");
@@ -122,13 +121,14 @@ describe("outward ACP durable queue ownership", () => {
       const receipt = delegateWorkstream(f.db, authority, { operationId: "native-review", targetSessionId: targetId, prompt: "review the objective" });
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("dispatching");
       expect(f.db.dequeueMsgs(surfaceIdentity, chatKey)).toMatchObject([{ prompt: "review the objective", chatId: String(chatId), chatType: "private" }]);
+      writeFileSync(grantFile, JSON.stringify([grant]));
+      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "other");
       expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
       expect(() => delegateWorkstream(f.db, authority, { operationId: "actor-revoked", targetSessionId: targetId, prompt: "must not admit" })).toThrow();
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       writeFileSync(grantFile, "[]");
-      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
-      expect(() => delegateWorkstream(f.db, authority, { operationId: "revoked", targetSessionId: targetId, prompt: "must not admit" })).toThrow();
+      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).toContain(targetId);
       expect(f.db.pendingMsgCount(surfaceIdentity, chatKey)).toBe(1);
     } finally {
       vi.unstubAllEnvs();
