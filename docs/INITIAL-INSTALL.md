@@ -8,6 +8,8 @@ Initial installation and guarded rollout have separate responsibilities:
 Native messaging actor allowlists for installer-managed standalone services live in
 `/etc/default/agent-bridge-native-actors`. Edit this non-secret file to change or
 revoke actors; credentials remain in their existing private configuration.
+Workstream collaboration is available to authenticated authorised actors after genuine ingress. No separate collaboration grants or opt-in are required; legacy grant files are ignored.
+
 On the first release containing Workstream collaboration (#1350), check the
 [one-time standalone upgrade procedure](#one-time-native-actor-authority-transition-1350)
 below; older installed service templates can require manual convergence.
@@ -174,7 +176,7 @@ modify the immutable release, database inventory, credentials, or sudo policy.
    the authorised exact release. Let it own containment, backup, activation,
    restart and recovery. Do not directly restart a service from its active
    agent session. After activation, verify ordinary messaging, existing
-   explicitly granted actor collaboration, denial after live revocation,
+   authorised actor collaboration without additional configuration, denial after live revocation,
    missing/unreadable source denial (in a disposable equivalent or controlled
    authorised check), unchanged credential permissions, and safe subsequent
    upgrade/retry without recreating actor authority. Restore only deliberately

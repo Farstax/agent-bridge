@@ -351,6 +351,7 @@ describe("outward ACP durable queue ownership", () => {
     const { getActiveLaneHandle } = await import("../src/cli.js");
     const surfaceIdentity = "discord:interactive", chatKey = "23456", actorId = "34567";
     const native = { surfaceIdentity, chatKey };
+    const actorFile = join(f.root, "native-actors.env");
     const sessionId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
     let taskId!: number;
     const invocations: string[] = [];
@@ -369,7 +370,7 @@ describe("outward ACP durable queue ownership", () => {
         }, f.db, NO_DELIVERY, {
           runProviderInvocation: async kind => {
             invocations.push(kind);
-            vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "other");
+            writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=other\n`);
             if (mode === "fallback" && invocations.length === 1) {
               throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
             }
@@ -390,7 +391,7 @@ describe("outward ACP durable queue ownership", () => {
         taskId = delegateWorkstream(f.db, authority,
           { operationId: "revoked-origin", targetSessionId: f.session.sessionId, prompt: "review" }).id;
         if (mode === "queued") {
-          vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "other");
+          writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=other\n`);
           expect(() => delegateWorkstream(f.db, authority,
             { operationId: "revoked-active-source", targetSessionId: f.session.sessionId, prompt: "must not admit" })).toThrow();
         }
@@ -398,7 +399,8 @@ describe("outward ACP durable queue ownership", () => {
       },
     });
     try {
-      vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
+      vi.stubEnv("BRIDGE_DISCORD_ACTOR_FILES", actorFile);
+      writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=${actorId}\n`);
       await expect(origin.handleInteractiveTurn({ ...native, actorId, messageId: "objective", text: "Coordinate a review",
         delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
       await worker.drainAllQueued();
@@ -427,14 +429,21 @@ describe("outward ACP durable queue ownership", () => {
     const sessionId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
     const deliveries: Array<{ text: string; thread?: string }> = [];
     const client = { ...NO_DELIVERY, async sendMessage(body: any) { deliveries.push({ text: body.text ?? "", thread: body.message_thread_id }); return { id: "delivered" }; } };
-    const engine = new BridgeEngine({
+    const engine: BridgeEngine = new BridgeEngine({
       kind: "codex", surfaceIdentity, botConfig: { command: "codex", modelPreference: [] },
       allowedUserIds: new Set([actorId, "U456"]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
       hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
     }, f.db, client, {
       runProviderInvocation: async (kind, _invocation, _cwd, _options, _request, identities) => {
-        delegateWorkstream(f.db, { runId: identities.runId, provider: kind, lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId },
+        const authority = { runId: identities.runId, provider: kind, lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId };
+        await engine.handleInteractiveTurn({ ...native, actorId: "U456", messageId: "intervening", text: "/help",
+          delivery: { chatId: chatKey, chatType: "private" }, threadId: "222.002", attachments: [] });
+        const receipt = delegateWorkstream(f.db, authority,
           { operationId: "threaded-origin", targetSessionId: f.session.sessionId, prompt: "review" });
+        expect(JSON.parse(receipt.payload_json).source).toMatchObject({ actorId, delivery: { threadId: "111.001" } });
+        vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "U456");
+        expect(() => delegateWorkstream(f.db, authority, { operationId: "borrow-actor", targetSessionId: f.session.sessionId, prompt: "must not admit" })).toThrow();
+        vi.stubEnv(nativeAllowlistKey(surfaceIdentity), `${actorId},U456`);
         return { text: "delegated", sessionId: "origin-native-session", stopReason: "end_turn" };
       },
     });
@@ -443,7 +452,6 @@ describe("outward ACP durable queue ownership", () => {
       const turn = { ...native, actorId, messageId: "objective", text: "Coordinate a review",
         delivery: { chatId: chatKey, chatType: "private" }, threadId: "111.001", attachments: [] };
       await expect(engine.handleInteractiveTurn(turn)).resolves.toBe("committed");
-      await engine.handleInteractiveTurn({ ...turn, actorId: "U456", messageId: "next", threadId: "222.002", text: "/help" });
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual(["review"]);
       await engine.recoverPendingQueues();

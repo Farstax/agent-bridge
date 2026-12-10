@@ -141,12 +141,14 @@ function delivery(session: CollaborationConversation, address: Endpoint) {
     : { chatId: session.sessionId, chatType: "acp" };
 }
 
-export function bindNativeCollaborationRun(db: BridgeDb, surface: string, chatKey: string, runId: string, actorId: string | number | undefined,
+export function bindNativeCollaborationRun(db: BridgeDb, surface: string, chatKey: string, runId: string, workspace: string, actorId: string | number | undefined,
   chatId: string | number, chatType: string, threadId?: string | number | null): void {
   const id = nativeId(surface, chatKey);
   const native = conversation(db, id, String(actorId))?.native;
+  if (!native) return;
+  try { if (native.workspace !== realpathSync(workspace)) return; } catch { return; }
   const coordinates = { chatId: String(chatId), chatType, ...(threadId == null ? {} : { threadId: String(threadId) }) };
-  if (native && native.chatId === coordinates.chatId && native.chatType === chatType && nativeChatKey(surface, coordinates) === chatKey)
+  if (native.chatId === coordinates.chatId && native.chatType === chatType && nativeChatKey(surface, coordinates) === chatKey)
     db.setSetting(nativeRunKey(id), JSON.stringify({ runId, actorId: native.actorId, workspace: native.workspace, delivery: coordinates }));
 }
 
@@ -155,8 +157,7 @@ function nativeRunConversation(db: BridgeDb, id: string, runId: string): Collabo
     const binding = JSON.parse(db.getSetting(nativeRunKey(id)) ?? "null");
     if (binding?.runId !== runId || typeof binding.actorId !== "string" || !binding.delivery) return null;
     const session = conversation(db, id, binding.actorId);
-    if (!session?.native || session.cwd !== binding.workspace || nativeChatKey(session.native.surfaceIdentity, binding.delivery) !== session.conversationId ||
-        binding.delivery.chatId !== session.native.chatId || binding.delivery.chatType !== session.native.chatType) return null;
+    if (!session?.native || session.cwd !== binding.workspace) return null;
     return { ...session, native: { ...session.native, ...binding.delivery, threadId: binding.delivery.threadId } };
   } catch { return null; }
 }
@@ -189,8 +190,8 @@ function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): Colla
 export function discoverWorkstreams(db: BridgeDb, authority: CollaborationRunAuthority): Array<{ sessionId: string; title: string | null }> {
   return db.runInTransaction(() => {
     const source = activeSource(db, authority);
-    const native = nativeConversations(db).filter(s => s.cwd === source.cwd);
-    return [...new OutwardAcpSessionRepository(db.raw).list(source.cwd), ...new Map(native.map(s => [s.sessionId, s])).values()]
+    return [...new OutwardAcpSessionRepository(db.raw).list(source.cwd),
+      ...new Map(nativeConversations(db).filter(s => s.cwd === source.cwd).map(s => [s.sessionId, s])).values()]
       .filter(session => session.sessionId !== source.sessionId)
       .map(session => ({ sessionId: session.sessionId, title: session.title ?? null }));
   });
@@ -447,7 +448,7 @@ export function authorisedOutwardCollaboration(db: BridgeDb, key: string, sessio
 export function authorisedNativeCollaboration(db: BridgeDb, key: string, surface: string, row: NativeDeliveryRow, allowed: ReadonlySet<string>): boolean {
   const session = conversation(db, nativeId(surface, row.chatKey), String(row.userId));
   const native = session?.native;
-  return Boolean(session && native && allowed.has(native.actorId) && native.actorId === String(row.userId) &&
+  return Boolean(session && native && allowed.has(native.actorId) &&
     authorisedCollaboration(db, key, session, row.prompt, undefined, row));
 }
 

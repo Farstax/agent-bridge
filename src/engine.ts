@@ -554,8 +554,8 @@ export class BridgeEngine {
   async handleInteractiveMessages(messages: InteractiveTurnInput[]): Promise<ExecutionOutcome> {
     let primaryMessage = messages.find((message) => message.text) ?? messages[0];
     if (!primaryMessage || !this.opts.allowedUserIds.has(primaryMessage.actorId)) return "failed";
-    if (messages.some((message) => message.surfaceIdentity !== this.surfaceIdentity || message.chatKey !== primaryMessage.chatKey)) {
-      throw new Error("interactive media group crossed surface or conversation boundary");
+    if (messages.some((message) => message.surfaceIdentity !== this.surfaceIdentity || message.chatKey !== primaryMessage.chatKey || message.actorId !== primaryMessage.actorId)) {
+      throw new Error("interactive media group crossed surface, conversation or actor boundary");
     }
 
     if (!primaryMessage.queueOnly &&
@@ -1055,7 +1055,8 @@ export class BridgeEngine {
         if (!collaborationAuthorised()) throw new LostExecutionLeaseError();
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
         if (collaborationKey || scheduledOccurrenceKeys.every(key => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)))
-          bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, userId, chatId, chatType, threadId);
+          bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId,
+            this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir(), userId, chatId, chatType, threadId);
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
             this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);
