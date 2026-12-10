@@ -1960,6 +1960,62 @@ describe("BridgeEngine", () => {
       expect(capturedPrompts[1]).not.toContain("[Agent Bridge context]");
     });
 
+    it.each([false, true])("advertises native Workstreams on genuine topic messages and their ordinary wake (queued=%s)", async queued => {
+      const { buildTelegramRunContinuationTurn, claimDueRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
+      const surfaceIdentity = "telegram:interactive", chatKey = "-100:17";
+      const advertised: boolean[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const runCli = vi.fn().mockImplementation(async (_cmd: string, _args: string[], _cwd: string, options: any) => {
+        const index = advertised.length;
+        const env = options.contextEnv;
+        advertised.push(Boolean(env?.AGENT_BRIDGE_WORKSTREAM_COMMAND));
+        if (index === 0 && queued) await gate;
+        if (index === 1) {
+          requestAgentBridgeOutcome(["continue", "--after-seconds", "5", "--reason", "finish pending work"], env);
+        } else {
+          requestAgentBridgeOutcome(["complete", "--evidence", "turn complete"], env);
+        }
+        return cursorResult("done", "native-topic-session");
+      });
+      const engine = new BridgeEngine({
+        surfaceIdentity, kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["42", "43"]), busyMessageMode: "queue",
+        executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+        fullConfig: makeFullConfig(dbPath),
+      }, db, makeMockClient(), acpEngineExec(runCli));
+      const turn = { surfaceIdentity, chatKey, actorId: "42", messageId: "native-1", text: "first",
+        delivery: { chatId: -100, chatType: "supergroup" }, threadId: "17", attachments: [] };
+      vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", undefined);
+      vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", undefined);
+      vi.stubEnv("AGENT_BRIDGE_INSTALLATION_ID", undefined);
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "43,42");
+      try {
+        const first = engine.handleInteractiveTurn(turn);
+        await vi.waitFor(() => expect(advertised).toHaveLength(1));
+        if (queued) {
+          await expect(engine.handleInteractiveTurn({ ...turn, messageId: "native-2", text: "second" })).resolves.toBe("queued");
+          release();
+          await first;
+          await engine.recoverPendingQueues();
+        } else {
+          await first;
+          await engine.handleInteractiveTurn({ ...turn, messageId: "native-2", text: "second" });
+        }
+        expect(advertised).toEqual([true, true]);
+        const wake = listRunContinuations(db, surfaceIdentity).find(w => w.state === "pending")!;
+        expect(wake).toBeTruthy();
+        const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)!;
+        expect(claim).toBeTruthy();
+        await engine.handleInteractiveTurn(buildTelegramRunContinuationTurn(claim, "43"));
+        await engine.recoverPendingQueues();
+        expect(advertised).toEqual([true, true, true]);
+      } finally {
+        release();
+        vi.unstubAllEnvs();
+      }
+    });
+
     it("does not offer ordinary continuation to outward ACP without an unattended owner", async () => {
       const { BridgeEngine } = await import("../src/engine.js");
       const capturedPrompts: string[] = [];
