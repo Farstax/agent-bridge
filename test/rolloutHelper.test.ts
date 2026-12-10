@@ -150,7 +150,7 @@ function runAuthorizedRollout(fixture: Fixture, authorizationFile: string, overr
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
 
-  it.each([false, true])("converges existing standalone native authority across release activation (rollback=%s)", async (rollback) => {
+  it.each([false, true, "configuration"] as const)("converges existing standalone native authority across release activation (rollback=%s)", async (rollback) => {
     const fixture = createFixture();
     const nativeUnits = units.filter(unit => unit !== "agent-bridge-health.service");
     const actorFile = join(fixture.envDir, "agent-bridge-native-actors");
@@ -222,7 +222,8 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     ]);
     writeFileSync(fixture.stateFile, nativeUnits.join("\n") + "\n");
     expect(existsSync(actorFile)).toBe(false);
-    const result = runRollout(fixture, rollback ? "cleanup-timer" : undefined, undefined, {
+    const originalConfig = new Map([...privateFiles, ...nativeUnits.map(unit => join(fragments, unit))].map(path => [path, readFileSync(path, "utf8")]));
+    const result = runRollout(fixture, rollback === "configuration" ? "native-actors-reload" : rollback ? "cleanup-timer" : undefined, undefined, {
       AGENT_BRIDGE_DEPLOYER_MODE: "1",
       AGENT_BRIDGE_DEPLOY_ARTIFACT_SHA256: "b".repeat(64),
       AGENT_BRIDGE_DEPLOY_ENVIRONMENT: "production-content-crawler",
@@ -234,6 +235,12 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       expect(output).toContain("FAILED_RESTORED");
     } else expect(result.status, output).toBe(0);
     expect(readlinkSync(currentPointer)).toBe(rollback ? fixture.previousCommit : fixture.expectedCommit);
+    if (rollback === "configuration") {
+      expect(existsSync(join(fixture.root, "native-actors-reload-failed"))).toBe(true);
+      expect(existsSync(actorFile)).toBe(false);
+      for (const [path, original] of originalConfig) expect(readFileSync(path, "utf8")).toBe(original);
+      return;
+    }
     expect(existsSync(actorFile), "standalone rollout did not establish the canonical native actor source").toBe(true);
     expect(statSync(actorFile).mode & 0o777).toBe(0o644);
     expect(readFileSync(actorFile, "utf8")).not.toContain("private");

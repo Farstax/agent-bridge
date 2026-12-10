@@ -239,6 +239,10 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
     printf '[Unit]\nDescription=%s\n[Service]\nEnvironmentFile=-%s\nEnvironmentFile=%s\nEnvironmentFile=%s\n' "$unit" "${fixture.envDir}/agent-bridge-shared" "${fixture.envDir}/agent-bridge-release" "${fixture.envDir}/\${unit%.service}"
     ;;
   daemon-reload)
+    if [ "\${FAKE_FAIL_PHASE:-}" = native-actors-reload ] && [ -f "${fixture.envDir}/agent-bridge-native-actors" ] && [ ! -f "${fixture.root}/native-actors-reload-failed" ]; then
+      : > "${fixture.root}/native-actors-reload-failed"
+      exit 1
+    fi
     : > "${fixture.root}/daemon-reloaded"
     ;;
   enable)
