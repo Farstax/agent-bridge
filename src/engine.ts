@@ -1054,9 +1054,9 @@ export class BridgeEngine {
         if (inputIds().some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
         if (!collaborationAuthorised()) throw new LostExecutionLeaseError();
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
-        if (collaborationKey || scheduledOccurrenceKeys.every(key => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)))
-          bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId,
-            this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir(), userId, chatId, chatType, threadId);
+        const workspace = this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir();
+        if (!ordinaryId && (collaborationKey || scheduledOccurrenceKeys.every(key => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX))))
+          bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, workspace, userId, chatId, chatType, threadId);
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
             this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);
@@ -1072,6 +1072,15 @@ export class BridgeEngine {
               (queuedId !== undefined && !this.db.ownsPendingClaim(laneHandle!, queuedId)) ||
               !linkRunContinuationRun(this.db, id, runId, ordinaryClaimToken, undefined, laneHandle)) {
             throw new Error("ordinary continuation correlation unavailable before Run admission");
+          }
+          const native = wake.nativeActor;
+          if (native && native.actorId === String(userId) && this.opts.allowedUserIds.has(native.actorId) &&
+              String(wake.delivery?.chatId) === String(chatId) && wake.delivery?.chatType === chatType &&
+              String(wake.delivery?.threadId ?? "") === String(threadId ?? "")) {
+            bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, workspace, userId, chatId, chatType, threadId, native.workspace);
+          } else if (!native && collaborationKey) {
+            // Existing accepted collaboration receipts already prove the queued destination actor.
+            bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, workspace, userId, chatId, chatType, threadId);
           }
         }
         if (capacityContinuation && !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
