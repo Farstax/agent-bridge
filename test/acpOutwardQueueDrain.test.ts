@@ -819,7 +819,6 @@ describe("outward ACP durable queue ownership", () => {
   it.each([false, true])("executes the Chief of Staff objective across same-surface Desk specialists (compact settled parent=%s)", async (compactParent) => {
     const f = fixture(undefined, 2);
     const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages, collaborationTaskExecution, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
-    const { getActiveLaneHandle } = await import("../src/cli.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
@@ -938,7 +937,7 @@ describe("outward ACP durable queue ownership", () => {
         const actual = calls.filter(call => call.chatKey === specialist.chatKey);
         expect(actual[0]).toMatchObject({ provider: specialist.provider, model: specialist.model, effort: "high", sessionId: null });
         expect(actual).toHaveLength(i === 0 || i === 2 ? 3 : 1);
-        expect(actual.slice(1).every(call => call.sessionId === "specialist-specialist-" + i && call.model === specialist.model && call.effort === "high")).toBe(true);
+        expect(actual.slice(1).every(call => call.sessionId === "specialist-provider-" + i && call.model === specialist.model && call.effort === "high")).toBe(true);
         expect(lookupProviderSession(f.db, specialist, specialist.provider)).toBe("ordinary-specialist-" + i);
       }
       const review = calls.find(call => call.prompt.includes("Independent review") && !call.prompt.includes("Nested independent review"))!;
