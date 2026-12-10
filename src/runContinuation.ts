@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
 import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/sessionRuntime.js";
-import { requestCollaborationResumption, collaborationBindingIdentity, cancelCollaborationResumptions } from "./workstreamCollaboration.js";
+import { requestCollaborationResumption, collaborationBindingIdentity, cancelCollaborationResumptions, nativeCollaborationRunEvidence } from "./workstreamCollaboration.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
@@ -70,6 +70,8 @@ export interface RunContinuation {
   completedAt?: string;
   error?: string;
   delivery?: { chatId: string | number; chatType: string; threadId?: string | number };
+  /** Authenticated native origin, captured from the existing Run binding at request time. */
+  nativeActor?: { actorId: string; workspace: string };
   rolloutProvenance?: RolloutProvenance;
   /** Qualified accepted origin captured before a controlled OSS rollout fence. */
   rolloutRecoveryOnly?: true;
@@ -175,6 +177,9 @@ function parse(value: string): RunContinuation | null {
       || !candidate.reason
       || !["pending", "claimed", "completed", "failed", "expired", "cancelled"].includes(candidate.state)
     ) return null;
+    if (candidate.nativeActor !== undefined && (candidate.capacityWait || !candidate.delivery ||
+      typeof candidate.nativeActor?.actorId !== "string" || !candidate.nativeActor.actorId ||
+      typeof candidate.nativeActor.workspace !== "string" || !candidate.nativeActor.workspace)) return null;
     if (candidate.selectionRevision !== undefined && (!Number.isSafeInteger(candidate.selectionRevision) || candidate.selectionRevision < 0)) return null;
     if (candidate.depth !== undefined && (!Number.isSafeInteger(candidate.depth) || candidate.depth < 0)) return null;
     if (candidate.capacityWait !== undefined && candidate.capacityWait !== true) return null;
@@ -310,6 +315,8 @@ export function requestRunContinuation(
     const parentDepth = runChainDepth(db, originRunId);
     const depth = input.capacityWait ? (existing?.depth ?? parentDepth) : (existing?.depth ?? parentDepth + 1);
     if (!input.capacityWait && !existing && depth > MAX_CONSECUTIVE_AGENT_CONTINUATIONS) throw new RunContinuationLimitError();
+    const native = !input.capacityWait && db.getRun(originRunId)?.status === "running"
+      ? nativeCollaborationRunEvidence(db, surfaceIdentity, chatKey, originRunId) : undefined;
     const continuation: RunContinuation = {
       version: 1,
       id,
@@ -325,7 +332,9 @@ export function requestRunContinuation(
       // its wake time but must never grant it a fresh seven-day lifetime.
       expiresAt: input.capacityWait && existing?.capacityWait ? existing.expiresAt : proposedExpiresAt,
       state: "pending",
-      ...(input.delivery ? { delivery: input.delivery } : {}),
+      ...(native ? { nativeActor: { actorId: native.actorId, workspace: native.workspace },
+        delivery: { chatId: native.chatId, chatType: native.chatType, threadId: native.threadId } }
+        : input.delivery ? { delivery: input.delivery } : {}),
       ...(input.capacityWait ? { capacityWait: true as const } : {}),
       ...(input.reconciliationUsed || existing?.reconciliationUsed ? { reconciliationUsed: true as const } : {}),
       ...(input.outward ? { outward: input.outward } : existing?.outward ? { outward: existing.outward } : {}),
@@ -1575,7 +1584,7 @@ export function buildTelegramRunContinuationTurn(
   return {
     surfaceIdentity: continuation.surfaceIdentity,
     chatKey: continuation.chatKey,
-    actorId,
+    actorId: continuation.nativeActor?.actorId ?? actorId,
     messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
     scheduledOccurrenceKey: `${PREFIX}${continuation.id}`,
     ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
@@ -1601,7 +1610,7 @@ export function buildDiscordRunContinuationTurn(
   return {
     surfaceIdentity: continuation.surfaceIdentity,
     chatKey: continuation.chatKey,
-    actorId,
+    actorId: continuation.nativeActor?.actorId ?? actorId,
     messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
     scheduledOccurrenceKey: `${PREFIX}${continuation.id}`,
     ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
