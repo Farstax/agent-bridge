@@ -6,9 +6,11 @@ Initial installation and guarded rollout have separate responsibilities:
 - `agent-bridge-deploy` moves an existing installation between exact releases.
 
 Native messaging actor allowlists for installer-managed standalone services live in
-`/etc/default/agent-bridge-native-actors`. The guarded deploy path migrates the
-previous effective allowlists on upgrade; edit this non-secret file to change or
-revoke actors. Credentials remain in their existing private configuration.
+`/etc/default/agent-bridge-native-actors`. Edit this non-secret file to change or
+revoke actors; credentials remain in their existing private configuration.
+On the first release containing Workstream collaboration (#1350), check the
+[one-time standalone upgrade procedure](#one-time-native-actor-authority-transition-1350)
+below; older installed service templates can require manual convergence.
 
 Do not use guarded rollout to create a missing baseline. Do not use the source-oriented `scripts/install.sh` as the production release activator.
 
@@ -95,6 +97,94 @@ sudo agent-bridge-deploy --release agent-bridge-<next-commit>.tar.gz
 ```
 
 The initial installer refuses to overwrite an existing active pointer, so it cannot become an accidental second upgrade path.
+
+### One-time native actor authority transition (#1350)
+
+**Required upgrade preflight for existing standalone installations.** Fresh
+installs already use the canonical actor source. The guarded deployer migrates
+matching pre-feature unit templates automatically. An older installer-generated
+unit retained across earlier releases (for example, a Telegram unit predating
+the optional credential helper) may not match the currently active release's
+template. In that case the deployer skips the automatic migration: ordinary
+messaging can continue, but collaboration denies existing actors until the
+configuration is converged. A successful upgrade alone does not prove actor
+authority. Later releases do not necessarily repair a skipped transition.
+
+The deployment operator must handle this one-time historical compatibility case
+manually, before activating the first collaboration release. This procedure is
+for standalone installer-owned services only; Platform-managed workspaces use
+their own existing configuration owner. Do not rerun the initial installer or
+modify the immutable release, database inventory, credentials, or sudo policy.
+
+1. Verify the authorised host, active and target release identities, configured
+   runtime user and root-owned rollout inventory. Inspect the installed unit
+   fragments, drop-ins and effective ordered `EnvironmentFile` inventory with
+   systemd. Only proceed for a verified standalone configuration with the
+   expected canonical shared, release and service defaults. Stop on unknown
+   ownership, unsupported overrides, or ambiguous authority. Coordinate an
+   idle maintenance window outside the affected service cgroups, with no
+   concurrent rollout or config edit. Keep protected, root-only backups of
+   original defaults and fragments and their ownership/modes; never print or
+   copy credentials into chat, logs or public evidence.
+2. If the canonical actor source and declarations already exist, verify them
+   rather than recreating them. An empty allowlist is a revocation; a missing,
+   unreadable or partially published declared source must fail closed. Resolve
+   discrepancies with the configuration owner; never reconstruct declared
+   authority from old private files, a process environment or a backup.
+3. For a verified, not-yet-migrated legacy configuration, resolve the current
+   effective actor assignments for each configured adapter from shared,
+   release and that adapter's service defaults, in that order (later values
+   override earlier values per key). Preserve empty overrides and Telegram's
+   plural-to-singular fallback. Publish only these non-secret keys in
+   `/etc/default/agent-bridge-native-actors`, as a regular canonical file
+   owned by root, mode `0644`, with no group/world-writable parent:
+
+   - `TELEGRAM_ALLOWED_USER_IDS` and, if present, `TELEGRAM_ALLOWED_USER_ID`
+   - `DISCORD_ALLOWED_USER_IDS`
+   - `SLACK_ALLOWED_USER_IDS`
+
+   Include only configured adapters' effective assignments. Preserve existing
+   values exactly; do not broaden the allowlists or create collaboration grants.
+   Verify readability as the actual non-root runtime user.
+4. In each selected native adapter's existing unit fragment, and the outward
+   capacity worker if present, insert
+   `EnvironmentFile=-/etc/default/agent-bridge-native-actors` immediately after
+   its own service defaults entry. Preserve the rest of the installed fragment
+   (including its original ExecStart); do not replace it with a newer template
+   just to make it match. Reload systemd and verify the ordered inventory before
+   removing superseded actor assignments from shared, release and service
+   defaults. In the existing `/etc/default/agent-bridge-shared` set
+   `BRIDGE_TELEGRAM_ACTOR_FILES`, `BRIDGE_DISCORD_ACTOR_FILES` and
+   `BRIDGE_SLACK_ACTOR_FILES` to the required absolute path
+   `/etc/default/agent-bridge-native-actors` (no optional-path prefix).
+   Do not leave conflicting source declarations or duplicate allowlists.
+   Publish edits atomically as root, preserving the private defaults'
+   ownership and mode `0600` and all unrelated settings. Verify private
+   credentials remain inaccessible to the runtime via those defaults; keep
+   separately managed credential files at their original permissions.
+5. Verify the resulting effective startup allowlists match the previous ones,
+   including the previous release's ordinary ingress behavior. If configuration
+   publication or reload fails, restore the original configuration in reverse
+   publication order, reload and verify before proceeding; do not activate the
+   release with a partially migrated configuration. Once convergence is
+   complete, retain the canonical source and unit entries across release
+   rollback so that the previous runtime still receives the effective allowlist
+   and later actor revocations are not undone.
+6. Deploy only through the normal [guarded deployer](GUARDED-ROLLOUT.md) with
+   the authorised exact release. Let it own containment, backup, activation,
+   restart and recovery. Do not directly restart a service from its active
+   agent session. After activation, verify ordinary messaging, existing
+   explicitly granted actor collaboration, denial after live revocation,
+   missing/unreadable source denial (in a disposable equivalent or controlled
+   authorised check), unchanged credential permissions, and safe subsequent
+   upgrade/retry without recreating actor authority. Restore only deliberately
+   changed test permissions/actor entries under the configuration owner's
+   authority; never restore stale revoked access. Record redacted evidence
+   before declaring the standalone instance qualified.
+
+The historical template mismatch is an accepted manual-upgrade limitation,
+not permission to bypass live authority checks. No additional migration is
+required on later upgrades once the configuration is verified converged.
 
 ## Source and development installation
 

@@ -6,6 +6,13 @@ private implementation details and are not an alternative runbook.
 
 ## Deployment inputs
 
+For the first release containing Workstream collaboration (#1350), existing
+standalone installations require the [one-time native actor authority upgrade
+preflight](INITIAL-INSTALL.md#one-time-native-actor-authority-transition-1350).
+Older installer-generated units may need manual convergence before activation;
+Platform-managed workspaces retain their own configuration owner. A successful
+release upgrade alone is not evidence that collaboration authority converged.
+
 ```bash
 sudo agent-bridge-deploy \
   --release agent-bridge-<commit>.tar.gz \
