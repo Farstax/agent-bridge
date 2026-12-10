@@ -178,7 +178,10 @@ async function main(): Promise<void> {
   try { await prepareInteractiveCliAuth(process.env); }
   catch (error) { console.error("[acp:outward:continuations] API-key verification failed", error); }
   const repository = new OutwardAcpSessionRepository(db.raw);
-  const executor = createProductionOutwardAcpPromptExecutor(db, dbPath, process.env, (id) => repository.get(id));
+  // This process is the supervised owner; only transient Desk clients need
+  // external evidence that it is active before enabling its capabilities.
+  const executor = createProductionOutwardAcpPromptExecutor(db, dbPath,
+    { ...process.env, BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED: "1" }, (id) => repository.get(id));
   const runner = new RunContinuationRunner(db, OUTWARD_ACP_SURFACE, async (wait) => {
     // Failed or ambiguous wakes keep their admitted attachments for inspection;
     // expiry and cancellation own their final cleanup.
