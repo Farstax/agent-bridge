@@ -1960,16 +1960,20 @@ describe("BridgeEngine", () => {
       expect(capturedPrompts[1]).not.toContain("[Agent Bridge context]");
     });
 
-    it.each([false, true])("advertises native Workstreams on genuine topic messages and their ordinary wake (queued=%s)", async queued => {
+    it.each([[false, false], [true, false], [false, true]])("binds genuine topic messages and their ordinary wake to current native authority (queued=%s revoked=%s)", async (queued, revoked) => {
       const { buildTelegramRunContinuationTurn, claimDueRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
+      const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
       const surfaceIdentity = "telegram:interactive", chatKey = "-100:17";
       const advertised: boolean[] = [];
+      const accepted: boolean[] = [];
       let release!: () => void;
       const gate = new Promise<void>(resolve => { release = resolve; });
       const runCli = vi.fn().mockImplementation(async (_cmd: string, _args: string[], _cwd: string, options: any) => {
         const index = advertised.length;
         const env = options.contextEnv;
         advertised.push(Boolean(env?.AGENT_BRIDGE_WORKSTREAM_COMMAND));
+        try { requestWorkstreamCollaboration(["list"], env); accepted.push(true); }
+        catch { accepted.push(false); }
         if (index === 0 && queued) await gate;
         if (index === 1) {
           requestAgentBridgeOutcome(["continue", "--after-seconds", "5", "--reason", "finish pending work"], env);
@@ -2007,9 +2011,13 @@ describe("BridgeEngine", () => {
         expect(wake).toBeTruthy();
         const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)!;
         expect(claim).toBeTruthy();
-        await engine.handleInteractiveTurn(buildTelegramRunContinuationTurn(claim, "43"));
+        const successor = buildTelegramRunContinuationTurn(claim, "43");
+        expect(successor.actorId).toBe("42");
+        if (revoked) vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "43");
+        await engine.handleInteractiveTurn(successor);
         await engine.recoverPendingQueues();
-        expect(advertised).toEqual([true, true, true]);
+        expect(advertised).toEqual([true, true, !revoked]);
+        expect(accepted).toEqual([true, true, !revoked]);
       } finally {
         release();
         vi.unstubAllEnvs();
