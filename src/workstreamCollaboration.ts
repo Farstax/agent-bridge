@@ -142,10 +142,10 @@ function delivery(session: CollaborationConversation, address: Endpoint) {
 }
 
 export function bindNativeCollaborationRun(db: BridgeDb, surface: string, chatKey: string, runId: string, workspace: string, actorId: string | number | undefined,
-  chatId: string | number, chatType: string, threadId?: string | number | null): void {
+  chatId: string | number, chatType: string, threadId?: string | number | null, expectedWorkspace?: string): void {
   const id = nativeId(surface, chatKey);
   const native = conversation(db, id, String(actorId))?.native;
-  if (!native) return;
+  if (!native || (expectedWorkspace !== undefined && native.workspace !== expectedWorkspace)) return;
   try { if (native.workspace !== realpathSync(workspace)) return; } catch { return; }
   const coordinates = { chatId: String(chatId), chatType, ...(threadId == null ? {} : { threadId: String(threadId) }) };
   if (native.chatId === coordinates.chatId && native.chatType === chatType && nativeChatKey(surface, coordinates) === chatKey)
@@ -160,6 +160,10 @@ function nativeRunConversation(db: BridgeDb, id: string, runId: string): Collabo
     if (!session?.native || session.cwd !== binding.workspace) return null;
     return { ...session, native: { ...session.native, ...binding.delivery, threadId: binding.delivery.threadId } };
   } catch { return null; }
+}
+
+export function nativeCollaborationRunEvidence(db: BridgeDb, surface: string, chatKey: string, runId: string): NativeEvidence | undefined {
+  return nativeRunConversation(db, nativeId(surface, chatKey), runId)?.native;
 }
 
 export function nativeCollaborationRunSession(db: BridgeDb, surface: string, chatKey: string, runId: string): string | undefined {
