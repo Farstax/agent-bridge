@@ -3,9 +3,6 @@ name: Release Artifact
 on:
   push:
     branches: [main]
-  pull_request:
-    paths:
-      - '.github/workflows/release-artifact.yml'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -30,12 +27,12 @@ jobs:
       - name: Checkout the exact event head
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
 
       - name: Verify the exact event head
         run: test "$(git rev-parse HEAD)" = "${EXPECTED_SHA}"
         env:
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EXPECTED_SHA: ${{ github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -96,11 +93,11 @@ jobs:
             }
 
       - name: Install offline recovery integration runtime
-        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')
+        if: github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true'
         run: sudo apt-get update && sudo apt-get install --yes systemd-container
 
       - name: Run real offline recovery isolation test
-        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')
+        if: github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true'
         run: RUN_NSPAWN_QUALIFICATION=1 npm test -- --run test/recoveryCopyIsolation.test.ts
 
       - name: Reuse exact-tree successful PR qualification
@@ -168,7 +165,7 @@ jobs:
             }
 
       - name: Run repository qualification gate
-        if: github.event_name != 'pull_request' && (github.event_name != 'push' || steps.reuse.outputs.reuse != 'true') && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')
+        if: (github.event_name != 'push' || steps.reuse.outputs.reuse != 'true') && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')
         run: npm run qualify:local
         env:
           NODE_OPTIONS: "--max-old-space-size=3072"
@@ -191,16 +188,13 @@ jobs:
           set -Eeuo pipefail
           commit="$(git rev-parse HEAD)"
           tree="$(git rev-parse HEAD^{tree})"
-          builder_head="${{ github.event.pull_request.head.sha || github.sha }}"
+          builder_head="${{ github.sha }}"
           database_schema_version="$(node --input-type=module -e 'import("./dist/db/schema.js").then((m) => console.log(m.CURRENT_SCHEMA_VERSION))')"
           root="$RUNNER_TEMP/agent-bridge-release"
           archive="$RUNNER_TEMP/agent-bridge-${commit}.tar.gz"
           checks_json='["test","typecheck","architecture-lint","compile","manifest"]'
           qualification_source_json='{"kind":"release_gate"}'
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            checks_json='["compile","manifest"]'
-            qualification_source_json='{"kind":"pr_artifact_check"}'
-          elif [[ "${{ steps.main_reuse.outputs.reuse }}" == "true" ]]; then
+          if [[ "${{ steps.main_reuse.outputs.reuse }}" == "true" ]]; then
             qualification_source_json="$(node -e 'process.stdout.write(JSON.stringify({kind:"reused_main_release",run_id:Number(process.argv[1]),attempt:Number(process.argv[2]),head_sha:process.argv[3]}))' \
               "${{ steps.main_reuse.outputs.source_run_id }}" "${{ steps.main_reuse.outputs.source_run_attempt }}" \
               "${{ steps.main_reuse.outputs.source_head_sha }}")"
@@ -425,7 +419,6 @@ jobs:
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
       - name: Upload qualified release artifact
-        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: agent-bridge-release-${{ github.sha }}
