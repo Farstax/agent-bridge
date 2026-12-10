@@ -1,5 +1,5 @@
 import Database from "better-sqlite3";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import { currentNativeActorAllowed } from "./interactiveEnv.js";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
@@ -69,68 +69,63 @@ interface TaskPayload {
 
 type OperationKind = "task" | "question" | "reply";
 
-interface NativeGrant {
+interface NativeEvidence {
   workspace: string;
-  surfaceIdentity: string;
-  chatKey: string;
   actorId: string;
-}
-interface NativeEvidence extends Pick<NativeGrant, "workspace" | "actorId"> {
   chatId: string;
   chatType: string;
   threadId?: string;
 }
-type CollaborationConversation = OutwardAcpSessionRecord & { native?: NativeGrant & NativeEvidence };
+type CollaborationConversation = OutwardAcpSessionRecord & { native?: NativeEvidence & { surfaceIdentity: string } };
 
 const nativeId = (surface: string, chatKey: string) => "native:" + JSON.stringify([surface, chatKey]);
 const nativeEvidenceKey = (id: string) => "collaboration-conversation:" + id;
 const nativeRunKey = (id: string) => "collaboration-run:" + id;
+const nativeSurface = /^(telegram:interactive|discord:interactive|slack:[^:]+:[^:]+)$/;
 
-function nativeGrants(): NativeGrant[] {
+function nativeChatKey(surface: string, delivery: Pick<NativeEvidence, "chatId" | "chatType" | "threadId">): string {
+  return delivery.threadId && !(surface.startsWith("slack:") && delivery.chatType === "private")
+    ? delivery.chatId + ":" + delivery.threadId : delivery.chatId;
+}
+
+function nativeConversations(db: BridgeDb, id?: string): CollaborationConversation[] {
+  if (id === undefined) {
+    const rows = db.raw.prepare("SELECT key FROM settings WHERE key LIKE 'collaboration-conversation:native:%' ORDER BY key").all() as { key: string }[];
+    return rows.flatMap(row => nativeConversations(db, row.key.slice("collaboration-conversation:".length)));
+  }
+  if (!id.startsWith("native:")) return [];
   try {
-    const file = process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE;
-    if (!file?.startsWith("/")) return [];
-    const grants: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (!Array.isArray(grants)) return [];
-    return grants.filter((g): g is NativeGrant => g && typeof g.workspace === "string" &&
-      typeof g.surfaceIdentity === "string" && /^(telegram:interactive|discord:interactive|slack:[^:]+:[^:]+)$/.test(g.surfaceIdentity) &&
-      typeof g.chatKey === "string" && Boolean(g.chatKey) && typeof g.actorId === "string" && Boolean(g.actorId) &&
-      canonicalWorkspace(g.workspace));
+    const [surfaceIdentity, chatKey] = JSON.parse(id.slice("native:".length));
+    if (!nativeSurface.test(surfaceIdentity) || typeof chatKey !== "string" || !chatKey || nativeId(surfaceIdentity, chatKey) !== id) return [];
+    const { previous = [], ...latest } = JSON.parse(db.getSetting(nativeEvidenceKey(id)) ?? "null") as NativeEvidence & { previous?: NativeEvidence[] };
+    return [latest, ...previous].filter(e => typeof e.actorId === "string" && typeof e.chatId === "string" &&
+      typeof e.chatType === "string" && nativeChatKey(surfaceIdentity, e) === chatKey &&
+      canonicalWorkspace(e.workspace) && currentNativeActorAllowed(surfaceIdentity, e.actorId))
+      .map(e => ({ sessionId: id, conversationId: chatKey, cwd: e.workspace, createdAt: "", native: { ...e, surfaceIdentity } }));
   } catch { return []; }
 }
 
-function grantFor(id: string, grants = nativeGrants()): NativeGrant | undefined {
-  const matches = grants.filter(g => nativeId(g.surfaceIdentity, g.chatKey) === id);
-  return matches.length === 1 ? matches[0] : undefined;
-}
-
-/** Called only at the authenticated interactive ingress boundary, never from a tool argument. */
+/** Only authenticated interactive ingress establishes observed native destinations. */
 export function observeNativeCollaboration(db: BridgeDb, turn: InteractiveTurnInput, workspace: string): void {
-  if (!process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE) return;
+  if (!nativeSurface.test(turn.surfaceIdentity) || !currentNativeActorAllowed(turn.surfaceIdentity, turn.actorId)) return;
+  try { workspace = realpathSync(workspace); } catch { return; }
+  const evidence: NativeEvidence = { workspace, actorId: turn.actorId, chatId: String(turn.delivery.chatId),
+    chatType: turn.delivery.chatType, ...(turn.threadId ? { threadId: turn.threadId } : {}) };
+  if (!canonicalWorkspace(workspace) || nativeChatKey(turn.surfaceIdentity, evidence) !== turn.chatKey) return;
   const id = nativeId(turn.surfaceIdentity, turn.chatKey);
-  const grant = grantFor(id);
-  if (!grant || grant.workspace !== workspace || grant.actorId !== turn.actorId) return;
-  const chatId = String(turn.delivery.chatId);
-  const threadId = turn.threadId;
-  const slackDirect = turn.surfaceIdentity.startsWith("slack:") && turn.delivery.chatType === "private";
-  if (turn.chatKey !== (threadId && !slackDirect ? chatId + ":" + threadId : chatId)) return;
-  const evidence: NativeEvidence = { workspace, actorId: grant.actorId, chatId, chatType: turn.delivery.chatType, ...(threadId ? { threadId } : {}) };
-  db.setSetting(nativeEvidenceKey(id), JSON.stringify(evidence));
+  db.runInTransaction(() => {
+    // Keep the latest observation in the existing shape for rollback. Other
+    // observed actors retain their own correlation, not a share of its authority.
+    const previous = nativeConversations(db, id).flatMap(s =>
+      s.native && s.cwd === workspace && s.native.actorId !== turn.actorId ? [s.native] : []);
+    db.setSetting(nativeEvidenceKey(id), JSON.stringify({ ...evidence, ...(previous.length ? { previous } : {}) }));
+  });
 }
 
-function nativeConversation(db: BridgeDb, id: string, grants?: NativeGrant[]): CollaborationConversation | null {
-  if (!id.startsWith("native:")) return null;
-  try {
-    const evidence = JSON.parse(db.getSetting(nativeEvidenceKey(id)) ?? "null") as NativeEvidence | null;
-    const grant = grantFor(id, grants);
-    if (!evidence || !grant || grant.workspace !== evidence.workspace || grant.actorId !== evidence.actorId ||
-        !currentNativeActorAllowed(grant.surfaceIdentity, grant.actorId)) return null;
-    return { sessionId: id, conversationId: grant.chatKey, cwd: grant.workspace, createdAt: "", native: { ...evidence, ...grant } };
-  } catch { return null; }
-}
-
-function conversation(db: BridgeDb, id: string): CollaborationConversation | null {
-  return id.startsWith("native:") ? nativeConversation(db, id) : new OutwardAcpSessionRepository(db.raw).get(id);
+function conversation(db: BridgeDb, id: string, actorId?: string): CollaborationConversation | null {
+  return id.startsWith("native:")
+    ? nativeConversations(db, id).find(s => actorId === undefined || s.native?.actorId === actorId) ?? null
+    : new OutwardAcpSessionRepository(db.raw).get(id);
 }
 
 const endpoint = (session: CollaborationConversation): Endpoint => ({
@@ -149,19 +144,25 @@ function delivery(session: CollaborationConversation, address: Endpoint) {
 export function bindNativeCollaborationRun(db: BridgeDb, surface: string, chatKey: string, runId: string, actorId: string | number | undefined,
   chatId: string | number, chatType: string, threadId?: string | number | null): void {
   const id = nativeId(surface, chatKey);
-  const native = nativeConversation(db, id)?.native;
-  if (native && native.actorId === String(actorId)) db.setSetting(nativeRunKey(id), JSON.stringify({ runId, actorId: native.actorId,
-    delivery: { chatId: String(chatId), chatType, ...(threadId == null ? {} : { threadId: String(threadId) }) } }));
+  const native = conversation(db, id, String(actorId))?.native;
+  const coordinates = { chatId: String(chatId), chatType, ...(threadId == null ? {} : { threadId: String(threadId) }) };
+  if (native && native.chatId === coordinates.chatId && native.chatType === chatType && nativeChatKey(surface, coordinates) === chatKey)
+    db.setSetting(nativeRunKey(id), JSON.stringify({ runId, actorId: native.actorId, workspace: native.workspace, delivery: coordinates }));
 }
 
-function nativeRunDelivery(db: BridgeDb, session: CollaborationConversation, runId: string): Endpoint["delivery"] {
-  const binding = JSON.parse(db.getSetting(nativeRunKey(session.sessionId)) ?? "null");
-  return session.native && binding?.runId === runId && binding.actorId === session.native.actorId ? binding.delivery : undefined;
+function nativeRunConversation(db: BridgeDb, id: string, runId: string): CollaborationConversation | null {
+  try {
+    const binding = JSON.parse(db.getSetting(nativeRunKey(id)) ?? "null");
+    if (binding?.runId !== runId || typeof binding.actorId !== "string" || !binding.delivery) return null;
+    const session = conversation(db, id, binding.actorId);
+    if (!session?.native || session.cwd !== binding.workspace || nativeChatKey(session.native.surfaceIdentity, binding.delivery) !== session.conversationId ||
+        binding.delivery.chatId !== session.native.chatId || binding.delivery.chatType !== session.native.chatType) return null;
+    return { ...session, native: { ...session.native, ...binding.delivery, threadId: binding.delivery.threadId } };
+  } catch { return null; }
 }
 
 export function nativeCollaborationRunSession(db: BridgeDb, surface: string, chatKey: string, runId: string): string | undefined {
-  const session = nativeConversation(db, nativeId(surface, chatKey));
-  return session && nativeRunDelivery(db, session, runId) ? session.sessionId : undefined;
+  return nativeRunConversation(db, nativeId(surface, chatKey), runId)?.sessionId;
 }
 
 function canonicalWorkspace(cwd: string): boolean {
@@ -170,33 +171,26 @@ function canonicalWorkspace(cwd: string): boolean {
 }
 
 /** Derive the outward client's workspace from the active Run, never from a
- * caller-supplied cwd or actor ID. Native surfaces need explicit grants. */
+ * caller-supplied cwd or actor ID. Native surfaces use the admitted Run's actor. */
 function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): CollaborationConversation {
   if (!db.hasActiveRunFence(authority.runId, authority.provider, authority.lane) ||
       db.getSetting("outward-stop-fence:" + authority.lane.chatKey) ||
       db.getSetting("outward-cancel:" + authority.runId)) {
     throw new Error("collaboration requires an active authorised outward Run");
   }
-  const source = conversation(db, authority.sessionId);
+  const source = authority.sessionId.startsWith("native:")
+    ? nativeRunConversation(db, authority.sessionId, authority.runId) : conversation(db, authority.sessionId);
   if (!source || source.archivedAt || source.conversationId !== authority.lane.chatKey ||
       endpoint(source).surfaceIdentity !== authority.lane.surface ||
       !canonicalWorkspace(source.cwd)) throw new Error("collaboration source Workstream authority lost");
-  if (source.native) {
-    const coordinates = nativeRunDelivery(db, source, authority.runId);
-    if (!coordinates) throw new Error("collaboration source Workstream authority lost");
-    return { ...source, native: { ...source.native, ...coordinates, threadId: coordinates.threadId } };
-  }
   return source;
 }
 
 export function discoverWorkstreams(db: BridgeDb, authority: CollaborationRunAuthority): Array<{ sessionId: string; title: string | null }> {
   return db.runInTransaction(() => {
     const source = activeSource(db, authority);
-    const grants = nativeGrants();
-    const native = grants.filter(g => g.workspace === source.cwd)
-      .map(g => nativeConversation(db, nativeId(g.surfaceIdentity, g.chatKey), grants))
-      .filter((session): session is CollaborationConversation => session !== null);
-    return [...new OutwardAcpSessionRepository(db.raw).list(source.cwd), ...native]
+    const native = nativeConversations(db).filter(s => s.cwd === source.cwd);
+    return [...new OutwardAcpSessionRepository(db.raw).list(source.cwd), ...new Map(native.map(s => [s.sessionId, s])).values()]
       .filter(session => session.sessionId !== source.sessionId)
       .map(session => ({ sessionId: session.sessionId, title: session.title ?? null }));
   });
@@ -209,8 +203,8 @@ function operationPayload(authority: CollaborationRunAuthority, source: Collabor
   return { version: 1, originRunId: authority.runId, source: endpoint(source), destination: endpoint(target), prompt };
 }
 
-function authorisedTarget(db: BridgeDb, source: CollaborationConversation, targetSessionId: string): CollaborationConversation {
-  const target = conversation(db, targetSessionId);
+function authorisedTarget(db: BridgeDb, source: CollaborationConversation, targetSessionId: string, actorId?: string): CollaborationConversation {
+  const target = conversation(db, targetSessionId, actorId);
   if (!target || target.archivedAt || target.cwd !== source.cwd || target.sessionId === source.sessionId) {
     throw new Error("collaboration destination is not an authorised active Workstream");
   }
@@ -252,7 +246,7 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, workspace: string, o
   });
   if (!created || !db.claimEventReceiptDispatch(receipt.id)) throw new Error("collaboration receipt admission lost");
   if (kind !== "question") {
-    const target = conversation(db, payload.destination.sessionId);
+    const target = conversation(db, payload.destination.sessionId, payload.destination.actorId);
     if (!target || !sameEndpoint(endpoint(target), payload.destination)) throw new Error("collaboration destination authority lost");
     db.enqueueMsg(payload.destination.surfaceIdentity, payload.destination.chatKey, {
       prompt: payload.prompt, ...delivery(target, payload.destination),
@@ -325,7 +319,7 @@ export function askWorkstream(db: BridgeDb, authority: CollaborationRunAuthority
       taskId = id;
     }
     const task = taskReceipt(db, taskId, source.cwd);
-    const target = authorisedTarget(db, source, task.payload.source.sessionId);
+    const target = authorisedTarget(db, source, task.payload.source.sessionId, task.payload.source.actorId);
     if (!sameEndpoint(task.payload.destination, endpoint(source)) || !sameEndpoint(task.payload.source, endpoint(target))) {
       throw new Error("question task authority lost");
     }
@@ -342,7 +336,7 @@ export function replyWorkstream(db: BridgeDb, authority: CollaborationRunAuthori
     if (!question || question.payload_json === "{}" || question.event_kind !== "question" || question.authority_scope !== source.cwd) throw new Error("question unavailable");
     const asked = JSON.parse(question.payload_json) as TaskPayload;
     const task = taskReceipt(db, asked.taskId, source.cwd);
-    const target = authorisedTarget(db, source, asked.source.sessionId);
+    const target = authorisedTarget(db, source, asked.source.sessionId, asked.source.actorId);
     const askingRun = db.getRun(asked.originRunId);
     if (!sameEndpoint(asked.destination, endpoint(source)) || !sameEndpoint(asked.source, endpoint(target)) ||
         !sameEndpoint(task.payload.source, asked.destination) || !sameEndpoint(task.payload.destination, asked.source) ||
@@ -422,8 +416,8 @@ function authorisedCollaboration(
       if (!coordinates || coordinates.chatId !== String(row.chatId) || coordinates.chatType !== row.chatType ||
           (coordinates.threadId ?? "") !== String(row.threadId ?? "")) return false;
     }
-    const source = conversation(db, payload.source.sessionId);
-    const target = conversation(db, payload.destination.sessionId);
+    const source = conversation(db, payload.source.sessionId, payload.source.actorId);
+    const target = conversation(db, payload.destination.sessionId, payload.destination.actorId);
     const origin = db.getRun(payload.originRunId);
     if (receipt.event_kind === "resume" && resumptionAuthority(db, receipt, payload) !== "authorised") return false;
     if (receipt.event_kind === "reply") {
@@ -451,7 +445,7 @@ export function authorisedOutwardCollaboration(db: BridgeDb, key: string, sessio
 }
 
 export function authorisedNativeCollaboration(db: BridgeDb, key: string, surface: string, row: NativeDeliveryRow, allowed: ReadonlySet<string>): boolean {
-  const session = nativeConversation(db, nativeId(surface, row.chatKey));
+  const session = conversation(db, nativeId(surface, row.chatKey), String(row.userId));
   const native = session?.native;
   return Boolean(session && native && allowed.has(native.actorId) && native.actorId === String(row.userId) &&
     authorisedCollaboration(db, key, session, row.prompt, undefined, row));
@@ -612,7 +606,7 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string, now
       if (current?.status !== "received") return;
       const authority = resumptionAuthority(db, current, payload);
       if (authority === "waiting") return;
-      const target = conversation(db, payload.destination.sessionId);
+      const target = conversation(db, payload.destination.sessionId, payload.destination.actorId);
       if (authority !== "authorised" || !target || target.archivedAt || !sameEndpoint(endpoint(target), payload.destination)) {
         if (db.claimEventReceiptDispatch(receipt.id)) db.finishEventReceipt(receipt.id, { status: "cancelled", error_class: "originating context unavailable", preservePayload: true });
         return;
@@ -627,14 +621,15 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string, now
 }
 
 function visibleCollaborationRows(db: BridgeDb, session: CollaborationConversation, filter?: CollaborationMessageFilter) {
-  let grants: NativeGrant[] | undefined;
   return new EventReceiptRepository(db.raw)
     .listCollaborationMessages(session.cwd, session.sessionId, session.conversationId, endpoint(session).surfaceIdentity, filter)
     .flatMap(receipt => {
       const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+      const recipient = receipt.event_kind === "question" ? payload.destination : payload.source;
+      if (!sameEndpoint(endpoint(session), recipient)) return [];
       const authorised = [payload.source, payload.destination].every(address => {
         if (address.surfaceIdentity === OUTWARD_ACP_SURFACE) return true;
-        const current = nativeConversation(db, address.sessionId, grants ??= nativeGrants());
+        const current = conversation(db, address.sessionId, address.actorId);
         return current?.cwd === receipt.authority_scope && sameEndpoint(endpoint(current), address);
       });
       return authorised ? [{ receipt, payload }] : [];
@@ -695,15 +690,15 @@ export function listCollaborationMessages(db: BridgeDb, session: CollaborationCo
  * is ambiguous. Neither is retried because the transport may have accepted it. */
 export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: string, allowed: ReadonlySet<string>,
   send: (chatId: string, threadId: string | undefined, text: string) => Promise<unknown>): Promise<void> {
-  for (const grant of nativeGrants().filter(g => g.surfaceIdentity === surface && allowed.has(g.actorId))) {
-    const session = nativeConversation(db, nativeId(surface, grant.chatKey));
-    if (!session?.native) continue;
+  for (const session of nativeConversations(db)) {
+    if (!session.native || session.native.surfaceIdentity !== surface || !allowed.has(session.native.actorId)) continue;
+    const actorId = session.native.actorId;
     for (const { receipt: event, payload } of visibleCollaborationRows(db, session, { unclaimedDeliveryPrefix: WORKSTREAM_COLLABORATION_PREFIX })) {
       const message = projectCollaborationMessage(db, event, payload);
-      // Recheck the single event and current grant at both consequential boundaries.
+      // Recheck the single event and current actor at both consequential boundaries.
       // Do not reconstruct the retained inbox or read unrelated Run evidence.
       const authorised = () => {
-        const current = nativeConversation(db, session.sessionId);
+        const current = conversation(db, session.sessionId, actorId);
         return current?.native && allowed.has(current.native.actorId) &&
           visibleCollaborationRows(db, current, { receiptId: event.id }).length ? current.native : undefined;
       };

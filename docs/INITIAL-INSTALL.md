@@ -144,7 +144,7 @@ modify the immutable release, database inventory, credentials, or sudo policy.
    - `SLACK_ALLOWED_USER_IDS`
 
    Include only configured adapters' effective assignments. Preserve existing
-   values exactly; do not broaden the allowlists or create collaboration grants.
+   values exactly; do not broaden the allowlists.
    Verify readability as the actual non-root runtime user.
 4. In each selected native adapter's existing unit fragment, and the outward
    capacity worker if present, insert
