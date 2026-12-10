@@ -434,7 +434,7 @@ export class BridgeEngine {
   async recoverPendingQueues(): Promise<void> {
     if (isShutdownRequested()) return;
     admitCollaborationResumptions(this.db, this.surfaceIdentity);
-    const passive = process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE && this.surfaceIdentity !== "acp:outward"
+    const passive = this.surfaceIdentity !== "acp:outward"
       ? deliverNativeCollaborationMessages(this.db, this.surfaceIdentity, this.opts.allowedUserIds,
           (chatId, threadId, text) => this.sendText(chatId, { text, message_thread_id: threadId }))
       : Promise.resolve();
@@ -554,13 +554,13 @@ export class BridgeEngine {
   async handleInteractiveMessages(messages: InteractiveTurnInput[]): Promise<ExecutionOutcome> {
     let primaryMessage = messages.find((message) => message.text) ?? messages[0];
     if (!primaryMessage || !this.opts.allowedUserIds.has(primaryMessage.actorId)) return "failed";
-    if (messages.some((message) => message.surfaceIdentity !== this.surfaceIdentity || message.chatKey !== primaryMessage.chatKey)) {
-      throw new Error("interactive media group crossed surface or conversation boundary");
+    if (messages.some((message) => message.surfaceIdentity !== this.surfaceIdentity || message.chatKey !== primaryMessage.chatKey || message.actorId !== primaryMessage.actorId)) {
+      throw new Error("interactive media group crossed surface, conversation or actor boundary");
     }
 
-    if (process.env.AGENT_BRIDGE_COLLABORATION_GRANTS_FILE && !primaryMessage.queueOnly &&
+    if (!primaryMessage.queueOnly &&
         (!primaryMessage.scheduledOccurrenceKey || primaryMessage.scheduledOccurrenceKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX))) {
-      observeNativeCollaboration(this.db, primaryMessage, realpathSync(this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir()));
+      observeNativeCollaboration(this.db, primaryMessage, this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir());
     }
     const routing = primaryMessage.providerRouting;
     const initialThreadId = primaryMessage.threadId;
@@ -1054,7 +1054,9 @@ export class BridgeEngine {
         if (inputIds().some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
         if (!collaborationAuthorised()) throw new LostExecutionLeaseError();
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
-        bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, userId, chatId, chatType, threadId);
+        if (collaborationKey || scheduledOccurrenceKeys.every(key => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)))
+          bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId,
+            this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir(), userId, chatId, chatType, threadId);
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
             this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);
@@ -1082,6 +1084,7 @@ export class BridgeEngine {
         prompt: augmentContext ? `${augmentContext.activePrompt}\n\n${prompt}` : prompt,
         attachments: [...attachments],
         activeRowIds: [...claimedPendingIds],
+        actorId: userId == null ? undefined : String(userId),
       });
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
@@ -1525,7 +1528,8 @@ export class BridgeEngine {
       const activeIds = new Set(task.activeRowIds ?? []);
       const pendingRows = () => {
         const rows = this.db.dequeueMsgs(this.surfaceIdentity, chatKey).filter(row => !activeIds.has(row.id));
-        const boundary = rows.findIndex(row => requiresIndependentQueueRun(row.scheduledOccurrenceKey));
+        const boundary = rows.findIndex(row => requiresIndependentQueueRun(row.scheduledOccurrenceKey) ||
+          (task.actorId !== undefined && String(row.userId) !== task.actorId));
         return boundary < 0 ? rows : rows.slice(0, boundary);
       };
       const persistFallback = () => {
@@ -1538,7 +1542,7 @@ export class BridgeEngine {
         resumeAmendedTask = persistFallback();
         return null;
       }
-      const rows = this.db.claimSteerableMsgs(lane);
+      const rows = this.db.claimSteerableMsgs(lane, task.actorId);
       if (!rows.length) {
         resumeAmendedTask = hasQueuedAttachments() && persistFallback();
         return null;

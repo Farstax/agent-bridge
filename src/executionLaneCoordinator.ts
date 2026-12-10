@@ -36,6 +36,7 @@ export interface AugmentedTask {
   prompt: string;
   attachments: string[];
   activeRowIds?: number[];
+  actorId?: string;
 }
 
 export interface LaneDrainer {

@@ -1277,6 +1277,9 @@ export class BridgeDb {
       // Independent operations carry their own authority and cannot be merged.
       const boundary = rows.findIndex((row) => requiresIndependentQueueRun(row.scheduledOccurrenceKey));
       if (boundary >= 0) rows.splice(boundary === 0 ? 1 : boundary);
+      // Coalescing must never assign another actor's input to this Run.
+      const actorBoundary = rows.findIndex(row => row.userId !== rows[0]?.userId);
+      if (actorBoundary > 0) rows.splice(actorBoundary);
       if (rows.length === 0) return [];
       const claimedAt = new Date().toISOString();
       const claim = this.raw.prepare(`
@@ -1295,14 +1298,14 @@ export class BridgeDb {
 
   /** Claim the leading queued text of a busy lane for its running turn. Files,
    * wakes and side questions need their own Run, and nothing overtakes them. */
-  claimSteerableMsgs(handle: ExecutionLaneHandle): ReturnType<BridgeDb["claimPendingMsgs"]> {
+  claimSteerableMsgs(handle: ExecutionLaneHandle, actorId?: string): ReturnType<BridgeDb["claimPendingMsgs"]> {
     return this.runInTransaction(() => {
       const queued = this.raw.prepare(`
-        SELECT id, scheduled_occurrence_key AS key, attachments_json AS attachments, admitted_run_id AS admitted, steered_run_id AS steered
+        SELECT id, user_id AS userId, scheduled_occurrence_key AS key, attachments_json AS attachments, admitted_run_id AS admitted, steered_run_id AS steered
         FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' ORDER BY id ASC
-      `).all(handle.surface, handle.chatKey) as Array<{ id: number; key: string | null; attachments: string | null; admitted: string | null; steered: string | null }>;
+      `).all(handle.surface, handle.chatKey) as Array<{ id: number; userId: string | null; key: string | null; attachments: string | null; admitted: string | null; steered: string | null }>;
       const boundary = queued.findIndex((row) => row.admitted || row.steered || JSON.parse(row.attachments || "[]").length > 0
-        || requiresIndependentQueueRun(row.key));
+        || requiresIndependentQueueRun(row.key) || (actorId !== undefined && String(row.userId) !== actorId));
       const ids = (boundary < 0 ? queued : queued.slice(0, boundary)).map((row) => row.id);
       return ids.length ? this.claimPendingMsgs(handle, ids) : [];
     });

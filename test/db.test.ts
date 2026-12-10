@@ -56,6 +56,22 @@ describe("BridgeDb ordinary Run state", () => {
     expect(db.unlock(lane)).toBe(true);
   });
 
+  it("does not coalesce or steer another authenticated actor's shared-chat input into a Run", () => {
+    const surface = "telegram:interactive", chat = "shared-chat";
+    const lane = db.acquireLock(surface, chat)!;
+    const enqueue = (userId: string) => db.enqueueMsg(surface, chat, { prompt: "input", chatId: 1, chatType: "group", userId });
+    const a = enqueue("111"), b = enqueue("222"), a2 = enqueue("111");
+    expect(db.claimSteerableMsgs(lane, "222")).toEqual([]);
+    expect(db.claimSteerableMsgs(lane, "111").map(row => row.id)).toEqual([a]);
+    expect(db.completePendingMsgs(lane, [a])).toBe(true);
+    expect(db.claimSteerableMsgs(lane, "111")).toEqual([]);
+    expect(db.claimPendingMsgs(lane).map(row => row.id)).toEqual([b]);
+    expect(db.completePendingMsgs(lane, [b])).toBe(true);
+    expect(db.claimPendingMsgs(lane).map(row => row.id)).toEqual([a2]);
+    expect(db.completePendingMsgs(lane, [a2])).toBe(true);
+    expect(db.unlock(lane)).toBe(true);
+  });
+
   it("persists an ordinary Run and its lifecycle events", () => {
     db.insertRun("run-1", { surfaceIdentity: "telegram:interactive", chatKey: "chat-1" }, "codex");
     db.insertEvent("run-1", 1, "provider_started", new Date().toISOString(), { provider: "codex" });

@@ -21,7 +21,7 @@ import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseEnv } from "node:util";
 import { nativeActorIds } from "../src/interactiveEnv.js";
-import { bindNativeCollaborationRun, nativeCollaborationRunSession } from "../src/workstreamCollaboration.js";
+import { nativeCollaborationRunSession } from "../src/workstreamCollaboration.js";
 import { BridgeEngine } from "../src/engine.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../src/platform.js";
 import { openDb } from "../src/db.js";
@@ -264,8 +264,6 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     expect(nativeActorIds("telegram:interactive", env)).toEqual(["12345", "12346"]);
     expect(env.BRIDGE_TELEGRAM_ACTOR_FILES).toBe(actorFile);
     expect(nativeActorIds("telegram:interactive", env, true)).toEqual(["12345", "12346"]);
-    const grantFile = join(fixture.root, "grants.json");
-    writeFileSync(grantFile, JSON.stringify([{ workspace: fixture.root, surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345" }]));
     const db = openDb(dbPath, { serviceId: "telegram:interactive", runId: "native-actor-upgrade" });
     const owner = `${process.getuid!()}:${process.getgid!()}`;
     try {
@@ -275,29 +273,32 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       for (const path of privateFiles) expect(() => readFileSync(path)).toThrow(/EACCES/);
       expect(nativeActorIds("telegram:interactive", env, true)).toEqual(["12345", "12346"]);
       for (const key of ["BRIDGE_CURRENT_RELEASE_DIR", "BRIDGE_TELEGRAM_ACTOR_FILES", "TELEGRAM_ALLOWED_USER_IDS"]) vi.stubEnv(key, env[key]);
-      vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
       const platform: MessagingPlatform = {
         capabilities: SAFE_SURFACE_CAPABILITIES,
         async sendMessage() { return {}; }, async editMessageText() { return {}; }, async sendChatAction() { return {}; },
         async answerCallbackQuery() { return {}; }, async setMyCommands() { return {}; }, async sendDocument() {}, async sendPhoto() {},
       };
       const engine = new BridgeEngine({
-        kind: "codex", surfaceIdentity: "telegram:interactive", botConfig: { command: "", modelPreference: [] },
+        kind: "codex", surfaceIdentity: "telegram:interactive", botConfig: { command: "codex", modelPreference: [] },
         allowedUserIds: new Set(nativeActorIds("telegram:interactive", env)), workingDir: fixture.root,
         executionMode: "safe", pollIntervalMs: 1000, hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
-      }, db, platform);
+      }, db, platform, {
+        runProviderInvocation: async (_kind, _invocation, _cwd, _options, _request, identities) => {
+          const session = () => nativeCollaborationRunSession(db, "telegram:interactive", "12345", identities.runId);
+          expect(session()).toBe('native:["telegram:interactive","12345"]');
+          expect(nativeCollaborationRunSession(db, "telegram:interactive", "12345", "forged-run")).toBeUndefined();
+          execFileSync("sudo", ["-n", "tee", actorFile], { input: "TELEGRAM_ALLOWED_USER_IDS=12346\n" });
+          expect(session()).toBeUndefined();
+          execFileSync("sudo", ["-n", "tee", actorFile], { input: "TELEGRAM_ALLOWED_USER_IDS=12345\n" });
+          execFileSync("sudo", ["-n", "chmod", "000", actorFile]);
+          expect(session()).toBeUndefined();
+          execFileSync("sudo", ["-n", "rm", actorFile]);
+          expect(session()).toBeUndefined();
+          return { text: "ordinary result", sessionId: "upgraded-native-session", stopReason: "end_turn" };
+        },
+      });
       await expect(engine.handleInteractiveTurn({ surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345",
-        messageId: "authenticated", text: "/help", delivery: { chatId: "12345", chatType: "private" }, attachments: [] })).resolves.toBe("committed");
-      bindNativeCollaborationRun(db, "telegram:interactive", "12345", "existing-actor-run", "12345", "12345", "private");
-      const session = () => nativeCollaborationRunSession(db, "telegram:interactive", "12345", "existing-actor-run");
-      expect(session()).toBe('native:["telegram:interactive","12345"]');
-      execFileSync("sudo", ["-n", "tee", actorFile], { input: "TELEGRAM_ALLOWED_USER_IDS=12346\n" });
-      expect(session()).toBeUndefined();
-      execFileSync("sudo", ["-n", "tee", actorFile], { input: "TELEGRAM_ALLOWED_USER_IDS=12345\n" });
-      execFileSync("sudo", ["-n", "chmod", "000", actorFile]);
-      expect(session()).toBeUndefined();
-      execFileSync("sudo", ["-n", "rm", actorFile]);
-      expect(session()).toBeUndefined();
+        messageId: "authenticated", text: "Coordinate work", delivery: { chatId: "12345", chatType: "private" }, attachments: [] })).resolves.toBe("committed");
     } finally {
       execFileSync("sudo", ["-n", "chown", owner, ...privateFiles, ...(existsSync(actorFile) ? [actorFile] : [])]);
       vi.unstubAllEnvs();
