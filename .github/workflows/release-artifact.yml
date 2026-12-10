@@ -3,6 +3,9 @@ name: Release Artifact
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - '.github/workflows/release-artifact.yml'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -27,12 +30,12 @@ jobs:
       - name: Checkout the exact event head
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Verify the exact event head
         run: test "$(git rev-parse HEAD)" = "${EXPECTED_SHA}"
         env:
-          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -93,11 +96,11 @@ jobs:
             }
 
       - name: Install offline recovery integration runtime
-        if: github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true'
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')
         run: sudo apt-get update && sudo apt-get install --yes systemd-container
 
       - name: Run real offline recovery isolation test
-        if: github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true'
+        if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')
         run: RUN_NSPAWN_QUALIFICATION=1 npm test -- --run test/recoveryCopyIsolation.test.ts
 
       - name: Reuse exact-tree successful PR qualification
@@ -165,7 +168,7 @@ jobs:
             }
 
       - name: Run repository qualification gate
-        if: (github.event_name != 'push' || steps.reuse.outputs.reuse != 'true') && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')
+        if: github.event_name != 'pull_request' && (github.event_name != 'push' || steps.reuse.outputs.reuse != 'true') && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')
         run: npm run qualify:local
         env:
           NODE_OPTIONS: "--max-old-space-size=3072"
@@ -188,7 +191,7 @@ jobs:
           set -Eeuo pipefail
           commit="$(git rev-parse HEAD)"
           tree="$(git rev-parse HEAD^{tree})"
-          builder_head="${{ github.sha }}"
+          builder_head="${{ github.event.pull_request.head.sha || github.sha }}"
           database_schema_version="$(node --input-type=module -e 'import("./dist/db/schema.js").then((m) => console.log(m.CURRENT_SCHEMA_VERSION))')"
           root="$RUNNER_TEMP/agent-bridge-release"
           archive="$RUNNER_TEMP/agent-bridge-${commit}.tar.gz"
@@ -310,6 +313,28 @@ jobs:
           test -x "$verify_root/bin/agent-bridge-outcome"
           test -f "$verify_root/scripts/agent-bridge-scratch.ts"
           test -x "$verify_root/bin/agent-bridge-scratch"
+          # Exercise each shipped Run command from the extracted production-only tree.
+          # An absent Run context must reach the command's own rejection, not fail to launch.
+          (
+            cd "$verify_root"
+            test "$(id -u)" -ne 0
+            for helper in context routines wait outcome scratch sensors inspect workstream; do
+              command="agent-bridge-$helper"
+              test -f "scripts/$command.ts"
+              test -x "bin/$command"
+              status=0
+              output="$(timeout 30s env -i PATH="$PATH" HOME="$verify_root" "./bin/$command" 2>&1)" || status=$?
+              if [[ "$status" != 1 || "$output" != "$command: "* ]]; then
+                printf '%s failed archived command smoke check (exit %s): %s\n' "$command" "$status" "$output" >&2
+                exit 1
+              fi
+              printf '%s reached its own command validation\n' "$command"
+            done
+            status=0
+            output="$(timeout 30s env -i PATH="$PATH" HOME="$verify_root" ./bin/agent-bridge-workstream list 2>&1)" || status=$?
+            test "$status" = 1
+            test "$output" = "agent-bridge-workstream: AGENT_BRIDGE_RUN_ID is required"
+          )
           test ! -e "$verify_root/bin/agent-bridge-review"
           test ! -e "$verify_root/dist/acpReview.js"
           node --input-type=module - "$verify_root/manifest.json" <<'NODE'
@@ -357,6 +382,7 @@ jobs:
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
       - name: Upload qualified release artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: agent-bridge-release-${{ github.sha }}
