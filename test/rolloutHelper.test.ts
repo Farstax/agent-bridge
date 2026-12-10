@@ -167,6 +167,12 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       writeFileSync(join(fragments, unit), legacy.replaceAll("BRIDGE_USER", "rollout-test"), { mode: 0o644 });
     }
     const { currentPointer, releaseDir } = prepareImmutableRelease(fixture, fixture.previousCommit);
+    for (const unit of nativeUnits) {
+      const path = join(dirname(releaseDir), fixture.previousCommit, "systemd", unit);
+      chmodSync(path, 0o644);
+      writeFileSync(path, readFileSync(join(fragments, unit), "utf8").replace("User=rollout-test\n", "User=BRIDGE_USER\n"));
+      chmodSync(path, 0o444);
+    }
     if (legacyRoot) {
       // Exercise the real pre-feature configure_host output, not a new installer over active state.
       execFileSync("python3", ["-c", [
