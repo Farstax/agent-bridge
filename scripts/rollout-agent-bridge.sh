@@ -1068,12 +1068,13 @@ try:
     if not existing:
         update(actors_path, canonical, 0o644)
     subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
+    # Publish recovery evidence before changing any release-matched configuration.
+    os.replace(stage, rollback)
     for path, text in unit_updates.items():
         update(path, text, stat.S_IMODE(path.stat().st_mode))
     for path, text in updates.items():
         update(path, text, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
     subprocess.run([systemctl, "daemon-reload"], check=True)
-    os.replace(stage, rollback)
 except Exception:
     for path, original in reversed(changed):
         if original is None:
@@ -1082,6 +1083,7 @@ except Exception:
             publish(path, *original)
     subprocess.run([systemctl, "daemon-reload"], check=True)
     shutil.rmtree(stage, ignore_errors=True)
+    shutil.rmtree(rollback, ignore_errors=True)
     raise
 print("converged standalone native actor configuration")
 PY
