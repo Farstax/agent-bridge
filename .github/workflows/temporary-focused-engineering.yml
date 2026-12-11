@@ -1,0 +1,24 @@
+name: Focused engineering verification (temporary)
+on:
+  pull_request:
+    types: [synchronize]
+permissions:
+  contents: read
+jobs:
+  focused:
+    if: github.event.pull_request.draft && github.event.pull_request.number == 1361
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npm test -- test/rolloutHelper.test.ts -t "converges existing standalone native authority"
+      - run: npm test -- test/engine.test.ts test/idleUpgradeAdmission.test.ts test/runContinuation.test.ts test/acpOutwardQueueDrain.test.ts test/initialInstall.test.ts
+        if: always()
+      - run: AGENT_BRIDGE_QUALIFY_SCOPE=static npm run qualify:local
+        if: always()
