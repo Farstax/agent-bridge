@@ -150,7 +150,7 @@ function runAuthorizedRollout(fixture: Fixture, authorizationFile: string, overr
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
 
-  it.each([[false, false], [true, false], ["configuration", false], [false, true], [true, true]] as const)("converges existing standalone native authority across release activation (rollback=%s mixed=%s)", async (rollback, legacyMixed) => {
+  it.each([[false, false], [true, false], ["configuration", false], ["interrupted-publication", false], [false, true], [true, true]] as const)("converges existing standalone native authority across release activation (rollback=%s mixed=%s)", async (rollback, legacyMixed) => {
     const fixture = createFixture();
     const nativeUnits = units.filter(unit => unit !== "agent-bridge-health.service");
     const actorFile = join(fixture.envDir, "agent-bridge-native-actors");
@@ -230,7 +230,7 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     }
     expect(existsSync(actorFile)).toBe(legacyMixed);
     const originalConfig = new Map([...privateFiles, ...nativeUnits.map(unit => join(fragments, unit))].map(path => [path, readFileSync(path, "utf8")]));
-    const result = runRollout(fixture, rollback === "configuration" ? "native-actors-reload" : rollback ? "cleanup-timer" : undefined, undefined, {
+    const result = runRollout(fixture, rollback === "configuration" ? "native-actors-reload" : rollback === "interrupted-publication" ? "native-actors-killed" : rollback ? "cleanup-timer" : undefined, undefined, {
       AGENT_BRIDGE_DEPLOYER_MODE: "1",
       AGENT_BRIDGE_DEPLOY_ARTIFACT_SHA256: "b".repeat(64),
       AGENT_BRIDGE_DEPLOY_ENVIRONMENT: "production-content-crawler",
