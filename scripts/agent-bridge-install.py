@@ -645,8 +645,6 @@ def configure_host(
         fail("an allowed Telegram, Discord or Slack user ID must be configured")
     actors_path = DEFAULTS_DIR / "agent-bridge-native-actors"
     safe_write(actors_path, render_env(actors), 0o644)
-    for adapter in ("TELEGRAM", "DISCORD", "SLACK"):
-        shared[f"BRIDGE_{adapter}_ACTOR_FILES"] = str(actors_path)
     safe_write(DEFAULTS_DIR / "agent-bridge-shared", render_env(shared), 0o600)
     safe_write(DEFAULTS_DIR / "agent-bridge-release", render_env({"BRIDGE_CURRENT_RELEASE_DIR": str(current)}), 0o600)
 
@@ -661,6 +659,8 @@ def configure_host(
         os.chmod(db_path.parent, 0o750)
         defaults_path = DEFAULTS_DIR / defaults_name
         settings = service_values(env, defaults_path, db_path, token_keys)
+        adapter = "TELEGRAM" if db_name == "interactive" else db_name.removesuffix("-interactive").upper()
+        settings[f"BRIDGE_{adapter}_ACTOR_FILES"] = str(actors_path)
         if db_name == "slack-interactive":
             settings["SLACK_STATUS_FILE"] = str(db_path.parent / "slack-status.json")
         safe_write(defaults_path, render_env(settings), 0o600)
