@@ -1972,8 +1972,13 @@ describe("BridgeEngine", () => {
         const index = advertised.length;
         const env = options.contextEnv;
         advertised.push(Boolean(env?.AGENT_BRIDGE_WORKSTREAM_COMMAND));
-        try { requestWorkstreamCollaboration(["list"], env); accepted.push(true); }
-        catch { accepted.push(false); }
+        if (index === 2 && revoked) {
+          expect(() => requestWorkstreamCollaboration(["list"], env)).toThrow();
+          accepted.push(false);
+        } else {
+          requestWorkstreamCollaboration(["list"], env);
+          accepted.push(true);
+        }
         if (index === 0 && queued) await gate;
         if (index === 1) {
           requestAgentBridgeOutcome(["continue", "--after-seconds", "5", "--reason", "finish pending work"], env);
