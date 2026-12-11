@@ -2017,7 +2017,7 @@ describe("BridgeEngine", () => {
         expect(advertised).toEqual([true, true]);
         const wake = listRunContinuations(db, surfaceIdentity).find(w => w.state === "pending")!;
         expect(wake.nativeActor).toEqual({ actorId: "42", workspace: process.cwd() });
-        expect(wake.delivery).toMatchObject({ chatId: -100, chatType: "supergroup", threadId: "17" });
+        expect(wake.delivery).toMatchObject({ chatId: "-100", chatType: "supergroup", threadId: "17" });
         const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)!;
         expect(claim).toBeTruthy();
         const successor = buildTelegramRunContinuationTurn(claim, "43");
@@ -2035,6 +2035,58 @@ describe("BridgeEngine", () => {
         expect(accepted).toEqual([true, true, !revoked]);
       } finally {
         release();
+        vi.unstubAllEnvs();
+        rmSync(actorDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([false, true])("preserves admitted native actor across provider capacity recovery (revoked=%s)", async (revoked) => {
+      const { claimDueRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
+      const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+      const surfaceIdentity = "telegram:interactive", chatKey = "-100:17";
+      const actorDir = mkdtempSync(join(tmpdir(), "capacity-actors-"));
+      const actorFile = join(actorDir, "actors.env");
+      writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43,42\n");
+      vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", actorFile);
+      vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", process.cwd());
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "43,42");
+      const advertised: boolean[] = [];
+      const runCli = vi.fn().mockImplementation(async (_cmd: string, _args: string[], _cwd: string, options: any) => {
+        const env = options.contextEnv;
+        advertised.push(Boolean(env?.AGENT_BRIDGE_WORKSTREAM_COMMAND));
+        if (advertised.length === 1) {
+          requestWorkstreamCollaboration(["list"], env);
+          throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+        }
+        if (revoked) expect(() => requestWorkstreamCollaboration(["list"], env)).toThrow();
+        else requestWorkstreamCollaboration(["list"], env);
+        requestAgentBridgeOutcome(["complete", "--evidence", "turn complete"], env);
+        return cursorResult("done", "capacity-native-session");
+      });
+      const engine = new BridgeEngine({
+        surfaceIdentity, kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["43", "42"]), busyMessageMode: "queue",
+        executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+        fullConfig: makeFullConfig(dbPath),
+      }, db, makeMockClient(), acpEngineExec(runCli));
+      try {
+        const result = await engine.handleInteractiveTurn({
+          surfaceIdentity, chatKey, actorId: "42", messageId: "capacity-native-1", text: "work",
+          delivery: { chatId: -100, chatType: "supergroup" }, threadId: "17", attachments: [],
+        }, {
+          providers: ["grok"], available: () => true, engineForProvider: () => engine,
+          deferCapacity: true, notify: () => {}, onFallback: () => {},
+        });
+        expect(result).toBe("queued");
+        const wake = listRunContinuations(db, surfaceIdentity).find(w => w.capacityWait && w.state === "pending")!;
+        expect(wake.nativeActor).toEqual({ actorId: "42", workspace: process.cwd() });
+        expect(wake.delivery).toMatchObject({ chatId: "-100", chatType: "supergroup", threadId: "17" });
+        const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)!;
+        expect(claim.claimToken).toBeTruthy();
+        if (revoked) writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43\n");
+        await engine.recoverPendingQueue(chatKey, claim.id, claim.claimToken);
+        expect(advertised).toEqual([true, !revoked]);
+      } finally {
         vi.unstubAllEnvs();
         rmSync(actorDir, { recursive: true, force: true });
       }
