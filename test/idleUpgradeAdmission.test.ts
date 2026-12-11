@@ -195,6 +195,66 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
   });
 
+  it.each(["question", "queued", "yielded", "delivery"] as const)(
+    "admits an interruptible rollout over durable same-surface collaboration (%s)",
+    (kind) => {
+      const source = { surfaceIdentity: identity.surfaceIdentity, chatKey: "origin", sessionId: "origin-session" };
+      const destination = { ...identity, sessionId: "destination-session" };
+      const receipt = db.createEventReceipt({
+        ...event, source: "workstream-collaboration",
+        event_kind: kind === "question" || kind === "delivery" ? kind : "task",
+        event_id: kind, idempotency_key: "workstream-collaboration:v1:" + kind,
+        authority_scope: dir,
+        payload_json: kind === "delivery" ? "{}" : JSON.stringify({ source, destination }),
+      });
+      expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+      if (kind === "queued") {
+        db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, {
+          prompt: "accepted task", chatId: destination.sessionId, chatType: "acp",
+          scheduledOccurrenceKey: "workstream-collaboration:v1:" + receipt.id,
+        });
+      } else if (kind === "yielded") {
+        db.insertRun("run-yielded", identity, "claude");
+        db.linkEventReceiptRun(receipt.id, "run-yielded");
+        db.updateRunCompleted("run-yielded", "partial", null);
+        db.setSetting("run-continuation:v1:yielded", continuation("yielded", "pending"));
+      }
+      const before = db.getEventReceipt(receipt.id);
+      expect(readIdleUpgradeState(path)).toBe("deferred_busy");
+      const result = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
+      expect(result.state).toBe("admitted");
+      if (result.state !== "admitted") throw new Error("guarded rollout admission missing");
+      expect(db.getEventReceipt(receipt.id)).toEqual(before);
+      expect(() => db.createEventReceipt(event)).toThrow("agent_bridge_idle_maintenance_deferred_busy");
+      db.runInTransaction(() => reconcileContainedMixedCollaboration(db, "cutover"));
+      if (kind === "delivery") {
+        expect(db.getEventReceipt(receipt.id)?.status).toBe("ambiguous");
+        expect(db.raw.prepare("SELECT status, subject_id FROM reconciliation_audit WHERE kind = 'collaboration_delivery'").all())
+          .toEqual([{ status: "completed", subject_id: String(receipt.id) }]);
+      } else {
+        expect(db.getEventReceipt(receipt.id)).toEqual(before);
+        if (kind === "queued") expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(1);
+        if (kind === "yielded") expect(JSON.parse(db.getSetting("run-continuation:v1:yielded")!)).toMatchObject({ state: "pending" });
+      }
+      expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
+    },
+  );
+
+  it("still defers an uncorrelated same-surface collaboration task claim", () => {
+    const receipt = db.createEventReceipt({
+      ...event, source: "workstream-collaboration", event_kind: "task",
+      event_id: "unproven", idempotency_key: "workstream-collaboration:v1:unproven",
+      authority_scope: dir,
+      payload_json: JSON.stringify({
+        source: { surfaceIdentity: identity.surfaceIdentity, chatKey: "origin", sessionId: "origin-session" },
+        destination: { ...identity, sessionId: "destination-session" },
+      }),
+    });
+    expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+    expect(tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true }))
+      .toEqual({ state: "deferred_busy", reason: "event_dispatch" });
+  });
+
   it("preserves live capacity claims even after expiry, and ambiguous dispatch", () => {
     const options = { interruptActive: true };
     const claim = db.acquireExecutionCapacity(2, "execution", "acquisition");
