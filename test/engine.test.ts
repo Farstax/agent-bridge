@@ -2,7 +2,7 @@ import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { rmSync } from "node:fs";
+import { rmSync, mkdtempSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
@@ -1960,7 +1960,7 @@ describe("BridgeEngine", () => {
       expect(capturedPrompts[1]).not.toContain("[Agent Bridge context]");
     });
 
-    it.each([[false, false], [true, false], [false, true]])("binds genuine topic messages and their ordinary wake to current native authority (queued=%s revoked=%s)", async (queued, revoked) => {
+    it.each([[false, false, false], [true, false, false], [false, true, false], [false, false, true]])("binds genuine topic messages and their ordinary wake to current native authority (queued=%s revoked=%s queuedWake=%s)", async (queued, revoked, queuedWake) => {
       const { buildTelegramRunContinuationTurn, claimDueRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
       const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
       const surfaceIdentity = "telegram:interactive", chatKey = "-100:17";
@@ -1995,8 +1995,11 @@ describe("BridgeEngine", () => {
       }, db, makeMockClient(), acpEngineExec(runCli));
       const turn = { surfaceIdentity, chatKey, actorId: "42", messageId: "native-1", text: "first",
         delivery: { chatId: -100, chatType: "supergroup" }, threadId: "17", attachments: [] };
-      vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", undefined);
-      vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", undefined);
+      const actorDir = mkdtempSync(join(tmpdir(), "native-actors-"));
+      const actorFile = join(actorDir, "actors.env");
+      writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43,42\n");
+      vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", actorFile);
+      vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", process.cwd());
       vi.stubEnv("AGENT_BRIDGE_INSTALLATION_ID", undefined);
       vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "43,42");
       try {
@@ -2013,19 +2016,27 @@ describe("BridgeEngine", () => {
         }
         expect(advertised).toEqual([true, true]);
         const wake = listRunContinuations(db, surfaceIdentity).find(w => w.state === "pending")!;
-        expect(wake).toBeTruthy();
+        expect(wake.nativeActor).toEqual({ actorId: "42", workspace: process.cwd() });
+        expect(wake.delivery).toMatchObject({ chatId: -100, chatType: "supergroup", threadId: "17" });
         const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)!;
         expect(claim).toBeTruthy();
         const successor = buildTelegramRunContinuationTurn(claim, "43");
         expect(successor.actorId).toBe("42");
-        if (revoked) vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "43");
-        await engine.handleInteractiveTurn(successor);
+        if (revoked) writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43\n");
+        if (queuedWake) {
+          const lock = db.acquireLock(surfaceIdentity, chatKey)!;
+          expect(await engine.handleInteractiveTurn(successor)).toBe("queued");
+          db.unlock(lock);
+        } else {
+          await engine.handleInteractiveTurn(successor);
+        }
         await engine.recoverPendingQueues();
         expect(advertised).toEqual([true, true, !revoked]);
         expect(accepted).toEqual([true, true, !revoked]);
       } finally {
         release();
         vi.unstubAllEnvs();
+        rmSync(actorDir, { recursive: true, force: true });
       }
     });
 
