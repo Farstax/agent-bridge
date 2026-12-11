@@ -76,8 +76,9 @@ const INTERRUPTIBLE_QUERIES = [
   "SELECT 1 FROM pending_messages WHERE state <> 'queued' LIMIT 1",
 ] as const;
 
-// Legacy obligations are reconciled only by the contained release owner, not
-// by a live adapter or generic idle probe. Match delivery by its existing key.
+// Legacy mixed obligations and unconfirmed deliveries are reconciled only by
+// the contained release owner. Durable same-surface questions, queues and
+// wakes are preserved; unrelated transient ingress still defers admission.
 const mixedCollaboration = (alias: string) => `${alias}.source = 'workstream-collaboration'
   AND json_extract(${alias}.payload_json, '$.source.surfaceIdentity') <> json_extract(${alias}.payload_json, '$.destination.surfaceIdentity')`;
 const mixedDeliveryKey = (alias: string) => `'workstream-collaboration:v1:' || json_array('delivery',
@@ -88,11 +89,30 @@ const dispatchQuery = "SELECT 1 FROM event_receipts WHERE status IN ('dispatchin
 const TRANSIENT_QUERIES = [
   reservationQuery,
   `SELECT 1 FROM event_receipts e WHERE e.status IN ('dispatching', 'run_created')
-    AND NOT COALESCE((${mixedCollaboration("e")}), 0)
-    AND NOT (e.source = 'workstream-collaboration' AND e.event_kind = 'delivery' AND EXISTS (
-      SELECT 1 FROM event_receipts m WHERE ${mixedCollaboration("m")}
-        AND m.event_kind IN ('task','reply','question') AND m.authority_scope = e.authority_scope
-        AND e.idempotency_key = ${mixedDeliveryKey("m")}))
+    AND NOT COALESCE((
+      ${mixedCollaboration("e")}
+      OR (e.source = 'workstream-collaboration' AND (
+        -- Delivery is never replayed; the contained owner records ambiguity.
+        e.event_kind = 'delivery'
+        OR (json_extract(e.payload_json, '$.source.surfaceIdentity') = json_extract(e.payload_json, '$.destination.surfaceIdentity')
+          AND (
+            -- An unanswered question has no running dispatch or queue claim.
+            (e.event_kind = 'question' AND e.status = 'dispatching' AND e.run_id IS NULL)
+            OR (e.event_kind IN ('task','reply','resume') AND (
+              EXISTS (SELECT 1 FROM pending_messages p
+                WHERE p.scheduled_occurrence_key = 'workstream-collaboration:v1:' || e.id
+                  AND p.surface = json_extract(e.payload_json, '$.destination.surfaceIdentity')
+                  AND p.chat_key = json_extract(e.payload_json, '$.destination.chatKey'))
+              OR (e.status = 'run_created' AND EXISTS (SELECT 1 FROM settings w
+                WHERE w.key LIKE 'run-continuation:v1:%'
+                  AND json_extract(w.value, '$.state') IN ('pending','claimed')
+                  AND json_extract(w.value, '$.surfaceIdentity') = json_extract(e.payload_json, '$.destination.surfaceIdentity')
+                  AND json_extract(w.value, '$.chatKey') = json_extract(e.payload_json, '$.destination.chatKey')
+                  AND e.run_id IN (json_extract(w.value, '$.originRunId'), json_extract(w.value, '$.successorRunId'))))
+            ))
+          ))
+      ))
+    ), 0)
     LIMIT 1`,
 ] as const;
 const ACTIVE_QUERIES = [...INTERRUPTIBLE_QUERIES, reservationQuery, dispatchQuery] as const;
@@ -367,9 +387,9 @@ export function reconcileContainedLegacyCapacityClaims(db: Database.Database, re
   }).immediate();
 }
 
-/** One-way legacy obligation disposition, inside the existing offline release
- * reconciliation after backup and writer containment. No delivery is attempted;
- * terminal task outcomes survive and only exact mixed-surface work is retired. */
+/** Existing offline release reconciliation, after backup and writer containment.
+ * Unconfirmed external delivery claims are terminal ambiguity, never replayed.
+ * Preserve same-surface work and terminal results; retire mixed obligations. */
 export function reconcileContainedMixedCollaboration(db: BridgeDb, reason: string): void {
   const raw = db.raw;
   const rows = raw.prepare(`SELECT e.id, e.event_kind, e.status, e.run_id, e.result_reference,
@@ -385,10 +405,15 @@ export function reconcileContainedMixedCollaboration(db: BridgeDb, reason: strin
       id: number; event_kind: string; status: string; run_id: string | null; result_reference: string | null;
       deliveryId: number | null; deliveryStatus: string | null; recipient: string;
     }>;
-  if (!rows.length) return;
+  const deliveries = raw.prepare(`SELECT id, status, authority_scope FROM event_receipts
+    WHERE source = 'workstream-collaboration' AND event_kind = 'delivery'
+      AND status IN ('dispatching','run_created') ORDER BY id`).all() as Array<{
+        id: number; status: string; authority_scope: string;
+      }>;
+  if (!rows.length && !deliveries.length) return;
   const { fence } = storedFence(raw);
   if (!fence || fence.bootId !== currentBootId() || readProcessStartTicks(fence.pid) !== fence.startTicks || !raw.inTransaction) {
-    throw new Error("mixed collaboration reconciliation requires the live guarded rollout transaction");
+    throw new Error("collaboration reconciliation requires the live guarded rollout transaction");
   }
   const now = Date.now();
   const at = new Date(now).toISOString();
@@ -398,26 +423,36 @@ export function reconcileContainedMixedCollaboration(db: BridgeDb, reason: strin
   if (rows.some(row => row.run_id && db.getRun(row.run_id)?.status === "running")) {
     throw new Error("mixed collaboration Run containment is unproven");
   }
-  // Only the offline writer holds this IMMEDIATE transaction. The existing
-  // cancellation owner needs the continuation UPDATE; restore its fence
-  // before commit, so another connection never observes it absent.
-  raw.exec(`DROP TRIGGER IF EXISTS ${TRIGGER_PREFIX}continuation_update`);
-  for (const { value } of raw.prepare("SELECT value FROM settings WHERE key LIKE 'run-continuation:v1:%'").all() as Array<{ value: string }>) {
-    const wake = parseRunContinuation(value);
-    if (!wake || !["pending","claimed"].includes(wake.state)) continue;
-    if (runIds.has(wake.originRunId) || runIds.has(wake.successorRunId ?? null) ||
-        correlations.has(wake.outward?.receiptKey ?? "") ||
-        (wake.retainedPendingMessageIds ?? []).some(id => {
-          const row = raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE id = ?").get(id) as { key: string | null } | undefined;
-          return correlations.has(row?.key ?? "");
-        })) {
-      cancelPendingRunContinuation(db, wake.id, disposition, now);
+  if (rows.length) {
+    // Only the offline writer holds this IMMEDIATE transaction. The existing
+    // cancellation owner needs the continuation UPDATE; restore its fence
+    // before commit, so another connection never observes it absent.
+    raw.exec(`DROP TRIGGER IF EXISTS ${TRIGGER_PREFIX}continuation_update`);
+    for (const { value } of raw.prepare("SELECT value FROM settings WHERE key LIKE 'run-continuation:v1:%'").all() as Array<{ value: string }>) {
+      const wake = parseRunContinuation(value);
+      if (!wake || !["pending","claimed"].includes(wake.state)) continue;
+      if (runIds.has(wake.originRunId) || runIds.has(wake.successorRunId ?? null) ||
+          correlations.has(wake.outward?.receiptKey ?? "") ||
+          (wake.retainedPendingMessageIds ?? []).some(id => {
+            const row = raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE id = ?").get(id) as { key: string | null } | undefined;
+            return correlations.has(row?.key ?? "");
+          })) {
+        cancelPendingRunContinuation(db, wake.id, disposition, now);
+      }
     }
+    installGuard(raw);
   }
-  installGuard(raw);
   const audit = raw.prepare(`INSERT INTO reconciliation_audit
     (id, kind, subject_id, status, reason, before_json, after_json, created_at, completed_at)
-    VALUES (?, 'collaboration_cutover', ?, 'completed', ?, ?, ?, ?, ?)`);
+    VALUES (?, ?, ?, 'completed', ?, ?, ?, ?, ?)`);
+  for (const delivery of deliveries) {
+    db.finishEventReceipt(delivery.id, {
+      status: "ambiguous", error_class: "native collaboration delivery unconfirmed at controlled rollout", preservePayload: true,
+    });
+    audit.run(randomUUID(), "collaboration_delivery", String(delivery.id), reason,
+      JSON.stringify({ status: delivery.status, workspace: delivery.authority_scope }),
+      JSON.stringify({ status: "ambiguous", replay: false }), at, at);
+  }
   for (const row of rows) {
     const current = db.getEventReceipt(row.id)!;
     if (["received","dispatching","run_created"].includes(current.status)) {
@@ -425,12 +460,12 @@ export function reconcileContainedMixedCollaboration(db: BridgeDb, reason: strin
       raw.prepare("UPDATE event_receipts SET status = ?, error_class = ? WHERE id = ?")
         .run(current.run_id && row.event_kind !== "question" ? "ambiguous" : "cancelled", disposition, row.id);
     }
-    if (row.deliveryId !== null && ["received","dispatching","run_created"].includes(row.deliveryStatus ?? "")) {
+    if (row.deliveryId !== null && row.deliveryStatus === "received") {
       raw.prepare("UPDATE event_receipts SET status = 'ambiguous', error_class = ? WHERE id = ?")
         .run("legacy delivery unconfirmed at cutover", row.deliveryId);
     }
     const deliveryStatus = row.deliveryId === null ? null : db.getEventReceipt(row.deliveryId)?.status;
-    audit.run(randomUUID(), String(row.id), reason,
+    audit.run(randomUUID(), "collaboration_cutover", String(row.id), reason,
       JSON.stringify({ kind: row.event_kind, status: row.status, runId: row.run_id, deliveryId: row.deliveryId, deliveryStatus: row.deliveryStatus }),
       JSON.stringify({ status: db.getEventReceipt(row.id)!.status, visibility: "retired",
         delivery: row.event_kind === "resume" ? "not_applicable" : row.recipient === "acp:outward" ? "history_read_unverified" : deliveryStatus ?? "not_attempted" }), at, at);
