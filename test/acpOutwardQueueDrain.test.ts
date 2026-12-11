@@ -769,7 +769,7 @@ describe("outward ACP durable queue ownership", () => {
       hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
     }, f.db, NO_DELIVERY, {
       runProviderInvocation: async (provider, _invocation, _cwd, _options, request, identities) => {
-        if (request.prompt.endsWith("review") && !request.prompt.includes("Delegate the review") && !request.prompt.includes("[Correlated Workstream")) {
+        if (f.db.getRun(identities.runId)?.chat_id === targetChatKey) {
           return { text: "reviewed", sessionId: "target-native-session", stopReason: "end_turn" };
         }
         calls.push({provider, model: request.model, effort: request.effort, sessionId: request.sessionId});
