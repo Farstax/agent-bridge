@@ -731,6 +731,9 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     const fixture = createFixture();
     const { currentPointer } = prepareImmutableRelease(fixture, fixture.previousCommit);
     useLegacyBotInventory(fixture);
+    const cgroup = join(fixture.cgroupRoot, "agent-bridge-test", "agent-bridge-bot.service");
+    mkdirSync(cgroup, { recursive: true });
+    writeFileSync(join(cgroup, "cgroup.procs"), "");
     const actor = join(fixture.envDir, "agent-bridge-native-actors");
     const shared = join(fixture.envDir, "agent-bridge-shared");
     const bot = join(fixture.envDir, "agent-bridge-bot");
