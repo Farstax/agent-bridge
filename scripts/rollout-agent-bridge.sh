@@ -1078,12 +1078,12 @@ restore_standalone_native_actors() {
   local rollback="$artifact_dir/native-actor-rollback" name destination
   [[ -e "$rollback" || -L "$rollback" ]] || return 0
   validate_secure_path "$rollback" directory || return 1
-  for name in agent-bridge-shared agent-bridge-release "{units[@]}"; do
+  for name in agent-bridge-shared agent-bridge-release "${units[@]}"; do
     if [[ "$name" == *.service ]]; then
       destination="$systemd_unit_dir/$name"
       [[ -f "$rollback/$name" && ! -L "$rollback/$name" ]] || return 1
       /usr/bin/cp -a -- "$rollback/$name" "$destination" || return 1
-      name="{name%.service}"
+      name="${name%.service}"
     fi
     if [[ -f "$rollback/$name" && ! -L "$rollback/$name" ]]; then
       /usr/bin/cp -a -- "$rollback/$name" "$defaults_dir/$name" || return 1
