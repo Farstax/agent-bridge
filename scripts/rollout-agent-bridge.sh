@@ -907,6 +907,13 @@ actor_keys = {key for keys in adapters.values() for key in keys}
 source_keys = {f"BRIDGE_{name}_ACTOR_FILES" for name in ("TELEGRAM", "DISCORD", "SLACK")}
 actors_path = defaults / "agent-bridge-native-actors"
 actor_line = "EnvironmentFile=-/etc/default/agent-bridge-native-actors\n"
+# The protected host already has a canonical actor file installed by its
+# Platform owner. Retire only that existing shared declaration during the
+# guarded release transaction; never rewrite its custom bot/worker units.
+protected = "agent-bridge-bot.service" in units
+if protected:
+    adapters = {"agent-bridge-bot.service": ("TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_USER_ID")}
+    actor_keys = set(adapters["agent-bridge-bot.service"])
 if not any(unit in adapters for unit in units) or any(unit not in adapters and unit != worker for unit in units):
     sys.exit(0)
 
@@ -920,7 +927,7 @@ def read_owned(path):
 # Do not overwrite locally owned fragments. A pre-feature rollback may have
 # retained the canonical actor file entry without changing the older template.
 unit_updates, prior_units = {}, {}
-for unit in units:
+for unit in ([] if protected else units):
     old_template, new_template, fragment = previous / "systemd" / unit, target / "systemd" / unit, fragments / unit
     if not all(path.is_file() for path in (old_template, new_template, fragment)):
         sys.exit(0)
@@ -937,7 +944,7 @@ for unit in units:
 
 shared = defaults / "agent-bridge-shared"
 release = defaults / "agent-bridge-release"
-paths = [shared, release] + [defaults / unit.removesuffix(".service") for unit in units]
+paths = [shared, defaults / "agent-bridge-bot"] if protected else [shared, release] + [defaults / unit.removesuffix(".service") for unit in units]
 contents = {path: read_owned(path) for path in paths if path != shared or path.exists() or path.is_symlink()}
 
 def extract(text):
@@ -966,6 +973,12 @@ def extract(text):
     return "".join(kept), actors, sources
 
 parsed = {path: extract(text) for path, text in contents.items()}
+if protected:
+    if "BRIDGE_TELEGRAM_ACTOR_FILES" not in parsed.get(shared, ("", {}, {}))[2]:
+        sys.exit(0)
+    fragment = read_owned(fragments / "agent-bridge-bot.service")
+    if "EnvironmentFile=/etc/default/agent-bridge-bot\n" not in fragment or actor_line not in fragment:
+        raise RuntimeError("protected native actor configuration is not canonical")
 declared = [value for _, _, sources in parsed.values() for value in sources.values()]
 existing = bool(declared)
 if existing:
@@ -1078,6 +1091,14 @@ restore_standalone_native_actors() {
   local rollback="$artifact_dir/native-actor-rollback" name destination
   [[ -e "$rollback" || -L "$rollback" ]] || return 0
   validate_secure_path "$rollback" directory || return 1
+  if [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]]; then
+    for name in agent-bridge-shared agent-bridge-bot; do
+      validate_secure_path "$rollback/$name" file || return 1
+      /usr/bin/cp -a -- "$rollback/$name" "$defaults_dir/$name" || return 1
+    done
+    "$systemctl_cmd" daemon-reload || return 1
+    return 0
+  fi
   for name in agent-bridge-shared agent-bridge-release "${units[@]}"; do
     if [[ "$name" == *.service ]]; then
       destination="$systemd_unit_dir/$name"
