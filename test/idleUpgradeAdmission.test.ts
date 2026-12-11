@@ -169,6 +169,32 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     if (result.state === "admitted") expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
   });
 
+  it("retires only the continuation owned by a legacy mixed-surface task during contained reconciliation", () => {
+    db.insertRun("run-mixed", identity, "claude");
+    db.updateRunCompleted("run-mixed", "partial", null);
+    const task = db.createEventReceipt({
+      ...event, source: "workstream-collaboration", event_kind: "task",
+      event_id: "mixed", idempotency_key: "workstream-collaboration:v1:mixed",
+      payload_json: JSON.stringify({
+        source: { surfaceIdentity: "telegram:interactive", sessionId: "native" },
+        destination: { surfaceIdentity: identity.surfaceIdentity, sessionId: "desk" },
+      }), authority_scope: dir,
+    });
+    db.linkEventReceiptRun(task.id, "run-mixed");
+    db.setSetting("run-continuation:v1:mixed", continuation("mixed", "pending"));
+    db.setSetting("run-continuation:v1:same", continuation("same", "pending"));
+    const result = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
+    expect(result.state).toBe("admitted");
+    if (result.state !== "admitted") throw new Error("cutover fence missing");
+    db.runInTransaction(() => reconcileContainedMixedCollaboration(db, "cutover"));
+    expect(JSON.parse(db.getSetting("run-continuation:v1:mixed")!)).toMatchObject({ state: "cancelled" });
+    expect(JSON.parse(db.getSetting("run-continuation:v1:same")!)).toMatchObject({ state: "pending" });
+    expect(db.getEventReceipt(task.id)?.status).toBe("cancelled");
+    expect(() => db.setSetting("run-continuation:v1:same", continuation("same", "claimed")))
+      .toThrow("agent_bridge_idle_maintenance_deferred_busy");
+    expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
+  });
+
   it("preserves live capacity claims even after expiry, and ambiguous dispatch", () => {
     const options = { interruptActive: true };
     const claim = db.acquireExecutionCapacity(2, "execution", "acquisition");
