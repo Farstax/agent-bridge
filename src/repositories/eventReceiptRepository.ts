@@ -8,7 +8,8 @@ export interface CollaborationMessageFilter {
 
 // A question is visible to its destination; a report to its source.
 const recipient = "CASE WHEN event_kind = 'question' THEN '$.destination' ELSE '$.source' END";
-const visibleMessage = `source = 'workstream-collaboration' AND (
+const visibleMessage = `source = 'workstream-collaboration'
+  AND json_extract(payload_json, '$.source.surfaceIdentity') = json_extract(payload_json, '$.destination.surfaceIdentity') AND (
   (event_kind IN ('task','reply') AND status IN ('completed','failed','cancelled','ambiguous'))
   OR (event_kind = 'question' AND status IN ('dispatching','completed','cancelled')))`;
 const recipientField = (field: string) => `json_extract(payload_json, (${recipient}) || '.${field}')`;
