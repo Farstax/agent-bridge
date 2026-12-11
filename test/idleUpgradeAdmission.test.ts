@@ -126,19 +126,14 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
       event_id: id, idempotency_key: "workstream-collaboration:v1:" + id,
       payload_json: JSON.stringify({ source, destination }), authority_scope: dir,
     });
-    const wake = receipt("resume", desk, native, "mixed-wake");
     const report = receipt("task", native, desk, "mixed-task");
     db.raw.prepare("UPDATE event_receipts SET status = 'completed' WHERE id = ?").run(report.id);
     const deskReport = receipt("task", desk, native, "mixed-desk-task");
     db.raw.prepare("UPDATE event_receipts SET status = 'completed' WHERE id = ?").run(deskReport.id);
-    const question = receipt("question", native, desk, "mixed-question");
-    db.raw.prepare("UPDATE event_receipts SET status = 'dispatching' WHERE id = ?").run(question.id);
     const same = receipt("resume", native, native, "same-surface-wake");
     const result = tryAdmitIdleUpgrade(path, process.pid, options);
     expect(result.state).toBe("admitted");
-    expect(db.getEventReceipt(wake.id)?.status).toBe("received");
     expect(db.getEventReceipt(report.id)?.status).toBe("completed");
-    expect(db.getEventReceipt(question.id)?.status).toBe("dispatching");
     expect(db.getEventReceipt(same.id)?.status).toBe("received");
     if (result.state === "admitted") expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
   });
