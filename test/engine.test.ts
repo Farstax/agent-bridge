@@ -2065,10 +2065,10 @@ describe("BridgeEngine", () => {
         requestAgentBridgeOutcome(["complete", "--evidence", "turn complete"], env);
         return cursorResult("done", "capacity-native-session");
       });
-      const engine = new BridgeEngine({
+      const createEngine = (workingDir = process.cwd()) => new BridgeEngine({
         surfaceIdentity, kind: "grok", botConfig: { command: "grok", modelPreference: [] },
         allowedUserIds: new Set(["43", "42"]), busyMessageMode: "queue",
-        executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+        executionMode: "safe", pollIntervalMs: 1000, workingDir,
         fullConfig: makeFullConfig(dbPath),
       }, db, makeMockClient(), acpEngineExec(runCli));
       const engine = createEngine();
