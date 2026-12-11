@@ -1,7 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { WORKSTREAM_METHODS } from "../acpServer/app.js";
 
 /**
  * An already-authorized outward ACP connection supplied by the host. The adapter
@@ -21,6 +20,13 @@ export interface WorkstreamMcpOptions {
   admissionTimeoutMs?: number;
 }
 
+/** Outward ACP extension methods; the real-boundary tests pin them to the server. */
+const WORKSTREAM_METHODS = {
+  list: "_agent-bridge/workstreams/list",
+  historyPage: "_agent-bridge/workstreams/history_page",
+  status: "_agent-bridge/workstreams/status",
+  runCommand: "_agent-bridge/commands/run",
+} as const;
 const LIST_LIMIT = 200;
 const TEXT_LIMIT = 2000;
 const requestId = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
