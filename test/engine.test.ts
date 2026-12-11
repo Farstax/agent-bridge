@@ -1960,7 +1960,7 @@ describe("BridgeEngine", () => {
       expect(capturedPrompts[1]).not.toContain("[Agent Bridge context]");
     });
 
-    it.each([[false, false, false], [true, false, false], [false, true, false], [false, false, true]])("binds genuine topic messages and their ordinary wake to current native authority (queued=%s revoked=%s queuedWake=%s)", async (queued, revoked, queuedWake) => {
+    it.each([[false, false, false, false], [true, false, false, false], [false, true, false, false], [false, false, true, false], [false, false, false, true]])("binds genuine topic messages and their ordinary wake to current native authority (queued=%s revoked=%s queuedWake=%s workspaceChanged=%s)", async (queued, revoked, queuedWake, workspaceChanged) => {
       const { buildTelegramRunContinuationTurn, claimDueRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
       const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
       const surfaceIdentity = "telegram:interactive", chatKey = "-100:17";
@@ -1972,7 +1972,7 @@ describe("BridgeEngine", () => {
         const index = advertised.length;
         const env = options.contextEnv;
         advertised.push(Boolean(env?.AGENT_BRIDGE_WORKSTREAM_COMMAND));
-        if (index === 2 && revoked) {
+        if (index === 2 && (revoked || workspaceChanged)) {
           expect(() => requestWorkstreamCollaboration(["list"], env)).toThrow();
           accepted.push(false);
         } else {
@@ -1987,12 +1987,13 @@ describe("BridgeEngine", () => {
         }
         return cursorResult("done", "native-topic-session");
       });
-      const engine = new BridgeEngine({
+      const createEngine = (workingDir = process.cwd()) => new BridgeEngine({
         surfaceIdentity, kind: "grok", botConfig: { command: "grok", modelPreference: [] },
         allowedUserIds: new Set(["42", "43"]), busyMessageMode: "queue",
-        executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+        executionMode: "safe", pollIntervalMs: 1000, workingDir,
         fullConfig: makeFullConfig(dbPath),
       }, db, makeMockClient(), acpEngineExec(runCli));
+      const engine = createEngine();
       const turn = { surfaceIdentity, chatKey, actorId: "42", messageId: "native-1", text: "first",
         delivery: { chatId: -100, chatType: "supergroup" }, threadId: "17", attachments: [] };
       const actorDir = mkdtempSync(join(tmpdir(), "native-actors-"));
@@ -2023,16 +2024,17 @@ describe("BridgeEngine", () => {
         const successor = buildTelegramRunContinuationTurn(claim, "43");
         expect(successor.actorId).toBe("42");
         if (revoked) writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43\n");
+        const successorEngine = workspaceChanged ? createEngine(actorDir) : engine;
         if (queuedWake) {
           const lock = db.acquireLock(surfaceIdentity, chatKey)!;
           expect(await engine.handleInteractiveTurn(successor)).toBe("queued");
           db.unlock(lock);
         } else {
-          await engine.handleInteractiveTurn(successor);
+          await successorEngine.handleInteractiveTurn(successor);
         }
         await engine.recoverPendingQueues();
-        expect(advertised).toEqual([true, true, !revoked]);
-        expect(accepted).toEqual([true, true, !revoked]);
+        expect(advertised).toEqual([true, true, !revoked && !workspaceChanged]);
+        expect(accepted).toEqual([true, true, !revoked && !workspaceChanged]);
       } finally {
         release();
         vi.unstubAllEnvs();
@@ -2040,7 +2042,7 @@ describe("BridgeEngine", () => {
       }
     });
 
-    it.each([false, true])("preserves admitted native actor across provider capacity recovery (revoked=%s)", async (revoked) => {
+    it.each([[false, false], [true, false], [false, true]])("preserves admitted native actor across provider capacity recovery (revoked=%s workspaceChanged=%s)", async (revoked, workspaceChanged) => {
       const { claimDueRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
       const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
       const surfaceIdentity = "telegram:interactive", chatKey = "-100:17";
@@ -2058,7 +2060,7 @@ describe("BridgeEngine", () => {
           requestWorkstreamCollaboration(["list"], env);
           throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
         }
-        if (revoked) expect(() => requestWorkstreamCollaboration(["list"], env)).toThrow();
+        if (revoked || workspaceChanged) expect(() => requestWorkstreamCollaboration(["list"], env)).toThrow();
         else requestWorkstreamCollaboration(["list"], env);
         requestAgentBridgeOutcome(["complete", "--evidence", "turn complete"], env);
         return cursorResult("done", "capacity-native-session");
@@ -2069,6 +2071,7 @@ describe("BridgeEngine", () => {
         executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
         fullConfig: makeFullConfig(dbPath),
       }, db, makeMockClient(), acpEngineExec(runCli));
+      const engine = createEngine();
       try {
         const result = await engine.handleInteractiveTurn({
           surfaceIdentity, chatKey, actorId: "42", messageId: "capacity-native-1", text: "work",
@@ -2084,8 +2087,8 @@ describe("BridgeEngine", () => {
         const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)!;
         expect(claim.claimToken).toBeTruthy();
         if (revoked) writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43\n");
-        await engine.recoverPendingQueue(chatKey, claim.id, claim.claimToken);
-        expect(advertised).toEqual([true, !revoked]);
+        await (workspaceChanged ? createEngine(actorDir) : engine).recoverPendingQueue(chatKey, claim.id, claim.claimToken);
+        expect(advertised).toEqual([true, !revoked && !workspaceChanged]);
       } finally {
         vi.unstubAllEnvs();
         rmSync(actorDir, { recursive: true, force: true });
