@@ -16,7 +16,8 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { currentBootId, readProcessStartTicks } from "./runOwnedProcesses.js";
 import { hasUncontainedCapacityClaims, isCapacityClaimContained, isLegacyCapacityContainmentCandidate } from "./repositories/executionCapacityRepository.js";
-import { parseRunContinuation, OUTWARD_RUN_ACCEPTED_TURN_PREFIX } from "./runContinuation.js";
+import { parseRunContinuation, cancelPendingRunContinuation, OUTWARD_RUN_ACCEPTED_TURN_PREFIX } from "./runContinuation.js";
+import type { BridgeDb } from "./db.js";
 import { ConversationRepository } from "./repositories/conversationRepository.js";
 import { conversationDirectorySettingKey } from "./conversationDirectory.js";
 
@@ -75,38 +76,26 @@ const INTERRUPTIBLE_QUERIES = [
   "SELECT 1 FROM pending_messages WHERE state <> 'queued' LIMIT 1",
 ] as const;
 
-// Short transient dispatch/capacity states with no controlled-rollout
-// reconciliation: even an interruptible release defers (retryably) on these.
+// Legacy obligations are reconciled only by the contained release owner, not
+// by a live adapter or generic idle probe. Match delivery by its existing key.
+const mixedCollaboration = (alias: string) => `${alias}.source = 'workstream-collaboration'
+  AND json_extract(${alias}.payload_json, '$.source.surfaceIdentity') <> json_extract(${alias}.payload_json, '$.destination.surfaceIdentity')`;
+const mixedDeliveryKey = (alias: string) => `'workstream-collaboration:v1:' || json_array('delivery',
+  json_extract(${alias}.payload_json, CASE WHEN ${alias}.event_kind = 'question' THEN '$.destination.sessionId' ELSE '$.source.sessionId' END),
+  'collaboration-' || CASE WHEN ${alias}.event_kind = 'question' THEN 'question:' ELSE 'report:' END || ${alias}.id)`;
+const reservationQuery = "SELECT 1 FROM settings WHERE key LIKE 'outward-queue-reservation:%' LIMIT 1";
+const dispatchQuery = "SELECT 1 FROM event_receipts WHERE status IN ('dispatching', 'run_created') LIMIT 1";
 const TRANSIENT_QUERIES = [
-  // Durable queued messages are retained across the release transaction. The
-  // fence's UPDATE trigger prevents a queued message becoming claimed after
-  // admission, and the INSERT trigger prevents fresh submissions.
-  "SELECT 1 FROM settings WHERE key LIKE 'outward-queue-reservation:%' LIMIT 1",
-  // Ambiguous is already a terminal receipt state, not an active dispatch.
-  // A received receipt is persisted but not dispatching. The update trigger
-  // forbids dispatching/run_created while the maintenance fence is held.
-  "SELECT 1 FROM event_receipts WHERE status IN ('dispatching', 'run_created') LIMIT 1",
-  // A release that removes mixed-surface collaboration cannot accept an
-  // outstanding legacy obligation and subsequently hide it. Let the old
-  // runtime settle it before taking the maintenance fence. An already
-  // attempted delivery has its own durable terminal disposition; never
-  // blindly replay an ambiguous transport result.
-  `SELECT 1 FROM event_receipts e
-    WHERE e.source = 'workstream-collaboration'
-      AND json_extract(e.payload_json, '$.source.surfaceIdentity') <> json_extract(e.payload_json, '$.destination.surfaceIdentity')
-      AND (e.status = 'received' OR (
-        ((e.event_kind IN ('task','reply') AND e.status IN ('completed','failed','cancelled','ambiguous'))
-          OR (e.event_kind = 'question' AND e.status IN ('completed','cancelled')))
-        AND json_extract(e.payload_json, CASE WHEN e.event_kind = 'question' THEN '$.destination.surfaceIdentity' ELSE '$.source.surfaceIdentity' END) <> 'acp:outward'
-        AND NOT EXISTS (SELECT 1 FROM event_receipts d
-          WHERE d.source = 'workstream-collaboration' AND d.event_kind = 'delivery'
-            AND d.idempotency_key = 'workstream-collaboration:v1:' || json_array('delivery',
-              json_extract(e.payload_json, CASE WHEN e.event_kind = 'question' THEN '$.destination.sessionId' ELSE '$.source.sessionId' END),
-              'collaboration-' || CASE WHEN e.event_kind = 'question' THEN 'question:' ELSE 'report:' END || e.id)
-            AND d.status IN ('completed','failed','cancelled','ambiguous'))))
+  reservationQuery,
+  `SELECT 1 FROM event_receipts e WHERE e.status IN ('dispatching', 'run_created')
+    AND NOT COALESCE((${mixedCollaboration("e")}), 0)
+    AND NOT (e.source = 'workstream-collaboration' AND e.event_kind = 'delivery' AND EXISTS (
+      SELECT 1 FROM event_receipts m WHERE ${mixedCollaboration("m")}
+        AND m.event_kind IN ('task','reply','question') AND m.authority_scope = e.authority_scope
+        AND e.idempotency_key = ${mixedDeliveryKey("m")}))
     LIMIT 1`,
 ] as const;
-const ACTIVE_QUERIES = [...INTERRUPTIBLE_QUERIES, ...TRANSIENT_QUERIES] as const;
+const ACTIVE_QUERIES = [...INTERRUPTIBLE_QUERIES, reservationQuery, dispatchQuery] as const;
 
 function openExisting(path: string, readonly: boolean): Database.Database {
   if (!path || path === ":memory:") throw new Error("a persistent existing Bridge database is required");
@@ -269,7 +258,7 @@ function interruptibleDeferralReason(db: Database.Database): IdleUpgradeDeferral
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "existing_fence" : "unknown";
   if (hasUncontainedCapacityClaims(db, true)) return "capacity_claim";
-  const reasons = ["outward_reservation", "event_dispatch", "event_dispatch"] as const;
+  const reasons = ["outward_reservation", "event_dispatch"] as const;
   for (let i = 0; i < TRANSIENT_QUERIES.length; i++) {
     if (db.prepare(TRANSIENT_QUERIES[i]).get()) return reasons[i];
   }
@@ -376,6 +365,76 @@ export function reconcileContainedLegacyCapacityClaims(db: Database.Database, re
           JSON.stringify({ processState: "absent", containmentState: "proven", retired: true }), at, at);
     }
   }).immediate();
+}
+
+/** One-way legacy obligation disposition, inside the existing offline release
+ * reconciliation after backup and writer containment. No delivery is attempted;
+ * terminal task outcomes survive and only exact mixed-surface work is retired. */
+export function reconcileContainedMixedCollaboration(db: BridgeDb, reason: string): void {
+  const raw = db.raw;
+  const rows = raw.prepare(`SELECT e.id, e.event_kind, e.status, e.run_id, e.result_reference,
+      d.id AS deliveryId, d.status AS deliveryStatus,
+      json_extract(e.payload_json, CASE WHEN e.event_kind = 'question' THEN '$.destination.surfaceIdentity' ELSE '$.source.surfaceIdentity' END) AS recipient
+    FROM event_receipts e LEFT JOIN event_receipts d ON d.source = 'workstream-collaboration'
+      AND d.event_kind = 'delivery' AND d.authority_scope = e.authority_scope
+      AND d.idempotency_key = ${mixedDeliveryKey("e")}
+    WHERE ${mixedCollaboration("e")} AND e.event_kind IN ('task','reply','question','resume')
+      AND NOT EXISTS (SELECT 1 FROM reconciliation_audit a WHERE a.kind = 'collaboration_cutover'
+        AND a.subject_id = CAST(e.id AS TEXT) AND a.status = 'completed')
+    ORDER BY e.id`).all() as Array<{
+      id: number; event_kind: string; status: string; run_id: string | null; result_reference: string | null;
+      deliveryId: number | null; deliveryStatus: string | null; recipient: string;
+    }>;
+  if (!rows.length) return;
+  const { fence } = storedFence(raw);
+  if (!fence || fence.bootId !== currentBootId() || readProcessStartTicks(fence.pid) !== fence.startTicks || !raw.inTransaction) {
+    throw new Error("mixed collaboration reconciliation requires the live guarded rollout transaction");
+  }
+  const now = Date.now();
+  const at = new Date(now).toISOString();
+  const disposition = "cross-surface collaboration retired by controlled rollout";
+  const correlations = new Set(rows.map(row => "workstream-collaboration:v1:" + row.id));
+  const runIds = new Set(rows.filter(row => row.run_id && ["received","dispatching","run_created"].includes(row.status)).map(row => row.run_id));
+  if (rows.some(row => row.run_id && db.getRun(row.run_id)?.status === "running")) {
+    throw new Error("mixed collaboration Run containment is unproven");
+  }
+  // Only the offline writer holds this IMMEDIATE transaction. The existing
+  // cancellation owner needs the continuation UPDATE; restore its fence
+  // before commit, so another connection never observes it absent.
+  raw.exec(`DROP TRIGGER IF EXISTS ${TRIGGER_PREFIX}continuation_update`);
+  for (const { value } of raw.prepare("SELECT value FROM settings WHERE key LIKE 'run-continuation:v1:%'").all() as Array<{ value: string }>) {
+    const wake = parseRunContinuation(value);
+    if (!wake || !["pending","claimed"].includes(wake.state)) continue;
+    if (runIds.has(wake.originRunId) || runIds.has(wake.successorRunId ?? null) ||
+        correlations.has(wake.outward?.receiptKey ?? "") ||
+        (wake.retainedPendingMessageIds ?? []).some(id => {
+          const row = raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE id = ?").get(id) as { key: string | null } | undefined;
+          return correlations.has(row?.key ?? "");
+        })) {
+      cancelPendingRunContinuation(db, wake.id, disposition, now);
+    }
+  }
+  installGuard(raw);
+  const audit = raw.prepare(`INSERT INTO reconciliation_audit
+    (id, kind, subject_id, status, reason, before_json, after_json, created_at, completed_at)
+    VALUES (?, 'collaboration_cutover', ?, 'completed', ?, ?, ?, ?, ?)`);
+  for (const row of rows) {
+    const current = db.getEventReceipt(row.id)!;
+    if (["received","dispatching","run_created"].includes(current.status)) {
+      // A linked Run may have produced effects; never assert non-execution.
+      raw.prepare("UPDATE event_receipts SET status = ?, error_class = ? WHERE id = ?")
+        .run(current.run_id && row.event_kind !== "question" ? "ambiguous" : "cancelled", disposition, row.id);
+    }
+    if (row.deliveryId !== null && ["received","dispatching","run_created"].includes(row.deliveryStatus ?? "")) {
+      raw.prepare("UPDATE event_receipts SET status = 'ambiguous', error_class = ? WHERE id = ?")
+        .run("legacy delivery unconfirmed at cutover", row.deliveryId);
+    }
+    const deliveryStatus = row.deliveryId === null ? null : db.getEventReceipt(row.deliveryId)?.status;
+    audit.run(randomUUID(), String(row.id), reason,
+      JSON.stringify({ kind: row.event_kind, status: row.status, runId: row.run_id, deliveryId: row.deliveryId, deliveryStatus: row.deliveryStatus }),
+      JSON.stringify({ status: db.getEventReceipt(row.id)!.status, visibility: "retired",
+        delivery: row.event_kind === "resume" ? "not_applicable" : row.recipient === "acp:outward" ? "history_read_unverified" : deliveryStatus ?? "not_attempted" }), at, at);
+  }
 }
 
 /** Exact owner token is required, including for rollback and pre-stop failure. */
