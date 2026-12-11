@@ -873,19 +873,19 @@ fi
 run_as_runtime() {
   "$runuser_cmd" --user "$runtime_user" -- "$@"
 }
-# One-way configuration convergence for installer-owned standalone units. The
-# actor source is the same one fresh installation uses. Publish it and reload
-# the units before removing legacy assignments: the previous runtime still
-# receives the effective allowlist if release activation has to roll back.
+# Converge installer-owned native authority under the existing release owner.
+# The readable actor file remains canonical across activation and rollback;
+# only release-matched source declarations and unit fragments are restored.
 converge_standalone_native_actors() {
   (( release_mode == 1 )) && [[ "$deployer_mode" == "1" ]] || return 0
   [[ -d "$systemd_unit_dir" ]] || return 0
   validate_secure_path "$defaults_dir" directory
   validate_secure_path "$systemd_unit_dir" directory
-  /usr/bin/python3 - "$defaults_dir" "$systemd_unit_dir" "$active_release_dir" "$release_dir" "$runtime_user" "$systemctl_cmd" "$runuser_cmd" "$secure_owner_uid" "${units[@]}" <<'PY'
+  /usr/bin/python3 - "$defaults_dir" "$systemd_unit_dir" "$active_release_dir" "$release_dir" "$runtime_user" "$systemctl_cmd" "$runuser_cmd" "$secure_owner_uid" "$artifact_dir" "${units[@]}" <<'PY'
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -895,7 +895,8 @@ from pathlib import Path
 defaults, fragments, previous, target = map(Path, sys.argv[1:5])
 user, systemctl, runuser, owner = sys.argv[5:9]
 owner = int(owner)
-units = sys.argv[9:]
+artifact = Path(sys.argv[9])
+units = sys.argv[10:]
 adapters = {
     "agent-bridge-interactive.service": ("TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_USER_ID"),
     "agent-bridge-discord-interactive.service": ("DISCORD_ALLOWED_USER_IDS",),
@@ -906,10 +907,6 @@ actor_keys = {key for keys in adapters.values() for key in keys}
 source_keys = {f"BRIDGE_{name}_ACTOR_FILES" for name in ("TELEGRAM", "DISCORD", "SLACK")}
 actors_path = defaults / "agent-bridge-native-actors"
 actor_line = "EnvironmentFile=-/etc/default/agent-bridge-native-actors\n"
-
-# Never replace a different configuration owner's units or infer authority
-# from the existence of a file. Only the exact installed standalone template
-# and its guarded EnvironmentFiles inventory admit this migration.
 if not any(unit in adapters for unit in units) or any(unit not in adapters and unit != worker for unit in units):
     sys.exit(0)
 
@@ -919,66 +916,105 @@ def read_owned(path):
         raise RuntimeError(f"unsafe standalone configuration path: {path}")
     return path.read_bytes().decode("utf-8")
 
-unit_updates = {}
+
+# Do not overwrite locally owned fragments. A pre-feature rollback may have
+# retained the canonical actor file entry without changing the older template.
+unit_updates, prior_units = {}, {}
 for unit in units:
-    old_template = previous / "systemd" / unit
-    new_template = target / "systemd" / unit
-    fragment = fragments / unit
+    old_template, new_template, fragment = previous / "systemd" / unit, target / "systemd" / unit, fragments / unit
     if not all(path.is_file() for path in (old_template, new_template, fragment)):
         sys.exit(0)
     old = read_owned(old_template).replace("BRIDGE_USER", user)
     installed = read_owned(fragment)
     base_line = f"EnvironmentFile=/etc/default/{unit.removesuffix('.service')}\n"
-    if installed != old or actor_line in old or old.count(base_line) != 1 or actor_line not in read_owned(new_template):
+    if old.count(base_line) != 1 or actor_line in read_owned(new_template):
         sys.exit(0)
-    unit_updates[fragment] = old.replace(base_line, base_line + actor_line)
+    converged = old if actor_line in old else old.replace(base_line, base_line + actor_line)
+    if installed not in (old, converged):
+        sys.exit(0)
+    unit_updates[fragment] = installed.replace(actor_line, "")
+    prior_units[fragment] = installed
 
 shared = defaults / "agent-bridge-shared"
 release = defaults / "agent-bridge-release"
 paths = [shared, release] + [defaults / unit.removesuffix(".service") for unit in units]
 contents = {path: read_owned(path) for path in paths if path != shared or path.exists() or path.is_symlink()}
-# Existing declarations are authoritative even when their source is absent or
-# unreadable. Never recreate it from legacy values or replace another owner.
-if any(re.search(r"(?m)^\s*" + key + r"\s*=", text) for text in contents.values() for key in source_keys):
-    sys.exit(0)
-if actors_path.exists() or actors_path.is_symlink():
-    raise RuntimeError("undeclared standalone native actor source; refusing to infer authority")
 
 def extract(text):
-    kept, actors = [], {}
+    kept, actors, sources = [], {}, {}
     for line in text.splitlines(keepends=True):
         key, sep, value = line.strip().partition("=")
-        key = key.rstrip()
-        value = value.strip()
+        key, value = key.rstrip(), value.strip()
         if key and not key.startswith(("#", ";")):
-            # The standalone installer emits single-line KEY=value settings.
-            # Refuse ambiguous multiline syntax rather than copying a line
-            # from inside a credential into the non-secret allowlist.
             if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or value.endswith("\\"):
                 raise RuntimeError("unsupported standalone EnvironmentFile syntax")
             if value.startswith(("'", '"')):
                 shlex.split(value, comments=False)
-            if key in actor_keys:
-                if value.startswith(("'", '"')) and value.endswith(value[0]):
+                if value.endswith(value[0]):
                     value = value[1:-1]
+            if key in actor_keys:
                 if not re.fullmatch(r"[A-Za-z0-9_, \t-]*", value):
                     raise RuntimeError("unsupported standalone native actor value")
                 actors[key] = value
                 continue
+            if key in source_keys:
+                if key in sources and sources[key] != value:
+                    raise RuntimeError("conflicting standalone actor source")
+                sources[key] = value
+                continue
         kept.append(line)
-    return "".join(kept), actors
+    return "".join(kept), actors, sources
 
 parsed = {path: extract(text) for path, text in contents.items()}
-actors = {}
+declared = [value for _, _, sources in parsed.values() for value in sources.values()]
+existing = bool(declared)
+if existing:
+    if any(value != str(actors_path) for value in declared):
+        raise RuntimeError("unsupported standalone actor source")
+    canonical = read_owned(actors_path)
+    extra, actors, source_declarations = extract(canonical)
+    if stat.S_IMODE(actors_path.stat().st_mode) != 0o644 or source_declarations or any(line.strip() and not line.lstrip().startswith(("#", ";")) for line in extra.splitlines()):
+        raise RuntimeError("unsafe standalone native actor source")
+    if any(values for _, values, _ in parsed.values()):
+        raise RuntimeError("duplicate standalone native allowlist")
+else:
+    if actors_path.exists() or actors_path.is_symlink():
+        raise RuntimeError("undeclared standalone native actor source; refusing to infer authority")
+    actors = {}
+    for unit, keys in adapters.items():
+        if unit not in units:
+            continue
+        effective = {}
+        for path in (shared, release, defaults / unit.removesuffix(".service")):
+            if path in parsed:
+                effective.update(parsed[path][1])
+        actors.update({key: effective[key] for key in keys if key in effective})
+    if not actors:
+        sys.exit(0)
+    canonical = "".join(f"{key}={value}\n" for key, value in sorted(actors.items()))
+
+def append_source(text, key):
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + f"{key}={actors_path}\n"
+
+updates = {path: parsed.get(path, ("", {}, {}))[0] for path in paths}
 for unit, keys in adapters.items():
-    if unit not in units:
-        continue
-    effective = {}
-    for path in (shared, release, defaults / unit.removesuffix(".service")):
-        if path in parsed:
-            effective.update(parsed[path][1])
-    actors.update({key: effective[key] for key in keys if key in effective})
-if not actors:
+    if unit in units:
+        role = defaults / unit.removesuffix(".service")
+        updates[role] = append_source(updates[role], "BRIDGE_" + keys[0].split("_", 1)[0] + "_ACTOR_FILES")
+
+# An older, pre-canonical runtime reads its startup allowlist through its
+# existing unit. It must read the same current file, not a historical copy.
+prior_defaults = contents if existing else updates
+if not existing:
+    for fragment, installed in prior_units.items():
+        if fragment.name in adapters and actor_line not in installed:
+            base_line = f"EnvironmentFile=/etc/default/{fragment.name.removesuffix('.service')}\n"
+            prior_units[fragment] = installed.replace(base_line, base_line + actor_line)
+
+if existing and all(contents.get(path) == text for path, text in updates.items()) and all(read_owned(path) == text for path, text in unit_updates.items()):
+    subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
     sys.exit(0)
 
 def publish(path, text, mode):
@@ -997,32 +1033,34 @@ def publish(path, text, mode):
         finally:
             temp.unlink(missing_ok=True)
 
-# Keep original configuration in memory until publication succeeds. On a
-# failed update restore in reverse order, leaving the canonical actor file
-# available until the old defaults and unit fragments are restored.
-changed = []
 
+# The existing rollout artifact owns a root-only rollback cohort. Do not
+# snapshot the canonical allowlist, which must keep current revocations.
+rollback = artifact / "native-actor-rollback"
+stage = artifact / "native-actor-rollback.next"
+if rollback.exists() or stage.exists():
+    raise RuntimeError("stale standalone actor rollback evidence")
+stage.mkdir(mode=0o700)
+changed = []
 def update(path, text, mode):
     original = (read_owned(path), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
+    if original and original[0] == text:
+        return
     changed.append((path, original))
     publish(path, text, mode)
 
 try:
-    update(actors_path, "".join(f"{key}={value}\n" for key, value in sorted(actors.items())), 0o644)
+    for path, text in {**prior_defaults, **prior_units}.items():
+        publish(stage / path.name, text, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
+    if not existing:
+        update(actors_path, canonical, 0o644)
     subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
     for path, text in unit_updates.items():
         update(path, text, stat.S_IMODE(path.stat().st_mode))
+    for path, text in updates.items():
+        update(path, text, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
     subprocess.run([systemctl, "daemon-reload"], check=True)
-    # Only after all units load the canonical source can legacy copies be removed
-    # without changing the previous runtime's effective ordinary messaging policy.
-    for path, (kept, values) in parsed.items():
-        if path != shared and values:
-            update(path, kept, stat.S_IMODE(path.stat().st_mode))
-    kept = parsed.get(shared, ("", {}))[0]
-    if kept and not kept.endswith("\n"):
-        kept += "\n"
-    kept += "".join(f"{key}={actors_path}\n" for key in sorted(source_keys))
-    update(shared, kept, stat.S_IMODE(shared.stat().st_mode) if shared.exists() else 0o600)
+    os.replace(stage, rollback)
 except Exception:
     for path, original in reversed(changed):
         if original is None:
@@ -1030,9 +1068,30 @@ except Exception:
         else:
             publish(path, *original)
     subprocess.run([systemctl, "daemon-reload"], check=True)
+    shutil.rmtree(stage, ignore_errors=True)
     raise
 print("converged standalone native actor configuration")
 PY
+}
+
+restore_standalone_native_actors() {
+  local rollback="$artifact_dir/native-actor-rollback" name destination
+  [[ -e "$rollback" || -L "$rollback" ]] || return 0
+  validate_secure_path "$rollback" directory || return 1
+  for name in agent-bridge-shared agent-bridge-release "{units[@]}"; do
+    if [[ "$name" == *.service ]]; then
+      destination="$systemd_unit_dir/$name"
+      [[ -f "$rollback/$name" && ! -L "$rollback/$name" ]] || return 1
+      /usr/bin/cp -a -- "$rollback/$name" "$destination" || return 1
+      name="{name%.service}"
+    fi
+    if [[ -f "$rollback/$name" && ! -L "$rollback/$name" ]]; then
+      /usr/bin/cp -a -- "$rollback/$name" "$defaults_dir/$name" || return 1
+    elif [[ "$name" != agent-bridge-shared ]]; then
+      return 1
+    fi
+  done
+  "$systemctl_cmd" daemon-reload || return 1
 }
 
 converge_runtime_config_directory() {
@@ -1476,6 +1535,7 @@ verify_legacy_outward_after_start() {
 restore_previous_release_and_start() {
   (( release_mode == 1 )) || return 0
   restore_health_retirement_config || { echo "health retirement config rollback failed" >&2; return 1; }
+  restore_standalone_native_actors || { echo "standalone native actor configuration rollback failed" >&2; return 1; }
   local -a recovery_units=("${rollback_units[@]}")
   [[ "$previous_pointer_target" =~ ^[0-9a-f]{40}$ ]] || { echo "previous release pointer target is unavailable" >&2; return 1; }
   record_recovery_phase POINTER_ROLLBACK_STARTED || return 1
