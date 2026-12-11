@@ -316,9 +316,11 @@ callers cannot choose a path or session outside that workspace.
   `requestId` and returns `accepted` only after Core confirms durable admission
   (a running Run or a queue receipt). It never waits for the provider. An
   `uncertain` result means the outcome is unknown: retry with the same
-  `requestId`, which Core replays from its receipt and never executes twice.
-- `get_workstream` returns status and one bounded history page; poll it for
-  results. `stop_workstream` runs the existing Stop and reports `confirmed` or
+  `requestId` (and the returned `workstreamId` when `create` was used, never
+  `create` again), which Core replays from its receipt and never executes twice.
+  Only an invalid-parameter refusal is reported as `rejected`.
+- `get_workstream` returns status and one bounded history page (`maxChars` raises the
+  per-message limit); poll it for results. `stop_workstream` runs the existing Stop and reports `confirmed` or
   `pending`.
 
 For a standalone install, `npm run mcp:serve` serves the tools over MCP stdio and

@@ -157,22 +157,30 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect(executions().map((e) => e.prompt)).toEqual(["first"]);
   }, 60000);
 
-  it("reports uncertain, not accepted, when admission cannot be confirmed", async () => {
-    const a = await connect();
-    const dead: AcpPeer = { request: () => new Promise(() => undefined), onUpdate: () => () => undefined };
-    const server = createWorkstreamMcpServer(dead, { cwd: root, admissionTimeoutMs: 50 });
+  it("reports uncertain when admission is unconfirmed and a retry by workstreamId never runs the message twice", async () => {
+    const a = await connect({ admissionTimeoutMs: 1 });
+    const first = await a.call("send_message", { create: true, message: "hold:late", requestId: "req-late" });
+    expect(first.body).toMatchObject({ outcome: "uncertain", requestId: "req-late", workstreamId: expect.any(String) });
+    const id = first.body.workstreamId as string;
+    await waitFor(() => executions().length === 1);
+    const b = await connect();
+    const retry = await b.call("send_message", { workstreamId: id, message: "hold:late", requestId: "req-late" });
+    expect(retry.body).toMatchObject({ outcome: "accepted", workstreamId: id });
+    release("late");
+    await waitFor(async () => (await b.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    expect(executions()).toHaveLength(1);
+    const long = await b.call("get_workstream", { workstreamId: id, maxChars: 100 });
+    expect(long.body.messages.every((m: any) => m.text.length <= 100)).toBe(true);
+  }, 60000);
+
+  it("reports uncertain when the transport fails after the target is verified", async () => {
+    const failing: AcpPeer = { request: async (m) => { if (m.endsWith("status")) return { workstream: { archived: false } }; throw new Error("socket closed"); }, onUpdate: () => () => undefined };
+    const server = createWorkstreamMcpServer(failing, { cwd: root });
     const [c, s] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "t", version: "1" });
     await Promise.all([server.connect(s), client.connect(c)]);
     cleanup.push(() => client.close());
-    const failing: AcpPeer = { request: async (m) => { if (m.endsWith("status")) return { workstream: { archived: false } }; throw new Error("socket closed"); }, onUpdate: () => () => undefined };
-    const server2 = createWorkstreamMcpServer(failing, { cwd: root });
-    const [c2, s2] = InMemoryTransport.createLinkedPair();
-    const client2 = new Client({ name: "t", version: "1" });
-    await Promise.all([server2.connect(s2), client2.connect(c2)]);
-    cleanup.push(() => client2.close());
-    const result = await client2.callTool({ name: "send_message", arguments: { workstreamId: "w", message: "x", requestId: "r" } });
+    const result = await client.callTool({ name: "send_message", arguments: { workstreamId: "w", message: "x", requestId: "r" } });
     expect(result.structuredContent).toMatchObject({ outcome: "uncertain", workstreamId: "w", requestId: "r" });
-    void a;
-  }, 60000);
+  });
 });

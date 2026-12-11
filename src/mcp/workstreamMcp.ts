@@ -5,8 +5,8 @@ import { z } from "zod";
 /**
  * An already-authorized outward ACP connection supplied by the host. The adapter
  * never opens connections, holds credentials or decides who may call it.
- * `request` rejects with an error carrying a numeric `code` when ACP rejected the
- * call, and with any other error when the outcome is unknown (transport failure).
+ * `request` rejects with an error carrying the JSON-RPC `code` when ACP answered
+ * with an error, and with any other error on transport failure.
  */
 export interface AcpPeer {
   request(method: string, params: Record<string, unknown>): Promise<any>;
@@ -28,18 +28,19 @@ const WORKSTREAM_METHODS = {
   runCommand: "_agent-bridge/commands/run",
 } as const;
 const LIST_LIMIT = 200;
-const TEXT_LIMIT = 2000;
+const DEFAULT_TEXT_LIMIT = 2000;
+const MAX_TEXT_LIMIT = 20_000;
 const requestId = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
 const workstreamId = z.string().min(1).max(128);
 
 const reply = (body: Record<string, unknown>, isError = false): CallToolResult =>
   ({ content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, ...(isError ? { isError } : {}) });
 
-/** Rejected means ACP refused the call; anything else leaves the outcome unknown. */
+/** Only an invalid-params/unknown-method refusal is definitive; any other failure may follow an admission. */
 function failure(error: unknown, extra: Record<string, unknown> = {}): CallToolResult {
   const code = (error as { code?: unknown })?.code;
   const message = String((error as Error)?.message ?? error).slice(0, 300);
-  return reply({ ...extra, outcome: typeof code === "number" ? "rejected" : "uncertain", message }, true);
+  return reply({ ...extra, outcome: code === -32602 || code === -32601 ? "rejected" : "uncertain", message }, true);
 }
 
 export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
@@ -68,7 +69,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     });
 
   tool("send_message",
-    "Submit a message to an existing Workstream (workstreamId) or create one (create: true). Returns once the message is durably accepted, not when the work finishes; poll get_workstream for the result. Retry an uncertain outcome with the same requestId.",
+    "Submit a message to an existing Workstream (workstreamId) or create one (create: true). Returns once the message is durably accepted, not when the work finishes; poll get_workstream for the result. If the outcome is uncertain, retry with the same requestId and, for a created Workstream, the returned workstreamId (never create: true again).",
     { workstreamId: workstreamId.optional(), create: z.literal(true).optional(), message: z.string().min(1).max(16_000), requestId },
     async (args) => {
       if (Boolean(args.workstreamId) === Boolean(args.create)) {
@@ -91,7 +92,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
           _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": args.requestId },
         });
         prompt.catch(() => undefined);
-        const receipt = prompt.then((response) => ({ ...(response?._meta?.["agent-bridge"] ?? { state: "completed" }) }));
+        const receipt = prompt.then((response) => ({ ...(response?._meta?.["agent-bridge"] ?? { state: response?.stopReason === "cancelled" ? "cancelled" : "completed" }) }));
         const timeout = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("durable admission not confirmed; retry with the same requestId")), options.admissionTimeoutMs ?? 30_000);
         });
@@ -103,15 +104,17 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       } finally { off(); clearTimeout(timer); }
     });
 
-  tool("get_workstream", "Get a Workstream's status and one page of its history (newest first). Pass nextCursor as before for older messages.",
-    { workstreamId, before: z.number().int().min(1).optional() }, async ({ workstreamId: id, before }) => {
+  tool("get_workstream", "Get a Workstream's status and one page of its history. Pass nextCursor as before for older messages; raise maxChars to read longer messages.",
+    { workstreamId, before: z.number().int().min(1).optional(), maxChars: z.number().int().min(100).max(MAX_TEXT_LIMIT).optional() },
+    async ({ workstreamId: id, before, maxChars }) => {
+      const limit = maxChars ?? DEFAULT_TEXT_LIMIT;
       const { workstream, status } = await known(id);
       const page = await peer.request(WORKSTREAM_METHODS.historyPage, { sessionId: id, cwd, ...(before ? { beforeId: before } : {}) });
       return reply({
         workstreamId: id, title: workstream.title, archived: workstream.archived,
         status: { state: status.state, queued: status.queued, lastRun: status.lastRun },
         messages: page.messages.map((m: any) => ({
-          role: m.role, state: m.state, createdAt: m.createdAt, text: String(m.text).slice(0, TEXT_LIMIT), truncated: String(m.text).length > TEXT_LIMIT,
+          role: m.role, state: m.state, createdAt: m.createdAt, text: String(m.text).slice(0, limit), truncated: String(m.text).length > limit,
         })),
         nextCursor: page.nextCursor,
       });
