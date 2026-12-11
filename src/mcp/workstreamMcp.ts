@@ -1,0 +1,122 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import { WORKSTREAM_METHODS } from "../acpServer/app.js";
+
+/**
+ * An already-authorized outward ACP connection supplied by the host. The adapter
+ * never opens connections, holds credentials or decides who may call it.
+ * `request` rejects with an error carrying a numeric `code` when ACP rejected the
+ * call, and with any other error when the outcome is unknown (transport failure).
+ */
+export interface AcpPeer {
+  request(method: string, params: Record<string, unknown>): Promise<any>;
+  onUpdate(listener: (notification: { sessionId: string; update: any }) => void): () => void;
+}
+
+export interface WorkstreamMcpOptions {
+  /** Workspace directory the host authorizes; callers can never choose another. */
+  cwd: string;
+  /** Bound on waiting for durable admission before reporting `uncertain`. */
+  admissionTimeoutMs?: number;
+}
+
+const LIST_LIMIT = 200;
+const TEXT_LIMIT = 2000;
+const requestId = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
+const workstreamId = z.string().min(1).max(128);
+
+const reply = (body: Record<string, unknown>, isError = false): CallToolResult =>
+  ({ content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body, ...(isError ? { isError } : {}) });
+
+/** Rejected means ACP refused the call; anything else leaves the outcome unknown. */
+function failure(error: unknown, extra: Record<string, unknown> = {}): CallToolResult {
+  const code = (error as { code?: unknown })?.code;
+  const message = String((error as Error)?.message ?? error).slice(0, 300);
+  return reply({ ...extra, outcome: typeof code === "number" ? "rejected" : "uncertain", message }, true);
+}
+
+export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
+  const { cwd } = options;
+  const server = new McpServer({ name: "agent-bridge", version: "1.0.0" });
+  /** Fails closed for unknown, foreign-workspace or archived Workstreams. */
+  const known = async (id: string) => {
+    const found = await peer.request(WORKSTREAM_METHODS.status, { sessionId: id, cwd });
+    return found as { workstream: { sessionId: string; title: string | null; archived: boolean }; status: Record<string, any> };
+  };
+  const tool = (name: string, description: string, inputSchema: z.ZodRawShape, handler: (args: any) => Promise<CallToolResult>) =>
+    server.registerTool(name, { description, inputSchema: z.strictObject(inputSchema) }, async (args: any) => {
+      try { return await handler(args); } catch (error) { return failure(error); }
+    });
+
+  tool("list_workstreams", "List this workspace's Agent Bridge Workstreams with their current state.",
+    { includeArchived: z.boolean().optional() }, async ({ includeArchived }) => {
+      const { workstreams } = await peer.request(WORKSTREAM_METHODS.list, { cwd, includeArchived: includeArchived ?? false });
+      return reply({
+        workstreams: workstreams.slice(0, LIST_LIMIT).map((w: any) => ({
+          workstreamId: w.sessionId, title: w.title, archived: w.archived, createdAt: w.createdAt,
+          state: w.status.state, queued: w.status.queued,
+        })),
+        truncated: workstreams.length > LIST_LIMIT,
+      });
+    });
+
+  tool("send_message",
+    "Submit a message to an existing Workstream (workstreamId) or create one (create: true). Returns once the message is durably accepted, not when the work finishes; poll get_workstream for the result. Retry an uncertain outcome with the same requestId.",
+    { workstreamId: workstreamId.optional(), create: z.literal(true).optional(), message: z.string().min(1).max(16_000), requestId },
+    async (args) => {
+      if (Boolean(args.workstreamId) === Boolean(args.create)) {
+        return reply({ outcome: "rejected", message: "provide exactly one of workstreamId or create: true" }, true);
+      }
+      let id: string = args.workstreamId;
+      if (args.create) id = (await peer.request("session/new", { cwd, mcpServers: [] })).sessionId;
+      else if ((await known(id)).workstream.archived) return reply({ outcome: "rejected", message: "Workstream is archived" }, true);
+      let off = () => {};
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        const running = new Promise<Record<string, unknown>>((resolve) => {
+          off = peer.onUpdate(({ sessionId, update }) => {
+            const accepted = update?._meta?.["agent-bridge/prompt-accepted"];
+            if (sessionId === id && accepted?.requestId === args.requestId) resolve({ state: "running", runId: accepted.runId });
+          });
+        });
+        const prompt = peer.request("session/prompt", {
+          sessionId: id, prompt: [{ type: "text", text: args.message }],
+          _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": args.requestId },
+        });
+        prompt.catch(() => undefined);
+        const receipt = prompt.then((response) => ({ ...(response?._meta?.["agent-bridge"] ?? { state: "completed" }) }));
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("durable admission not confirmed; retry with the same requestId")), options.admissionTimeoutMs ?? 30_000);
+        });
+        const result = await Promise.race([running, receipt, timeout]);
+        const { outcome, state, runId, queueId, position } = result as Record<string, unknown>;
+        return reply({ outcome: "accepted", workstreamId: id, requestId: args.requestId, state: state ?? outcome, runId, queueId, position });
+      } catch (error) {
+        return failure(error, { workstreamId: id, requestId: args.requestId });
+      } finally { off(); clearTimeout(timer); }
+    });
+
+  tool("get_workstream", "Get a Workstream's status and one page of its history (newest first). Pass nextCursor as before for older messages.",
+    { workstreamId, before: z.number().int().min(1).optional() }, async ({ workstreamId: id, before }) => {
+      const { workstream, status } = await known(id);
+      const page = await peer.request(WORKSTREAM_METHODS.historyPage, { sessionId: id, cwd, ...(before ? { beforeId: before } : {}) });
+      return reply({
+        workstreamId: id, title: workstream.title, archived: workstream.archived,
+        status: { state: status.state, queued: status.queued, lastRun: status.lastRun },
+        messages: page.messages.map((m: any) => ({
+          role: m.role, state: m.state, createdAt: m.createdAt, text: String(m.text).slice(0, TEXT_LIMIT), truncated: String(m.text).length > TEXT_LIMIT,
+        })),
+        nextCursor: page.nextCursor,
+      });
+    });
+
+  tool("stop_workstream", "Stop a Workstream: discard queued messages and cancel the running work. `pending` means cancellation was requested but is not yet confirmed.",
+    { workstreamId }, async ({ workstreamId: id }) => {
+      await known(id);
+      const { stop } = await peer.request(WORKSTREAM_METHODS.runCommand, { sessionId: id, cwd, command: "stop" });
+      return reply({ workstreamId: id, stop });
+    });
+
+  return server;
+}

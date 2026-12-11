@@ -115,5 +115,7 @@ const connection = createOutwardAcpAgent({
   promptExecutor: executor, workstreams: executor, commands, workspaceRoot,
 }).connect(stream);
 await connection.closed;
+// Production stdio finishes accepted Runs after disconnect instead of cancelling them.
+if (process.env.BRIDGE_TEST_FINISH_ACCEPTED === "1") await executor.finishAcceptedRuns();
 await executor.shutdown();
 db.close();
