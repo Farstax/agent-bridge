@@ -304,6 +304,30 @@ sources, clears MCP servers, and enables strict MCP configuration.
   state remains available to the managed adapter.
 
 
+## MCP adapter
+
+`src/mcp/workstreamMcp.ts` exposes outward ACP Workstreams to any MCP client
+through four tools: `list_workstreams`, `send_message`, `get_workstream` and
+`stop_workstream`. It adds no execution path. The host passes an already
+authorized `AcpPeer` (`request` plus `onUpdate`) and a fixed workspace `cwd`; tool
+callers cannot choose a path or session outside that workspace.
+
+- `send_message` opts into busy-message admission with a required client
+  `requestId` and returns `accepted` only after Core confirms durable admission
+  (a running Run or a queue receipt). It never waits for the provider. An
+  `uncertain` result means the outcome is unknown: retry with the same
+  `requestId` (and the returned `workstreamId` when `create` was used, never
+  `create` again), which Core replays from its receipt and never executes twice.
+  Only an invalid-parameter refusal is reported as `rejected`.
+- `get_workstream` returns status and one bounded history page (`maxChars` raises the
+  per-message limit); poll it for results. `stop_workstream` runs the existing Stop and reports `confirmed` or
+  `pending`.
+
+For a standalone install, `npm run mcp:serve` serves the tools over MCP stdio and
+spawns one local `acp:serve` process. Closing the MCP connection is a disconnect:
+the ACP process finishes already accepted Runs and exits. Integrators embed
+`createWorkstreamMcpServer` behind their own transport and authorization.
+
 ## Outward ACP launch and maintenance
 
 Launch `npm run acp:serve` with a trusted process environment. `BRIDGE_PROJECT_DIR`
