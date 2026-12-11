@@ -245,7 +245,12 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     expect(statSync(actorFile).mode & 0o777).toBe(0o644);
     expect(readFileSync(actorFile, "utf8")).not.toContain("private");
     for (const unit of nativeUnits) {
-      expect(readFileSync(join(fragments, unit), "utf8")).toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
+      const installed = readFileSync(join(fragments, unit), "utf8");
+      if (unit === "agent-bridge-outward-capacity.service") {
+        expect(installed).not.toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
+      } else {
+        expect(installed).toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
+      }
     }
     for (const path of privateFiles) {
       expect(statSync(path).mode & 0o777).toBe(0o600);
