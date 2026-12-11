@@ -177,7 +177,7 @@ function parse(value: string): RunContinuation | null {
       || !candidate.reason
       || !["pending", "claimed", "completed", "failed", "expired", "cancelled"].includes(candidate.state)
     ) return null;
-    if (candidate.nativeActor !== undefined && (candidate.capacityWait || !candidate.delivery ||
+    if (candidate.nativeActor !== undefined && (!candidate.delivery ||
       typeof candidate.nativeActor?.actorId !== "string" || !candidate.nativeActor.actorId ||
       typeof candidate.nativeActor.workspace !== "string" || !candidate.nativeActor.workspace)) return null;
     if (candidate.selectionRevision !== undefined && (!Number.isSafeInteger(candidate.selectionRevision) || candidate.selectionRevision < 0)) return null;
@@ -315,8 +315,10 @@ export function requestRunContinuation(
     const parentDepth = runChainDepth(db, originRunId);
     const depth = input.capacityWait ? (existing?.depth ?? parentDepth) : (existing?.depth ?? parentDepth + 1);
     if (!input.capacityWait && !existing && depth > MAX_CONSECUTIVE_AGENT_CONTINUATIONS) throw new RunContinuationLimitError();
-    const native = !input.capacityWait && db.getRun(originRunId)?.status === "running"
-      ? nativeCollaborationRunEvidence(db, surfaceIdentity, chatKey, originRunId) : undefined;
+    const native = existing?.nativeActor && existing.delivery
+      ? { ...existing.nativeActor, ...existing.delivery }
+      : !existing && (originRun?.status === "running" || (input.capacityWait && originRun?.status === "failed"))
+        ? nativeCollaborationRunEvidence(db, surfaceIdentity, chatKey, originRunId) : undefined;
     const continuation: RunContinuation = {
       version: 1,
       id,
