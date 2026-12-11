@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { openDb, type BridgeDb } from "../src/db.js";
 import {
   IDLE_UPGRADE_FENCE_KEY, readIdleUpgradeState, recoverIdleUpgrade,
-  releaseIdleUpgrade, tryAdmitIdleUpgrade, reconcileContainedLegacyCapacityClaims,
+  releaseIdleUpgrade, tryAdmitIdleUpgrade, reconcileContainedLegacyCapacityClaims, reconcileContainedMixedCollaboration,
   readIdleUpgradeRolesState, releaseIdleUpgradeRoles, tryAdmitIdleUpgradeRoles, recoverIdleUpgradeRoles,
 } from "../src/idleUpgradeAdmission.js";
 
@@ -130,11 +130,38 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     db.raw.prepare("UPDATE event_receipts SET status = 'completed' WHERE id = ?").run(report.id);
     const deskReport = receipt("task", desk, native, "mixed-desk-task");
     db.raw.prepare("UPDATE event_receipts SET status = 'completed' WHERE id = ?").run(deskReport.id);
+    const wake = receipt("resume", desk, native, "mixed-wake");
+    const question = receipt("question", native, desk, "mixed-question");
+    db.raw.prepare("UPDATE event_receipts SET status = 'dispatching' WHERE id = ?").run(question.id);
+    const delivery = db.createEventReceipt({
+      ...event, source: "workstream-collaboration", event_kind: "delivery",
+      event_id: "collaboration-report:" + report.id,
+      idempotency_key: "workstream-collaboration:v1:" + JSON.stringify(["delivery", native.sessionId, "collaboration-report:" + report.id]),
+      authority_scope: dir,
+    });
+    db.raw.prepare("UPDATE event_receipts SET status = 'dispatching' WHERE id = ?").run(delivery.id);
     const same = receipt("resume", native, native, "same-surface-wake");
+    expect(() => db.runInTransaction(() => reconcileContainedMixedCollaboration(db, "cutover"))).toThrow("live guarded rollout transaction");
     const result = tryAdmitIdleUpgrade(path, process.pid, options);
     expect(result.state).toBe("admitted");
     expect(db.getEventReceipt(report.id)?.status).toBe("completed");
     expect(db.getEventReceipt(same.id)?.status).toBe("received");
+    expect(db.getEventReceipt(wake.id)?.status).toBe("received");
+    expect(db.getEventReceipt(question.id)?.status).toBe("dispatching");
+    db.runInTransaction(() => reconcileContainedMixedCollaboration(db, "cutover"));
+    expect(db.getEventReceipt(report.id)?.status).toBe("completed");
+    expect(db.getEventReceipt(deskReport.id)?.status).toBe("completed");
+    expect(db.getEventReceipt(wake.id)?.status).toBe("cancelled");
+    expect(db.getEventReceipt(question.id)?.status).toBe("cancelled");
+    expect(db.getEventReceipt(delivery.id)?.status).toBe("ambiguous");
+    expect(db.getEventReceipt(same.id)?.status).toBe("received");
+    const audits = () => db.raw.prepare("SELECT subject_id, after_json FROM reconciliation_audit WHERE kind = 'collaboration_cutover' ORDER BY subject_id").all() as Array<{ subject_id: string; after_json: string }>;
+    expect(audits()).toHaveLength(4);
+    expect(JSON.parse(audits().find(a => a.subject_id === String(report.id))!.after_json)).toMatchObject({ status: "completed", delivery: "ambiguous" });
+    expect(JSON.parse(audits().find(a => a.subject_id === String(deskReport.id))!.after_json)).toMatchObject({ status: "completed", delivery: "history_read_unverified" });
+    db.runInTransaction(() => reconcileContainedMixedCollaboration(db, "cutover"));
+    expect(audits()).toHaveLength(4);
+    expect(() => db.createEventReceipt(event)).toThrow("agent_bridge_idle_maintenance_deferred_busy");
     if (result.state === "admitted") expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
   });
 
