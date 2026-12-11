@@ -117,6 +117,37 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     if (result.state === "admitted") expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
   });
 
+  it("defers guarded activation until accepted mixed-surface resumption and native delivery obligations settle", () => {
+    const options = { interruptActive: true };
+    const native = { surfaceIdentity: "telegram:interactive", sessionId: 'native:["telegram:interactive","12345"]' };
+    const desk = { surfaceIdentity: "acp:outward", sessionId: "desk" };
+    const receipt = (kind: string, source: typeof native, destination: typeof native, id: string) => db.createEventReceipt({
+      ...event, source: "workstream-collaboration", event_kind: kind,
+      event_id: id, idempotency_key: "workstream-collaboration:v1:" + id,
+      payload_json: JSON.stringify({ source, destination }), authority_scope: dir,
+    });
+    const mixedWake = receipt("resume", desk, native, "mixed-wake");
+    expect(tryAdmitIdleUpgrade(path, process.pid, options)).toMatchObject({ state: "deferred_busy" });
+    expect(db.getEventReceipt(mixedWake.id)?.status).toBe("received");
+    expect(db.getSetting(IDLE_UPGRADE_FENCE_KEY)).toBeNull();
+    db.raw.prepare("UPDATE event_receipts SET status = 'cancelled' WHERE id = ?").run(mixedWake.id);
+    const report = receipt("task", native, desk, "mixed-task");
+    db.raw.prepare("UPDATE event_receipts SET status = 'completed' WHERE id = ?").run(report.id);
+    expect(tryAdmitIdleUpgrade(path, process.pid, options)).toMatchObject({ state: "deferred_busy" });
+    expect(db.getEventReceipt(report.id)?.status).toBe("completed");
+    const delivery = db.createEventReceipt({
+      ...event, source: "workstream-collaboration", event_kind: "delivery",
+      event_id: "collaboration-report:" + report.id,
+      idempotency_key: "workstream-collaboration:v1:" + JSON.stringify(["delivery", native.sessionId, "collaboration-report:" + report.id]),
+      authority_scope: dir,
+    });
+    db.raw.prepare("UPDATE event_receipts SET status = 'completed' WHERE id = ?").run(delivery.id);
+    receipt("resume", native, native, "same-surface-wake");
+    const result = tryAdmitIdleUpgrade(path, process.pid, options);
+    expect(result.state).toBe("admitted");
+    if (result.state === "admitted") expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
+  });
+
   it("preserves live capacity claims even after expiry, and ambiguous dispatch", () => {
     const options = { interruptActive: true };
     const claim = db.acquireExecutionCapacity(2, "execution", "acquisition");
