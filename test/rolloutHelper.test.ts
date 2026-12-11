@@ -727,6 +727,41 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     ]);
   }, 15_000);
 
+  it.each([false, true])("converges protected native authority without projecting it into Desk or the worker (rollback=%s)", (rollback) => {
+    const fixture = createFixture();
+    const { currentPointer } = prepareImmutableRelease(fixture, fixture.previousCommit);
+    useLegacyBotInventory(fixture);
+    const actor = join(fixture.envDir, "agent-bridge-native-actors");
+    const shared = join(fixture.envDir, "agent-bridge-shared");
+    const bot = join(fixture.envDir, "agent-bridge-bot");
+    writeFileSync(actor, "TELEGRAM_ALLOWED_USER_IDS=12345,12346\n", { mode: 0o644 });
+    writeFileSync(shared, "BRIDGE_TELEGRAM_ACTOR_FILES=" + actor + "\nBRIDGE_PROVIDER_LOCK=claude\n", { mode: 0o600 });
+    const fragment = join(fixture.root, "systemd", "agent-bridge-bot.service");
+    mkdirSync(dirname(fragment), { recursive: true });
+    const unit = "User=rollout-test\nEnvironmentFile=/etc/default/agent-bridge-bot\nEnvironmentFile=-/etc/default/agent-bridge-native-actors\n";
+    writeFileSync(fragment, unit, { mode: 0o644 });
+    const result = runRollout(fixture, rollback ? "cleanup-timer" : undefined, undefined, {
+      AGENT_BRIDGE_DEPLOYER_MODE: "1",
+      AGENT_BRIDGE_DEPLOY_ARTIFACT_SHA256: "b".repeat(64),
+      AGENT_BRIDGE_DEPLOY_ENVIRONMENT: "production-farstax",
+      AGENT_BRIDGE_DEPLOY_APPROVAL_REFERENCE: "test-protected-upgrade",
+    });
+    const output = result.stdout + "\n" + result.stderr;
+    if (rollback) {
+      expect(result.status, output).not.toBe(0);
+      expect(output).toContain("FAILED_RESTORED");
+    } else expect(result.status, output).toBe(0);
+    expect(readlinkSync(currentPointer)).toBe(rollback ? fixture.previousCommit : fixture.expectedCommit);
+    expect(readFileSync(shared, "utf8").includes("BRIDGE_TELEGRAM_ACTOR_FILES=" + actor)).toBe(rollback);
+    expect(readFileSync(bot, "utf8").includes("BRIDGE_TELEGRAM_ACTOR_FILES=" + actor)).toBe(!rollback);
+    expect(readFileSync(shared, "utf8")).toContain("BRIDGE_PROVIDER_LOCK=claude");
+    expect(readFileSync(fragment, "utf8")).toBe(unit);
+    const env = { ...parseEnv(readFileSync(shared, "utf8")), ...parseEnv(readFileSync(bot, "utf8")) };
+    expect(nativeActorIds("telegram:interactive", env, true)).toEqual(["12345", "12346"]);
+    writeFileSync(actor, "TELEGRAM_ALLOWED_USER_IDS=12346\n");
+    expect(nativeActorIds("telegram:interactive", env, true)).toEqual(["12346"]);
+  });
+
   it("contains the legacy auxiliary worker alongside the bot before backing up its shared DB", () => {
     const fixture = createFixture();
     prepareImmutableRelease(fixture, fixture.previousCommit);
