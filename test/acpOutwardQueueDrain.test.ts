@@ -808,6 +808,7 @@ describe("outward ACP durable queue ownership", () => {
       const restarted = makeEngine();
       await scanRunContinuations(f.db, native.surfaceIdentity,
         c => restarted.handleInteractiveTurn(buildTelegramRunContinuationTurn(c, native.actorId)), Date.parse(wake.dueAt) + 1);
+      await restarted.recoverPendingQueues();
       expect(calls[2]).toEqual({provider: "codex", model: "gpt-5.4-mini", effort: "high", sessionId: "resumed-binding"});
       expect(f.db.getSetting("codex")).toBe("unrelated-ordinary-model");
       expect(f.db.getSetting("effort:codex")).toBe("medium");
