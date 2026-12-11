@@ -264,9 +264,15 @@ with tempfile.TemporaryDirectory() as directory:
       expect(file.mode).toBe("0o600");
       expect(file.content).not.toMatch(/^(TELEGRAM|DISCORD|SLACK)_ALLOWED_USER_IDS?=/m);
     }
-    expect(result.files["agent-bridge-shared"].content).toContain("BRIDGE_TELEGRAM_ACTOR_FILES=" + result.root + "/agent-bridge-native-actors");
-    expect(result.units["agent-bridge-interactive.service"]).toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
-    expect(result.units["agent-bridge-discord-interactive.service"]).toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
+    expect(result.files["agent-bridge-shared"].content).not.toContain("_ACTOR_FILES=");
+    expect(result.files["agent-bridge-outward-capacity"].content).not.toContain("_ACTOR_FILES=");
+    for (const [role, adapter] of [["interactive", "TELEGRAM"], ["discord-interactive", "DISCORD"]]) {
+      const config = result.files["agent-bridge-" + role].content;
+      expect(config.match(/^BRIDGE_[A-Z]+_ACTOR_FILES=.*$/gm)).toEqual([
+        "BRIDGE_" + adapter + "_ACTOR_FILES=" + result.root + "/agent-bridge-native-actors",
+      ]);
+    }
+    for (const unit of Object.values(result.units)) expect(unit).not.toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
   });
 
   it("installs the guarded sentinel recovery helper through the canonical helper cohort", () => {

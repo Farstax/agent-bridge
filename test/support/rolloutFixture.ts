@@ -243,6 +243,11 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
       : > "${fixture.root}/native-actors-reload-failed"
       exit 1
     fi
+    if [ "\${FAKE_FAIL_PHASE:-}" = native-actors-killed ] && [ -f "${fixture.envDir}/agent-bridge-native-actors" ] && [ ! -f "${fixture.root}/native-actors-killed" ]; then
+      : > "${fixture.root}/native-actors-killed"
+      kill -KILL "$PPID"
+      exit 1
+    fi
     : > "${fixture.root}/daemon-reloaded"
     ;;
   enable)

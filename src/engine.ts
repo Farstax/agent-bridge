@@ -1054,9 +1054,20 @@ export class BridgeEngine {
         if (inputIds().some(id => !this.db.ownsPendingClaim(laneHandle!, id))) throw new LostExecutionLeaseError();
         if (!collaborationAuthorised()) throw new LostExecutionLeaseError();
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
-        if (collaborationKey || scheduledOccurrenceKeys.every(key => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)))
-          bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId,
-            this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir(), userId, chatId, chatType, threadId);
+        const workspace = this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir();
+        const bindWakeAuthority = (wake: RunContinuation) => {
+          const native = wake.nativeActor;
+          if (native && native.actorId === String(userId) && this.opts.allowedUserIds.has(native.actorId) &&
+              String(wake.delivery?.chatId) === String(chatId) && wake.delivery?.chatType === chatType &&
+              String(wake.delivery?.threadId ?? "") === String(threadId ?? "")) {
+            bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, workspace, userId, chatId, chatType, threadId, native.workspace);
+          } else if (!native && collaborationKey) {
+            // Existing accepted collaboration receipts already prove the queued destination actor.
+            bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, workspace, userId, chatId, chatType, threadId);
+          }
+        };
+        if (!ordinaryId && !capacityContinuation && (collaborationKey || scheduledOccurrenceKeys.every(key => key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX))))
+          bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, workspace, userId, chatId, chatType, threadId);
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
             this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);
@@ -1073,9 +1084,14 @@ export class BridgeEngine {
               !linkRunContinuationRun(this.db, id, runId, ordinaryClaimToken, undefined, laneHandle)) {
             throw new Error("ordinary continuation correlation unavailable before Run admission");
           }
+          bindWakeAuthority(wake);
         }
-        if (capacityContinuation && !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
-          throw new Error("capacity continuation claim lost before Run admission");
+        if (capacityContinuation) {
+          const wake = listRunContinuations(this.db, this.surfaceIdentity).find(item => item.id === capacityContinuation.id && item.claimToken === capacityContinuation.claimToken);
+          if (!wake || !linkCapacityContinuationRun(this.db, capacityContinuation.id, capacityContinuation.claimToken, runId)) {
+            throw new Error("capacity continuation claim lost before Run admission");
+          }
+          bindWakeAuthority(wake);
         }
       }));
       admissionCommitted = true;

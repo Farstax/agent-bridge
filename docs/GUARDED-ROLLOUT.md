@@ -224,3 +224,7 @@ evidence ledger is complete, data first and evidence last. It reports
 `reclaimed_backup_bytes`. A cohort without complete terminal evidence is never
 deleted. It is named as `protected_backup=<id> reason=terminal_evidence_missing_or_invalid`
 for a bounded recovery audit. Retention below one cohort is refused.
+
+### Same-surface Workstream cutover
+
+Before activating the release that removes cross-surface collaboration, the guarded rollout owner fences admission, contains writers and retains the rollback database before reconciling legacy mixed-surface receipts. The offline reconciliation preserves terminal Run results, retires unresolved mixed-surface operations and linked wakes, and records receipt IDs, delivery dispositions and the retirement of unacknowledged Desk history in `reconciliation_audit`. A missing native delivery claim is not delivery; an interrupted claim is ambiguous, never replayed. Same-surface work and current actor revocation are unchanged. No live database edits or manual grants are required. On failure, restore the previous database and matching runtime configuration through the existing guarded rollback.

@@ -8,7 +8,7 @@ Initial installation and guarded rollout have separate responsibilities:
 Native messaging actor allowlists for installer-managed standalone services live in
 `/etc/default/agent-bridge-native-actors`. Edit this non-secret file to change or
 revoke actors; credentials remain in their existing private configuration.
-Workstream collaboration is available to authenticated authorised actors after genuine ingress. No separate collaboration grants or opt-in are required; legacy grant files are ignored.
+Same-surface Workstream collaboration is available to authenticated authorised actors after genuine ingress. No separate collaboration grants or opt-in are required; legacy grant files are ignored.
 
 On the first release containing Workstream collaboration (#1350), check the
 [one-time standalone upgrade procedure](#one-time-native-actor-authority-transition-1350)
@@ -148,30 +148,20 @@ modify the immutable release, database inventory, credentials, or sudo policy.
    Include only configured adapters' effective assignments. Preserve existing
    values exactly; do not broaden the allowlists.
    Verify readability as the actual non-root runtime user.
-4. In each selected native adapter's existing unit fragment, and the outward
-   capacity worker if present, insert
-   `EnvironmentFile=-/etc/default/agent-bridge-native-actors` immediately after
-   its own service defaults entry. Preserve the rest of the installed fragment
-   (including its original ExecStart); do not replace it with a newer template
-   just to make it match. Reload systemd and verify the ordered inventory before
-   removing superseded actor assignments from shared, release and service
-   defaults. In the existing `/etc/default/agent-bridge-shared` set
-   `BRIDGE_TELEGRAM_ACTOR_FILES`, `BRIDGE_DISCORD_ACTOR_FILES` and
-   `BRIDGE_SLACK_ACTOR_FILES` to the required absolute path
-   `/etc/default/agent-bridge-native-actors` (no optional-path prefix).
-   Do not leave conflicting source declarations or duplicate allowlists.
-   Publish edits atomically as root, preserving the private defaults'
-   ownership and mode `0600` and all unrelated settings. Verify private
-   credentials remain inaccessible to the runtime via those defaults; keep
-   separately managed credential files at their original permissions.
-5. Verify the resulting effective startup allowlists match the previous ones,
-   including the previous release's ordinary ingress behavior. If configuration
-   publication or reload fails, restore the original configuration in reverse
-   publication order, reload and verify before proceeding; do not activate the
-   release with a partially migrated configuration. Once convergence is
-   complete, retain the canonical source and unit entries across release
-   rollback so that the previous runtime still receives the effective allowlist
-   and later actor revocations are not undone.
+4. Use the guarded rollout's installer-owned configuration convergence. Each
+   native adapter's private service defaults declare only its own
+   `BRIDGE_<ADAPTER>_ACTOR_FILES` pointing to the canonical readable file.
+   Remove the mixed-source declarations from shared and release defaults and
+   remove the obsolete actor EnvironmentFile from the managed unit fragments.
+   Neither the outward worker nor another adapter inherits that declaration.
+   Preserve unrelated settings, private credential permissions, and custom
+   unit ownership.
+5. Verify effective startup allowlists and live revocation. Configuration
+   publication failure restores the original configuration. Supported release
+   rollback restores matching source declarations and unit fragments while
+   retaining the current canonical actor file; a pre-feature native unit
+   reads that file directly. Never restore historical allowlist values or
+   infer authority from stale defaults. Retry through the same guarded owner.
 6. Deploy only through the normal [guarded deployer](GUARDED-ROLLOUT.md) with
    the authorised exact release. Let it own containment, backup, activation,
    restart and recovery. Do not directly restart a service from its active

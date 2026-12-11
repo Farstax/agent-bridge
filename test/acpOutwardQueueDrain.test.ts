@@ -94,7 +94,7 @@ describe("outward ACP durable queue ownership", () => {
     ["telegram:interactive", "12345", "12345", 12345, undefined],
     ["discord:interactive", "23456", "34567", "23456", undefined],
     ["slack:T123:A123", "D123", "U123", "D123", undefined],
-  ] as const)("discovers only currently authorised authenticated native conversations on %s without grants", async (surfaceIdentity, chatKey, actorId, chatId, threadId) => {
+  ] as const)("rejects outward discovery and delegation to authenticated native conversations on %s", async (surfaceIdentity, chatKey, actorId, chatId, threadId) => {
     const f = fixture();
     const { discoverWorkstreams, delegateWorkstream } = await import("../src/workstreamCollaboration.js");
     const grantFile = join(f.root, "collaboration-grants.json");
@@ -117,10 +117,9 @@ describe("outward ACP durable queue ownership", () => {
       await expect(engine.handleInteractiveTurn({ ...turn, actorId: "not-authorised" })).resolves.toBe("failed");
       expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
       await expect(engine.handleInteractiveTurn(turn)).resolves.toBe("committed");
-      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).toContain(targetId);
-      const receipt = delegateWorkstream(f.db, authority, { operationId: "native-review", targetSessionId: targetId, prompt: "review the objective" });
-      expect(f.db.getEventReceipt(receipt.id)?.status).toBe("dispatching");
-      expect(f.db.dequeueMsgs(surfaceIdentity, chatKey)).toMatchObject([{ prompt: "review the objective", chatId: String(chatId), chatType: "private" }]);
+      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
+      expect(() => delegateWorkstream(f.db, authority, { operationId: "native-review", targetSessionId: targetId, prompt: "review the objective" })).toThrow();
+      expect(f.db.pendingMsgCount(surfaceIdentity, chatKey)).toBe(0);
       writeFileSync(grantFile, JSON.stringify([grant]));
       vi.stubEnv("AGENT_BRIDGE_COLLABORATION_GRANTS_FILE", grantFile);
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "other");
@@ -128,8 +127,8 @@ describe("outward ACP durable queue ownership", () => {
       expect(() => delegateWorkstream(f.db, authority, { operationId: "actor-revoked", targetSessionId: targetId, prompt: "must not admit" })).toThrow();
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       writeFileSync(grantFile, "[]");
-      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).toContain(targetId);
-      expect(f.db.pendingMsgCount(surfaceIdentity, chatKey)).toBe(1);
+      expect(discoverWorkstreams(f.db, authority).map(item => item.sessionId)).not.toContain(targetId);
+      expect(f.db.pendingMsgCount(surfaceIdentity, chatKey)).toBe(0);
     } finally {
       vi.unstubAllEnvs();
       await f.executor.shutdown();
@@ -143,15 +142,18 @@ describe("outward ACP durable queue ownership", () => {
     ["slack:T123:A123", "D123", "U123"],
   ] as const)("executes native task and independent replies in the selected fresh provider context on %s", async (surfaceIdentity, chatKey, actorId) => {
     const f = fixture(undefined, 1);
-    const { delegateWorkstream, askWorkstream, replyWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const { bindNativeCollaborationRun, delegateWorkstream, askWorkstream, replyWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
     const { getActiveLaneHandle } = await import("../src/cli.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
     const native = { surfaceIdentity, chatKey };
     const targetId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
-    const source = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const source = { surfaceIdentity, chatKey: chatKey + "9" };
+    const sourceSession = { sessionId: "native:" + JSON.stringify([surfaceIdentity, source.chatKey]),
+      conversationId: source.chatKey, cwd: f.root, createdAt: "",
+      native: { surfaceIdentity, workspace: f.root, actorId, chatId: source.chatKey, chatType: "private" } };
     const lane = f.db.acquireLock(source.surfaceIdentity, source.chatKey)!;
     new EventStore(f.db, source).admitRun("native-task-origin", source.chatKey, "codex", { handle: lane, ids: [] });
-    const authority = { runId: "native-task-origin", provider: "codex", lane, sessionId: f.session.sessionId };
+    const authority = { runId: "native-task-origin", provider: "codex", lane, sessionId: sourceSession.sessionId };
     const invocations: Array<{ model: string | null; sessionId: string | null; effort: string | null }> = [];
     const questions: number[] = [];
     const engine = new BridgeEngine({
@@ -174,6 +176,9 @@ describe("outward ACP durable queue ownership", () => {
     try {
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       await engine.handleInteractiveTurn(turn);
+      await engine.handleInteractiveTurn({ ...turn, ...source, messageId: "authenticated-origin",
+        delivery: { chatId: source.chatKey, chatType: "private" } });
+      bindNativeCollaborationRun(f.db, surfaceIdentity, source.chatKey, authority.runId, f.root, actorId, source.chatKey, "private");
       persistProviderSession(f.db, native, "codex", "ordinary-session");
       const receipt = delegateWorkstream(f.db, authority, { operationId: "native-task", targetSessionId: targetId, prompt: "review",
         execution: { provider: "codex", model: "gpt-5.4", effort: "high", context: "fresh" } });
@@ -182,7 +187,7 @@ describe("outward ACP durable queue ownership", () => {
       expect(invocations).toEqual([{ model: "gpt-5.4", effort: "high", sessionId: null }]);
       expect(questions).toHaveLength(2);
       expect(f.db.executionCapacityCount()).toBe(0);
-      expect(listCollaborationMessages(f.db, f.session).filter(m => m.id.startsWith("collaboration-question:"))).toHaveLength(2);
+      expect(listCollaborationMessages(f.db, sourceSession).filter(m => m.id.startsWith("collaboration-question:"))).toHaveLength(2);
       replyWorkstream(f.db, authority, "answer-scope", String(questions[1]), "Scope B");
       replyWorkstream(f.db, authority, "answer-criterion", String(questions[0]), "Criterion A");
       await engine.recoverPendingQueues();
@@ -202,17 +207,20 @@ describe("outward ACP durable queue ownership", () => {
 
   it("resumes a timed native delegated task in its isolated provider context after an ordinary turn", async () => {
     const f = fixture(undefined, 1);
-    const { delegateWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const { bindNativeCollaborationRun, delegateWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
     const { getActiveLaneHandle } = await import("../src/cli.js");
     const { buildDiscordRunContinuationTurn } = await import("../src/runContinuation.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
     const surfaceIdentity = "discord:interactive", chatKey = "23456", actorId = "34567";
     const native = { surfaceIdentity, chatKey };
     const targetId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
-    const source = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const source = { surfaceIdentity, chatKey: chatKey + "9" };
+    const sourceSession = { sessionId: "native:" + JSON.stringify([surfaceIdentity, source.chatKey]),
+      conversationId: source.chatKey, cwd: f.root, createdAt: "",
+      native: { surfaceIdentity, workspace: f.root, actorId, chatId: source.chatKey, chatType: "private" } };
     const lane = f.db.acquireLock(source.surfaceIdentity, source.chatKey)!;
     new EventStore(f.db, source).admitRun("timed-native-origin", source.chatKey, "codex", { handle: lane, ids: [] });
-    const authority = { runId: "timed-native-origin", provider: "codex", lane, sessionId: f.session.sessionId };
+    const authority = { runId: "timed-native-origin", provider: "codex", lane, sessionId: sourceSession.sessionId };
     const calls: Array<{ model: string | null; sessionId: string | null; effort: string | null }> = [];
     const delivery = { chatId: chatKey, chatType: "private" };
     const engine = new BridgeEngine({
@@ -237,13 +245,16 @@ describe("outward ACP durable queue ownership", () => {
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       const turn = { ...native, actorId, messageId: "authenticate", text: "/help", delivery, attachments: [] };
       await engine.handleInteractiveTurn(turn);
+      await engine.handleInteractiveTurn({ ...turn, ...source, messageId: "authenticated-origin",
+        delivery: { chatId: source.chatKey, chatType: "private" } });
+      bindNativeCollaborationRun(f.db, surfaceIdentity, source.chatKey, authority.runId, f.root, actorId, source.chatKey, "private");
       persistProviderSession(f.db, native, "codex", "ordinary-session");
       const task = delegateWorkstream(f.db, authority, { operationId: "timed-native", targetSessionId: targetId, prompt: "review",
         execution: { provider: "codex", model: "gpt-5.4", effort: "high", context: "fresh" } });
       await engine.recoverPendingQueues();
       expect(f.db.getEventReceipt(task.id)?.status).toBe("run_created");
       expect(f.db.executionCapacityCount()).toBe(0);
-      expect(listCollaborationMessages(f.db, f.session)).toHaveLength(0);
+      expect(listCollaborationMessages(f.db, sourceSession)).toHaveLength(0);
       await engine.handleInteractiveTurn({ ...turn, messageId: "ordinary", text: "ordinary conversation" });
       const wake = listRunContinuations(f.db, surfaceIdentity).find(w => w.state === "pending")!;
       const claimed = claimDueRunContinuation(f.db, wake.id, Date.parse(wake.dueAt) + 1)!;
@@ -269,26 +280,35 @@ describe("outward ACP durable queue ownership", () => {
     const surfaceIdentity = "discord:interactive", chatKey = "23456", actorId = "34567";
     const native = { surfaceIdentity, chatKey };
     const sessionId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
+    const targetChatKey = chatKey + "9";
+    const targetSessionId = "native:" + JSON.stringify([surfaceIdentity, targetChatKey]);
     const deliveries: string[] = [];
     const invocations: string[] = [];
     const client = { ...NO_DELIVERY, async sendMessage(body: any) { deliveries.push(body.text ?? ""); return { id: "delivered" }; } };
     const createEngine = () => new BridgeEngine({
       kind: "codex", surfaceIdentity, botConfig: { command: "codex", modelPreference: [] },
       allowedUserIds: new Set([actorId]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
+      hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
     }, f.db, client, {
       runProviderInvocation: async (kind, _invocation, _cwd, _options, request, identities) => {
+        if (request.prompt.includes("review") && !request.prompt.includes("Coordinate a review")) {
+          f.ran.push("review");
+          return { text: "reviewed", sessionId: "target-native-session", stopReason: "end_turn" };
+        }
         invocations.push(request.prompt);
         delegateWorkstream(f.db, { runId: identities.runId, provider: kind, lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId },
-          { operationId: "native-origin", targetSessionId: f.session.sessionId, prompt: "review" });
+          { operationId: "native-origin", targetSessionId, prompt: "review" });
         return { text: "delegated", sessionId: "origin-native-session", stopReason: "end_turn" };
       },
     });
     try {
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), actorId);
       const engine = createEngine();
+      await engine.handleInteractiveTurn({ surfaceIdentity, chatKey: targetChatKey, actorId, messageId: "authenticate-target", text: "/help",
+        delivery: { chatId: targetChatKey, chatType: "private" }, attachments: [] });
       await expect(engine.handleInteractiveTurn({ ...native, actorId, messageId: "objective", text: "Coordinate a review",
         delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
-      await f.executor.drainAllQueued();
+      await engine.recoverPendingQueue(targetChatKey);
       expect(f.ran).toEqual(["review"]);
       if (deliveryMode !== "normal") {
         // A lost settlement after the claim models the durable state left by
@@ -345,40 +365,31 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
-  it.each(["answer", "fallback", "queued"] as const)("revokes a native origin's authority during actual outward execution (%s)", async (mode) => {
+  it.each(["answer", "fallback", "queued"] as const)("revokes a native origin's authority during same-surface native execution (%s)", async (mode) => {
     const f = fixture(undefined, 1);
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
     const { getActiveLaneHandle } = await import("../src/cli.js");
     const surfaceIdentity = "discord:interactive", chatKey = "23456", actorId = "34567";
     const native = { surfaceIdentity, chatKey };
+    const targetActor = "45678", targetChatKey = chatKey + "9";
+    const targetSessionId = "native:" + JSON.stringify([surfaceIdentity, targetChatKey]);
     const actorFile = join(f.root, "native-actors.env");
     const sessionId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
     let taskId!: number;
     const invocations: string[] = [];
-    let worker!: BridgeOutwardAcpPromptExecutor;
-    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
-      (key, disposition) => worker.projectQueueDisposition(key, disposition));
-    worker = new BridgeOutwardAcpPromptExecutor({
-      db: f.db, providerChain: ["codex", "claude"], lookupSession: id => new OutwardAcpSessionRepository(f.db.raw).get(id),
+    const worker = new BridgeEngine({
+      kind: "codex", surfaceIdentity, botConfig: { command: "codex", modelPreference: [] },
+      allowedUserIds: new Set([actorId, targetActor]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
       maxConcurrentExecutions: 1, executionCapacityDb: f.db,
-      createEngine: (_session, provider) => {
-        const engine = new BridgeEngine({
-          kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
-          botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
-          executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
-          maxConcurrentExecutions: 1, executionCapacityDb: f.db,
-        }, f.db, NO_DELIVERY, {
-          runProviderInvocation: async kind => {
-            invocations.push(kind);
-            writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=other\n`);
-            if (mode === "fallback" && invocations.length === 1) {
-              throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
-            }
-            return { text: "REVOKED_COLLABORATION_RESULT", sessionId: "revoked-task-session", stopReason: "end_turn" };
-          },
-        });
-        return { executeSurfaceNeutralTurn: input => engine.executeSurfaceNeutralTurn(input),
-          recoverPendingQueue: key => core.recoverPendingQueue(key) };
+      hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
+    }, f.db, NO_DELIVERY, {
+      runProviderInvocation: async kind => {
+        invocations.push(kind);
+        writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=${targetActor}\n`);
+        if (mode === "fallback" && invocations.length === 1) {
+          throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+        }
+        return { text: "REVOKED_COLLABORATION_RESULT", sessionId: "revoked-task-session", stopReason: "end_turn" };
       },
     });
     const origin = new BridgeEngine({
@@ -389,32 +400,33 @@ describe("outward ACP durable queue ownership", () => {
         const authority = { runId: identities.runId, provider: kind,
           lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId };
         taskId = delegateWorkstream(f.db, authority,
-          { operationId: "revoked-origin", targetSessionId: f.session.sessionId, prompt: "review" }).id;
+          { operationId: "revoked-origin", targetSessionId, prompt: "review" }).id;
         if (mode === "queued") {
-          writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=other\n`);
+          writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=${targetActor}\n`);
           expect(() => delegateWorkstream(f.db, authority,
-            { operationId: "revoked-active-source", targetSessionId: f.session.sessionId, prompt: "must not admit" })).toThrow();
+            { operationId: "revoked-active-source", targetSessionId, prompt: "must not admit" })).toThrow();
         }
         return { text: "delegated", sessionId: "native-origin-session", stopReason: "end_turn" };
       },
     });
     try {
       vi.stubEnv("BRIDGE_DISCORD_ACTOR_FILES", actorFile);
-      writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=${actorId}\n`);
+      writeFileSync(actorFile, `${nativeAllowlistKey(surfaceIdentity)}=${actorId},${targetActor}\n`);
+      await worker.handleInteractiveTurn({ surfaceIdentity, chatKey: targetChatKey, actorId: targetActor, messageId: "authenticate-target", text: "/help",
+        delivery: { chatId: targetChatKey, chatType: "private" }, attachments: [] });
       await expect(origin.handleInteractiveTurn({ ...native, actorId, messageId: "objective", text: "Coordinate a review",
         delivery: { chatId: chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
-      await worker.drainAllQueued();
+      await worker.recoverPendingQueue(targetChatKey);
       const receipt = f.db.getEventReceipt(taskId);
       expect(invocations).toEqual(mode === "queued" ? [] : ["codex"]);
-      expect(receipt?.status).toBe(mode === "queued" ? "failed" : "cancelled");
-      const run = f.db.getLatestRunForConversation({ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId });
+      expect(receipt?.status).toBe("cancelled");
+      const run = f.db.getLatestRunForConversation({ surfaceIdentity, chatKey: targetChatKey });
       if (mode === "queued") expect(run).toBeNull();
       else expect(run?.status).toBe("cancelled");
       expect(run?.final_text_preview ?? "").not.toContain("REVOKED_COLLABORATION_RESULT");
       expect(f.db.executionCapacityCount()).toBe(0);
     } finally {
       vi.unstubAllEnvs();
-      await worker.shutdown();
       await f.executor.shutdown();
       f.cleanup();
     }
@@ -427,6 +439,8 @@ describe("outward ACP durable queue ownership", () => {
     const surfaceIdentity = "slack:T123:A123", chatKey = "D123", actorId = "U123";
     const native = { surfaceIdentity, chatKey };
     const sessionId = "native:" + JSON.stringify([surfaceIdentity, chatKey]);
+    const targetChatKey = "D999";
+    const targetSessionId = "native:" + JSON.stringify([surfaceIdentity, targetChatKey]);
     const deliveries: Array<{ text: string; thread?: string }> = [];
     const client = { ...NO_DELIVERY, async sendMessage(body: any) { deliveries.push({ text: body.text ?? "", thread: body.message_thread_id }); return { id: "delivered" }; } };
     const engine: BridgeEngine = new BridgeEngine({
@@ -434,25 +448,31 @@ describe("outward ACP durable queue ownership", () => {
       allowedUserIds: new Set([actorId, "U456"]), workingDir: f.root, executionMode: "safe", pollIntervalMs: 1000,
       hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
     }, f.db, client, {
-      runProviderInvocation: async (kind, _invocation, _cwd, _options, _request, identities) => {
+      runProviderInvocation: async (kind, _invocation, _cwd, _options, request, identities) => {
+        if (!request.prompt.includes("Coordinate a review")) {
+          f.ran.push("review");
+          return { text: "reviewed", sessionId: "target-native-session", stopReason: "end_turn" };
+        }
         const authority = { runId: identities.runId, provider: kind, lane: getActiveLaneHandle(JSON.stringify([surfaceIdentity, chatKey]))!, sessionId };
         await engine.handleInteractiveTurn({ ...native, actorId: "U456", messageId: "intervening", text: "/help",
           delivery: { chatId: chatKey, chatType: "private" }, threadId: "222.002", attachments: [] });
         const receipt = delegateWorkstream(f.db, authority,
-          { operationId: "threaded-origin", targetSessionId: f.session.sessionId, prompt: "review" });
+          { operationId: "threaded-origin", targetSessionId, prompt: "review" });
         expect(JSON.parse(receipt.payload_json).source).toMatchObject({ actorId, delivery: { threadId: "111.001" } });
         vi.stubEnv(nativeAllowlistKey(surfaceIdentity), "U456");
-        expect(() => delegateWorkstream(f.db, authority, { operationId: "borrow-actor", targetSessionId: f.session.sessionId, prompt: "must not admit" })).toThrow();
+        expect(() => delegateWorkstream(f.db, authority, { operationId: "borrow-actor", targetSessionId, prompt: "must not admit" })).toThrow();
         vi.stubEnv(nativeAllowlistKey(surfaceIdentity), `${actorId},U456`);
         return { text: "delegated", sessionId: "origin-native-session", stopReason: "end_turn" };
       },
     });
     try {
       vi.stubEnv(nativeAllowlistKey(surfaceIdentity), `${actorId},U456`);
+      await engine.handleInteractiveTurn({ surfaceIdentity, chatKey: targetChatKey, actorId, messageId: "authenticate-target", text: "/help",
+        delivery: { chatId: targetChatKey, chatType: "private" }, attachments: [] });
       const turn = { ...native, actorId, messageId: "objective", text: "Coordinate a review",
         delivery: { chatId: chatKey, chatType: "private" }, threadId: "111.001", attachments: [] };
       await expect(engine.handleInteractiveTurn(turn)).resolves.toBe("committed");
-      await f.executor.drainAllQueued();
+      await engine.recoverPendingQueue(targetChatKey);
       expect(f.ran).toEqual(["review"]);
       await engine.recoverPendingQueues();
       const reports = deliveries.filter(message => message.text.includes("[Workstream report]"));
@@ -741,18 +761,22 @@ describe("outward ACP durable queue ownership", () => {
     const native = { surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345" };
     const nativeSession = "native:" + JSON.stringify([native.surfaceIdentity, native.chatKey]);
     const calls: Array<{provider: string; model: string | null; effort: string | null; sessionId: string | null}> = [];
-    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const targetChatKey = "67890";
+    const targetSessionId = "native:" + JSON.stringify([native.surfaceIdentity, targetChatKey]);
     const makeEngine = () => new BridgeEngine({
       kind: "codex", surfaceIdentity: native.surfaceIdentity, botConfig: { command: "codex", modelPreference: ["gpt-5.4"] },
       allowedUserIds: new Set([native.actorId]), executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
       hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
     }, f.db, NO_DELIVERY, {
       runProviderInvocation: async (provider, _invocation, _cwd, _options, request, identities) => {
+        if (f.db.getRun(identities.runId)?.chat_id === targetChatKey) {
+          return { text: "reviewed", sessionId: "target-native-session", stopReason: "end_turn" };
+        }
         calls.push({provider, model: request.model, effort: request.effort, sessionId: request.sessionId});
         const lane = getActiveLaneHandle(JSON.stringify([native.surfaceIdentity, native.chatKey]))!;
         if (calls.length === 1) {
           delegateWorkstream(f.db, {runId: identities.runId, provider, lane, sessionId: nativeSession},
-            {operationId: "native-review", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report"});
+            {operationId: "native-review", targetSessionId, prompt: "review", resumeOn: "report"});
         } else if (calls.length === 2) {
           requestRunContinuation(f.db, {originRunId: identities.runId, ...native, provider, reason: "finish review", afterSeconds: 60});
           recordRunOutcome(f.db, {runId: identities.runId, ...native, provider, status: "continue", detail: "finish review", lock: lane});
@@ -769,8 +793,10 @@ describe("outward ACP durable queue ownership", () => {
       const turn = (messageId: string, text: string) => ({...native, messageId, text,
         delivery: {chatId: native.chatKey, chatType: "private" as const}, attachments: []});
       await engine.handleInteractiveTurn(turn("authenticated", "/help"));
+      await engine.handleInteractiveTurn({ ...turn("authenticate-target", "/help"), chatKey: targetChatKey,
+        delivery: { chatId: targetChatKey, chatType: "private" } });
       await engine.handleInteractiveTurn(turn("initial", "Delegate the review"));
-      await f.executor.drainAllQueued();
+      await engine.recoverPendingQueue(targetChatKey);
       await engine.recoverPendingQueues();
       expect(calls).toHaveLength(2);
       expect(calls[1]).toMatchObject({provider: "codex", model: "gpt-5.4", effort: "low", sessionId: "ordinary-origin"});
@@ -782,6 +808,7 @@ describe("outward ACP durable queue ownership", () => {
       const restarted = makeEngine();
       await scanRunContinuations(f.db, native.surfaceIdentity,
         c => restarted.handleInteractiveTurn(buildTelegramRunContinuationTurn(c, native.actorId)), Date.parse(wake.dueAt) + 1);
+      await restarted.recoverPendingQueues();
       expect(calls[2]).toEqual({provider: "codex", model: "gpt-5.4-mini", effort: "high", sessionId: "resumed-binding"});
       expect(f.db.getSetting("codex")).toBe("unrelated-ordinary-model");
       expect(f.db.getSetting("effort:codex")).toBe("medium");
@@ -790,23 +817,25 @@ describe("outward ACP durable queue ownership", () => {
     } finally { vi.unstubAllEnvs(); await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it.each([false, true])("executes the Chief of Staff objective across native and dynamically created ACP specialists (compact settled parent=%s)", async (compactParent) => {
+  it.each([false, true])("executes the Chief of Staff objective across same-surface Desk specialists (compact settled parent=%s)", async (compactParent) => {
     const f = fixture(undefined, 2);
     const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages, collaborationTaskExecution, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
-    const { getActiveLaneHandle } = await import("../src/cli.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
-    const natives = [
-      { surfaceIdentity: "telegram:interactive", chatKey: "12345", actorId: "12345", provider: "codex" as const, model: "gpt-5.4" },
-      { surfaceIdentity: "discord:interactive", chatKey: "23456", actorId: "34567", provider: "claude" as const, model: "opus" },
-      { surfaceIdentity: "slack:T123:A123", chatKey: "D123", actorId: "U123", provider: "codex" as const, model: "gpt-5.4" },
-    ].map(item => ({ ...item, sessionId: "native:" + JSON.stringify([item.surfaceIdentity, item.chatKey]) }));
+    const specialists = [
+      { provider: "codex" as const, model: "gpt-5.4" },
+      { provider: "claude" as const, model: "opus" },
+      { provider: "codex" as const, model: "gpt-5.4" },
+    ].map((selection, i) => {
+      const session = sessions.create({ sessionId: "specialist-" + i, conversationId: "acp:specialist-" + i, cwd: f.root });
+      return { ...selection, sessionId: session.sessionId, chatKey: session.conversationId, surfaceIdentity: OUTWARD_ACP_SURFACE };
+    });
     const calls: Array<{ surface: string; chatKey: string; provider: string; prompt: string; sessionId: string | null; model: string | null; effort: string | null }> = [];
     const questions: number[] = [];
     let specialistId: string;
     let worker!: BridgeOutwardAcpPromptExecutor;
-    let activeNative = 0, peakNative = 0;
+    let activeSpecialists = 0, peakSpecialists = 0;
     let release!: () => void;
     const simultaneous = new Promise<void>(resolve => { release = resolve; });
     const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
@@ -833,15 +862,33 @@ describe("outward ACP durable queue ownership", () => {
                 AGENT_BRIDGE_LOCK_RUN_ID: turn.laneHandle.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: turn.laneHandle.acquisitionId,
                 INTERACTIVE_CLI_CHAIN: "codex,claude" };
               const command = (...args: string[]) => JSON.parse(requestWorkstreamCollaboration(args, env));
-              expect(command("list").map((item: {sessionId: string}) => item.sessionId).sort()).toEqual(natives.map(item => item.sessionId).sort());
+              expect(command("list").map((item: {sessionId: string}) => item.sessionId).sort()).toEqual(specialists.map(item => item.sessionId).sort());
               specialistId = command("create", "create-specialist", "Reviewer", "codex").sessionId;
               command("configure", "configure-specialist", specialistId, "Independent reviewer", "claude");
               expect(command("list")).toContainEqual({ sessionId: specialistId, title: "Independent reviewer" });
               const specialist = sessions.get(specialistId)!;
               f.db.addConvTurn(specialist.conversationId, "user", "PRIVATE_PREVIOUS_REVIEW", "claude", { surfaceIdentity: OUTWARD_ACP_SURFACE });
-              for (const [i, native] of natives.entries()) command("delegate", "native-" + i, native.sessionId, "Review " + i,
-                JSON.stringify({ provider: native.provider, model: native.model, effort: "high", context: "fresh", ...(i === 0 ? { resumeOn: "both" } : i === 2 ? { resumeOn: "question" } : {}) }));
+              for (const [i, specialist] of specialists.entries()) command("delegate", "specialist-" + i, specialist.sessionId, "Review " + i,
+                JSON.stringify({ provider: specialist.provider, model: specialist.model, effort: "high", context: "fresh", ...(i === 0 ? { resumeOn: "both" } : i === 2 ? { resumeOn: "question" } : {}) }));
               command("delegate", "independent-review", specialistId, "Independent review", JSON.stringify({ provider: "claude", model: "opus", effort: "low", context: "fresh" }));
+            } else if (specialists.some(s => s.sessionId === session.sessionId)) {
+              const i = specialists.findIndex(s => s.sessionId === session.sessionId);
+              if (turn.prompt.includes("Review " + i) && !request.sessionId) {
+                if (i < 2) {
+                  peakSpecialists = Math.max(peakSpecialists, ++activeSpecialists);
+                  if (activeSpecialists === 2) release();
+                  await simultaneous;
+                  --activeSpecialists;
+                }
+                if (i === 0) questions.push(askWorkstream(f.db, authority, "criterion", "Which criterion?").id,
+                  askWorkstream(f.db, authority, "scope", "Which scope?").id);
+                if (i === 2) delegateWorkstream(f.db, authority, { operationId: "nested-review", targetSessionId: specialistId,
+                  prompt: "Nested independent review", resumeOn: "report" });
+              }
+              if (i === 2 && turn.prompt.includes("[Correlated Workstream report;")) {
+                questions.push(askWorkstream(f.db, authority, "nested-question", "May I use the nested findings?").id);
+              }
+              return { text: "Specialist finding " + i, sessionId: "specialist-provider-" + i, stopReason: "end_turn" };
             } else if (turn.prompt.startsWith("[Correlated Workstream question;")) {
               const id = questions.find(id => turn.prompt.includes("event " + id + "]"))!;
               expect(id).toBeTruthy();
@@ -855,79 +902,44 @@ describe("outward ACP durable queue ownership", () => {
           recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
       },
     });
-    const engines = natives.map((native, i) => new BridgeEngine({
-      kind: native.provider, executionKind: native.provider, surfaceIdentity: native.surfaceIdentity,
-      botConfig: { command: native.provider, modelPreference: [] }, allowedUserIds: new Set([native.actorId]),
-      executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
-      maxConcurrentExecutions: 2, executionCapacityDb: f.db,
-      hooks: { onCommand: async command => command === "/help" ? { text: "help" } : null },
-    }, f.db, NO_DELIVERY, {
-      runProviderInvocation: async (kind, _invocation, _cwd, _options, request, identities) => {
-        calls.push({ surface: native.surfaceIdentity, chatKey: native.chatKey, provider: kind, ...request });
-        if (request.prompt.includes("Review " + i) && !request.sessionId) {
-          if (i < 2) {
-            peakNative = Math.max(peakNative, ++activeNative);
-            if (activeNative === 2) release();
-            await simultaneous;
-            --activeNative;
-          }
-          const authority = { runId: identities.runId, provider: kind,
-            lane: getActiveLaneHandle(JSON.stringify([native.surfaceIdentity, native.chatKey]))!, sessionId: native.sessionId };
-          if (i === 0) questions.push(askWorkstream(f.db, authority, "criterion", "Which criterion?").id,
-            askWorkstream(f.db, authority, "scope", "Which scope?").id);
-          if (i === 2) delegateWorkstream(f.db, authority, { operationId: "nested-review", targetSessionId: specialistId,
-            prompt: "Nested independent review", resumeOn: "report" });
-        }
-        if (i === 2 && request.prompt.includes("[Correlated Workstream report;")) {
-          const authority = { runId: identities.runId, provider: kind,
-            lane: getActiveLaneHandle(JSON.stringify([native.surfaceIdentity, native.chatKey]))!, sessionId: native.sessionId };
-          questions.push(askWorkstream(f.db, authority, "nested-question", "May I use the nested findings?").id);
-        }
-        return { text: "Native finding " + i, sessionId: "specialist-native-" + i, stopReason: "end_turn" };
-      },
-    }));
     try {
-      for (const native of natives) vi.stubEnv(nativeAllowlistKey(native.surfaceIdentity), native.actorId);
-      for (const [i, native] of natives.entries()) {
-        await expect(engines[i].handleInteractiveTurn({ ...native, messageId: "authenticated", text: "/help",
-          delivery: { chatId: native.chatKey, chatType: "private" }, attachments: [] })).resolves.toBe("committed");
-        persistProviderSession(f.db, native, native.provider, "ordinary-native-" + i);
+      for (const [i, specialist] of specialists.entries()) {
+        persistProviderSession(f.db, specialist, specialist.provider, "ordinary-specialist-" + i);
       }
       worker.selectProvider(f.session, "claude");
       f.db.setSetting("claude", "sonnet");
       f.db.setSetting("effort:claude", "low");
       await worker.execute(base(f.session, "Chief objective"));
       expect(f.db.executionCapacityCount()).toBe(0);
-      const nativeRuns = Promise.all(engines.slice(0, 2).map(engine => engine.recoverPendingQueues()));
-      try { await vi.waitFor(() => expect(peakNative).toBe(2), { timeout: 2000 }); }
-      finally { release(); await nativeRuns; }
-      await engines[2].recoverPendingQueues();
+      const specialistRuns = Promise.all(specialists.slice(0, 2).map(specialist => core.recoverPendingQueue(specialist.chatKey)));
+      try { await vi.waitFor(() => expect(peakSpecialists).toBe(2), { timeout: 2000 }); }
+      finally { release(); await specialistRuns; }
+      await core.recoverPendingQueue(specialists[2].chatKey);
       expect(questions).toHaveLength(2);
       expect(f.db.executionCapacityCount()).toBe(0);
-      const slackTask = f.db.listEventReceipts("workstream-collaboration", ["completed"]).find(receipt => receipt.event_id === "native-2")!;
-      const slackScope = { surfaceIdentity: natives[2].surfaceIdentity,
-        chatKey: collaborationTaskExecution(f.db, "workstream-collaboration:v1:" + slackTask.id).sessionChatKey };
+      const nestedTask = f.db.listEventReceipts("workstream-collaboration", ["completed"]).find(receipt => receipt.event_id === "specialist-2")!;
+      const nestedScope = { surfaceIdentity: specialists[2].surfaceIdentity,
+        chatKey: collaborationTaskExecution(f.db, "workstream-collaboration:v1:" + nestedTask.id).sessionChatKey };
       if (compactParent) {
         const old = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString();
-        f.db.raw.prepare("UPDATE event_receipts SET received_at = ? WHERE id = ?").run(old, slackTask.id);
-        f.db.raw.prepare("UPDATE bridge_runs SET ended_at = ? WHERE run_id = ?").run(old, slackTask.run_id);
+        f.db.raw.prepare("UPDATE event_receipts SET received_at = ? WHERE id = ?").run(old, nestedTask.id);
+        f.db.raw.prepare("UPDATE bridge_runs SET ended_at = ? WHERE run_id = ?").run(old, nestedTask.run_id);
         admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 24 * 60 * 60 * 1000);
-        expect(listCollaborationMessages(f.db, f.session).some(message => message.text.includes("native-2"))).toBe(true);
-        expect(lookupProviderSession(f.db, slackScope, "codex")).toBe("specialist-native-2");
+        expect(listCollaborationMessages(f.db, f.session).some(message => message.text.includes("specialist-2"))).toBe(true);
+        expect(lookupProviderSession(f.db, nestedScope, "codex")).toBe("specialist-provider-2");
       }
       for (let i = 0; i < 4; i++) {
         await worker.drainAllQueued();
-        for (const engine of engines) await engine.recoverPendingQueues();
       }
       const originCalls = calls.filter(call => call.chatKey === origin.chatKey);
       expect(originCalls).toHaveLength(7); // ordinary objective, three questions, three reports
       expect(originCalls.slice(1).every(call => call.provider === "claude" && call.model === "sonnet" && call.effort === "low" && call.sessionId === f.session.sessionId + "-provider-session")).toBe(true);
-      for (const [i, native] of natives.entries()) {
-        const actual = calls.filter(call => call.surface === native.surfaceIdentity);
-        expect(actual[0]).toMatchObject({ provider: native.provider, model: native.model, effort: "high", sessionId: null });
+      for (const [i, specialist] of specialists.entries()) {
+        const actual = calls.filter(call => call.chatKey === specialist.chatKey);
+        expect(actual[0]).toMatchObject({ provider: specialist.provider, model: specialist.model, effort: "high", sessionId: null });
         expect(actual).toHaveLength(i === 0 || i === 2 ? 3 : 1);
-        expect(actual.slice(1).every(call => call.sessionId === "specialist-native-" + i && call.model === native.model && call.effort === "high")).toBe(true);
-        expect(lookupProviderSession(f.db, native, native.provider)).toBe("ordinary-native-" + i);
+        expect(actual.slice(1).every(call => call.sessionId === "specialist-provider-" + i && call.model === specialist.model && call.effort === "high")).toBe(true);
+        expect(lookupProviderSession(f.db, specialist, specialist.provider)).toBe("ordinary-specialist-" + i);
       }
       const review = calls.find(call => call.prompt.includes("Independent review") && !call.prompt.includes("Nested independent review"))!;
       expect(review).toMatchObject({ provider: "claude", model: "opus", effort: "low", sessionId: null });
@@ -940,8 +952,8 @@ describe("outward ACP durable queue ownership", () => {
       if (compactParent) {
         admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 40 * 24 * 60 * 60 * 1000);
         admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 41 * 24 * 60 * 60 * 1000);
-        expect(lookupProviderSession(f.db, slackScope, "codex")).toBeNull();
-        expect(lookupProviderSession(f.db, natives[2], "codex")).toBe("ordinary-native-2");
+        expect(lookupProviderSession(f.db, nestedScope, "codex")).toBeNull();
+        expect(lookupProviderSession(f.db, specialists[2], "codex")).toBe("ordinary-specialist-2");
       }
     } finally { release(); vi.unstubAllEnvs(); await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
