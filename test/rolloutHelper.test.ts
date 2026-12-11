@@ -743,7 +743,7 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     const result = runRollout(fixture, rollback ? "cleanup-timer" : undefined, undefined, {
       AGENT_BRIDGE_DEPLOYER_MODE: "1",
       AGENT_BRIDGE_DEPLOY_ARTIFACT_SHA256: "b".repeat(64),
-      AGENT_BRIDGE_DEPLOY_ENVIRONMENT: "production-farstax",
+      AGENT_BRIDGE_DEPLOY_ENVIRONMENT: "production-content-crawler",
       AGENT_BRIDGE_DEPLOY_APPROVAL_REFERENCE: "test-protected-upgrade",
     });
     const output = result.stdout + "\n" + result.stderr;
