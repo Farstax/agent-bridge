@@ -1,14 +1,15 @@
 --------------------------- MODULE EventReceipt ---------------------------
 EXTENDS Naturals, TLC
 \* One retained event receipt, its independent reply receipt and opted-in
-\* resumption. Actual SQLite transactions and external effects are tested at
+\* resumption, plus an external delivery claim whose interrupted outcome is
+\* settled with Finish("ambiguous"), never another Claim. Actual SQLite transactions and external effects are tested at
 \* their owning boundaries. "done" origin abstracts a usable retained binding.
 VARIABLES kind, status, links, dispatches, ambiguousEver, yielded,
           replyReceipt, origin, resume, resumeClaims
 vars == <<kind, status, links, dispatches, ambiguousEver, yielded,
           replyReceipt, origin, resume, resumeClaims>>
 Terminal == {"completed", "failed", "cancelled", "ambiguous"}
-Init == /\ kind \in {"ingress", "task", "question"}
+Init == /\ kind \in {"ingress", "task", "question", "delivery"}
         /\ status = "absent" /\ links = 0 /\ dispatches = 0
         /\ ambiguousEver = FALSE /\ yielded = FALSE
         /\ replyReceipt = "absent" /\ origin = "running"
@@ -63,7 +64,7 @@ Next == Receive \/ Duplicate \/ Claim \/ Link \/ Yield \/ Advance \/ Reply \/ Ad
         \/ RequestResume \/ SettleOrigin \/ RevokeOrigin \/ AdmitResume \/ RefuseResume \/ ExecuteResume
         \/ (\E s \in Terminal: Finish(s))
 Spec == Init /\ [][Next]_vars
-TypeOK == /\ kind \in {"ingress", "task", "question"}
+TypeOK == /\ kind \in {"ingress", "task", "question", "delivery"}
           /\ status \in {"absent", "received", "dispatching", "run_created"} \cup Terminal
           /\ links \in 0..2 /\ ambiguousEver \in BOOLEAN /\ yielded \in BOOLEAN
           /\ dispatches \in Nat /\ replyReceipt \in {"absent", "queued", "admitted", "terminal"}
