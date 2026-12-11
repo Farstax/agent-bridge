@@ -86,6 +86,25 @@ const TRANSIENT_QUERIES = [
   // A received receipt is persisted but not dispatching. The update trigger
   // forbids dispatching/run_created while the maintenance fence is held.
   "SELECT 1 FROM event_receipts WHERE status IN ('dispatching', 'run_created') LIMIT 1",
+  // A release that removes mixed-surface collaboration cannot accept an
+  // outstanding legacy obligation and subsequently hide it. Let the old
+  // runtime settle it before taking the maintenance fence. An already
+  // attempted delivery has its own durable terminal disposition; never
+  // blindly replay an ambiguous transport result.
+  `SELECT 1 FROM event_receipts e
+    WHERE e.source = 'workstream-collaboration'
+      AND json_extract(e.payload_json, '$.source.surfaceIdentity') <> json_extract(e.payload_json, '$.destination.surfaceIdentity')
+      AND (e.status = 'received' OR (
+        ((e.event_kind IN ('task','reply') AND e.status IN ('completed','failed','cancelled','ambiguous'))
+          OR (e.event_kind = 'question' AND e.status IN ('completed','cancelled')))
+        AND json_extract(e.payload_json, CASE WHEN e.event_kind = 'question' THEN '$.destination.surfaceIdentity' ELSE '$.source.surfaceIdentity' END) <> 'acp:outward'
+        AND NOT EXISTS (SELECT 1 FROM event_receipts d
+          WHERE d.source = 'workstream-collaboration' AND d.event_kind = 'delivery'
+            AND d.idempotency_key = 'workstream-collaboration:v1:' || json_array('delivery',
+              json_extract(e.payload_json, CASE WHEN e.event_kind = 'question' THEN '$.destination.sessionId' ELSE '$.source.sessionId' END),
+              'collaboration-' || CASE WHEN e.event_kind = 'question' THEN 'question:' ELSE 'report:' END || e.id)
+            AND d.status IN ('completed','failed','cancelled','ambiguous'))))
+    LIMIT 1`,
 ] as const;
 const ACTIVE_QUERIES = [...INTERRUPTIBLE_QUERIES, ...TRANSIENT_QUERIES] as const;
 
@@ -250,7 +269,7 @@ function interruptibleDeferralReason(db: Database.Database): IdleUpgradeDeferral
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "existing_fence" : "unknown";
   if (hasUncontainedCapacityClaims(db, true)) return "capacity_claim";
-  const reasons = ["outward_reservation", "event_dispatch"] as const;
+  const reasons = ["outward_reservation", "event_dispatch", "event_dispatch"] as const;
   for (let i = 0; i < TRANSIENT_QUERIES.length; i++) {
     if (db.prepare(TRANSIENT_QUERIES[i]).get()) return reasons[i];
   }

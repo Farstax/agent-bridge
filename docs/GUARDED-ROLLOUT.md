@@ -224,3 +224,7 @@ evidence ledger is complete, data first and evidence last. It reports
 `reclaimed_backup_bytes`. A cohort without complete terminal evidence is never
 deleted. It is named as `protected_backup=<id> reason=terminal_evidence_missing_or_invalid`
 for a bounded recovery audit. Retention below one cohort is refused.
+
+### Same-surface Workstream cutover
+
+Before activating the release that removes cross-surface collaboration, account for legacy mixed-surface receipts in each existing database. Let the previous runtime settle accepted tasks, questions, replies, reports and opted-in resumptions through its existing lifecycle. Record receipt IDs and terminal dispositions (not prompts, credentials or actor data), including retained Desk history before it becomes unavailable in mixed-surface projections. Review cancelled or ambiguous native deliveries; never replay an uncertain delivery. The existing atomic maintenance admission refuses pending mixed-surface obligations and unattempted native delivery obligations. A deferral is not permission to edit receipt state or stop services. Resolve obligations through the previous runtime's supported operations and retry guarded activation. Retained receipt records are not deleted. Keep the previous release and matching configuration available for the supported rollback.
