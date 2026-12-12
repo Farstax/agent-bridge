@@ -33,6 +33,11 @@ function peerFor(rpc: StdioRpc): AcpPeer {
   };
 }
 
+async function send(a: Awaited<ReturnType<typeof connect>>, message: string, requestId: string) {
+  const id = (await a.call("create_workstream", {})).body.workstreamId as string;
+  return a.call("send_message", { workstreamId: id, message, requestId });
+}
+
 async function connect(extra: { cwd?: string; admissionTimeoutMs?: number } = {}) {
   const rpc = new StdioRpc(dbPath, root, control, { BRIDGE_TEST_FINISH_ACCEPTED: "1" });
   await rpc.initialize();
@@ -61,12 +66,12 @@ afterEach(async () => {
 });
 
 describe("MCP adapter over the real outward ACP boundary", () => {
-  it("lists exactly the four tools and accepts work durably before the provider finishes", async () => {
+  it("lists exactly the five tools and accepts work durably before the provider finishes", async () => {
     const a = await connect();
     expect((await a.client.listTools()).tools.map((t) => t.name).sort())
-      .toEqual(["get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+      .toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
 
-    const sent = await a.call("send_message", { create: true, message: "hold:one", requestId: "req-1" });
+    const sent = await send(a, "hold:one", "req-1");
     expect(sent.isError).toBe(false);
     expect(sent.body).toMatchObject({ outcome: "accepted", state: "running", runId: expect.any(String) });
     const id = sent.body.workstreamId as string;
@@ -92,7 +97,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
 
   it("keeps accepted work and its result after the MCP/ACP connection closes", async () => {
     const a = await connect();
-    const sent = await a.call("send_message", { create: true, message: "hold:disc", requestId: "req-disc" });
+    const sent = await send(a, "hold:disc", "req-disc");
     const id = sent.body.workstreamId as string;
     await waitFor(() => executions().length === 1);
     // Closing stdin is a disconnect, not Stop: the process finishes the accepted Run.
@@ -106,7 +111,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
 
   it("queues a second message behind running work and Stop discards it and reports confirmation", async () => {
     const a = await connect();
-    const first = await a.call("send_message", { create: true, message: "hold:stop", requestId: "req-a" });
+    const first = await send(a, "hold:stop", "req-a");
     const id = first.body.workstreamId as string;
     await waitFor(() => executions().length === 1);
     const second = await a.call("send_message", { workstreamId: id, message: "later", requestId: "req-b" });
@@ -131,7 +136,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       expect(result.isError).toBe(true);
       expect(result.body.outcome).toBe("rejected");
     }
-    const created = await a.call("send_message", { create: true, message: "first", requestId: "r2" });
+    const created = await send(a, "first", "r2");
     const id = created.body.workstreamId as string;
     await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
 
@@ -145,10 +150,11 @@ describe("MCP adapter over the real outward ACP boundary", () => {
 
     const bad = [
       { message: "x", requestId: "r4" },
+      { message: "x", requestId: "r4" },
       { create: true, workstreamId: id, message: "x", requestId: "r4" },
-      { create: true, message: "x", requestId: "bad id!" },
-      { create: true, message: "", requestId: "r4" },
-      { create: true, message: "x", requestId: "r4", cwd: "/etc" },
+      { workstreamId: id, message: "x", requestId: "bad id!" },
+      { workstreamId: id, message: "", requestId: "r4" },
+      { workstreamId: id, message: "x", requestId: "r4", cwd: "/etc" },
     ];
     for (const args of bad) {
       const result = await a.client.callTool({ name: "send_message", arguments: args }).catch((error) => ({ isError: true, error }));
@@ -157,9 +163,27 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect(executions().map((e) => e.prompt)).toEqual(["first"]);
   }, 60000);
 
+  it("never executes twice when the response to the original request is lost and the caller retries it verbatim", async () => {
+    const a = await connect();
+    const created = await a.call("create_workstream", {});
+    const id = created.body.workstreamId as string;
+    const original = { workstreamId: id, message: "hold:lost", requestId: "req-lost" };
+    await a.call("send_message", original);
+    // The caller never saw that response; it repeats the identical call, from a second connection too.
+    await a.call("send_message", original);
+    const b = await connect();
+    await b.call("send_message", original);
+    release("lost");
+    await waitFor(async () => (await b.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    expect(executions().map((e) => e.prompt)).toEqual(["hold:lost"]);
+    // Creation alone runs nothing, so a repeated creation can only leave an empty Workstream.
+    await a.call("create_workstream", {});
+    expect(executions()).toHaveLength(1);
+  }, 60000);
+
   it("reports uncertain when admission is unconfirmed and a retry by workstreamId never runs the message twice", async () => {
     const a = await connect({ admissionTimeoutMs: 1 });
-    const first = await a.call("send_message", { create: true, message: "hold:late", requestId: "req-late" });
+    const first = await send(a, "hold:late", "req-late");
     expect(first.body).toMatchObject({ outcome: "uncertain", requestId: "req-late", workstreamId: expect.any(String) });
     const id = first.body.workstreamId as string;
     await waitFor(() => executions().length === 1);

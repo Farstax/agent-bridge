@@ -68,16 +68,15 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       });
     });
 
+  tool("create_workstream", "Create an empty Workstream and return its workstreamId. Nothing runs until send_message. If the response is lost, creating again only leaves an empty Workstream.",
+    {}, async () => reply({ workstreamId: (await peer.request("session/new", { cwd, mcpServers: [] })).sessionId }));
+
   tool("send_message",
-    "Submit a message to an existing Workstream (workstreamId) or create one (create: true). Returns once the message is durably accepted, not when the work finishes; poll get_workstream for the result. If the outcome is uncertain, retry with the same requestId and, for a created Workstream, the returned workstreamId (never create: true again).",
-    { workstreamId: workstreamId.optional(), create: z.literal(true).optional(), message: z.string().min(1).max(16_000), requestId },
+    "Submit a message to an existing Workstream. Returns once the message is durably accepted, not when the work finishes; poll get_workstream for the result. If the outcome is uncertain or the response was lost, repeat the identical call (same workstreamId and requestId): it is replayed, never run twice.",
+    { workstreamId, message: z.string().min(1).max(16_000), requestId },
     async (args) => {
-      if (Boolean(args.workstreamId) === Boolean(args.create)) {
-        return reply({ outcome: "rejected", message: "provide exactly one of workstreamId or create: true" }, true);
-      }
-      let id: string = args.workstreamId;
-      if (args.create) id = (await peer.request("session/new", { cwd, mcpServers: [] })).sessionId;
-      else if ((await known(id)).workstream.archived) return reply({ outcome: "rejected", message: "Workstream is archived" }, true);
+      const id: string = args.workstreamId;
+      if ((await known(id)).workstream.archived) return reply({ outcome: "rejected", message: "Workstream is archived" }, true);
       let off = () => {};
       let timer: NodeJS.Timeout | undefined;
       try {
