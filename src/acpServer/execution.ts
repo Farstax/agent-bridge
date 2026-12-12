@@ -1533,7 +1533,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (error instanceof acp.RequestError) throw error;
       // The provider chain ended on authentication: tell the client with ACP's standard, typed AUTH_REQUIRED.
       if ((exhaustedReason as string | null) === "auth_required") {
-        throw acp.RequestError.authRequired({ sessionId: input.session.sessionId, runId, reason: "provider_auth_required" });
+        throw acp.RequestError.authRequired({ sessionId: input.session.sessionId, runId, reason: "provider_auth_required", provider: activeProvider });
       }
       throw new acp.RequestError(
         OUTWARD_ACP_EXECUTION_ERROR,
