@@ -2,9 +2,7 @@
 
 ## Status
 
-Canonical architecture documentation for the intended minimal registry.
-
-The active implementation scope is defined by `docs/roadmap/epic-11-runtime-hardening.md`.
+Historical description of the minimal registry from the completed `docs/roadmap/epic-11-runtime-hardening.md`. The former Companion/Worker scope is not the current architecture. Follow [the current ordinary-Run architecture](overview.md) and [repository instructions](../../AGENTS.md) rather than implementing a new generic registry.
 
 ## Purpose
 

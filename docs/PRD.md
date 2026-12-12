@@ -3,7 +3,7 @@
 ## Product boundary
 
 Agent Bridge provides remote, durable access to provider-native coding-agent
-CLIs through Telegram and Discord. It keeps conversation turns, native
+CLIs through Telegram, Discord, Slack and outward ACP (including Desk and compatible clients). It keeps conversation turns, native
 provider sessions, ordinary Runs, cancellation, fallback, and safe result
 delivery. Provider-owned background work remains inside the native CLI turn until
 that provider reports terminal completion.
@@ -27,12 +27,14 @@ agent path. The receipt is not a job queue.
 
 - Provider adapters decide native invocation and session behaviour.
 - The supervisor remains provider-agnostic.
-- SQLite stores recoverable turns, sessions, Runs, locks, receipts, memories,
-  and audit evidence.
+- SQLite stores recoverable turns, sessions, Runs, locks, receipts, queues,
+  and audit evidence; see the [continuity model](architecture/memory-and-handoff.md)
+  for the distinction between retained turns and durable project knowledge.
 - Cancellation and execution fences prevent late provider effects.
 - Final provider results remain authoritative for persistence and delivery.
-- Install and upgrade paths expose only active Telegram, Discord, health, and
-  cleanup services.
+- Install and upgrade paths converge only the supported runtime services for
+  the selected deployment; see [installation](INITIAL-INSTALL.md) and
+  [guarded rollout](GUARDED-ROLLOUT.md).
 
 Schema version 9 removes the obsolete Engineering Worker tables. Current
 runtime code does not create, claim, or execute those records.

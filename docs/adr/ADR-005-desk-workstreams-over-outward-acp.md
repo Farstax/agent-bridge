@@ -39,9 +39,8 @@ still be loaded and prompted, and `update` with `archived: false` restores it.
 
 Command entries reuse `src/commands.ts` and existing setting, provider switch,
 cancellation, reset and side-question owners. Literal `session/prompt` text is
-forwarded to the provider; Bridge commands require the explicit command extension. `/queue_mode` is
-listed as unavailable because outward ACP rejects concurrent prompts instead
-of queueing them. `/sensors` and `/autonomy` fail closed because this local ACP
+forwarded to the provider; Bridge commands require the explicit command extension. `/queue_mode` uses the shared setting for clients opting in to busy messages;
+legacy ACP v1 clients continue to reject concurrent prompts (see Busy messages). `/sensors` and `/autonomy` fail closed because this local ACP
 surface has no authorisation context for those controls. `/stop` uses the
 active outward Run cancellation path; `/reset` requires explicit confirmation
 and runs under the conversation lane fence.
