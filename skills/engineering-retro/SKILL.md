@@ -30,6 +30,8 @@ Avoidable intervention includes reminders to finish already-authorized work, poi
 
 Look for patterns across the evidence window. A single weak Run is not enough reason to change repository policy unless it exposes a clear deterministic defect.
 
+Where delegation was used, assess whether it materially improved the outcome relative to a reasonable single-agent approach. Consider elapsed completion time, provider consumption where available, duplicated work, integration friction, defects, and owner intervention. Use existing evidence, distinguish estimates from observations, and do not introduce mandatory metrics or reporting infrastructure.
+
 ## Trace each repeated friction point to its owner
 
 Classify the cause before recommending a change:

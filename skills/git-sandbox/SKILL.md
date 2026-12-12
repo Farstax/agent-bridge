@@ -7,6 +7,8 @@ description: "Use for isolating substantial changes with Git worktrees, draft PR
 
 Use isolated worktrees for substantial changes when useful. Keep the primary checkout and other agents' work intact.
 
+For concurrent engineering work, assign one implementation owner per overlapping change scope. Independent builders may use separate branches and worktrees. Research and review are read-only unless implementation authority is explicitly assigned (a qualifying review remains read-only). Coordinate integration through existing PR mechanisms.
+
 ## Workflow
 
 1. Record the owning task, primary checkout, feature branch and worktree path. Create an isolated feature branch (for example, `git worktree add ../worktree-name -b feature/name`). Prefer a local dependency installation when versions differ. If sharing dependencies, link directly to a stable primary checkout only when manifests, lockfiles and runtime are compatible and the work will not mutate that installation or compromise qualification. Do not link temporary worktrees to each other or install through a shared link.
