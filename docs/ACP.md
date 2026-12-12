@@ -307,21 +307,24 @@ sources, clears MCP servers, and enables strict MCP configuration.
 ## MCP adapter
 
 `src/mcp/workstreamMcp.ts` exposes outward ACP Workstreams to any MCP client
-through four tools: `list_workstreams`, `send_message`, `get_workstream` and
-`stop_workstream`. It adds no execution path. The host passes an already
-authorized `AcpPeer` (`request` plus `onUpdate`) and a fixed workspace `cwd`; tool
-callers cannot choose a path or session outside that workspace.
+through five tools: `list_workstreams`, `create_workstream`, `send_message`,
+`get_workstream` and `stop_workstream`. It adds no execution path. The host
+passes an already authorized `AcpPeer` (`request` plus `onUpdate`) and a fixed
+workspace `cwd`; tool callers cannot choose a path or session outside that
+workspace.
 
-- `send_message` opts into busy-message admission with a required client
-  `requestId` and returns `accepted` only after Core confirms durable admission
-  (a running Run or a queue receipt). It never waits for the provider. An
-  `uncertain` result means the outcome is unknown: retry with the same
-  `requestId` (and the returned `workstreamId` when `create` was used, never
-  `create` again), which Core replays from its receipt and never executes twice.
-  Only an invalid-parameter refusal is reported as `rejected`.
-- `get_workstream` returns status and one bounded history page (`maxChars` raises the
-  per-message limit); poll it for results. `stop_workstream` runs the existing Stop and reports `confirmed` or
-  `pending`.
+- `create_workstream` only creates an empty Workstream. Creation is separate
+  from submission so a lost response can never run work twice: a repeated create
+  leaves at most one empty Workstream.
+- `send_message` targets an existing Workstream and requires a client
+  `requestId`. It opts into busy-message admission and returns `accepted` only
+  after Core confirms durable admission (a running Run or a queue receipt); it
+  never waits for the provider. After an `uncertain` result or a lost response,
+  repeat the identical call: Core replays it from its receipt and never executes
+  it twice. Only an invalid-parameter refusal is reported as `rejected`.
+- `get_workstream` returns status and one bounded history page (`maxChars`
+  raises the per-message limit); poll it for results. `stop_workstream` runs the
+  existing Stop and reports `confirmed` or `pending`.
 
 For a standalone install, `npm run mcp:serve` serves the tools over MCP stdio and
 spawns one local `acp:serve` process. Closing the MCP connection is a disconnect:
