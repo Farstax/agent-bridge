@@ -16,7 +16,7 @@ let control: string;
 let dbPath: string;
 const cleanup: Array<() => Promise<void>> = [];
 
-const executions = (): Array<{ prompt: string }> =>
+const executions = (): Array<{ prompt: string; ordinaryWorkstreamId?: string }> =>
   existsSync(join(control, "executions.log"))
     ? readFileSync(join(control, "executions.log"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
     : [];
@@ -38,8 +38,8 @@ async function send(a: Awaited<ReturnType<typeof connect>>, message: string, req
   return a.call("send_message", { workstreamId: id, message, requestId });
 }
 
-async function connect(extra: { cwd?: string; admissionTimeoutMs?: number } = {}) {
-  const rpc = new StdioRpc(dbPath, root, control, { BRIDGE_TEST_FINISH_ACCEPTED: "1" });
+async function connect(extra: { cwd?: string; admissionTimeoutMs?: number; deferred?: boolean } = {}) {
+  const rpc = new StdioRpc(dbPath, root, control, { BRIDGE_TEST_FINISH_ACCEPTED: "1", ...(extra.deferred ? { BRIDGE_TEST_DEFERRED: "1" } : {}) });
   await rpc.initialize();
   const server = createWorkstreamMcpServer(peerFor(rpc), { cwd: extra.cwd ?? root, admissionTimeoutMs: extra.admissionTimeoutMs });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
@@ -161,6 +161,47 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     }
     expect(executions().map((e) => e.prompt)).toEqual(["first"]);
   }, 60000);
+
+  it("gives MCP-submitted Runs the same ordinary-continuation authority as Desk, immediately and when queued (#1350)", async () => {
+    const a = await connect({ deferred: true });
+    const desk = (await a.call("create_workstream", {})).body.workstreamId as string;
+    // What Desk sends for the same kind of Workstream: the reference for the authority a resident Run must hold.
+    void a.rpc.request("session/prompt", { sessionId: desk, prompt: [{ type: "text", text: "hold:desk" }],
+      _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": "desk-1", "agent-bridge/defer-capacity": 1, "agent-bridge/ordinary-continuations": 1 } });
+    await waitFor(() => executions().length === 1);
+    expect(executions()[0]!.ordinaryWorkstreamId).toBe(desk);
+
+    const mcp = (await a.call("create_workstream", {})).body.workstreamId as string;
+    await a.call("send_message", { workstreamId: mcp, message: "hold:mcp-now", requestId: "mcp-now" });         // immediate admission
+    await waitFor(() => executions().length === 2);
+    await a.call("send_message", { workstreamId: mcp, message: "mcp-queued", requestId: "mcp-queued" });         // queued behind it
+    release("mcp-now");
+    await waitFor(() => executions().length === 3);
+    expect(executions().slice(1).map((e) => [e.prompt, e.ordinaryWorkstreamId])).toEqual([["hold:mcp-now", mcp], ["mcp-queued", mcp]]);
+    release("desk");
+  }, 60000);
+
+  it("delivers the coordination brief through initialize instructions and, for clients that ignore them, send_message (#1367)", async () => {
+    const peer: AcpPeer = { request: async () => ({}), onUpdate: () => () => undefined };
+    const server = createWorkstreamMcpServer(peer, { cwd: root, guidance: "HOST-GUIDANCE-MARKER: ask for business setup." });
+    const [c, s] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "t", version: "1" });
+    await Promise.all([server.connect(s), client.connect(c)]);
+    cleanup.push(() => client.close());
+    const instructions = client.getInstructions() ?? "";
+    for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "approve installs", "queued", "HOST-GUIDANCE-MARKER"]) expect(instructions).toContain(phrase);
+    const tools = (await client.listTools()).tools;
+    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+    const send = tools.find((t) => t.name === "send_message")!.description ?? "";
+    for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "queued", "HOST-GUIDANCE-MARKER"]) expect(send).toContain(phrase);
+    // Generic by default: no product guidance and no hosting concepts.
+    const plain = createWorkstreamMcpServer(peer, { cwd: root });
+    const [c2, s2] = InMemoryTransport.createLinkedPair();
+    const plainClient = new Client({ name: "t", version: "1" });
+    await Promise.all([plain.connect(s2), plainClient.connect(c2)]);
+    cleanup.push(() => plainClient.close());
+    expect(plainClient.getInstructions()).not.toMatch(/HOST-GUIDANCE|Farstax|OAuth|Stack/i);
+  });
 
   it("never executes twice when the response to the original request is lost and the caller retries it verbatim", async () => {
     const a = await connect();
