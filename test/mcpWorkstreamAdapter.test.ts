@@ -150,7 +150,6 @@ describe("MCP adapter over the real outward ACP boundary", () => {
 
     const bad = [
       { message: "x", requestId: "r4" },
-      { message: "x", requestId: "r4" },
       { create: true, workstreamId: id, message: "x", requestId: "r4" },
       { workstreamId: id, message: "x", requestId: "bad id!" },
       { workstreamId: id, message: "", requestId: "r4" },
@@ -168,13 +167,14 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const created = await a.call("create_workstream", {});
     const id = created.body.workstreamId as string;
     const original = { workstreamId: id, message: "hold:lost", requestId: "req-lost" };
-    await a.call("send_message", original);
+    const first = await a.call("send_message", original);
     // The caller never saw that response; it repeats the identical call, from a second connection too.
-    await a.call("send_message", original);
+    expect((await a.call("send_message", original)).body).toMatchObject({ outcome: "accepted", runId: first.body.runId });
     const b = await connect();
-    await b.call("send_message", original);
+    expect((await b.call("send_message", original)).body).toMatchObject({ outcome: "accepted" });
     release("lost");
     await waitFor(async () => (await b.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    expect((await b.call("send_message", original)).body).toMatchObject({ outcome: "accepted" });   // after completion too
     expect(executions().map((e) => e.prompt)).toEqual(["hold:lost"]);
     // Creation alone runs nothing, so a repeated creation can only leave an empty Workstream.
     await a.call("create_workstream", {});
