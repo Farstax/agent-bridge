@@ -140,6 +140,26 @@ current_pointer="$(sed -n 's/^current_pointer=//p' "$rollout_config")"
 [[ "$current_pointer" =~ ^/[a-zA-Z0-9/._-]+$ && -L "$current_pointer" ]] ||
   fail "invalid managed release pointer"
 
+# A protected Desk workspace selects its project from workspace.env first.
+# Read only that key from the existing authenticated identity file.
+if is_authorised_protected_host; then
+  workspace_project="$(sed -nE 's/^[[:space:]]*(BRIDGE_PROJECT_DIR=.*)$/\1/p' /etc/agent-bridge/workspace.env | sed -n '1p')"
+  project="${workspace_project#*=}"
+  if [[ "$project" == \"*\" || "$project" == \'*\' ]]; then project="${project:1:${#project}-2}"; fi
+  if [[ -z "$project" ]]; then project="$(scalar "${settings[BRIDGE_PROJECT_DIR]:-}")"; fi
+  [[ "$project" == /* && "$project" != *[\"\'\\\$]* && "$project" != *$'\r'* ]] ||
+    fail "unsafe protected workspace project"
+  canonical_project="$(realpath -e "$project")" || fail "invalid protected workspace project"
+  [[ "$canonical_project" == /apps/* || "$canonical_project" == /home/agentbridge/* ]] ||
+    fail "protected workspace project is outside the managed roots"
+  [[ -d "$project" && ! -L "$project" &&
+     "$canonical_project" == "$(realpath -ms "$project")" &&
+     "$canonical_project" != "$(realpath -e "$current_pointer")" ]] ||
+    fail "invalid protected workspace project"
+  settings[BRIDGE_PROJECT_DIR]="BRIDGE_PROJECT_DIR=\"$canonical_project\""
+  settings[BRIDGE_ACP_WORKSPACE_ROOT]="BRIDGE_ACP_WORKSPACE_ROOT=\"$canonical_project\""
+fi
+
 # The auxiliary worker is tied to the existing bot's systemd transaction:
 # stopping the bot for guarded DB migration stops its worker first. An older
 # rollback release without this installer leaves the enabled unit inactive.
