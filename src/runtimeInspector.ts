@@ -415,7 +415,7 @@ export function buildAgentBridgeInspection(env: Env = process.env) {
   try {
     const schema = Number(db.pragma("user_version",{simple:true}));
     const s=scope(db,env);
-    const commit=runtimeRoots(env).map(installedReleaseCommit).find(Boolean) ?? text(env.AGENT_BRIDGE_COMMIT??env.BRIDGE_COMMIT??env.BRIDGE_RELEASE_COMMIT,120);
+    const commit=installedReleaseCommit(ROOT) ?? releaseManifestCommit(projectRoot(env)) ?? text(env.AGENT_BRIDGE_COMMIT??env.BRIDGE_COMMIT??env.BRIDGE_RELEASE_COMMIT,120);
     const ex=execution(db,s);
     const ss=sessions(db,s,env);
     const rs=routines(db,s,env);
