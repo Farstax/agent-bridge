@@ -51,6 +51,10 @@ describe("scheduled routine route descriptor (#947)", () => {
 });
 
 describe("agent-bridge-routines route output (#947)", () => {
+  it("prints help without requiring a conversation scope", () => {
+    expect(helper("telegram:interactive", ["--help"], "unused.sqlite")).toMatch(/Usage: agent-bridge-routines/);
+  });
+
   it("binds ACP routines to the supervised Workstream rather than an account-wide owner key", () => {
     const dbPath = join(tmpdir(), `routine-acp-${Date.now()}-${Math.random()}.sqlite`);
     paths.push(dbPath);

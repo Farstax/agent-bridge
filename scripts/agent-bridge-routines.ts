@@ -116,6 +116,9 @@ function renderList(db: BridgeDb, surfaceIdentity: string, chatKey: string, owne
 
 function main(args: string[]): string {
   const command = args[0];
+  if (command === "--help" || command === "-h" || command === "help") {
+    return "Usage: agent-bridge-routines <list|create|update|run|disable|delete> ...\nUse the scheduled-routines Skill for command details.";
+  }
   if (!command) return fail("usage: agent-bridge-routines <list|create|update|run|disable|delete> ...");
   const scope = openScopedDb();
   try {
