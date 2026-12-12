@@ -87,8 +87,18 @@ allowed=(
   CODEX_ACP_COMMAND CODEX_ACP_ARGS CLAUDE_ACP_COMMAND CLAUDE_ACP_ARGS
   GROK_ACP_COMMAND GROK_ACP_ARGS AGY_ACP_COMMAND AGY_ACP_ARGS
   CURSOR_ACP_COMMAND CURSOR_ACP_ARGS
+  BRIDGE_PROJECT_DIR BRIDGE_ACP_WORKSPACE_ROOT
+  AGENT_BRIDGE_SOUL_PATH AGENT_BRIDGE_SOUL_MODE AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE
+  AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS
+  AGENT_BRIDGE_SKILL_COLLECTION_CATALOGUE AGENT_BRIDGE_SKILL_COLLECTION_ALLOWED_REPO
 )
+for provider in CODEX CLAUDE GROK ANTIGRAVITY AGY CURSOR; do
+  for option in COMMAND ARGS MODEL_PREFERENCE EFFORT PROJECT_DIR; do
+    allowed+=("${provider}_${option}")
+  done
+done
 declare -A settings=()
+role_project=""
 for env_file in "$shared_env" "$interactive_env" "$bot_env"; do
   [[ -f "$env_file" ]] || continue
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -97,8 +107,13 @@ for env_file in "$shared_env" "$interactive_env" "$bot_env"; do
     for allowed_key in "${allowed[@]}"; do
       if [[ "$key" == "$allowed_key" ]]; then
         [[ "$line" != *$'\r'* ]] || fail "invalid environment value"
-        # Desk reads the interactive env; preserve its lock and execution-mode policy.
-        [[ "$env_file" != "$interactive_env" || "$key" == *_EXECUTION_MODE || "$key" == BRIDGE_PROVIDER_LOCK ]] || break
+        # Keep launcher-owned routing and paths out of the interactive overlay.
+        if [[ "$env_file" == "$interactive_env" ]]; then
+          case "$key" in DB_PATH|NODE_BIN|INTERACTIVE_CLI_CHAIN|INTERACTIVE_DEFAULT_CLI) break ;; esac
+        fi
+        if [[ "$key" == BRIDGE_PROJECT_DIR && "$env_file" != "$shared_env" ]]; then
+          role_project="${line#*=}"
+        fi
         settings["$key"]="$line"
         break
       fi
@@ -128,6 +143,29 @@ grep -Fxq "database=$db_path" "$rollout_config" ||
 current_pointer="$(sed -n 's/^current_pointer=//p' "$rollout_config")"
 [[ "$current_pointer" =~ ^/[a-zA-Z0-9/._-]+$ && -L "$current_pointer" ]] ||
   fail "invalid managed release pointer"
+
+# A protected Desk workspace selects its project from workspace.env first.
+# Read only that key from the existing authenticated identity file.
+if is_authorised_protected_host; then
+  workspace_project="$(sed -nE 's/^[[:space:]]*(BRIDGE_PROJECT_DIR=.*)$/\1/p' /etc/agent-bridge/workspace.env | sed -n '1p')"
+  project="${workspace_project#*=}"
+  if [[ "$project" == \"*\" || "$project" == \'*\' ]]; then project="${project:1:${#project}-2}"; fi
+  if [[ -z "$project" ]]; then
+    project="$role_project"
+    if [[ "$project" == \"*\" || "$project" == \'*\' ]]; then project="${project:1:${#project}-2}"; fi
+  fi
+  [[ "$project" == /* && "$project" != *[\"\'\\\$]* && "$project" != *$'\r'* ]] ||
+    fail "unsafe protected workspace project"
+  canonical_project="$(realpath -e "$project")" || fail "invalid protected workspace project"
+  [[ "$canonical_project" == /apps/* || "$canonical_project" == /home/agentbridge/* ]] ||
+    fail "protected workspace project is outside the managed roots"
+  [[ -d "$project" && ! -L "$project" &&
+     "$canonical_project" == "$(realpath -ms "$project")" &&
+     "$canonical_project" != "$(realpath -e "$current_pointer")" ]] ||
+    fail "invalid protected workspace project"
+  settings[BRIDGE_PROJECT_DIR]="BRIDGE_PROJECT_DIR=\"$canonical_project\""
+  settings[BRIDGE_ACP_WORKSPACE_ROOT]="BRIDGE_ACP_WORKSPACE_ROOT=\"$canonical_project\""
+fi
 
 # The auxiliary worker is tied to the existing bot's systemd transaction:
 # stopping the bot for guarded DB migration stops its worker first. An older
