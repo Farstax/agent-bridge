@@ -104,7 +104,7 @@ describe("outward ACP worker host component (#1181)", () => {
       const run = () => execFileSync("bash", ["-c", [
         "set -e",
         "is_authorised_protected_host() { return 0; }",
-        'scalar() { printf "%s" "${1#*=}"; }',
+        'role_project="$1"',
         'fail() { echo "$*" >&2; exit 1; }',
         'declare -A settings=([BRIDGE_PROJECT_DIR]="BRIDGE_PROJECT_DIR=$1")',
         'current_pointer="$2"',

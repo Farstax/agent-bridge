@@ -98,6 +98,7 @@ for provider in CODEX CLAUDE GROK ANTIGRAVITY AGY CURSOR; do
   done
 done
 declare -A settings=()
+role_project=""
 for env_file in "$shared_env" "$interactive_env" "$bot_env"; do
   [[ -f "$env_file" ]] || continue
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -109,6 +110,9 @@ for env_file in "$shared_env" "$interactive_env" "$bot_env"; do
         # Keep launcher-owned routing and paths out of the interactive overlay.
         if [[ "$env_file" == "$interactive_env" ]]; then
           case "$key" in DB_PATH|NODE_BIN|INTERACTIVE_CLI_CHAIN|INTERACTIVE_DEFAULT_CLI) break ;; esac
+        fi
+        if [[ "$key" == BRIDGE_PROJECT_DIR && "$env_file" != "$shared_env" ]]; then
+          role_project="${line#*=}"
         fi
         settings["$key"]="$line"
         break
@@ -146,7 +150,10 @@ if is_authorised_protected_host; then
   workspace_project="$(sed -nE 's/^[[:space:]]*(BRIDGE_PROJECT_DIR=.*)$/\1/p' /etc/agent-bridge/workspace.env | sed -n '1p')"
   project="${workspace_project#*=}"
   if [[ "$project" == \"*\" || "$project" == \'*\' ]]; then project="${project:1:${#project}-2}"; fi
-  if [[ -z "$project" ]]; then project="$(scalar "${settings[BRIDGE_PROJECT_DIR]:-}")"; fi
+  if [[ -z "$project" ]]; then
+    project="$role_project"
+    if [[ "$project" == \"*\" || "$project" == \'*\' ]]; then project="${project:1:${#project}-2}"; fi
+  fi
   [[ "$project" == /* && "$project" != *[\"\'\\\$]* && "$project" != *$'\r'* ]] ||
     fail "unsafe protected workspace project"
   canonical_project="$(realpath -e "$project")" || fail "invalid protected workspace project"
