@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { defaultSoulPath } from "../src/soul.js";
 
 describe("outward ACP worker host component (#1181)", () => {
   const installer = "scripts/install-outward-capacity.sh";
@@ -103,6 +104,7 @@ describe("outward ACP worker host component (#1181)", () => {
       const run = () => execFileSync("bash", ["-c", [
         "set -e",
         "is_authorised_protected_host() { return 0; }",
+        'scalar() { printf "%s" "${1#*=}"; }',
         'fail() { echo "$*" >&2; exit 1; }',
         'declare -A settings=([BRIDGE_PROJECT_DIR]="BRIDGE_PROJECT_DIR=$1")',
         'current_pointer="$2"',
@@ -110,6 +112,11 @@ describe("outward ACP worker host component (#1181)", () => {
         'printf "%s\n" "${settings[BRIDGE_PROJECT_DIR]}" "${settings[BRIDGE_ACP_WORKSPACE_ROOT]:-}"',
       ].join("\n"), "bash", fallback, root], { encoding: "utf8" });
       expect(run()).toBe(`BRIDGE_PROJECT_DIR="${project}"\nBRIDGE_ACP_WORKSPACE_ROOT="${project}"\n`);
+      const effectiveProject = /^BRIDGE_PROJECT_DIR="([^"]+)"/m.exec(run())?.[1];
+      expect(effectiveProject).toBeDefined();
+      expect(defaultSoulPath(effectiveProject)).toBe(join(project, "SOUL.md"));
+      writeFileSync(identity, "PRIVATE_TOKEN=excluded\n");
+      expect(run()).toBe(`BRIDGE_PROJECT_DIR="${fallback}"\nBRIDGE_ACP_WORKSPACE_ROOT="${fallback}"\n`);
       writeFileSync(identity, `BRIDGE_PROJECT_DIR=${apps}/..\n`);
       expect(run).toThrow("outside the managed roots");
     } finally {
