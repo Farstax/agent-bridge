@@ -189,7 +189,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     await Promise.all([server.connect(s), client.connect(c)]);
     cleanup.push(() => client.close());
     const instructions = client.getInstructions() ?? "";
-    for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "approve installs", "queued", "HOST-GUIDANCE-MARKER"]) expect(instructions).toContain(phrase);
+    for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "owner's approval", "queued", "HOST-GUIDANCE-MARKER"]) expect(instructions).toContain(phrase);
     const tools = (await client.listTools()).tools;
     expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
     const send = tools.find((t) => t.name === "send_message")!.description ?? "";

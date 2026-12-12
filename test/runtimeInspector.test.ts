@@ -266,6 +266,9 @@ describe("runtime inspector", () => {
       expect(byId["scheduled-routines"].reasonCode).not.toBe("routine_command_unavailable");
       expect(byId["sensors"].interface).not.toContain(dir);
       expect(view.runtime.packageVersion).toEqual(expect.stringMatching(/^\d/));
+      // A repository in the workspace with its own package.json must not be mistaken for the install.
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "0.0.7" }));
+      expect(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env)).runtime.packageVersion).not.toBe("0.0.7");
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

@@ -46,10 +46,11 @@ function projectRoot(env: Env): string {
 /**
  * Where installed runtime assets (helpers, release manifest, package identity) live. BRIDGE_PROJECT_DIR names the
  * state/workspace root and may differ from the install (a guest keeps its workspace under /apps while the runtime
- * is installed elsewhere), so the install this inspector runs from is always a candidate.
+ * is installed elsewhere, perhaps beside a repository with its own package.json), so the install this inspector runs
+ * from is authoritative and the project root is only a fallback.
  */
 function runtimeRoots(env: Env): string[] {
-  return [...new Set([projectRoot(env), ROOT])];
+  return [...new Set([ROOT, projectRoot(env)])];
 }
 
 function releaseManifestCommit(root: string): string | null {
@@ -385,6 +386,7 @@ function capabilityIndex(s: ReturnType<typeof scope>, env: Env, sk: ReturnType<t
     // while the helper exists means "not granted for this Run", which is not the same as not installed.
     ...([["workstream-collaboration", "AGENT_BRIDGE_WORKSTREAM_COMMAND", "agent-bridge-workstream", "state-change"],
         ["run-outcome", "AGENT_BRIDGE_OUTCOME_COMMAND", "agent-bridge-outcome", "state-change"],
+        ["run-wait", "AGENT_BRIDGE_WAIT_COMMAND", "agent-bridge-wait", "state-change"],
         ["scratchpad", "AGENT_BRIDGE_SCRATCH_COMMAND", "agent-bridge-scratch", "state-change"]] as const).map(([id, variable, helper, risk]) => {
       const granted = env[variable]?.trim();
       const installed = isExecutable(runtimeCommand(env, helper));

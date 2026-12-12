@@ -36,7 +36,7 @@ const WORKSTREAM_METHODS = {
 const COORDINATION_BRIEF = "Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. "
   + "create_workstream (or list_workstreams to continue one), then send_message; it returns once the message is durably accepted, not when the work finishes, so poll get_workstream for status and the result. "
   + "If a response is lost, repeat the identical call (same workstreamId and requestId): it replays and never runs twice. "
-  + "The resident agent has its own tools and Skills and may keep durable context, routines and sensors and coordinate specialist Workstreams where its runtime grants it; ask it to inspect what it can actually do instead of assuming. It asks the owner to approve installs, connections and secrets.";
+  + "The resident agent has its own tools and Skills and may keep durable context, routines and sensors and coordinate specialist Workstreams where its runtime grants it; ask it to inspect what it can actually do instead of assuming. Installs, connections and secrets may need the owner's approval, depending on the deployment.";
 const QUEUE_BRIEF = "If the Workstream is already running, the message is durably queued, or steers or interrupts the running work, according to that Workstream's busy-message setting; the result state says running, queued, steered or deferred. stop_workstream discards queued messages and cancels running work.";
 const LIST_LIMIT = 200;
 const DEFAULT_TEXT_LIMIT = 2000;
