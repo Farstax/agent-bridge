@@ -87,7 +87,16 @@ allowed=(
   CODEX_ACP_COMMAND CODEX_ACP_ARGS CLAUDE_ACP_COMMAND CLAUDE_ACP_ARGS
   GROK_ACP_COMMAND GROK_ACP_ARGS AGY_ACP_COMMAND AGY_ACP_ARGS
   CURSOR_ACP_COMMAND CURSOR_ACP_ARGS
+  BRIDGE_PROJECT_DIR BRIDGE_ACP_WORKSPACE_ROOT
+  AGENT_BRIDGE_SOUL_PATH AGENT_BRIDGE_SOUL_MODE AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE
+  AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS
+  AGENT_BRIDGE_SKILL_COLLECTION_CATALOGUE AGENT_BRIDGE_SKILL_COLLECTION_ALLOWED_REPO
 )
+for provider in CODEX CLAUDE GROK ANTIGRAVITY AGY CURSOR; do
+  for option in COMMAND ARGS MODEL_PREFERENCE EFFORT PROJECT_DIR; do
+    allowed+=("${provider}_${option}")
+  done
+done
 declare -A settings=()
 for env_file in "$shared_env" "$interactive_env" "$bot_env"; do
   [[ -f "$env_file" ]] || continue
@@ -97,8 +106,10 @@ for env_file in "$shared_env" "$interactive_env" "$bot_env"; do
     for allowed_key in "${allowed[@]}"; do
       if [[ "$key" == "$allowed_key" ]]; then
         [[ "$line" != *$'\r'* ]] || fail "invalid environment value"
-        # Desk reads the interactive env; preserve its lock and execution-mode policy.
-        [[ "$env_file" != "$interactive_env" || "$key" == *_EXECUTION_MODE || "$key" == BRIDGE_PROVIDER_LOCK ]] || break
+        # Keep launcher-owned routing and paths out of the interactive overlay.
+        if [[ "$env_file" == "$interactive_env" ]]; then
+          case "$key" in DB_PATH|NODE_BIN|INTERACTIVE_CLI_CHAIN|INTERACTIVE_DEFAULT_CLI) break ;; esac
+        fi
         settings["$key"]="$line"
         break
       fi
