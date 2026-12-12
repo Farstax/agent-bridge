@@ -249,6 +249,17 @@ describe("runtime inspector", () => {
         BRIDGE_PROJECT_DIR: dir,
         HOME: dir,
       })).runtime.commit).toBeNull();
+      writeFileSync(join(dir, "VERSION"), `${deployed}\n`);
+      expect(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env)).runtime.commit).toBe(staleHint);
+
+      // The guest's installed release stamp lives beside the inspector source.
+      const stamp = join(import.meta.dirname, "..", "VERSION");
+      writeFileSync(stamp, `${deployed}\n`, { flag: "wx" });
+      try {
+        expect(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env)).runtime.commit).toBe(deployed);
+      } finally {
+        rmSync(stamp);
+      }
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

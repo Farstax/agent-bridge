@@ -63,6 +63,16 @@ function releaseManifestCommit(root: string): string | null {
   }
 }
 
+function installedReleaseCommit(root: string): string | null {
+  try {
+    const commit = readFileSync(join(root, "VERSION"), "utf8").trim();
+    if (/^[0-9a-f]{40}$/.test(commit)) return commit;
+  } catch {
+    // Standalone releases identify themselves through the manifest.
+  }
+  return releaseManifestCommit(root);
+}
+
 function dbPath(env: Env): string {
   const explicit = env.AGENT_BRIDGE_CONTEXT_DB?.trim() || env.DB_PATH?.trim();
   if (explicit) return explicit;
@@ -405,7 +415,7 @@ export function buildAgentBridgeInspection(env: Env = process.env) {
   try {
     const schema = Number(db.pragma("user_version",{simple:true}));
     const s=scope(db,env);
-    const commit=runtimeRoots(env).map(releaseManifestCommit).find(Boolean) ?? text(env.AGENT_BRIDGE_COMMIT??env.BRIDGE_COMMIT??env.BRIDGE_RELEASE_COMMIT,120);
+    const commit=installedReleaseCommit(ROOT) ?? releaseManifestCommit(projectRoot(env)) ?? text(env.AGENT_BRIDGE_COMMIT??env.BRIDGE_COMMIT??env.BRIDGE_RELEASE_COMMIT,120);
     const ex=execution(db,s);
     const ss=sessions(db,s,env);
     const rs=routines(db,s,env);
