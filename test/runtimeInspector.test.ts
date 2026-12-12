@@ -255,6 +255,44 @@ describe("runtime inspector", () => {
     }
   });
 
+  it("finds installed helpers and package identity when the workspace root is not the install (#1367)", () => {
+    const { dir, path, db } = fixture();
+    try {
+      // A guest keeps its workspace root (no bin/, no manifest, no package.json) apart from the installed runtime.
+      const env = { AGENT_BRIDGE_CONTEXT_DB: path, BRIDGE_PROJECT_DIR: dir, HOME: dir };
+      const view = JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env));
+      const byId = Object.fromEntries(view.capabilities.map((c: any) => [c.id, c]));
+      expect(byId["sensors"]).toMatchObject({ status: "ready", reasonCode: null });
+      expect(byId["scheduled-routines"].reasonCode).not.toBe("routine_command_unavailable");
+      expect(byId["sensors"].interface).not.toContain(dir);
+      expect(view.runtime.packageVersion).toEqual(expect.stringMatching(/^\d/));
+      // A repository in the workspace with its own package.json must not be mistaken for the install.
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "0.0.7" }));
+      expect(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env)).runtime.packageVersion).not.toBe("0.0.7");
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports per-Run collaboration, outcome and scratchpad helpers as granted, not granted, or not installed (#1367)", () => {
+    const { dir, path, db } = fixture();
+    try {
+      const helper = join(dir, "granted-helper");
+      writeFileSync(helper, "#!/bin/sh\n", { mode: 0o755 });
+      const view = (extra: Record<string, string>) => Object.fromEntries(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"],
+        { AGENT_BRIDGE_CONTEXT_DB: path, BRIDGE_PROJECT_DIR: dir, HOME: dir, ...extra })).capabilities.map((c: any) => [c.id, c])) as Record<string, any>;
+      // Installed but not advertised to this Run: unauthorised, not missing.
+      expect(view({})["workstream-collaboration"]).toMatchObject({ status: "unavailable", reasonCode: "not_granted_for_run" });
+      expect(view({ AGENT_BRIDGE_WORKSTREAM_COMMAND: helper, AGENT_BRIDGE_OUTCOME_COMMAND: helper, AGENT_BRIDGE_SCRATCH_COMMAND: helper }))
+        .toMatchObject({ "workstream-collaboration": { status: "ready" }, "run-outcome": { status: "ready" }, "scratchpad": { status: "ready" } });
+      expect(view({ AGENT_BRIDGE_WORKSTREAM_COMMAND: join(dir, "missing") })["workstream-collaboration"]).toMatchObject({ status: "unavailable", reasonCode: "helper_not_executable" });
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("supports a capability-only bounded JSON projection", () => {
     const { dir, path, db } = fixture();
     try {

@@ -329,6 +329,14 @@ workspace.
 `createWorkstreamMcpServer` offers all five tools unless the host passes a `tools` allowlist; an unlisted tool is
 not registered, so a crafted call for it fails. The host owns which tools a caller may use and why.
 
+The server sends a concise generic brief as MCP initialize `instructions` and repeats it in the `send_message`
+description, so a client that ignores initialize instructions still receives it. The host may pass `guidance` to add
+product-specific text to both; the adapter itself names no product. `send_message` asks for the same request-scoped
+opt-ins Desk uses (durable queueing, capacity deferral and ordinary continuations), so an MCP-submitted Run holds the
+same outcome and specialist-coordination authority as a Desk Run on that Workstream; a server without a capability
+ignores the opt-in. If the Workstream is already running, the message is queued or steers or interrupts the running
+work according to its busy-message setting.
+
 For a standalone install, `npm run mcp:serve` serves the tools over MCP stdio and
 spawns one local `acp:serve` process. Closing the MCP connection is a disconnect:
 the ACP process finishes already accepted Runs and exits. Integrators embed

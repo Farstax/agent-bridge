@@ -44,6 +44,7 @@ executor = new BridgeOutwardAcpPromptExecutor({
   db,
   providerChain: ["codex"] as const,
   lookupSession: (id) => sessions.get(id),
+  enableDeferredCapacity: process.env.BRIDGE_TEST_DEFERRED === "1",
   maxConcurrentExecutions: testExecutionCap,
   executionCapacityDb: testExecutionCap ? db : null,
   discardPendingMessages: (session, before, after) => queueCore.discardPendingMessages(session.conversationId, before, after),
@@ -51,7 +52,7 @@ executor = new BridgeOutwardAcpPromptExecutor({
     executeSurfaceNeutralTurn: async (input) => {
       const lane = JSON.stringify([OUTWARD_ACP_SURFACE, input.chatKey]);
       const attachments = input.attachments?.map((path) => readFileSync(path, "utf8")) ?? [];
-      appendFileSync(join(controlDir, "executions.log"), `${JSON.stringify({ prompt: input.prompt, attachments, pid: process.pid, runId: input.runId })}\n`);
+      appendFileSync(join(controlDir, "executions.log"), `${JSON.stringify({ prompt: input.prompt, attachments, pid: process.pid, runId: input.runId, ordinaryWorkstreamId: input.ordinaryWorkstreamId })}\n`);
       input.collect(eventType.runStarted({
         runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey,
         command: "fake", cwd: workspaceRoot, model: null,

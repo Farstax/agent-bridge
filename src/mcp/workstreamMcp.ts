@@ -18,6 +18,8 @@ export interface WorkstreamMcpOptions {
   cwd: string;
   /** Bound on waiting for durable admission before reporting `uncertain`. */
   admissionTimeoutMs?: number;
+  /** Product-specific guidance from the embedding host, added to the generic brief (initialize instructions and send_message). */
+  guidance?: string;
   /** Tools to offer; unlisted tools are not registered, so a crafted call for one fails. Default: all five. */
   tools?: readonly WorkstreamToolName[];
 }
@@ -31,6 +33,11 @@ const WORKSTREAM_METHODS = {
   status: "_agent-bridge/workstreams/status",
   runCommand: "_agent-bridge/commands/run",
 } as const;
+const COORDINATION_BRIEF = "Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. "
+  + "create_workstream (or list_workstreams to continue one), then send_message; it returns once the message is durably accepted, not when the work finishes, so poll get_workstream for status and the result. "
+  + "If a response is lost, repeat the identical call (same workstreamId and requestId): it replays and never runs twice. "
+  + "The resident agent has its own tools and Skills and may keep durable context, routines and sensors and coordinate specialist Workstreams where its runtime grants it; ask it to inspect what it can actually do instead of assuming. Installs, connections and secrets may need the owner's approval, depending on the deployment.";
+const QUEUE_BRIEF = "If the Workstream is already running, the message is durably queued, or steers or interrupts the running work, according to that Workstream's busy-message setting; the result state says running, queued, steered or deferred. stop_workstream discards queued messages and cancels running work.";
 const LIST_LIMIT = 200;
 const DEFAULT_TEXT_LIMIT = 2000;
 const MAX_TEXT_LIMIT = 20_000;
@@ -49,7 +56,10 @@ function failure(error: unknown, extra: Record<string, unknown> = {}): CallToolR
 
 export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
   const { cwd } = options;
-  const server = new McpServer({ name: "agent-bridge", version: "1.0.0" });
+  const host = options.guidance?.trim();
+  // The essential brief rides in send_message too: clients that ignore initialize instructions still read tool descriptions.
+  const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
+    { instructions: [COORDINATION_BRIEF, QUEUE_BRIEF, host].filter(Boolean).join("\n\n") });
   /** Fails closed for unknown, foreign-workspace or archived Workstreams. */
   const known = async (id: string) => {
     const found = await peer.request(WORKSTREAM_METHODS.status, { sessionId: id, cwd });
@@ -77,7 +87,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     {}, async () => reply({ workstreamId: (await peer.request("session/new", { cwd, mcpServers: [] })).sessionId }));
 
   tool("send_message",
-    "Submit a message to an existing Workstream. Returns once the message is durably accepted, not when the work finishes; poll get_workstream for the result. If the outcome is uncertain or the response was lost, repeat the identical call (same workstreamId and requestId): it is replayed, never run twice.",
+    [`Submit a message to an existing Workstream. ${COORDINATION_BRIEF}`, QUEUE_BRIEF, host].filter(Boolean).join(" "),
     { workstreamId, message: z.string().min(1).max(16_000), requestId },
     async (args) => {
       const id: string = args.workstreamId;
@@ -93,7 +103,11 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
         });
         const prompt = peer.request("session/prompt", {
           sessionId: id, prompt: [{ type: "text", text: args.message }],
-          _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": args.requestId },
+          // The same request-scoped opt-ins Desk sends: durable queueing, capacity deferral and the ordinary-continuation
+          // authority that lets the resident Run use its outcome and specialist-coordination helpers. A server without
+          // the capability ignores them.
+          _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": args.requestId,
+            "agent-bridge/defer-capacity": 1, "agent-bridge/ordinary-continuations": 1 },
         });
         prompt.catch(() => undefined);
         const receipt = prompt.then((response) => ({ ...(response?._meta?.["agent-bridge"] ?? { state: response?.stopReason === "cancelled" ? "cancelled" : "completed" }) }));
