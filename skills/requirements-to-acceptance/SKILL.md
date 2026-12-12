@@ -20,6 +20,12 @@ Inspect the relevant current implementation first so assumptions match live code
    - **U (User validation, exception):** Owner observation only when an agent cannot establish it; state why.
 5. **Security and authority (only when relevant):** For auth, identity, credentials, permissions, or destructive lifecycle changes, trace `actor -> authentication -> selection -> durable state -> credential -> target -> operation` and prove effective authority at the final consequential operation.
 
+## Selective delegation
+
+Default to one agent. Delegate only when independent execution, specialist expertise, or independent judgement materially benefits the outcome. Use existing native subagents or Workstreams as appropriate.
+
+Give each delegated task a proportionate brief: objective, deliverable, relevant context and constraints, scope (including write ownership), and observable acceptance criteria. The delegating agent remains accountable for integration and verification. Parallelise independent work, not conflicting changes; do not introduce coordination machinery merely to divide work.
+
 ## Practical guardrails
 
 - **Side-effect recovery:** For work that can be retried, resumed, or redelivered, do not blindly repeat uncertain irreversible external actions. Reuse the existing recovery or idempotency owner rather than adding a new framework.
