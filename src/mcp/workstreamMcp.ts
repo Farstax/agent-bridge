@@ -18,7 +18,11 @@ export interface WorkstreamMcpOptions {
   cwd: string;
   /** Bound on waiting for durable admission before reporting `uncertain`. */
   admissionTimeoutMs?: number;
+  /** Tools to offer; unlisted tools are not registered, so a crafted call for one fails. Default: all five. */
+  tools?: readonly WorkstreamToolName[];
 }
+
+export type WorkstreamToolName = "list_workstreams" | "create_workstream" | "send_message" | "get_workstream" | "stop_workstream";
 
 /** Outward ACP extension methods; the real-boundary tests pin them to the server. */
 const WORKSTREAM_METHODS = {
@@ -51,8 +55,9 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     const found = await peer.request(WORKSTREAM_METHODS.status, { sessionId: id, cwd });
     return found as { workstream: { sessionId: string; title: string | null; archived: boolean }; status: Record<string, any> };
   };
-  const tool = (name: string, description: string, inputSchema: z.ZodRawShape, handler: (args: any) => Promise<CallToolResult>) =>
-    server.registerTool(name, { description, inputSchema: z.strictObject(inputSchema) }, async (args: any) => {
+  const offered = new Set<string>(options.tools ?? ["list_workstreams", "create_workstream", "send_message", "get_workstream", "stop_workstream"]);
+  const tool = (name: WorkstreamToolName, description: string, inputSchema: z.ZodRawShape, handler: (args: any) => Promise<CallToolResult>) =>
+    offered.has(name) && server.registerTool(name, { description, inputSchema: z.strictObject(inputSchema) }, async (args: any) => {
       try { return await handler(args); } catch (error) { return failure(error); }
     });
 

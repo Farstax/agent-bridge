@@ -326,6 +326,9 @@ workspace.
   raises the per-message limit); poll it for results. `stop_workstream` runs the
   existing Stop and reports `confirmed` or `pending`.
 
+`createWorkstreamMcpServer` offers all five tools unless the host passes a `tools` allowlist; an unlisted tool is
+not registered, so a crafted call for it fails. The host owns which tools a caller may use and why.
+
 For a standalone install, `npm run mcp:serve` serves the tools over MCP stdio and
 spawns one local `acp:serve` process. Closing the MCP connection is a disconnect:
 the ACP process finishes already accepted Runs and exits. Integrators embed
