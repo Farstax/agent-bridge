@@ -249,6 +249,10 @@ describe("runtime inspector", () => {
         BRIDGE_PROJECT_DIR: dir,
         HOME: dir,
       })).runtime.commit).toBeNull();
+      // Managed guests stamp the activated release commit in VERSION.
+      writeFileSync(join(dir, "VERSION"), `${deployed}\n`);
+      expect(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env)).runtime.commit).toBe(deployed);
+
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });
