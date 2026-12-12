@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Historical; superseded by the [current ordinary-Run architecture](../architecture/overview.md). Shared execution ownership survives, but the former two-product/Engineering Worker premise does not.
 
 ## Context
 

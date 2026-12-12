@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Historical; superseded by the [current ordinary-Run architecture](../architecture/overview.md). The Engineering Worker is retired; this record explains the earlier decision and does not authorize restoring a Worker, work-item engine or role orchestration.
 
 ## Context
 

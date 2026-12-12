@@ -28,6 +28,10 @@ For questions about how this repository works or other implementation-specific b
 - **Sensors:** Deterministic observation-only checks (`/sensors` or scheduled routines). No sensor daemon, database, scheduler, registry service, or event bus.
 - **CLI effort:** Supported levels are `low`, `medium` (default), `high`, `xhigh`, `max`. Codex uses `model_reasoning_effort`; Claude routes through ACP `effort`; Agy treats effort as unsupported/no-op.
 
+## Project knowledge
+
+Use [the documentation index](docs/README.md) to locate product and architecture contracts, historical decisions and operating guidance before working outside familiar code. Repository documentation is the shared durable project knowledge; retained turns are evidence, not a substitute. When an owner decision changes a contract or a reusable lesson is missing, update its existing authoritative document or Skill through normal review. Do not copy private operational context or raw conversations into public OSS. Current behavior and release state still require source or runtime evidence.
+
 ## Workflow and Skill ownership
 
 The shared Skills own repeatable engineering process. Do not duplicate their rules here:
