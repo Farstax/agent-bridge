@@ -245,7 +245,7 @@ with tempfile.TemporaryDirectory() as directory:
   module.SYSTEMD_DIR = root / "units"
   module.ROLLOUT_CONFIG = root / "config" / "rollout.conf"
   module.HELPERS = tuple((src, root / "helpers" / dest.name, key) for src,dest,key in module.HELPERS)
-  env = {"TELEGRAM_BOT_TOKEN_INTERACTIVE": "private-telegram", "TELEGRAM_ALLOWED_USER_IDS": "12345",
+  env = {"TELEGRAM_BOT_TOKEN_INTERACTIVE": "private-telegram", "CODEX_MODEL_PREFERENCE": "test-model", "CODEX_EFFORT": "high", "TELEGRAM_ALLOWED_USER_IDS": "12345",
          "DISCORD_BOT_TOKEN": "private-discord", "DISCORD_APPLICATION_ID": "123456789012345678", "DISCORD_ALLOWED_USER_IDS": "23456"}
   module.configure_host(pathlib.Path.cwd(), pwd.getpwuid(os.getuid()), pathlib.Path("/usr/bin/node"),
       module.selected_services(env), env, root / "releases", root / "state", root / "backups", root / "logs", "test")
@@ -266,6 +266,9 @@ with tempfile.TemporaryDirectory() as directory:
     }
     expect(result.files["agent-bridge-shared"].content).not.toContain("_ACTOR_FILES=");
     expect(result.files["agent-bridge-outward-capacity"].content).not.toContain("_ACTOR_FILES=");
+    expect(result.files["agent-bridge-outward-capacity"].content).toContain("CODEX_MODEL_PREFERENCE=test-model");
+    expect(result.files["agent-bridge-outward-capacity"].content).toContain("CODEX_EFFORT=high");
+    expect(result.files["agent-bridge-outward-capacity"].content).not.toContain("private-telegram");
     for (const [role, adapter] of [["interactive", "TELEGRAM"], ["discord-interactive", "DISCORD"]]) {
       const config = result.files["agent-bridge-" + role].content;
       expect(config.match(/^BRIDGE_[A-Z]+_ACTOR_FILES=.*$/gm)).toEqual([

@@ -676,13 +676,13 @@ def configure_host(
             # need no Telegram/Discord/Slack secrets or new database/runtime.
             capacity_defaults = {
                 key: value for key, value in settings.items()
-                if key == "DB_PATH" or key in (
-                    "INTERACTIVE_CLI_CHAIN",
-                    "CODEX_ACP_COMMAND", "CODEX_ACP_ARGS",
-                    "CLAUDE_ACP_COMMAND", "CLAUDE_ACP_ARGS",
-                    "GROK_ACP_COMMAND", "GROK_ACP_ARGS",
-                    "AGY_ACP_COMMAND", "AGY_ACP_ARGS",
-                    "CURSOR_ACP_COMMAND", "CURSOR_ACP_ARGS",
+                if (
+                    key in ("DB_PATH", "INTERACTIVE_DEFAULT_CLI", "INTERACTIVE_CLI_CHAIN")
+                    or re.fullmatch(
+                        r"(?:CODEX|CLAUDE|GROK|ANTIGRAVITY|AGY|CURSOR)_"
+                        r"(?:COMMAND|ARGS|ACP_COMMAND|ACP_ARGS|MODEL_PREFERENCE|EFFORT|PROJECT_DIR|EXECUTION_MODE)",
+                        key,
+                    )
                 )
             }
             safe_write(DEFAULTS_DIR / "agent-bridge-outward-capacity", render_env(capacity_defaults), 0o600)
