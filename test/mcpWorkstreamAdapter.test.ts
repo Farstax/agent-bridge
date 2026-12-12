@@ -207,4 +207,20 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const result = await client.callTool({ name: "send_message", arguments: { workstreamId: "w", message: "x", requestId: "r" } });
     expect(result.structuredContent).toMatchObject({ outcome: "uncertain", workstreamId: "w", requestId: "r" });
   });
+
+  it("offers only the allowlisted tools and refuses crafted calls for the rest", async () => {
+    const calls: string[] = [];
+    const peer: AcpPeer = { request: async (method) => { calls.push(method); return { workstreams: [], workstream: { archived: false }, status: {} }; }, onUpdate: () => () => undefined };
+    const server = createWorkstreamMcpServer(peer, { cwd: root, tools: ["list_workstreams", "get_workstream"] });
+    const [c, s] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "t", version: "1" });
+    await Promise.all([server.connect(s), client.connect(c)]);
+    cleanup.push(() => client.close());
+    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["get_workstream", "list_workstreams"]);
+    for (const [name, args] of [["create_workstream", {}], ["send_message", { workstreamId: "w", message: "x", requestId: "r" }], ["stop_workstream", { workstreamId: "w" }]] as const) {
+      const result = await client.callTool({ name, arguments: args }).catch((error) => ({ isError: true, error }));
+      expect(result.isError).toBe(true);
+    }
+    expect(calls).toEqual([]);
+  });
 });
