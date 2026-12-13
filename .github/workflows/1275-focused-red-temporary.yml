@@ -1,4 +1,4 @@
-name: OpenCode focused RED (temporary)
+name: OpenCode focused engineering (temporary)
 on:
   push:
     branches: [test/1275-focused-red]
@@ -11,9 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 176aab4b4fcfd67cce861e489ffbb922010bde5e
+          ref: abbf37008751cc6d2160881f585a2557d6c466ed
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "176aab4b4fcfd67cce861e489ffbb922010bde5e"
+      - run: test "$(git rev-parse HEAD)" = "abbf37008751cc6d2160881f585a2557d6c466ed"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
@@ -21,3 +21,5 @@ jobs:
       - run: npm ci
       - run: node scripts/normalize-grok-bin-symlink.mjs
       - run: npm test -- test/providers.registry.test.ts test/providerApiKeyAuth.test.ts
+      - run: npm run typecheck
+        if: always()
