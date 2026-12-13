@@ -50,6 +50,24 @@ describe("OpenCode ACP policy", () => {
       .toEqual({ OPENROUTER_API_KEY: "" });
   });
 
+  it("isolates the OpenRouter database even when the native account uses OPENCODE_DB", () => {
+    const nativeDb = "/home/test/native/opencode.db";
+    const child = opencodeAcpPolicy.buildChildEnv!(request, { ...env, OPENCODE_DB: nativeDb });
+    expect(child.OPENCODE_DB).toBe("/home/test/.local/share/agent-bridge/opencode-openrouter/opencode/opencode.db");
+    expect(child.OPENCODE_DB).not.toBe(nativeDb);
+  });
+
+  it("pins native auxiliary requests to the same explicitly authorized OpenRouter model", () => {
+    for (const model of [request.model!, "openrouter/example/paid-model"]) {
+      const child = opencodeAcpPolicy.buildChildEnv!({ ...request, model, executionMode: "trusted" }, env);
+      const config = JSON.parse(child.OPENCODE_CONFIG_CONTENT);
+      expect(config.model).toBe(model);
+      for (const agent of ["title", "summary", "compaction"]) {
+        expect(config.agents[agent].model).toBe(model);
+      }
+    }
+  });
+
   it("requires explicit advertised model selection for OpenRouter prompts", () => {
     expect(() => opencodeAcpPolicy.sessionSettings!(request, {})).toThrow(/authentication required/);
     expect(() => opencodeAcpPolicy.sessionSettings!({ ...request, model: null }, env)).toThrow(/Select an advertised/);
@@ -66,6 +84,11 @@ describe("OpenCode ACP policy", () => {
     expect(options.selectModel!("openrouter/example/model")).toBe(false);
     expect(options.selectModel!("openai/example:free")).toBe(false);
     expect(options.selectModel!("openrouter/free")).toBe(false);
-    expect(options.prepareEnv!("/tmp/probe", env).XDG_DATA_HOME).toBe("/tmp/probe/data");
+    const prepared = options.prepareEnv!("/tmp/probe", { ...env, OPENCODE_DB: "/home/test/native/opencode.db" });
+    expect(prepared.XDG_DATA_HOME).toBe("/tmp/probe/data");
+    expect(prepared.OPENCODE_DB).toBe("/tmp/probe/data/opencode/opencode.db");
+    for (const agent of ["title", "summary", "compaction"]) {
+      expect(JSON.parse(prepared.OPENCODE_CONFIG_CONTENT!).agents[agent].disabled).toBe(true);
+    }
   });
 });
