@@ -11,14 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: aa2a73ad4de7058c3716061c75770af0fd15da92
+          ref: aa0634eb61c088afcccee6c940c62e87430f214d
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "aa2a73ad4de7058c3716061c75770af0fd15da92"
+      - run: test "$(git rev-parse HEAD)" = "aa0634eb61c088afcccee6c940c62e87430f214d"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/providers.registry.test.ts test/providerApiKeyAuth.test.ts test/acpSessionConfig.test.ts test/agyAcpHostComponent.test.ts test/providerAcpInstallationPaths.test.ts test/dbSchema.test.ts test/schemaContract.test.ts test/acpSessionMap.test.ts test/acpOutwardServer.test.ts test/acpOutwardWorkstreams.test.ts test/providers/selection.test.ts test/providers.errorClassification.test.ts test/providerQualificationRouting.test.ts test/providerAvailabilityHotPath.test.ts test/acpConfigDiscovery.test.ts test/providerFallback.test.ts
+      - run: npm test -- test/providers.registry.test.ts test/providerApiKeyAuth.test.ts test/acpSessionConfig.test.ts test/agyAcpHostComponent.test.ts test/providerAcpInstallationPaths.test.ts test/dbSchema.test.ts test/schemaContract.test.ts test/acpSessionMap.test.ts test/acpOutwardServer.test.ts test/acpOutwardWorkstreams.test.ts test/providers/selection.test.ts test/providers.errorClassification.test.ts test/providerQualificationRouting.test.ts test/providerAvailabilityHotPath.test.ts test/acpConfigDiscovery.test.ts test/providerFallback.test.ts test/opencodeAcpPolicy.test.ts
       - run: npm run typecheck
         if: always()
