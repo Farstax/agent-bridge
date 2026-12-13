@@ -40,7 +40,7 @@ describe("canonical production schema contract", () => {
       const lane = db.acquireLock("telegram:interactive", "100")!;
       db.close();
       const raw = new Database(path);
-      raw.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; ALTER TABLE execution_locks DROP COLUMN admitted_run_id; PRAGMA user_version = 27");
+      raw.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; ALTER TABLE execution_locks DROP COLUMN admitted_run_id; ALTER TABLE bridge_state DROP COLUMN opencode_consecutive_failures; PRAGMA user_version = 27");
       raw.close();
       const run = (mode: string) => JSON.parse(execFileSync(process.execPath, ["--import", "tsx", rolloutScript, mode, "--db", path, "--evidence", "-"], { encoding: "utf8" })).databases[0];
       const before = run("inspect");
