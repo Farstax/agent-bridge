@@ -11,9 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d0f0a3dd5992d810bb918aaa92516b0b6b141
+          ref: feature/1275-opencode-acp
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "d0f0a3dd5992d810bb918aaa92516b0b6b141"
+      - run: test "$(git rev-parse HEAD)" = "d0f0a3dd5992d810bb918aaa92516b0cb0b6b141"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
