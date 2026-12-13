@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { join } from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openDb } from "../src/db.js";
 import { claimScheduledRoutineOccurrence, createScheduledRoutine } from "../src/scheduledRoutines.js";
@@ -19,6 +19,27 @@ function fixture() {
 }
 
 describe("runtime inspector", () => {
+  it("reports a configured but absent optional SOUL as unconfigured", () => {
+    const { dir, path, db } = fixture();
+    const soulPath = join(dir, "prompt", "SOUL.md");
+    const env = { DB_PATH: path, HOME: dir, AGENT_BRIDGE_SOUL_PATH: soulPath, AGENT_BRIDGE_SOUL_MODE: "full" };
+    const inspect = () => renderAgentBridgeInspection(["capabilities", "--json"], env);
+    const soul = (output: string) => JSON.parse(output).capabilities.find(({ id }: { id: string }) => id === "soul");
+    try {
+      expect(soul(inspect())).toMatchObject({ status: "unconfigured", reasonCode: "soul_not_configured" });
+      expect(existsSync(soulPath)).toBe(false);
+
+      mkdirSync(join(dir, "prompt"));
+      writeFileSync(soulPath, "Private workspace prompt");
+      const configured = inspect();
+      expect(soul(configured)).toMatchObject({ status: "ready", reasonCode: null });
+      expect(configured).not.toContain("Private workspace prompt");
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("projects representative runtime state without exposing secret-bearing fields", () => {
     const { dir, path, db } = fixture();
     try {
@@ -249,6 +270,55 @@ describe("runtime inspector", () => {
         BRIDGE_PROJECT_DIR: dir,
         HOME: dir,
       })).runtime.commit).toBeNull();
+      writeFileSync(join(dir, "VERSION"), `${deployed}\n`);
+      expect(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env)).runtime.commit).toBe(staleHint);
+
+      // The guest's installed release stamp lives beside the inspector source.
+      const stamp = join(import.meta.dirname, "..", "VERSION");
+      writeFileSync(stamp, `${deployed}\n`, { flag: "wx" });
+      try {
+        expect(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env)).runtime.commit).toBe(deployed);
+      } finally {
+        rmSync(stamp);
+      }
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("finds installed helpers and package identity when the workspace root is not the install (#1367)", () => {
+    const { dir, path, db } = fixture();
+    try {
+      // A guest keeps its workspace root (no bin/, no manifest, no package.json) apart from the installed runtime.
+      const env = { AGENT_BRIDGE_CONTEXT_DB: path, BRIDGE_PROJECT_DIR: dir, HOME: dir };
+      const view = JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env));
+      const byId = Object.fromEntries(view.capabilities.map((c: any) => [c.id, c]));
+      expect(byId["sensors"]).toMatchObject({ status: "ready", reasonCode: null });
+      expect(byId["scheduled-routines"].reasonCode).not.toBe("routine_command_unavailable");
+      expect(byId["sensors"].interface).not.toContain(dir);
+      expect(view.runtime.packageVersion).toEqual(expect.stringMatching(/^\d/));
+      // A repository in the workspace with its own package.json must not be mistaken for the install.
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "0.0.7" }));
+      expect(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"], env)).runtime.packageVersion).not.toBe("0.0.7");
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reports per-Run collaboration, outcome and scratchpad helpers as granted, not granted, or not installed (#1367)", () => {
+    const { dir, path, db } = fixture();
+    try {
+      const helper = join(dir, "granted-helper");
+      writeFileSync(helper, "#!/bin/sh\n", { mode: 0o755 });
+      const view = (extra: Record<string, string>) => Object.fromEntries(JSON.parse(renderAgentBridgeInspection(["capabilities", "--json"],
+        { AGENT_BRIDGE_CONTEXT_DB: path, BRIDGE_PROJECT_DIR: dir, HOME: dir, ...extra })).capabilities.map((c: any) => [c.id, c])) as Record<string, any>;
+      // Installed but not advertised to this Run: unauthorised, not missing.
+      expect(view({})["workstream-collaboration"]).toMatchObject({ status: "unavailable", reasonCode: "not_granted_for_run" });
+      expect(view({ AGENT_BRIDGE_WORKSTREAM_COMMAND: helper, AGENT_BRIDGE_OUTCOME_COMMAND: helper, AGENT_BRIDGE_SCRATCH_COMMAND: helper }))
+        .toMatchObject({ "workstream-collaboration": { status: "ready" }, "run-outcome": { status: "ready" }, "scratchpad": { status: "ready" } });
+      expect(view({ AGENT_BRIDGE_WORKSTREAM_COMMAND: join(dir, "missing") })["workstream-collaboration"]).toMatchObject({ status: "unavailable", reasonCode: "helper_not_executable" });
     } finally {
       db.close();
       rmSync(dir, { recursive: true, force: true });

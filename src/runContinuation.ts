@@ -4,11 +4,12 @@
  * will admit one later ordinary Run against the same conversation/provider session.
  * This is intentionally not a scheduler or workflow engine.
  */
-import { RUN_CONTINUATION_PREFIX, type BridgeDb, type ExecutionLaneHandle } from "./db.js";
+import { RUN_CONTINUATION_PREFIX, WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { randomUUID } from "node:crypto";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import type { RouteableBotKind } from "./types.js";
 import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/sessionRuntime.js";
+import { requestCollaborationResumption, collaborationBindingIdentity, cancelCollaborationResumptions, nativeCollaborationRunEvidence } from "./workstreamCollaboration.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
@@ -69,6 +70,8 @@ export interface RunContinuation {
   completedAt?: string;
   error?: string;
   delivery?: { chatId: string | number; chatType: string; threadId?: string | number };
+  /** Authenticated native origin, captured from the existing Run binding at request time. */
+  nativeActor?: { actorId: string; workspace: string };
   rolloutProvenance?: RolloutProvenance;
   /** Qualified accepted origin captured before a controlled OSS rollout fence. */
   rolloutRecoveryOnly?: true;
@@ -174,6 +177,9 @@ function parse(value: string): RunContinuation | null {
       || !candidate.reason
       || !["pending", "claimed", "completed", "failed", "expired", "cancelled"].includes(candidate.state)
     ) return null;
+    if (candidate.nativeActor !== undefined && (!candidate.delivery ||
+      typeof candidate.nativeActor?.actorId !== "string" || !candidate.nativeActor.actorId ||
+      typeof candidate.nativeActor.workspace !== "string" || !candidate.nativeActor.workspace)) return null;
     if (candidate.selectionRevision !== undefined && (!Number.isSafeInteger(candidate.selectionRevision) || candidate.selectionRevision < 0)) return null;
     if (candidate.depth !== undefined && (!Number.isSafeInteger(candidate.depth) || candidate.depth < 0)) return null;
     if (candidate.capacityWait !== undefined && candidate.capacityWait !== true) return null;
@@ -309,6 +315,10 @@ export function requestRunContinuation(
     const parentDepth = runChainDepth(db, originRunId);
     const depth = input.capacityWait ? (existing?.depth ?? parentDepth) : (existing?.depth ?? parentDepth + 1);
     if (!input.capacityWait && !existing && depth > MAX_CONSECUTIVE_AGENT_CONTINUATIONS) throw new RunContinuationLimitError();
+    const native = existing?.nativeActor && existing.delivery
+      ? { ...existing.nativeActor, ...existing.delivery }
+      : !existing && (originRun?.status === "running" || (input.capacityWait && originRun?.status === "failed"))
+        ? nativeCollaborationRunEvidence(db, surfaceIdentity, chatKey, originRunId) : undefined;
     const continuation: RunContinuation = {
       version: 1,
       id,
@@ -324,7 +334,9 @@ export function requestRunContinuation(
       // its wake time but must never grant it a fresh seven-day lifetime.
       expiresAt: input.capacityWait && existing?.capacityWait ? existing.expiresAt : proposedExpiresAt,
       state: "pending",
-      ...(input.delivery ? { delivery: input.delivery } : {}),
+      ...(native ? { nativeActor: { actorId: native.actorId, workspace: native.workspace },
+        delivery: { chatId: native.chatId, chatType: native.chatType, threadId: native.threadId } }
+        : input.delivery ? { delivery: input.delivery } : {}),
       ...(input.capacityWait ? { capacityWait: true as const } : {}),
       ...(input.reconciliationUsed || existing?.reconciliationUsed ? { reconciliationUsed: true as const } : {}),
       ...(input.outward ? { outward: input.outward } : existing?.outward ? { outward: existing.outward } : {}),
@@ -462,6 +474,7 @@ function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, n
     ...wait, state, completedAt: new Date(nowMs).toISOString(),
     ...(failure ? { error: `successor Run ${failure}; inspect before re-execution` } : {}),
   }), key(wait.id));
+  settleCollaborationWake(db, wait, state, failure ? `successor Run ${failure}; inspect before re-execution` : undefined);
 }
 
 /** Accept only one exact persisted user turn with no later instructions. */
@@ -493,9 +506,9 @@ export function rolloutRecoveryProviderAuthority(
   if (!origin || origin.status !== "failed" || origin.error !== "interrupted_by_controlled_rollout"
     || origin.surface_identity !== wake.surfaceIdentity
     || origin.chat_id !== wake.chatKey || origin.bot !== wake.provider) return null;
-  const bound = lookupProviderSession(db, {
+  const bound = lookupProviderSession(db, collaborationBindingIdentity(db, {
     surfaceIdentity: wake.surfaceIdentity, chatKey: wake.chatKey,
-  }, wake.provider);
+  }, wake.originRunId), wake.provider);
   if (!bound) return { rolloutRecovery: true };
   const previouslySettled = db.raw.prepare(`
     SELECT 1 FROM bridge_runs WHERE session_id = ? AND status = 'done'
@@ -530,10 +543,65 @@ export function ordinaryWakeBindingAuthorised(db: BridgeDb, wake: RunContinuatio
   originSessionId: string | null | undefined, boundSessionId: string | null): boolean {
   if (!originSessionId) return false;
   if (boundSessionId === originSessionId) return true;
+  if (db.getActiveWorkstreamCollaborationForRun(wake.originRunId)) return false;
   const switched = Boolean(wake.outwardSessionId) && wake.selectionRevision !== undefined &&
     outwardSelectionRevision(db, wake.chatKey) > wake.selectionRevision;
   if (switched && !boundSessionId) return Boolean(acceptedContinuationObjective(db, wake));
   return provenReselectedOriginBinding(db, wake, boundSessionId);
+}
+
+/** A collaboration receipt follows the accepted logical objective, not each
+ * provider exchange. Ordinary continuation state remains the authority. */
+export function settleCollaborationTask(
+  db: BridgeDb, receipt: EventReceipt, status: "done" | "failed" | "cancelled" | "expired" | "uncertain",
+  runId?: string, reason?: string,
+): void {
+  if (receipt.source !== "workstream-collaboration") return;
+  const run = runId ? db.getRun(runId) : null;
+  if (status === "done" && run?.outcome_status === "continue") {
+    const wake = parse(db.getSetting(key(runId!)) ?? "");
+    if (wake && !wake.capacityWait && wake.originRunId === runId &&
+        wake.surfaceIdentity === run.surface_identity && wake.chatKey === run.chat_id &&
+        wake.provider === run.bot && wake.reason === run.outcome_detail &&
+        (wake.state === "pending" || wake.state === "claimed")) return;
+    status = "failed";
+    reason = "ordinary continuation unavailable";
+  }
+  db.finishEventReceipt(receipt.id, {
+    status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : status === "uncertain" ? "ambiguous" : "failed",
+    preservePayload: true,
+    ...(runId ? { result_reference: runId } : {}),
+    ...(status !== "done" ? { error_class: reason ?? status } : {}),
+  });
+  const settled = db.getEventReceipt(receipt.id);
+  if (settled && ["completed", "cancelled", "failed", "ambiguous"].includes(settled.status)) {
+    if (settled.status !== "completed" && settled.event_kind === "task") {
+      db.cancelCollaborationQuestions("taskId", settled.id);
+    }
+    requestCollaborationResumption(db, settled);
+  }
+}
+
+function settleCollaborationWake(db: BridgeDb, wake: RunContinuation, outcome: "completed" | "failed" | "expired" | "cancelled", error?: string): void {
+  const receipt = wake.capacityWait && wake.outward?.receiptKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)
+    ? db.getWorkstreamCollaborationReceipt(wake.outward.receiptKey)
+    : db.getActiveWorkstreamCollaborationForRun(wake.successorRunId ?? wake.originRunId);
+  if (!receipt || receipt.status !== "run_created" || !receipt.run_id) return;
+  const runId = receipt.run_id;
+  const run = db.getRun(runId);
+  if (!run || run.surface_identity !== wake.surfaceIdentity || run.chat_id !== wake.chatKey) return;
+  // A capacity rejection is not a terminal task disposition. Its wait owns
+  // expiry/cancellation until the next admitted attempt supersedes it.
+  if (wake.capacityWait && !wake.successorRunId) {
+    if (outcome !== "completed" && run.status === "failed") settleCollaborationTask(db, receipt, outcome, runId, error ?? outcome);
+    return;
+  }
+  if (runId !== (wake.successorRunId ?? wake.originRunId)) return;
+  // An active Run owns its own final disposition, including Stop.
+  if (run?.status === "running") return;
+  const status = run?.status === "failed" || run?.status === "cancelled" ? run.status
+    : outcome === "completed" ? "done" : outcome;
+  settleCollaborationTask(db, receipt, status, runId, run?.error ?? error);
 }
 
 /** Follow durable successor links to the Run holding the accepted-turn link, never timestamps. */
@@ -628,6 +696,7 @@ export function claimDueRunContinuation(
       const expired = { ...current, state: "expired" as const };
       if (current.outwardSessionId) retireAcceptedObjectiveLink(db, current);
       db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(expired), key(id));
+      settleCollaborationWake(db, expired, "expired");
       return null;
     }
     const cancel = (error: string, terminalState: "cancelled" | "failed" = "cancelled"): null => {
@@ -639,6 +708,7 @@ export function claimDueRunContinuation(
       };
       if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
       db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(cancelled), key(id));
+      settleCollaborationWake(db, cancelled, terminalState, error);
       return null;
     };
 
@@ -846,7 +916,7 @@ export function claimDueRunContinuation(
       return claimed;
     }
 
-    const boundSessionId = lookupProviderSession(db, { surfaceIdentity: current.surfaceIdentity, chatKey: current.chatKey }, current.provider);
+    const boundSessionId = lookupProviderSession(db, collaborationBindingIdentity(db, { surfaceIdentity: current.surfaceIdentity, chatKey: current.chatKey }, current.originRunId), current.provider);
     if (
       originRun.status !== "done"
       || originRun.surface_identity !== current.surfaceIdentity
@@ -899,6 +969,7 @@ export function cancelPendingRunContinuation(
     };
     if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(cancelled), key(id));
+    settleCollaborationWake(db, cancelled, "cancelled", reason);
     return true;
   });
 }
@@ -925,6 +996,7 @@ export function cancelPendingRunContinuationsForChat(
   ordinaryWorkstreamId?: string,
 ): number {
   return db.runInTransaction(() => {
+    cancelCollaborationResumptions(db, { surfaceIdentity, chatKey });
     const continuations = listRunContinuations(db, surfaceIdentity).filter(
       (c) => c.chatKey === chatKey && (c.state === "pending" || c.state === "claimed") &&
         (ordinaryWorkstreamId === undefined || (!c.capacityWait && c.outwardSessionId === ordinaryWorkstreamId)),
@@ -968,6 +1040,7 @@ export function settleRunContinuation(
     };
     if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(settled), key(id));
+    settleCollaborationWake(db, settled, outcome, error);
   });
 }
 
@@ -998,7 +1071,7 @@ export function ordinaryContinuationAdmission(
           !provenPostRolloutAudit(db, wake.originRunId) || getRunOwnedProcessState(wake.originRunId) !== "absent") return null;
     } else if (origin.status !== "done" || !origin.session_id ||
         !ordinaryWakeBindingAuthorised(db, wake, origin.session_id,
-          lookupProviderSession(db, identity, wake.provider))) return null;
+          lookupProviderSession(db, collaborationBindingIdentity(db, identity, wake.originRunId), wake.provider))) return null;
   }
   return wake;
 }
@@ -1040,6 +1113,7 @@ export function linkRunContinuationRun(db: BridgeDb, id: string, runId: string, 
           successor.chat_id !== current.chatKey || successor.bot !== (authorisedProvider ?? current.provider)) return false;
     }
     if (current.successorRunId === runId) return true;
+    db.advanceWorkstreamCollaborationRun(current.originRunId, runId);
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
       .run(JSON.stringify({ ...current, successorRunId: runId }), key(id));
     return true;
@@ -1055,6 +1129,16 @@ export function linkCapacityContinuationRun(db: BridgeDb, id: string, claimToken
     if (!current?.capacityWait || current.state !== "claimed" || current.claimToken !== claimToken ||
         !run || run.surface_identity !== current.surfaceIdentity || run.chat_id !== current.chatKey) return false;
     if (current.successorRunId && current.successorRunId !== runId) return false;
+    if (current.outward?.receiptKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) {
+      const receipt = db.getWorkstreamCollaborationReceipt(current.outward.receiptKey);
+      if (!receipt || receipt.status !== "run_created" || !receipt.run_id) return false;
+      if (receipt.run_id !== runId) {
+        const prior = db.getRun(receipt.run_id);
+        if (!prior || prior.status !== "failed" || prior.surface_identity !== current.surfaceIdentity ||
+            prior.chat_id !== current.chatKey) return false;
+        db.advanceWorkstreamCollaborationRun(receipt.run_id, runId);
+      }
+    }
     db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
       .run(JSON.stringify({ ...current, successorRunId: runId }), key(id));
     return true;
@@ -1402,7 +1486,10 @@ export class RunContinuationRunner {
     private readonly surfaceIdentity: string,
     private readonly dispatch: (continuation: RunContinuation) => Promise<unknown>,
     private readonly scanMs = DEFAULT_SCAN_MS,
-    private readonly options?: ClaimRunContinuationOptions & { onCapacityExpired?: (continuation: RunContinuation) => Promise<void> | void },
+    private readonly options?: ClaimRunContinuationOptions & {
+      recoverPendingQueue?: (chatKey: string) => Promise<unknown>;
+      recoverPendingQueues?: () => Promise<unknown>;
+    },
   ) {}
 
   start(): void {
@@ -1410,16 +1497,34 @@ export class RunContinuationRunner {
     this.stopping = false;
     const tick = () => {
       if (this.stopping) return;
-      const operation = scanRunContinuations(this.db, this.surfaceIdentity, this.dispatch, Date.now(), {
-        ...this.options, shouldStop: () => this.stopping || this.options?.shouldStop?.() === true,
-      })
-        .catch((error) => console.error("[run-continuation] scan failed", error));
+      const operation = Promise.all([
+        scanRunContinuations(this.db, this.surfaceIdentity, this.dispatch, Date.now(), {
+          ...this.options, shouldStop: () => this.stopping || this.options?.shouldStop?.() === true,
+        }).catch((error) => console.error("[run-continuation] scan failed", error)),
+        this.recoverQueuedLanes().catch((error) => console.error("[queue-recovery] discovery failed", error)),
+      ]).then(() => undefined);
       this.inFlight.add(operation);
       void operation.finally(() => this.inFlight.delete(operation));
     };
     tick();
     this.timer = setInterval(tick, this.scanMs);
     this.timer.unref();
+  }
+
+  /** Discover work accepted by another process using the existing resident tick.
+   * Each lane keeps its own Core claim; an active drain never gates later scans. */
+  private async recoverQueuedLanes(): Promise<void> {
+    if (this.options?.recoverPendingQueues) {
+      await this.options.recoverPendingQueues();
+      return;
+    }
+    const recover = this.options?.recoverPendingQueue;
+    if (!recover) return;
+    await Promise.all(this.db.getPendingLaneKeys(this.surfaceIdentity).map(async (chatKey) => {
+      if (this.stopping || this.options?.shouldStop?.()) return;
+      try { await recover(chatKey); }
+      catch (error) { console.error("[queue-recovery] lane recovery failed", error); }
+    }));
   }
 
   stop(): void {
@@ -1481,7 +1586,7 @@ export function buildTelegramRunContinuationTurn(
   return {
     surfaceIdentity: continuation.surfaceIdentity,
     chatKey: continuation.chatKey,
-    actorId,
+    actorId: continuation.nativeActor?.actorId ?? actorId,
     messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
     scheduledOccurrenceKey: `${PREFIX}${continuation.id}`,
     ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
@@ -1507,7 +1612,7 @@ export function buildDiscordRunContinuationTurn(
   return {
     surfaceIdentity: continuation.surfaceIdentity,
     chatKey: continuation.chatKey,
-    actorId,
+    actorId: continuation.nativeActor?.actorId ?? actorId,
     messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
     scheduledOccurrenceKey: `${PREFIX}${continuation.id}`,
     ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),

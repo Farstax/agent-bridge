@@ -9,7 +9,7 @@
 import type { ProgressReporter } from "./runActivity.js";
 import type { AcpSteerFn } from "./acp/client.js";
 
-export type BotKind = "codex" | "antigravity" | "claude" | "grok" | "cursor";
+export type BotKind = "codex" | "antigravity" | "claude" | "grok" | "cursor" | "opencode";
 export type RouteableBotKind = BotKind | "custom-acp";
 
 /**
@@ -31,6 +31,7 @@ export interface BridgeConfig {
     claude: BotConfig;
     grok: BotConfig;
     cursor: BotConfig;
+    opencode: BotConfig;
   };
 }
 
@@ -214,6 +215,10 @@ export interface RunTelemetry {
  * CLI Invocation result.
  */
 export interface CliResult {
+  /** Selection requested for the terminal invocation; not proof of negotiation. */
+  requestedConfig?: { model?: string; effort?: string };
+  /** Configuration confirmed by the provider, when exposed. */
+  effectiveConfig?: { model?: string; effort?: string };
   text: string;
   sessionId: string | null;
   telemetry?: RunTelemetry;

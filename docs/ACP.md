@@ -304,6 +304,44 @@ sources, clears MCP servers, and enables strict MCP configuration.
   state remains available to the managed adapter.
 
 
+## MCP adapter
+
+`src/mcp/workstreamMcp.ts` exposes outward ACP Workstreams to any MCP client
+through five tools: `list_workstreams`, `create_workstream`, `send_message`,
+`get_workstream` and `stop_workstream`. It adds no execution path. The host
+passes an already authorized `AcpPeer` (`request` plus `onUpdate`) and a fixed
+workspace `cwd`; tool callers cannot choose a path or session outside that
+workspace.
+
+- `create_workstream` only creates an empty Workstream. Creation is separate
+  from submission so a lost response can never run work twice: a repeated create
+  leaves at most one empty Workstream.
+- `send_message` targets an existing Workstream and requires a client
+  `requestId`. It opts into busy-message admission and returns `accepted` only
+  after Core confirms durable admission (a running Run or a queue receipt); it
+  never waits for the provider. After an `uncertain` result or a lost response,
+  repeat the identical call: Core replays it from its receipt and never executes
+  it twice. Only an invalid-parameter refusal is reported as `rejected`.
+- `get_workstream` returns status and one bounded history page (`maxChars`
+  raises the per-message limit); poll it for results. `stop_workstream` runs the
+  existing Stop and reports `confirmed` or `pending`.
+
+`createWorkstreamMcpServer` offers all five tools unless the host passes a `tools` allowlist; an unlisted tool is
+not registered, so a crafted call for it fails. The host owns which tools a caller may use and why.
+
+The server sends a concise generic brief as MCP initialize `instructions` and repeats it in the `send_message`
+description, so a client that ignores initialize instructions still receives it. The host may pass `guidance` to add
+product-specific text to both; the adapter itself names no product. `send_message` asks for the same request-scoped
+opt-ins Desk uses (durable queueing, capacity deferral and ordinary continuations), so an MCP-submitted Run holds the
+same outcome and specialist-coordination authority as a Desk Run on that Workstream; a server without a capability
+ignores the opt-in. If the Workstream is already running, the message is queued or steers or interrupts the running
+work according to its busy-message setting.
+
+For a standalone install, `npm run mcp:serve` serves the tools over MCP stdio and
+spawns one local `acp:serve` process. Closing the MCP connection is a disconnect:
+the ACP process finishes already accepted Runs and exits. Integrators embed
+`createWorkstreamMcpServer` behind their own transport and authorization.
+
 ## Outward ACP launch and maintenance
 
 Launch `npm run acp:serve` with a trusted process environment. `BRIDGE_PROJECT_DIR`

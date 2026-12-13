@@ -39,12 +39,11 @@ export const sourceDir = fileURLToPath(new URL("../../src", import.meta.url));
 export const nodeModules = fileURLToPath(new URL("../../node_modules", import.meta.url));
 
 export const units = [
-  "agent-bridge-antigravity.service",
-  "agent-bridge-claude.service",
-  "agent-bridge-codex.service",
+  "agent-bridge-slack-interactive.service",
   "agent-bridge-discord-interactive.service",
   "agent-bridge-health.service",
   "agent-bridge-interactive.service",
+  "agent-bridge-outward-capacity.service",
 ];
 
 export interface Fixture {
@@ -240,6 +239,15 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
     printf '[Unit]\nDescription=%s\n[Service]\nEnvironmentFile=-%s\nEnvironmentFile=%s\nEnvironmentFile=%s\n' "$unit" "${fixture.envDir}/agent-bridge-shared" "${fixture.envDir}/agent-bridge-release" "${fixture.envDir}/\${unit%.service}"
     ;;
   daemon-reload)
+    if [ "\${FAKE_FAIL_PHASE:-}" = native-actors-reload ] && [ -f "${fixture.envDir}/agent-bridge-native-actors" ] && [ ! -f "${fixture.root}/native-actors-reload-failed" ]; then
+      : > "${fixture.root}/native-actors-reload-failed"
+      exit 1
+    fi
+    if [ "\${FAKE_FAIL_PHASE:-}" = native-actors-killed ] && [ -f "${fixture.envDir}/agent-bridge-native-actors" ] && [ ! -f "${fixture.root}/native-actors-killed" ]; then
+      : > "${fixture.root}/native-actors-killed"
+      kill -KILL "$PPID"
+      exit 1
+    fi
     : > "${fixture.root}/daemon-reloaded"
     ;;
   enable)
@@ -356,6 +364,11 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
             reordered) printf '%s\n%s\n%s\n' "${fixture.envDir}/\${unit%.service} (ignore_errors=no)" "${fixture.envDir}/agent-bridge-release (ignore_errors=no)" "${fixture.envDir}/agent-bridge-shared (ignore_errors=yes)" ;;
             *) printf '%s\n%s\n%s\n' "${fixture.envDir}/agent-bridge-shared (ignore_errors=yes)" "${fixture.envDir}/agent-bridge-release (ignore_errors=no)" "${fixture.envDir}/\${unit%.service} (ignore_errors=no)" ;;
           esac
+          if [ "$unit" = agent-bridge-bot.service ] && [[ "\${FAKE_ENVIRONMENT_FILES_MODE:-}" == provider-* ]]; then
+            for provider in codex claude antigravity grok cursor; do printf '/var/lib/agent-bridge/provider-api-keys/%s.env (ignore_errors=yes)\\n' "$provider"; done
+            if [ "\${FAKE_ENVIRONMENT_FILES_MODE:-}" != provider-legacy ]; then printf '/var/lib/agent-bridge/provider-api-keys/opencode.env (ignore_errors=yes)\\n'; fi
+            if [ "\${FAKE_ENVIRONMENT_FILES_MODE:-}" = provider-extra ]; then printf '/var/lib/agent-bridge/provider-api-keys/unknown.env (ignore_errors=yes)\\n'; fi
+          fi
           ;;
         FragmentPath)
           if [ "\${FAKE_FRAGMENT_MODE:-correct}" = unexpected ]; then echo "${fixture.root}/unexpected/\${unit}"; else echo "${fixture.root}/systemd/\${unit}"; fi
@@ -669,7 +682,7 @@ export function createFixture(options: { pending?: number; unknownSchema?: boole
     let content = "";
     if (unit === "agent-bridge-discord-interactive.service") content = `DB_PATH=${dbPaths[1]}\n`;
     if (unit === "agent-bridge-health.service") content = `HEALTH_DB_PATH=${dbPaths[2]}\n`;
-    if (unit === "agent-bridge-interactive.service") content = `DB_PATH=${dbPaths[3]}\n`;
+    if (unit === "agent-bridge-interactive.service" || unit === "agent-bridge-outward-capacity.service") content = `DB_PATH=${dbPaths[3]}\n`;
     writeFileSync(join(envDir, name), content, { mode: 0o600 });
   }
 

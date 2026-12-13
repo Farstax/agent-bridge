@@ -235,6 +235,49 @@ with tempfile.TemporaryDirectory() as directory:
     expect(result.calls).toEqual([[expect.stringContaining("/etc/agent-bridge"), 0, 1001]]);
   });
 
+  it("generates one readable native allowlist without changing credential permissions", () => {
+    const result = probe(`
+import pwd
+module.os.chown = lambda *args: None
+with tempfile.TemporaryDirectory() as directory:
+  root = pathlib.Path(directory)
+  module.DEFAULTS_DIR = root / "defaults"
+  module.SYSTEMD_DIR = root / "units"
+  module.ROLLOUT_CONFIG = root / "config" / "rollout.conf"
+  module.HELPERS = tuple((src, root / "helpers" / dest.name, key) for src,dest,key in module.HELPERS)
+  env = {"TELEGRAM_BOT_TOKEN_INTERACTIVE": "private-telegram", "CODEX_MODEL_PREFERENCE": "test-model", "CODEX_EFFORT": "high", "TELEGRAM_ALLOWED_USER_IDS": "12345",
+         "DISCORD_BOT_TOKEN": "private-discord", "DISCORD_APPLICATION_ID": "123456789012345678", "DISCORD_ALLOWED_USER_IDS": "23456"}
+  module.configure_host(pathlib.Path.cwd(), pwd.getpwuid(os.getuid()), pathlib.Path("/usr/bin/node"),
+      module.selected_services(env), env, root / "releases", root / "state", root / "backups", root / "logs", "test")
+  files = {path.name: {"content": path.read_text(), "mode": oct(path.stat().st_mode & 0o777)}
+           for path in module.DEFAULTS_DIR.iterdir() if path.is_file()}
+  print(json.dumps({"files": files, "root": str(module.DEFAULTS_DIR),
+                    "units": {path.name: path.read_text() for path in module.SYSTEMD_DIR.iterdir() if path.is_file()}}))
+`) as { files: Record<string, {content: string; mode: string}>; root: string; units: Record<string, string> };
+    expect(result.files["agent-bridge-native-actors"]).toEqual({
+      content: expect.stringContaining("TELEGRAM_ALLOWED_USER_IDS=12345"), mode: "0o644",
+    });
+    expect(result.files["agent-bridge-native-actors"].content).toContain("DISCORD_ALLOWED_USER_IDS=23456");
+    expect(result.files["agent-bridge-native-actors"].content).not.toContain("TOKEN");
+    for (const [name, file] of Object.entries(result.files)) {
+      if (name === "agent-bridge-native-actors") continue;
+      expect(file.mode).toBe("0o600");
+      expect(file.content).not.toMatch(/^(TELEGRAM|DISCORD|SLACK)_ALLOWED_USER_IDS?=/m);
+    }
+    expect(result.files["agent-bridge-shared"].content).not.toContain("_ACTOR_FILES=");
+    expect(result.files["agent-bridge-outward-capacity"].content).not.toContain("_ACTOR_FILES=");
+    expect(result.files["agent-bridge-outward-capacity"].content).toContain("CODEX_MODEL_PREFERENCE=test-model");
+    expect(result.files["agent-bridge-outward-capacity"].content).toContain("CODEX_EFFORT=high");
+    expect(result.files["agent-bridge-outward-capacity"].content).not.toContain("private-telegram");
+    for (const [role, adapter] of [["interactive", "TELEGRAM"], ["discord-interactive", "DISCORD"]]) {
+      const config = result.files["agent-bridge-" + role].content;
+      expect(config.match(/^BRIDGE_[A-Z]+_ACTOR_FILES=.*$/gm)).toEqual([
+        "BRIDGE_" + adapter + "_ACTOR_FILES=" + result.root + "/agent-bridge-native-actors",
+      ]);
+    }
+    for (const unit of Object.values(result.units)) expect(unit).not.toContain("EnvironmentFile=-/etc/default/agent-bridge-native-actors");
+  });
+
   it("installs the guarded sentinel recovery helper through the canonical helper cohort", () => {
     const result = probe(`
 entry = next(entry for entry in module.HELPERS if entry[0] == "scripts/rollout-sentinel-clear.sh")
@@ -553,7 +596,7 @@ with tempfile.TemporaryDirectory() as directory:
     const result = probe(`
 print(json.dumps({
   "timer": module.render_systemd_file("agent-bridge-tmp-cleanup.timer", "[Timer]\\n", "agentbridge"),
-  "service": module.render_systemd_file("agent-bridge-codex.service", "User=BRIDGE_USER\\n", "agentbridge"),
+  "service": module.render_systemd_file("agent-bridge-interactive.service", "User=BRIDGE_USER\\n", "agentbridge"),
 }))
 `) as { timer: string; service: string };
 

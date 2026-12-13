@@ -112,6 +112,105 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(executions().map((entry) => entry.prompt)).toEqual(["hold:capacity-fifo", "earlier-capacity-fifo-row"]);
   }, 60000);
 
+  it("drains durable Augment context in another process and combines a second Augment without repeating history", async () => {
+    const a = agent({ BRIDGE_TEST_AUGMENT_CONTAINMENT_FAILURE: "1", BRIDGE_TEST_EXECUTION_CAP: "1" });
+    await a.initialize();
+    const sid = await session(a);
+    await a.request("_agent-bridge/commands/run", {
+      sessionId: sid, cwd: root, command: "queue_mode", select: "queue_mode:augment",
+    });
+    const first = prompt(a, sid, "hold:original");
+    await waitFor(() => executions().length === 1);
+    writeFileSync(join(control, "pause-drain"), "1");
+
+    const amended = await prompt(a, sid, "hold:second", { ...OPT_IN, "agent-bridge/request-id": "amend-1" });
+    expect(amended.result._meta["agent-bridge"]).toMatchObject({
+      outcome: "queued", queueId: expect.any(Number), mode: "augment", requestId: "amend-1",
+    });
+    release("original");
+    expect((await first).result.stopReason).toBe("cancelled");
+
+    const b = agent({ BRIDGE_TEST_AUGMENT_CONTAINMENT_FAILURE: "1" });
+    await b.initialize();
+    // A second connection's admission wakes its own drainer. This already
+    // queued row executes before the wake-up submission.
+    const wake = await prompt(b, sid, "wake drainer", OPT_IN);
+    expect(wake.error).toBeUndefined();
+    await waitFor(() => executions().length === 2);
+    expect(executions()[1].pid).not.toBe(executions()[0].pid);
+    expect(executions()[1].prompt).toContain("Prior objective:\n\nhold:original");
+    expect(executions()[1].prompt).toContain("New follow-up:\n\nhold:second");
+
+    writeFileSync(join(control, "allow-augment-containment"), "1");
+    const next = await prompt(b, sid, "third instruction", { ...OPT_IN, "agent-bridge/request-id": "amend-2" });
+    expect(next.result._meta["agent-bridge"]).toMatchObject({ outcome: expect.stringMatching(/^(queued|running|settled)$/), requestId: "amend-2" });
+    await waitFor(() => executions().length === 4);
+    const final = executions().find((entry) => entry.prompt.endsWith("New follow-up:\n\nthird instruction"))!;
+    expect(final.prompt).toContain("Prior objective:\n\nhold:original\n\nhold:second");
+    expect(final.prompt.match(/\[Agent Bridge augment continuation\]/g)).toHaveLength(1);
+    expect(final.prompt).not.toContain("previous provider became unavailable");
+
+    await waitFor(async () => {
+      const current = await status(b, sid);
+      return current.state === "idle" && current.queued === 0;
+    });
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      expect(db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'user' ORDER BY id").all())
+        .toEqual(["hold:original", "hold:second", "wake drainer", "third instruction"].map((text) => ({ text })));
+      expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all())
+        .toEqual(["cancelled", "cancelled", "done", "done"].map((status) => ({ status })));
+      expect(db.raw.prepare("SELECT key FROM settings WHERE key GLOB 'augment-fallback:v1:*'").all()).toEqual([]);
+      expect(db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'assistant' AND text LIKE '%execution lane ownership lost%'").all()).toEqual([]);
+    } finally {
+      db.close();
+      rmSync(join(control, "pause-drain"), { force: true });
+    }
+  }, 60000);
+
+  it("keeps the queued receipt and original attachment when saving Augment context fails", async () => {
+    const client = agent();
+    await client.initialize();
+    const sid = await session(client);
+    await client.request("_agent-bridge/commands/run", {
+      sessionId: sid, cwd: root, command: "queue_mode", select: "queue_mode:augment",
+    });
+
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const conversationId = new OutwardAcpSessionRepository(db.raw).get(sid)!.conversationId;
+    db.raw.exec(`CREATE TRIGGER reject_augment_context BEFORE INSERT ON settings
+      WHEN NEW.key GLOB 'augment-fallback:v1:*'
+      BEGIN SELECT RAISE(ABORT, 'fixture Augment context write refused'); END;`);
+    const first = prompt(client, sid, "hold:original");
+    try {
+      await waitFor(() => executions().length === 1);
+      const meta = { ...OPT_IN, "agent-bridge/request-id": "augment-write-failure" };
+      const file = { type: "resource", resource: { uri: "file:///note.txt", mimeType: "text/plain", text: "original queue attachment" } };
+      const response = await prompt(client, sid, "follow-up", meta, [file]);
+      expect(response.error).toBeUndefined();
+      const [row] = db.dequeueMsgs("acp:outward", conversationId);
+      expect(response.result._meta["agent-bridge"]).toMatchObject({
+        outcome: "queued", mode: "augment", requestId: "augment-write-failure", queueId: row.id,
+      });
+      expect(row.prompt).toBe("follow-up\n\n[Attached file: 01-note.txt]");
+      expect(db.getAugmentContext(row.id)).toBeNull();
+      expect(readdirSync(root).filter((name) => name.startsWith(".agent-bridge-queued-attachments-"))).toHaveLength(1);
+      await waitFor(() => client.stderr.includes("fixture Augment context write refused"));
+      const replay = await prompt(client, sid, "follow-up", meta, [file]);
+      expect(replay.result._meta["agent-bridge"]).toMatchObject({ outcome: "queued", queueId: row.id });
+      expect(db.pendingMsgCount("acp:outward", conversationId)).toBe(1);
+
+      release("original");
+      expect((await first).result.stopReason).toBe("end_turn");
+      await waitFor(() => executions().length === 2);
+      expect(executions()[1]).toMatchObject({ prompt: row.prompt, attachments: ["original queue attachment"] });
+      await waitFor(() => readdirSync(root).every((name) => !name.startsWith(".agent-bridge-queued-attachments-")));
+    } finally {
+      release("original");
+      db.close();
+    }
+  }, 60000);
+
   it("requires a stable request ID when a client opts into busy-message admission", async () => {
     const client = agent(); await client.initialize();
     const sid = await session(client);

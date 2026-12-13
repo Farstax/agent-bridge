@@ -253,13 +253,17 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         }
       }
 
-      if (options.permissionOn && text.includes(options.permissionOn)) {
-        await ctx.client.request(acp.methods.client.session.requestPermission, {
+      const permissionLog = process.env.FAKE_ACP_PERMISSION_LOG;
+      const permissionKinds: Array<"read" | "edit"> = permissionLog ? ["read", "edit"]
+        : options.permissionOn && text.includes(options.permissionOn) ? ["edit"] : [];
+      const decisions: Record<string, string> = {};
+      for (const kind of permissionKinds) {
+        const { outcome } = await ctx.client.request(acp.methods.client.session.requestPermission, {
           sessionId: ctx.params.sessionId,
           toolCall: {
-            toolCallId: "call-perm",
-            title: "Edit file",
-            kind: "edit",
+            toolCallId: `call-perm-${kind}`,
+            title: kind === "read" ? "Read file" : "Edit file",
+            kind,
             status: "pending",
           },
           options: [
@@ -267,6 +271,14 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
             { optionId: "reject", name: "Reject once", kind: "reject_once" },
           ],
         });
+        decisions[kind] = outcome.outcome === "selected" ? outcome.optionId : outcome.outcome;
+      }
+      if (permissionLog) {
+        appendFileSync(permissionLog, JSON.stringify({
+          runId: process.env.AGENT_BRIDGE_RUN_ID,
+          provider: process.env.AGENT_BRIDGE_PROVIDER,
+          ...decisions,
+        }) + "\n");
       }
 
       for (const notice of options.notices ?? []) {
@@ -309,6 +321,31 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
             _meta: { codex: { phase: "commentary" } },
           },
         });
+      }
+      if (process.env.FAKE_ACP_COLLABORATION === "1") {
+        // Use the real helper with the environment issued to this provider
+        // process. Never construct positive Run/session authority in a fixture.
+        const { requestWorkstreamCollaboration } = await import("../../src/workstreamCollaboration.js");
+        const { default: assert } = await import("node:assert/strict");
+        const command = (args: string[]) => JSON.parse(requestWorkstreamCollaboration(args));
+        const resumed = text.match(/\[Correlated Workstream question; task \d+; event (\d+)\]/);
+        const delegated = text.match(/BRIDGE_FIXTURE_DELEGATE ([\w-]+)/);
+        if (resumed) {
+          command(["reply", "fixture-reply", resumed[1], "Use criterion A"]);
+        } else if (text.includes("[Workstream reply to task ")) {
+          assert.ok(text.includes("Use criterion A"));
+        } else if (delegated) {
+          const args = ["delegate", "fixture-task", delegated[1], "BRIDGE_FIXTURE_ASK", JSON.stringify({ resumeOn: "question" })];
+          assert.equal(command(args).receiptId, command(args).receiptId);
+        } else if (text.includes("BRIDGE_FIXTURE_ASK")) {
+          const args = ["ask", "fixture-question", "Which criterion?"];
+          assert.throws(() => requestWorkstreamCollaboration(args, { ...process.env, AGENT_BRIDGE_OUTWARD_SESSION_ID: undefined }),
+            /AGENT_BRIDGE_OUTWARD_SESSION_ID is required/);
+          // The positive operation must use the actual worker-issued identity.
+          command(args);
+          assert.throws(() => requestWorkstreamCollaboration(["ask", "unauthorised-question", "not allowed"],
+            { ...process.env, AGENT_BRIDGE_OUTWARD_SESSION_ID: "not-an-authorised-workstream" }), /authority lost/);
+        }
       }
       let reply = `live:${text}`;
       if (text.includes("CTX_RECALL_V1")) {

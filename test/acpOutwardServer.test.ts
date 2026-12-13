@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
@@ -12,6 +12,44 @@ import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
 import { OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
+
+import { createOutwardAcpAgent } from "../src/acpServer/app.js";
+import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
+
+it("distinguishes unexpected prompt execution errors from invalid attachments", async () => {
+  const root = mkdtempSync(join(tmpdir(), "outward-prompt-error-"));
+  const db = openDb(":memory:", { databaseRole: "interactive" });
+  try {
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const session = sessions.create({ sessionId: "errors", conversationId: "acp:errors", cwd: root });
+    let calls = 0;
+    const app = createOutwardAcpAgent({
+      sessions, workspaceRoot: root,
+      promptExecutor: {
+        async execute() { calls++; throw new Error("provider failed after validation"); },
+        async cancel() { return "confirmed"; },
+        async cancelActive() { return "confirmed"; },
+      },
+    });
+    await connectWithAcpInitialization(acp.client({ name: "error-test" }), app, async (client) => {
+      const request = (prompt: acp.ContentBlock[]) =>
+        client.request(acp.methods.agent.session.prompt, { sessionId: session.sessionId, prompt });
+      await expect(request([{ type: "image", mimeType: "image/png", data: "!" }]))
+        .rejects.toMatchObject({ code: -32602, data: { field: "prompt" } });
+      expect(calls).toBe(0);
+      for (const prompt of [
+        [{ type: "text", text: "work" }],
+        [{ type: "image", mimeType: "image/png", data: "AA==" }],
+      ] satisfies acp.ContentBlock[][]) {
+        await expect(request(prompt)).rejects.toMatchObject({ code: -32001 });
+      }
+      expect(calls).toBe(2);
+    });
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 const fakeAgent = fileURLToPath(new URL("./support/fakeAcpAgent.ts", import.meta.url));
 
@@ -88,11 +126,21 @@ writeFileSync(join(authHome, ".codex", "auth.json"), "{}");
 writeFileSync(join(authHome, ".claude", ".credentials.json"), "{}");
 afterAll(() => rmSync(authHome, { recursive: true, force: true }));
 
+function outwardProcessEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(AGENT_)?BRIDGE_/.test(name)));
+}
+
+function providerPermissionDecisions(path: string): Array<{ runId: string; provider: string; read: string; edit: string }> {
+  return readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+}
+
 function startOutwardAcpProcess(dbPath: string, extraEnv: NodeJS.ProcessEnv = {}): RunningOutwardAcp {
   const child = spawn(process.execPath, ["--import", "tsx", "src/acpServer/stdio.ts"], {
     cwd: process.cwd(),
     env: {
-      ...process.env,
+      ...outwardProcessEnv(),
+      CODEX_EXECUTION_MODE: undefined,
+      CLAUDE_EXECUTION_MODE: undefined,
       HOME: authHome,
       DB_PATH: dbPath,
       BRIDGE_PROJECT_DIR: dirname(dbPath),
@@ -318,6 +366,90 @@ async function waitForRunningRun(dbPath: string, conversationId: string, timeout
 }
 
 describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
+  it("preserves authenticated specialist collaboration and safe permissions through the resident worker without a Desk client", async () => {
+    const root = mkdtempSync(join(tmpdir(), "outward-resident-collaboration-"));
+    const dbPath = join(root, "bridge.sqlite");
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const permissionLog = join(root, "permission-decisions.jsonl");
+    const env = providerEnv(join(root, "provider-store.json"), {
+      CODEX_EXECUTION_MODE: "safe", BRIDGE_EXECUTION_MODE: "trusted", FAKE_ACP_PERMISSION_LOG: permissionLog,
+      FAKE_ACP_COLLABORATION: "1", FAKE_ACP_REPORT_OUTCOME: "1",
+      AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS: "1", AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH: dbPath,
+    });
+    const desk = startOutwardAcpProcess(dbPath, { ...env, BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED: "1" });
+    let worker: ChildProcessWithoutNullStreams | undefined;
+    let workerOutput = "";
+    const receipts = () => db.raw.prepare("SELECT id, event_kind, status, run_id, payload_json FROM event_receipts WHERE source = 'workstream-collaboration' ORDER BY id").all() as Array<{
+      id: number; event_kind: string; status: string; run_id: string | null; payload_json: string;
+    }>;
+    // Synchronise on durable progress, with a watchdog for a stuck worker.
+    const deadline = Date.now() + 90_000;
+    const wait = async (predicate: () => boolean) => {
+      while (!predicate() && worker && !processExited(worker) && Date.now() < deadline) await delay(50);
+      expect(predicate(), `worker output=${workerOutput} receipts=${JSON.stringify(receipts())}`).toBe(true);
+    };
+    try {
+      expect((await initialize(desk, 1)).result).toBeTruthy();
+      const origin = (await newSession(desk, 2, root)).result!.sessionId!;
+      const specialist = (await newSession(desk, 3, root)).result!.sessionId!;
+      writePromptSession(desk, 4, origin, "BRIDGE_FIXTURE_DELEGATE " + specialist, { "agent-bridge/ordinary-continuations": 1 });
+      const result = await readThroughResponse(desk, 4);
+      expect(result.response.result?.stopReason, desk.stderr()).toBe("end_turn");
+      const ordinaryRun = db.getLatestRunForConversation({
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: sessions.get(origin)!.conversationId,
+      });
+      expect(ordinaryRun?.status).toBe("done");
+      await stopProcess(desk);
+      expect(receipts()).toHaveLength(1);
+      const task = receipts()[0];
+      expect(task).toMatchObject({ event_kind: "task", status: "dispatching" });
+      expect(db.pendingMsgCount(OUTWARD_ACP_SURFACE, sessions.get(specialist)!.conversationId)).toBe(1);
+      worker = spawn(process.execPath, ["--import", "tsx", "src/acpServer/continuationWorker.ts"], {
+        cwd: process.cwd(),
+        env: { ...outwardProcessEnv(),
+          ...env, HOME: authHome, DB_PATH: dbPath, BRIDGE_PROJECT_DIR: root, NODE_ENV: "test", AGENT_BRIDGE_INSTALLATION_ID: "" },
+      });
+      worker.stderr.on("data", data => { workerOutput += String(data); });
+      worker.stdout.on("data", data => { workerOutput += String(data); });
+      // Wait for the actual provider boundary to settle, even on the broken build.
+      await wait(() => ["completed", "failed", "ambiguous", "cancelled"].includes(db.getEventReceipt(task.id)?.status ?? ""));
+      const question = receipts().find(row => row.event_kind === "question");
+      expect(question, workerOutput).toBeDefined();
+      expect(JSON.parse(question!.payload_json)).toMatchObject({
+        taskId: task.id, source: { sessionId: specialist }, destination: { sessionId: origin }, prompt: "Which criterion?",
+      });
+      await wait(() => receipts().filter(row => ["reply", "resume"].includes(row.event_kind) && row.status === "completed").length === 2);
+      expect(receipts().map(row => row.event_kind).sort()).toEqual(["question", "reply", "resume", "task"]);
+      expect(receipts().every(row => row.status === "completed")).toBe(true);
+      const reply = receipts().find(row => row.event_kind === "reply")!;
+      expect(JSON.parse(reply.payload_json)).toMatchObject({ taskId: task.id, questionId: question!.id,
+        source: { sessionId: origin }, destination: { sessionId: specialist } });
+      const resume = receipts().find(row => row.event_kind === "resume")!;
+      expect(db.getRun(resume.run_id!)).toMatchObject({ chat_id: sessions.get(origin)!.conversationId, status: "done" });
+      expect(db.getRun(reply.run_id!)).toMatchObject({ chat_id: sessions.get(specialist)!.conversationId, status: "done" });
+      expect(db.getRun(db.getEventReceipt(task.id)!.run_id!)).toMatchObject({ chat_id: sessions.get(specialist)!.conversationId, status: "done" });
+      expect(db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs WHERE surface_identity = ?").get(OUTWARD_ACP_SURFACE)).toEqual({ n: 4 });
+      await wait(() => db.executionCapacityCount() === 0 && db.pendingMessageCounts(OUTWARD_ACP_SURFACE).size === 0);
+      const decisions = providerPermissionDecisions(permissionLog);
+      const runIds = [ordinaryRun!.run_id, db.getEventReceipt(task.id)!.run_id, resume.run_id, reply.run_id];
+      expect(decisions).toHaveLength(runIds.length);
+      expect(decisions).toEqual(expect.arrayContaining(runIds.map((runId) => ({
+        runId, provider: "codex", read: "allow", edit: "reject",
+      }))));
+    } finally {
+      await stopProcess(desk);
+      if (worker && !processExited(worker)) {
+        const exited = once(worker, "exit");
+        worker.kill("SIGTERM");
+        await Promise.race([exited, delay(5_000)]);
+        if (!processExited(worker)) { worker.kill("SIGKILL"); await exited; }
+      }
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   it("keeps a crashed ACP lane fenced while its provider child is still alive", async () => {
     const root = mkdtempSync(join(tmpdir(), "acp-live-child-"));
     const database = join(root, "bridge.sqlite");
@@ -804,12 +936,13 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
     }
   }, 15000);
 
-  it("keeps the outward session stable when the inward provider falls back to a different provider mid-conversation", async () => {
+  it.each(["safe", "trusted"] as const)("keeps the outward session stable and honours the fallback provider's configured %s permissions", async (mode) => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-acp-fallback-"));
     const dbPath = join(root, "bridge.sqlite");
     const providerStore = join(root, "provider-sessions.json");
     openDb(dbPath, { databaseRole: "interactive" }).close();
 
+    const permissionLog = join(root, "permission-decisions.jsonl");
     const failOnceMarker = join(root, "fail-once-marker");
     let server: RunningOutwardAcp | null = null;
     try {
@@ -819,6 +952,9 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
       server = startOutwardAcpProcess(dbPath, {
         ...fallbackProviderEnv(providerStore),
         FAKE_ACP_FAIL_ONCE_MARKER: failOnceMarker,
+        FAKE_ACP_PERMISSION_LOG: permissionLog,
+        BRIDGE_EXECUTION_MODE: mode === "safe" ? "trusted" : "safe",
+        CLAUDE_EXECUTION_MODE: mode,
       });
       await initialize(server, 1);
       const created = await newSession(server, 2, root);
@@ -865,8 +1001,14 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
       // Exactly one durable Run per outward turn -- the abandoned codex
       // attempt inside the fallback turn must not leave a second completed
       // Run, and the fallback turn's Run must not be missing either.
-      expect(runs.count).toBe(2);
+      const fallbackRun = afterFallback.getLatestRunForConversation({ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: conversationId });
       afterFallback.close();
+      expect(runs.count).toBe(2);
+      expect(fallbackRun?.bot).toBe("claude");
+      expect(providerPermissionDecisions(permissionLog)).toEqual([
+        expect.objectContaining({ provider: "codex", read: "allow", edit: mode === "safe" ? "allow" : "reject" }),
+        { runId: fallbackRun!.run_id, provider: "claude", read: "allow", edit: mode === "safe" ? "reject" : "allow" },
+      ]);
 
       // The router keeps its fallback position for the rest of this process:
       // a third turn should go straight to claude, not retry exhausted codex.
@@ -879,7 +1021,7 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
       if (server) await stopProcess(server);
       rmSync(root, { recursive: true, force: true });
     }
-  }, 15000);
+  }, 60_000);
 
 
   it("preserves Workstream context while switching providers away and back across an ACP restart", async () => {

@@ -4,7 +4,8 @@
  * NEIGHBORS: src/index-interactive.ts, src/db.ts, src/engine.ts
  */
 
-import type { BridgeDb } from "./db.js";
+import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb } from "./db.js";
+import { collaborationTaskExecution } from "./workstreamCollaboration.js";
 import type { TelegramUpdate } from "./types.js";
 import { buildTelegramCommands } from "./commands.js";
 import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
@@ -15,13 +16,13 @@ import { withPassiveSurroundingContext } from "./workspaceContext.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
 import { RUN_CONTINUATION_PREFIX, listRunContinuations } from "./runContinuation.js";
 
-export type CliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "custom-acp";
+export type CliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "opencode" | "custom-acp";
 export type InteractiveCommandRegistration = {
   commands: Array<{ command: string; description: string }>;
   scope?: { type: "all_group_chats" | "all_chat_administrators" } | { type: "chat" | "chat_administrators"; chat_id: number };
 };
 
-const VALID_CLI_KINDS: CliKind[] = ["codex", "claude", "antigravity", "grok", "cursor", "custom-acp"];
+const VALID_CLI_KINDS: CliKind[] = ["codex", "claude", "antigravity", "grok", "cursor", "opencode", "custom-acp"];
 const DEFAULT_CLI: CliKind = "codex";
 const DEFAULT_AUTHENTICATED_CLI_KINDS = new Set<CliKind>(["codex", "claude", "antigravity"]);
 
@@ -366,14 +367,28 @@ function interactiveRoute(
   const wake = ordinaryKey?.startsWith(RUN_CONTINUATION_PREFIX)
     ? listRunContinuations(db, identity.surfaceIdentity).find(item => item.id === ordinaryKey.slice(RUN_CONTINUATION_PREFIX.length))
     : undefined;
-  fallbackChain.resetToHead(chatKey);
-  fallbackChain.setActiveCli(chatKey, wake?.provider ?? getUserCliPreference(db, identity));
-  const provider = wake?.provider ?? fallbackChain.getActiveCli(chatKey) as CliKind;
+  const collaboration = ordinaryKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) ? collaborationTaskExecution(db, ordinaryKey) : undefined;
+  const independent = Boolean(ordinaryKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) ||
+    (wake && db.getActiveWorkstreamCollaborationForRun(wake.originRunId)));
+  if (!independent) {
+    fallbackChain.resetToHead(chatKey);
+    fallbackChain.setActiveCli(chatKey, wake?.provider ?? getUserCliPreference(db, identity));
+  }
+  const selected = collaboration?.resumeProvider ?? collaboration?.provider;
+  const preferred = getStoredCliPreference(db, identity);
+  const explicitOpenCode = (wake?.provider ?? selected ?? preferred) === "opencode";
+  if (explicitOpenCode && !fallbackChain.configuredChain().includes("opencode")) {
+    throw new Error("OpenCode provider not configured; reconnect or explicitly select another provider");
+  }
+  const provider = wake?.provider ?? (independent
+    ? (selected && engines[selected] && fallbackChain.configuredChain().includes(selected) ? selected
+      : fallbackChain.getChain().find(candidate => candidate === preferred) ?? fallbackChain.getChain().find(candidate => candidate !== "opencode") ?? fallbackChain.configuredChain()[0])
+    : fallbackChain.getActiveCli(chatKey)) as CliKind;
   const engine = engines[provider];
   if (!engine) throw new Error(`No engine configured for CLI ${provider}`);
   const deferCapacity = deps.deferCapacity === true;
   return { engine, routing: {
-    providers: fallbackChain.configuredChain().filter((candidate): candidate is CliKind => isValidCliKind(candidate) && !!engines[candidate]),
+    providers: fallbackChain.configuredChain().filter((candidate): candidate is CliKind => isValidCliKind(candidate) && !!engines[candidate] && (provider === "opencode" ? candidate === provider : candidate !== "opencode")),
     available: candidate => fallbackChain.getChain().includes(candidate),
     engineForProvider: candidate => {
       const target = engines[candidate];
@@ -382,6 +397,7 @@ function interactiveRoute(
     },
     deferCapacity, notify: deps.notify, fetchCodexCapacityResetAt: deps.fetchCodexCapacityResetAt,
     onFallback: async (reason, from, to) => {
+      if (independent) return;
       fallbackChain.setActiveCli(chatKey, to);
       if (reason !== "capacity" || !deferCapacity) {
         const notice = reason === "auth_required"

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for minimal Epic 11 scope.
+Historical Epic 11 decision. The former Companion/Worker capability scope is superseded by the [ordinary-Run architecture](../architecture/overview.md). This record is not authorization for a new generic tool or permission registry; use current provider-native discovery and existing authority owners.
 
 ## Context
 

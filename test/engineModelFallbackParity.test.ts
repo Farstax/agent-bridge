@@ -4,6 +4,8 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
+import { applyModelSelection } from "../src/bridge.js";
+import type { ProviderInvocationRequest } from "../src/providers/types.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import type { BridgeEvent } from "../src/events/types.js";
 
@@ -150,6 +152,40 @@ describe("same-provider model fallback uses the normal provider-attempt success 
       expect(events.some((event) => event.type === "run.completed")).toBe(false);
       expect(events.some((event) => event.type === "run.cancelled")).toBe(true);
       expect(onAfterExecute).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+});
+
+describe("OpenCode explicit model authority", () => {
+  it("uses each conversation's own model at the actual shared engine invocation boundary", async () => {
+    const db = openDb(":memory:");
+    const surfaceIdentity = "acp:outward";
+    const models = ["openrouter/example/model:free", "openrouter/example/paid-model", null];
+    const requests: ProviderInvocationRequest[] = [];
+    const engine = new BridgeEngine({
+      surfaceIdentity, kind: "opencode",
+      botConfig: { command: "opencode", modelPreference: [] },
+      allowedUserIds: new Set(["42"]), executionMode: "safe",
+      pollIntervalMs: 1000, workingDir: process.cwd(),
+    }, db, client(), { runProviderInvocation: vi.fn(async (_k, _i, _cwd, _o, request) => {
+      requests.push(request);
+      return { text: "answer", sessionId: "native-session", stopReason: "end_turn" };
+    }) } as any);
+    try {
+      for (let i = 0; i < 2; i++) applyModelSelection(db, "opencode", models[i], { surfaceIdentity, chatKey: "chat-" + i });
+      for (let i = 0; i < models.length; i++) {
+        const chatKey = "chat-" + i;
+        const lane = db.acquireLock(surfaceIdentity, chatKey);
+        if (!lane) throw new Error("lane unavailable");
+        try {
+          await engine.executeSurfaceNeutralTurn({
+            prompt: "task", sessionId: null, chatId: chatKey, chatKey, laneHandle: lane, runId: "run-" + i,
+            eventContext: { runId: "run-" + i, bot: "opencode", chatId: chatKey, chatKey } as any,
+            collect: () => undefined,
+          });
+        } finally { db.unlock(lane); }
+      }
+      expect(requests.map(request => request.model)).toEqual(models);
     } finally { db.close(); }
   });
 });

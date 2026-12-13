@@ -17,7 +17,7 @@ import { assertDatabaseForeignKeyIntegrity } from "../src/db/roleAssignmentsMigr
 import { applyRoleSchema, canonicalSchemaTablesForRole, type DatabaseRole } from "../src/db/schemaContract.js";
 import { isolateRecoveryCopyDatabase } from "../src/db/recoveryCopyIsolation.js";
 import { sha256File } from "../src/fileDigest.js";
-import { reconcileContainedLegacyCapacityClaims } from "../src/idleUpgradeAdmission.js";
+import { reconcileContainedLegacyCapacityClaims, reconcileContainedMixedCollaboration } from "../src/idleUpgradeAdmission.js";
 
 /** The active database roles. */
 const VALID_ROLES = new Set(["shared", "discord", "health", "interactive", "slack"]);
@@ -1267,6 +1267,7 @@ async function main(): Promise<void> {
           db.reconcileControlledRollout({
             reason: options.reason!,
           });
+          reconcileContainedMixedCollaboration(db, options.reason!);
         });
       } finally {
         db.close();

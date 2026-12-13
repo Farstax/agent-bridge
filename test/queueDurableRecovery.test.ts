@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { openDb, type BridgeDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
+import { RunContinuationRunner } from "../src/runContinuation.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 
 const SURFACE = "telegram:interactive";
@@ -83,8 +84,53 @@ describe("durable queue recovery", () => {
     });
     dbs.push(previous, current);
     expect(previous.acquireLock(SURFACE, CHAT_KEY)).not.toBeNull();
-    return { current, setNow: (value: number) => { now = value; } };
+    return { current, previous, setNow: (value: number) => { now = value; } };
   }
+
+  it("discovers cross-process arrivals on idle lanes independently of an active drain and joins them on shutdown", async () => {
+    vi.useFakeTimers();
+    const { current, previous } = openForeignLeasePair("queue-resident-discovery");
+    const engine = makeEngine(current);
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const handled: string[] = [];
+    engine.setQueuedMessageHandler(async queued => {
+      handled.push(queued.prompt);
+      if (queued.prompt === "first task") await held;
+      return "committed";
+    });
+    const options = {
+      shouldStop: () => false,
+      recoverPendingQueue: (chatKey: string) => engine.recoverPendingQueue(chatKey),
+    };
+    const runner = new RunContinuationRunner(current, SURFACE, async () => {}, 1_000, options);
+    try {
+      runner.start();
+      await vi.advanceTimersByTimeAsync(0);
+      previous.enqueueMsg(SURFACE, "200", { prompt: "first task", chatId: 200, chatType: "private", userId: 42 });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(handled).toEqual(["first task"]);
+
+      previous.enqueueMsg(SURFACE, "300", { prompt: "second task", chatId: 300, chatType: "private", userId: 42 });
+      previous.enqueueMsg("discord:interactive", "300", { prompt: "wrong surface", chatId: 300, chatType: "private", userId: 42 });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(handled).toEqual(["first task", "second task"]);
+      expect(current.pendingMsgCount(SURFACE, "300")).toBe(0);
+      expect(current.pendingMsgCount("discord:interactive", "300")).toBe(1);
+
+      let joined = false;
+      const joining = runner.stopAndWait().then(() => { joined = true; });
+      await Promise.resolve();
+      expect(joined).toBe(false);
+      release();
+      await joining;
+      expect(current.pendingMsgCount(SURFACE, "200")).toBe(0);
+      expect(handled).toEqual(["first task", "second task"]);
+    } finally {
+      release();
+      await runner.stopAndWait();
+    }
+  });
 
   it("recovers an ordinary queued message after an abandoned foreign lease expires without new ingress", async () => {
     vi.useFakeTimers();

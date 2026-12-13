@@ -26,6 +26,7 @@ export interface InteractiveCliAuthPaths {
   antigravity: string[];
   grok: string[];
   cursor: string[];
+  opencode: string;
 }
 
 export interface AvailableCliOptions {
@@ -84,6 +85,7 @@ export function resolveInteractiveCliAuthPaths(
     antigravity: resolveAgyAcpAuthPaths(homeDir, env),
     grok: resolveGrokAuthPaths(homeDir),
     cursor: resolveCursorAuthPaths(homeDir),
+    opencode: join(env.XDG_DATA_HOME?.trim() || join(homeDir, ".local", "share"), "opencode", "opencode.db"),
   };
 }
 
@@ -156,6 +158,13 @@ export function getAvailableCliKinds(options: AvailableCliOptions = {}): Set<Cli
     failedProviders,
     verifyApiKey: () => verifyApiKey("cursor"),
   })) available.add("cursor");
+
+  // Native account state is only an attempt prerequisite; the selected ACP
+  // model and native authentication remain authoritative.
+  if (hasRuntime("opencode") && !failedProviders.has("opencode")
+      && (isProviderApiKeyConfigured("opencode", env) ? verifyApiKey("opencode") : exists(paths.opencode))) {
+    available.add("opencode");
+  }
 
   try {
     if (hasRuntime("custom-acp")) available.add("custom-acp");

@@ -128,6 +128,7 @@ export function resetAbandonedRunDisposition(
 ): void {
   if (db.getRun(runId)?.status !== "running") return;
   cancelPendingRunContinuation(db, runId, reason);
+  db.cancelCollaborationQuestions("originRunId", runId);
   clearRunOutcomeForProviderRetry(db, runId);
 }
 

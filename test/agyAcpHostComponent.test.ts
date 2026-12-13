@@ -33,9 +33,9 @@ describe("Agy ACP managed host component", () => {
 
   describe("archive extraction (the snippet the installer actually runs)", () => {
     const installer = readFileSync(resolve(repoRoot, "scripts/install-agy-acp.sh"), "utf8");
-    const snippet = /python3 - "\$archive" "\$staging\/agy" <<'PY'\n([\s\S]*?)\nPY\n/.exec(installer)?.[1];
+    const snippet = /python3 - "\$archive" "\$staging\/\$provider" <<'PY'\n([\s\S]*?)\nPY\n/.exec(installer)?.[1];
 
-    function extract(members: string[]): { status: number | null; stderr: string; out: string } {
+    function extract(members: string[], binary = "agy"): { status: number | null; stderr: string; out: string } {
       const dir = mkdtempSync(resolve(tmpdir(), "agy-extract-"));
       try {
         const src = resolve(dir, "src");
@@ -47,7 +47,7 @@ describe("Agy ACP managed host component", () => {
         }
         const archive = resolve(dir, "a.tar.gz");
         execFileSync("tar", ["czf", archive, "-C", src, ...members]);
-        const out = resolve(dir, "agy");
+        const out = resolve(dir, binary);
         const result = spawnSync("python3", ["-", archive, out], { input: snippet, encoding: "utf8" });
         return { status: result.status, stderr: result.stderr, out: existsSync(out) ? readFileSync(out, "utf8") : "" };
       } finally {
@@ -62,6 +62,11 @@ describe("Agy ACP managed host component", () => {
     it("still accepts a single `agy` member", () => {
       expect(extract(["agy"])).toMatchObject({ status: 0, out: "binary:agy" });
     });
+    it("extracts only the single OpenCode executable", () => {
+      expect(extract(["opencode", "README"], "opencode")).toMatchObject({ status: 0, out: "binary:opencode" });
+      expect(extract(["agy"], "opencode").status).not.toBe(0);
+      expect(extract(["opencode", "bin/opencode"], "opencode").status).not.toBe(0);
+    });
     it("rejects an archive with no recognised executable", () => {
       expect(extract(["README"]).stderr).toContain("expected one official agy executable");
     });
@@ -73,13 +78,13 @@ describe("Agy ACP managed host component", () => {
   it("installs only the pinned official CLI binary without the legacy .par/harness", () => {
     const installer = readFileSync(resolve(repoRoot, "scripts/install-agy-acp.sh"), "utf8");
     expect(installer).toContain("dist/providers/acpRegistry.locked.json");
-    expect(installer).toContain('get("agy")');
+    expect(installer).toContain('get(sys.argv[3])');
     expect(installer).toContain('binary.get("sha256")');
     expect(installer).toContain("host_component_status=");
     expect(installer).toContain("binarySha256");
     expect(installer).toContain("archiveSha256");
     expect(installer).toContain("release-locked Agy CLI archive checksum mismatch");
-    expect(installer).toContain("expected one official agy executable");
+    expect(installer).toContain("expected one official {destination.name} executable");
     expect(installer).toContain("tarfile.open");
     expect(installer).not.toContain("localharness_external");
     expect(installer).not.toContain("agy_acp_server.par");
@@ -107,6 +112,7 @@ describe("Agy ACP managed host component", () => {
       expect(document.schema_version).toBe(1);
       expect(document.providers.agy).toEqual(getLockedAcpRegistryEntry("agy"));
       expect(document.providers.cursor).toEqual(getLockedAcpRegistryEntry("cursor"));
+      expect(document.providers.opencode).toEqual(getLockedAcpRegistryEntry("opencode"));
     } finally {
       rmSync(outputDir, { recursive: true, force: true });
     }

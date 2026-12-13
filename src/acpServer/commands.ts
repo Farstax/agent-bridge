@@ -341,10 +341,19 @@ export class AcpCommands {
     const view = () => {
       const result = handleCommand(provider, `/${name}`, { db, chatId: session.conversationId, config, surfaceIdentity: OUTWARD_ACP_SURFACE });
       if (!result || result.kind !== "keyboard_message") throw new Error(`/${name} returned no options`);
-      const options = keyboardOptions(result.reply_markup);
+      let options = keyboardOptions(result.reply_markup);
+      if (name === "models" && provider === "opencode" && process.env.OPENROUTER_API_KEY?.trim()) {
+        // The key authorizes OpenRouter, not another native account or an unspecified default.
+        // Preserve the opaque selection token and use the actual advertised ID for cost labels.
+        options = options.flatMap(option => {
+          const value = resolveAcpTelegramConfigCallback(option.token)?.value;
+          if (!value?.startsWith("openrouter/")) return [];
+          return [{ ...option, label: option.label + (value.endsWith(":free") ? " (Free)" : " (Check pricing)") }];
+        });
+      }
       const selected = options.find((option) => option.selected && !/^(?:use provider default|reset to default)$/i.test(option.label));
       const snapshot = getAcpSessionConfigOption(provider, name === "models" ? "model" : "thought_level");
-      const observed = typeof snapshot?.currentValue === "string" ? snapshot.currentValue.trim() : "";
+      const observed = provider !== "opencode" && typeof snapshot?.currentValue === "string" ? snapshot.currentValue.trim() : "";
       return {
         command: name, text: result.text, options,
         ...(selected?.label || observed ? { effectiveValue: selected?.label || observed } : {}),
@@ -357,13 +366,13 @@ export class AcpCommands {
       if (!view().options.some((option) => option.token === select)) {
         throw acp.RequestError.invalidParams({ field: "select" }, "option is no longer offered; list the command again");
       }
-      applySettingSelection(db, provider, name, select);
+      applySettingSelection(db, provider, name, select, session.conversationId);
       return view();
     });
   }
 }
 
-function applySettingSelection(db: BridgeDb, provider: RouteableBotKind, name: "models" | "effort", token: string): void {
+function applySettingSelection(db: BridgeDb, provider: RouteableBotKind, name: "models" | "effort", token: string, chatKey: string): void {
   const acpSelection = resolveAcpTelegramConfigCallback(token);
   if (acpSelection) {
     if (acpSelection.providerId !== provider || (!acpSelection.useProviderDefault && acpSelection.value === null)) {
@@ -371,7 +380,7 @@ function applySettingSelection(db: BridgeDb, provider: RouteableBotKind, name: "
     }
     const next = acpSelection.useProviderDefault ? null : acpSelection.value!;
     if (acpSelection.category === "thought_level") storeEffortPreference(db, provider, next);
-    else applyModelSelection(db, provider, next);
+    else applyModelSelection(db, provider, next, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey });
     return;
   }
   const [action, kind, ...rest] = token.split(":");
@@ -382,7 +391,7 @@ function applySettingSelection(db: BridgeDb, provider: RouteableBotKind, name: "
     return;
   }
   if (name === "models" && action === "model") {
-    applyModelSelection(db, provider, value);
+    applyModelSelection(db, provider, value, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey });
     return;
   }
   throw acp.RequestError.invalidParams({ field: "select" }, "option does not match the command");

@@ -62,6 +62,10 @@ Current runtime continuity does not read them into provider prompts, generate ne
 
 `SOUL.md` is runtime operating context and persona policy. It is not conversation history.
 
+## Durable project knowledge
+
+Conversation continuity and institutional knowledge are different. Native sessions and scoped retained turns help an agent recover earlier work; they do not establish the current product contract or grant authority. Keep reusable decisions and their rationale in the owning repository's requirements, architecture/ADRs, instructions, Skills or operating documentation. Keep task progress and exact candidate evidence in issues and pull requests. Workstream-specific durable context may orient a specialist but must not duplicate or override those owners. When starting fresh or switching providers, retrieve only the relevant current documents using existing repository tools. Promote validated lessons through reviewed changes to the owning document; do not automatically promote transcripts or assistant assertions, mirror private context into OSS, or introduce a separate memory service.
+
 ## Fresh Provider Handoff
 
 A fresh provider invocation receives one bounded handoff built from exact retained turns.

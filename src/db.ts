@@ -18,6 +18,16 @@ export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
 /** Durable correlation key prefix for ordinary continuation queue rows. */
 export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
+/** Collaboration operations have independent task authority, even in augment mode. */
+export const WORKSTREAM_COLLABORATION_PREFIX = "workstream-collaboration:v1:";
+export const MAX_QUEUE_DEPTH = 5;
+
+export function requiresIndependentQueueRun(key: string | null | undefined): boolean {
+  return key === BTW_PENDING_OCCURRENCE_KEY
+    || key?.startsWith(RUN_CONTINUATION_PREFIX) === true
+    || key?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) === true;
+}
+import { AUGMENT_FALLBACK_SETTING_PREFIX } from "./augmentFallback.js";
 import { RunRepository, type RunningRun } from "./repositories/runRepository.js";
 import { SessionRepository } from "./repositories/sessionRepository.js";
 import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
@@ -292,10 +302,15 @@ export class BridgeDb {
   // ── Session management ───────────────────────────────────────────────────
 
   getSession(identity: ConversationIdentity, bot: BotKind): string | null {
+    if (bot === "opencode") return null; // ACP-only; no legacy session column.
     return this.sessions.getSession(identity, bot);
   }
 
   setSession(identity: ConversationIdentity, bot: BotKind, sessionId: string | null): void {
+    if (bot === "opencode") {
+      if (sessionId !== null) throw new Error("OpenCode sessions require an ACP binding");
+      return;
+    }
     this.sessions.setSession(identity, bot, sessionId);
   }
 
@@ -305,9 +320,10 @@ export class BridgeDb {
       this.raw.exec(`UPDATE bridge_state
         SET ${bot}_session_id = NULL, ${bot}_session_created_at = NULL
         WHERE ${bot}_session_created_at IS NOT NULL
-          AND ${bot}_session_created_at < datetime('now', '-7 days')`);
+          AND ${bot}_session_created_at < datetime('now', '-7 days')
+          AND chat_id NOT GLOB 'workstream-task:*'`);
     }
-    this.raw.exec("DELETE FROM acp_session_bindings WHERE updated_at < datetime('now', '-7 days')");
+    this.raw.exec("DELETE FROM acp_session_bindings WHERE updated_at < datetime('now', '-7 days') AND conversation_id NOT GLOB 'workstream-task:*'");
   }
 
   getAcpSessionBinding(identity: ConversationIdentity, providerId: string): AcpSessionBinding | null {
@@ -399,6 +415,7 @@ export class BridgeDb {
       reason: "interrupted_owner", errorMessage: "Process interrupted by bridge restart",
       reconciledAt: now, processState: "absent", lockState: "absent",
     })) throw new ReconciliationLostRace();
+    this.cancelCollaborationQuestions("originRunId", run.run_id);
     this._auditRecovery("run", run.run_id, { status: "running", processState: "absent", containmentState: "proven" }, { status: "failed" });
   }
 
@@ -538,11 +555,19 @@ export class BridgeDb {
   }
 
   updateRunFailed(runId: string, error: string): boolean {
-    return this.runs.updateRunFailed(runId, error);
+    return this.runInTransaction(() => {
+      if (!this.runs.updateRunFailed(runId, error)) return false;
+      this.cancelCollaborationQuestions("originRunId", runId);
+      return true;
+    });
   }
 
   updateRunCancelled(runId: string, reason: string): boolean {
-    return this.runs.updateRunCancelled(runId, reason);
+    return this.runInTransaction(() => {
+      if (!this.runs.updateRunCancelled(runId, reason)) return false;
+      this.cancelCollaborationQuestions("originRunId", runId);
+      return true;
+    });
   }
 
   insertEvent(runId: string, seq: number, type: string, timestamp: string, payload: any): void {
@@ -697,6 +722,10 @@ export class BridgeDb {
     return this.eventReceipts.claimDispatch(id);
   }
 
+  cancelCollaborationQuestions(scope: "originRunId" | "taskId", id: string | number): void {
+    this.eventReceipts.cancelCollaborationQuestions(scope, id);
+  }
+
   finishEventReceipt(id: number, input: Parameters<EventReceiptRepository["finish"]>[1]): void {
     this.eventReceipts.finish(id, input);
   }
@@ -715,6 +744,46 @@ export class BridgeDb {
 
   getEventReceipt(id: number): EventReceipt | null {
     return this.eventReceipts.getById(id);
+  }
+
+  /** A collaboration key can never name a receipt owned by another ingress. */
+  getWorkstreamCollaborationReceipt(key: string): EventReceipt | null {
+    if (!key.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) return null;
+    const suffix = key.slice(WORKSTREAM_COLLABORATION_PREFIX.length);
+    const id = Number(suffix);
+    if (!Number.isSafeInteger(id) || id < 1 || String(id) !== suffix) return null;
+    const receipt = this.getEventReceipt(id);
+    return receipt?.source === "workstream-collaboration" ? receipt : null;
+  }
+
+  getActiveWorkstreamCollaborationForRun(runId: string): EventReceipt | null {
+    return this.eventReceipts.getActiveCollaborationForRun(runId);
+  }
+
+  /** Called in the existing successor admission transaction, not by an agent. */
+  advanceWorkstreamCollaborationRun(previousRunId: string, runId: string): void {
+    const receipt = this.getActiveWorkstreamCollaborationForRun(previousRunId);
+    if (!receipt) return;
+    const previous = this.getRun(previousRunId);
+    const successor = this.getRun(runId);
+    if (!this.raw.inTransaction || !previous || !successor || successor.status !== "running" ||
+        previous.surface_identity !== successor.surface_identity || previous.chat_id !== successor.chat_id ||
+        !this.eventReceipts.advanceCollaborationRun(receipt.id, previousRunId, runId)) {
+      throw new Error("collaboration successor authority lost");
+    }
+  }
+
+  /** Validate a helper's exact live Run and acquisition without renewing its lease. */
+  hasActiveRunFence(runId: string, provider: string, handle: ExecutionLaneHandle): boolean {
+    return Boolean(this.raw.prepare(`
+      SELECT 1 FROM execution_locks AS lock
+      JOIN bridge_runs AS run ON run.run_id = lock.admitted_run_id
+      WHERE lock.surface = ? AND lock.chat_key = ? AND lock.service_id = ?
+        AND lock.run_id = ? AND lock.acquisition_id = ? AND lock.lease_expires_at > ?
+        AND run.run_id = ? AND run.status = 'running' AND run.bot = ?
+        AND run.surface_identity = lock.surface AND run.chat_id = lock.chat_key
+    `).get(handle.surface, handle.chatKey, handle.serviceId, handle.runId, handle.acquisitionId,
+      new Date().toISOString(), runId, provider));
   }
 
   getEventReceiptByIdempotencyKey(idempotencyKey: string): EventReceipt | null {
@@ -792,6 +861,7 @@ export class BridgeDb {
         if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
           reason: options.reason, reconciledAt: now, processState: "absent", lockState: "absent",
         })) throw new ReconciliationLostRace();
+        this.cancelCollaborationQuestions("originRunId", run.run_id);
         reconciled.push(run.run_id);
         // Reconciliation executes while the all-role idle fence is held.
         // Continuation settings are intentionally write-fenced until a
@@ -888,16 +958,31 @@ export class BridgeDb {
   }
 
   /** Amend an accepted queued input under the exact live lane owner. */
-  prependQueuedMsg(handle: ExecutionLaneHandle, id: number, prompt: string, attachments: readonly string[]): boolean {
+  attachAugmentContext(handle: ExecutionLaneHandle, id: number, activePrompt: string, attachments: readonly string[]): boolean {
     assertExecutionScope(handle.surface, handle.chatKey);
     return this.runInTransaction(() => {
       if (!this.ownsLock(handle)) return false;
-      return this.raw.prepare(`
-        UPDATE pending_messages SET prompt = ?, attachments_json = ?
+      const row = this.raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE id = ?")
+        .get(id) as { key: string | null } | undefined;
+      if (!row || requiresIndependentQueueRun(row.key)) return false;
+      const update = this.raw.prepare(`
+        UPDATE pending_messages SET attachments_json = ?
         WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'queued'
           AND claim_run_id IS NULL AND claim_acquisition_id IS NULL
-      `).run(prompt, JSON.stringify(attachments), id, handle.surface, handle.chatKey).changes === 1;
+      `).run(JSON.stringify(attachments), id, handle.surface, handle.chatKey);
+      if (update.changes !== 1) return false;
+      this.setSetting(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`, JSON.stringify({ activePrompt }));
+      return true;
     });
+  }
+
+  getAugmentContext(id: number): { activePrompt: string } | null {
+    const value = this.getSetting(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
+    if (!value) return null;
+    try {
+      const parsed = JSON.parse(value) as { activePrompt?: unknown };
+      return typeof parsed.activePrompt === "string" ? { activePrompt: parsed.activePrompt } : null;
+    } catch { return null; }
   }
 
   markExecutionCapacityNotified(id: number): boolean {
@@ -930,6 +1015,8 @@ export class BridgeDb {
       const rows = (this.raw.prepare(`SELECT id, state, steered_run_id AS steeredRunId, attachments_json AS attachmentsJson, scheduled_occurrence_key AS scheduledOccurrenceKey
         FROM pending_messages WHERE surface = ? AND chat_key = ? ORDER BY id ASC`).all(surface, chatKey) as any[])
         .map(({ attachmentsJson, ...row }) => ({ ...row, attachments: JSON.parse(attachmentsJson || "[]") }));
+      const removeContext = this.raw.prepare("DELETE FROM settings WHERE key = ?");
+      for (const row of rows) removeContext.run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${row.id}`);
       this.raw.prepare(`DELETE FROM pending_messages WHERE surface = ? AND chat_key = ?`).run(surface, chatKey);
       return rows;
     });
@@ -954,10 +1041,32 @@ export class BridgeDb {
       UPDATE pending_messages SET admitted_run_id = ?
       WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed'
         AND claim_run_id = ? AND claim_acquisition_id = ? AND admitted_run_id IS NULL
+      RETURNING scheduled_occurrence_key AS correlationKey, prompt
     `);
     for (const id of new Set(ids)) {
-      if (link.run(runId, id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId).changes !== 1) {
-        throw new Error("pending admission receipt authority lost");
+      const row = link.get(runId, id, handle.surface, handle.chatKey, handle.runId, handle.acquisitionId) as
+        { correlationKey: string | null; prompt: string } | undefined;
+      if (!row) throw new Error("pending admission receipt authority lost");
+      if (!row.correlationKey?.startsWith(WORKSTREAM_COLLABORATION_PREFIX)) continue;
+      const receipt = this.getWorkstreamCollaborationReceipt(row.correlationKey);
+      if (!receipt || !["dispatching", "run_created"].includes(receipt.status)) {
+        throw new Error("collaboration receipt authority lost");
+      }
+      const payload = JSON.parse(receipt.payload_json);
+      if (payload.version !== 1 || payload.destination?.surfaceIdentity !== handle.surface ||
+          payload.destination?.chatKey !== handle.chatKey || payload.prompt !== row.prompt) {
+        throw new Error("collaboration destination authority lost");
+      }
+      if (!receipt.run_id) {
+        this.linkEventReceiptRun(receipt.id, runId);
+        if (this.getEventReceipt(receipt.id)?.run_id !== runId) throw new Error("collaboration Run correlation lost");
+      } else {
+        // Only the existing capacity transfer can release an admitted row
+        // for a new Run. Carry the logical receipt with that row.
+        const original = this.getRun(receipt.run_id);
+        if (!original || original.status !== "failed" || original.surface_identity !== handle.surface ||
+            original.chat_id !== handle.chatKey) throw new Error("collaboration receipt already admitted");
+        this.advanceWorkstreamCollaborationRun(receipt.run_id, runId);
       }
     }
   }
@@ -976,9 +1085,11 @@ export class BridgeDb {
   markPendingSteered(handle: ExecutionLaneHandle, ids: readonly number[]): boolean {
     if (!this.raw.inTransaction || !this.ownsLock(handle)) return false;
     const runs = this.runs.listRunningRuns(handle.surface).filter((run) => run.chat_id === handle.chatKey);
+    const readKey = this.raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE id = ?");
     if (runs.length !== 1 || ids.some((id) => {
       const admission = this.getPendingAdmission(handle, id);
-      return !admission || admission.admittedRunId || admission.steeredRunId;
+      const row = readKey.get(id) as { key: string | null } | undefined;
+      return !admission || admission.admittedRunId || admission.steeredRunId || !row || requiresIndependentQueueRun(row.key);
     })) return false;
     const mark = this.raw.prepare("UPDATE pending_messages SET steered_run_id = ? WHERE id = ?");
     for (const id of ids) mark.run(runs[0].run_id, id);
@@ -999,7 +1110,13 @@ export class BridgeDb {
   retireSteeredMsgs(handle: ExecutionLaneHandle, ids: readonly number[]): void {
     const remove = this.raw.prepare(`DELETE FROM pending_messages
       WHERE id = ? AND surface = ? AND chat_key = ? AND steered_run_id IS NOT NULL AND claim_acquisition_id = ?`);
-    for (const id of ids) remove.run(id, handle.surface, handle.chatKey, handle.acquisitionId);
+    this.runInTransaction(() => {
+      for (const id of ids) {
+        if (remove.run(id, handle.surface, handle.chatKey, handle.acquisitionId).changes === 1) {
+          this.raw.prepare("DELETE FROM settings WHERE key = ?").run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
+        }
+      }
+    });
   }
 
   /** The lane's current owner settles a Run whose previous owner never did. */
@@ -1034,7 +1151,11 @@ export class BridgeDb {
   }
 
   deletePendingMsg(id: number): void {
-    this.raw.prepare(`DELETE FROM pending_messages WHERE id = ?`).run(id);
+    this.runInTransaction(() => {
+      if (this.raw.prepare(`DELETE FROM pending_messages WHERE id = ?`).run(id).changes === 1) {
+        this.raw.prepare("DELETE FROM settings WHERE key = ?").run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
+      }
+    });
   }
 
   hasAnyPendingMessageId(surface: string, chatKey: string, ids: number[]): boolean {
@@ -1084,6 +1205,7 @@ export class BridgeDb {
             } catch {}
           }
           if (deleteStmt.run(id, surface, chatKey).changes !== 1) throw mismatch;
+          this.raw.prepare("DELETE FROM settings WHERE key = ?").run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
         }
         deleteQueuedAttachments(allAttachments);
         return true;
@@ -1157,11 +1279,12 @@ export class BridgeDb {
         }
         if (rows.length !== wanted.size) return [];
       }
-      // Side questions and ordinary wakes carry their own authority and
-      // cannot be merged into an unrelated augmented objective.
-      const boundary = rows.findIndex((row) => row.scheduledOccurrenceKey === BTW_PENDING_OCCURRENCE_KEY ||
-        row.scheduledOccurrenceKey?.startsWith(RUN_CONTINUATION_PREFIX));
+      // Independent operations carry their own authority and cannot be merged.
+      const boundary = rows.findIndex((row) => requiresIndependentQueueRun(row.scheduledOccurrenceKey));
       if (boundary >= 0) rows.splice(boundary === 0 ? 1 : boundary);
+      // Coalescing must never assign another actor's input to this Run.
+      const actorBoundary = rows.findIndex(row => row.userId !== rows[0]?.userId);
+      if (actorBoundary > 0) rows.splice(actorBoundary);
       if (rows.length === 0) return [];
       const claimedAt = new Date().toISOString();
       const claim = this.raw.prepare(`
@@ -1180,29 +1303,21 @@ export class BridgeDb {
 
   /** Claim the leading queued text of a busy lane for its running turn. Files,
    * wakes and side questions need their own Run, and nothing overtakes them. */
-  claimSteerableMsgs(handle: ExecutionLaneHandle): ReturnType<BridgeDb["claimPendingMsgs"]> {
+  claimSteerableMsgs(handle: ExecutionLaneHandle, actorId?: string): ReturnType<BridgeDb["claimPendingMsgs"]> {
     return this.runInTransaction(() => {
       const queued = this.raw.prepare(`
-        SELECT id, scheduled_occurrence_key AS key, attachments_json AS attachments, admitted_run_id AS admitted, steered_run_id AS steered
+        SELECT id, user_id AS userId, scheduled_occurrence_key AS key, attachments_json AS attachments, admitted_run_id AS admitted, steered_run_id AS steered
         FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' ORDER BY id ASC
-      `).all(handle.surface, handle.chatKey) as Array<{ id: number; key: string | null; attachments: string | null; admitted: string | null; steered: string | null }>;
+      `).all(handle.surface, handle.chatKey) as Array<{ id: number; userId: string | null; key: string | null; attachments: string | null; admitted: string | null; steered: string | null }>;
       const boundary = queued.findIndex((row) => row.admitted || row.steered || JSON.parse(row.attachments || "[]").length > 0
-        || row.key === BTW_PENDING_OCCURRENCE_KEY || row.key?.startsWith(RUN_CONTINUATION_PREFIX));
+        || requiresIndependentQueueRun(row.key) || (actorId !== undefined && String(row.userId) !== actorId));
       const ids = (boundary < 0 ? queued : queued.slice(0, boundary)).map((row) => row.id);
       return ids.length ? this.claimPendingMsgs(handle, ids) : [];
     });
   }
 
   completePendingMsg(handle: ExecutionLaneHandle, id: number): boolean {
-    const { surface, chatKey } = handle;
-    assertExecutionScope(surface, chatKey);
-    return this.runInTransaction(() => {
-      if (!this.locks.owns(handle)) return false;
-      return this.raw.prepare(`
-        DELETE FROM pending_messages
-        WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'claimed' AND claim_run_id = ? AND claim_acquisition_id = ?
-      `).run(id, surface, chatKey, handle.runId, handle.acquisitionId).changes === 1;
-    });
+    return this.completePendingMsgs(handle, [id]);
   }
 
   /** A confirmed injection is part of the conversation from its accepted time,
@@ -1241,7 +1356,9 @@ export class BridgeDb {
         `).get(id, surface, chatKey, handle.runId, handle.acquisitionId);
         if (!owned) return false;
       }
+      const removeContext = this.raw.prepare("DELETE FROM settings WHERE key = ?");
       for (const id of ids) {
+        removeContext.run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`);
         statement.run(id, surface, chatKey, handle.runId, handle.acquisitionId);
       }
       return true;

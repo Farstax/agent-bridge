@@ -2,7 +2,7 @@
 
 ## Status
 
-Canonical architecture documentation.
+Supporting historical description of shared-runtime seams. The [ordinary-Run architecture](overview.md) owns the current execution contract, and [memory and handoff](memory-and-handoff.md) owns current continuity.
 
 ## Purpose
 
@@ -57,9 +57,9 @@ Shared Runtime must not own:
 - GitHub PR state machines
 - merge approval state machines
 
-## Epic 11 Scope
+## Historical Epic 11 Scope
 
-Epic 11 should introduce only small shared seams:
+Completed Epic 11 introduced small shared seams; the following is historical scope, not a new implementation mandate:
 
 - minimal capability registry
 - shared provider/fallback abstractions
@@ -70,17 +70,7 @@ It should not perform a broad directory move or service rename.
 
 ## Memory and Handoff Seams
 
-Recorded for issue #69 without changing the boundary rules above.
-
-Shared Runtime may provide neutral services for:
-
-- loading conversation turns and compact summaries;
-- chunking and reducing un-compacted conversation turns;
-- validating/storing persistent memory candidates;
-- building provider-agnostic handoff context;
-- tracking one-time handoff state.
-
-The Companion Runtime and event Run paths decide when those services are invoked and which compact profile to use.
+The generated-summary and memory-promotion design recorded in issue #69 is superseded. Current continuity uses native sessions, bounded exact-turn handoff, scoped retrieval and existing one-time handoff state. Durable project knowledge belongs in the owning repository and Workstream context, not a generated continuity sidecar.
 
 Shared Runtime must not own surface-specific chat behavior or engineering workflow lifecycles. Provider agents and Skills own that work.
 

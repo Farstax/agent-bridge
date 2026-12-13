@@ -16,7 +16,7 @@ describe("loadBotsConfig", () => {
 
   it("builds all supported bot configs with defaults from an empty env", () => {
     const bots = loadBotsConfig({});
-    expect(Object.keys(bots).sort()).toEqual(["antigravity", "claude", "codex", "cursor", "grok"]);
+    expect(Object.keys(bots).sort()).toEqual(["antigravity", "claude", "codex", "cursor", "grok", "opencode"]);
     expect(bots.codex.command).toContain("node_modules/.bin/codex-acp");
     expect(bots.claude.command).toContain("node_modules/.bin/claude-agent-acp");
     expect(bots.codex.modelPreference).toEqual([]);
@@ -26,6 +26,8 @@ describe("loadBotsConfig", () => {
     expect(bots.grok.command).toContain("node_modules/.bin/grok");
     expect(bots.cursor.command).toBe("cursor-agent");
     expect(bots.cursor.modelPreference).toEqual([]);
+    expect(bots.opencode.command).toBe("/usr/local/bin/opencode");
+    expect(bots.opencode.modelPreference).toEqual([]);
   });
 
   it("keeps ACP preference env out of the legacy static model catalogue", () => {

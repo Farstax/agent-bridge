@@ -85,8 +85,12 @@ HELPERS: tuple[tuple[str, Path, str], ...] = (
     ("scripts/rollout-acceptance.py", Path("/usr/local/libexec/agent-bridge-rollout-acceptance.py"), "acceptance"),
 )
 
-SHARED_KEYS = (
+NATIVE_ACTOR_KEYS = (
     "TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_USER_ID",
+    "DISCORD_ALLOWED_USER_IDS", "SLACK_ALLOWED_USER_IDS",
+)
+
+SHARED_KEYS = (
     "BRIDGE_EXECUTION_MODE", "BRIDGE_BUSY_MESSAGE_MODE", "BRIDGE_ASYNC_ENABLED",
     "POLL_INTERVAL_MS", "FETCH_TIMEOUT_MS", "AGENT_BRIDGE_INSTALLATION_ID",
     "AGENT_BRIDGE_SOUL_PATH", "AGENT_BRIDGE_SOUL_MODE",
@@ -99,14 +103,14 @@ SHARED_KEYS = (
     "CODEX_ACP_COMMAND", "CODEX_ACP_ARGS", "CLAUDE_ACP_COMMAND", "CLAUDE_ACP_ARGS",
     "GROK_ACP_COMMAND", "GROK_ACP_ARGS",
     "AGY_ACP_COMMAND", "AGY_ACP_ARGS",
-    "CURSOR_ACP_COMMAND", "CURSOR_ACP_ARGS",
+    "CURSOR_ACP_COMMAND", "CURSOR_ACP_ARGS", "OPENCODE_ACP_COMMAND",
 )
 
 SERVICE_KEYS = (
     "TELEGRAM_BOT_TOKEN_INTERACTIVE",
     "DISCORD_BOT_TOKEN", "DISCORD_APPLICATION_ID",
-    "DISCORD_GUILD_ID", "DISCORD_ALLOWED_USER_IDS",
-    "SLACK_BOT_TOKEN_FILE", "SLACK_APP_TOKEN_FILE", "SLACK_ALLOWED_USER_IDS", "SLACK_STATUS_FILE",
+    "DISCORD_GUILD_ID",
+    "SLACK_BOT_TOKEN_FILE", "SLACK_APP_TOKEN_FILE", "SLACK_STATUS_FILE",
     "GITHUB_USERNAME",
     "GITHUB_TOKEN_FILE",
     "INTERACTIVE_DEFAULT_CLI", "INTERACTIVE_CLI_CHAIN", "BRIDGE_COMPACTION_CHAIN",
@@ -632,8 +636,15 @@ def configure_host(
         # never creates an extra coordinator database.
         coordinator_service = next((service for service in selected if service[3] == "interactive"), selected[0])
         shared["AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH"] = str(database_path(state_root, coordinator_service))
-    if not (shared.get("TELEGRAM_ALLOWED_USER_IDS") or shared.get("TELEGRAM_ALLOWED_USER_ID") or env.get("DISCORD_ALLOWED_USER_IDS") or env.get("SLACK_ALLOWED_USER_IDS")):
+    # Split only native actor IDs from private runtime configuration. This is
+    # the actual adapter allowlist, not a copy of credentials or Run grants.
+    selected_adapters = {service[3].replace("-interactive", "") if service[3] != "interactive" else "telegram" for service in selected}
+    actors = {key: env[key] for key in NATIVE_ACTOR_KEYS
+              if key.split("_", 1)[0].lower() in selected_adapters and env.get(key, "") != ""}
+    if not actors:
         fail("an allowed Telegram, Discord or Slack user ID must be configured")
+    actors_path = DEFAULTS_DIR / "agent-bridge-native-actors"
+    safe_write(actors_path, render_env(actors), 0o644)
     safe_write(DEFAULTS_DIR / "agent-bridge-shared", render_env(shared), 0o600)
     safe_write(DEFAULTS_DIR / "agent-bridge-release", render_env({"BRIDGE_CURRENT_RELEASE_DIR": str(current)}), 0o600)
 
@@ -648,6 +659,8 @@ def configure_host(
         os.chmod(db_path.parent, 0o750)
         defaults_path = DEFAULTS_DIR / defaults_name
         settings = service_values(env, defaults_path, db_path, token_keys)
+        adapter = "TELEGRAM" if db_name == "interactive" else db_name.removesuffix("-interactive").upper()
+        settings[f"BRIDGE_{adapter}_ACTOR_FILES"] = str(actors_path)
         if db_name == "slack-interactive":
             settings["SLACK_STATUS_FILE"] = str(db_path.parent / "slack-status.json")
         safe_write(defaults_path, render_env(settings), 0o600)
@@ -663,13 +676,13 @@ def configure_host(
             # need no Telegram/Discord/Slack secrets or new database/runtime.
             capacity_defaults = {
                 key: value for key, value in settings.items()
-                if key == "DB_PATH" or key in (
-                    "INTERACTIVE_CLI_CHAIN",
-                    "CODEX_ACP_COMMAND", "CODEX_ACP_ARGS",
-                    "CLAUDE_ACP_COMMAND", "CLAUDE_ACP_ARGS",
-                    "GROK_ACP_COMMAND", "GROK_ACP_ARGS",
-                    "AGY_ACP_COMMAND", "AGY_ACP_ARGS",
-                    "CURSOR_ACP_COMMAND", "CURSOR_ACP_ARGS",
+                if (
+                    key in ("DB_PATH", "INTERACTIVE_DEFAULT_CLI", "INTERACTIVE_CLI_CHAIN")
+                    or re.fullmatch(
+                        r"(?:CODEX|CLAUDE|GROK|ANTIGRAVITY|AGY|CURSOR)_"
+                        r"(?:COMMAND|ARGS|ACP_COMMAND|ACP_ARGS|MODEL_PREFERENCE|EFFORT|PROJECT_DIR|EXECUTION_MODE)",
+                        key,
+                    )
                 )
             }
             safe_write(DEFAULTS_DIR / "agent-bridge-outward-capacity", render_env(capacity_defaults), 0o600)

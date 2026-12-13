@@ -18,7 +18,7 @@ import { applyOutwardAcpSessionsMigration } from "./outwardAcpSessionsMigration.
 import { applyConversationIdentityMigration } from "./conversationIdentityMigration.js";
 import { applyLegacySettingsSurfaceMigration } from "./legacySettingsSurfaceMigration.js";
 import { applySlackReceiptsMigration } from "./slackReceiptsMigration.js";
-import { applyTelegramReceiptsMigration } from "./telegramReceiptsMigration.js";
+import { applyTelegramReceiptsMigration, applyWorkstreamCollaborationReceiptsMigration } from "./telegramReceiptsMigration.js";
 import { applyPendingMessageRunCorrelationMigration } from "./pendingMessageRunCorrelationMigration.js";
 import { applyOutwardWorkstreamsMigration } from "./outwardWorkstreamsMigration.js";
 import { applyExecutionCapacityMigration } from "./executionCapacityMigration.js";
@@ -28,7 +28,7 @@ import { applyRecoveryCopyIsolationMigration } from "./recoveryCopyIsolationMigr
 import { applyConversationDirectoriesMigration } from "./conversationDirectoriesMigration.js";
 
 /** The schema version reached after the complete registered migration plan. */
-export const CURRENT_SCHEMA_VERSION = 28;
+export const CURRENT_SCHEMA_VERSION = 29;
 
 export interface Migration {
   version: number;
@@ -47,7 +47,7 @@ const MIGRATION_GROWTH: Readonly<Record<number, "none" | "copy">> = {
   1: "copy", 2: "copy", 3: "copy", 4: "copy", 5: "copy", 6: "none",
   7: "copy", 8: "copy", 9: "copy", 10: "copy", 11: "copy", 12: "copy",
   13: "copy", 14: "copy", 15: "copy", 16: "copy", 17: "copy", 18: "copy",
-  19: "none", 20: "copy", 21: "none", 22: "none", 23: "none", 24: "none", 25: "none", 26: "none", 27: "copy", 28: "none",
+  19: "none", 20: "copy", 21: "none", 22: "none", 23: "none", 24: "none", 25: "none", 26: "none", 27: "copy", 28: "none", 29: "copy",
 };
 
 export function migrationGrowthClass(currentVersion: number): "none" | "copy" {
@@ -217,6 +217,7 @@ export function schemaTablesForRole(databaseRole = "shared"): readonly string[] 
  * Version 26 separates outward ACP workspace scope and per-conversation execution cwd (#1179).
  * Version 27 extends the existing event receipt source constraint to Telegram polling (#1221).
  * Version 28 correlates accepted queue rows and the existing lane acquisition to admitted Runs (#1169).
+ * Version 29 permits collaboration operations in the existing event_receipts table (#1350).
  * Each step is transactional and user_version remains authoritative.
  */
 const DEFAULT_MIGRATIONS: readonly Migration[] = [
@@ -248,4 +249,5 @@ const DEFAULT_MIGRATIONS: readonly Migration[] = [
   { version: 26, name: "add-conversation-execution-directories", up: applyConversationDirectoriesMigration },
   { version: 27, name: "add-telegram-poll-receipts", up: applyTelegramReceiptsMigration },
   { version: 28, name: "correlate-pending-messages-to-runs", up: applyPendingMessageRunCorrelationMigration },
+  { version: 29, name: "add-workstream-collaboration-receipts", up: applyWorkstreamCollaborationReceiptsMigration },
 ];

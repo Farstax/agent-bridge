@@ -1,4 +1,4 @@
-export const PROVIDER_IDS = ["codex", "claude", "agy", "grok", "cursor"] as const;
+export const PROVIDER_IDS = ["codex", "claude", "agy", "grok", "cursor", "opencode"] as const;
 export type ManagedProviderId = (typeof PROVIDER_IDS)[number];
 export const ROUTEABLE_PROVIDER_IDS = [...PROVIDER_IDS, "custom-acp"] as const;
 export type ProviderId = (typeof ROUTEABLE_PROVIDER_IDS)[number];
@@ -37,7 +37,7 @@ export interface ProviderAdapter {
 }
 
 /** CLI kind vocabulary used in fallback-chain env vars; "antigravity" maps to provider id "agy". */
-export type ChainCliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "custom-acp";
+export type ChainCliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "opencode" | "custom-acp";
 
 // Issue #135 Phase 3B — provider runtime invocation/parsing boundary.
 // Shared request/result shapes for provider runtime modules. Deliberately narrower than
@@ -54,6 +54,10 @@ export interface ProviderInvocationRequest {
    * interactive user override.
    */
   modelRequired?: boolean;
+  /** Explicit caller reasoning selection must be negotiated or rejected. */
+  effortRequired?: boolean;
+  /** Task-scoped sessions must not publish ordinary interactive config state. */
+  taskScoped?: boolean;
   /** Outward Desk ACP uses the provider-native default absent an explicit user choice. */
   preferProviderDefaults?: boolean;
   executionMode: "safe" | "trusted";

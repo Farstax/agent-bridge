@@ -1,5 +1,6 @@
 import type { ProviderId } from "./types.js";
 import { CURSOR_ACP_VERSION } from "./cursorAcpConfig.js";
+import { OPENCODE_ACP_VERSION } from "./opencodeAcpConfig.js";
 
 /**
  * ACP Registry v1 entry shape used as the upstream distribution contract.
@@ -110,6 +111,30 @@ const RELEASE_LOCKED_ACP_REGISTRY_ENTRIES: Readonly<Partial<Record<ProviderId, A
           // Qualification-time pin from the exact versioned vendor URL; Google did not publish this digest.
           sha256: "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210",
           cmd: "./agy",
+          args: ["acp"],
+        },
+      },
+    },
+  },
+  opencode: {
+    id: "opencode-v2",
+    name: "OpenCode V2",
+    version: OPENCODE_ACP_VERSION,
+    repository: "https://github.com/anomalyco/opencode",
+    website: "https://opencode.ai",
+    license: "MIT",
+    distribution: {
+      binary: {
+        "linux-x86_64": {
+          archive: "https://opencode.ai/files/bin/2.3.2/opencode-linux-x64.tar.gz",
+          sha256: "563b5d663637226b6e3bb4bb6803281bc39b0d2cd88db06d674b6420aab009b0",
+          cmd: "./opencode",
+          args: ["acp"],
+        },
+        "linux-aarch64": {
+          archive: "https://opencode.ai/files/bin/2.3.2/opencode-linux-arm64.tar.gz",
+          sha256: "9d10185acdb72336e086e699ca363a6065f410fd3c1caed0dc8046e95ac06ccb",
+          cmd: "./opencode",
           args: ["acp"],
         },
       },

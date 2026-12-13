@@ -2,7 +2,7 @@ import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { rmSync } from "node:fs";
+import { rmSync, mkdtempSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
@@ -1958,6 +1958,141 @@ describe("BridgeEngine", () => {
       }
       expect(capturedPrompts[0]).not.toContain("[Agent Bridge context]");
       expect(capturedPrompts[1]).not.toContain("[Agent Bridge context]");
+    });
+
+    it.each([[false, false, false, false], [true, false, false, false], [false, true, false, false], [false, false, true, false], [false, false, false, true]])("binds genuine topic messages and their ordinary wake to current native authority (queued=%s revoked=%s queuedWake=%s workspaceChanged=%s)", async (queued, revoked, queuedWake, workspaceChanged) => {
+      const { buildTelegramRunContinuationTurn, claimDueRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
+      const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+      const surfaceIdentity = "telegram:interactive", chatKey = "-100:17";
+      const advertised: boolean[] = [];
+      const accepted: boolean[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const runCli = vi.fn().mockImplementation(async (_cmd: string, _args: string[], _cwd: string, options: any) => {
+        const index = advertised.length;
+        const env = options.contextEnv;
+        advertised.push(Boolean(env?.AGENT_BRIDGE_WORKSTREAM_COMMAND));
+        if (index === 2 && (revoked || workspaceChanged)) {
+          expect(() => requestWorkstreamCollaboration(["list"], env)).toThrow();
+          accepted.push(false);
+        } else {
+          requestWorkstreamCollaboration(["list"], env);
+          accepted.push(true);
+        }
+        if (index === 0 && queued) await gate;
+        if (index === 1) {
+          requestAgentBridgeOutcome(["continue", "--after-seconds", "5", "--reason", "finish pending work"], env);
+        } else {
+          requestAgentBridgeOutcome(["complete", "--evidence", "turn complete"], env);
+        }
+        return cursorResult("done", "native-topic-session");
+      });
+      const createEngine = (workingDir = process.cwd()) => new BridgeEngine({
+        surfaceIdentity, kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["42", "43"]), busyMessageMode: "queue",
+        executionMode: "safe", pollIntervalMs: 1000, workingDir,
+        fullConfig: makeFullConfig(dbPath),
+      }, db, makeMockClient(), acpEngineExec(runCli));
+      const engine = createEngine();
+      const turn = { surfaceIdentity, chatKey, actorId: "42", messageId: "native-1", text: "first",
+        delivery: { chatId: -100, chatType: "supergroup" }, threadId: "17", attachments: [] };
+      const actorDir = mkdtempSync(join(tmpdir(), "native-actors-"));
+      const actorFile = join(actorDir, "actors.env");
+      writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43,42\n");
+      vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", actorFile);
+      vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", process.cwd());
+      vi.stubEnv("AGENT_BRIDGE_INSTALLATION_ID", undefined);
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "43,42");
+      try {
+        const first = engine.handleInteractiveTurn(turn);
+        await vi.waitFor(() => expect(advertised).toHaveLength(1));
+        if (queued) {
+          await expect(engine.handleInteractiveTurn({ ...turn, messageId: "native-2", text: "second" })).resolves.toBe("queued");
+          release();
+          await first;
+          await engine.recoverPendingQueues();
+        } else {
+          await first;
+          await engine.handleInteractiveTurn({ ...turn, messageId: "native-2", text: "second" });
+        }
+        expect(advertised).toEqual([true, true]);
+        const wake = listRunContinuations(db, surfaceIdentity).find(w => w.state === "pending")!;
+        expect(wake.nativeActor).toEqual({ actorId: "42", workspace: process.cwd() });
+        expect(wake.delivery).toMatchObject({ chatId: "-100", chatType: "supergroup", threadId: "17" });
+        const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)!;
+        expect(claim).toBeTruthy();
+        const successor = buildTelegramRunContinuationTurn(claim, "43");
+        expect(successor.actorId).toBe("42");
+        if (revoked) writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43\n");
+        const successorEngine = workspaceChanged ? createEngine(actorDir) : engine;
+        if (queuedWake) {
+          const lock = db.acquireLock(surfaceIdentity, chatKey)!;
+          expect(await engine.handleInteractiveTurn(successor)).toBe("queued");
+          db.unlock(lock);
+        } else {
+          await successorEngine.handleInteractiveTurn(successor);
+        }
+        await engine.recoverPendingQueues();
+        expect(advertised).toEqual([true, true, !revoked && !workspaceChanged]);
+        expect(accepted).toEqual([true, true, !revoked && !workspaceChanged]);
+      } finally {
+        release();
+        vi.unstubAllEnvs();
+        rmSync(actorDir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([[false, false], [true, false], [false, true]])("preserves admitted native actor across provider capacity recovery (revoked=%s workspaceChanged=%s)", async (revoked, workspaceChanged) => {
+      const { claimDueRunContinuation, listRunContinuations } = await import("../src/runContinuation.js");
+      const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+      const surfaceIdentity = "telegram:interactive", chatKey = "-100:17";
+      const actorDir = mkdtempSync(join(tmpdir(), "capacity-actors-"));
+      const actorFile = join(actorDir, "actors.env");
+      writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43,42\n");
+      vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", actorFile);
+      vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", process.cwd());
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "43,42");
+      const advertised: boolean[] = [];
+      const runCli = vi.fn().mockImplementation(async (_cmd: string, _args: string[], _cwd: string, options: any) => {
+        const env = options.contextEnv;
+        advertised.push(Boolean(env?.AGENT_BRIDGE_WORKSTREAM_COMMAND));
+        if (advertised.length === 1) {
+          requestWorkstreamCollaboration(["list"], env);
+          throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+        }
+        if (revoked || workspaceChanged) expect(() => requestWorkstreamCollaboration(["list"], env)).toThrow();
+        else requestWorkstreamCollaboration(["list"], env);
+        requestAgentBridgeOutcome(["complete", "--evidence", "turn complete"], env);
+        return cursorResult("done", "capacity-native-session");
+      });
+      const createEngine = (workingDir = process.cwd()) => new BridgeEngine({
+        surfaceIdentity, kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["43", "42"]), busyMessageMode: "queue",
+        executionMode: "safe", pollIntervalMs: 1000, workingDir,
+        fullConfig: makeFullConfig(dbPath),
+      }, db, makeMockClient(), acpEngineExec(runCli));
+      const engine = createEngine();
+      try {
+        const result = await engine.handleInteractiveTurn({
+          surfaceIdentity, chatKey, actorId: "42", messageId: "capacity-native-1", text: "work",
+          delivery: { chatId: -100, chatType: "supergroup" }, threadId: "17", attachments: [],
+        }, {
+          providers: ["grok"], available: () => true, engineForProvider: () => engine,
+          deferCapacity: true, notify: () => {}, onFallback: () => {},
+        });
+        expect(result).toBe("queued");
+        const wake = listRunContinuations(db, surfaceIdentity).find(w => w.capacityWait && w.state === "pending")!;
+        expect(wake.nativeActor).toEqual({ actorId: "42", workspace: process.cwd() });
+        expect(wake.delivery).toMatchObject({ chatId: "-100", chatType: "supergroup", threadId: "17" });
+        const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)!;
+        expect(claim.claimToken).toBeTruthy();
+        if (revoked) writeFileSync(actorFile, "TELEGRAM_ALLOWED_USER_IDS=43\n");
+        await (workspaceChanged ? createEngine(actorDir) : engine).recoverPendingQueue(chatKey, claim.id, claim.claimToken);
+        expect(advertised).toEqual([true, !revoked && !workspaceChanged]);
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(actorDir, { recursive: true, force: true });
+      }
     });
 
     it("does not offer ordinary continuation to outward ACP without an unattended owner", async () => {

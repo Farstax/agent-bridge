@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { defaultSoulPath } from "../src/soul.js";
 
 describe("outward ACP worker host component (#1181)", () => {
   const installer = "scripts/install-outward-capacity.sh";
@@ -43,8 +44,8 @@ describe("outward ACP worker host component (#1181)", () => {
       const interactive = join(root, "interactive.env");
       const bot = join(root, "bot.env");
       writeFileSync(shared, "BRIDGE_EXECUTION_MODE=safe\nGROK_EXECUTION_MODE=trusted\nTELEGRAM_BOT_TOKEN=do-not-copy\n");
-      writeFileSync(interactive, "BRIDGE_EXECUTION_MODE=trusted\nCODEX_EXECUTION_MODE=trusted\nCLAUDE_EXECUTION_MODE=safe\nINTERACTIVE_DEFAULT_CLI=claude\n");
-      writeFileSync(bot, "CODEX_EXECUTION_MODE=safe\nCURSOR_EXECUTION_MODE=trusted\nPROVIDER_API_KEY=do-not-copy\n");
+      writeFileSync(interactive, "BRIDGE_EXECUTION_MODE=trusted\nCODEX_EXECUTION_MODE=trusted\nCLAUDE_EXECUTION_MODE=safe\nCODEX_MODEL_PREFERENCE=gpt-5-test\nAGENT_BRIDGE_SOUL_MODE=summary\nINTERACTIVE_DEFAULT_CLI=claude\n");
+      writeFileSync(bot, "CODEX_EXECUTION_MODE=safe\nCURSOR_EXECUTION_MODE=trusted\nCODEX_COMMAND=/custom/codex\nPROVIDER_API_KEY=do-not-copy\n");
       const snippet = [
         "set -Eeuo pipefail",
         'shared_env="$1"',
@@ -62,6 +63,9 @@ describe("outward ACP worker host component (#1181)", () => {
       expect(result).toContain("CLAUDE_EXECUTION_MODE=safe\n");
       expect(result).toContain("GROK_EXECUTION_MODE=trusted\n");
       expect(result).toContain("CURSOR_EXECUTION_MODE=trusted\n");
+      expect(result).toContain("CODEX_MODEL_PREFERENCE=gpt-5-test\n");
+      expect(result).toContain("AGENT_BRIDGE_SOUL_MODE=summary\n");
+      expect(result).toContain("CODEX_COMMAND=/custom/codex\n");
       expect(result).not.toContain("TELEGRAM_BOT_TOKEN");
       expect(result).not.toContain("PROVIDER_API_KEY");
       expect(result).not.toContain("INTERACTIVE_DEFAULT_CLI=claude");
@@ -80,6 +84,41 @@ describe("outward ACP worker host component (#1181)", () => {
       writeFileSync(shared, "");
       expect(locks()).toEqual([]);
       expect(render()).not.toContain("EXECUTION_MODE");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the protected workspace project ahead of the bot project for continuation context", () => {
+    const source = readFileSync(installer, "utf8");
+    const root = mkdtempSync(join(tmpdir(), "outward-project-"));
+    try {
+      const apps = join(root, "apps");
+      const project = join(apps, "workspace project");
+      const fallback = join(apps, "bot");
+      const identity = join(root, "workspace.env");
+      mkdirSync(project, { recursive: true });
+      mkdirSync(fallback);
+      writeFileSync(identity, `BRIDGE_PROJECT_DIR="${project}"\nPRIVATE_TOKEN=excluded\n`);
+      const block = source.match(/# A protected Desk workspace[\s\S]*?(?=\n# The auxiliary worker)/)?.[0] ?? "";
+      const run = () => execFileSync("bash", ["-c", [
+        "set -e",
+        "is_authorised_protected_host() { return 0; }",
+        'role_project="$1"',
+        'fail() { echo "$*" >&2; exit 1; }',
+        'declare -A settings=([BRIDGE_PROJECT_DIR]="BRIDGE_PROJECT_DIR=$1")',
+        'current_pointer="$2"',
+        block.replaceAll("/etc/agent-bridge/workspace.env", identity).replaceAll("/apps/", apps + "/"),
+        'printf "%s\n" "${settings[BRIDGE_PROJECT_DIR]}" "${settings[BRIDGE_ACP_WORKSPACE_ROOT]:-}"',
+      ].join("\n"), "bash", fallback, root], { encoding: "utf8" });
+      expect(run()).toBe(`BRIDGE_PROJECT_DIR="${project}"\nBRIDGE_ACP_WORKSPACE_ROOT="${project}"\n`);
+      const effectiveProject = /^BRIDGE_PROJECT_DIR="([^"]+)"/m.exec(run())?.[1];
+      expect(effectiveProject).toBeDefined();
+      expect(defaultSoulPath(effectiveProject)).toBe(join(project, "SOUL.md"));
+      writeFileSync(identity, "PRIVATE_TOKEN=excluded\n");
+      expect(run()).toBe(`BRIDGE_PROJECT_DIR="${fallback}"\nBRIDGE_ACP_WORKSPACE_ROOT="${fallback}"\n`);
+      writeFileSync(identity, `BRIDGE_PROJECT_DIR=${apps}/..\n`);
+      expect(run).toThrow("outside the managed roots");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

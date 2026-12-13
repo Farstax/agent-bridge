@@ -22,6 +22,7 @@ console.log = (...args: unknown[]) => console.error(...args);
 const [dbPath, workspaceRoot, controlDir] = process.argv.slice(2);
 const db = openDb(dbPath, { serviceId: OUTWARD_ACP_SURFACE, databaseRole: "interactive" });
 db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
+const rejectAugmentContainment = process.env.BRIDGE_TEST_AUGMENT_CONTAINMENT_FAILURE === "1";
 const testExecutionCap = Number(process.env.BRIDGE_TEST_EXECUTION_CAP ?? 0);
 const sessions = new OutwardAcpSessionRepository(db.raw);
 
@@ -43,6 +44,7 @@ executor = new BridgeOutwardAcpPromptExecutor({
   db,
   providerChain: ["codex"] as const,
   lookupSession: (id) => sessions.get(id),
+  enableDeferredCapacity: process.env.BRIDGE_TEST_DEFERRED === "1",
   maxConcurrentExecutions: testExecutionCap,
   executionCapacityDb: testExecutionCap ? db : null,
   discardPendingMessages: (session, before, after) => queueCore.discardPendingMessages(session.conversationId, before, after),
@@ -50,12 +52,13 @@ executor = new BridgeOutwardAcpPromptExecutor({
     executeSurfaceNeutralTurn: async (input) => {
       const lane = JSON.stringify([OUTWARD_ACP_SURFACE, input.chatKey]);
       const attachments = input.attachments?.map((path) => readFileSync(path, "utf8")) ?? [];
-      appendFileSync(join(controlDir, "executions.log"), `${JSON.stringify({ prompt: input.prompt, attachments, pid: process.pid, runId: input.runId })}\n`);
+      appendFileSync(join(controlDir, "executions.log"), `${JSON.stringify({ prompt: input.prompt, attachments, pid: process.pid, runId: input.runId, ordinaryWorkstreamId: input.ordinaryWorkstreamId })}\n`);
       input.collect(eventType.runStarted({
         runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey,
         command: "fake", cwd: workspaceRoot, model: null,
       }));
-      const name = input.prompt.startsWith("hold:") ? input.prompt.slice(5).split(/\s/)[0] : null;
+      const submitted = rejectAugmentContainment ? input.prompt.split("\n\nNew follow-up:\n\n").at(-1)! : input.prompt;
+      const name = submitted.startsWith("hold:") ? submitted.slice(5).split(/\s/)[0] : null;
       const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
       if (name === "steer") {
         coordinator.setSteerHandle(lane, async (text) => {
@@ -73,15 +76,21 @@ executor = new BridgeOutwardAcpPromptExecutor({
           if (coordinator.isAborted(lane)) return { text: "", sessionId: "fake", stopReason: "cancelled" };
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
+        if (rejectAugmentContainment && name) throw new Error("execution lane ownership lost");
+        const text = `done:${submitted}`;
         input.collect(eventType.runCompleted({
           runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey,
-          text: `done:${input.prompt}`, sessionId: "fake",
+          text, sessionId: "fake",
         }));
-        return { text: `done:${input.prompt}`, sessionId: "fake", stopReason: "end_turn" };
+        return { text, sessionId: "fake", stopReason: "end_turn" };
       } finally {
         if (name === "steer") coordinator.clearSteerHandle(lane);
       }
     },
+    resumeAmendedObjective: rejectAugmentContainment ? async (chatKey, settlement) => {
+      if (!existsSync(join(controlDir, "allow-augment-containment"))) throw new Error("containment failed");
+      await queueCore.resumeAmendedObjective(chatKey, settlement);
+    } : undefined,
     recoverPendingQueue: (chatKey) => queueCore.recoverPendingQueue(chatKey),
   }),
 });
@@ -107,5 +116,7 @@ const connection = createOutwardAcpAgent({
   promptExecutor: executor, workstreams: executor, commands, workspaceRoot,
 }).connect(stream);
 await connection.closed;
+// Production stdio finishes accepted Runs after disconnect instead of cancelling them.
+if (process.env.BRIDGE_TEST_FINISH_ACCEPTED === "1") await executor.finishAcceptedRuns();
 await executor.shutdown();
 db.close();

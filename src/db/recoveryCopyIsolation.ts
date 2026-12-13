@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { AUGMENT_FALLBACK_SETTING_PREFIX } from "../augmentFallback.js";
 
 const MARKER_PREFIX = "agent_bridge_recovery_copy_isolation:v1:";
 const CONTINUATION_PREFIX = "run-continuation:v1:";
@@ -141,6 +142,7 @@ export function isolateRecoveryCopyDatabase(
           (copy_id, record_type, record_key, payload_json, archived_at) VALUES (?, 'pending_message', ?, ?, ?)`)
           .run(copyId, String(pending.id), JSON.stringify(pending), now);
         db.prepare("DELETE FROM pending_messages WHERE id = ?").run(pending.id);
+        db.prepare("DELETE FROM settings WHERE key = ?").run(`${AUGMENT_FALLBACK_SETTING_PREFIX}${pending.id}`);
         continue;
       }
       db.prepare("UPDATE pending_messages SET surface = ? WHERE id = ?")

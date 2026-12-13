@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
-import { shutdownCliProcessesAndWait } from "../src/cli.js";
+import { isAbortRequested, shutdownCliProcessesAndWait } from "../src/cli.js";
 import { acpEngineExec } from "./support/acpEngineExec.js";
 
 // Regression coverage for Issue #229: the interstitial "🔄 Updating the
@@ -197,6 +197,7 @@ describe("Issue #229: silent queue/augment admission", () => {
     const first = engine.handleMessages([message("first ask")]);
     await firstStarted.promise;
     const second = engine.handleMessages([message("second ask")]);
+    await waitForCondition(() => isAbortRequested(JSON.stringify(["telegram:interactive", "100:7"])));
     resolveFirst(grokStdout("first final", "first-session"));
     await Promise.all([first, second]);
 
@@ -204,9 +205,12 @@ describe("Issue #229: silent queue/augment admission", () => {
     // safe non-injection fallback.
     expect(mockRunCli).toHaveBeenCalledTimes(2);
     expect(prompts.filter((prompt) => prompt === "first ask")).toHaveLength(1);
-    expect(prompts.at(-1)).toContain("first ask");
-    expect(prompts.at(-1)).toContain("second ask");
-    expect(prompts.at(-1)).toContain("inspect");
+    expect(prompts.at(-1)).toBe("second ask");
+    expect(new Set(prompts)).toEqual(new Set(["first ask", "second ask"]));
+    const providerPrompt = mockRunCli.mock.calls[1][1][1];
+    expect(providerPrompt).toContain("first ask");
+    expect(providerPrompt).toContain("second ask");
+    expect(providerPrompt).toContain("inspect");
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "first final")).toBe(false);
     expect(c.sendMessage.mock.calls.some((call: any[]) => call[0]?.text === "merged answer")).toBe(true);
     expect((engine as any).laneCoordinator.cancellationCount()).toBe(0);

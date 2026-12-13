@@ -54,6 +54,7 @@ const CAPACITY_PATTERNS: Readonly<Record<ProviderId, readonly RegExp[]>> = {
     /rate limit/i,
     /Upgrade your plan to continue/i,
   ],
+  opencode: [/\brate limit\b/i, /\b429\b/, /quota (?:reached|exceeded)/i, /\b402\b.*Payment Required/i],
   "custom-acp": [],
 };
 
@@ -73,6 +74,7 @@ const AUTH_PATTERNS: readonly RegExp[] = [
 ];
 
 const MODEL_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
+  /\bmodel not found:\s*[\w./:-]+/i,
   /model\s+"?[\w./:-]+"?\s+(?:not found|does not exist)/i,
   /Cannot use this model:/i,
   /unknown model\s+[\w./:-]+/i,

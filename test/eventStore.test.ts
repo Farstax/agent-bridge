@@ -43,6 +43,284 @@ describe("EventStore", () => {
     expect(db.hasAnyPendingMessageId(surfaceIdentity, identity.chatKey, [id])).toBe(false);
   });
 
+  it.each(["failed", "continued", "cancelled-wake", "cancelled-successor", "capacity", "capacity-expired"])("correlates a delegated Workstream through %s settlement", async (outcome) => {
+    db.close();
+    rmSync(dbPath, { force: true });
+    db = openDb(dbPath, { databaseRole: "interactive" });
+    const { EventStore } = await import("../src/events/store.js");
+    const { OutwardAcpSessionRepository } = await import("../src/repositories/outwardAcpSessionRepository.js");
+    const { delegateWorkstream, discoverWorkstreams, requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+    const { realpathSync } = await import("node:fs");
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const cwd = realpathSync(tmpdir());
+    const source = sessions.create({ sessionId: "origin", conversationId: "acp:origin", cwd });
+    const target = sessions.create({ sessionId: "specialist", conversationId: "acp:specialist", cwd });
+    sessions.create({ sessionId: "other-workspace", conversationId: "acp:other", cwd: join(cwd, "other-workspace") });
+    sessions.create({ sessionId: "archived", conversationId: "acp:archived", cwd });
+    sessions.update("archived", { archived: true });
+    const identity = { surfaceIdentity: "acp:outward", chatKey: target.conversationId };
+    const originIdentity = { surfaceIdentity: "acp:outward", chatKey: source.conversationId };
+    const originLane = db.acquireLock(originIdentity.surfaceIdentity, originIdentity.chatKey)!;
+    new EventStore(db, originIdentity).admitRun("origin-run", source.conversationId, "codex", { handle: originLane, ids: [] });
+    const authority = { runId: "origin-run", provider: "codex", lane: originLane, sessionId: source.sessionId };
+    expect(discoverWorkstreams(db, authority)).toEqual([{ sessionId: target.sessionId, title: null }]);
+    const request = { operationId: "review-1", targetSessionId: target.sessionId, prompt: "review the changes" };
+    expect(() => delegateWorkstream(db, { ...authority, lane: { ...originLane, acquisitionId: "forged" } }, request)).toThrow(/active authorised/);
+    expect(() => delegateWorkstream(db, authority, { ...request, targetSessionId: "other-workspace" })).toThrow(/destination/);
+    expect(() => delegateWorkstream(db, authority, { ...request, targetSessionId: "archived" })).toThrow(/destination/);
+    const env = {
+      AGENT_BRIDGE_CONTEXT_DB: dbPath, AGENT_BRIDGE_RUN_ID: authority.runId,
+      AGENT_BRIDGE_PROVIDER: authority.provider, AGENT_BRIDGE_OUTWARD_SESSION_ID: source.sessionId,
+      AGENT_BRIDGE_SURFACE_IDENTITY: originLane.surface, AGENT_BRIDGE_CHAT_KEY: originLane.chatKey,
+      AGENT_BRIDGE_LOCK_SERVICE_ID: originLane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: originLane.runId,
+      AGENT_BRIDGE_LOCK_ACQUISITION_ID: originLane.acquisitionId,
+    };
+    expect(JSON.parse(requestWorkstreamCollaboration(["list"], env))).toEqual([{ sessionId: target.sessionId, title: null }]);
+    const accepted = JSON.parse(requestWorkstreamCollaboration(["delegate", request.operationId, target.sessionId, request.prompt], env));
+    const receipt = db.getEventReceipt(accepted.receiptId)!;
+    expect(receipt).toMatchObject({ event_id: request.operationId, authority_scope: cwd });
+    expect(JSON.parse(receipt.payload_json)).not.toHaveProperty("operationId");
+    expect(JSON.parse(receipt.payload_json)).not.toHaveProperty("workspace");
+    const payload = receipt.payload_json;
+    const { listQueuedDisplay } = await import("../src/acpServer/queuedDisplay.js");
+    const assertReport = (status: string, runId: string, detail?: string) => {
+      const reports = listQueuedDisplay(db, source.sessionId);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toMatchObject({ role: "assistant", state: "complete" });
+      for (const value of [request.operationId, target.sessionId, status, runId, detail].filter(Boolean)) {
+        expect(reports[0]!.text).toContain(value);
+      }
+      expect(listQueuedDisplay(db, target.sessionId)).toEqual([]);
+      expect(listQueuedDisplay(db, "other-workspace")).toEqual([]);
+      expect(db.getRecentConvTurns(source.conversationId, 20, undefined, originIdentity.surfaceIdentity)).toEqual([]);
+      expect(db.pendingMsgCount(originIdentity.surfaceIdentity, originIdentity.chatKey)).toBe(0);
+      const reopened = openDb(dbPath, { databaseRole: "interactive" });
+      try { expect(listQueuedDisplay(reopened, source.sessionId)).toEqual(reports); }
+      finally { reopened.close(); }
+    };
+    expect(listQueuedDisplay(db, source.sessionId)).toEqual([]);
+    expect(delegateWorkstream(db, authority, request).id).toBe(receipt.id);
+    expect(() => delegateWorkstream(db, authority, { ...request, prompt: "different" })).toThrow(/different work/);
+    expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(1);
+    db.updateRunCompleted("origin-run", "delegated", "source-provider");
+    expect(() => delegateWorkstream(db, authority, { ...request, operationId: "later" })).toThrow(/active authorised/);
+    await db.settleLaneRun(originLane, "origin-run");
+    db.unlock(originLane);
+    const key = "workstream-collaboration:v1:" + receipt.id;
+    const row = db.getPendingMessageIdByCorrelationKey(identity.surfaceIdentity, key)!;
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    expect(db.claimNextPendingMsg(lane)?.id).toBe(row);
+    new EventStore(db, identity).admitRun("delegated-run", identity.chatKey, "codex", { handle: lane, ids: [row] });
+    expect(db.getEventReceipt(receipt.id)).toMatchObject({ run_id: "delegated-run", status: "run_created" });
+    if (outcome === "capacity" || outcome === "capacity-expired") {
+      const { type } = await import("../src/events/types.js");
+      const { recordRunOutcome } = await import("../src/runOutcome.js");
+      const { claimDueRunContinuation, linkCapacityContinuationRun, listRunContinuations, scanRunContinuations } = await import("../src/runContinuation.js");
+      const failed = EventStore.settleAcceptedRun(db, { lane, runId: "delegated-run", pendingIds: [row], correlationKeys: [key], terminal: {
+        status: "failed", reason: "quota", capacity: {
+          exhausted: true, authRequired: false, opportunity: { retryAfterSeconds: 5 },
+          newWait: () => ({ continuationId: "capacity-task", outward: { sessionId: target.sessionId, prompt: request.prompt, attachmentCount: 0, receiptKey: key } }),
+        },
+      } });
+      expect(failed.kind).toBe("deferred");
+      await db.settleLaneRun(lane, "delegated-run");
+      db.unlock(lane);
+      expect(listQueuedDisplay(db, source.sessionId)).toEqual([]);
+      let wait = listRunContinuations(db, identity.surfaceIdentity).find(item => item.id === "capacity-task")!;
+      const firstClaim = claimDueRunContinuation(db, wait.id, Date.parse(wait.dueAt) + 1)!;
+      const firstLane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      const firstStore = new EventStore(db, identity);
+      firstStore.admitRun("capacity-first", identity.chatKey, "codex", { handle: firstLane, ids: [] });
+      expect(linkCapacityContinuationRun(db, firstClaim.id, firstClaim.claimToken!, "capacity-first")).toBe(true);
+      expect(db.getActiveWorkstreamCollaborationForRun("capacity-first")?.id).toBe(receipt.id);
+      const retry = EventStore.settleAcceptedRun(db, { lane: firstLane, runId: "capacity-first", pendingIds: [], correlationKeys: [key], terminal: {
+        status: "failed", reason: "quota again", capacity: { exhausted: true, authRequired: false, opportunity: { retryAfterSeconds: 5 }, resume: { id: firstClaim.id, claimToken: firstClaim.claimToken! } },
+      } });
+      expect(retry.kind).toBe("deferred");
+      await db.settleLaneRun(firstLane, "capacity-first");
+      db.unlock(firstLane);
+      wait = listRunContinuations(db, identity.surfaceIdentity).find(item => item.id === "capacity-task")!;
+      expect(listQueuedDisplay(db, source.sessionId)).toEqual([]);
+      if (outcome === "capacity-expired") {
+        await scanRunContinuations(db, identity.surfaceIdentity, async () => { throw new Error("expired task replayed"); }, Date.parse(wait.expiresAt) + 1);
+        expect(db.getEventReceipt(receipt.id)?.status).toBe("failed");
+        assertReport("failed", "capacity-first", "expired");
+        return;
+      }
+      const secondClaim = claimDueRunContinuation(db, wait.id, Date.parse(wait.dueAt) + 1)!;
+      const secondLane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      const secondStore = new EventStore(db, identity);
+      secondStore.admitRun("capacity-second", identity.chatKey, "codex", { handle: secondLane, ids: [] });
+      expect(linkCapacityContinuationRun(db, secondClaim.id, secondClaim.claimToken!, "capacity-second")).toBe(true);
+      expect(db.getActiveWorkstreamCollaborationForRun("capacity-second")?.id).toBe(receipt.id);
+      recordRunOutcome(db, { runId: "capacity-second", ...identity, provider: "codex", status: "complete", detail: "finished", lock: secondLane });
+      secondStore.queueCompleted(type.runCompleted({ runId: "capacity-second", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "capacity recovered", sessionId: "specialist-native" }));
+      expect(EventStore.settleAcceptedRun(db, { lane: secondLane, runId: "capacity-second", pendingIds: [], correlationKeys: [key], terminal: { status: "done", store: secondStore } })).toMatchObject({ kind: "terminal", status: "done" });
+      assertReport("complete", "capacity-second", "capacity recovered");
+      return;
+    }
+    if (outcome !== "failed") {
+      const { type } = await import("../src/events/types.js");
+      const { recordRunOutcome } = await import("../src/runOutcome.js");
+      const { requestRunContinuation, claimDueRunContinuation, linkRunContinuationRun, cancelPendingRunContinuation } = await import("../src/runContinuation.js");
+      const { persistProviderSession } = await import("../src/providers/sessionRuntime.js");
+      const now = Date.now();
+      recordRunOutcome(db, { runId: "delegated-run", ...identity, provider: "codex", status: "continue", detail: "await check", lock: lane });
+      requestRunContinuation(db, { originRunId: "delegated-run", ...identity, provider: "codex", reason: "await check", afterSeconds: 5, outwardSessionId: target.sessionId }, now);
+      const { collaborationBindingIdentity } = await import("../src/workstreamCollaboration.js");
+      persistProviderSession(db, collaborationBindingIdentity(db, identity, "delegated-run"), "codex", "specialist-native", "delegated-run");
+      const store = new EventStore(db, identity, "delegated-run");
+      store.queueCompleted(type.runCompleted({ runId: "delegated-run", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "intermediate progress", sessionId: "specialist-native" }));
+      expect(EventStore.settleAcceptedRun(db, { lane, runId: "delegated-run", pendingIds: [row], correlationKeys: [key], terminal: { status: "done", store } })).toEqual({ kind: "terminal", status: "done" });
+      expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "run_created", run_id: "delegated-run", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "delegated-run" }) });
+      expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
+      expect(listQueuedDisplay(db, source.sessionId)).toEqual([]);
+      await db.settleLaneRun(lane, "delegated-run");
+      db.unlock(lane);
+      if (outcome === "cancelled-wake") {
+        expect(cancelPendingRunContinuation(db, "delegated-run", "user stop")).toBe(true);
+        expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "delegated-run", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "delegated-run" }) });
+        assertReport("cancelled", "delegated-run");
+        return;
+      }
+      const claim = claimDueRunContinuation(db, "delegated-run", now + 5001)!;
+      expect(claim?.claimToken).toBeTruthy();
+      const successorLane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      const successor = new EventStore(db, identity);
+      successor.admitRun("successor", identity.chatKey, "codex", { handle: successorLane, ids: [] });
+      expect(linkRunContinuationRun(db, claim.id, "successor", claim.claimToken, "codex", successorLane)).toBe(true);
+      if (outcome === "cancelled-successor") {
+        expect(cancelPendingRunContinuation(db, claim.id, "user stop")).toBe(true);
+        expect(db.getEventReceipt(receipt.id)?.status).toBe("run_created");
+        expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "cancelled", reason: "user stop" } })).toEqual({ kind: "terminal", status: "cancelled" });
+        expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "cancelled", result_reference: "successor", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "delegated-run" }) });
+        assertReport("cancelled", "successor");
+        return;
+      }
+      recordRunOutcome(db, { runId: "successor", ...identity, provider: "codex", status: "complete", detail: "check finished", lock: successorLane });
+      successor.queueCompleted(type.runCompleted({ runId: "successor", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "final result", sessionId: "specialist-native" }));
+      expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "done", store: successor } })).toEqual({ kind: "terminal", status: "done" });
+      expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "completed", result_reference: "successor", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "successor" }) });
+      assertReport("complete", "successor", "final result");
+      return;
+    }
+    expect(EventStore.settleAcceptedRun(db, {
+      lane, runId: "delegated-run", pendingIds: [row], correlationKeys: [key],
+      terminal: { status: "failed", reason: "provider failed" },
+    })).toEqual({ kind: "terminal", status: "failed" });
+    expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "failed", run_id: "delegated-run", result_reference: "delegated-run", payload_json: payload });
+    expect(db.pendingMsgCount(identity.surfaceIdentity, identity.chatKey)).toBe(0);
+    expect(db.getEventReceiptByIdempotencyKey(receipt.idempotency_key)).toMatchObject({
+      id: receipt.id, run_id: "delegated-run", status: "failed", payload_json: payload,
+    });
+    assertReport("failed", "delegated-run", "provider failed");
+  });
+
+  it.each(["done", "failed", "cancelled", "deferred"] as const)("settles independent correlated questions across a restart (%s)", async (outcome) => {
+    db.close();
+    rmSync(dbPath, { force: true });
+    db = openDb(dbPath, { databaseRole: "interactive" });
+    const { EventStore } = await import("../src/events/store.js");
+    const { type } = await import("../src/events/types.js");
+    const { OutwardAcpSessionRepository } = await import("../src/repositories/outwardAcpSessionRepository.js");
+    const { requestWorkstreamCollaboration, authorisedOutwardCollaboration } = await import("../src/workstreamCollaboration.js");
+    const { recordRunOutcome } = await import("../src/runOutcome.js");
+    const { listQueuedDisplay } = await import("../src/acpServer/queuedDisplay.js");
+    const { MAX_QUEUE_DEPTH } = await import("../src/db.js");
+    const { realpathSync } = await import("node:fs");
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const cwd = realpathSync(tmpdir());
+    const source = sessions.create({ sessionId: "origin", conversationId: "acp:origin", cwd });
+    const target = sessions.create({ sessionId: "specialist", conversationId: "acp:specialist", cwd });
+    const unrelated = sessions.create({ sessionId: "unrelated", conversationId: "acp:unrelated", cwd });
+    const surfaceIdentity = "acp:outward";
+    const begin = (session: typeof source, runId: string, queued = false) => {
+      const identity = { surfaceIdentity, chatKey: session.conversationId };
+      const lane = db.acquireLock(surfaceIdentity, identity.chatKey)!;
+      const row = queued ? db.claimNextPendingMsg(lane)! : null;
+      const store = new EventStore(db, identity);
+      store.admitRun(runId, identity.chatKey, "codex", { handle: lane, ids: row ? [row.id] : [] });
+      const command = (...args: string[]) => JSON.parse(requestWorkstreamCollaboration(args, {
+        AGENT_BRIDGE_CONTEXT_DB: dbPath, AGENT_BRIDGE_RUN_ID: runId, AGENT_BRIDGE_PROVIDER: "codex",
+        AGENT_BRIDGE_OUTWARD_SESSION_ID: session.sessionId, AGENT_BRIDGE_SURFACE_IDENTITY: surfaceIdentity,
+        AGENT_BRIDGE_CHAT_KEY: identity.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId,
+        AGENT_BRIDGE_LOCK_RUN_ID: lane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId,
+      }));
+      const finish = async (status: "done" | "failed" | "cancelled" | "deferred" = "done") => {
+        if (status === "done") {
+        recordRunOutcome(db, { runId, ...identity, provider: "codex", status: "blocked", detail: "waiting for reply", lock: lane });
+        store.queueCompleted(type.runCompleted({ runId, bot: "codex", chatId: session.sessionId, chatKey: identity.chatKey, text: "waiting", sessionId: runId + "-native" }));
+        expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: row ? [row.id] : [], correlationKeys: row ? [row.scheduledOccurrenceKey!] : [], terminal: { status: "done", store } })).toMatchObject({ kind: "terminal", status: "done" });
+        } else if (status === "deferred") {
+          expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: [row!.id], correlationKeys: [row!.scheduledOccurrenceKey!], terminal: { status: "failed", reason: "quota", capacity: {
+            exhausted: true, authRequired: false, opportunity: { retryAfterSeconds: 5 },
+            newWait: () => ({ continuationId: "asking-capacity", outward: { sessionId: session.sessionId, prompt: row!.prompt, attachmentCount: 0, receiptKey: row!.scheduledOccurrenceKey! } }),
+          } } })).toMatchObject({ kind: "deferred" });
+        } else {
+          expect(EventStore.settleAcceptedRun(db, { lane, runId, pendingIds: row ? [row.id] : [], correlationKeys: row ? [row.scheduledOccurrenceKey!] : [], terminal: { status, reason: "asking Run ended" } })).toMatchObject({ kind: "terminal", status });
+        }
+        await db.settleLaneRun(lane, runId);
+        db.unlock(lane);
+      };
+      return { command, finish };
+    };
+    const origin = begin(source, "origin-run");
+    const task = origin.command("delegate", "task-1", target.sessionId, "review the change");
+    await origin.finish();
+    const specialist = begin(target, "specialist-run", true);
+    const first = specialist.command("ask", "question-1", "Which branch?");
+    const second = specialist.command("ask", "question-2", "Which deadline?");
+    expect(first.receiptId).not.toBe(second.receiptId);
+    expect(specialist.command("ask", "question-1", "Which branch?").receiptId).toBe(first.receiptId);
+    expect(() => specialist.command("ask", "question-1", "Different question")).toThrow();
+    expect(listQueuedDisplay(db, source.sessionId).map(message => message.text).join(" ")).toContain("Which deadline?");
+    expect(listQueuedDisplay(db, source.sessionId)).toHaveLength(2);
+    expect(db.pendingMsgCount(surfaceIdentity, source.conversationId)).toBe(0);
+    await specialist.finish(outcome);
+    if (outcome !== "done") {
+      if (outcome === "deferred") expect(db.getEventReceipt(task.receiptId)?.status).toBe("run_created");
+      expect(db.getEventReceipt(first.receiptId)?.status).toBe("cancelled");
+      expect(db.getEventReceipt(second.receiptId)?.status).toBe("cancelled");
+      return;
+    }
+    expect(db.listRunningRuns(surfaceIdentity)).toEqual([]);
+    expect(db.pendingMsgCount(surfaceIdentity, target.conversationId)).toBe(0);
+    db.close();
+    db = openDb(dbPath, { databaseRole: "interactive" });
+    const wrong = begin(unrelated, "wrong-run");
+    expect(() => wrong.command("reply", "forged", String(first.receiptId), "wrong")).toThrow();
+    await wrong.finish();
+    const replying = begin(source, "replying-run");
+    for (let i = 0; i < MAX_QUEUE_DEPTH; i++) db.enqueueMsg(surfaceIdentity, target.conversationId, { prompt: "ordinary " + i, chatId: target.sessionId, chatType: "acp" });
+    expect(() => replying.command("reply", "reply-2", String(second.receiptId), "Friday")).toThrow(/queue is full/);
+    expect(db.getEventReceipt(second.receiptId)?.status).toBe("dispatching");
+    const drain = db.acquireLock(surfaceIdentity, target.conversationId)!;
+    const ordinary = db.claimPendingMsgs(drain);
+    expect(db.completePendingMsgs(drain, ordinary.map(row => row.id))).toBe(true);
+    db.unlock(drain);
+    const answer2 = replying.command("reply", "reply-2", String(second.receiptId), "Friday");
+    const answer1 = replying.command("reply", "reply-1", String(first.receiptId), "main");
+    expect(replying.command("reply", "reply-1", String(first.receiptId), "main").receiptId).toBe(answer1.receiptId);
+    expect(() => replying.command("reply", "another-reply", String(first.receiptId), "different")).toThrow();
+    expect(db.getEventReceipt(first.receiptId)).toMatchObject({ status: "completed", result_reference: String(answer1.receiptId) });
+    expect(db.getEventReceipt(second.receiptId)).toMatchObject({ status: "completed", result_reference: String(answer2.receiptId) });
+    expect(db.pendingMsgCount(surfaceIdentity, target.conversationId)).toBe(2);
+    await replying.finish();
+    const lane = db.acquireLock(surfaceIdentity, target.conversationId)!;
+    for (const [answer, value, question] of [[answer2, "Friday", second], [answer1, "main", first]] as const) {
+      const rows = db.claimPendingMsgs(lane);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.scheduledOccurrenceKey).toBe("workstream-collaboration:v1:" + answer.receiptId);
+      expect(rows[0]!.prompt).toContain(value);
+      expect(authorisedOutwardCollaboration(db, rows[0]!.scheduledOccurrenceKey!, target, rows[0]!.prompt)).toBe(true);
+      expect(JSON.parse(db.getEventReceipt(answer.receiptId)!.payload_json)).toMatchObject({ taskId: task.receiptId, questionId: question.receiptId });
+      expect(db.completePendingMsgs(lane, [rows[0]!.id])).toBe(true);
+    }
+    db.unlock(lane);
+    expect(db.pendingMsgCount(surfaceIdentity, target.conversationId)).toBe(0);
+    expect(listQueuedDisplay(db, unrelated.sessionId)).toEqual([]);
+  });
+
   it("collect(run.started) inserts the run row and start event", async () => {
     const { EventStore } = await import("../src/events/store.js");
     const store = new EventStore(db);

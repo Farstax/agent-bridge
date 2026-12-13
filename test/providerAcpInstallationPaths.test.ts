@@ -36,6 +36,9 @@ describe("ACP provider installation paths", () => {
       installer: "scripts/install-cursor-acp.sh",
       phase_protocol: 1,
     });
+    expect(manifest.agentBridge?.hostComponents).toContainEqual({ id: "opencode-acp", installer: "scripts/install-opencode-acp.sh", phase_protocol: 1 });
+    expect(install).toContain("install-opencode-acp.sh");
+    expect(upgrade).toContain("install-opencode-acp.sh");
     const cursorInstaller = readFileSync(resolve(repoRoot, "scripts/install-cursor-acp.sh"), "utf8");
     expect(cursorInstaller).toContain("AGENT_BRIDGE_CURSOR_ACP_USER");
     expect(cursorInstaller).toContain("sha256sum");

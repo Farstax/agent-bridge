@@ -85,6 +85,8 @@ const MIME_DEFAULT_EXT: Readonly<Record<string, string>> = {
 
 const EXT_MIME = new Map(Object.entries(MIME_EXTENSIONS).flatMap(([mime, exts]) => exts.map((ext) => [ext, mime] as const)));
 
+export class OutwardAttachmentValidationError extends Error {}
+
 function safeName(uri: string | undefined, mimeType: string, index: number): string {
   let candidate = "";
   if (uri) {
@@ -94,21 +96,21 @@ function safeName(uri: string | undefined, mimeType: string, index: number): str
   const rawExt = extname(candidate).toLowerCase();
   const allowed = MIME_EXTENSIONS[mimeType] ?? [];
   const ext = allowed.includes(rawExt) ? rawExt : MIME_DEFAULT_EXT[mimeType];
-  if (!ext) throw new Error(`unsupported attachment type: ${mimeType}`);
+  if (!ext) throw new OutwardAttachmentValidationError(`unsupported attachment type: ${mimeType}`);
   const stem = (rawExt && allowed.includes(rawExt) ? candidate.slice(0, -rawExt.length) : candidate)
     .replace(/[^A-Za-z0-9._ -]/g, "_").replace(/^\.+/, "").trim().slice(0, 80);
   return `${String(index + 1).padStart(2, "0")}-${stem || "attachment"}${ext}`;
 }
 
 function decodeBase64(value: string, maxBytes = MAX_FILE_BYTES): Buffer {
-  if (value.length > Math.ceil(MAX_FILE_BYTES / 3) * 4) throw new Error(`attachment size limit is ${MAX_FILE_BYTES} bytes per file`);
-  if (value.length > Math.ceil(maxBytes / 3) * 4) throw new Error(`attachment size limit is ${MAX_TOTAL_BYTES} bytes total`);
+  if (value.length > Math.ceil(MAX_FILE_BYTES / 3) * 4) throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_FILE_BYTES} bytes per file`);
+  if (value.length > Math.ceil(maxBytes / 3) * 4) throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_TOTAL_BYTES} bytes total`);
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
-    throw new Error("attachment has invalid base64 data");
+    throw new OutwardAttachmentValidationError("attachment has invalid base64 data");
   }
   const bytes = Buffer.from(value, "base64");
-  if (bytes.toString("base64") !== value) throw new Error("attachment has invalid base64 data");
-  if (bytes.byteLength > maxBytes) throw new Error(`attachment size limit is ${MAX_TOTAL_BYTES} bytes total`);
+  if (bytes.toString("base64") !== value) throw new OutwardAttachmentValidationError("attachment has invalid base64 data");
+  if (bytes.byteLength > maxBytes) throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_TOTAL_BYTES} bytes total`);
   return bytes;
 }
 
@@ -117,25 +119,25 @@ type Payload = { name: string; bytes: Buffer };
 function payloadFor(block: ContentBlock, index: number, remainingBytes: number): Payload {
   if (block.type === "image") {
     const mimeType = block.mimeType.toLowerCase();
-    if (mimeType !== "image/png" && mimeType !== "image/jpeg") throw new Error(`unsupported attachment type: ${mimeType}`);
+    if (mimeType !== "image/png" && mimeType !== "image/jpeg") throw new OutwardAttachmentValidationError(`unsupported attachment type: ${mimeType}`);
     return { name: safeName(block.uri ?? undefined, mimeType, index), bytes: decodeBase64(block.data, Math.min(MAX_FILE_BYTES, remainingBytes)) };
   }
-  if (block.type !== "resource") throw new Error("unsupported ACP attachment block; embedded image or resource content is required");
+  if (block.type !== "resource") throw new OutwardAttachmentValidationError("unsupported ACP attachment block; embedded image or resource content is required");
   const resource = block.resource;
   const hintedMime = resource.mimeType?.toLowerCase() ?? "";
   const inferredMime = EXT_MIME.get(extname(resource.uri).toLowerCase());
   const mimeType = MIME_EXTENSIONS[hintedMime] ? hintedMime : inferredMime || "";
-  if (!MIME_EXTENSIONS[mimeType]) throw new Error(`unsupported attachment type: ${mimeType || "unknown"}`);
+  if (!MIME_EXTENSIONS[mimeType]) throw new OutwardAttachmentValidationError(`unsupported attachment type: ${mimeType || "unknown"}`);
   const textResource = "text" in resource;
   if (textResource && !mimeType.startsWith("text/") && mimeType !== "application/json" && mimeType !== "application/xml" && mimeType !== "application/yaml" && mimeType !== "application/toml") {
-    throw new Error(`attachment type ${mimeType} requires binary content`);
+    throw new OutwardAttachmentValidationError(`attachment type ${mimeType} requires binary content`);
   }
   const textBytes = textResource ? Buffer.byteLength(resource.text, "utf8") : 0;
   if (textResource && textBytes > MAX_FILE_BYTES) {
-    throw new Error(`attachment size limit is ${MAX_FILE_BYTES} bytes per file`);
+    throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_FILE_BYTES} bytes per file`);
   }
   if (textResource && textBytes > remainingBytes) {
-    throw new Error(`attachment size limit is ${MAX_TOTAL_BYTES} bytes total`);
+    throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_TOTAL_BYTES} bytes total`);
   }
   const bytes = textResource
     ? Buffer.from(resource.text, "utf8")
@@ -153,12 +155,12 @@ export async function stageOutwardAcpAttachments<T>(
   // is never fetched or staged as a file. Only embedded payload blocks enter
   // this private workspace staging path.
   const attachments = blocks.filter((block) => block.type === "image" || block.type === "resource");
-  if (attachments.length > MAX_FILES) throw new Error(`attachment file limit is ${MAX_FILES}`);
+  if (attachments.length > MAX_FILES) throw new OutwardAttachmentValidationError(`attachment file limit is ${MAX_FILES}`);
   const payloads: Payload[] = [];
   let total = 0;
   for (const [index, block] of attachments.entries()) {
     const payload = payloadFor(block, index, MAX_TOTAL_BYTES - total);
-    if (payload.bytes.byteLength > MAX_FILE_BYTES) throw new Error(`attachment size limit is ${MAX_FILE_BYTES} bytes per file`);
+    if (payload.bytes.byteLength > MAX_FILE_BYTES) throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_FILE_BYTES} bytes per file`);
     total += payload.bytes.byteLength;
     payloads.push(payload);
   }

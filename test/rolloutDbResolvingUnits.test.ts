@@ -65,17 +65,17 @@ describe("rollout-db.ts inspect resolving-units evidence", () => {
     const evidencePath = join(dir, "evidence.json");
     const res = runInspect([
       "--db", dbPath,
-      "--resolving-unit", `${dbPath}=agent-bridge-antigravity.service`,
-      "--resolving-unit", `${dbPath}=agent-bridge-claude.service`,
-      "--resolving-unit", `${dbPath}=agent-bridge-codex.service`,
+      "--resolving-unit", `${dbPath}=agent-bridge-discord-interactive.service`,
+      "--resolving-unit", `${dbPath}=agent-bridge-interactive.service`,
+      "--resolving-unit", `${dbPath}=agent-bridge-outward-capacity.service`,
       "--evidence", evidencePath,
     ]);
     expect(res.status, res.stderr).toBe(0);
     const evidence = JSON.parse(readFileSync(evidencePath, "utf8"));
     expect(evidence.databases[0].resolvingUnits).toEqual([
-      "agent-bridge-antigravity.service",
-      "agent-bridge-claude.service",
-      "agent-bridge-codex.service",
+      "agent-bridge-discord-interactive.service",
+      "agent-bridge-interactive.service",
+      "agent-bridge-outward-capacity.service",
     ]);
   });
 

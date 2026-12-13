@@ -18,6 +18,7 @@ const PROVIDER_TO_CHAIN_KIND: Record<ManagedProviderId, ChainCliKind> = {
   agy: "antigravity",
   grok: "grok",
   cursor: "cursor",
+  opencode: "opencode",
 };
 
 const PROVIDER_COMMAND_ENV: Record<ManagedProviderId, string> = {
@@ -26,6 +27,7 @@ const PROVIDER_COMMAND_ENV: Record<ManagedProviderId, string> = {
   agy: "AGY_ACP_COMMAND",
   grok: "GROK_ACP_COMMAND",
   cursor: "CURSOR_ACP_COMMAND",
+  opencode: "OPENCODE_ACP_COMMAND",
 };
 
 const DEFAULT_CHAIN_ORDER: readonly ChainCliKind[] = [

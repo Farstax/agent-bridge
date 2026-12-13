@@ -75,6 +75,6 @@ While no sections are mandatory, clear Markdown structure helps model steering:
 
 ## Relationship to Other Systems
 
-- **Shared memory:** Persists durable project facts, decisions, and bug fixes across turns.
+- **Durable project knowledge:** Repository contracts and Workstream context retain validated project facts, decisions and lessons; [retained conversation turns](architecture/memory-and-handoff.md) support session continuity, not automatic promotion into shared project memory.
 - **Shared skills:** Provides reusable procedural workflows and tools.
 - **SOUL.md:** Governs persona, communication style, and operating posture.

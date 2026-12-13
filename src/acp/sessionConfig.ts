@@ -142,6 +142,7 @@ export function acpSessionConfigIntents(
     readonly model: string | null;
     readonly modelRequired?: boolean;
     readonly effort: string | null;
+    readonly effortRequired?: boolean;
   },
   preferences: AcpSessionConfigPreferences = {},
 ): readonly AcpSessionConfigIntent[] {
@@ -160,7 +161,7 @@ export function acpSessionConfigIntents(
     });
   }
 
-  const forceThoughtDefault = hasAcpProviderDefaultIntent(providerId, "thought_level");
+  const forceThoughtDefault = !request.effortRequired && hasAcpProviderDefaultIntent(providerId, "thought_level");
   const thoughtPreference = forceThoughtDefault ? [] : preferences.thoughtLevel ?? [];
   if (forceThoughtDefault || request.effort || thoughtPreference.length > 0) {
     intents.push({
@@ -168,6 +169,7 @@ export function acpSessionConfigIntents(
       explicitValue: request.effort,
       preferredValues: thoughtPreference,
       ...(forceThoughtDefault ? { useProviderDefault: true } : {}),
+      ...(request.effortRequired ? { required: true } : {}),
     });
   }
   return intents;

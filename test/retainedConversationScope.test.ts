@@ -4,8 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { rmSync } from "node:fs";
 import { openDb } from "../src/db.js";
-import { CURRENT_SCHEMA_VERSION } from "../src/db/schema.js";
-import { applyConversationScopeMigration } from "../src/db/conversationScopeMigration.js";
+import { applyMigrations } from "../src/db/schema.js";
 import { deriveConversationOwnerKey } from "../src/conversationOwnerKey.js";
 import { renderAgentBridgeContext } from "../src/contextCommand.js";
 
@@ -94,8 +93,7 @@ describe("authorized retained conversation scope", () => {
     db.close();
   });
 
-  it("keeps the conversation turn migration registered before the pending identity repair", () => {
-    expect(CURRENT_SCHEMA_VERSION).toBe(28);
+  it("migrates legacy conversation history through the complete registered schema plan", () => {
     const raw = new Database(":memory:");
     raw.exec(`CREATE TABLE conversation_turns (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,7 +103,9 @@ describe("authorized retained conversation scope", () => {
       cli TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     )`);
-    applyConversationScopeMigration(raw);
+    raw.prepare("INSERT INTO conversation_turns (chat_key, role, text) VALUES (?, ?, ?)").run("legacy", "user", "retained history");
+    applyMigrations(raw);
+    expect(raw.prepare("SELECT chat_key, role, text FROM conversation_turns").all()).toEqual([{ chat_key: "legacy", role: "user", text: "retained history" }]);
     const columns = (raw.prepare("PRAGMA table_info(conversation_turns)").all() as Array<{ name: string }>).map((row) => row.name);
     expect(columns).toEqual(expect.arrayContaining(["surface_identity", "owner_key"]));
     const indexes = (raw.prepare("PRAGMA index_list(conversation_turns)").all() as Array<{ name: string }>).map((row) => row.name);

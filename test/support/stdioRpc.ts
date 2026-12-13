@@ -7,6 +7,7 @@ export class StdioRpc {
   private readonly waiters = new Map<number, (message: any) => void>();
   readonly child: ChildProcessWithoutNullStreams;
   stderr = "";
+  readonly updateListeners = new Set<(params: any) => void>();
 
   constructor(dbPath: string, workspaceRoot: string, controlDir: string, extraEnv: NodeJS.ProcessEnv = {}) {
     this.child = spawn(join(process.cwd(), "node_modules/.bin/tsx"), ["test/support/outwardBusyAgent.ts", dbPath, workspaceRoot, controlDir], {
@@ -20,6 +21,7 @@ export class StdioRpc {
         this.buffer = this.buffer.slice(index + 1);
         if (!line.trim()) continue;
         const message = JSON.parse(line);
+        if (message.method === "session/update") this.updateListeners.forEach((listener) => listener(message.params));
         if (message.id !== undefined && this.waiters.has(message.id)) { this.waiters.get(message.id)!(message); this.waiters.delete(message.id); }
       }
     });

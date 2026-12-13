@@ -8,6 +8,7 @@ import { isAbsolute } from "node:path";
 import { openProductionDb, type BridgeDb } from "../db.js";
 import { ContinuationAuthorityError, RunContinuationRunner, buildRunContinuationInstruction, ordinaryWakeBindingAuthorised, acceptedRecoveryTurn, rolloutRecoveryProviderAuthority, listRunContinuations, capacityCompletionProven, type RunContinuation } from "../runContinuation.js";
 import { lookupProviderSession } from "../providers/sessionRuntime.js";
+import { collaborationBindingIdentity } from "../workstreamCollaboration.js";
 import { ScheduledRoutineRunner } from "../scheduledRoutines.js";
 import { prepareInteractiveCliAuth } from "../interactiveCliAuth.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
@@ -79,7 +80,7 @@ export async function resumeOutwardOrdinaryContinuation(
   }
   const origin = db.getRun(wake.originRunId);
   const providerSessionId = lookupProviderSession(db,
-    { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: wake.chatKey }, wake.provider);
+    collaborationBindingIdentity(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: wake.chatKey }, wake.originRunId), wake.provider);
   const recovery = wake.rolloutRecoveryOnly ? rolloutRecoveryProviderAuthority(db, wake) : null;
   const ordinary = !wake.rolloutRecoveryOnly && origin?.status === "done"
     && ordinaryWakeBindingAuthorised(db, wake, origin.session_id, providerSessionId);
@@ -177,7 +178,10 @@ async function main(): Promise<void> {
   try { await prepareInteractiveCliAuth(process.env); }
   catch (error) { console.error("[acp:outward:continuations] API-key verification failed", error); }
   const repository = new OutwardAcpSessionRepository(db.raw);
-  const executor = createProductionOutwardAcpPromptExecutor(db, dbPath, process.env, (id) => repository.get(id));
+  // This process is the supervised owner; only transient Desk clients need
+  // external evidence that it is active before enabling its capabilities.
+  const executor = createProductionOutwardAcpPromptExecutor(db, dbPath,
+    { ...process.env, BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED: "1" }, (id) => repository.get(id));
   const runner = new RunContinuationRunner(db, OUTWARD_ACP_SURFACE, async (wait) => {
     // Failed or ambiguous wakes keep their admitted attachments for inspection;
     // expiry and cancellation own their final cleanup.

@@ -14,6 +14,7 @@ import { resolveCodexAcpCommand } from "./providers/codexAcpConfig.js";
 import { resolveClaudeAcpCommand } from "./providers/claudeAcpConfig.js";
 import { resolveGrokAcpCommand } from "./providers/grokAcpConfig.js";
 import { resolveCursorAcpCommand } from "./providers/cursorAcpConfig.js";
+import { resolveOpenCodeAcpCommand } from "./providers/opencodeAcpConfig.js";
 import { resolveCustomAcpLaunch } from "./providers/externalAcpLaunch.js";
 import type { BotConfig, BotKind, BridgeConfig } from "./types.js";
 
@@ -112,6 +113,11 @@ export function loadBotsConfig(env: Env): Record<BotKind, BotConfig> {
     cursor: {
       token: undefined,
       command: resolveCursorAcpCommand(env),
+      modelPreference: [],
+    },
+    opencode: {
+      token: undefined,
+      command: resolveOpenCodeAcpCommand(env),
       modelPreference: [],
     },
   };

@@ -19,6 +19,7 @@ import { getProviderAdapters } from "./providers/registry.js";
 import { latestDueScheduledOccurrence, type ScheduledRoutine } from "./scheduledRoutines.js";
 import { parseScheduledOccurrenceEvidence, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { getSharedSkillsHomeDir, listLocalCatalog, resolveSkillPaths } from "./skills.js";
+import { defaultSoulPath, normalizeSoulMode } from "./soul.js";
 
 export const MAX_INSPECTION_OUTPUT_CHARS = 32_000;
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -43,6 +44,16 @@ function projectRoot(env: Env): string {
   return env.BRIDGE_PROJECT_DIR?.trim() || ROOT;
 }
 
+/**
+ * Where installed runtime assets (helpers, release manifest, package identity) live. BRIDGE_PROJECT_DIR names the
+ * state/workspace root and may differ from the install (a guest keeps its workspace under /apps while the runtime
+ * is installed elsewhere, perhaps beside a repository with its own package.json), so the install this inspector runs
+ * from is authoritative and the project root is only a fallback.
+ */
+function runtimeRoots(env: Env): string[] {
+  return [...new Set([ROOT, projectRoot(env)])];
+}
+
 function releaseManifestCommit(root: string): string | null {
   try {
     const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8")) as Row;
@@ -51,6 +62,16 @@ function releaseManifestCommit(root: string): string | null {
   } catch {
     return null;
   }
+}
+
+function installedReleaseCommit(root: string): string | null {
+  try {
+    const commit = readFileSync(join(root, "VERSION"), "utf8").trim();
+    if (/^[0-9a-f]{40}$/.test(commit)) return commit;
+  } catch {
+    // Standalone releases identify themselves through the manifest.
+  }
+  return releaseManifestCommit(root);
 }
 
 function dbPath(env: Env): string {
@@ -328,14 +349,15 @@ function skills(env: Env) {
     installedReasonCode="skill_index_unreadable";
   }
   let bundled: string[] = [];
-  try { bundled = listLocalCatalog(projectRoot(env)).map((x)=>x.name).slice(0,24); } catch {}
+  for (const root of runtimeRoots(env)) { try { bundled = listLocalCatalog(root).map((x)=>x.name).slice(0,24); } catch {} if (bundled.length) break; }
   return { installedStatus, installedReasonCode, installed, bundled, root: paths.agentsSkillsDir };
 }
 
 function runtimeCommand(env: Env, name: string, configured?: string): string {
   const requested = configured?.trim();
   if (requested) return requested;
-  return join(projectRoot(env), "bin", name);
+  const roots = runtimeRoots(env);
+  return join(roots.find((root) => existsSync(join(root, "bin", name))) ?? roots[roots.length - 1]!, "bin", name);
 }
 
 function resolveCommandPath(command: string, pathEnv: string | undefined): string {
@@ -363,6 +385,8 @@ function capabilityIndex(s: ReturnType<typeof scope>, env: Env, sk: ReturnType<t
   const sensors = runtimeCommand(env, "agent-bridge-sensors", env.AGENT_BRIDGE_SENSORS_COMMAND);
   const sensorsAvailable = existsSync(sensors);
   const scoped=Boolean(s.chatKey&&s.surface);
+  const soulConfigured = normalizeSoulMode(env.AGENT_BRIDGE_SOUL_MODE) !== "off"
+    && existsSync(env.AGENT_BRIDGE_SOUL_PATH || defaultSoulPath(env.BRIDGE_PROJECT_DIR || process.cwd()));
   const cap=(id:string,status:string,reasonCode:string|null,scope:string,risk:string,authorityRequired:string,iface:string)=>({id,owner:"agent-bridge",status,reasonCode,scope,risk,authorityRequired,interface:iface});
   return [
     cap("runtime-inspection","ready",null,"runtime","read-only","none",`${inspect} --json`),
@@ -371,6 +395,19 @@ function capabilityIndex(s: ReturnType<typeof scope>, env: Env, sk: ReturnType<t
     cap("autonomous-work",s.surface==="telegram:interactive"&&a.status==="ready"?"ready":"unavailable",s.surface!=="telegram:interactive"?"surface_not_supported":a.status==="ready"?null:a.reasonCode,"goal","execution","authenticated owner","first-class autonomy"),
     cap("sensors",sensorsAvailable?"ready":"unavailable",sensorsAvailable?null:"sensor_command_unavailable","runtime","read-only","none",`bash ${sensors}`),
     cap("installed-skills",sk.installedStatus,sk.installedReasonCode,"runtime","read-only","none",sk.root),
+    cap("soul", soulConfigured ? "ready" : "unconfigured", soulConfigured ? null : "soul_not_configured", "runtime", "read-only", "none", "SOUL.md"),
+    // The engine advertises these helpers per Run, only to Runs that hold the authority. Absent from the environment
+    // while the helper exists means "not granted for this Run", which is not the same as not installed.
+    ...([["workstream-collaboration", "AGENT_BRIDGE_WORKSTREAM_COMMAND", "agent-bridge-workstream", "state-change"],
+        ["run-outcome", "AGENT_BRIDGE_OUTCOME_COMMAND", "agent-bridge-outcome", "state-change"],
+        ["run-wait", "AGENT_BRIDGE_WAIT_COMMAND", "agent-bridge-wait", "state-change"],
+        ["scratchpad", "AGENT_BRIDGE_SCRATCH_COMMAND", "agent-bridge-scratch", "state-change"]] as const).map(([id, variable, helper, risk]) => {
+      const granted = env[variable]?.trim();
+      const installed = isExecutable(runtimeCommand(env, helper));
+      return cap(id, granted && isExecutable(granted) ? "ready" : "unavailable",
+        granted ? (isExecutable(granted) ? null : "helper_not_executable") : installed ? "not_granted_for_run" : "helper_not_installed",
+        "run", risk, "current Run authority", granted || runtimeCommand(env, helper));
+    }),
     cap("chat-surfaces","ready",null,"runtime","read-only","none","telegram,discord"),
     cap("provider-execution",ps.some((p)=>p.selected)?"ready":"unknown",ps.some((p)=>p.selected)?null:"no_current_run_context","run","execution","existing bridge authority","resolved provider runtime"),
   ];
@@ -382,7 +419,7 @@ export function buildAgentBridgeInspection(env: Env = process.env) {
   try {
     const schema = Number(db.pragma("user_version",{simple:true}));
     const s=scope(db,env);
-    const commit=releaseManifestCommit(projectRoot(env)) ?? text(env.AGENT_BRIDGE_COMMIT??env.BRIDGE_COMMIT??env.BRIDGE_RELEASE_COMMIT,120);
+    const commit=installedReleaseCommit(ROOT) ?? releaseManifestCommit(projectRoot(env)) ?? text(env.AGENT_BRIDGE_COMMIT??env.BRIDGE_COMMIT??env.BRIDGE_RELEASE_COMMIT,120);
     const ex=execution(db,s);
     const ss=sessions(db,s,env);
     const rs=routines(db,s,env);
@@ -391,7 +428,7 @@ export function buildAgentBridgeInspection(env: Env = process.env) {
     const ps=providers(s,env,commit);
     const caps=capabilityIndex(s,env,sk,a,ps);
     let version: string|null=null;
-    try { version=text((JSON.parse(readFileSync(join(projectRoot(env),"package.json"),"utf8")) as Row).version,40); } catch {}
+    for (const root of runtimeRoots(env)) { try { version=text((JSON.parse(readFileSync(join(root,"package.json"),"utf8")) as Row).version,40); } catch {} if (version) break; }
     const currentSurface=s.surface?.startsWith("telegram:")?"telegram":s.surface?.startsWith("discord:")?"discord":null;
     const serviceStatus = !s.runId ? { status: "unknown", reasonCode: "no_current_run_context" } : ex.activeRuns.some((r)=>r.runId===s.runId) ? { status: "ready", reasonCode: null } : { status: "unknown", reasonCode: "current_run_not_active" };
     return {

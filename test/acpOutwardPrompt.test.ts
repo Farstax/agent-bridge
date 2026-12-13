@@ -258,6 +258,45 @@ describe("outward ACP prompt execution", () => {
     } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("rejects with ACP AUTH_REQUIRED, without provider text, when the provider chain ends on authentication", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-auth-required-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "auth-session", conversationId: "acp:auth", cwd: root });
+      const failWith = (message: string) => new BridgeOutwardAcpPromptExecutor({ db, providerChain: ["codex"] as const, createEngine: () => ({
+        executeSurfaceNeutralTurn: async () => { throw attachProviderFailureEvidence(new Error(message), { promptSubmitted: false }); },
+      }) });
+      const auth = failWith("authentication required: token abc-secret expired");
+      const rejected = await auth.execute({ session, prompt: "hi", signal: new AbortController().signal, onUpdate: () => undefined }).catch((error) => error);
+      expect(rejected).toMatchObject({ code: -32000, data: { reason: "provider_auth_required", provider: "codex" } });
+      expect(JSON.stringify(rejected.data) + rejected.message).not.toMatch(/abc-secret|token/);
+      await auth.shutdown();
+      // Other failures keep the generic execution error.
+      const session2 = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "other-session", conversationId: "acp:other", cwd: root });
+      const other = failWith("segfault in provider");
+      await expect(other.execute({ session: session2, prompt: "hi", signal: new AbortController().signal, onUpdate: () => undefined })).rejects.toMatchObject({ code: -32001 });
+      await other.shutdown();
+    } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("attributes AUTH_REQUIRED to the provider that actually rejected authentication after fallback", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-auth-fallback-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "auth-fb", conversationId: "acp:auth-fb", cwd: root });
+      const executor = new BridgeOutwardAcpPromptExecutor({ db, providerChain: ["claude", "codex"] as const, createEngine: (_s, provider) => ({
+        executeSurfaceNeutralTurn: async (input) => {
+          input.collect(eventType.runStarted({ runId: input.runId, bot: provider, chatId: String(input.chatId), chatKey: input.chatKey, command: provider, cwd: root, model: null }));
+          throw attachProviderFailureEvidence(new Error(provider === "claude" ? "rate limit capacity exhausted" : "authentication required: secret-xyz"), { promptSubmitted: false });
+        },
+      }) });
+      const rejected = await executor.execute({ session, prompt: "hi", signal: new AbortController().signal, onUpdate: () => undefined }).catch((error) => error);
+      expect(rejected).toMatchObject({ code: -32000, data: { reason: "provider_auth_required", provider: "codex" } });   // not the head, claude
+      expect(JSON.stringify(rejected.data) + rejected.message).not.toMatch(/secret-xyz|rate limit/);
+      await executor.shutdown();
+    } finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("emits ordered, metadata-only fallback transitions without provider error text or transcript contamination", async () => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-fallback-notices-"));
     const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });

@@ -65,10 +65,49 @@ the Run owner or exact-owner recovery settles the Run. Admission stays
 fenced while that Stop is pending. Configured global execution capacity uses
 the existing shared coordinator for outward ACP too.
 
-The outward continuation worker resumes only authorised capacity waits.
-Ordinary unattended continuation is not advertised to outward ACP because it
-has no established ACP delivery and recovery contract. The messaging
-continuation owners remain unchanged.
+The supervised outward worker handles authorised capacity waits and ordinary
+Workstream continuations. Ordinary outward continuation and its Run-scoped
+helpers require the existing negotiated capability and per-request consent;
+queued admission preserves that consent. Clients that support this contract
+must send it on their own requests; the MCP adapter uses the same outward
+contract as Desk (#1368). No extra authority store or execution path is needed.
+See [ADR-005](../adr/ADR-005-desk-workstreams-over-outward-acp.md).
+
+### Recovery boundary
+
+Core is an execution coordinator, not a security sandbox. Persist the Run's
+correlation before provider execution; once submission may have occurred, do
+not replay blindly. The shared recovery owner permits at most one
+inspection-first reconciliation per logical Run for uncertain outcomes. If
+still uncertain, settle/report uncertainty rather than trying another route.
+A failed pre-submission admission must not silently discard accepted input.
+Keep the exact lane acquisition fenced through settlement; do not release a
+live owner's fence from another process. On explicit cancellation, contain
+positively attributed Run-owned processes, retaining the fence where ownership
+is uncertain; unrelated or unattributable detached processes are not a basis
+for indiscriminate killing or an indefinite unrelated-process wait. Ordinary
+completion does not promise all detached tools have stopped. These boundaries
+avoid duplicate side effects and preserve independent Workstream progress
+(see #1169, #1330 and ADR-005).
+
+### Workstream collaboration
+
+A Chief of Staff is an ordinary Workstream with durable role context, not a
+new scheduler or privileged agent type. Collaboration reuses Core admission,
+receipts, queues, capacity, session routing and settlement. Discovery, tasks,
+questions, replies, reports, management and optional resumption stay within
+the same exact surface identity and workspace. Native destinations must have
+been genuinely observed and be currently authorised; the active Run and
+actor/session authority are revalidated at consequential operations. No
+cross-surface routing, separate collaboration grants or synthetic native
+conversations. Independent tasks can select provider/model/effort and existing
+or fresh session context without overwriting destination preferences; fresh
+context retains durable specialist knowledge and workspace instructions.
+Questions and reports are passive by default; explicit correlated resumption
+uses ordinary admission. The reason for the same-surface restriction is that
+cross-surface collaboration provides no required user benefit and would add
+authority and delivery machinery. The current acceptance contract and
+remaining installed evidence are tracked in [#1350](https://github.com/Farstax/agent-bridge/issues/1350) and [#1357](https://github.com/Farstax/agent-bridge/issues/1357).
 
 The remaining surface-specific work belongs at the transport boundary:
 

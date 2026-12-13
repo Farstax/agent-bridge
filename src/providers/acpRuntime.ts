@@ -749,7 +749,7 @@ export async function runResolvedAcpProviderTurn(
   if (flushed) options.onProgress?.(flushed);
   answerPreview?.finish(result.stopReason);
   // A side question must not replace the active provider model/effort discovery snapshot.
-  if (!request.readOnlySideQuestion) replaceAcpSessionConfigSnapshot(providerBotKind(providerId), result.configOptions, result.staleSessionConfig);
+  if (!request.readOnlySideQuestion && !request.taskScoped) replaceAcpSessionConfigSnapshot(providerBotKind(providerId), result.configOptions, result.staleSessionConfig);
   let parsed: CliResult;
   try {
     // Final-output selection is part of provider settlement.  Keep it in the
@@ -779,8 +779,13 @@ export async function runResolvedAcpProviderTurn(
     }
   }
   observeSettledTurn?.(result);
+  const effectiveValue = (category: string) => {
+    const value = result.configOptions.find(option => option.category === category)?.currentValue;
+    return typeof value === "string" && value ? value : undefined;
+  };
   return {
     ...parsed,
+    effectiveConfig: { model: effectiveValue("model"), effort: effectiveValue("thought_level") },
     text: redactProviderApiKeySecrets(parsed.text, redactionEnv),
   };
 }

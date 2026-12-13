@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { RunTelemetry } from "../types.js";
-
-export type BotKind = "codex" | "antigravity" | "claude" | "grok" | "cursor";
-export type RouteableBotKind = BotKind | "custom-acp";
+import type { RunTelemetry, BotKind, RouteableBotKind } from "../types.js";
+export type { BotKind, RouteableBotKind } from "../types.js";
 
 export interface BridgeEventBase {
   version: 1;
@@ -36,6 +34,9 @@ export interface RunCompletedEvent extends BridgeEventBase {
   text: string;
   sessionId: string | null;
   telemetry?: RunTelemetry;
+  /** Requested selection and independently confirmed provider configuration. */
+  requestedConfig?: { model?: string; effort?: string };
+  effectiveConfig?: { model?: string; effort?: string };
 }
 
 export interface RunFailedEvent extends BridgeEventBase {
@@ -144,6 +145,8 @@ export const type = {
     text: string;
     sessionId: string | null;
     telemetry?: RunTelemetry;
+    requestedConfig?: RunCompletedEvent["requestedConfig"];
+    effectiveConfig?: RunCompletedEvent["effectiveConfig"];
     threadId?: string;
   }): RunCompletedEvent {
     return {
@@ -152,6 +155,7 @@ export const type = {
       text: fields.text,
       sessionId: fields.sessionId,
       ...(fields.telemetry ? { telemetry: fields.telemetry } : {}),
+      ...(fields.effectiveConfig ? { effectiveConfig: fields.effectiveConfig } : {}),
     };
   },
 
