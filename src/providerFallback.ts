@@ -100,10 +100,10 @@ export class ProviderFallbackChain {
     const idx = Math.min(this.chatActiveIdx.get(chatKey) ?? 0, this.chain.length - 1);
     if (this.chain[idx] === "opencode") return this.isCliAvailable("opencode") ? "opencode" : null;
     for (let candidate = idx; candidate < this.chain.length; candidate += 1) {
-      if (this.isCliAvailable(this.chain[candidate])) return this.chain[candidate];
+      if (this.chain[candidate] !== "opencode" && this.isCliAvailable(this.chain[candidate])) return this.chain[candidate];
     }
     for (let candidate = 0; candidate < idx; candidate += 1) {
-      if (this.isCliAvailable(this.chain[candidate])) return this.chain[candidate];
+      if (this.chain[candidate] !== "opencode" && this.isCliAvailable(this.chain[candidate])) return this.chain[candidate];
     }
     return null;
   }
