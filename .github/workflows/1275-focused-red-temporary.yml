@@ -11,15 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: abbf37008751cc6d2160881f585a2557d6c466ed
+          ref: 9ee8730ed3935aa4e98e8131406ecdc2a9f48b95
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "abbf37008751cc6d2160881f585a2557d6c466ed"
+      - run: test "$(git rev-parse HEAD)" = "9ee8730ed3935aa4e98e8131406ecdc2a9f48b95"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: node scripts/normalize-grok-bin-symlink.mjs
-      - run: npm test -- test/providers.registry.test.ts test/providerApiKeyAuth.test.ts
+      - run: npm test -- test/providers.registry.test.ts test/providerApiKeyAuth.test.ts test/acpSessionConfig.test.ts test/agyAcpHostComponent.test.ts test/providerAcpInstallationPaths.test.ts test/dbSchema.test.ts test/schemaContract.test.ts test/acpSessionMap.test.ts test/acpOutwardServer.test.ts test/acpOutwardWorkstreams.test.ts
       - run: npm run typecheck
         if: always()
