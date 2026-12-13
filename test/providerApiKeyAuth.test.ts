@@ -178,6 +178,11 @@ describe("provider API-key authentication", () => {
     expect(probeEnv!.ANTHROPIC_API_KEY).toBeUndefined();
   });
 
+  it("preserves opt-in custom ACP configuration independently of managed OpenCode", () => {
+    const env = { OPENCODE_CONFIG: "/custom/opencode.json", OPENCODE_TEST_HOME: "/custom/home" };
+    expect(filterProviderCredentialEnv("custom-acp", env)).toMatchObject(env);
+  });
+
   it("isolates and redacts OpenRouter credentials in unrelated provider children", () => {
     const env = { OPENROUTER_API_KEY: "openrouter-test-secret-572" };
     for (const bot of ["codex", "claude", "antigravity", "grok", "cursor", "custom-acp"] as const) {
