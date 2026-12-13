@@ -16,20 +16,21 @@ import {
   resolveProviderExecutable,
 } from "../src/providers/registry.js";
 import type { ProviderId } from "../src/providers/types.js";
+import { getLockedAcpRegistryEntry } from "../src/providers/acpRegistry.js";
 
 describe("provider registry", () => {
   it("exports the canonical provider ids", () => {
-    expect(PROVIDER_IDS).toEqual(["codex", "claude", "agy", "grok", "cursor"]);
+    expect(PROVIDER_IDS).toEqual(["codex", "claude", "agy", "grok", "cursor", "opencode"]);
   });
 
   it("returns all adapters in stable order", () => {
     const adapters = getProviderAdapters();
-    expect(adapters.map((a) => a.id)).toEqual(["codex", "claude", "agy", "grok", "cursor"]);
+    expect(adapters.map((a) => a.id)).toEqual(["codex", "claude", "agy", "grok", "cursor", "opencode"]);
   });
 
   it("returns all routeable adapters in stable order", () => {
     const adapters = getRouteableProviderAdapters();
-    expect(adapters.map((a) => a.id)).toEqual(["codex", "claude", "agy", "grok", "cursor", "custom-acp"]);
+    expect(adapters.map((a) => a.id)).toEqual(["codex", "claude", "agy", "grok", "cursor", "opencode", "custom-acp"]);
   });
 
   it("returns the codex adapter", () => {
@@ -95,6 +96,31 @@ describe("provider registry", () => {
       executable: "/opt/cursor/bin/cursor-agent",
       args: ["acp"],
     });
+  });
+
+  it("routes OpenCode through the release-locked ACP provider without introducing an OpenRouter runtime", () => {
+    const provider = assertProviderId("opencode");
+    expect(isProviderId("openrouter")).toBe(false);
+    expect(getProviderAdapter(provider)).toMatchObject({
+      id: "opencode",
+      displayName: "OpenCode",
+      capabilities: { interactive: true },
+    });
+    expect(acpProviderIdForBotName("opencode")).toBe("opencode");
+    expect(getLockedAcpRegistryEntry(provider)).toMatchObject({
+      id: "opencode-v2",
+      version: "2.3.2",
+      distribution: {
+        binary: {
+          "linux-x86_64": {
+            sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+            args: ["acp"],
+          },
+        },
+      },
+    });
+    expect(supportsReadOnlyBtw("opencode")).toBe(false);
+    expect(supportsToolFreeMode("opencode")).toBe(false);
   });
 
   it("validates known provider ids", () => {

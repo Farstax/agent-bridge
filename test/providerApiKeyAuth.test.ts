@@ -14,6 +14,7 @@ import {
   type ProviderApiKeyProbeExecutor,
 } from "../src/providers/apiKeyAuth.js";
 import type { ProviderId } from "../src/providers/types.js";
+import { assertProviderId } from "../src/providers/registry.js";
 
 // Every provider is ACP-backed now; no native-CLI provider remains to
 // exercise the bounded native probe path.
@@ -28,7 +29,7 @@ afterEach(() => {
 
 describe("provider API-key authentication", () => {
   it("classifies every supported provider and rejects unknown providers", () => {
-    expect(Object.keys(PROVIDER_API_KEY_AUTH).sort()).toEqual(["agy", "claude", "codex", "cursor", "grok"]);
+    expect(Object.keys(PROVIDER_API_KEY_AUTH).sort()).toEqual(["agy", "claude", "codex", "cursor", "grok", "opencode"]);
     expect(getProviderApiKeyCapability("cursor")?.envVar).toBe("CURSOR_API_KEY");
     expect(getProviderApiKeyCapability("claude")?.verification).toBe("bounded_acp_turn");
     expect(getProviderApiKeyCapability("grok")?.verification).toBe("bounded_acp_turn");
@@ -134,6 +135,53 @@ describe("provider API-key authentication", () => {
     expect(probeEnv!.CURSOR_API_KEY).toBe("cursor-acp-secret");
     expect(probeEnv!.TELEGRAM_BOT_TOKEN_CURSOR).toBeUndefined();
     expect(probeEnv!.ANTHROPIC_API_KEY).toBeUndefined();
+  });
+
+  it("isolates and redacts OpenRouter credentials in unrelated provider children", () => {
+    const env = { OPENROUTER_API_KEY: "openrouter-test-secret-572" };
+    for (const bot of ["codex", "claude", "antigravity", "grok", "cursor", "custom-acp"] as const) {
+      expect(filterProviderCredentialEnv(bot, env).OPENROUTER_API_KEY).toBeUndefined();
+    }
+    expect(redactProviderApiKeySecrets("key=openrouter-test-secret-572", env))
+      .toBe("key=[REDACTED_PROVIDER_CREDENTIAL]");
+  });
+
+  it("passes an OpenRouter key only to OpenCode after a successful ACP verification", async () => {
+    const provider = assertProviderId("opencode");
+    const env = {
+      OPENROUTER_API_KEY: "openrouter-test-secret-572",
+      OPENAI_API_KEY: "unrelated-openai-secret",
+      CODEX_API_KEY: "unrelated-codex-secret",
+    };
+    expect(getProviderApiKeyCapability(provider)).toMatchObject({
+      envVar: "OPENROUTER_API_KEY",
+      verification: "bounded_acp_turn",
+    });
+    // Use the existing probe seam; this does not establish real upstream auth.
+    const bot = "opencode" as Parameters<typeof filterProviderCredentialEnv>[0];
+    expect(filterProviderCredentialEnv(bot, env).OPENROUTER_API_KEY).toBeUndefined();
+    await expect(verifyProviderApiKey(provider, {
+      env,
+      acpProbe: async () => { throw new Error("authentication required"); },
+      useCache: false,
+    })).resolves.toBe(false);
+    expect(filterProviderCredentialEnv(bot, env).OPENROUTER_API_KEY).toBeUndefined();
+    let called = false;
+    await expect(verifyProviderApiKey(provider, {
+      env,
+      acpProbe: async (id, probeEnv) => {
+        called = true;
+        expect(id).toBe("opencode");
+        expect(probeEnv.OPENROUTER_API_KEY).toBe(env.OPENROUTER_API_KEY);
+        expect(probeEnv.OPENAI_API_KEY).toBeUndefined();
+        expect(probeEnv.CODEX_API_KEY).toBeUndefined();
+      },
+    })).resolves.toBe(true);
+    expect(called).toBe(true);
+    const child = filterProviderCredentialEnv(bot, env);
+    expect(child.OPENROUTER_API_KEY).toBe(env.OPENROUTER_API_KEY);
+    expect(child.OPENAI_API_KEY).toBeUndefined();
+    expect(child.CODEX_API_KEY).toBeUndefined();
   });
 
   it("does not treat a non-empty ANTHROPIC_API_KEY as proof when the ACP adapter rejects it", async () => {
