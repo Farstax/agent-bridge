@@ -1,4 +1,6 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { killRunOwnedDescendants, readProcessStartTicks, RUN_MARKER_ENV } from "../runOwnedProcesses.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,18 +9,6 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 
 const ACP_AUTH_PROBE_TIMEOUT_MS = 15_000;
 const ACP_AUTH_PROBE_PROMPT = "Reply with exactly OK.";
-
-function killProcessGroup(child: ChildProcess): void {
-  if (child.pid) {
-    try {
-      process.kill(-child.pid, "SIGTERM");
-      return;
-    } catch {
-      // Fall back to the direct child below when the process group is already gone.
-    }
-  }
-  try { child.kill("SIGTERM"); } catch { /* already exited */ }
-}
 
 export interface AcpApiKeyProbeOptions {
   readonly label: string;
@@ -43,14 +33,18 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
     ? options.prepareEnv(root, { ...options.env, HOME: root })
     : { ...options.env, HOME: root };
 
+  const probeId = randomUUID();
   const child = spawn(options.command, [...options.args], {
     cwd: root,
-    env: childEnv,
+    env: { ...childEnv, [RUN_MARKER_ENV]: probeId },
     shell: false,
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
 
+  const known = new Map<number, string>();
+  const startTicks = readProcessStartTicks(child.pid);
+  if (child.pid && startTicks) known.set(child.pid, startTicks);
   let settled = false;
   let timer: NodeJS.Timeout | null = null;
   child.stderr?.on("data", () => { /* drain without logging credential-adjacent diagnostics */ });
@@ -135,7 +129,12 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
     settled = true;
     if (timer) clearTimeout(timer);
     try { child.stdin?.end(); } catch { /* already closed */ }
-    killProcessGroup(child);
-    rmSync(root, { recursive: true, force: true });
+    try {
+      const cleanup = await killRunOwnedDescendants(probeId, 1_000, process.pid, known);
+      if (cleanup !== "absent") throw new Error(`${options.label} ACP auth probe cleanup ${cleanup}`);
+    } finally {
+      for (const stream of child.stdio) stream?.destroy();
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }

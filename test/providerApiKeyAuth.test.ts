@@ -45,15 +45,14 @@ describe("provider API-key authentication", () => {
           FAKE_ACP_REQUIRED_MODEL: freeModel, FAKE_ACP_DESCENDANT_PID_FILE: pidfile },
         selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
       });
-      const pid = Number(readFileSync(pidfile, "utf8"));
+      const { pid, startTicks } = JSON.parse(readFileSync(pidfile, "utf8"));
       expect(pid).toBeGreaterThan(0);
-      expect(() => process.kill(pid, 0)).toThrow();
+      expect(readProcessStartTicks(pid)).not.toBe(startTicks);
     } finally {
       if (existsSync(pidfile)) {
-        const pid = Number(readFileSync(pidfile, "utf8"));
-        // The fixture writes only its own disposable descendant PID.
-        const start = readProcessStartTicks(pid);
-        if (start && readProcessStartTicks(pid) === start) {
+        const { pid, startTicks } = JSON.parse(readFileSync(pidfile, "utf8"));
+        // Clean only the exact process incarnation observed by the fixture.
+        if (startTicks && readProcessStartTicks(pid) === startTicks) {
           try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
         }
       }

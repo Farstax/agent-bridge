@@ -103,7 +103,13 @@ acp.agent({ name: "fake-qualification-acp-agent" })
     const isGrounding = prompt.includes("Agent Bridge repository-grounding qualification.");
     if ((mode === "spawn_descendant" || mode === "auth_probe_descendant") && !isGrounding) {
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
-      writeFileSync(process.env.FAKE_ACP_DESCENDANT_PID_FILE ?? join(process.cwd(), "qualification-descendant.pid"), String(child.pid));
+      if (process.env.FAKE_ACP_DESCENDANT_PID_FILE) {
+        const stat = readFileSync(`/proc/${child.pid}/stat`, "utf8");
+        const startTicks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+        writeFileSync(process.env.FAKE_ACP_DESCENDANT_PID_FILE, JSON.stringify({ pid: child.pid, startTicks }));
+      } else {
+        writeFileSync(join(process.cwd(), "qualification-descendant.pid"), String(child.pid));
+      }
       child.unref();
     }
 

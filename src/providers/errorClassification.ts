@@ -74,6 +74,7 @@ const AUTH_PATTERNS: readonly RegExp[] = [
 ];
 
 const MODEL_UNAVAILABLE_PATTERNS: readonly RegExp[] = [
+  /\bmodel not found:\s*[\w./:-]+/i,
   /model\s+"?[\w./:-]+"?\s+(?:not found|does not exist)/i,
   /Cannot use this model:/i,
   /unknown model\s+[\w./:-]+/i,
