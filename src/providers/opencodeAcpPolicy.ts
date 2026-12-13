@@ -56,7 +56,7 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
   validateRuntime: runtime => assertOpenCodeAcpVersion(runtime.executable),
   childEnv: { exclusiveKeys: ["OPENCODE_CONFIG", "OPENCODE_TEST_HOME"] },
   qualificationEnvKeys: ["OPENCODE_ACP_COMMAND", "OPENROUTER_API_KEY", "XDG_DATA_HOME"],
-  buildChildEnv(request, env) {
+  buildChildEnv(request, env): Record<string, string> {
     const openRouter = usesOpenRouter(request, env);
     const safe = request.executionMode === "safe";
     if (!safe && !openRouter) return { OPENROUTER_API_KEY: "" };

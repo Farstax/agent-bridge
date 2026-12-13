@@ -445,6 +445,13 @@ async function applySessionSettings(
     const next = sessionSetupState(updated).configOptions;
     if (next) configOptions = next;
   }
+  // Later selector changes can invalidate an earlier required model.
+  for (const requested of input.sessionConfig ?? []) {
+    if (isSemanticConfigRequest(requested) && requested.required && requested.explicitValue
+        && !configOptions.some(option => option.category === requested.category && option.currentValue === requested.explicitValue)) {
+      throw new Error(`ACP agent did not confirm required ${requested.category} session configuration`);
+    }
+  }
   return { configOptions, stale };
 }
 

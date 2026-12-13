@@ -7,7 +7,7 @@ import { normalizeAgyModelFamily } from "../effort.js";
 import { isAcpBackedBot } from "../providers/registry.js";
 import { assertConversationIdentity, type ConversationIdentity } from "../conversationIdentity.js";
 
-type BotKind = "codex" | "antigravity" | "claude" | "grok" | "cursor";
+import type { BotKind } from "../types.js";
 
 type AcpSelection = { providerId: string; category: "model" | "thought_level" };
 
@@ -104,10 +104,11 @@ export class SettingsRepository {
                 MAX(claude_consecutive_failures) AS claude,
                 MAX(antigravity_consecutive_failures) AS antigravity,
                 MAX(grok_consecutive_failures) AS grok,
-                MAX(cursor_consecutive_failures) AS cursor
+                MAX(cursor_consecutive_failures) AS cursor,
+                MAX(opencode_consecutive_failures) AS opencode
          FROM bridge_state`
       )
-      .get() as { codex: number; claude: number; antigravity: number; grok: number; cursor: number } | undefined;
+      .get() as { codex: number; claude: number; antigravity: number; grok: number; cursor: number; opencode: number } | undefined;
     if (!row) return [];
     const results: { bot: string; count: number }[] = [];
     if (row.codex > 0) results.push({ bot: "codex", count: row.codex });
@@ -115,6 +116,7 @@ export class SettingsRepository {
     if (row.antigravity > 0) results.push({ bot: "antigravity", count: row.antigravity });
     if (row.grok > 0) results.push({ bot: "grok", count: row.grok });
     if (row.cursor > 0) results.push({ bot: "cursor", count: row.cursor });
+    if (row.opencode > 0) results.push({ bot: "opencode", count: row.opencode });
     return results;
   }
 

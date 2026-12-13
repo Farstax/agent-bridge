@@ -77,7 +77,7 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
       .onRequest(acp.methods.client.session.requestPermission, () => ({
         outcome: { outcome: "cancelled" },
       }))
-      .onNotification(acp.methods.client.session.update, ({ update }) => {
+      .onNotification(acp.methods.client.session.update, ({ params: { update } }) => {
         if (options.selectModel && update.sessionUpdate === "agent_message_chunk"
             && update.content.type === "text") answer += update.content.text;
       });
@@ -102,13 +102,15 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
       });
       if (options.selectModel) {
         const config = session.configOptions?.find((option) => option.category === "model" && option.type === "select");
+        if (!config || config.type !== "select") throw new Error(`${options.label} ACP auth probe has no model selector`);
         const model = config?.options.find((option) => "value" in option && options.selectModel!(option.value));
         if (!config || !model || !("value" in model)) throw new Error(`${options.label} ACP auth probe has no authorized model`);
         if (config.currentValue !== model.value) {
           const selected = await agent.request(acp.methods.agent.session.setConfigOption, {
             sessionId: session.sessionId, configId: config.id, value: model.value,
           });
-          if (!selected.configOptions?.some((option) => option.id === config.id && "currentValue" in option && option.currentValue === model.value)) {
+          const confirmed = selected as { configOptions?: readonly { id: string; currentValue?: unknown }[] };
+          if (!confirmed.configOptions?.some((option) => option.id === config.id && option.currentValue === model.value)) {
             throw new Error(`${options.label} ACP auth probe did not select the authorized model`);
           }
         }
