@@ -1,0 +1,23 @@
+name: OpenCode focused RED (temporary)
+on:
+  push:
+    branches: [test/1275-focused-red]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 176aab4b4fcfd67cce861e489ffbb922010bde5e
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "176aab4b4fcfd67cce861e489ffbb922010bde5e"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: node scripts/normalize-grok-bin-symlink.mjs
+      - run: npm test -- test/providers.registry.test.ts test/providerApiKeyAuth.test.ts
