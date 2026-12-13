@@ -7,6 +7,7 @@
  */
 
 import type { TelegramMessage, BridgeConfig, BotKind, RouteableBotKind } from "./types.js";
+import type { ConversationIdentity } from "./conversationIdentity.js";
 import {
   runCli, runCliAsync, parseCliResult, buildCliInvocation, buildExecutionOptions,
   isCapacityExhaustedError, getNextFallbackModel, toUserMessage, scrubOutputDir,
@@ -69,13 +70,21 @@ function isAcpConfigKind(kind: string): boolean {
   return isAcpBackedBot(kind);
 }
 
-/** The one writer of the persisted model preference (keyed by provider); `null` or "reset" restores the default. */
+/** OpenCode model selection is spending authority for this conversation, not a workspace-wide default. */
+export function modelPreferenceKey(kind: string, identity?: ConversationIdentity): string {
+  return kind === "opencode" && identity
+    ? `model:opencode:${JSON.stringify([identity.surfaceIdentity, identity.chatKey])}`
+    : kind;
+}
+
+/** The one writer of persisted model preferences. */
 export function applyModelSelection(
   db: { setSetting(key: string, value: string | null): void },
   kind: string,
   value: string | null,
+  identity?: ConversationIdentity,
 ): void {
-  db.setSetting(kind, value === null || value === "reset" ? null : value);
+  db.setSetting(modelPreferenceKey(kind, identity), value === null || (kind !== "opencode" && value === "reset") ? null : value);
 }
 
 export function buildModelKeyboard(
@@ -91,7 +100,9 @@ export function buildModelKeyboard(
       && option?.options?.some((candidate) => candidate.value === currentModel)
       && !isAcpSessionConfigValueStale(kind, "model", currentModel),
     );
-    const selected = providerDefaultSelected
+    const selected = kind === "opencode"
+      ? (currentIsAdvertised ? currentModel : null)
+      : providerDefaultSelected
       ? null
       : currentIsAdvertised
         ? currentModel
@@ -125,12 +136,12 @@ export function buildModelKeyboard(
   };
 }
 
-export function buildModelsText(kind: string, { db, config }: { db: BridgeDb; config: BridgeConfig }): string {
+export function buildModelsText(kind: string, { db, config, identity }: { db: BridgeDb; config: BridgeConfig; identity?: ConversationIdentity }): string {
   const bot = (kind in config.bots ? config.bots[kind as BotKind] : undefined) ?? { command: "", modelPreference: [], token: "" };
   if (isAcpConfigKind(kind)) {
     const option = getAcpSessionConfigOption(kind, "model");
-    const saved = db.getSetting(kind);
-    const providerDefaultSelected = isAcpProviderDefaultSelected(db, kind, "model");
+    const saved = db.getSetting(modelPreferenceKey(kind, identity));
+    const providerDefaultSelected = kind === "opencode" ? false : isAcpProviderDefaultSelected(db, kind, "model");
     if (!option) {
       const available = hasAcpSessionConfigSnapshot(kind)
         ? "Available: provider-controlled (no selectable model configuration advertised)"
@@ -148,7 +159,7 @@ export function buildModelsText(kind: string, { db, config }: { db: BridgeDb; co
       && advertised.some((candidate) => candidate.value === saved)
       && !isAcpSessionConfigValueStale(kind, "model", saved),
     );
-    const current = providerDefaultSelected
+    const current = kind === "opencode" ? saved ?? "no model selected" : providerDefaultSelected
       ? `provider default${typeof option.currentValue === "string" ? ` (${option.currentValue})` : ""}`
       : savedAdvertised
         ? saved!
@@ -167,7 +178,7 @@ export function buildModelsText(kind: string, { db, config }: { db: BridgeDb; co
         ].join("\n")
       : "Available: provider-controlled";
     const stale = saved && !savedAdvertised && !providerDefaultSelected
-      ? `\nStored override ${saved} is no longer advertised and is ignored.`
+      ? `\nStored override ${saved} is no longer advertised${kind === "opencode" ? "; select an available model before running" : " and is ignored"}.`
       : "";
     return [
       `[${kind} model settings]`,
