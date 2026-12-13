@@ -2841,7 +2841,7 @@ export class BridgeEngine {
       }
       // One bounded same-provider alternate-model attempt; the alternate attempt
       // never falls back again.
-      if (mayRetry && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && !modelFallback && !taskSelection?.model && recovery.capacityExhausted && this.opts.botConfig.modelPreference.length > 1) {
+      if (mayRetry && this.kind !== "opencode" && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && !modelFallback && !taskSelection?.model && recovery.capacityExhausted && this.opts.botConfig.modelPreference.length > 1) {
         const fallbackModel = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
         if (fallbackModel) {
           this._discardAbandonedAttemptOutcome(laneHandle, runId);
