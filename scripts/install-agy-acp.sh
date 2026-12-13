@@ -39,7 +39,11 @@ IFS=$'\t' read -r VERSION ARCHIVE_URL REGISTRY_CMD ARCHIVE_SHA <<<"$registry_row
 if [[ "$provider" == agy ]]; then
   [[ "$ARCHIVE_URL" == "https://github.com/google-antigravity/antigravity-cli/releases/download/$VERSION/"*".tar.gz" ]] || fail "expected exact-version official release asset"
 else
-  [[ "$ARCHIVE_URL" == "https://opencode.ai/files/bin/$VERSION/opencode-linux-x64.tar.gz" ]] || fail "expected exact-version official release asset"
+  case "$registry_platform" in
+    linux-x86_64) asset_arch=x64 ;;
+    linux-aarch64) asset_arch=arm64 ;;
+  esac
+  [[ "$ARCHIVE_URL" == "https://opencode.ai/files/bin/$VERSION/opencode-linux-$asset_arch.tar.gz" ]] || fail "expected exact-version official release asset"
 fi
 [[ "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ ]] || fail "release lock requires SHA-256"
 

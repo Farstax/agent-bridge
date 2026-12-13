@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 export const OPENCODE_ACP_VERSION = "2.3.2";
 
 export function resolveOpenCodeAcpCommand(env: Record<string, string | undefined> = process.env): string {
-  return env.OPENCODE_ACP_COMMAND?.trim() || "opencode";
+  const configured = env.OPENCODE_ACP_COMMAND?.trim();
+  return configured && configured !== "opencode" ? configured : "/usr/local/bin/opencode";
 }
 
 export function assertOpenCodeAcpVersion(command: string): void {
