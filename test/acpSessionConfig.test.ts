@@ -178,6 +178,21 @@ describe("negotiated ACP session configuration", () => {
     }
   });
 
+  it("rejects a silently substituted required model before any prompt", async () => {
+    let prompts = 0;
+    const agent = acp.agent({ name: "substituted-model" })
+      .onRequest(acp.methods.agent.initialize, async () => ({ protocolVersion: acp.PROTOCOL_VERSION, agentCapabilities: { loadSession: false } }))
+      .onRequest(acp.methods.agent.session.new, async () => ({ sessionId: "session", configOptions }))
+      .onRequest(acp.methods.agent.session.setConfigOption, async () => ({ configOptions }))
+      .onRequest(acp.methods.agent.session.prompt, async () => { prompts++; return { stopReason: "end_turn" }; });
+    await expect(runAcpTurn({
+      peer: agent, cwd: process.cwd(), conversationId: "selection", runId: "run-selection",
+      existingAcpSessionId: null, prompt: "review", executionMode: "safe",
+      sessionConfig: [{ category: "model", explicitValue: "opus", required: true }],
+    })).rejects.toThrow(/did not confirm required model/);
+    expect(prompts).toBe(0);
+  });
+
   it("degrades gracefully when an agent exposes no matching selector", () => {
     expect(planAcpSessionConfig([], [
       { category: "model", preferredValues: ["opus"] },

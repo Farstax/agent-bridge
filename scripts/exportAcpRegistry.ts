@@ -9,7 +9,7 @@ if (outputIndex < 0 || !process.argv[outputIndex + 1]) {
 }
 
 const providers: Partial<Record<ProviderId, ReturnType<typeof getLockedAcpRegistryEntry>>> = {};
-for (const provider of ["agy", "cursor"] as const) {
+for (const provider of ["agy", "cursor", "opencode"] as const) {
   const entry = getLockedAcpRegistryEntry(provider);
   if (!entry) throw new Error(`release-locked ACP registry entry is missing: ${provider}`);
   providers[provider] = entry;

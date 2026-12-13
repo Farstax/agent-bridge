@@ -257,6 +257,8 @@ if [[ "${1:-}" == "--update" ]]; then
   if command -v npm >/dev/null 2>&1; then
     (cd "${REPO_DIR}" && npm install --include=dev)
     (cd "${REPO_DIR}" && npm run build)
+    (cd "${REPO_DIR}" && node_modules/.bin/tsx scripts/exportAcpRegistry.ts --output dist/providers/acpRegistry.locked.json)
+    sudo /bin/bash "${REPO_DIR}/scripts/install-opencode-acp.sh"
   fi
   echo "[update] Agy ACP uses the host-installed agy_acp_server.par; not downloaded by upgrade."
   if [[ -n "${CURSOR_ACP_COMMAND:-}" ]]; then

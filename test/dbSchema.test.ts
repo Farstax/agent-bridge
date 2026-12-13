@@ -42,6 +42,7 @@ describe("database schema versioning", { timeout: 15_000 }, () => {
         "grok_session_id",
         "cursor_session_id",
         "cursor_consecutive_failures",
+        "opencode_consecutive_failures",
       ]));
       const acpBindingColumns = (db.raw.prepare(`PRAGMA table_info(acp_session_bindings)`).all() as Array<{ name: string }>).map((c) => c.name);
       expect(acpBindingColumns).toContain("surface_identity");
