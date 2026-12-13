@@ -25,6 +25,8 @@ const env = { HOME: "/home/test", OPENROUTER_API_KEY: "test-key" };
 describe("OpenCode ACP policy", () => {
   it("isolates native config and account state, enforcing safe-mode denial", () => {
     const child = opencodeAcpPolicy.buildChildEnv!(request, env);
+    expect(child.OPENCODE_CONFIG).toBe("");
+    expect(child.OPENCODE_TEST_HOME).toBe("/home/test");
     expect(child.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1");
     expect(child.XDG_CONFIG_HOME).toContain("empty-config");
     expect(child.XDG_DATA_HOME).toBe("/home/test/.local/share/agent-bridge/opencode-openrouter");

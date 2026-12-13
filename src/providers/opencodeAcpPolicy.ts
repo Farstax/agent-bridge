@@ -22,6 +22,7 @@ const openRouterPolicies = [
 
 function isolatedConfigEnv(root: string, policies: readonly { action: string; resource: string; effect: string }[]): Record<string, string> {
   return {
+    OPENCODE_CONFIG: "",
     OPENCODE_CONFIG_CONTENT: JSON.stringify({ policies }),
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
     OPENCODE_CONFIG_DIR: join(root, "opencode"),
@@ -54,7 +55,6 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
   resolveExecutable: resolveOpenCodeAcpCommand,
   resolveArgs: (_env, entry) => [...(entry.distribution.binary?.["linux-x86_64"]?.args ?? [])],
   validateRuntime: runtime => assertOpenCodeAcpVersion(runtime.executable),
-  childEnv: { exclusiveKeys: ["OPENCODE_CONFIG", "OPENCODE_TEST_HOME"] },
   qualificationEnvKeys: ["OPENCODE_ACP_COMMAND", "OPENROUTER_API_KEY", "XDG_DATA_HOME"],
   buildChildEnv(request, env): Record<string, string> {
     const openRouter = usesOpenRouter(request, env);
@@ -66,6 +66,7 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
         ...(safe ? safePolicies : []),
         ...(openRouter ? openRouterPolicies : []),
       ]),
+      OPENCODE_TEST_HOME: env.HOME?.trim() || homedir(),
       // Account data and native sessions remain OpenCode-owned. API-key
       // runs cannot select cached ChatGPT credentials or vice versa.
       ...(openRouter ? {
@@ -94,7 +95,6 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
       prepareEnv: (root, childEnv) => ({
         ...childEnv,
         ...isolatedConfigEnv(join(root, "config"), [...safePolicies, ...openRouterPolicies]),
-        OPENCODE_CONFIG: "",
         OPENCODE_TEST_HOME: root,
         XDG_DATA_HOME: join(root, "data"),
         XDG_STATE_HOME: join(root, "state"),
