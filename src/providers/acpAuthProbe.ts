@@ -103,8 +103,8 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
       if (options.selectModel) {
         const config = session.configOptions?.find((option) => option.category === "model" && option.type === "select");
         if (!config || config.type !== "select") throw new Error(`${options.label} ACP auth probe has no model selector`);
-        const model = config?.options.find((option) => "value" in option && options.selectModel!(option.value));
-        if (!config || !model || !("value" in model)) throw new Error(`${options.label} ACP auth probe has no authorized model`);
+        const model = config.options.find((option) => "value" in option && options.selectModel!(option.value));
+        if (!model || !("value" in model)) throw new Error(`${options.label} ACP auth probe has no authorized model`);
         if (config.currentValue !== model.value) {
           const selected = await agent.request(acp.methods.agent.session.setConfigOption, {
             sessionId: session.sessionId, configId: config.id, value: model.value,
