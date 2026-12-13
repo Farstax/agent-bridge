@@ -101,9 +101,9 @@ acp.agent({ name: "fake-qualification-acp-agent" })
     if (requiredModel && selectedModel !== requiredModel) throw acp.RequestError.internalError({ message: "requested qualification model was not selected" });
     const prompt = ctx.params.prompt.map((block) => block.type === "text" ? block.text : "").join("");
     const isGrounding = prompt.includes("Agent Bridge repository-grounding qualification.");
-    if (mode === "spawn_descendant" && !isGrounding) {
+    if ((mode === "spawn_descendant" || mode === "auth_probe_descendant") && !isGrounding) {
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
-      writeFileSync(join(process.cwd(), "qualification-descendant.pid"), String(child.pid));
+      writeFileSync(process.env.FAKE_ACP_DESCENDANT_PID_FILE ?? join(process.cwd(), "qualification-descendant.pid"), String(child.pid));
       child.unref();
     }
 
@@ -119,7 +119,7 @@ acp.agent({ name: "fake-qualification-acp-agent" })
       throw acp.RequestError.internalError({ message: "usage limit reached" });
     }
 
-    let text = "native protocol response";
+    let text = prompt === "Reply with exactly OK." ? "OK" : "native protocol response";
     if (isGrounding) {
       const { fact, marker } = readGroundingFixture();
       text = mode === "grounding_omit_instruction" ? fact

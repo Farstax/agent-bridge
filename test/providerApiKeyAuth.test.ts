@@ -1,4 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { runAcpApiKeyProbe } from "../src/providers/acpAuthProbe.js";
+import { readProcessStartTicks } from "../src/runOwnedProcesses.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -28,6 +31,45 @@ afterEach(() => {
 });
 
 describe("provider API-key authentication", () => {
+  it("selects a free model and finishes auth-probe process containment before returning", async () => {
+    const root = mkdtempSync(join(tmpdir(), "acp-auth-probe-owned-"));
+    tempDirs.push(root);
+    const pidfile = join(root, "descendant.pid");
+    const freeModel = "openrouter/example/model:free";
+    try {
+      await runAcpApiKeyProbe({
+        label: "OpenRouter test",
+        command: process.execPath,
+        args: [resolve("node_modules/tsx/dist/cli.mjs"), resolve("test/support/fakeQualificationAcpAgent.ts")],
+        env: { PATH: process.env.PATH, FAKE_ACP_MODE: "auth_probe_descendant",
+          FAKE_ACP_REQUIRED_MODEL: freeModel, FAKE_ACP_DESCENDANT_PID_FILE: pidfile },
+        selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
+      });
+      const pid = Number(readFileSync(pidfile, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      if (existsSync(pidfile)) {
+        const pid = Number(readFileSync(pidfile, "utf8"));
+        // The fixture writes only its own disposable descendant PID.
+        const start = readProcessStartTicks(pid);
+        if (start && readProcessStartTicks(pid) === start) {
+          try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+        }
+      }
+    }
+  }, 20_000);
+
+  it("rejects an auth probe when the advertised catalogue has no free OpenRouter model", async () => {
+    await expect(runAcpApiKeyProbe({
+      label: "OpenRouter test",
+      command: process.execPath,
+      args: [resolve("node_modules/tsx/dist/cli.mjs"), resolve("test/support/fakeQualificationAcpAgent.ts")],
+      env: { PATH: process.env.PATH, FAKE_ACP_REQUIRED_MODEL: "openrouter/example/paid-model" },
+      selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
+    })).rejects.toThrow(/no authorized model/);
+  }, 20_000);
+
   it("classifies every supported provider and rejects unknown providers", () => {
     expect(Object.keys(PROVIDER_API_KEY_AUTH).sort()).toEqual(["agy", "claude", "codex", "cursor", "grok", "opencode"]);
     expect(getProviderApiKeyCapability("cursor")?.envVar).toBe("CURSOR_API_KEY");

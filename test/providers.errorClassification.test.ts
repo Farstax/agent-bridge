@@ -11,6 +11,15 @@ import { isProviderFallbackEligibleError } from "../src/providers/fallbackEligib
 import { getNextFallbackModel, isCapacityExhaustedError } from "../src/cli.js";
 
 describe("provider error classification", () => {
+  it("classifies the pinned OpenCode ACP model error and OpenRouter quota and auth failures", () => {
+    expect(classifyProviderError("opencode", RequestError.invalidParams(
+      { providerId: "openrouter", modelId: "openrouter/example/model:free" },
+      "model not found: openrouter/example/model:free",
+    )).kind).toBe("model_unavailable");
+    expect(classifyProviderError("opencode", new Error("rate limit exceeded (429)")).kind).toBe("capacity_exhausted");
+    expect(classifyProviderError("opencode", new Error("provider authentication required")).kind).toBe("auth_required");
+  });
+
   it("does not treat Claude OAuth refresh contention as a verified auth failure", () => {
     const contention = new Error(
       "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh.",
