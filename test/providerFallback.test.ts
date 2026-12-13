@@ -16,6 +16,19 @@ describe("ProviderFallbackChain", () => {
          () => true);
   });
 
+  it("never selects OpenCode as an automatic fallback or substitutes another provider for explicit OpenCode", () => {
+    let available = true;
+    const c = new ProviderFallbackChain(["codex", "opencode"], db, "telegram:interactive",
+      cli => cli === "opencode" ? available : false);
+    expect(c.peekActiveCli("unselected")).toBeNull();
+    expect(c.nextUntriedAvailable("unselected", new Set(["codex"]))).toBeNull();
+    c.setActiveCli("explicit", "opencode");
+    expect(c.getActiveCli("explicit")).toBe("opencode");
+    expect(c.nextUntriedAvailable("explicit", new Set(["opencode"]))).toBeNull();
+    available = false;
+    expect(c.getActiveCli("explicit")).toBe("opencode");
+  });
+
   describe("getActiveCli", () => {
     it("returns the first CLI in the chain by default", () => {
       expect(chain.getActiveCli("chat:1")).toBe("codex");
