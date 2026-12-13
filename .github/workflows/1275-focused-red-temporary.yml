@@ -11,14 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c1d26b97a25f75e23f2f158824c36433fa4ac02c
+          ref: 95e86b652d73c7e3064f5246e52240961e5e24e4
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "c1d26b97a25f75e23f2f158824c36433fa4ac02c"
+      - run: test "$(git rev-parse HEAD)" = "95e86b652d73c7e3064f5246e52240961e5e24e4"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/providerApiKeyAuth.test.ts test/providers.errorClassification.test.ts test/providerApiKeyAuthRetry.test.ts test/interactiveCliAuthStartup.test.ts test/providerQualification.test.ts test/stagedQualificationEntrypoint.test.ts test/opencodeAcpPolicy.test.ts test/acpSessionConfig.test.ts
+      - run: npm test -- test/providerApiKeyAuth.test.ts -t 'preserves opt-in custom ACP configuration'
       - run: npm run typecheck
         if: always()
