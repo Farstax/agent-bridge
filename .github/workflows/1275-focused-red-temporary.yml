@@ -11,14 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5d36c71b91e33cb588c5944ea57bdad657109211
+          ref: 08ccac63845b1ab916781db1837fd9f4993f6565
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "5d36c71b91e33cb588c5944ea57bdad657109211"
+      - run: test "$(git rev-parse HEAD)" = "08ccac63845b1ab916781db1837fd9f4993f6565"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/providerFallback.test.ts test/providers/selection.test.ts
+      - run: npm test -- test/providerFallback.test.ts test/providers/selection.test.ts test/surfaceNeutralProviderRouter.test.ts test/opencodeAcpPolicy.test.ts test/providerApiKeyAuth.test.ts test/acpSessionConfig.test.ts
       - run: npm run typecheck
         if: always()
