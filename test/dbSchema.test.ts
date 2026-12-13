@@ -82,6 +82,27 @@ describe("database schema versioning", { timeout: 15_000 }, () => {
     }
   });
 
+  it("preserves scoped OpenCode failure recovery using the existing provider-state schema", () => {
+    const db = openDb(":memory:");
+    try {
+      const columns = db.raw.pragma("table_info(bridge_state)") as Array<{ name: string }>;
+      if (columns.some(column => column.name === "opencode_consecutive_failures")) {
+        db.raw.exec("ALTER TABLE bridge_state DROP COLUMN opencode_consecutive_failures");
+      }
+      const a = { surfaceIdentity: "acp:outward", chatKey: "a" };
+      const b = { surfaceIdentity: "acp:outward", chatKey: "b" };
+      expect(db.incrementFailures(a, "opencode")).toBe(1);
+      expect(db.incrementFailures(a, "opencode")).toBe(2);
+      expect(db.incrementFailures(b, "opencode")).toBe(1);
+      expect(db.incrementFailures(a, "codex")).toBe(1);
+      expect(db.getMaxConsecutiveFailures()).toContainEqual({ bot: "opencode", count: 2 });
+      db.resetFailures(a, "opencode");
+      expect(db.getMaxConsecutiveFailures()).toContainEqual({ bot: "opencode", count: 1 });
+      db.resetFailures(b, "opencode");
+      expect(db.getMaxConsecutiveFailures()).toEqual([{ bot: "codex", count: 1 }]);
+    } finally { db.close(); }
+  });
+
   it("keeps a fresh database at the current version after an idempotent reopen", () => {
     const fixture = tempDbPath("fresh");
     try {
