@@ -13,12 +13,12 @@ jobs:
         with:
           ref: feature/1275-opencode-acp
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "d0f0a3dd5992d810bb918aaa92516b0cb0b6b141"
+      - run: test "$(git rev-parse HEAD)" = "07197f504bcc33c529140248c8406219bccfe798"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/dbSchema.test.ts test/schemaContract.test.ts test/rolloutHelper.test.ts
+      - run: npm test -- test/interactiveCliAvailability.test.ts test/config.test.ts test/providers/doctor.test.ts test/upgradeQualificationFull.test.ts
       - run: npm run typecheck
         if: always()
