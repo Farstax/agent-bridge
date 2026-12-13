@@ -16,13 +16,13 @@ import { withPassiveSurroundingContext } from "./workspaceContext.js";
 import type { ConversationIdentity } from "./conversationIdentity.js";
 import { RUN_CONTINUATION_PREFIX, listRunContinuations } from "./runContinuation.js";
 
-export type CliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "custom-acp";
+export type CliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "opencode" | "custom-acp";
 export type InteractiveCommandRegistration = {
   commands: Array<{ command: string; description: string }>;
   scope?: { type: "all_group_chats" | "all_chat_administrators" } | { type: "chat" | "chat_administrators"; chat_id: number };
 };
 
-const VALID_CLI_KINDS: CliKind[] = ["codex", "claude", "antigravity", "grok", "cursor", "custom-acp"];
+const VALID_CLI_KINDS: CliKind[] = ["codex", "claude", "antigravity", "grok", "cursor", "opencode", "custom-acp"];
 const DEFAULT_CLI: CliKind = "codex";
 const DEFAULT_AUTHENTICATED_CLI_KINDS = new Set<CliKind>(["codex", "claude", "antigravity"]);
 

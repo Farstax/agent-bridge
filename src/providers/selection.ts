@@ -17,6 +17,7 @@ const PROVIDER_TO_CHAIN_KIND: Record<ProviderId, ChainCliKind> = {
   agy: "antigravity",
   grok: "grok",
   cursor: "cursor",
+  opencode: "opencode",
   "custom-acp": "custom-acp",
 };
 

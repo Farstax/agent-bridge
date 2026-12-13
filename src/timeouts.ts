@@ -17,6 +17,7 @@ const DEFAULTS: Record<BotKind | "custom-acp", PerKindDefaults> = {
   claude:      { cliTimeoutMs: 0, cliIdleTimeoutMs: DEFAULT_PROVIDER_IDLE_TIMEOUT_MS },
   grok:        { cliTimeoutMs: 0, cliIdleTimeoutMs: DEFAULT_PROVIDER_IDLE_TIMEOUT_MS },
   cursor:      { cliTimeoutMs: 0, cliIdleTimeoutMs: DEFAULT_PROVIDER_IDLE_TIMEOUT_MS },
+  opencode:    { cliTimeoutMs: 0, cliIdleTimeoutMs: DEFAULT_PROVIDER_IDLE_TIMEOUT_MS },
   "custom-acp": { cliTimeoutMs: 0, cliIdleTimeoutMs: DEFAULT_PROVIDER_IDLE_TIMEOUT_MS },
 };
 

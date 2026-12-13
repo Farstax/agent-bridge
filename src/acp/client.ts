@@ -420,6 +420,9 @@ async function applySessionSettings(
         // ACP returns the complete configuration set after every change. Replace,
         // never merge, so dependent selectors cannot leave stale local state.
         if (next) configOptions = next;
+        if (requested.required && (!next || !next.some(candidate => candidate.id === selection.configId && candidate.currentValue === selection.value))) {
+          throw new Error(`ACP agent did not confirm required ${selection.category} session configuration`);
+        }
       }
       continue;
     }

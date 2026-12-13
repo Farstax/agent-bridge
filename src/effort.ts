@@ -33,6 +33,7 @@ const ENV_KEYS: Record<BotKind, string> = {
   antigravity: "ANTIGRAVITY_EFFORT",
   grok: "GROK_EFFORT",
   cursor: "CURSOR_EFFORT",
+  opencode: "OPENCODE_EFFORT",
 };
 
 function isAcpEffortKind(kind: RouteableBotKind): boolean {

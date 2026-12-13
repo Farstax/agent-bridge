@@ -68,7 +68,7 @@ export class ProviderFallbackChain {
     return this.chain[idx];
   }
 
-  private clearUnavailableGatedPreference(chatKey: string, cli: "grok" | "cursor"): void {
+  private clearUnavailableGatedPreference(chatKey: string, cli: "grok" | "cursor" | "opencode"): void {
     try {
       this.db.raw
         .prepare(`UPDATE bridge_state SET interactive_cli_preference = NULL WHERE surface_identity = ? AND chat_id = ? AND interactive_cli_preference = ?`)
@@ -79,7 +79,7 @@ export class ProviderFallbackChain {
   setActiveCli(chatKey: string, cli: string): void {
     // Discord writes the preference before calling this method. Reject and scrub
     // unavailable status-gated providers before chain membership is checked.
-    if ((cli === "grok" || cli === "cursor") && !this.isCliAvailable(cli)) {
+    if ((cli === "grok" || cli === "cursor" || cli === "opencode") && !this.isCliAvailable(cli)) {
       this.clearUnavailableGatedPreference(chatKey, cli);
       return;
     }

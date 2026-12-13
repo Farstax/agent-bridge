@@ -27,6 +27,8 @@ export interface AcpApiKeyProbeOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly authenticateMethodId?: string;
   readonly sessionMeta?: Readonly<Record<string, unknown>>;
+  /** When probing a metered model catalogue, authorize only an advertised matching model. */
+  readonly selectModel?: (value: string) => boolean;
   readonly prepareEnv?: (root: string, env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
 }
 
@@ -70,11 +72,15 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
       Writable.toWeb(child.stdin),
       Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
     );
+    let answer = "";
     const client = acp.client({ name: "agent-bridge-auth-probe" })
       .onRequest(acp.methods.client.session.requestPermission, () => ({
         outcome: { outcome: "cancelled" },
       }))
-      .onNotification(acp.methods.client.session.update, () => undefined);
+      .onNotification(acp.methods.client.session.update, ({ update }) => {
+        if (options.selectModel && update.sessionUpdate === "agent_message_chunk"
+            && update.content.type === "text") answer += update.content.text;
+      });
 
     const probe = client.connectWith(stream, async (agent) => {
       const initialized = await agent.request(acp.methods.agent.initialize, {
@@ -94,10 +100,26 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
         cwd: root,
         mcpServers: [],
       });
+      if (options.selectModel) {
+        const config = session.configOptions?.find((option) => option.category === "model" && option.type === "select");
+        const model = config?.options.find((option) => "value" in option && options.selectModel!(option.value));
+        if (!config || !model || !("value" in model)) throw new Error(`${options.label} ACP auth probe has no authorized model`);
+        if (config.currentValue !== model.value) {
+          const selected = await agent.request(acp.methods.agent.session.setConfigOption, {
+            sessionId: session.sessionId, configId: config.id, value: model.value,
+          });
+          if (!selected.configOptions?.some((option) => option.id === config.id && "currentValue" in option && option.currentValue === model.value)) {
+            throw new Error(`${options.label} ACP auth probe did not select the authorized model`);
+          }
+        }
+      }
       const result = await agent.request(acp.methods.agent.session.prompt, {
         sessionId: session.sessionId,
         prompt: [{ type: "text", text: ACP_AUTH_PROBE_PROMPT }],
       });
+      if (options.selectModel && (result.stopReason !== "end_turn" || answer.trim() !== "OK")) {
+        throw new Error(`${options.label} ACP auth probe did not complete a verified answer`);
+      }
       if (result.stopReason === "cancelled") {
         throw new Error(`${options.label} ACP auth probe was cancelled`);
       }

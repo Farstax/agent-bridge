@@ -54,6 +54,7 @@ const CAPACITY_PATTERNS: Readonly<Record<ProviderId, readonly RegExp[]>> = {
     /rate limit/i,
     /Upgrade your plan to continue/i,
   ],
+  opencode: [/\brate limit\b/i, /\b429\b/, /quota (?:reached|exceeded)/i, /\b402\b.*Payment Required/i],
   "custom-acp": [],
 };
 
