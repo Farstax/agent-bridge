@@ -114,7 +114,7 @@ describe("outward ACP commands", () => {
     onTestFinished(() => { clearAcpSessionConfigSnapshot("opencode"); vi.unstubAllEnvs(); });
     const free = "openrouter/example/free-model:free";
     const paid = "openrouter/example/paid-model";
-    const { run, db } = setup({ chain: ["opencode"], prepareConfig: async () => {
+    const { run, db, repo, root } = setup({ chain: ["opencode"], prepareConfig: async () => {
       replaceAcpSessionConfigSnapshot("opencode", [{
         id: "model", type: "select", category: "model", currentValue: free,
         options: [{ value: free, name: "Example Free" }, { value: paid, name: "Example Paid" },
@@ -124,9 +124,13 @@ describe("outward ACP commands", () => {
     const choices = (await run({ command: "models" })).options!;
     expect(choices.map(choice => choice.label)).toEqual(["Example Free (Free)", "Example Paid (Check pricing)"]);
     await run({ command: "models", select: choices[0].token });
-    expect(db.getSetting("opencode")).toBe(free);
-    await run({ command: "models", select: choices[1].token });
-    expect(db.getSetting("opencode")).toBe(paid);
+    repo.create({ sessionId: "s2", conversationId: "acp:c2", cwd: root });
+    const other = await run({ sessionId: "s2", command: "models" });
+    expect(other.options?.some(choice => choice.selected)).toBe(false);
+    await run({ sessionId: "s2", command: "models", select: choices[1].token });
+    expect((await run({ command: "models" })).options?.find(choice => choice.selected)?.token).toBe(choices[0].token);
+    expect((await run({ sessionId: "s2", command: "models" })).options?.find(choice => choice.selected)?.token).toBe(choices[1].token);
+    expect(db.getSetting("opencode")).toBeNull();
   });
 
   it("does not advertise OpenCode as automatic fallback for an unselected Workstream", () => {
