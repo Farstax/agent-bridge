@@ -13,6 +13,7 @@ import { listRunContinuations, requestRunContinuation } from "../src/runContinua
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
 import { AcpCommands, type AcpCommandOptions } from "../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
+import { setUserCliPreference } from "../src/interactiveBot.js";
 import type { BotKind, BridgeConfig } from "../src/types.js";
 
 const roots: string[] = [];
@@ -131,6 +132,15 @@ describe("outward ACP commands", () => {
   it("does not advertise OpenCode as automatic fallback for an unselected Workstream", () => {
     const { exec, repo } = setup({ chain: ["codex", "opencode"], available: ["opencode"] });
     expect(exec.status(repo.get("s1")!)).toMatchObject({ selectedProvider: "codex", nextProvider: null });
+  });
+
+  it("rejects an explicitly selected OpenCode after its connection is removed", async () => {
+    const { app, db, exec, repo, prompts } = setup({ chain: ["codex", "claude"] });
+    setUserCliPreference(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" }, "opencode");
+    expect(exec.status(repo.get("s1")!)).toMatchObject({ selectedProvider: "opencode", nextProvider: "opencode" });
+    await expect(connectWithAcpInitialization(acp.client({ name: "generic" }), app, agent =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "do not run" }] }))).rejects.toThrow();
+    expect(prompts).toEqual([]);
   });
 
   it("projects provider-aware command availability from one status snapshot", async () => {
