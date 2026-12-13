@@ -1,5 +1,5 @@
-import { writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { getLockedAcpRegistryEntry } from "../src/providers/acpRegistry.js";
 import type { ProviderId } from "../src/providers/types.js";
 
@@ -16,4 +16,5 @@ for (const provider of ["agy", "cursor", "opencode"] as const) {
 }
 
 const output = resolve(process.argv[outputIndex + 1]);
+mkdirSync(dirname(output), { recursive: true });
 writeFileSync(output, `${JSON.stringify({ schema_version: 1, providers }, null, 2)}\n`, { mode: 0o644 });
