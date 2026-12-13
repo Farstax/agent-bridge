@@ -32,6 +32,7 @@ const config = {
   bots: {
     codex: { command: "codex", modelPreference: [], token: "" },
     claude: { command: "claude", modelPreference: [], token: "" },
+    opencode: { command: "opencode", modelPreference: [], token: "" },
   },
 } as unknown as BridgeConfig;
 
@@ -104,6 +105,32 @@ describe("outward ACP commands", () => {
     expect(discover).toHaveBeenCalledTimes(2);
     expect(discover).toHaveBeenNthCalledWith(1, expect.objectContaining({ cwd: expect.any(String) }), "codex", "models");
     expect(discover).toHaveBeenNthCalledWith(2, expect.objectContaining({ cwd: expect.any(String) }), "codex", "effort");
+  });
+
+  it("offers exact OpenRouter models with known free choices and no unapproved default or native account", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    clearAcpSessionConfigSnapshot("opencode");
+    onTestFinished(() => { clearAcpSessionConfigSnapshot("opencode"); vi.unstubAllEnvs(); });
+    const free = "openrouter/example/free-model:free";
+    const paid = "openrouter/example/paid-model";
+    const { run, db } = setup({ chain: ["opencode"], prepareConfig: async () => {
+      replaceAcpSessionConfigSnapshot("opencode", [{
+        id: "model", type: "select", category: "model", currentValue: free,
+        options: [{ value: free, name: "Example Free" }, { value: paid, name: "Example Paid" },
+          { value: "openai/gpt", name: "Native account" }],
+      }]);
+    } });
+    const choices = (await run({ command: "models" })).options!;
+    expect(choices.map(choice => choice.label)).toEqual(["Example Free (Free)", "Example Paid (Check pricing)"]);
+    await run({ command: "models", select: choices[0].token });
+    expect(db.getSetting("opencode")).toBe(free);
+    await run({ command: "models", select: choices[1].token });
+    expect(db.getSetting("opencode")).toBe(paid);
+  });
+
+  it("does not advertise OpenCode as automatic fallback for an unselected Workstream", () => {
+    const { exec, repo } = setup({ chain: ["codex", "opencode"], available: ["opencode"] });
+    expect(exec.status(repo.get("s1")!)).toMatchObject({ selectedProvider: "codex", nextProvider: null });
   });
 
   it("projects provider-aware command availability from one status snapshot", async () => {
