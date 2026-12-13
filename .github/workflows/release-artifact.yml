@@ -399,7 +399,14 @@ jobs:
           if not components:
               raise SystemExit("archived release declares no host components")
           for component in components:
-              lines = [line.strip() for line in (root / component["installer"]).read_text().splitlines() if "host_component_health=" in line]
+              installer = root / component["installer"]
+              if component["id"] == "opencode-acp":
+                  # The OpenCode entry point passes health checks to the shared installer.
+                  wrapper = 'exec /bin/bash "$(dirname "${BASH_SOURCE[0]}")/install-agy-acp.sh" --opencode "$@"'
+                  if installer.read_text().splitlines() != ["#!/usr/bin/env bash", "set -euo pipefail", wrapper]:
+                      raise SystemExit("archived OpenCode installer does not delegate to the shared installer")
+                  installer = installer.with_name("install-agy-acp.sh")
+              lines = [line.strip() for line in installer.read_text().splitlines() if "host_component_health=" in line]
               if len(lines) != 1:
                   raise SystemExit(f"archived {component['id']} installer must emit exactly one health marker")
               if not lines[0].startswith("printf '"):
