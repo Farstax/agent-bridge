@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c4e8535fbfe7b4d0be8c3f7fe4306fbbf57c5089
+          ref: 9a15c78e18454b99b0a894846d96e062c4dbee14
           persist-credentials: false
       - run: test "$(git rev-parse HEAD)" = "c4e8535fbfe7b4d0be8c3f7fe4306fbbf57c5089"
       - uses: actions/setup-node@v4
