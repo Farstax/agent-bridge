@@ -375,15 +375,20 @@ function interactiveRoute(
     fallbackChain.setActiveCli(chatKey, wake?.provider ?? getUserCliPreference(db, identity));
   }
   const selected = collaboration?.resumeProvider ?? collaboration?.provider;
+  const preferred = getStoredCliPreference(db, identity);
+  const explicitOpenCode = (wake?.provider ?? selected ?? preferred) === "opencode";
+  if (explicitOpenCode && !fallbackChain.configuredChain().includes("opencode")) {
+    throw new Error("OpenCode provider not configured; reconnect or explicitly select another provider");
+  }
   const provider = wake?.provider ?? (independent
     ? (selected && engines[selected] && fallbackChain.configuredChain().includes(selected) ? selected
-      : fallbackChain.getChain().find(candidate => candidate === getStoredCliPreference(db, identity)) ?? fallbackChain.getChain()[0] ?? fallbackChain.configuredChain()[0])
+      : fallbackChain.getChain().find(candidate => candidate === preferred) ?? fallbackChain.getChain().find(candidate => candidate !== "opencode") ?? fallbackChain.configuredChain()[0])
     : fallbackChain.getActiveCli(chatKey)) as CliKind;
   const engine = engines[provider];
   if (!engine) throw new Error(`No engine configured for CLI ${provider}`);
   const deferCapacity = deps.deferCapacity === true;
   return { engine, routing: {
-    providers: fallbackChain.configuredChain().filter((candidate): candidate is CliKind => isValidCliKind(candidate) && !!engines[candidate]),
+    providers: fallbackChain.configuredChain().filter((candidate): candidate is CliKind => isValidCliKind(candidate) && !!engines[candidate] && (provider === "opencode" ? candidate === provider : candidate !== "opencode")),
     available: candidate => fallbackChain.getChain().includes(candidate),
     engineForProvider: candidate => {
       const target = engines[candidate];

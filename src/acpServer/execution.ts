@@ -973,6 +973,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       if (collaborationKey) taskExecution = collaborationTaskExecution(db, collaborationKey);
       provider = input.ordinaryResume?.provider ?? taskExecution?.provider ?? this.selectedProvider(input.session);
+      if (provider === "opencode" && !this.options.providerChain.includes(provider)) {
+        throw new Error("OpenCode provider not configured; reconnect or explicitly select another provider");
+      }
     } catch (error) {
       executionCapacity.release();
       if (!queued && db.ownsLock(lane)) db.unlock(lane);
