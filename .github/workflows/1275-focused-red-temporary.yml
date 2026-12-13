@@ -11,14 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: aa0634eb61c088afcccee6c940c62e87430f214d
+          ref: 0826854908b8f74055e0f721d08a887fa160f620
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "aa0634eb61c088afcccee6c940c62e87430f214d"
+      - run: test "$(git rev-parse HEAD)" = "0826854908b8f74055e0f721d08a887fa160f620"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/providers.registry.test.ts test/providerApiKeyAuth.test.ts test/acpSessionConfig.test.ts test/agyAcpHostComponent.test.ts test/providerAcpInstallationPaths.test.ts test/dbSchema.test.ts test/schemaContract.test.ts test/acpSessionMap.test.ts test/acpOutwardServer.test.ts test/acpOutwardWorkstreams.test.ts test/providers/selection.test.ts test/providers.errorClassification.test.ts test/providerQualificationRouting.test.ts test/providerAvailabilityHotPath.test.ts test/acpConfigDiscovery.test.ts test/providerFallback.test.ts test/opencodeAcpPolicy.test.ts
+      - run: npm test -- test/stagedQualificationEntrypoint.test.ts -t 'qualifies the explicitly requested model'
       - run: npm run typecheck
         if: always()
