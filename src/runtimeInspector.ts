@@ -19,6 +19,7 @@ import { getProviderAdapters } from "./providers/registry.js";
 import { latestDueScheduledOccurrence, type ScheduledRoutine } from "./scheduledRoutines.js";
 import { parseScheduledOccurrenceEvidence, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { getSharedSkillsHomeDir, listLocalCatalog, resolveSkillPaths } from "./skills.js";
+import { defaultSoulPath, normalizeSoulMode } from "./soul.js";
 
 export const MAX_INSPECTION_OUTPUT_CHARS = 32_000;
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -384,6 +385,8 @@ function capabilityIndex(s: ReturnType<typeof scope>, env: Env, sk: ReturnType<t
   const sensors = runtimeCommand(env, "agent-bridge-sensors", env.AGENT_BRIDGE_SENSORS_COMMAND);
   const sensorsAvailable = existsSync(sensors);
   const scoped=Boolean(s.chatKey&&s.surface);
+  const soulConfigured = normalizeSoulMode(env.AGENT_BRIDGE_SOUL_MODE) !== "off"
+    && existsSync(env.AGENT_BRIDGE_SOUL_PATH || defaultSoulPath(env.BRIDGE_PROJECT_DIR || process.cwd()));
   const cap=(id:string,status:string,reasonCode:string|null,scope:string,risk:string,authorityRequired:string,iface:string)=>({id,owner:"agent-bridge",status,reasonCode,scope,risk,authorityRequired,interface:iface});
   return [
     cap("runtime-inspection","ready",null,"runtime","read-only","none",`${inspect} --json`),
@@ -392,6 +395,7 @@ function capabilityIndex(s: ReturnType<typeof scope>, env: Env, sk: ReturnType<t
     cap("autonomous-work",s.surface==="telegram:interactive"&&a.status==="ready"?"ready":"unavailable",s.surface!=="telegram:interactive"?"surface_not_supported":a.status==="ready"?null:a.reasonCode,"goal","execution","authenticated owner","first-class autonomy"),
     cap("sensors",sensorsAvailable?"ready":"unavailable",sensorsAvailable?null:"sensor_command_unavailable","runtime","read-only","none",`bash ${sensors}`),
     cap("installed-skills",sk.installedStatus,sk.installedReasonCode,"runtime","read-only","none",sk.root),
+    cap("soul", soulConfigured ? "ready" : "unconfigured", soulConfigured ? null : "soul_not_configured", "runtime", "read-only", "none", "SOUL.md"),
     // The engine advertises these helpers per Run, only to Runs that hold the authority. Absent from the environment
     // while the helper exists means "not granted for this Run", which is not the same as not installed.
     ...([["workstream-collaboration", "AGENT_BRIDGE_WORKSTREAM_COMMAND", "agent-bridge-workstream", "state-change"],

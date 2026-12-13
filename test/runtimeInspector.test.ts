@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { join } from "node:path";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openDb } from "../src/db.js";
 import { claimScheduledRoutineOccurrence, createScheduledRoutine } from "../src/scheduledRoutines.js";
@@ -19,6 +19,27 @@ function fixture() {
 }
 
 describe("runtime inspector", () => {
+  it("reports a configured but absent optional SOUL as unconfigured", () => {
+    const { dir, path, db } = fixture();
+    const soulPath = join(dir, "prompt", "SOUL.md");
+    const env = { DB_PATH: path, HOME: dir, AGENT_BRIDGE_SOUL_PATH: soulPath, AGENT_BRIDGE_SOUL_MODE: "full" };
+    const inspect = () => renderAgentBridgeInspection(["capabilities", "--json"], env);
+    const soul = (output: string) => JSON.parse(output).capabilities.find(({ id }: { id: string }) => id === "soul");
+    try {
+      expect(soul(inspect())).toMatchObject({ status: "unconfigured", reasonCode: "soul_not_configured" });
+      expect(existsSync(soulPath)).toBe(false);
+
+      mkdirSync(join(dir, "prompt"));
+      writeFileSync(soulPath, "Private workspace prompt");
+      const configured = inspect();
+      expect(soul(configured)).toMatchObject({ status: "ready", reasonCode: null });
+      expect(configured).not.toContain("Private workspace prompt");
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("projects representative runtime state without exposing secret-bearing fields", () => {
     const { dir, path, db } = fixture();
     try {

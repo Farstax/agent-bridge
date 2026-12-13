@@ -253,13 +253,17 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         }
       }
 
-      if (options.permissionOn && text.includes(options.permissionOn)) {
-        await ctx.client.request(acp.methods.client.session.requestPermission, {
+      const permissionLog = process.env.FAKE_ACP_PERMISSION_LOG;
+      const permissionKinds: Array<"read" | "edit"> = permissionLog ? ["read", "edit"]
+        : options.permissionOn && text.includes(options.permissionOn) ? ["edit"] : [];
+      const decisions: Record<string, string> = {};
+      for (const kind of permissionKinds) {
+        const { outcome } = await ctx.client.request(acp.methods.client.session.requestPermission, {
           sessionId: ctx.params.sessionId,
           toolCall: {
-            toolCallId: "call-perm",
-            title: "Edit file",
-            kind: "edit",
+            toolCallId: `call-perm-${kind}`,
+            title: kind === "read" ? "Read file" : "Edit file",
+            kind,
             status: "pending",
           },
           options: [
@@ -267,6 +271,14 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
             { optionId: "reject", name: "Reject once", kind: "reject_once" },
           ],
         });
+        decisions[kind] = outcome.outcome === "selected" ? outcome.optionId : outcome.outcome;
+      }
+      if (permissionLog) {
+        appendFileSync(permissionLog, JSON.stringify({
+          runId: process.env.AGENT_BRIDGE_RUN_ID,
+          provider: process.env.AGENT_BRIDGE_PROVIDER,
+          ...decisions,
+        }) + "\n");
       }
 
       for (const notice of options.notices ?? []) {
