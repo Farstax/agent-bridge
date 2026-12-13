@@ -12,6 +12,7 @@ import type { BotKind } from "../types.js";
 type AcpSelection = { providerId: string; category: "model" | "thought_level" };
 
 const pollingKey = (bot: string) => `$polling:${bot}`;
+const openCodeFailureKey = (identity: ConversationIdentity) => `$failures:opencode:${JSON.stringify([identity.surfaceIdentity, identity.chatKey])}`;
 
 function acpSelectionForKey(key: string): AcpSelection | null {
   if (isAcpBackedBot(key)) return { providerId: key, category: "model" };
@@ -76,6 +77,10 @@ export class SettingsRepository {
 
   incrementFailures(identity: ConversationIdentity, bot: BotKind): number {
     assertConversationIdentity(identity);
+    if (bot === "opencode") {
+      const row = this.db.prepare("INSERT INTO settings (key, value) VALUES (?, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(COALESCE(value, '0') AS INTEGER) + 1 RETURNING CAST(value AS INTEGER) AS n").get(openCodeFailureKey(identity)) as { n: number };
+      return row.n;
+    }
     const col = `${bot}_consecutive_failures`;
     this.db
       .prepare(
@@ -91,6 +96,10 @@ export class SettingsRepository {
 
   resetFailures(identity: ConversationIdentity, bot: BotKind): void {
     assertConversationIdentity(identity);
+    if (bot === "opencode") {
+      this.db.prepare("DELETE FROM settings WHERE key = ?").run(openCodeFailureKey(identity));
+      return;
+    }
     const col = `${bot}_consecutive_failures`;
     this.db
       .prepare(`UPDATE bridge_state SET ${col} = 0 WHERE surface_identity = ? AND chat_id = ?`)
@@ -105,7 +114,7 @@ export class SettingsRepository {
                 MAX(antigravity_consecutive_failures) AS antigravity,
                 MAX(grok_consecutive_failures) AS grok,
                 MAX(cursor_consecutive_failures) AS cursor,
-                MAX(opencode_consecutive_failures) AS opencode
+                (SELECT MAX(CAST(value AS INTEGER)) FROM settings WHERE key GLOB '$failures:opencode:*') AS opencode
          FROM bridge_state`
       )
       .get() as { codex: number; claude: number; antigravity: number; grok: number; cursor: number; opencode: number } | undefined;
