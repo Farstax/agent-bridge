@@ -11,14 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: a998fa62c1eb6be786622a6a0ab8cfa10011be2f
+          ref: ac1099667ec324d97e3b876d045a4b687266c800
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "a998fa62c1eb6be786622a6a0ab8cfa10011be2f"
+      - run: test "$(git rev-parse HEAD)" = "ac1099667ec324d97e3b876d045a4b687266c800"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/acpOutwardCommands.test.ts
+      - run: npm test -- test/acpOutwardCommands.test.ts test/commands.test.ts test/sharedCommandSettings.test.ts test/engine.test.ts test/engineModelFallbackParity.test.ts test/btwReadOnlyEngine1159.test.ts test/opencodeAcpPolicy.test.ts test/acpSessionConfig.test.ts test/providerFallback.test.ts test/surfaceNeutralProviderRouter.test.ts
       - run: npm run typecheck
         if: always()
