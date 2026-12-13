@@ -607,6 +607,21 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     expect(`${result.stdout}\n${result.stderr}`).not.toMatch(/unexpected systemd drop-in/i);
   });
 
+  it.each(["provider-legacy", "provider-opencode", "provider-extra"])("validates the exact provider-key EnvironmentFiles inventory (%s)", (mode) => {
+    const fixture = createFixture();
+    prepareImmutableRelease(fixture, fixture.previousCommit);
+    useLegacyBotInventory(fixture);
+    const result = runRollout(fixture, undefined, undefined, { FAKE_DROPIN_MODE: "managed", FAKE_ENVIRONMENT_FILES_MODE: mode, FAKE_FAIL_PHASE: "inspect" });
+    const output = result.stdout + "\n" + result.stderr;
+    if (mode === "provider-extra") {
+      expect(output).toMatch(/EnvironmentFiles mismatch/i);
+      expect(actions(fixture)).not.toContain("systemctl:stop");
+    } else {
+      expect(output).not.toMatch(/EnvironmentFiles mismatch/i);
+      expect(readFileSync(fixture.actionLog, "utf8")).toContain(" inspect --evidence -");
+    }
+  });
+
   it("accepts the exact Platform-managed soul drop-in with the fixed notification and provider drop-ins", () => {
     const fixture = createFixture();
     prepareImmutableRelease(fixture, fixture.previousCommit);
