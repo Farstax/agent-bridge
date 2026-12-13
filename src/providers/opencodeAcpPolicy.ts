@@ -20,10 +20,14 @@ const openRouterPolicies = [
   { action: "provider.use", resource: "openrouter", effect: "allow" },
 ];
 
-function isolatedConfigEnv(root: string, policies: readonly { action: string; resource: string; effect: string }[]): Record<string, string> {
+function isolatedConfigEnv(root: string, policies: readonly { action: string; resource: string; effect: string }[], openRouterModel?: string | null): Record<string, string> {
+  const agents = openRouterModel === undefined ? {} : {
+    agents: Object.fromEntries(["title", "summary", "compaction"].map(agent => [agent,
+      openRouterModel ? { model: openRouterModel } : { disabled: true }])),
+  };
   return {
     OPENCODE_CONFIG: "",
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({ policies }),
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ policies, ...(openRouterModel ? { model: openRouterModel } : {}), ...agents }),
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
     OPENCODE_CONFIG_DIR: join(root, "opencode"),
     XDG_CONFIG_HOME: root,
@@ -61,16 +65,18 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
     const safe = request.executionMode === "safe";
     if (!safe && !openRouter) return { OPENROUTER_API_KEY: "" };
     assertManagedConfigHome();
+    const dataHome = join(env.HOME?.trim() || homedir(), ".local", "share", "agent-bridge", "opencode-openrouter");
     return {
       ...isolatedConfigEnv(isolatedConfigHome, [
         ...(safe ? safePolicies : []),
         ...(openRouter ? openRouterPolicies : []),
-      ]),
+      ], openRouter ? request.model : undefined),
       OPENCODE_TEST_HOME: env.HOME?.trim() || homedir(),
       // Account data and native sessions remain OpenCode-owned. API-key
       // runs cannot select cached ChatGPT credentials or vice versa.
       ...(openRouter ? {
-        XDG_DATA_HOME: join(env.HOME?.trim() || homedir(), ".local", "share", "agent-bridge", "opencode-openrouter"),
+        XDG_DATA_HOME: dataHome,
+        OPENCODE_DB: join(dataHome, "opencode", "opencode.db"),
       } : { OPENROUTER_API_KEY: "" }),
     };
   },
@@ -94,9 +100,10 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
       selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
       prepareEnv: (root, childEnv) => ({
         ...childEnv,
-        ...isolatedConfigEnv(join(root, "config"), [...safePolicies, ...openRouterPolicies]),
+        ...isolatedConfigEnv(join(root, "config"), [...safePolicies, ...openRouterPolicies], null),
         OPENCODE_TEST_HOME: root,
         XDG_DATA_HOME: join(root, "data"),
+        OPENCODE_DB: join(root, "data", "opencode", "opencode.db"),
         XDG_STATE_HOME: join(root, "state"),
         XDG_CACHE_HOME: join(root, "cache"),
       }),
