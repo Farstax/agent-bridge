@@ -341,7 +341,16 @@ export class AcpCommands {
     const view = () => {
       const result = handleCommand(provider, `/${name}`, { db, chatId: session.conversationId, config, surfaceIdentity: OUTWARD_ACP_SURFACE });
       if (!result || result.kind !== "keyboard_message") throw new Error(`/${name} returned no options`);
-      const options = keyboardOptions(result.reply_markup);
+      let options = keyboardOptions(result.reply_markup);
+      if (name === "models" && provider === "opencode" && process.env.OPENROUTER_API_KEY?.trim()) {
+        // The key authorizes OpenRouter, not another native account or an unspecified default.
+        // Preserve the opaque selection token and use the actual advertised ID for cost labels.
+        options = options.flatMap(option => {
+          const value = resolveAcpTelegramConfigCallback(option.token)?.value;
+          if (!value?.startsWith("openrouter/")) return [];
+          return [{ ...option, label: option.label + (value.endsWith(":free") ? " (Free)" : " (Check pricing)") }];
+        });
+      }
       const selected = options.find((option) => option.selected && !/^(?:use provider default|reset to default)$/i.test(option.label));
       const snapshot = getAcpSessionConfigOption(provider, name === "models" ? "model" : "thought_level");
       const observed = typeof snapshot?.currentValue === "string" ? snapshot.currentValue.trim() : "";

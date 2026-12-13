@@ -334,7 +334,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   /** Durable per-Workstream selection when it is still in the chain, else the chain head. */
   private selectedProvider(session: OutwardAcpSessionRecord): BotKind {
     const stored = getStoredCliPreference(this.options.db, this.identity(session));
-    return stored && this.options.providerChain.includes(stored as BotKind) ? stored as BotKind : this.options.providerChain[0];
+    return stored === "opencode" || (stored && this.options.providerChain.includes(stored as BotKind)) ? stored as BotKind : this.options.providerChain[0];
   }
 
   private routerFor(session: OutwardAcpSessionRecord, initialProvider: BotKind, boundContinuation = false): SurfaceNeutralProviderRouter {
@@ -424,8 +424,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     // Attention comes only from an explicit recorded provider disposition.
     else if (run?.outcome_status === "blocked") state = "attention";
     const storedProvider = getStoredCliPreference(db, this.identity(session));
-    const selectedProvider = storedProvider && providerChain.includes(storedProvider as BotKind)
-      ? storedProvider as BotKind : providerChain[0];
+    const selectedProvider = this.selectedProvider(session);
     return {
       state,
       historyRevision,
@@ -433,7 +432,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       selectedProvider,
       hasProviderPreference: storedProvider !== null,
       nextProvider: storedProvider === selectedProvider ? selectedProvider
-        : [selectedProvider, ...providerChain.filter((provider) => provider !== selectedProvider)]
+        : [selectedProvider, ...providerChain.filter((provider) => provider !== selectedProvider && provider !== "opencode")]
           .find(providerIsAvailable) ?? null,
       providers: providerChain.map((id) => ({ id, available: providerIsAvailable(id) })),
       lastRun: run ? {
