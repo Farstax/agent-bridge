@@ -119,6 +119,14 @@ describe("provider registry", () => {
         },
       },
     });
+    expect(resolveProviderRuntime("opencode", {}).executable).toBe("/usr/local/bin/opencode");
+    expect(resolveProviderRuntime("opencode", { OPENCODE_ACP_COMMAND: "opencode" }).executable).toBe("/usr/local/bin/opencode");
+    expect(resolveProviderRuntime("opencode", { OPENCODE_ACP_COMMAND: "/opt/staged/opencode" }).executable).toBe("/opt/staged/opencode");
+    expect(getLockedAcpRegistryEntry(provider)?.distribution.binary?.["linux-aarch64"]).toMatchObject({
+      archive: "https://opencode.ai/files/bin/2.3.2/opencode-linux-arm64.tar.gz",
+      sha256: "9d10185acdb72336e086e699ca363a6065f410fd3c1caed0dc8046e95ac06ccb",
+      cmd: "./opencode", args: ["acp"],
+    });
     expect(supportsReadOnlyBtw("opencode")).toBe(false);
     expect(supportsToolFreeMode("opencode")).toBe(false);
   });
