@@ -56,7 +56,7 @@ import { deleteQueuedAttachments, downloadSurfaceAttachment } from "./fileDownlo
 import { cleanOutputDir, prepareOutputDir, uploadOutputFiles } from "./fileOutput.js";
 import { createPollErrorState, planPollError, notePollSuccess } from "./polling.js";
 import { sendSurfaceMessage, sendMessageWithProgress, PreviewCleanupError } from "./messageDelivery.js";
-import { applyModelSelection, buildModelKeyboard, buildModelsText, getCliWorkingDir } from "./bridge.js";
+import { applyModelSelection, buildModelKeyboard, buildModelsText, getCliWorkingDir, modelPreferenceKey } from "./bridge.js";
 import { handleCommand, normalizeCommand, buildTelegramCommands, isAntigravityNarrationVisible } from "./commands.js";
 import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, resolveLaneBusyMessageMode, setLaneBusyMessageMode, type BusyMessageMode } from "./busyMessageMode.js";
 import { applyEffortSelection, buildEffortKeyboard, buildEffortText, resolveDefaultEffort, resolveEffort, storeEffortPreference, type EffortLevel } from "./effort.js";
@@ -255,12 +255,12 @@ const STOP_CONFIRMATION_MS = 6_000;
 const EXECUTION_CAPACITY_NOTICE = "All agents are currently busy. I've queued your request and will start automatically when capacity is available.";
 
 const ENGINE_CONTEXT_MAX_CHARS = parseInt(process.env.BRIDGE_CONTEXT_MAX_CHARS ?? "") || DEFAULT_CONTEXT_MAX_CHARS;
-const MANAGED_BOT_KINDS = new Set<string>(["codex", "antigravity", "claude", "grok", "cursor"]);
+const MANAGED_BOT_KINDS = new Set<string>(["codex", "antigravity", "claude", "grok", "cursor", "opencode"]);
 function isManagedBotKind(kind: string): kind is BotKind {
   return MANAGED_BOT_KINDS.has(kind);
 }
 
-const ROUTEABLE_KINDS = new Set<string>(["codex", "antigravity", "claude", "grok", "cursor", "custom-acp"]);
+const ROUTEABLE_KINDS = new Set<string>(["codex", "antigravity", "claude", "grok", "cursor", "opencode", "custom-acp"]);
 function isRouteableKind(kind: string): kind is RouteableBotKind {
   return ROUTEABLE_KINDS.has(kind);
 }
@@ -776,7 +776,7 @@ export class BridgeEngine {
     const executionKind = this._executionKind();
     if (!supportsReadOnlyBtw(executionKind)) throw new Error(`/btw is unavailable for ${executionKind}`);
     const model = isRouteableKind(this.kind)
-      ? (this.db.getSetting(this.kind) || this.opts.botConfig.modelPreference[0] || null)
+      ? (this.db.getSetting(modelPreferenceKey(this.kind, { surfaceIdentity: this.surfaceIdentity, chatKey })) || this.opts.botConfig.modelPreference[0] || null)
       : (this.opts.botConfig.modelPreference[0] || null);
     const cwd = this._workingDir(executionKind, chatKey);
 
@@ -2405,7 +2405,7 @@ export class BridgeEngine {
     if (!canPublish()) throw new LostExecutionLeaseError();
     const executionKind = this._executionKind();
     const configuredModel = isRouteableKind(this.kind)
-      ? (this.db.getSetting(this.kind) || this.opts.botConfig.modelPreference[0] || null)
+      ? (this.db.getSetting(modelPreferenceKey(this.kind, { surfaceIdentity: this.surfaceIdentity, chatKey })) || this.opts.botConfig.modelPreference[0] || null)
       : (this.opts.botConfig.modelPreference[0] || null);
     const selection: SurfaceNeutralTurnInput["taskSelection"] = body.taskSelection;
     const bindingChatKey = selection?.sessionChatKey ?? chatKey;
@@ -2841,7 +2841,7 @@ export class BridgeEngine {
       }
       // One bounded same-provider alternate-model attempt; the alternate attempt
       // never falls back again.
-      if (mayRetry && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && !modelFallback && !taskSelection?.model && recovery.capacityExhausted && this.opts.botConfig.modelPreference.length > 1) {
+      if (mayRetry && this.kind !== "opencode" && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && !modelFallback && !taskSelection?.model && recovery.capacityExhausted && this.opts.botConfig.modelPreference.length > 1) {
         const fallbackModel = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
         if (fallbackModel) {
           this._discardAbandonedAttemptOutcome(laneHandle, runId);
@@ -2949,12 +2949,13 @@ export class BridgeEngine {
       }
 
       const next = acpSelection.useProviderDefault ? null : acpSelection.value!;
-      applyModelSelection(this.db, this.kind, next);
+      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, callbackQuery.message?.chat?.type ?? "private", threadId) };
+      applyModelSelection(this.db, this.kind, next, identity);
       await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
       await this.client.editMessageText({
         chat_id: chatId,
         message_id: messageId,
-        text: buildModelsText(this.kind, { db: this.db, config: this.opts.fullConfig }),
+        text: buildModelsText(this.kind, { db: this.db, config: this.opts.fullConfig, identity }),
         reply_markup: buildModelKeyboard(
           this.kind,
           this.opts.botConfig.modelPreference,
@@ -3083,6 +3084,7 @@ export class BridgeEngine {
         claude: this.kind === "claude" ? { token: undefined, command: this.opts.botConfig.command, modelPreference: this.opts.botConfig.modelPreference } : emptyBot,
         grok: this.kind === "grok" ? { token: undefined, command: this.opts.botConfig.command, modelPreference: this.opts.botConfig.modelPreference } : emptyBot,
         cursor: this.kind === "cursor" ? { token: undefined, command: this.opts.botConfig.command, modelPreference: this.opts.botConfig.modelPreference } : emptyBot,
+        opencode: this.kind === "opencode" ? { token: undefined, command: this.opts.botConfig.command, modelPreference: this.opts.botConfig.modelPreference } : emptyBot,
       },
     };
   }

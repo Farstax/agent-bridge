@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { RunTelemetry } from "../types.js";
-
-export type BotKind = "codex" | "antigravity" | "claude" | "grok" | "cursor";
-export type RouteableBotKind = BotKind | "custom-acp";
+import type { RunTelemetry, BotKind, RouteableBotKind } from "../types.js";
+export type { BotKind, RouteableBotKind } from "../types.js";
 
 export interface BridgeEventBase {
   version: 1;

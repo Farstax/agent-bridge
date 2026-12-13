@@ -236,7 +236,7 @@ describe("provider qualification routing", () => {
       readCursorVersion: () => "2026.11.22-e9042b2",
     });
 
-    expect([...available]).toEqual(["claude", "grok", "cursor"]);
+    expect([...available]).toEqual(["claude", "grok", "cursor", "opencode"]);
   });
 
   it("excludes Agy from interactive selection when its local harness is unavailable", () => {
@@ -250,7 +250,7 @@ describe("provider qualification routing", () => {
       readCursorVersion: () => "2026.11.22-e9042b2",
     });
 
-    expect([...available]).toEqual(["claude"]);
+    expect([...available]).toEqual(["claude", "opencode"]);
   });
 
   it("excludes Grok from interactive selection when it has a runtime exclusion", () => {
@@ -264,7 +264,7 @@ describe("provider qualification routing", () => {
       readCursorVersion: () => "2026.11.22-e9042b2",
     });
 
-    expect([...available]).toEqual(["claude", "cursor"]);
+    expect([...available]).toEqual(["claude", "cursor", "opencode"]);
   });
 
   it("excludes Cursor from interactive selection when it has a runtime exclusion", () => {
@@ -277,7 +277,7 @@ describe("provider qualification routing", () => {
       readCursorStatus: () => ({ isAuthenticated: true }),
     });
 
-    expect([...available]).toEqual(["claude"]);
+    expect([...available]).toEqual(["claude", "opencode"]);
   });
 
   it("does not require a retired harness to select the official Agy CLI", () => {

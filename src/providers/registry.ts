@@ -12,6 +12,7 @@ import { claudeAcpPolicy } from "./claudeAcpPolicy.js";
 import { codexAcpPolicy } from "./codexAcpPolicy.js";
 import { grokAcpPolicy } from "./grokAcpPolicy.js";
 import { cursorAcpPolicy } from "./cursorAcpPolicy.js";
+import { opencodeAcpPolicy } from "./opencodeAcpPolicy.js";
 import { hasCustomAcpConfiguration, resolveCustomAcpLaunch } from "./externalAcpLaunch.js";
 
 const ADAPTERS: Readonly<Record<ProviderId, ProviderAdapter>> = {
@@ -55,6 +56,11 @@ const ADAPTERS: Readonly<Record<ProviderId, ProviderAdapter>> = {
       fallbackTarget: true,
     },
   },
+  opencode: {
+    id: "opencode",
+    displayName: "OpenCode",
+    capabilities: { interactive: true, fallbackTarget: false },
+  },
   "custom-acp": {
     id: "custom-acp",
     displayName: "Custom ACP",
@@ -79,6 +85,7 @@ const ACP_POLICIES: Readonly<Partial<Record<ProviderId, AcpProviderPolicy>>> = {
   grok: grokAcpPolicy,
   agy: agyAcpPolicy,
   cursor: cursorAcpPolicy,
+  opencode: opencodeAcpPolicy,
   "custom-acp": customAcpPolicy,
 };
 
@@ -93,6 +100,7 @@ const BOT_NAME_TO_PROVIDER_ID: Readonly<Record<string, ProviderId>> = {
   antigravity: "agy",
   grok: "grok",
   cursor: "cursor",
+  opencode: "opencode",
   "custom-acp": "custom-acp",
 };
 

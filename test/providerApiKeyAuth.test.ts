@@ -1,4 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { runAcpApiKeyProbe } from "../src/providers/acpAuthProbe.js";
+import { readProcessStartTicks } from "../src/runOwnedProcesses.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -14,6 +17,7 @@ import {
   type ProviderApiKeyProbeExecutor,
 } from "../src/providers/apiKeyAuth.js";
 import type { ProviderId } from "../src/providers/types.js";
+import { assertProviderId } from "../src/providers/registry.js";
 
 // Every provider is ACP-backed now; no native-CLI provider remains to
 // exercise the bounded native probe path.
@@ -27,8 +31,46 @@ afterEach(() => {
 });
 
 describe("provider API-key authentication", () => {
+  it("selects a free model and finishes auth-probe process containment before returning", async () => {
+    const root = mkdtempSync(join(tmpdir(), "acp-auth-probe-owned-"));
+    tempDirs.push(root);
+    const pidfile = join(root, "descendant.pid");
+    const freeModel = "openrouter/example/model:free";
+    try {
+      await runAcpApiKeyProbe({
+        label: "OpenRouter test",
+        command: process.execPath,
+        args: [resolve("node_modules/tsx/dist/cli.mjs"), resolve("test/support/fakeQualificationAcpAgent.ts")],
+        env: { PATH: process.env.PATH, FAKE_ACP_MODE: "auth_probe_descendant",
+          FAKE_ACP_REQUIRED_MODEL: freeModel, FAKE_ACP_DESCENDANT_PID_FILE: pidfile },
+        selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
+      });
+      const { pid, startTicks } = JSON.parse(readFileSync(pidfile, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      expect(readProcessStartTicks(pid)).not.toBe(startTicks);
+    } finally {
+      if (existsSync(pidfile)) {
+        const { pid, startTicks } = JSON.parse(readFileSync(pidfile, "utf8"));
+        // Clean only the exact process incarnation observed by the fixture.
+        if (startTicks && readProcessStartTicks(pid) === startTicks) {
+          try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+        }
+      }
+    }
+  }, 20_000);
+
+  it("rejects an auth probe when the advertised catalogue has no free OpenRouter model", async () => {
+    await expect(runAcpApiKeyProbe({
+      label: "OpenRouter test",
+      command: process.execPath,
+      args: [resolve("node_modules/tsx/dist/cli.mjs"), resolve("test/support/fakeQualificationAcpAgent.ts")],
+      env: { PATH: process.env.PATH, FAKE_ACP_REQUIRED_MODEL: "openrouter/example/paid-model" },
+      selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
+    })).rejects.toThrow(/no authorized model/);
+  }, 20_000);
+
   it("classifies every supported provider and rejects unknown providers", () => {
-    expect(Object.keys(PROVIDER_API_KEY_AUTH).sort()).toEqual(["agy", "claude", "codex", "cursor", "grok"]);
+    expect(Object.keys(PROVIDER_API_KEY_AUTH).sort()).toEqual(["agy", "claude", "codex", "cursor", "grok", "opencode"]);
     expect(getProviderApiKeyCapability("cursor")?.envVar).toBe("CURSOR_API_KEY");
     expect(getProviderApiKeyCapability("claude")?.verification).toBe("bounded_acp_turn");
     expect(getProviderApiKeyCapability("grok")?.verification).toBe("bounded_acp_turn");
@@ -134,6 +176,58 @@ describe("provider API-key authentication", () => {
     expect(probeEnv!.CURSOR_API_KEY).toBe("cursor-acp-secret");
     expect(probeEnv!.TELEGRAM_BOT_TOKEN_CURSOR).toBeUndefined();
     expect(probeEnv!.ANTHROPIC_API_KEY).toBeUndefined();
+  });
+
+  it("preserves opt-in custom ACP configuration independently of managed OpenCode", () => {
+    const env = { OPENCODE_CONFIG: "/custom/opencode.json", OPENCODE_TEST_HOME: "/custom/home" };
+    expect(filterProviderCredentialEnv("custom-acp", env)).toMatchObject(env);
+  });
+
+  it("isolates and redacts OpenRouter credentials in unrelated provider children", () => {
+    const env = { OPENROUTER_API_KEY: "openrouter-test-secret-572" };
+    for (const bot of ["codex", "claude", "antigravity", "grok", "cursor", "custom-acp"] as const) {
+      expect(filterProviderCredentialEnv(bot, env).OPENROUTER_API_KEY).toBeUndefined();
+    }
+    expect(redactProviderApiKeySecrets("key=openrouter-test-secret-572", env))
+      .toBe("key=[REDACTED_PROVIDER_CREDENTIAL]");
+  });
+
+  it("passes an OpenRouter key only to OpenCode after a successful ACP verification", async () => {
+    const provider = assertProviderId("opencode");
+    const env = {
+      OPENROUTER_API_KEY: "openrouter-test-secret-572",
+      OPENAI_API_KEY: "unrelated-openai-secret",
+      CODEX_API_KEY: "unrelated-codex-secret",
+    };
+    expect(getProviderApiKeyCapability(provider)).toMatchObject({
+      envVar: "OPENROUTER_API_KEY",
+      verification: "bounded_acp_turn",
+    });
+    // Use the existing probe seam; this does not establish real upstream auth.
+    const bot = "opencode" as Parameters<typeof filterProviderCredentialEnv>[0];
+    expect(filterProviderCredentialEnv(bot, env).OPENROUTER_API_KEY).toBeUndefined();
+    await expect(verifyProviderApiKey(provider, {
+      env,
+      acpProbe: async () => { throw new Error("authentication required"); },
+      useCache: false,
+    })).resolves.toBe(false);
+    expect(filterProviderCredentialEnv(bot, env).OPENROUTER_API_KEY).toBeUndefined();
+    let called = false;
+    await expect(verifyProviderApiKey(provider, {
+      env,
+      acpProbe: async (id, probeEnv) => {
+        called = true;
+        expect(id).toBe("opencode");
+        expect(probeEnv.OPENROUTER_API_KEY).toBe(env.OPENROUTER_API_KEY);
+        expect(probeEnv.OPENAI_API_KEY).toBeUndefined();
+        expect(probeEnv.CODEX_API_KEY).toBeUndefined();
+      },
+    })).resolves.toBe(true);
+    expect(called).toBe(true);
+    const child = filterProviderCredentialEnv(bot, env);
+    expect(child.OPENROUTER_API_KEY).toBe(env.OPENROUTER_API_KEY);
+    expect(child.OPENAI_API_KEY).toBeUndefined();
+    expect(child.CODEX_API_KEY).toBeUndefined();
   });
 
   it("does not treat a non-empty ANTHROPIC_API_KEY as proof when the ACP adapter rejects it", async () => {

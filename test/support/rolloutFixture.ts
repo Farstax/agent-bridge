@@ -364,6 +364,11 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
             reordered) printf '%s\n%s\n%s\n' "${fixture.envDir}/\${unit%.service} (ignore_errors=no)" "${fixture.envDir}/agent-bridge-release (ignore_errors=no)" "${fixture.envDir}/agent-bridge-shared (ignore_errors=yes)" ;;
             *) printf '%s\n%s\n%s\n' "${fixture.envDir}/agent-bridge-shared (ignore_errors=yes)" "${fixture.envDir}/agent-bridge-release (ignore_errors=no)" "${fixture.envDir}/\${unit%.service} (ignore_errors=no)" ;;
           esac
+          if [ "$unit" = agent-bridge-bot.service ] && [[ "\${FAKE_ENVIRONMENT_FILES_MODE:-}" == provider-* ]]; then
+            for provider in codex claude antigravity grok cursor; do printf '/var/lib/agent-bridge/provider-api-keys/%s.env (ignore_errors=yes)\\n' "$provider"; done
+            if [ "\${FAKE_ENVIRONMENT_FILES_MODE:-}" != provider-legacy ]; then printf '/var/lib/agent-bridge/provider-api-keys/opencode.env (ignore_errors=yes)\\n'; fi
+            if [ "\${FAKE_ENVIRONMENT_FILES_MODE:-}" = provider-extra ]; then printf '/var/lib/agent-bridge/provider-api-keys/unknown.env (ignore_errors=yes)\\n'; fi
+          fi
           ;;
         FragmentPath)
           if [ "\${FAKE_FRAGMENT_MODE:-correct}" = unexpected ]; then echo "${fixture.root}/unexpected/\${unit}"; else echo "${fixture.root}/systemd/\${unit}"; fi

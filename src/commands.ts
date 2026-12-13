@@ -13,7 +13,7 @@ import { join } from "node:path";
 import type { BridgeConfig, BotKind, RouteableBotKind } from "./types.js";
 import type { ChainCliKind } from "./providers/types.js";
 import type { BridgeDb } from "./db.js";
-import { buildModelKeyboard, buildModelsText } from "./bridge.js";
+import { buildModelKeyboard, buildModelsText, modelPreferenceKey } from "./bridge.js";
 import { isAcpProviderDefaultSelected } from "./acp/sessionConfig.js";
 import { listLocalCatalog } from "./skills.js";
 import { buildEffortKeyboard, buildEffortText, resolveEffort } from "./effort.js";
@@ -233,11 +233,12 @@ export function handleCommand(
 
   if (text === "/models") {
     const bot = (kind in config.bots ? config.bots[kind as BotKind] : undefined) ?? { command: "", modelPreference: [], token: "" };
-    const providerDefaultSelected = isAcpProviderDefaultSelected(db, kind, "model");
+    const identity = { surfaceIdentity, chatKey: chatId };
+    const providerDefaultSelected = kind === "opencode" ? false : isAcpProviderDefaultSelected(db, kind, "model");
     return {
       kind: "keyboard_message",
-      text: buildModelsText(kind, { db, config }),
-      reply_markup: buildModelKeyboard(kind, bot.modelPreference, db.getSetting(kind), providerDefaultSelected),
+      text: buildModelsText(kind, { db, config, identity }),
+      reply_markup: buildModelKeyboard(kind, bot.modelPreference, db.getSetting(modelPreferenceKey(kind, identity)), providerDefaultSelected),
     };
   }
 

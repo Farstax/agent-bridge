@@ -9,7 +9,7 @@
 import type { ProgressReporter } from "./runActivity.js";
 import type { AcpSteerFn } from "./acp/client.js";
 
-export type BotKind = "codex" | "antigravity" | "claude" | "grok" | "cursor";
+export type BotKind = "codex" | "antigravity" | "claude" | "grok" | "cursor" | "opencode";
 export type RouteableBotKind = BotKind | "custom-acp";
 
 /**
@@ -31,6 +31,7 @@ export interface BridgeConfig {
     claude: BotConfig;
     grok: BotConfig;
     cursor: BotConfig;
+    opencode: BotConfig;
   };
 }
 

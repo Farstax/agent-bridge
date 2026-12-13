@@ -17,6 +17,7 @@ const PROVIDER_TO_CHAIN_KIND: Record<ProviderId, ChainCliKind> = {
   agy: "antigravity",
   grok: "grok",
   cursor: "cursor",
+  opencode: "opencode",
   "custom-acp": "custom-acp",
 };
 
@@ -72,5 +73,5 @@ export function configuredOutwardProviderChain(env: NodeJS.ProcessEnv): readonly
     .filter((kind) => allowed.includes(kind));
   const chain = parseCliChain(env.INTERACTIVE_CLI_CHAIN, { allowed, fallback });
   if (chain.length === 0) throw new Error("no interactive provider is configured for outward ACP");
-  return chain;
+  return env.OPENROUTER_API_KEY?.trim() && !chain.includes("opencode") ? [...chain, "opencode"] : chain;
 }

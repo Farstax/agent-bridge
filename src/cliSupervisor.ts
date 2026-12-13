@@ -108,6 +108,9 @@ function spawnOwnedChild(
   redactionEnv: NodeJS.ProcessEnv,
 ): { child: ChildProcessWithoutNullStreams; processRunId: string | null } {
   const childEnv = filterProviderCredentialEnv(options.bot, redactionEnv);
+  if (options.bot === "opencode" && isProviderApiKeyConfigured("opencode", redactionEnv) && !childEnv.OPENROUTER_API_KEY) {
+    throw new Error("OpenRouter authentication required");
+  }
   const processRunId = options.eventContext?.runId ?? (canAssignTemporaryOwner(childEnv) ? randomUUID() : null);
   if (processRunId) childEnv[RUN_MARKER_ENV] = processRunId;
   if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;

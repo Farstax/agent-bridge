@@ -53,13 +53,15 @@ export class ProviderFallbackChain {
 
   getActiveCli(chatKey: string): string {
     const idx = Math.min(this.chatActiveIdx.get(chatKey) ?? 0, this.chain.length - 1);
+    // OpenCode requires an explicit model/account choice, so never substitute providers.
+    if (this.chain[idx] === "opencode") return "opencode";
     for (let candidate = idx; candidate < this.chain.length; candidate += 1) {
-      if (!this.isCliAvailable(this.chain[candidate])) continue;
+      if (this.chain[candidate] === "opencode" || !this.isCliAvailable(this.chain[candidate])) continue;
       if (candidate !== idx) this.chatActiveIdx.set(chatKey, candidate);
       return this.chain[candidate];
     }
     for (let candidate = 0; candidate < idx; candidate += 1) {
-      if (!this.isCliAvailable(this.chain[candidate])) continue;
+      if (this.chain[candidate] === "opencode" || !this.isCliAvailable(this.chain[candidate])) continue;
       this.chatActiveIdx.set(chatKey, candidate);
       return this.chain[candidate];
     }
@@ -84,7 +86,7 @@ export class ProviderFallbackChain {
       return;
     }
     const idx = this.chain.indexOf(cli);
-    if (idx === -1 || !this.isCliAvailable(cli)) return;
+    if (idx === -1 || (cli !== "opencode" && !this.isCliAvailable(cli))) return;
     this.chatActiveIdx.set(chatKey, idx);
   }
 
@@ -96,19 +98,21 @@ export class ProviderFallbackChain {
    */
   peekActiveCli(chatKey: string): string | null {
     const idx = Math.min(this.chatActiveIdx.get(chatKey) ?? 0, this.chain.length - 1);
+    if (this.chain[idx] === "opencode") return this.isCliAvailable("opencode") ? "opencode" : null;
     for (let candidate = idx; candidate < this.chain.length; candidate += 1) {
-      if (this.isCliAvailable(this.chain[candidate])) return this.chain[candidate];
+      if (this.chain[candidate] !== "opencode" && this.isCliAvailable(this.chain[candidate])) return this.chain[candidate];
     }
     for (let candidate = 0; candidate < idx; candidate += 1) {
-      if (this.isCliAvailable(this.chain[candidate])) return this.chain[candidate];
+      if (this.chain[candidate] !== "opencode" && this.isCliAvailable(this.chain[candidate])) return this.chain[candidate];
     }
     return null;
   }
 
   /** All surfaces search the entire configured chain for untried providers.
    * Availability can change between attempts. Selection is read-only. */
-  nextUntriedAvailable(_chatKey: string, tried: ReadonlySet<string>): string | null {
-    return this.chain.find(cli => !tried.has(cli) && this.isCliAvailable(cli)) ?? null;
+  nextUntriedAvailable(chatKey: string, tried: ReadonlySet<string>): string | null {
+    if (tried.has("opencode") || this.chain[this.chatActiveIdx.get(chatKey) ?? 0] === "opencode") return null;
+    return this.chain.find(cli => cli !== "opencode" && !tried.has(cli) && this.isCliAvailable(cli)) ?? null;
   }
 
   /**
@@ -128,8 +132,9 @@ export class ProviderFallbackChain {
 
   isChainExhausted(chatKey: string): boolean {
     const currentIdx = this.chatActiveIdx.get(chatKey) ?? 0;
+    if (this.chain[currentIdx] === "opencode") return true;
     for (let nextIdx = currentIdx + 1; nextIdx < this.chain.length; nextIdx += 1) {
-      if (this.isCliAvailable(this.chain[nextIdx])) return false;
+      if (this.chain[nextIdx] !== "opencode" && this.isCliAvailable(this.chain[nextIdx])) return false;
     }
     return true;
   }

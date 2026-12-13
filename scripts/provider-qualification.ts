@@ -17,6 +17,7 @@ import { assertProviderId, resolveProviderExecutable } from "../src/providers/re
 
 interface Args {
   provider: string;
+  model?: string;
   expectedVersion?: string;
   previousVersion?: string;
   evidencePath?: string;
@@ -29,6 +30,7 @@ interface Args {
 
 function parseArgs(argv: string[]): Args {
   let provider = "";
+  let model: string | undefined;
   let expectedVersion: string | undefined;
   let previousVersion: string | undefined;
   let evidencePath: string | undefined;
@@ -40,6 +42,10 @@ function parseArgs(argv: string[]): Args {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--provider") provider = argv[++index] ?? "";
+    else if (arg === "--model") {
+      model = argv[++index]?.trim();
+      if (!model || model.startsWith("--")) throw new Error("--model requires an advertised model ID");
+    }
     else if (arg === "--expected-version") expectedVersion = argv[++index];
     else if (arg === "--previous-version") previousVersion = argv[++index];
     else if (arg === "--evidence") evidencePath = argv[++index];
@@ -51,7 +57,7 @@ function parseArgs(argv: string[]): Args {
     else throw new Error(`unknown argument: ${arg}`);
   }
   if (!provider) throw new Error("--provider is required");
-  return { provider, expectedVersion, previousVersion, evidencePath, bridgeCommit, runtimeEnvDir, stagedExecutable, ifNeeded, printEnv };
+  return { provider, model, expectedVersion, previousVersion, evidencePath, bridgeCommit, runtimeEnvDir, stagedExecutable, ifNeeded, printEnv };
 }
 
 function resolveBridgeCommit(explicit?: string): string {
@@ -137,6 +143,7 @@ async function main(): Promise<void> {
 
   const common = {
     providerId,
+    model: args.model,
     executable: resolveProviderExecutable(providerId, runtimeEnv),
     stagedExecutable: args.stagedExecutable !== undefined,
     evidencePath: args.evidencePath ?? qualificationEvidencePath(homedir()),

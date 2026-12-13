@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   parseCliChain,
+  configuredOutwardProviderChain,
   interactiveChainKinds,
 } from "../../src/providers/selection.js";
 
@@ -27,10 +28,12 @@ describe("shared provider selection", () => {
   });
 
   it("derives interactive kinds from the registry", () => {
-    expect(interactiveChainKinds()).toEqual(["codex", "claude", "antigravity", "grok", "cursor", "custom-acp"]);
+    expect(interactiveChainKinds()).toEqual(["codex", "claude", "antigravity", "grok", "cursor", "opencode", "custom-acp"]);
   });
 
-  it("derives the interactive chain from provider capabilities", () => {
-    expect(interactiveChainKinds()).toEqual(["codex", "claude", "antigravity", "grok", "cursor", "custom-acp"]);
+  it("offers OpenCode explicitly when a workspace key is configured, without modifying the default chain", () => {
+    expect(configuredOutwardProviderChain({ INTERACTIVE_CLI_CHAIN: "codex,claude" })).toEqual(["codex", "claude"]);
+    expect(configuredOutwardProviderChain({ INTERACTIVE_CLI_CHAIN: "codex,claude", OPENROUTER_API_KEY: "test" })).toEqual(["codex", "claude", "opencode"]);
+    expect(configuredOutwardProviderChain({ BRIDGE_PROVIDER_LOCK: "codex", OPENROUTER_API_KEY: "test" })).toEqual(["codex"]);
   });
 });

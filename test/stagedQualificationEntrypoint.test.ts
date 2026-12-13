@@ -55,6 +55,31 @@ exec "${process.execPath}" "${resolve("node_modules/tsx/dist/cli.mjs")}" "${fixt
     expect(printEnv.status).toBe(0);
   }, 40_000);
 
+  it("qualifies the explicitly requested model on fresh, resumed and repository-grounding turns", () => {
+    const root = mkdtempSync(join(tmpdir(), "qualification-model-"));
+    const executable = join(root, "codex-acp");
+    const evidence = join(root, "evidence.json");
+    const fixture = resolve("test/support/fakeQualificationAcpAgent.ts");
+    const model = "requested-model";
+    writeFileSync(executable, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo '@agentclientprotocol/codex-acp 2.13.0'; exit 0; fi
+exec "${process.execPath}" "${resolve("node_modules/tsx/dist/cli.mjs")}" "${fixture}"
+`);
+    chmodSync(executable, 0o755);
+    const result = spawnSync(tsx, [entrypoint, "--provider", "codex", "--model", model,
+      "--expected-version", "2.13.0", "--evidence", evidence], {
+      encoding: "utf8", timeout: 30_000,
+      env: { PATH: process.env.PATH, HOME: root, CODEX_ACP_COMMAND: executable,
+        FAKE_ACP_REQUIRED_MODEL: model, AGENT_BRIDGE_ENVIRONMENT_CLASS: "test" },
+    });
+    expect(result.stderr).not.toContain("unknown argument");
+    expect(result.status).toBe(0);
+    const verdict = JSON.parse(result.stdout.trim().split("\n").at(-1)!);
+    expect(verdict.overall).toBe("pass");
+    expect(verdict.model).toBe(model);
+    expect(JSON.parse(readFileSync(evidence, "utf8")).providers.codex.model).toBe(model);
+  }, 40_000);
+
   it("rejects a staged executable that is not absolute, executable or owner-only writable", () => {
     const root = mkdtempSync(join(tmpdir(), "staged-qualification-entrypoint-"));
     const plain = join(root, "plain");

@@ -289,6 +289,8 @@ ensure_target_user
 if [[ "${SKIP_CLI_INSTALL}" != "1" ]]; then
   (cd "${REPO_DIR}" && npm install)
   (cd "${REPO_DIR}" && npm run build)
+  (cd "${REPO_DIR}" && node_modules/.bin/tsx scripts/exportAcpRegistry.ts --output dist/providers/acpRegistry.locked.json)
+  sudo /bin/bash "${REPO_DIR}/scripts/install-opencode-acp.sh"
   if [[ "${USER}" == "${TARGET_USER}" ]]; then
     AGENT_BRIDGE_CURSOR_ACP_USER="${TARGET_USER}" HOME="${TARGET_HOME}" \
       /bin/bash "${REPO_DIR}/scripts/install-cursor-acp.sh"

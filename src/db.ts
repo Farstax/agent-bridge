@@ -302,10 +302,15 @@ export class BridgeDb {
   // ── Session management ───────────────────────────────────────────────────
 
   getSession(identity: ConversationIdentity, bot: BotKind): string | null {
+    if (bot === "opencode") return null; // ACP-only; no legacy session column.
     return this.sessions.getSession(identity, bot);
   }
 
   setSession(identity: ConversationIdentity, bot: BotKind, sessionId: string | null): void {
+    if (bot === "opencode") {
+      if (sessionId !== null) throw new Error("OpenCode sessions require an ACP binding");
+      return;
+    }
     this.sessions.setSession(identity, bot, sessionId);
   }
 

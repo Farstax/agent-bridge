@@ -43,6 +43,10 @@ export const PROVIDER_API_KEY_AUTH: Readonly<Record<ManagedProviderId, ProviderA
     envVar: "CURSOR_API_KEY",
     notes: "Cursor verifies CURSOR_API_KEY through the selected ACP adapter with an isolated bounded prompt.",
   },
+  opencode: {
+    envVar: "OPENROUTER_API_KEY",
+    notes: "OpenCode verifies OpenRouter through an isolated bounded ACP turn using an advertised free model.",
+  },
 };
 
 const PROVIDER_SECRET_ENV_KEYS = [
@@ -56,6 +60,7 @@ const PROVIDER_SECRET_ENV_KEYS = [
   "GROK_CODE_XAI_API_KEY",
   "CURSOR_API_KEY",
   "CURSOR_AUTH_TOKEN",
+  "OPENROUTER_API_KEY",
 ] as const;
 
 const PROVIDER_SECRET_ENV_KEY_SET = new Set<string>(PROVIDER_SECRET_ENV_KEYS);
@@ -65,6 +70,7 @@ const PROVIDER_ALLOWED_SECRET_ENV_KEYS: Readonly<Record<ManagedProviderId, Reado
   agy: new Set(["GEMINI_API_KEY", "GOOGLE_API_KEY"]),
   grok: new Set(["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"]),
   cursor: new Set(["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"]),
+  opencode: new Set(["OPENROUTER_API_KEY"]),
 };
 const PROBE_TIMEOUT_MS = 15_000;
 export const PROVIDER_API_KEY_NEGATIVE_CACHE_TTL_MS = 30_000;

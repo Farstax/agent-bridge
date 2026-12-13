@@ -32,11 +32,12 @@ describe("full CLI update qualification", () => {
     const agy = join(root, "agy");
     const grok = join(root, "grok");
     const cursor = join(root, "cursor-agent");
+    const opencode = join(root, "opencode");
     const agyHarness = join(root, "localharness_external");
 
     try {
       writeFileSync(hostInvocationLog, hostLogSentinel);
-      for (const provider of ["claude", "codex", "agy", "grok", "cursor-agent"]) {
+      for (const provider of ["claude", "codex", "agy", "grok", "cursor-agent", "opencode"]) {
         script(join(hostRoot, provider), `
 printf '%s\\n' "$0 $*" >> "${hostInvocationLog}"
 echo "host provider must not be selected: ${provider}" >&2
@@ -76,6 +77,8 @@ printf '%s\\n' "$0 $*" >> "${qualificationLog}"
 if [ "\${1:-}" = --version ]; then echo '2026.11.22-e9042b2'; exit 0; fi
 exec "${process.execPath}" "${join(process.cwd(), "node_modules/tsx/dist/cli.mjs")}" "${join(process.cwd(), "test/support/fakeAcpAgent.ts")}"
 `);
+
+      script(opencode, 'echo "opencode 2.3.2"\n');
 
       script(join(root, "npm"), `
 if [ "$1" = list ]; then
@@ -126,6 +129,7 @@ exit 97
           GROK_ACP_ARGS: "",
           CURSOR_ACP_COMMAND: cursor,
           CURSOR_ACP_ARGS: "",
+          OPENCODE_ACP_COMMAND: opencode,
           AGENT_BRIDGE_COMMIT: "a".repeat(40),
           AGENT_BRIDGE_PROVIDER_QUALIFICATION_PATH: qualificationEvidence,
           AGENT_BRIDGE_SKILLS: "skip",
@@ -135,6 +139,7 @@ exit 97
       });
 
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+      expect(result.stdout).toContain("OpenCode ACP uses configured OPENCODE_ACP_COMMAND");
       expect(readFileSync(hostInvocationLog, "utf8")).toBe(hostLogSentinel);
       expect(existsSync(qualificationEvidence)).toBe(true);
       expect(readFileSync(sttLog, "utf8")).toContain("AGENT_BRIDGE_STT_ROOT=/opt/agent-bridge/host-components/voice-stt");

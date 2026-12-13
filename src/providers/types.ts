@@ -1,4 +1,4 @@
-export const PROVIDER_IDS = ["codex", "claude", "agy", "grok", "cursor"] as const;
+export const PROVIDER_IDS = ["codex", "claude", "agy", "grok", "cursor", "opencode"] as const;
 export type ManagedProviderId = (typeof PROVIDER_IDS)[number];
 export const ROUTEABLE_PROVIDER_IDS = [...PROVIDER_IDS, "custom-acp"] as const;
 export type ProviderId = (typeof ROUTEABLE_PROVIDER_IDS)[number];
@@ -37,7 +37,7 @@ export interface ProviderAdapter {
 }
 
 /** CLI kind vocabulary used in fallback-chain env vars; "antigravity" maps to provider id "agy". */
-export type ChainCliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "custom-acp";
+export type ChainCliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor" | "opencode" | "custom-acp";
 
 // Issue #135 Phase 3B — provider runtime invocation/parsing boundary.
 // Shared request/result shapes for provider runtime modules. Deliberately narrower than

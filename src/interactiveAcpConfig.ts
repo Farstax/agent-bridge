@@ -45,7 +45,9 @@ export async function prepareInteractiveAcpConfigControl(input: {
   if (hasAcpSessionConfigSnapshot(input.kind)) return true;
 
   const discover = input.discover ?? discoverAcpProviderConfig;
-  const existingAcpSessionId = lookupProviderSession(input.db, { surfaceIdentity: input.surfaceIdentity, chatKey: input.chatKey }, input.kind);
+  // OpenCode account data is separated by credential/model family. Discovery
+  // has no model selection yet, so do not load a session from another account.
+  const existingAcpSessionId = input.kind === "opencode" ? null : lookupProviderSession(input.db, { surfaceIdentity: input.surfaceIdentity, chatKey: input.chatKey }, input.kind);
   const discoveryInput = {
     bot: input.kind,
     cwd: input.cwd ?? getCliWorkingDir(input.kind),

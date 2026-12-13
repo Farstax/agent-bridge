@@ -270,9 +270,12 @@ read_convergence_env_key() {
 environment_files_are_supported() {
   local actual="$1" base="$2" provider_files
   provider_files="/var/lib/agent-bridge/provider-api-keys/codex.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/claude.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/antigravity.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/grok.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/cursor.env (ignore_errors=yes)"
+  local provider_files_opencode="$provider_files"$'\n'"/var/lib/agent-bridge/provider-api-keys/opencode.env (ignore_errors=yes)"
   local actor_files="$defaults_dir/agent-bridge-native-actors (ignore_errors=yes)"
   [[ "$actual" == "$base" || "$actual" == "$base"$'\n'"$provider_files" ||
-     "$actual" == "$base"$'\n'"$actor_files" || "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files" ]]
+     "$actual" == "$base"$'\n'"$provider_files_opencode" ||
+     "$actual" == "$base"$'\n'"$actor_files" || "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files" ||
+     "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files_opencode" ]]
 }
 
 # The notification and provider drop-ins are owned by the Platform appliance

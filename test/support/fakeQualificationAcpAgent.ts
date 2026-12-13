@@ -31,6 +31,13 @@ if (process.argv.includes("--version")) {
 }
 
 const mode = process.env.FAKE_ACP_MODE ?? "pass";
+const requiredModel = process.env.FAKE_ACP_REQUIRED_MODEL;
+let selectedModel = "unrequested-default";
+const modelOptions = () => requiredModel ? [{
+  id: "model", name: "Model", category: "model" as const, type: "select" as const,
+  currentValue: selectedModel,
+  options: [{ value: "unrequested-default", name: "Default" }, { value: requiredModel, name: "Requested" }],
+}] : undefined;
 
 function readGroundingFixture(): { fact: string; marker: string } {
   const fact = readFileSync(join(process.cwd(), "src", "repositoryGroundingFixture.ts"), "utf8")
@@ -53,6 +60,7 @@ acp.agent({ name: "fake-qualification-acp-agent" })
   }))
   .onRequest(acp.methods.agent.session.new, async () => ({
     sessionId: randomUUID(),
+    configOptions: modelOptions(),
     modes: {
       currentModeId: "ask",
       availableModes: [
@@ -68,6 +76,7 @@ acp.agent({ name: "fake-qualification-acp-agent" })
     }
     return {
       sessionId: ctx.params.sessionId,
+      configOptions: modelOptions(),
       modes: {
         currentModeId: "ask",
         availableModes: [
@@ -83,12 +92,24 @@ acp.agent({ name: "fake-qualification-acp-agent" })
   // so it exercises the prompt/result contract rather than failing at the
   // optional session setup boundary.
   .onRequest(acp.methods.agent.session.setMode, async () => ({}))
+  .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
+    if (ctx.params.configId !== "model" || ctx.params.value !== requiredModel) throw acp.RequestError.invalidParams();
+    selectedModel = ctx.params.value;
+    return { configOptions: modelOptions() ?? [] };
+  })
   .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+    if (requiredModel && selectedModel !== requiredModel) throw acp.RequestError.internalError({ message: "requested qualification model was not selected" });
     const prompt = ctx.params.prompt.map((block) => block.type === "text" ? block.text : "").join("");
     const isGrounding = prompt.includes("Agent Bridge repository-grounding qualification.");
-    if (mode === "spawn_descendant" && !isGrounding) {
+    if ((mode === "spawn_descendant" || mode === "auth_probe_descendant") && !isGrounding) {
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
-      writeFileSync(join(process.cwd(), "qualification-descendant.pid"), String(child.pid));
+      if (process.env.FAKE_ACP_DESCENDANT_PID_FILE) {
+        const stat = readFileSync(`/proc/${child.pid}/stat`, "utf8");
+        const startTicks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+        writeFileSync(process.env.FAKE_ACP_DESCENDANT_PID_FILE, JSON.stringify({ pid: child.pid, startTicks }));
+      } else {
+        writeFileSync(join(process.cwd(), "qualification-descendant.pid"), String(child.pid));
+      }
       child.unref();
     }
 
@@ -104,7 +125,7 @@ acp.agent({ name: "fake-qualification-acp-agent" })
       throw acp.RequestError.internalError({ message: "usage limit reached" });
     }
 
-    let text = "native protocol response";
+    let text = prompt === "Reply with exactly OK." ? "OK" : "native protocol response";
     if (isGrounding) {
       const { fact, marker } = readGroundingFixture();
       text = mode === "grounding_omit_instruction" ? fact

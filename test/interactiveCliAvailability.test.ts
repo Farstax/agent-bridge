@@ -181,6 +181,7 @@ describe("interactive CLI availability filtering", () => {
     ["agy", "antigravity", "GEMINI_API_KEY"],
     ["grok", "grok", "XAI_API_KEY"],
     ["cursor", "cursor", "CURSOR_API_KEY"],
+    ["opencode", "opencode", "OPENROUTER_API_KEY"],
   ] as const)("accepts only a verified %s API key when its runtime exists", (provider, cliKind, envVar) => {
     const env = { [envVar]: `candidate-${provider}-key` };
     const verified = getAvailableCliKinds({
@@ -212,6 +213,7 @@ describe("interactive CLI availability filtering", () => {
     ["agy", "GEMINI_API_KEY"],
     ["grok", "XAI_API_KEY"],
     ["cursor", "CURSOR_API_KEY"],
+    ["opencode", "OPENROUTER_API_KEY"],
   ] as const)("does not advertise %s from a verified API key when its executable is missing", (provider, envVar) => {
     const available = getAvailableCliKinds({
       agyRuntimeReady: () => true,
@@ -249,12 +251,13 @@ describe("interactive CLI availability filtering", () => {
       agy: "/runtime/agy-custom",
       grok: "/runtime/grok-custom",
       cursor: "/runtime/cursor-custom",
+      opencode: "/runtime/opencode-custom",
     } as const;
     const seen: string[] = [];
     const available = getAvailableCliKinds({
       agyRuntimeReady: () => true,
       homeDir,
-      exists: (path) => [paths.codex, paths.claude, paths.antigravity[0], paths.grok[0], paths.cursor[0]].includes(path),
+      exists: (path) => [paths.codex, paths.claude, paths.antigravity[0], paths.grok[0], paths.cursor[0], paths.opencode].includes(path),
       commandExists: (command) => {
         seen.push(command);
         return true;
@@ -266,10 +269,11 @@ describe("interactive CLI availability filtering", () => {
         AGY_ACP_COMMAND: commands.agy,
         GROK_ACP_COMMAND: commands.grok,
         CURSOR_ACP_COMMAND: commands.cursor,
+        OPENCODE_ACP_COMMAND: commands.opencode,
       },
     });
 
-    expect(available).toEqual(new Set<CliKind>(["codex", "claude", "antigravity", "grok", "cursor"]));
+    expect(available).toEqual(new Set<CliKind>(["codex", "claude", "antigravity", "grok", "cursor", "opencode"]));
     expect(new Set(seen)).toEqual(new Set(Object.values(commands)));
   });
 
