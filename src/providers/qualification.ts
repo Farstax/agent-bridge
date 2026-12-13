@@ -71,6 +71,8 @@ export interface ProviderQualificationCheck {
 export interface ProviderQualificationRecord {
   provider: ProviderId;
   providerVersion: string;
+  /** Exact requested provider-advertised model, when a model was explicitly qualified. */
+  model?: string;
   previousVersion: string | null;
   bridgeCommit: string;
   contractVersion: number;
@@ -107,6 +109,7 @@ export interface ProviderQualificationEvidence {
 
 export interface ProviderQualificationOptions {
   providerId: ProviderId;
+  model?: string;
   executable?: string;
   /**
    * Marks `executable` as an explicitly selected staged candidate. The evidence
@@ -184,6 +187,7 @@ export function buildQualificationInvocation({
   executionMode,
   homeDir,
   toolMode = "default",
+  model = null,
 }: {
   providerId: ProviderId;
   executable: string;
@@ -192,6 +196,7 @@ export function buildQualificationInvocation({
   executionMode: "safe" | "trusted";
   homeDir: string;
   toolMode?: "default" | "none";
+  model?: string | null;
 }) {
   const bot = providerBotKind(providerId);
   return buildCliInvocation({
@@ -199,7 +204,7 @@ export function buildQualificationInvocation({
     prompt,
     sessionId,
     command: executable,
-    model: null,
+    model,
     executionMode,
     outputFormat: "json",
     soulContext: null,
@@ -289,6 +294,7 @@ function isQualificationRecord(value: unknown): value is ProviderQualificationRe
   const record = value as Partial<ProviderQualificationRecord>;
   return typeof record.provider === "string"
     && typeof record.providerVersion === "string"
+    && (record.model === undefined || typeof record.model === "string")
     && typeof record.bridgeCommit === "string"
     && typeof record.contractVersion === "number"
     && typeof record.qualifiedAt === "string"
@@ -597,6 +603,7 @@ async function executeNativeQualificationCheck({
   executionMode,
   runtimeEnv,
   sessionId,
+  model,
 }: {
   providerId: ProviderId;
   executable: string;
@@ -607,6 +614,7 @@ async function executeNativeQualificationCheck({
   executionMode: "safe" | "trusted";
   runtimeEnv: QualificationEnv;
   sessionId: string | null;
+  model: string | null;
 }): Promise<{ sessionId: string | null }> {
   const bot = providerBotKind(providerId);
   const adapter = getProviderAdapter(providerId);
@@ -618,6 +626,7 @@ async function executeNativeQualificationCheck({
     executionMode,
     homeDir,
     toolMode: qualificationToolMode(providerId, runtimeEnv),
+    model,
   });
 
   if (sessionId && invocation.nativeSessionMode !== "resume") {
@@ -644,7 +653,8 @@ async function executeNativeQualificationCheck({
           prompt: sessionId ? RESUME_PROBE : FRESH_PROBE,
           sessionId,
           command: invocation.command,
-          model: null,
+          model,
+          modelRequired: Boolean(model),
           executionMode,
           outputFormat: "json",
           soulContext: null,
@@ -749,6 +759,7 @@ async function executeRepositoryGroundingCheck({
   idleTimeoutMs,
   executionMode,
   runtimeEnv,
+  model,
 }: {
   providerId: ProviderId;
   executable: string;
@@ -757,6 +768,7 @@ async function executeRepositoryGroundingCheck({
   idleTimeoutMs: number;
   executionMode: "safe" | "trusted";
   runtimeEnv: QualificationEnv;
+  model: string | null;
 }): Promise<void> {
   const bot = providerBotKind(providerId);
   const fixture = createRepositoryGroundingFixture(providerId);
@@ -769,6 +781,7 @@ async function executeRepositoryGroundingCheck({
       executionMode,
       homeDir,
       toolMode: "default",
+      model,
     });
     if (invocation.nativeSessionMode !== "fresh") {
       throw new Error("repository grounding qualification failed: invocation did not enter native fresh mode");
@@ -788,7 +801,8 @@ async function executeRepositoryGroundingCheck({
             prompt: REPOSITORY_GROUNDING_PROBE,
             sessionId: null,
             command: invocation.command,
-            model: null,
+            model,
+            modelRequired: Boolean(model),
             executionMode,
             outputFormat: "json",
             soulContext: null,
@@ -826,6 +840,13 @@ async function executeRepositoryGroundingCheck({
 
 export async function qualifyProvider(options: ProviderQualificationOptions): Promise<ProviderQualificationRecord> {
   const runtimeEnv = options.env ?? process.env;
+  const model = options.model?.trim() || null;
+  if (options.providerId === "opencode") {
+    if (!model) throw new Error("OpenCode qualification requires an explicit advertised --model");
+    if (model.startsWith("openrouter/") && !model.endsWith(":free")) {
+      throw new Error("OpenRouter qualification requires an advertised :free model; paid inference is not authorised");
+    }
+  }
   const runtime = resolveProviderRuntime(options.providerId, runtimeEnv);
   const executable = options.executable ?? runtime.executable;
   assertQualificationRuntimeEnvironment(options.providerId, runtimeEnv);
@@ -897,6 +918,7 @@ export async function qualifyProvider(options: ProviderQualificationOptions): Pr
       const record: ProviderQualificationRecord = {
         provider: options.providerId,
         providerVersion,
+        ...(model ? { model } : {}),
         previousVersion: options.previousVersion ?? null,
         bridgeCommit: options.bridgeCommit ?? resolveBridgeCommit(cwd),
         contractVersion: PROVIDER_CONTRACT_VERSION,
@@ -923,6 +945,7 @@ export async function qualifyProvider(options: ProviderQualificationOptions): Pr
         executionMode,
         runtimeEnv,
         sessionId: null,
+        model,
       });
       freshSessionId = fresh.sessionId;
       checks.push({ name: "fresh_prompt", status: "pass" });
@@ -948,6 +971,7 @@ export async function qualifyProvider(options: ProviderQualificationOptions): Pr
             executionMode,
             runtimeEnv,
             sessionId: freshSessionId,
+            model,
           });
           checks.push({ name: "session_resume", status: "pass" });
         } catch (caught) {
@@ -971,6 +995,7 @@ export async function qualifyProvider(options: ProviderQualificationOptions): Pr
           idleTimeoutMs,
           executionMode,
           runtimeEnv,
+          model,
         });
         checks.push({ name: "repository_grounding", status: "pass" });
       } catch (caught) {
@@ -984,6 +1009,7 @@ export async function qualifyProvider(options: ProviderQualificationOptions): Pr
     const record: ProviderQualificationRecord = {
       provider: options.providerId,
       providerVersion,
+      ...(model ? { model } : {}),
       previousVersion: options.previousVersion ?? null,
       bridgeCommit: options.bridgeCommit ?? resolveBridgeCommit(cwd),
       contractVersion: PROVIDER_CONTRACT_VERSION,
@@ -1025,7 +1051,8 @@ export async function qualifyProviderIfNeeded(
   }
   const evidence = readQualificationEvidence(evidencePath);
   const current = evidence.providers[options.providerId];
-  if (isQualificationCurrent(current, options.providerId, observedVersion, runtimeEnv)) {
+  if (isQualificationCurrent(current, options.providerId, observedVersion, runtimeEnv)
+    && (current?.model ?? null) === (options.model?.trim() || null)) {
     return { record: current!, ran: false };
   }
   const record = await qualifyProvider({

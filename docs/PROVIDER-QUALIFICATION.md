@@ -104,3 +104,7 @@ This qualification mechanism does not:
 - dynamically rewrite provider capabilities from model judgement;
 - add a separate timer/scheduler;
 - automatically roll back/downgrade provider packages after a qualification failure.
+
+### OpenCode (opt-in)
+
+Qualify the exact advertised native model using the ordinary provider qualifier: `npm run qualify:provider -- --provider opencode --expected-version 2.3.2 --model <advertised-model-id>`. For OpenRouter, choose an advertised `openrouter/…:free` model and use an already-authorised workspace-local key. The qualifier refuses paid OpenRouter models and requires an explicit model; it records the selected ID and exercises it for fresh, resumed and repository-grounding turns. A different requested model does not reuse the prior model's cached evidence. Run separate account-path checks for OpenCode-owned ChatGPT login, and retain the evidence from both. Do not print keys or run live qualification as part of deterministic PR tests.
