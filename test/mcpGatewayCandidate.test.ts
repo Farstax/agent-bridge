@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { openDb } from "../src/db.js";
 import { waitFor } from "./support/stdioRpc.js";
 
 // Candidate evaluation only; no new runtime dependency or deployment.
-it.skipIf(!process.env.GATEWAY_BIN)("agentgateway authenticates and restricts actual Bridge MCP calls on loopback", async () => {
+async function gatewayFixture(write = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "bridge-gateway-")));
   const dbPath = join(root, "bridge.sqlite");
   openDb(dbPath, { databaseRole: "interactive" }).close();
@@ -37,9 +37,9 @@ it.skipIf(!process.env.GATEWAY_BIN)("agentgateway authenticates and restricts ac
     gateways: { default: { port, bindAddress: "127.0.0.1", jwtAuth: { mode: "strict", issuer, audiences: [audience], jwks: { file: jwks }, location: { header: { name: "cf-access-jwt-assertion" } } } } },
     routes: [{ matches: [{ path: { exact: "/mcp" } }], policies: {
       authorization: { rules: ['jwt.sub == "owner" && !has(request.headers.origin)'] },
-      mcpAuthorization: { rules: ['mcp.tool.name in ["list_workstreams", "get_workstream"]'] },
+      mcpAuthorization: { rules: [write ? 'mcp.tool.name in ["list_workstreams", "get_workstream", "create_workstream", "send_message", "stop_workstream"]' : 'mcp.tool.name in ["list_workstreams", "get_workstream"]'] },
       timeout: { backendRequestTimeout: "45s" }
-    }, backends: [{ mcp: { targets: [{ name: "bridge", stdio: { cmd: process.execPath, args: ["--import", "tsx", "src/mcp/stdio.ts"], env: { BRIDGE_PROJECT_DIR: root, BRIDGE_ACP_WORKSPACE_ROOT: root, DB_PATH: dbPath, NODE_ENV: "test" } } }] } }] }]
+    }, backends: [{ mcp: { targets: [{ name: "bridge", stdio: { cmd: process.execPath, args: ["--import", "tsx", write ? "test/support/gatewayDrainProbe.ts" : "src/mcp/stdio.ts"], env: { BRIDGE_PROJECT_DIR: root, BRIDGE_ACP_WORKSPACE_ROOT: root, DB_PATH: dbPath, NODE_ENV: "test" } } }] } }] }]
   }));
   const gateway = spawn(process.env.GATEWAY_BIN!, ["-f", cfg], { stdio: ["ignore", "pipe", "pipe"] });
   let logs = "";
@@ -48,9 +48,25 @@ it.skipIf(!process.env.GATEWAY_BIN)("agentgateway authenticates and restricts ac
   const good = token();
   const client = new Client({ name: "gateway-test", version: "1" });
   const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers: { "cf-access-jwt-assertion": good } } });
+  const close = async () => {
+    await client.close().catch(() => {});
+    gateway.kill("SIGTERM");
+    await new Promise<void>(resolve => {
+      if (gateway.exitCode !== null || gateway.signalCode !== null) return resolve();
+      const timer = setTimeout(() => gateway.kill("SIGKILL"), 3000);
+      gateway.once("exit", () => { clearTimeout(timer); resolve(); });
+    });
+    rmSync(root, { recursive: true, force: true });
+  };
+  return { root, url, gateway, client, transport, good, token, close, logs: () => logs };
+}
+
+
+it.skipIf(!process.env.GATEWAY_BIN)("agentgateway authenticates and restricts actual Bridge MCP calls on loopback", async () => {
+  const { url, client, transport, gateway, good, token, close, logs } = await gatewayFixture();
   try {
     await waitFor(async () => {
-      if (gateway.exitCode !== null) throw new Error("gateway exited: " + logs);
+      if (gateway.exitCode !== null) throw new Error("gateway exited: " + logs());
       try { return (await fetch(url, { signal: AbortSignal.timeout(500) })).status === 401; } catch { return false; }
     });
     await client.connect(transport);
@@ -72,17 +88,29 @@ it.skipIf(!process.env.GATEWAY_BIN)("agentgateway authenticates and restricts ac
       expect([401,403]).toContain(response.status);
       await response.body?.cancel();
     }
-  } catch (error) {
-    console.error(logs);
-    throw error;
-  } finally {
-    await client.close().catch(() => {});
-    gateway.kill("SIGTERM");
-    await new Promise<void>(resolve => {
-      if (gateway.exitCode !== null || gateway.signalCode !== null) return resolve();
-      const timer = setTimeout(() => gateway.kill("SIGKILL"), 3000);
-      gateway.once("exit", () => { clearTimeout(timer); resolve(); });
+  } catch (error) { console.error(logs()); throw error; }
+  finally { await close(); }
+}, 60000);
+
+it.skipIf(!process.env.GATEWAY_BIN)("agentgateway does not interrupt accepted ACP work while the stdio host drains on session termination", async () => {
+  const { root, url, gateway, client, transport, close, logs } = await gatewayFixture(true);
+  try {
+    await waitFor(async () => {
+      if (gateway.exitCode !== null) throw new Error("gateway exited: " + logs());
+      try { return (await fetch(url, { signal: AbortSignal.timeout(500) })).status === 401; } catch { return false; }
     });
-    rmSync(root, { recursive: true, force: true });
-  }
+    await client.connect(transport);
+    expect((await client.listTools()).tools.map(t => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+    const id = (await client.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId;
+    const sent = await client.callTool({ name: "send_message", arguments: { workstreamId: id, message: "hold:gateway-drain", requestId: "gateway-drain" } });
+    expect(sent.structuredContent).toMatchObject({ outcome: "accepted", state: "running" });
+    const terminating = transport.terminateSession();
+    await waitFor(() => existsSync(join(root, "draining")));
+    // Longer than rmcp 3.9.0's fixed 3-second EOF grace before SIGTERM.
+    await new Promise(resolve => setTimeout(resolve, 4500));
+    writeFileSync(join(root, "release-gateway-drain"), "");
+    await terminating;
+    await waitFor(() => existsSync(join(root, "drained")), 8000);
+  } catch (error) { console.error(logs()); throw error; }
+  finally { writeFileSync(join(root, "release-gateway-drain"), ""); await close(); }
 }, 60000);
