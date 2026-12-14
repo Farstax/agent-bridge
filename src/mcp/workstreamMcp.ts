@@ -57,15 +57,17 @@ function failure(error: unknown, extra: Record<string, unknown> = {}): CallToolR
 export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
   const { cwd } = options;
   const host = options.guidance?.trim();
+  const offered = new Set<string>(options.tools ?? ["list_workstreams", "create_workstream", "send_message", "get_workstream", "stop_workstream"]);
+  const fullAccess = offered.has("create_workstream") && offered.has("send_message") && offered.has("stop_workstream");
+  const brief = fullAccess ? [COORDINATION_BRIEF, QUEUE_BRIEF] : ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. Discover available tools before acting. " + (offered.has("list_workstreams") ? "Use list_workstreams to discover Workstreams. " : "") + (offered.has("get_workstream") ? "Use get_workstream to read status and history. " : "") + (!offered.has("create_workstream") && !offered.has("send_message") && !offered.has("stop_workstream") ? "This connection is read-only." : "")];
   // The essential brief rides in send_message too: clients that ignore initialize instructions still read tool descriptions.
   const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
-    { instructions: [COORDINATION_BRIEF, QUEUE_BRIEF, host].filter(Boolean).join("\n\n") });
+    { instructions: [...brief, host].filter(Boolean).join("\n\n") });
   /** Fails closed for unknown, foreign-workspace or archived Workstreams. */
   const known = async (id: string) => {
     const found = await peer.request(WORKSTREAM_METHODS.status, { sessionId: id, cwd });
     return found as { workstream: { sessionId: string; title: string | null; archived: boolean }; status: Record<string, any> };
   };
-  const offered = new Set<string>(options.tools ?? ["list_workstreams", "create_workstream", "send_message", "get_workstream", "stop_workstream"]);
   const tool = (name: WorkstreamToolName, description: string, inputSchema: z.ZodRawShape, handler: (args: any) => Promise<CallToolResult>) =>
     offered.has(name) && server.registerTool(name, { description, inputSchema: z.strictObject(inputSchema) }, async (args: any) => {
       try { return await handler(args); } catch (error) { return failure(error); }
