@@ -1,6 +1,6 @@
-import { constants, closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { constants, closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -24,7 +24,9 @@ const policySchema = z.strictObject({
 const maxBody = 128 * 1024;
 
 export function readRemoteMcpPolicy(path: string) {
-  if (!isAbsolute(path)) throw new Error("Remote MCP requires an absolute policy path");
+  if (!isAbsolute(path) || realpathSync(path) !== path) throw new Error("Remote MCP requires a canonical absolute policy path");
+  const parent = statSync(dirname(path));
+  if ((parent.mode & 0o022) !== 0 || (parent.uid !== 0 && parent.uid !== process.getuid?.())) throw new Error("Unsafe remote MCP policy directory");
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
