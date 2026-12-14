@@ -58,8 +58,10 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
   const { cwd } = options;
   const host = options.guidance?.trim();
   const offered = new Set<string>(options.tools ?? ["list_workstreams", "create_workstream", "send_message", "get_workstream", "stop_workstream"]);
-  const fullAccess = offered.has("create_workstream") && offered.has("send_message") && offered.has("stop_workstream");
-  const brief = fullAccess ? [COORDINATION_BRIEF, QUEUE_BRIEF] : ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. Discover available tools before acting. " + (offered.has("list_workstreams") ? "Use list_workstreams to discover Workstreams. " : "") + (offered.has("get_workstream") ? "Use get_workstream to read status and history. " : "") + (!offered.has("create_workstream") && !offered.has("send_message") && !offered.has("stop_workstream") ? "This connection is read-only." : "")];
+  const readOnly = !offered.has("create_workstream") && !offered.has("send_message") && !offered.has("stop_workstream");
+  const brief = readOnly
+    ? ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. This connection is read-only. Discover the available tools to inspect Workstream status and history."]
+    : [COORDINATION_BRIEF, QUEUE_BRIEF];
   // The essential brief rides in send_message too: clients that ignore initialize instructions still read tool descriptions.
   const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
     { instructions: [...brief, host].filter(Boolean).join("\n\n") });
