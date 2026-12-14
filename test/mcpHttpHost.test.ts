@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { request } from "node:http";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -66,7 +67,7 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
       const denied = await read.callTool({ name, arguments: {} }).catch(() => ({ isError: true }));
       expect(denied.isError).toBe(true);
     }
-    for (const headers of [
+    for (const [index, headers] of [
       {}, { "cf-access-authenticated-user-email": ownerEmail }, { authorization: "Bearer " + good },
       { "cf-access-jwt-assertion": "invalid" }, { "cf-access-jwt-assertion": token({ aud: ["wrong"] }) },
       { "cf-access-jwt-assertion": token({ iss: "https://wrong.example.test" }) },
@@ -74,12 +75,16 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
       { "cf-access-jwt-assertion": token({ exp: Math.floor(Date.now()/1000)-1 }) },
       { "cf-access-jwt-assertion": token({ nbf: Math.floor(Date.now()/1000)+3600 }) },
       { "cf-access-jwt-assertion": good, origin: "https://untrusted.invalid" },
-      { "cf-access-jwt-assertion": good, host: "untrusted.invalid" },
-    ]) {
+    ].entries()) {
       const response = await raw(headers);
-      expect([401,403]).toContain(response.status);
+      expect([401,403], "negative authorization case " + index).toContain(response.status);
       await response.body?.cancel();
     }
+    const invalidHost = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(url, { method: "POST", headers: { host: "untrusted.invalid", "cf-access-jwt-assertion": good } }, res => { res.resume(); resolve(res.statusCode); });
+      req.on("error", reject); req.end();
+    });
+    expect(invalidHost).toBe(403);
     const valid = { "cf-access-jwt-assertion": good };
     expect((await raw(valid, "x".repeat(140_000))).status).toBe(413);
     setPolicy({ mode: "read-write" });
