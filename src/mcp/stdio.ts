@@ -18,12 +18,12 @@ const policyPath = process.env.BRIDGE_MCP_HTTP_CONFIG ?? "";
 if (httpMode) {
   try {
     if (!readRemoteMcpPolicy(policyPath).enabled) throw new Error();
-    for (const [path, directory] of [[process.env.BRIDGE_ACP_WORKSPACE_ROOT, true], [process.env.BRIDGE_PROJECT_DIR, true], [process.env.DB_PATH, false]] as const) {
-      if (!path || !isAbsolute(path) || realpathSync(path) !== path || (directory ? !statSync(path).isDirectory() : !statSync(path).isFile())) throw new Error();
+    for (const [path, directory, canonical] of [[process.env.BRIDGE_ACP_WORKSPACE_ROOT, true, true], [process.env.BRIDGE_PROJECT_DIR, true, false], [process.env.DB_PATH, false, true]] as const) {
+      if (!path || !isAbsolute(path) || (canonical && realpathSync(path) !== path) || (directory ? !statSync(path).isDirectory() : !statSync(path).isFile())) throw new Error();
     }
   } catch {
     console.error("Remote MCP requires enabled, safe policy and explicit existing canonical workspace, project and database paths");
-    process.exit(1);
+    process.exit(78);
   }
 }
 const cwd = realpathSync(process.env.BRIDGE_ACP_WORKSPACE_ROOT || process.cwd());
