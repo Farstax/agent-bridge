@@ -44,3 +44,47 @@ key-only inference; verification remains unsupported pending that proof.
 Cursor 2026.11.22-e9042b2 advertises only cursor_login and rejects api-key
 authentication as unknown. Cursor API-key verification is unsupported. Neither
 outcome blocks OpenRouter verification through the OpenCode policy.
+
+## Encrypted systemd drop-in contract (Platform Slice 3)
+
+Install `provider-api-keys.conf` under either
+`/etc/systemd/system/agent-bridge-bot.service.d/` or
+`/etc/systemd/system/agent-bridge-outward-capacity.service.d/` (the latter permits
+no other drop-ins). The bot also permits its existing notification and optional
+SOUL drop-ins. The provider file must be a securely owned regular file, with no
+symlink or group/world write permissions.
+
+```ini
+[Service]
+LoadCredentialEncrypted=
+LoadCredentialEncrypted=CODEX_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-codex.cred
+LoadCredentialEncrypted=ANTHROPIC_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-claude.cred
+LoadCredentialEncrypted=GEMINI_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-antigravity.cred
+LoadCredentialEncrypted=XAI_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-grok.cred
+LoadCredentialEncrypted=CURSOR_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-cursor.cred
+LoadCredentialEncrypted=OPENROUTER_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-opencode.cred
+```
+
+Any subset of the six bindings, including zero, is allowed; duplicates and other
+names or paths are rejected. Blank lines and `#` comments are allowed. During
+migration the same section may also contain any subset of these exact lines:
+
+```ini
+EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/codex.env
+EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/claude.env
+EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/antigravity.env
+EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/grok.env
+EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/cursor.env
+EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/opencode.env
+```
+
+Legacy-only, dual transition and encrypted-only configurations are supported.
+No other directives (including `Environment=` or `ExecStart=`) are admitted.
+Platform Slice 3's `agentBridgeHelperAdmitsBotDropIns()` should validate the stable
+`provider-api-keys-encrypted-v1` marker and
+`provider_api_keys_drop_in_is_supported()` function in
+`scripts/rollout-agent-bridge.sh`. The existing `provider_files`,
+`provider_files_opencode` and bot `expected` contract lines remain available for
+older Platform checks during migration. Platform's `agentBridgeBotDropIns.ts`
+should emit the canonical bindings above; systemd exposes their credential IDs
+as the Slice 1 filenames inside `CREDENTIALS_DIRECTORY`.

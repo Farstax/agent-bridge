@@ -98,6 +98,9 @@ function useLegacyBotInventory(fixture: Fixture): void {
     `database=${fixture.dbPaths[3]}`,
   ]);
   writeFileSync(fixture.stateFile, `${unit}\n`);
+  const dropInDir = join(fixture.root, "systemd", `${unit}.d`);
+  mkdirSync(dropInDir, { recursive: true });
+  writeFileSync(join(dropInDir, "provider-api-keys.conf"), "[Service]\n", { mode: 0o600 });
 }
 
 function installCanonicalHealthUnit(fixture: Fixture, content = [
@@ -640,6 +643,60 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     }
   });
 
+  it.each(["reset", "single", "all", "dual", "legacy", "directive", "environment", "unknown", "name", "filename", "duplicate", "header", "symlink", "writable", "world-writable"])("validates provider credential drop-in contract: %s", (mode) => {
+    const root = createFixture().root;
+    const file = join(root, "provider-api-keys.conf");
+    const bindings = ["CODEX_API_KEY:codex", "ANTHROPIC_API_KEY:claude", "GEMINI_API_KEY:antigravity", "XAI_API_KEY:grok", "CURSOR_API_KEY:cursor", "OPENROUTER_API_KEY:opencode"].map((pair) => {
+      const [key, provider] = pair.split(":");
+      return `LoadCredentialEncrypted=${key}:/var/lib/agent-bridge/credentials/provider-api-key-${provider}.cred`;
+    });
+    const lines = ["# owner managed", "", "[Service]", "LoadCredentialEncrypted="];
+    if (["single", "dual", "duplicate"].includes(mode)) lines.push(bindings[5]);
+    if (mode === "all") lines.push(...bindings);
+    if (["dual", "legacy"].includes(mode)) lines.push("EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/opencode.env");
+    if (mode === "directive") lines.push("ExecStart=/bin/false");
+    if (mode === "environment") lines.push("Environment=SECRET=override");
+    if (mode === "name") lines.push("LoadCredentialEncrypted=OTHER_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-opencode.cred");
+    if (mode === "filename") lines.push("LoadCredentialEncrypted=OPENROUTER_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-codex.cred");
+    if (mode === "unknown") lines.push("LoadCredentialEncrypted=OPENROUTER_API_KEY:/tmp/key.cred");
+    if (mode === "duplicate") lines.push(bindings[5]);
+    if (mode === "header") lines.splice(2, 1);
+    writeFileSync(file, lines.join("\n") + "\n", { mode: 0o600 });
+    if (mode === "writable") chmodSync(file, 0o660);
+    if (mode === "world-writable") chmodSync(file, 0o606);
+    if (mode === "symlink") { renameSync(file, `${file}.real`); symlinkSync(`${file}.real`, file); }
+    const source = readFileSync(helperPath, "utf8");
+    const definition = (name: string) => source.slice(source.indexOf(`${name}() {`), source.indexOf("\n}", source.indexOf(`${name}() {`)) + 2);
+    const result = spawnSync("bash", ["-c", `set -e; secure_owner_uid=$(id -u); die() { exit 1; }; ${definition("validate_secure_path")}\n${definition("provider_api_keys_drop_in_is_supported")}\nprovider_api_keys_drop_in_is_supported "$1"`, "bash", file], { encoding: "utf8" });
+    expect(result.status).toBe(["reset", "single", "all", "dual", "legacy"].includes(mode) ? 0 : 1);
+  });
+
+  it.each(["reset", "single", "all", "dual", "legacy"])("admits validated %s credentials on both supported units", (mode) => {
+    const fixture = createFixture();
+    const source = readFileSync(helperPath, "utf8");
+    const definition = (name: string) => source.slice(source.indexOf(`${name}() {`), source.indexOf("\n}", source.indexOf(`${name}() {`)) + 2);
+    for (const unit of ["agent-bridge-bot.service", "agent-bridge-outward-capacity.service"]) {
+      const dir = join(fixture.root, "systemd", `${unit}.d`);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, "provider-api-keys.conf");
+      const providers = mode === "all" ? ["codex", "claude", "antigravity", "grok", "cursor", "opencode"] : ["opencode"];
+      const keys = ["CODEX_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "CURSOR_API_KEY", "OPENROUTER_API_KEY"];
+      const names = ["codex", "claude", "antigravity", "grok", "cursor", "opencode"];
+      const lines = ["[Service]", "LoadCredentialEncrypted="];
+      if (!["reset", "legacy"].includes(mode)) lines.push(...providers.map((provider) => `LoadCredentialEncrypted=${keys[names.indexOf(provider)]}:/var/lib/agent-bridge/credentials/provider-api-key-${provider}.cred`));
+      if (["dual", "legacy"].includes(mode)) lines.push("EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/opencode.env");
+      writeFileSync(file, lines.join("\n") + "\n", { mode: 0o600 });
+      const paths = unit === "agent-bridge-bot.service" ? `${dir}/owner-notification.conf ${file}` : file;
+      const actualEnv = "base" + (["dual", "legacy"].includes(mode) ? "\n/var/lib/agent-bridge/provider-api-keys/opencode.env (ignore_errors=yes)" : "");
+      const script = `set -e; secure_owner_uid=$(id -u); systemd_unit_dir="$1/systemd"; defaults_dir="$1/defaults"; die() { exit 1; }; ${["validate_secure_path", "provider_api_keys_drop_in_is_supported", "environment_files_are_supported", "drop_in_paths_are_supported"].map(definition).join("\n")}\ndrop_in_paths_are_supported "$2" "$3"; environment_files_are_supported "$4" base "$2"`;
+      const result = spawnSync("bash", ["-c", script, "bash", fixture.root, unit, paths, actualEnv], { encoding: "utf8" });
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      const extra = spawnSync("bash", ["-c", script, "bash", fixture.root, unit, `${paths} ${dir}/override.conf`, actualEnv], { encoding: "utf8" });
+      expect(extra.status).toBe(1);
+    }
+  });
+
   it("accepts only the Platform-owned bot drop-in pair", () => {
     const fixture = createFixture();
     prepareImmutableRelease(fixture, fixture.previousCommit);
@@ -653,6 +710,7 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     const fixture = createFixture();
     prepareImmutableRelease(fixture, fixture.previousCommit);
     useLegacyBotInventory(fixture);
+    writeFileSync(join(fixture.root, "systemd", "agent-bridge-bot.service.d", "provider-api-keys.conf"), "[Service]\n" + ["codex", "claude", "antigravity", "grok", "cursor", ...(mode === "provider-legacy" ? [] : ["opencode"])].map((provider) => `EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/${provider}.env`).join("\n") + "\n", { mode: 0o600 });
     const result = runRollout(fixture, undefined, undefined, { FAKE_DROPIN_MODE: "managed", FAKE_ENVIRONMENT_FILES_MODE: mode, FAKE_FAIL_PHASE: "inspect" });
     const output = result.stdout + "\n" + result.stderr;
     if (mode === "provider-extra") {
