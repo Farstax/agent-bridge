@@ -52,7 +52,7 @@ describe("OpenCode ACP policy", () => {
     const trusted = opencodeAcpPolicy.buildChildEnv!({ ...request, executionMode: "trusted" }, env);
     expect(JSON.parse(trusted.OPENCODE_CONFIG_CONTENT).policies).toHaveLength(2);
     expect(opencodeAcpPolicy.buildChildEnv!({ ...request, model: "openai/gpt", executionMode: "trusted" }, env))
-      .toEqual({ OPENROUTER_API_KEY: "" });
+      .toEqual({ OPENROUTER_API_KEY: "", CREDENTIALS_DIRECTORY: "" });
   });
 
   it("isolates the OpenRouter database even when the native account uses OPENCODE_DB", () => {

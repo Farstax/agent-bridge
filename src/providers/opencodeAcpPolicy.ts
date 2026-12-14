@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { acpSessionConfigIntents } from "../acp/sessionConfig.js";
 import { runAcpApiKeyProbe } from "./acpAuthProbe.js";
+import { isProviderApiKeyConfigured } from "./apiKeyAuth.js";
 import type { AcpProviderPolicy } from "./acpRuntime.js";
 import { assertOpenCodeAcpVersion, resolveOpenCodeAcpCommand } from "./opencodeAcpConfig.js";
 import type { ProviderInvocationRequest } from "./types.js";
@@ -49,7 +50,7 @@ function assertManagedConfigHome(): void {
 }
 
 function usesOpenRouter(request: ProviderInvocationRequest, env: Record<string, string | undefined>): boolean {
-  return request.model?.startsWith("openrouter/") ?? Boolean(env.OPENROUTER_API_KEY?.trim());
+  return request.model?.startsWith("openrouter/") ?? isProviderApiKeyConfigured("opencode", env);
 }
 
 export const opencodeAcpPolicy: AcpProviderPolicy = {
@@ -63,7 +64,9 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
   buildChildEnv(request, env): Record<string, string> {
     const openRouter = usesOpenRouter(request, env);
     const safe = request.executionMode === "safe";
-    if (!safe && !openRouter) return { OPENROUTER_API_KEY: "" };
+    // Explicit native-account selection must suppress both credential sources.
+    const nativeAccountEnv = { OPENROUTER_API_KEY: "", CREDENTIALS_DIRECTORY: "" };
+    if (!safe && !openRouter) return nativeAccountEnv;
     assertManagedConfigHome();
     const dataHome = join(env.HOME?.trim() || homedir(), ".local", "share", "agent-bridge", "opencode-openrouter");
     return {
@@ -77,12 +80,12 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
       ...(openRouter ? {
         XDG_DATA_HOME: dataHome,
         OPENCODE_DB: join(dataHome, "opencode", "opencode.db"),
-      } : { OPENROUTER_API_KEY: "" }),
+      } : nativeAccountEnv),
     };
   },
   sessionSettings(request, env) {
     if (usesOpenRouter(request, env)) {
-      if (!env.OPENROUTER_API_KEY?.trim()) throw new Error("OpenRouter authentication required");
+      if (!isProviderApiKeyConfigured("opencode", env)) throw new Error("OpenRouter authentication required");
       if (request.prompt && !request.model) throw new Error("Select an advertised OpenRouter model before running");
     }
     // An explicit model is authority, never a stale-tolerant preference.

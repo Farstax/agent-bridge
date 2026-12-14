@@ -834,6 +834,7 @@ export class BridgeEngine {
             toolMode: "default",
             readOnlySideQuestion: true,
             providerDefaults,
+            preferProviderDefaults: workstream,
           },
           { conversationId: `${chatKey}:btw`, runId: sideExecutionId },
       ));
