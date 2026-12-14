@@ -3,6 +3,10 @@ import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import type { BotKind } from "../src/types.js";
+import type { ProviderInvocationRequest } from "../src/providers/types.js";
+import { codexAcpPolicy } from "../src/providers/codexAcpPolicy.js";
+import { applyModelSelection } from "../src/bridge.js";
+import { storeEffortPreference } from "../src/effort.js";
 
 describe("isolated read-only /btw invocation (#1159)", () => {
   it.each(["codex", "cursor", "claude"] as const)("uses fresh safe ACP read-only intent for %s without mutating the main conversation", async (kind) => {
@@ -43,6 +47,35 @@ describe("isolated read-only /btw invocation (#1159)", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("uses the same Workstream defaults and overrides for a side question as an ordinary Run", async () => {
+    const db = openDb(":memory:");
+    const requests: ProviderInvocationRequest[] = [];
+    const engine = new BridgeEngine({
+      surfaceIdentity: "acp:outward", kind: "codex",
+      botConfig: { command: "codex", modelPreference: [] },
+      allowedUserIds: new Set(["42"]), executionMode: "safe",
+      pollIntervalMs: 1000, workingDir: process.cwd(),
+    }, db, { capabilities: TELEGRAM_SURFACE_CAPABILITIES } as any, {
+      runProviderInvocation: async (_k, _i, _cwd, _o, request) => {
+        requests.push(request);
+        return { text: "answer", sessionId: "side", stopReason: "end_turn" };
+      },
+    });
+    try {
+      await engine.executeSurfaceNeutralBtw("inspect", "a");
+      const env = { CODEX_MODEL_PREFERENCE: "operator-model", CODEX_EFFORT: "high" };
+      expect(codexAcpPolicy.sessionSettings!(requests[0]!, env).config ?? []).toEqual([]);
+      const identity = { surfaceIdentity: "acp:outward", chatKey: "a" };
+      applyModelSelection(db, "codex", "selected-model", identity);
+      storeEffortPreference(db, "codex", "low", identity);
+      await engine.executeSurfaceNeutralBtw("inspect", "a");
+      expect(codexAcpPolicy.sessionSettings!(requests[1]!, env).config).toEqual([
+        expect.objectContaining({ category: "model", explicitValue: "selected-model", preferredValues: [] }),
+        expect.objectContaining({ category: "thought_level", explicitValue: "low", preferredValues: [] }),
+      ]);
+    } finally { db.close(); }
   });
 
   it.each(["grok", "antigravity"] as BotKind[])("rejects unsupported %s before invoking ACP", async (kind) => {
