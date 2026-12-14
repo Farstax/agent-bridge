@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { acpSessionConfigIntents } from "../acp/sessionConfig.js";
 import { runAcpApiKeyProbe } from "./acpAuthProbe.js";
-import { isProviderApiKeyConfigured } from "./apiKeyAuth.js";
+import { readProviderCredential } from "./runtimeEnvironment.js";
 import type { AcpProviderPolicy } from "./acpRuntime.js";
 import { assertOpenCodeAcpVersion, resolveOpenCodeAcpCommand } from "./opencodeAcpConfig.js";
 import type { ProviderInvocationRequest } from "./types.js";
@@ -50,7 +50,7 @@ function assertManagedConfigHome(): void {
 }
 
 function usesOpenRouter(request: ProviderInvocationRequest, env: Record<string, string | undefined>): boolean {
-  return request.model?.startsWith("openrouter/") ?? isProviderApiKeyConfigured("opencode", env);
+  return request.model?.startsWith("openrouter/") ?? Boolean(readProviderCredential("OPENROUTER_API_KEY", env));
 }
 
 export const opencodeAcpPolicy: AcpProviderPolicy = {
@@ -85,7 +85,7 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
   },
   sessionSettings(request, env) {
     if (usesOpenRouter(request, env)) {
-      if (!isProviderApiKeyConfigured("opencode", env)) throw new Error("OpenRouter authentication required");
+      if (!readProviderCredential("OPENROUTER_API_KEY", env)) throw new Error("OpenRouter authentication required");
       if (request.prompt && !request.model) throw new Error("Select an advertised OpenRouter model before running");
     }
     // An explicit model is authority, never a stale-tolerant preference.

@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readProviderCredential } from "./runtimeEnvironment.js";
 import type { BotKind } from "../types.js";
 import { resolveProviderRuntime } from "./acpRuntime.js";
 import { applyProviderChildEnvPolicy, getAcpProviderPolicy } from "./registry.js";
@@ -85,15 +84,7 @@ export function getProviderApiKeyCapability(provider: string): ProviderApiKeyAut
 export function getConfiguredProviderApiKey(provider: ProviderId, env: Env = process.env): string | null {
   if (!isManagedProviderId(provider)) return null;
   const name = PROVIDER_API_KEY_AUTH[provider].envVar;
-  const directory = env.CREDENTIALS_DIRECTORY?.trim();
-  if (directory) {
-    try { return readFileSync(join(directory, name), "utf8").trim() || null; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
-    }
-  }
-  const value = env[name]?.trim();
-  return value || null;
+  return readProviderCredential(name, env);
 }
 
 export function isProviderApiKeyConfigured(provider: ProviderId, env: Env = process.env): boolean {
