@@ -78,9 +78,9 @@ describe("declarative ACP provider runtime", () => {
   it("locks the Claude candidate adapter distribution to the qualified release", () => {
     expect(getLockedAcpRegistryEntry("claude")).toEqual(expect.objectContaining({
       id: "claude-acp",
-      version: "0.115.0",
+      version: "0.117.1",
       distribution: {
-        npx: { package: "@agentclientprotocol/claude-agent-acp@0.115.0" },
+        npx: { package: "@agentclientprotocol/claude-agent-acp@0.117.1" },
       },
     }));
   });

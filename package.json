@@ -56,9 +56,9 @@
     "postinstall": "node scripts/normalize-grok-bin-symlink.mjs"
   },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.115.0",
+    "@agentclientprotocol/claude-agent-acp": "0.117.1",
     "@agentclientprotocol/codex-acp": "2.13.0",
-    "@agentclientprotocol/sdk": "2.12.0",
+    "@agentclientprotocol/sdk": "2.14.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@slack/socket-mode": "3.1.0",
     "@slack/web-api": "8.2.0",
