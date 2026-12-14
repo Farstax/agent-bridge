@@ -101,7 +101,7 @@ describe("durable independent OSS deployer handoff (#1347)", () => {
       "directory = root / 'handoffs' / identity",
       "durable = directory / 'release.tar.gz'",
       "legacy = ['rollout-agent-bridge: rollout_admission_deferred_capacity_claim legacy_retryable_provider_sessions_active', 'rollout failed status=1 start_attempted=0 services_started=0; containing services', 'rollout sentinel removed: /fixture/sentinel']",
-      "for status, lines, reason in [(1, legacy, 'rollout_admission_deferred_capacity_claim'), (75, ['rollout-agent-bridge: rollout_admission_deferred_capacity_claim provider_sessions_active'], 'rollout_admission_deferred_capacity_claim'), (1, ['rollout-agent-bridge: provider_sessions_active'] + legacy[1:], 'provider_sessions_active'), (1, ['rollout-agent-bridge: insufficient disk for rollout and rollback; no safe, useful offline compaction available'] + legacy[1:], 'disk_headroom_insufficient')]:",
+      "for status, lines, reason in [(1, legacy, 'rollout_admission_deferred_capacity_claim'), (75, ['rollout-agent-bridge: rollout_admission_deferred_capacity_claim provider_sessions_active'], 'rollout_admission_deferred_capacity_claim'), (75, ['rollout-agent-bridge: rollout_admission_deferred_sqlite_busy provider_sessions_active'], 'rollout_admission_deferred_sqlite_busy'), (1, ['rollout-agent-bridge: provider_sessions_active'] + legacy[1:], 'provider_sessions_active'), (1, ['rollout-agent-bridge: insufficient disk for rollout and rollback; no safe, useful offline compaction available'] + legacy[1:], 'disk_headroom_insufficient')]:",
       "    module.run_deployment = lambda *args: module.raise_rollout_failure(status, lines)",
       "    try:",
       "        module.finish_handoff_worker(identity, durable, None, None)",

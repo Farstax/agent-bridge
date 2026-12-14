@@ -25,7 +25,7 @@ export const IDLE_UPGRADE_FENCE_KEY = "agent-bridge:idle-maintenance:v1";
 export type IdleUpgradeState = "idle" | "deferred_busy" | "unknown";
 export type IdleUpgradeDeferralReason =
   | "existing_fence" | "capacity_claim" | "outward_reservation"
-  | "event_dispatch" | "claimed_continuation" | "unknown";
+  | "event_dispatch" | "claimed_continuation" | "sqlite_busy" | "unknown";
 /**
  * `interruptActive` admits a protected release that will interrupt in-process
  * Runs: the durable fence and triggers still stop every NEW Run/claim, but
@@ -43,9 +43,20 @@ export interface IdleUpgradeFence {
   bootId: string;
   acquiredAt: string;
 }
-export type IdleUpgradeAdmission =
-  | { state: "admitted"; fence: IdleUpgradeFence }
-  | { state: IdleUpgradeState; reason?: IdleUpgradeDeferralReason };
+type AdmissionFailure = {
+  stage: "owner" | "role_inventory" | "open" | "begin_immediate" | "transaction" | "close" | "release_roles";
+  code: string;
+};
+type AdmissionRefusal = { state: IdleUpgradeState; reason?: IdleUpgradeDeferralReason; failure?: AdmissionFailure };
+export type IdleUpgradeAdmission = { state: "admitted"; fence: IdleUpgradeFence } | AdmissionRefusal;
+
+function failureCode(error: unknown): string {
+  // SQLite supplies a symbolic code independent of the message, SQL or path.
+  if (error instanceof Database.SqliteError) return error.code;
+  if (error instanceof Error && "code" in error && typeof error.code === "string"
+      && ["ENOENT", "EACCES", "EPERM", "EIO"].includes(error.code)) return error.code;
+  return "UNEXPECTED_ERROR";
+}
 
 
 const TRIGGER_PREFIX = "ab_idle_maintenance_";
@@ -324,30 +335,44 @@ export function readIdleUpgradeState(dbPath: string): IdleUpgradeState {
 
 /** Atomically install one durable owner fence, or return a retryable busy state. */
 export function tryAdmitIdleUpgrade(dbPath: string, ownerPid = process.pid, options: IdleUpgradeAdmissionOptions = {}): IdleUpgradeAdmission {
-  let db: Database.Database | undefined;
+  let stage: AdmissionFailure["stage"] = "owner";
   try {
-    if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) return { state: "unknown" };
+    if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) {
+      return { state: "unknown", failure: { stage, code: "UNVERIFIED" } };
+    }
     const startTicks = readProcessStartTicks(ownerPid);
     const bootId = currentBootId();
-    if (!startTicks || !bootId) return { state: "unknown" };
-    db = openExisting(dbPath, false);
-    return withImmediate(db, () => {
-      const state = idleState(db!, options);
-      if (state !== "idle") return options.interruptActive && state === "deferred_busy"
-        ? { state, reason: interruptibleDeferralReason(db!) }
-        : { state };
-      const fence: IdleUpgradeFence = {
-        version: 1, token: randomUUID(), pid: ownerPid,
-        startTicks, bootId, acquiredAt: new Date().toISOString(),
-      };
-      installGuard(db!);
-      if (options.interruptActive) armInterruptedWorkstreamRecovery(db!, Date.now());
-      db!.prepare("INSERT INTO settings (key, value) VALUES (?, ?)")
-        .run(IDLE_UPGRADE_FENCE_KEY, JSON.stringify(fence));
-      return { state: "admitted" as const, fence };
-    });
-  } catch { return { state: "unknown" }; }
-  finally { db?.close(); }
+    if (!startTicks || !bootId) return { state: "unknown", failure: { stage, code: "UNVERIFIED" } };
+    stage = "open";
+    const db = openExisting(dbPath, false);
+    try {
+      stage = "begin_immediate";
+      return withImmediate(db, () => {
+        stage = "transaction";
+        const state = idleState(db, options);
+        if (state !== "idle") return options.interruptActive && state === "deferred_busy"
+          ? { state, reason: interruptibleDeferralReason(db) }
+          : { state };
+        const fence: IdleUpgradeFence = {
+          version: 1, token: randomUUID(), pid: ownerPid,
+          startTicks, bootId, acquiredAt: new Date().toISOString(),
+        };
+        installGuard(db);
+        if (options.interruptActive) armInterruptedWorkstreamRecovery(db, Date.now());
+        db.prepare("INSERT INTO settings (key, value) VALUES (?, ?)")
+          .run(IDLE_UPGRADE_FENCE_KEY, JSON.stringify(fence));
+        return { state: "admitted" as const, fence };
+      });
+    } finally {
+      try { db.close(); }
+      catch (error) { stage = "close"; throw error; }
+    }
+  } catch (error) {
+    const failure = { stage, code: failureCode(error) };
+    return stage === "begin_immediate" && failure.code === "SQLITE_BUSY"
+      ? { state: "deferred_busy", reason: "sqlite_busy", failure }
+      : { state: "unknown", failure };
+  }
 }
 
 /** Called only by the guarded rollout's offline reconciliation phase, after
@@ -498,9 +523,7 @@ export interface IdleUpgradeRoleFence {
   dbPath: string;
   fence: IdleUpgradeFence;
 }
-export type IdleUpgradeRolesAdmission =
-  | { state: "admitted"; roles: IdleUpgradeRoleFence[] }
-  | { state: IdleUpgradeState; reason?: IdleUpgradeDeferralReason };
+export type IdleUpgradeRolesAdmission = { state: "admitted"; roles: IdleUpgradeRoleFence[] } | AdmissionRefusal;
 
 function distinctRolePaths(dbPaths: readonly string[]): string[] {
   if (dbPaths.length === 0) throw new Error("at least one database role is required");
@@ -519,46 +542,50 @@ export function readIdleUpgradeRolesState(dbPaths: readonly string[]): IdleUpgra
 
 /** All-or-none admission. On failed partial release, return unknown (fail closed). */
 export function tryAdmitIdleUpgradeRoles(dbPaths: readonly string[], ownerPid = process.pid, options: IdleUpgradeAdmissionOptions = {}): IdleUpgradeRolesAdmission {
+  let paths: string[];
+  try { paths = distinctRolePaths(dbPaths); }
+  catch (error) {
+    return { state: "unknown", failure: { stage: "role_inventory", code: failureCode(error) } };
+  }
+
   const owned: IdleUpgradeRoleFence[] = [];
-  let state: IdleUpgradeState = "unknown";
-  let reason: IdleUpgradeDeferralReason | undefined;
-  try {
-    const paths = distinctRolePaths(dbPaths);
-    for (const dbPath of paths) {
-      const result = tryAdmitIdleUpgrade(dbPath, ownerPid, options);
-      if (result.state !== "admitted") {
-        state = result.state;
-        reason = result.reason;
-        break;
-      }
-      owned.push({ dbPath, fence: result.fence });
+  let refusal: AdmissionRefusal = { state: "unknown", failure: { stage: "owner", code: "UNVERIFIED" } };
+  for (const dbPath of paths) {
+    const result = tryAdmitIdleUpgrade(dbPath, ownerPid, options);
+    if (result.state !== "admitted") {
+      refusal = result;
+      break;
     }
-    if (owned.length === paths.length) {
-      // A dead/reused maintenance owner cannot receive a fresh all-roles fence.
-      const ticks = readProcessStartTicks(ownerPid);
-      const bootId = currentBootId();
-      if (ticks && bootId && owned.every((entry) =>
-        entry.fence.startTicks === ticks && entry.fence.bootId === bootId)) {
-        return { state: "admitted", roles: owned };
-      }
+    owned.push({ dbPath, fence: result.fence });
+  }
+  if (owned.length === paths.length) {
+    // A dead/reused maintenance owner cannot receive a fresh all-roles fence.
+    const ticks = readProcessStartTicks(ownerPid);
+    const bootId = currentBootId();
+    if (ticks && bootId && owned.every(({ fence }) => fence.startTicks === ticks && fence.bootId === bootId)) {
+      return { state: "admitted", roles: owned };
     }
-  } catch { state = "unknown"; }
-  if (owned.length === 0) return reason ? { state, reason } : { state };
-  try {
-    if (!releaseIdleUpgradeRoles(owned)) return { state: "unknown" };
-  } catch { return { state: "unknown" }; }
-  return reason ? { state, reason } : { state };
+  }
+
+  // Only a successful, committed exact-token release of every partial fence
+  // lets the caller see the original refusal as retryable.
+  const failure = releaseRoleFences(owned);
+  return failure ? { state: "unknown", failure } : refusal;
+}
+
+function releaseRoleFences(roles: readonly IdleUpgradeRoleFence[]): AdmissionFailure | undefined {
+  let code: string | undefined;
+  for (const { dbPath, fence } of roles) {
+    try {
+      if (!releaseIdleUpgrade(dbPath, fence.token)) code ??= "UNVERIFIED";
+    } catch (error) { code ??= failureCode(error); }
+  }
+  if (code) return { stage: "release_roles", code };
 }
 
 /** Token-bound release after activation, rollback or an aborted pre-stop attempt. */
 export function releaseIdleUpgradeRoles(roles: readonly IdleUpgradeRoleFence[]): boolean {
-  if (roles.length === 0) return false;
-  let allReleased = true;
-  for (const { dbPath, fence } of roles) {
-    try { if (!releaseIdleUpgrade(dbPath, fence.token)) allReleased = false; }
-    catch { allReleased = false; }
-  }
-  return allReleased;
+  return roles.length > 0 && !releaseRoleFences(roles);
 }
 
 /**

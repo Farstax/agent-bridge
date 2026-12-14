@@ -92,7 +92,7 @@ def raise_rollout_failure(return_code: int, diagnostics) -> None:
           and lines[-2] == "rollout failed status=1 start_attempted=0 services_started=0; containing services"):
         signal = lines[-3]
     match = re.fullmatch(
-        r"rollout-agent-bridge: (rollout_admission_deferred_(?:capacity_claim|outward_reservation|event_dispatch|existing_fence|claimed_continuation|unknown)) (?:legacy_retryable_)?provider_sessions_active",
+        r"rollout-agent-bridge: (rollout_admission_deferred_(?:capacity_claim|outward_reservation|event_dispatch|existing_fence|claimed_continuation|sqlite_busy|unknown)) (?:legacy_retryable_)?provider_sessions_active",
         signal,
     )
     if match:
