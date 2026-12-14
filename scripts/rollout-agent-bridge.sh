@@ -760,6 +760,48 @@ for unit in "${units[@]}"; do
   esac
   discovered_databases[$canonical]=1
 done
+# Operator-enrolled remote MCP is an auxiliary writer of the existing interactive
+# database. Keep it outside the fixed database inventory but inside containment.
+remote_mcp_unit=agent-bridge-remote-mcp.service
+remote_mcp_installed=0
+remote_mcp_enabled=0
+remote_mcp_fragment="$systemd_unit_dir/$remote_mcp_unit"
+if [[ -e "$remote_mcp_fragment" || -L "$remote_mcp_fragment" ]]; then
+  (( release_mode == 1 )) || die "remote MCP requires guarded release rollout"
+  validate_secure_path "$remote_mcp_fragment" file
+  remote_mcp_parent="$("$systemctl_cmd" show "$remote_mcp_unit" --property=PartOf --value)"
+  case "$remote_mcp_parent" in
+    agent-bridge-interactive.service|agent-bridge-discord-interactive.service|agent-bridge-slack-interactive.service) ;;
+    *) die "remote MCP has unsupported parent" ;;
+  esac
+  [[ "${selected_units[$remote_mcp_parent]:-}" == 1 && "${unit_roles[$remote_mcp_parent]:-}" == interactive ]] ||
+    die "remote MCP must share a selected standalone interactive database"
+  remote_mcp_template="$active_release_dir/systemd/$remote_mcp_unit"
+  [[ -f "$remote_mcp_template" ]] || remote_mcp_template="$release_dir/systemd/$remote_mcp_unit"
+  [[ -f "$remote_mcp_template" ]] || die "remote MCP template unavailable"
+  expected_remote_mcp="$(/usr/bin/sed -e "s|BRIDGE_MCP_PARENT_UNIT|$remote_mcp_parent|g" -e "s|BRIDGE_MCP_PARENT_DEFAULTS|${remote_mcp_parent%.service}|g" -e "s|BRIDGE_MCP_CURRENT_POINTER|$current_pointer|g" -e "s|BRIDGE_USER|$runtime_user|g" "$remote_mcp_template")"
+  [[ "$(< "$remote_mcp_fragment")" == "$expected_remote_mcp" ]] || die "remote MCP unit differs from supported template"
+  [[ "$("$systemctl_cmd" show "$remote_mcp_unit" --property=FragmentPath --value)" == "$remote_mcp_fragment" &&
+     -z "$("$systemctl_cmd" show "$remote_mcp_unit" --property=DropInPaths --value)" &&
+     "$("$systemctl_cmd" show "$remote_mcp_unit" --property=User --value)" == "$runtime_user" ]] || die "remote MCP systemd ownership or overrides mismatch"
+  remote_mcp_env="$defaults_dir/agent-bridge-remote-mcp"
+  validate_secure_path "$remote_mcp_env" file
+  expected_remote_env="$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$defaults_dir/${remote_mcp_parent%.service} (ignore_errors=no)"$'\n'"$remote_mcp_env (ignore_errors=no)"
+  [[ "$("$systemctl_cmd" show "$remote_mcp_unit" --property=EnvironmentFiles --value)" == "$expected_remote_env" ]] ||
+    die "remote MCP EnvironmentFiles mismatch"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    case "$line" in
+      ''|\#*|BRIDGE_MCP_HTTP_CONFIG=/*|BRIDGE_ACP_WORKSPACE_ROOT=/*) ;;
+      *) die "unsupported remote MCP defaults assignment" ;;
+    esac
+  done < "$remote_mcp_env"
+  for key in BRIDGE_MCP_HTTP_CONFIG BRIDGE_ACP_WORKSPACE_ROOT; do
+    read_env_key "$remote_mcp_env" "$key" ""
+    [[ "$resolved_env_value" == /* ]] || die "remote MCP requires explicit $key"
+  done
+  remote_mcp_installed=1
+  if "$systemctl_cmd" is-enabled --quiet "$remote_mcp_unit"; then remote_mcp_enabled=1; fi
+fi
 # The outward worker shares its interactive owner's DB; its service identity
 # cannot introduce another database or independently change its schema role.
 if [[ -n "${selected_units[agent-bridge-outward-capacity.service]:-}" ]]; then
@@ -1595,6 +1637,15 @@ PY
   record_phase HEALTH_STATE_RETIRED
 }
 
+verify_remote_mcp_after_start() {
+  (( remote_mcp_installed )) || return 0
+  if (( remote_mcp_enabled )) && [[ -f "$current_pointer/src/mcp/http.ts" ]]; then
+    "$systemctl_cmd" is-active --quiet "$remote_mcp_unit"
+  else
+    ! "$systemctl_cmd" is-active --quiet "$remote_mcp_unit"
+  fi
+}
+
 verify_legacy_outward_after_start() {
   (( release_mode == 1 )) || return 0
   [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]] || return 0
@@ -1655,6 +1706,7 @@ restore_previous_release_and_start() {
   for unit in "${recovery_units[@]}"; do assert_service_active "$unit" || { recontain_after_recovery_failure; return 1; }; done
   (( smoke_delay > 0 )) && /usr/bin/sleep "$smoke_delay"
   verify_legacy_outward_after_start || { recontain_after_recovery_failure; return 1; }
+  verify_remote_mcp_after_start || { recontain_after_recovery_failure; return 1; }
   for unit in "${recovery_units[@]}"; do assert_service_active "$unit" || { recontain_after_recovery_failure; return 1; }; done
   startup_errors="$($journalctl_cmd --since "$recovery_since" --priority err --no-pager "${recovery_journal_args[@]}" 2>&1)" || { recontain_after_recovery_failure; return 1; }
   [[ -z "$startup_errors" || "$startup_errors" == "-- No entries --" ]] || { echo "previous release journal smoke failed" >&2; recontain_after_recovery_failure; return 1; }
@@ -2515,6 +2567,7 @@ stop_and_verify_all_services() {
   local evidence_name="${1:-containment-evidence.json}" evidence_file="$artifact_dir/${1:-containment-evidence.json}" first_unit=1
   local -a remaining_pids=()
   local -a containment_units=("${units[@]}")
+  if (( remote_mcp_installed )); then containment_units+=("$remote_mcp_unit"); fi
   # A legacy bot's outward worker is an auxiliary dependency, not a second DB
   # or rollout inventory entry. Verify its full cgroup is contained with the
   # parent before taking the existing SQLite backup.
@@ -3321,6 +3374,7 @@ for unit in "${units[@]}"; do assert_service_active "$unit"; done
 services_started=1
 if (( smoke_delay > 0 )); then /usr/bin/sleep "$smoke_delay"; fi
 verify_legacy_outward_after_start || die "legacy outward capacity worker acceptance failed"
+verify_remote_mcp_after_start || die "remote MCP service acceptance failed"
 journal_args=()
 for unit in "${units[@]}"; do journal_args+=(-u "$unit"); done
 startup_errors="$("$journalctl_cmd" --since "$journal_since" --priority err --no-pager "${journal_args[@]}" 2>&1)" || die "journal smoke command failed"

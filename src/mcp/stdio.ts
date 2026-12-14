@@ -1,21 +1,39 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import type { Server } from "node:http";
 import { createInterface } from "node:readline";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { createWorkstreamMcpServer, type AcpPeer } from "./workstreamMcp.js";
+import { createRemoteMcpHttpServer, readRemoteMcpPolicy } from "./http.js";
 
 /**
- * Standalone host: serves the four Workstream tools over MCP stdio, backed by one
+ * Standalone host: serves Workstream tools over MCP stdio or explicitly enabled HTTP, backed by one
  * local outward ACP process (`npm run acp:serve`). Closing MCP stdin is a plain
  * disconnect: the ACP process finishes already accepted Runs and exits.
  */
+const httpMode = process.argv.slice(2).includes("--http");
+const policyPath = process.env.BRIDGE_MCP_HTTP_CONFIG ?? "";
+if (httpMode) {
+  try {
+    if (!readRemoteMcpPolicy(policyPath).enabled) throw new Error();
+    for (const [path, directory, canonical] of [[process.env.BRIDGE_ACP_WORKSPACE_ROOT, true, true], [process.env.BRIDGE_PROJECT_DIR, true, false], [process.env.DB_PATH, false, true]] as const) {
+      if (!path || !isAbsolute(path) || (canonical && realpathSync(path) !== path) || (directory ? !statSync(path).isDirectory() : !statSync(path).isFile())) throw new Error();
+    }
+  } catch {
+    console.error("Remote MCP requires enabled, safe policy and explicit existing canonical workspace, project and database paths");
+    process.exit(78);
+  }
+}
 const cwd = realpathSync(process.env.BRIDGE_ACP_WORKSPACE_ROOT || process.cwd());
 const child = spawn(process.execPath, [...process.execArgv, "--import", "tsx", new URL("../acpServer/stdio.ts", import.meta.url).pathname], {
   env: { ...process.env, BRIDGE_ACP_WORKSPACE_ROOT: cwd }, stdio: ["pipe", "pipe", "inherit"],
 });
 let nextId = 0;
 let server: ReturnType<typeof createWorkstreamMcpServer> | undefined;
+let httpServer: Server | undefined;
+const exited = new Promise<void>(resolve => child.once("close", () => resolve()));
 const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
 const listeners = new Set<(n: { sessionId: string; update: any }) => void>();
 const send = (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`);
@@ -31,11 +49,15 @@ createInterface({ input: child.stdout }).on("line", (line) => {
     else waiter.resolve(message.result);
   }
 });
-child.on("exit", () => {
+const peerLost = () => {
   void server?.close();
+  if (httpServer?.listening) { process.exitCode = 1; httpServer.close(); httpServer.closeAllConnections(); }
   for (const waiter of pending.values()) waiter.reject(new Error("ACP process exited"));
   pending.clear();
-});
+};
+child.on("exit", peerLost);
+child.on("error", peerLost);
+child.stdin.on("error", peerLost);
 const peer: AcpPeer = {
   request: (method, params) => new Promise((resolve, reject) => {
     const id = ++nextId;
@@ -44,10 +66,32 @@ const peer: AcpPeer = {
   }),
   onUpdate: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
 };
-await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agent-bridge-mcp" } });
-server = createWorkstreamMcpServer(peer, { cwd });
-const closed = new Promise<void>((resolve) => { server.server.onclose = resolve; });
-await server.connect(new StdioServerTransport());
-await closed;
-child.stdin.end();
-if (child.exitCode === null) await new Promise((resolve) => child.once("exit", resolve));
+try {
+  await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agent-bridge-mcp" } });
+  if (httpMode) {
+    const host = createRemoteMcpHttpServer(peer, cwd, policyPath);
+    httpServer = host.server;
+    const closed = new Promise<void>(resolve => host.server.once("close", resolve));
+    const stop = () => { host.server.close(); host.server.closeIdleConnections(); };
+    process.on("SIGTERM", stop);
+    process.on("SIGINT", stop);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        host.server.once("error", reject);
+        host.server.listen(host.port, "127.0.0.1", resolve);
+      });
+      await closed;
+    } finally {
+      process.off("SIGTERM", stop);
+      process.off("SIGINT", stop);
+    }
+  } else {
+    server = createWorkstreamMcpServer(peer, { cwd });
+    const closed = new Promise<void>((resolve) => { server!.server.onclose = resolve; });
+    await server.connect(new StdioServerTransport());
+    await closed;
+  }
+} finally {
+  child.stdin.end();
+  await exited;
+}

@@ -1,0 +1,24 @@
+# Agent Bridge operator-owned optional remote MCP component
+[Unit]
+Description=Agent Bridge standalone remote MCP
+After=network-online.target BRIDGE_MCP_PARENT_UNIT
+Wants=network-online.target
+PartOf=BRIDGE_MCP_PARENT_UNIT
+ConditionPathExists=BRIDGE_MCP_CURRENT_POINTER/src/mcp/http.ts
+
+[Service]
+Type=simple
+User=BRIDGE_USER
+EnvironmentFile=-/etc/default/agent-bridge-shared
+EnvironmentFile=/etc/default/agent-bridge-release
+EnvironmentFile=/etc/default/BRIDGE_MCP_PARENT_DEFAULTS
+EnvironmentFile=/etc/default/agent-bridge-remote-mcp
+UnsetEnvironment=TELEGRAM_BOT_TOKEN TELEGRAM_BOT_TOKEN_INTERACTIVE DISCORD_BOT_TOKEN SLACK_BOT_TOKEN SLACK_APP_TOKEN SLACK_BOT_TOKEN_FILE SLACK_APP_TOKEN_FILE
+ExecStart=/usr/bin/env bash -lc 'set -Eeuo pipefail; export PATH="$(dirname "${NODE_BIN:?}"):$PATH"; [[ -L "${BRIDGE_CURRENT_RELEASE_DIR:?}" ]] || exit 78; cd "${BRIDGE_CURRENT_RELEASE_DIR:?}"; [[ -f manifest.json && ! -L manifest.json ]] || exit 78; export NODE_ENV=production; exec "${NODE_BIN:?}" --import tsx src/mcp/stdio.ts --http'
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5
+KillMode=mixed
+
+[Install]
+WantedBy=BRIDGE_MCP_PARENT_UNIT
