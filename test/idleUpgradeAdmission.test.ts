@@ -71,21 +71,28 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     expect(db.raw.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'ab_idle_maintenance_%'").all()).toEqual([]);
   });
 
-  it("does not mistake a concurrent SQLite writer for idle admission", () => {
-    // A writer holding SQLite's reserved write lock has not yet committed its
-    // Run. Admission must not read a stale idle snapshot and grant a fence.
-    db.raw.exec("BEGIN IMMEDIATE");
+  it("defers pre-write SQLite contention after releasing earlier roles", () => {
+    const workerPath = join(dir, "worker.sqlite");
+    const worker = openDb(workerPath);
     try {
-      db.insertRun("uncommitted-run", identity, "claude");
-      expect(tryAdmitIdleUpgrade(path).state).toBe("unknown");
+      worker.raw.exec("BEGIN IMMEDIATE");
+      // The uncommitted Run must not be mistaken for an idle snapshot.
+      worker.insertRun("uncommitted-run", identity, "claude");
+      expect(tryAdmitIdleUpgradeRoles([workerPath, path])).toEqual({
+        state: "deferred_busy", reason: "sqlite_busy",
+        failure: { stage: "begin_immediate", code: "SQLITE_BUSY" },
+      });
       expect(db.getSetting(IDLE_UPGRADE_FENCE_KEY)).toBeNull();
-    } finally {
-      db.raw.exec("COMMIT");
-    }
-    expect(tryAdmitIdleUpgrade(path)).toEqual({ state: "deferred_busy" });
-    db.updateRunCompleted("uncommitted-run", "done", null);
-    const fence = admit();
-    expect(releaseIdleUpgrade(path, fence.token)).toBe(true);
+      expect(readIdleUpgradeState(path)).toBe("idle");
+      expect(worker.getSetting(IDLE_UPGRADE_FENCE_KEY)).toBeNull();
+      worker.raw.exec("COMMIT");
+      expect(tryAdmitIdleUpgradeRoles([workerPath, path])).toEqual({ state: "deferred_busy" });
+      worker.updateRunCompleted("uncommitted-run", "done", null);
+
+      const result = tryAdmitIdleUpgradeRoles([workerPath, path]);
+      expect(result.state).toBe("admitted");
+      if (result.state === "admitted") expect(releaseIdleUpgradeRoles(result.roles)).toBe(true);
+    } finally { worker.close(); }
   });
 
   it("defers while active Runs or locks are present, without installing triggers", () => {
@@ -439,6 +446,34 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
       .toMatchObject({ n: 0 });
   });
 
+  it("fails closed if cleanup after a contended role cannot release an earlier fence", () => {
+    const workerPath = join(dir, "worker.sqlite");
+    const worker = openDb(workerPath);
+    try {
+      db.raw.exec(`CREATE TRIGGER block_cleanup BEFORE DELETE ON settings
+        WHEN OLD.key = '${IDLE_UPGRADE_FENCE_KEY}'
+        BEGIN SELECT RAISE(ABORT, 'private cleanup detail'); END`);
+      worker.raw.exec("BEGIN IMMEDIATE");
+      expect(tryAdmitIdleUpgradeRoles([workerPath, path])).toEqual({
+        state: "unknown", failure: { stage: "release_roles", code: "SQLITE_CONSTRAINT_TRIGGER" },
+      });
+      expect(db.getSetting(IDLE_UPGRADE_FENCE_KEY)).not.toBeNull();
+      expect(worker.getSetting(IDLE_UPGRADE_FENCE_KEY)).toBeNull();
+    } finally { worker.close(); }
+  });
+
+  it("does not treat SQLite contention during commit as pre-write", () => {
+    db.raw.pragma("journal_mode = DELETE");
+    db.raw.exec("BEGIN");
+    db.raw.prepare("SELECT * FROM settings").all();
+    try {
+      expect(tryAdmitIdleUpgradeRoles([path])).toEqual({
+        state: "unknown", failure: { stage: "transaction", code: "SQLITE_BUSY" },
+      });
+    } finally { db.raw.exec("ROLLBACK"); }
+    expect(db.getSetting(IDLE_UPGRADE_FENCE_KEY)).toBeNull();
+  });
+
   it("defers a whole database cohort when another role admits work first", () => {
     const workerPath = join(dir, "worker.sqlite");
     const worker = openDb(workerPath);
@@ -464,12 +499,12 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
 
   it("fails closed if a required database role is missing, duplicated or malformed", () => {
     const missing = join(dir, "missing.sqlite");
-    expect(tryAdmitIdleUpgradeRoles([path, missing])).toEqual({ state: "unknown" });
-    expect(tryAdmitIdleUpgradeRoles([path, path])).toEqual({ state: "unknown" });
+    expect(tryAdmitIdleUpgradeRoles([path, missing])).toEqual({ state: "unknown", failure: { stage: "role_inventory", code: "ENOENT" } });
+    expect(tryAdmitIdleUpgradeRoles([path, path])).toMatchObject({ state: "unknown", failure: { stage: "role_inventory" } });
     expect(readIdleUpgradeRolesState([path, missing])).toBe("unknown");
     expect(readIdleUpgradeRolesState([])).toBe("unknown");
     expect(readIdleUpgradeState(path)).toBe("idle");
-    expect(tryAdmitIdleUpgradeRoles([path], 999999999)).toEqual({ state: "unknown" });
+    expect(tryAdmitIdleUpgradeRoles([path], 999999999)).toEqual({ state: "unknown", failure: { stage: "owner", code: "UNVERIFIED" } });
   });
 
   it("recognises an in-flight outward reservation rather than claiming idle", () => {

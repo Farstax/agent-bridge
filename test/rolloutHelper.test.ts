@@ -369,6 +369,48 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       expect(actions(fixture)).not.toContain("systemctl:stop");
     });
 
+    it.each([
+      { receipt: { state: "unknown" }, code: "2" },
+      { receipt: { state: "unknown", failure: { stage: "release_roles", code: "SQLITE_CONSTRAINT_TRIGGER" } }, code: "2" },
+      { receipt: { state: "admitted", roles: [] }, code: "0" },
+      { receipt: { state: "deferred_busy", reason: "sqlite_busy", failure: { stage: "transaction", code: "SQLITE_BUSY" } }, code: "75" },
+    ])("retains the sentinel without retry or release on unverified admission ($receipt)", ({ receipt, code }) => {
+      const fixture = createFixture();
+      const result = runRollout(fixture, undefined, undefined, {
+        FAKE_IDLE_UPGRADE_RECEIPT: JSON.stringify(receipt), FAKE_IDLE_UPGRADE_EXIT: code,
+      });
+      const output = `${result.stdout}\n${result.stderr}`;
+      expect(result.status).toBe(1);
+      expect(existsSync(join(fixture.logDir, ".rollout-in-progress"))).toBe(true);
+      const events = actions(fixture);
+      expect(events.match(/scripts\/idle-maintenance\.ts acquire/g) ?? []).toHaveLength(1);
+      expect(events).not.toContain("systemctl:stop");
+      expect(events).not.toContain("scripts/idle-maintenance.ts release");
+      expect(output).not.toContain("Usage: idle-maintenance");
+    });
+
+    it("bounds pre-write SQLite contention retries and preserves deployer compatibility", () => {
+      const fixture = createFixture();
+      const result = runRollout(fixture, undefined, undefined, {
+        FAKE_IDLE_UPGRADE_RECEIPT: JSON.stringify({
+          state: "deferred_busy", reason: "sqlite_busy",
+          failure: { stage: "begin_immediate", code: "SQLITE_BUSY" },
+        }),
+        FAKE_IDLE_UPGRADE_EXIT: "75",
+      });
+      expect(result.status).toBe(75);
+      const output = `${result.stdout}\n${result.stderr}`.trim();
+      expect(output).toContain("protected idle upgrade admission deferred: begin_immediate SQLITE_BUSY");
+      expect(output.split("\n").at(-1)).toBe(
+        "rollout-agent-bridge: rollout_admission_deferred_unknown provider_sessions_active",
+      );
+      const events = actions(fixture);
+      expect(events.match(/scripts\/idle-maintenance\.ts acquire/g) ?? []).toHaveLength(3);
+      expect(events).not.toContain("systemctl:stop");
+      expect(events).not.toContain("scripts/idle-maintenance.ts release");
+      expect(existsSync(join(fixture.logDir, ".rollout-in-progress"))).toBe(false);
+    });
+
     it("does not advertise retryability if pre-stop sentinel cleanup fails", () => {
       const fixture = createFixture();
       const result = runRollout(fixture, undefined, undefined, {

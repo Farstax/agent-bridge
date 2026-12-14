@@ -475,6 +475,10 @@ if [[ "\${cmd[1]:-}" == */tsx/dist/cli.mjs && "\${cmd[2]:-}" == */scripts/idle-m
     echo '{"state":"deferred_busy","reason":"outward_reservation"}'
     exit 75
   fi
+  if [[ "$action" == acquire && "\${FAKE_IDLE_UPGRADE_RECEIPT:-}" != "" ]]; then
+    printf '%s\\n' "$FAKE_IDLE_UPGRADE_RECEIPT"
+    exit "$FAKE_IDLE_UPGRADE_EXIT"
+  fi
   if [[ "$action" == acquire && "\${FAKE_IDLE_UPGRADE_STATE:-}" == deferred_busy ]]; then
     if [[ -n "\${FAKE_IDLE_UPGRADE_REASON:-}" ]]; then
       printf '{"state":"deferred_busy","reason":"%s"}\\n' "$FAKE_IDLE_UPGRADE_REASON"
@@ -495,6 +499,10 @@ if [[ "\${cmd[1]:-}" == */tsx/dist/cli.mjs && "\${cmd[2]:-}" == */scripts/idle-m
     exit 0
   fi
   if [[ "$action" == release ]]; then
+    if (( \${#cmd[@]} == 4 )); then
+      echo 'Usage: idle-maintenance ...' >&2
+      exit 2
+    fi
     if [[ "\${FAKE_IDLE_FENCE_RELEASE_FAIL:-}" == 1 ]]; then
       echo '{"released":false}'
       exit 2

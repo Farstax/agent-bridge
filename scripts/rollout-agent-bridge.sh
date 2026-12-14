@@ -2653,7 +2653,14 @@ remove_sentinel_if_removable() {
 # fence. Its acquisition receipt is held by this still-live shell PID; the
 # separate TSX CLI must never become the durable owner.
 release_rollout_idle_fence() {
-  (( idle_fence_acquired == 1 )) || return 0
+  case "$idle_fence_state" in
+    none) return 0 ;;
+    acquired) ;;
+    *)
+      echo "protected idle fence ownership unverified; retain rollout sentinel for trusted recovery" >&2
+      return 1
+      ;;
+  esac
   local outcome
   if ! outcome="$(run_as_runtime "$node_bin" "$project_dir/node_modules/tsx/dist/cli.mjs" "$project_dir/scripts/idle-maintenance.ts" release "${idle_release_args[@]}")"; then
     echo "protected idle fence release failed; retain rollout sentinel for trusted recovery" >&2
@@ -2663,7 +2670,7 @@ release_rollout_idle_fence() {
     echo "protected idle fence release was not verified; retain rollout sentinel for trusted recovery" >&2
     return 1
   fi
-  idle_fence_acquired=0
+  idle_fence_state=none
   return 0
 }
 
@@ -2692,7 +2699,7 @@ on_exit() {
   if (( release_accepted == 1 && completed == 0 )); then
     # A failed exact-token release is not a health-unit retirement failure.
     # Never retry a potentially partial multi-role release or remove its sentinel.
-    if (( idle_fence_acquired == 1 )); then
+    if [[ "$idle_fence_state" != none ]]; then
       echo "STATE: ACCEPTED_IDLE_FENCE_RELEASE_FAILED — healthy release accepted, fence release unverified; sentinel retained for trusted recovery" >&2
       exit 1
     fi
@@ -2859,7 +2866,7 @@ release_accepted=0
 sentinel_removable=0
 sentinel_identity=""
 previous_pointer_target=""
-idle_fence_acquired=0
+idle_fence_state=none
 rollout_deferral=""
 declare -a idle_release_args=()
 declare -a expected_backups=()
@@ -3064,9 +3071,11 @@ fi
 [[ -f "$project_dir/scripts/idle-maintenance.ts" ]] || die "protected idle admission helper missing from staged release"
 idle_db_args=()
 for database in "${databases[@]}"; do idle_db_args+=(--db "$database"); done
-# A transient capacity/reservation/dispatch state may settle while all
-# services are still running. Retry admission briefly BEFORE taking any fence;
-# unknown results and partial-fence failures are never retried automatically.
+# Retry transient application deferrals and pre-write SQLite lock contention
+# while services are running. The helper must have released all partial fences
+# before returning a retryable receipt.
+# The helper may have installed fences before the shell receives a receipt.
+idle_fence_state=unverified
 idle_admitted=0
 idle_refusal=""
 for admission_attempt in 1 2 3; do
@@ -3092,7 +3101,14 @@ try:
         reasons = {"existing_fence", "capacity_claim", "outward_reservation",
                    "event_dispatch", "claimed_continuation"}
         category = result.get("reason")
-        if category not in reasons:
+        if category == "sqlite_busy" or "failure" in result:
+            if category != "sqlite_busy" or result.get("failure") != {"stage": "begin_immediate", "code": "SQLITE_BUSY"}:
+                raise ValueError("unverified SQLite admission deferral")
+            print("protected idle upgrade admission deferred: begin_immediate SQLITE_BUSY", file=sys.stderr)
+            # The deploy worker parsing this outcome may still be running the
+            # installed version. Keep its existing deferral wire contract.
+            category = "unknown"
+        elif category not in reasons:
             category = "unknown"
         print(f"rollout_admission_deferred_{category} provider_sessions_active")
 except (OSError, ValueError, TypeError, AttributeError):
@@ -3104,17 +3120,12 @@ PY
 done
 if (( idle_admitted != 1 )); then
   if [[ "$idle_refusal" == rollout_admission_deferred_* ]]; then
+    idle_fence_state=none
     rollout_deferral="$idle_refusal"
     exit 75
   fi
-  # A partial fence could remain if the helper failed while releasing roles.
-  # Keep the sentinel until trusted recovery establishes what was acquired.
-  idle_fence_acquired=1
   die "protected_idle_upgrade_admission_unknown"
 fi
-# A successful helper may have installed a durable fence even if its receipt
-# proves malformed. On validation failure the EXIT trap must keep the sentinel.
-idle_fence_acquired=1
 # Check all expected paths and exact tokens before beginning containment.
 # Preserve the original role inventory even if later migration retires a role.
 if ! /usr/bin/python3 - "$artifact_dir/idle-upgrade-admission.json" "${databases[@]}" > "$artifact_dir/idle-upgrade-release-args.txt" <<'PY'
@@ -3143,8 +3154,8 @@ then
   die "protected_idle_upgrade_receipt_unverifiable"
 fi
 mapfile -t idle_release_args < "$artifact_dir/idle-upgrade-release-args.txt"
-(( ${#idle_release_args[@]} == ${#databases[@]} * 4 )) || die "protected_idle_upgrade_receipt_unverifiable"
-idle_fence_acquired=1
+(( ${#idle_release_args[@]} > 0 && ${#idle_release_args[@]} == ${#databases[@]} * 4 )) || die "protected_idle_upgrade_receipt_unverifiable"
+idle_fence_state=acquired
 hash_evidence_file "$artifact_dir/idle-upgrade-admission.json"
 echo "protected all-role idle fence acquired"
 
