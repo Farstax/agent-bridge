@@ -12,7 +12,8 @@ vi.mock("node:fs", async (importOriginal) => ({
   lstatSync: vi.fn(() => ({ isDirectory: () => true, uid: 0, mode: 0o755 })),
   readdirSync: vi.fn(() => []),
 }));
-vi.mock("../src/providers/opencodeAcpConfig.js", () => ({
+vi.mock("../src/providers/opencodeAcpConfig.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/providers/opencodeAcpConfig.js")>(),
   resolveOpenCodeAcpCommand: () => "/managed/opencode",
   assertOpenCodeAcpVersion: vi.fn(),
 }));
