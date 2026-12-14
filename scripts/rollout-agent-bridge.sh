@@ -265,13 +265,73 @@ read_convergence_env_key() {
 }
 
 # Provider API keys are supplied by the Platform-owned, root-managed drop-in.
-# Accept only its complete fixed inventory; any other addition remains a
-# fail-closed unit-definition mismatch.
+# Validate its exact credential directives and effective environment inventory;
+# any other addition remains a fail-closed unit-definition mismatch.
+secure_owner_uid="$EUID"
+if (( test_mode == 0 )); then secure_owner_uid=0; fi
+
+validate_secure_path() {
+  local path="$1" kind="$2" mode owner canonical
+  if [[ "$kind" == directory ]]; then [[ -d "$path" && ! -L "$path" ]] || die "$path must be a non-symlink directory"
+  else [[ -f "$path" && ! -L "$path" ]] || die "$path must be a non-symlink regular file"
+  fi
+  canonical="$(/usr/bin/realpath -e "$path")"
+  [[ "$canonical" == "$path" ]] || die "$path is not canonical"
+  owner="$(/usr/bin/stat -c %u "$path")"
+  [[ "$owner" == "$secure_owner_uid" ]] || die "$path has unsafe ownership"
+  mode="$(/usr/bin/stat -c %a "$path")"
+  (( (8#$mode & 022) == 0 )) || die "$path must not be group/world writable"
+}
+
+# Stable Platform contract: provider-api-keys-encrypted-v1
+provider_api_keys_drop_in_is_supported() {
+  local drop_in="$1" line header=0
+  local -A seen=()
+  validate_secure_path "$drop_in" file
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
+    if [[ "$line" == '[Service]' ]]; then
+      (( header == 0 )) || return 1
+      header=1
+      continue
+    fi
+    (( header == 1 )) || return 1
+    case "$line" in
+      LoadCredentialEncrypted=) ;;
+      LoadCredentialEncrypted=CODEX_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-codex.cred) ;;
+      LoadCredentialEncrypted=ANTHROPIC_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-claude.cred) ;;
+      LoadCredentialEncrypted=GEMINI_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-antigravity.cred) ;;
+      LoadCredentialEncrypted=XAI_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-grok.cred) ;;
+      LoadCredentialEncrypted=CURSOR_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-cursor.cred) ;;
+      LoadCredentialEncrypted=OPENROUTER_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-opencode.cred) ;;
+      EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/codex.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/claude.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/antigravity.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/grok.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/cursor.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/opencode.env) ;;
+      *) return 1 ;;
+    esac
+    [[ -z "${seen[$line]:-}" ]] || return 1
+    seen[$line]=1
+  done < "$drop_in"
+  (( header == 1 ))
+}
+
 environment_files_are_supported() {
   local actual="$1" base="$2" provider_files
   provider_files="/var/lib/agent-bridge/provider-api-keys/codex.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/claude.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/antigravity.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/grok.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/cursor.env (ignore_errors=yes)"
   local provider_files_opencode="$provider_files"$'\n'"/var/lib/agent-bridge/provider-api-keys/opencode.env (ignore_errors=yes)"
   local actor_files="$defaults_dir/agent-bridge-native-actors (ignore_errors=yes)"
+  local unit="${3:-}" drop_in line expected_provider_files=""
+  if [[ "$unit" == agent-bridge-bot.service || "$unit" == agent-bridge-outward-capacity.service ]]; then
+    drop_in="$systemd_unit_dir/$unit.d/provider-api-keys.conf"
+    if [[ -e "$drop_in" || -L "$drop_in" ]]; then
+      provider_api_keys_drop_in_is_supported "$drop_in" || return 1
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == EnvironmentFile=* ]]; then
+          expected_provider_files+=$'\n'"${line#EnvironmentFile=-} (ignore_errors=yes)"
+        fi
+      done < "$drop_in"
+      [[ "$actual" == "$base$expected_provider_files" || "$actual" == "$base"$'\n'"$actor_files$expected_provider_files" ]]
+      return $?
+    fi
+  fi
   [[ "$actual" == "$base" || "$actual" == "$base"$'\n'"$provider_files" ||
      "$actual" == "$base"$'\n'"$provider_files_opencode" ||
      "$actual" == "$base"$'\n'"$actor_files" || "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files" ||
@@ -286,7 +346,13 @@ environment_files_are_supported() {
 drop_in_paths_are_supported() {
   local unit="$1" actual="$2" expected
   [[ -z "$actual" ]] && return 0
+  if [[ "$unit" == agent-bridge-outward-capacity.service ]]; then
+    [[ "$actual" == "$systemd_unit_dir/$unit.d/provider-api-keys.conf" ]] || return 1
+    provider_api_keys_drop_in_is_supported "$actual"
+    return $?
+  fi
   [[ "$unit" == "agent-bridge-bot.service" ]] || return 1
+  provider_api_keys_drop_in_is_supported "$systemd_unit_dir/$unit.d/provider-api-keys.conf" || return 1
   expected="$systemd_unit_dir/agent-bridge-bot.service.d/owner-notification.conf $systemd_unit_dir/agent-bridge-bot.service.d/provider-api-keys.conf"
   if [[ "$actual" == "$systemd_unit_dir/agent-bridge-bot.service.d/agent-bridge-soul.conf $expected" ]]; then
     local soul_drop_in="$systemd_unit_dir/agent-bridge-bot.service.d/agent-bridge-soul.conf"
@@ -324,7 +390,7 @@ converge_deployer_autonomy_config() {
   local expected_environment_files actual_environment_files explicit_environment
   expected_environment_files="$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$unit_env (ignore_errors=no)"
   actual_environment_files="$("$systemctl_cmd" show "$autonomy_unit" --property=EnvironmentFiles --value)"
-  environment_files_are_supported "$actual_environment_files" "$expected_environment_files" || die "effective EnvironmentFiles mismatch for $autonomy_unit during autonomy config convergence"
+  environment_files_are_supported "$actual_environment_files" "$expected_environment_files" "$autonomy_unit" || die "effective EnvironmentFiles mismatch for $autonomy_unit during autonomy config convergence"
   explicit_environment="$("$systemctl_cmd" show "$autonomy_unit" --property=Environment --value)"
   [[ " $explicit_environment " != *" AGENT_BRIDGE_AUTONOMY_DB_PATH="* ]] || die "explicit systemd AGENT_BRIDGE_AUTONOMY_DB_PATH override is unsupported for $autonomy_unit"
   [[ " $explicit_environment " != *" DB_PATH="* ]] || die "explicit systemd DB_PATH override is unsupported for $autonomy_unit"
@@ -447,8 +513,6 @@ authorization_identity_args=(
   --expected-rollout-restore-sha256 "$rollout_restore_sha256"
 )
 
-secure_owner_uid="$EUID"
-if (( test_mode == 0 )); then secure_owner_uid=0; fi
 converge_sentinel_clear_helper() {
   (( release_mode == 1 )) || return 0
   local source="$release_dir/scripts/rollout-sentinel-clear.sh"
@@ -497,18 +561,6 @@ converge_sentinel_clear_helper() {
   echo "sentinel-clear helper converged path=$destination"
 }
 
-validate_secure_path() {
-  local path="$1" kind="$2" mode owner canonical
-  if [[ "$kind" == directory ]]; then [[ -d "$path" && ! -L "$path" ]] || die "$path must be a non-symlink directory"
-  else [[ -f "$path" && ! -L "$path" ]] || die "$path must be a non-symlink regular file"
-  fi
-  canonical="$(/usr/bin/realpath -e "$path")"
-  [[ "$canonical" == "$path" ]] || die "$path is not canonical"
-  owner="$(/usr/bin/stat -c %u "$path")"
-  [[ "$owner" == "$secure_owner_uid" ]] || die "$path has unsafe ownership"
-  mode="$(/usr/bin/stat -c %a "$path")"
-  (( (8#$mode & 022) == 0 )) || die "$path must not be group/world writable"
-}
 validate_secure_path "$backup_dir" directory
 validate_secure_path "$log_dir" directory
 if (( release_mode == 1 )) && [[ "$deployer_mode" != 1 ]] && { [[ -n "$authorization_file" ]] || (( test_mode == 0 )); }; then
@@ -661,7 +713,7 @@ for unit in "${units[@]}"; do
   validate_secure_path "$unit_env" file
   expected_environment_files="$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$unit_env (ignore_errors=no)"
   actual_environment_files="$("$systemctl_cmd" show "$unit" --property=EnvironmentFiles --value)"
-  environment_files_are_supported "$actual_environment_files" "$expected_environment_files" || die "effective EnvironmentFiles mismatch for $unit"
+  environment_files_are_supported "$actual_environment_files" "$expected_environment_files" "$unit" || die "effective EnvironmentFiles mismatch for $unit"
   db_key=DB_PATH
   [[ "$unit" == "agent-bridge-health.service" ]] && db_key=HEALTH_DB_PATH
   explicit_environment="$("$systemctl_cmd" show "$unit" --property=Environment --value)"
