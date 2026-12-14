@@ -108,6 +108,31 @@ describe("outward ACP commands", () => {
     expect(discover).toHaveBeenNthCalledWith(2, expect.objectContaining({ cwd: expect.any(String) }), "codex", "effort");
   });
 
+  it("keeps same-provider Workstream model and effort selections independent", async () => {
+    clearAcpSessionConfigSnapshot("codex");
+    onTestFinished(() => clearAcpSessionConfigSnapshot("codex"));
+    const { run, repo, root, db } = setup({ prepareConfig: async () => {
+      replaceAcpSessionConfigSnapshot("codex", [
+        { id: "model", type: "select", category: "model", currentValue: "fast", options: [{ value: "fast", name: "Fast" }, { value: "deep", name: "Deep" }] },
+        { id: "effort", type: "select", category: "thought_level", currentValue: "low", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+      ]);
+    } });
+    db.setSetting("codex", "fast");
+    db.setSetting(effortSettingKey("codex"), "low");
+    repo.create({ sessionId: "s2", conversationId: "acp:c2", cwd: root });
+    for (const [command, first, second] of [["models", "Deep", "Fast"], ["effort", "High", "Low"]] as const) {
+      const options = (await run({ command })).options!;
+      const firstToken = options.find(option => option.label === first)!.token;
+      const secondToken = options.find(option => option.label === second)!.token;
+      await run({ command, select: firstToken });
+      await run({ sessionId: "s2", command, select: secondToken });
+      expect((await run({ command })).options?.find(option => option.selected)?.token).toBe(firstToken);
+      expect((await run({ sessionId: "s2", command })).options?.find(option => option.selected)?.token).toBe(secondToken);
+    }
+    expect(db.getSetting("codex")).toBe("fast");
+    expect(db.getSetting(effortSettingKey("codex"))).toBe("low");
+  });
+
   it("offers exact OpenRouter models with known free choices and no unapproved default or native account", async () => {
     vi.stubEnv("OPENROUTER_API_KEY", "test-key");
     clearAcpSessionConfigSnapshot("opencode");
