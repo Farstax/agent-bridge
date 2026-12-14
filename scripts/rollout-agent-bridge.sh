@@ -3104,6 +3104,10 @@ try:
         if category == "sqlite_busy" or "failure" in result:
             if category != "sqlite_busy" or result.get("failure") != {"stage": "begin_immediate", "code": "SQLITE_BUSY"}:
                 raise ValueError("unverified SQLite admission deferral")
+            print("protected idle upgrade admission deferred: begin_immediate SQLITE_BUSY", file=sys.stderr)
+            # The deploy worker parsing this outcome may still be running the
+            # installed version. Keep its existing deferral wire contract.
+            category = "unknown"
         elif category not in reasons:
             category = "unknown"
         print(f"rollout_admission_deferred_{category} provider_sessions_active")

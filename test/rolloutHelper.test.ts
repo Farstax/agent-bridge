@@ -389,7 +389,7 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       expect(output).not.toContain("Usage: idle-maintenance");
     });
 
-    it("bounds pre-write SQLite contention retries and reports the deferral category", () => {
+    it("bounds pre-write SQLite contention retries and preserves deployer compatibility", () => {
       const fixture = createFixture();
       const result = runRollout(fixture, undefined, undefined, {
         FAKE_IDLE_UPGRADE_RECEIPT: JSON.stringify({
@@ -399,8 +399,10 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
         FAKE_IDLE_UPGRADE_EXIT: "75",
       });
       expect(result.status).toBe(75);
-      expect(`${result.stdout}\n${result.stderr}`.trim().split("\n").at(-1)).toBe(
-        "rollout-agent-bridge: rollout_admission_deferred_sqlite_busy provider_sessions_active",
+      const output = `${result.stdout}\n${result.stderr}`.trim();
+      expect(output).toContain("protected idle upgrade admission deferred: begin_immediate SQLITE_BUSY");
+      expect(output.split("\n").at(-1)).toBe(
+        "rollout-agent-bridge: rollout_admission_deferred_unknown provider_sessions_active",
       );
       const events = actions(fixture);
       expect(events.match(/scripts\/idle-maintenance\.ts acquire/g) ?? []).toHaveLength(3);
