@@ -109,6 +109,23 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect(executions()).toHaveLength(1);
   }, 60000);
 
+  it("settles outstanding ACP calls and rejects new calls when the connection closes", async () => {
+    const a = await connect();
+    const id = (await a.call("create_workstream", {})).body.workstreamId as string;
+    const pending = a.rpc.request("session/prompt", { sessionId: id, prompt: [{ type: "text", text: "hold:close" }] });
+    await waitFor(() => executions().length === 1);
+    const closing = a.rpc.close();
+    release("close");
+    await closing;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("ACP request left unresolved on closed connection")), 500); });
+      const completed = await Promise.race([pending, deadline]);
+      expect(completed.result || completed.error).toBeTruthy();
+      expect(await Promise.race([a.rpc.request("initialize", {}), deadline])).toMatchObject({ error: { code: -32000 } });
+    } finally { clearTimeout(timer); }
+  }, 60000);
+
   it("queues a second message behind running work and Stop discards it and reports confirmation", async () => {
     const a = await connect();
     const first = await send(a, "hold:stop", "req-a");
