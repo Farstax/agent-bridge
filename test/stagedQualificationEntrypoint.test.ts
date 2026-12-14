@@ -22,12 +22,12 @@ describe("explicit staged qualification entrypoint (issue 997)", () => {
     const evidence = join(root, "evidence.json");
     const fixture = resolve("test/support/fakeQualificationAcpAgent.ts");
     writeFileSync(executable, `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '@agentclientprotocol/codex-acp 2.13.0'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '@agentclientprotocol/codex-acp 2.14.1'; exit 0; fi
 exec "${process.execPath}" "${resolve("node_modules/tsx/dist/cli.mjs")}" "${fixture}"
 `);
     chmodSync(executable, 0o755);
 
-    const result = spawnSync(tsx, [entrypoint, "--provider", "codex", "--expected-version", "2.13.0", "--evidence", evidence], {
+    const result = spawnSync(tsx, [entrypoint, "--provider", "codex", "--expected-version", "2.14.1", "--evidence", evidence], {
       cwd: process.cwd(),
       encoding: "utf8",
       env: {
@@ -35,7 +35,7 @@ exec "${process.execPath}" "${resolve("node_modules/tsx/dist/cli.mjs")}" "${fixt
         HOME: root,
         CODEX_ACP_COMMAND: executable,
         FAKE_ACP_MODE: "resume_transient",
-        FAKE_ACP_VERSION: "2.13.0",
+        FAKE_ACP_VERSION: "2.14.1",
         AGENT_BRIDGE_ENVIRONMENT_CLASS: "test",
       },
       timeout: 30_000,
@@ -62,12 +62,12 @@ exec "${process.execPath}" "${resolve("node_modules/tsx/dist/cli.mjs")}" "${fixt
     const fixture = resolve("test/support/fakeQualificationAcpAgent.ts");
     const model = "requested-model";
     writeFileSync(executable, `#!/bin/sh
-if [ "$1" = "--version" ]; then echo '@agentclientprotocol/codex-acp 2.13.0'; exit 0; fi
+if [ "$1" = "--version" ]; then echo '@agentclientprotocol/codex-acp 2.14.1'; exit 0; fi
 exec "${process.execPath}" "${resolve("node_modules/tsx/dist/cli.mjs")}" "${fixture}"
 `);
     chmodSync(executable, 0o755);
     const result = spawnSync(tsx, [entrypoint, "--provider", "codex", "--model", model,
-      "--expected-version", "2.13.0", "--evidence", evidence], {
+      "--expected-version", "2.14.1", "--evidence", evidence], {
       encoding: "utf8", timeout: 30_000,
       env: { PATH: process.env.PATH, HOME: root, CODEX_ACP_COMMAND: executable,
         FAKE_ACP_REQUIRED_MODEL: model, AGENT_BRIDGE_ENVIRONMENT_CLASS: "test" },
