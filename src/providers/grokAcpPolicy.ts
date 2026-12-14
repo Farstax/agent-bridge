@@ -37,6 +37,7 @@ export async function verifyGrokAcpApiKey(
   const command = resolveGrokAcpCommand(env);
   await runAcpApiKeyProbe({
     label: "Grok",
+    credentialEnvVar: "XAI_API_KEY",
     command,
     args: resolveGrokAcpArgs(env),
     env: { ...env },

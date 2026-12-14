@@ -3,7 +3,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { acpSessionConfigIntents } from "../acp/sessionConfig.js";
 import type { AcpTurnResult } from "../acp/client.js";
-import { runAcpApiKeyProbe } from "./acpAuthProbe.js";
 import type { AcpProviderPolicy, AcpProviderSessionSettings } from "./acpRuntime.js";
 import { assertCursorAcpVersion, resolveCursorAcpArgs, resolveCursorAcpCommand } from "./cursorAcpConfig.js";
 import type { ProviderInvocationRequest } from "./types.js";
@@ -33,26 +32,6 @@ function splitPreference(raw: string | undefined): string[] {
 }
 
 /** Provider-owned authentication preparation; shared auth only dispatches the selected capability. */
-export async function verifyCursorAcpApiKey(
-  env: Record<string, string | undefined>,
-): Promise<void> {
-  if (!env.CURSOR_API_KEY?.trim() && !env.CURSOR_AUTH_TOKEN?.trim()) {
-    throw new Error("CURSOR_API_KEY is not configured");
-  }
-  const command = resolveCursorAcpCommand(env);
-  await runAcpApiKeyProbe({
-    label: "Cursor",
-    command,
-    args: resolveCursorAcpArgs(env),
-    env: { ...env },
-    prepareEnv: (root, childEnv) => ({
-      ...childEnv,
-      HOME: root,
-      NO_BROWSER: "1",
-    }),
-  });
-}
-
 function sessionSettings(
   request: ProviderInvocationRequest,
   env: Record<string, string | undefined>,
@@ -108,6 +87,5 @@ export const cursorAcpPolicy: AcpProviderPolicy = {
   // suppress an otherwise-valid cached-login handshake (see #791's account-
   // auth-precedence fix for Grok, same defect class).
   authenticateMethodId: (env) => (hasCursorCachedLogin(env) ? "cursor_login" : undefined),
-  verifyApiKey: verifyCursorAcpApiKey,
   sessionSettings,
 };

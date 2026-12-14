@@ -14,14 +14,9 @@ import {
   redactProviderApiKeySecrets,
   verifyConfiguredProviderApiKeys,
   verifyProviderApiKey,
-  type ProviderApiKeyProbeExecutor,
 } from "../src/providers/apiKeyAuth.js";
 import type { ProviderId } from "../src/providers/types.js";
 import { assertProviderId } from "../src/providers/registry.js";
-
-// Every provider is ACP-backed now; no native-CLI provider remains to
-// exercise the bounded native probe path.
-const nativeProviderCases: Array<{ provider: ProviderId; envVar: string; commandEnv: string }> = [];
 
 const tempDirs: string[] = [];
 
@@ -31,6 +26,34 @@ afterEach(() => {
 });
 
 describe("provider API-key authentication", () => {
+  it("isolates the actual probe subprocess from credential directories and other provider keys", async () => {
+    const root = mkdtempSync(join(tmpdir(), "probe-env-"));
+    tempDirs.push(root);
+    const capture = join(root, "env.json");
+    await runAcpApiKeyProbe({
+      label: "isolation", command: process.execPath,
+      args: [resolve("node_modules/tsx/dist/cli.mjs"), resolve("test/support/fakeQualificationAcpAgent.ts")],
+      credentialEnvVar: "ANTHROPIC_API_KEY",
+      env: { PATH: process.env.PATH, CREDENTIALS_DIRECTORY: root, ANTHROPIC_API_KEY: "candidate", CODEX_API_KEY: "other", ANTHROPIC_AUTH_TOKEN: "cached", OPENROUTER_API_KEY: "other", FAKE_ACP_CAPTURE_ENV: capture },
+    });
+    const child = JSON.parse(readFileSync(capture, "utf8"));
+    expect(child.ANTHROPIC_API_KEY).toBe("candidate");
+    for (const key of ["CREDENTIALS_DIRECTORY", "CODEX_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENROUTER_API_KEY"]) expect(child[key]).toBeUndefined();
+    expect(child.HOME).not.toBe(process.env.HOME);
+  }, 20000);
+
+  it.each([
+    { answer: "Authentication required", stop: "end_turn" },
+    { answer: "", stop: "end_turn" },
+    { answer: "OK", stop: "max_tokens" },
+  ])("rejects unverified ACP answer $answer / $stop without a model selector", async ({ answer, stop }) => {
+    await expect(runAcpApiKeyProbe({
+      label: "test", command: process.execPath,
+      args: [resolve("node_modules/tsx/dist/cli.mjs"), resolve("test/support/fakeQualificationAcpAgent.ts")],
+      env: { PATH: process.env.PATH, FAKE_ACP_PROBE_ANSWER: answer, FAKE_ACP_PROBE_STOP: stop },
+    })).rejects.toThrow(/verified answer/);
+  }, 20_000);
+
   it("selects a free model and finishes auth-probe process containment before returning", async () => {
     const root = mkdtempSync(join(tmpdir(), "acp-auth-probe-owned-"));
     tempDirs.push(root);
@@ -71,43 +94,13 @@ describe("provider API-key authentication", () => {
 
   it("classifies every supported provider and rejects unknown providers", () => {
     expect(Object.keys(PROVIDER_API_KEY_AUTH).sort()).toEqual(["agy", "claude", "codex", "cursor", "grok", "opencode"]);
-    expect(getProviderApiKeyCapability("cursor")?.envVar).toBe("CURSOR_API_KEY");
+    expect(getProviderApiKeyCapability("cursor")).toBeNull();
     expect(getProviderApiKeyCapability("claude")?.verification).toBe("bounded_acp_turn");
     expect(getProviderApiKeyCapability("grok")?.verification).toBe("bounded_acp_turn");
-    expect(getProviderApiKeyCapability("cursor")?.verification).toBe("bounded_acp_turn");
     expect(getProviderApiKeyCapability("future-provider")).toBeNull();
   });
 
-  it.each(nativeProviderCases)("requires a successful bounded native probe for $provider", async ({ provider, envVar, commandEnv }) => {
-    const homeDir = mkdtempSync(join(tmpdir(), `agent-bridge-${provider}-auth-test-`));
-    tempDirs.push(homeDir);
-    const apiKey = `secret-${provider}-572`;
-    const env = {
-      [envVar]: apiKey,
-      [commandEnv]: `fake-${provider}`,
-      TELEGRAM_BOT_TOKEN: "telegram-secret",
-      ANTHROPIC_AUTH_TOKEN: "unrelated-provider-secret",
-    };
-    let call: { command: string; args: string[]; env: NodeJS.ProcessEnv; timeout: number } | null = null;
-    const execFile: ProviderApiKeyProbeExecutor = async (command, args, options) => {
-      call = { command, args, env: options.env, timeout: options.timeout };
-      if (provider === "agy") {
-        const isolatedHome = String(options.env.HOME);
-        expect(isolatedHome).not.toBe(homeDir);
-        const settings = JSON.parse(readFileSync(join(isolatedHome, ".gemini", "antigravity-cli", "settings.json"), "utf8"));
-        expect(settings.modelProvider).toBe("gemini");
-      }
-    };
 
-    await expect(verifyProviderApiKey(provider, { env, execFile, useCache: false })).resolves.toBe(true);
-    expect(call).not.toBeNull();
-    expect(call!.command).toBe(`fake-${provider}`);
-    expect(call!.args.join(" ")).not.toContain(apiKey);
-    expect(call!.env[envVar]).toBe(apiKey);
-    expect(call!.env.TELEGRAM_BOT_TOKEN).toBeUndefined();
-    expect(call!.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
-    expect(call!.timeout).toBe(15_000);
-  });
 
   it("verifies Claude through the selected ACP probe and isolates unrelated credentials", async () => {
     const env = {
@@ -121,7 +114,6 @@ describe("provider API-key authentication", () => {
       env,
       useCache: false,
       acpProbe: async (_provider, candidateEnv) => { probeEnv = candidateEnv; },
-      execFile: async () => { throw new Error("native Claude probe must not execute"); },
     })).resolves.toBe(true);
     expect(probeEnv).not.toBeNull();
     expect(probeEnv!.ANTHROPIC_API_KEY).toBe("claude-acp-secret");
@@ -129,14 +121,7 @@ describe("provider API-key authentication", () => {
     expect(probeEnv!.CODEX_API_KEY).toBeUndefined();
   });
 
-  it.each(nativeProviderCases)("does not treat a non-empty $envVar as proof for $provider", async ({ provider, envVar }) => {
-    const env = { [envVar]: `invalid-${provider}-572` };
-    const execFile: ProviderApiKeyProbeExecutor = async () => {
-      throw new Error("provider rejected credential");
-    };
-    await expect(verifyProviderApiKey(provider, { env, execFile, useCache: false })).resolves.toBe(false);
-    expect(isProviderApiKeyVerified(provider, env)).toBe(false);
-  });
+
 
   it("verifies Grok through the selected ACP probe and isolates unrelated credentials", async () => {
     const env = {
@@ -150,7 +135,6 @@ describe("provider API-key authentication", () => {
       env,
       useCache: false,
       acpProbe: async (_provider, candidateEnv) => { probeEnv = candidateEnv; },
-      execFile: async () => { throw new Error("native Grok probe must not execute"); },
     })).resolves.toBe(true);
     expect(probeEnv).not.toBeNull();
     expect(probeEnv!.XAI_API_KEY).toBe("grok-acp-secret");
@@ -158,24 +142,8 @@ describe("provider API-key authentication", () => {
     expect(probeEnv!.ANTHROPIC_API_KEY).toBeUndefined();
   });
 
-  it("verifies Cursor through the selected ACP probe and isolates unrelated credentials", async () => {
-    const env = {
-      CURSOR_API_KEY: "cursor-acp-secret",
-      CURSOR_ACP_COMMAND: "must-not-be-used",
-      TELEGRAM_BOT_TOKEN_CURSOR: "telegram-secret",
-      ANTHROPIC_API_KEY: "unrelated-claude-secret",
-    };
-    let probeEnv: NodeJS.ProcessEnv | null = null;
-    await expect(verifyProviderApiKey("cursor", {
-      env,
-      useCache: false,
-      acpProbe: async (_provider, candidateEnv) => { probeEnv = candidateEnv; },
-      execFile: async () => { throw new Error("native Cursor probe must not execute"); },
-    })).resolves.toBe(true);
-    expect(probeEnv).not.toBeNull();
-    expect(probeEnv!.CURSOR_API_KEY).toBe("cursor-acp-secret");
-    expect(probeEnv!.TELEGRAM_BOT_TOKEN_CURSOR).toBeUndefined();
-    expect(probeEnv!.ANTHROPIC_API_KEY).toBeUndefined();
+  it("fails closed for Cursor without an advertised key-only auth method", async () => {
+    await expect(verifyProviderApiKey("cursor", { env: { CURSOR_API_KEY: "candidate" }, acpProbe: async () => { throw new Error("must not probe"); } })).resolves.toBe(false);
   });
 
   it("preserves opt-in custom ACP configuration independently of managed OpenCode", () => {
@@ -253,16 +221,16 @@ describe("provider API-key authentication", () => {
     const acpProbe = async () => {
       calls += 1;
     };
-    const env = { CURSOR_API_KEY: "cursor-cache-key" };
+    const env = { ANTHROPIC_API_KEY: "cursor-cache-key" };
 
-    await expect(verifyProviderApiKey("cursor", { env, acpProbe })).resolves.toBe(true);
-    await expect(verifyProviderApiKey("cursor", { env, acpProbe })).resolves.toBe(true);
+    await expect(verifyProviderApiKey("claude", { env, acpProbe })).resolves.toBe(true);
+    await expect(verifyProviderApiKey("claude", { env, acpProbe })).resolves.toBe(true);
     expect(calls).toBe(1);
-    expect(isProviderApiKeyVerified("cursor", env)).toBe(true);
+    expect(isProviderApiKeyVerified("claude", env)).toBe(true);
 
-    const changedEnv = { CURSOR_API_KEY: "cursor-cache-key-2" };
-    expect(isProviderApiKeyVerified("cursor", changedEnv)).toBe(false);
-    await expect(verifyProviderApiKey("cursor", { env: changedEnv, acpProbe })).resolves.toBe(true);
+    const changedEnv = { ANTHROPIC_API_KEY: "cursor-cache-key-2" };
+    expect(isProviderApiKeyVerified("claude", changedEnv)).toBe(false);
+    await expect(verifyProviderApiKey("claude", { env: changedEnv, acpProbe })).resolves.toBe(true);
     expect(calls).toBe(2);
   });
 
@@ -274,7 +242,7 @@ describe("provider API-key authentication", () => {
     };
     const before = filterProviderCredentialEnv("codex", env);
     expect(before.CODEX_API_KEY).toBeUndefined();
-    expect(before.OPENAI_API_KEY).toBe("legacy-codex-secret");
+    expect(before.OPENAI_API_KEY).toBeUndefined();
     expect(before.ANTHROPIC_API_KEY).toBeUndefined();
 
     await expect(verifyProviderApiKey("codex", {
@@ -323,11 +291,10 @@ describe("provider API-key authentication", () => {
   });
 
   it("does not invent Agy ACP API-key authentication", async () => {
-    expect(getProviderApiKeyCapability("agy")?.verification).toBe("bounded_native_turn");
+    expect(getProviderApiKeyCapability("agy")).toBeNull();
     await expect(verifyProviderApiKey("agy", {
       env: { GEMINI_API_KEY: "should-not-probe-native-agy" },
       useCache: false,
-      execFile: async () => { throw new Error("native Agy probe must not execute"); },
     })).resolves.toBe(false);
   });
 
