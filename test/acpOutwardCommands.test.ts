@@ -100,9 +100,9 @@ describe("outward ACP commands", () => {
     });
     const { run } = setup({ prepareConfig: discover });
     expect((await run({ command: "models" })).options?.map((option) => option.label))
-      .toEqual(["Fast", "Deep", "Use provider default"]);
+      .toEqual(["Fast", "Deep", "Use provider default", "Use workspace default"]);
     expect((await run({ command: "effort" })).options?.map((option) => option.label))
-      .toEqual(["Low", "High", "Use provider default"]);
+      .toEqual(["Low", "High", "Use provider default", "Use workspace default"]);
     expect(discover).toHaveBeenCalledTimes(2);
     expect(discover).toHaveBeenNthCalledWith(1, expect.objectContaining({ cwd: expect.any(String) }), "codex", "models");
     expect(discover).toHaveBeenNthCalledWith(2, expect.objectContaining({ cwd: expect.any(String) }), "codex", "effort");
@@ -131,6 +131,13 @@ describe("outward ACP commands", () => {
     }
     expect(db.getSetting("codex")).toBe("fast");
     expect(db.getSetting(effortSettingKey("codex"))).toBe("low");
+    const defaultToken = (await run({ command: "models" })).options!.find(option => option.label === "Use provider default")!.token;
+    await run({ command: "models", select: defaultToken });
+    expect((await run({ command: "models" })).options?.find(option => option.selected)?.label).toBe("Use provider default");
+    expect((await run({ sessionId: "s2", command: "models" })).options?.find(option => option.selected)?.label).toBe("Fast");
+    await run({ command: "models", select: "workspace-default" });
+    expect((await run({ command: "models" })).options?.find(option => option.selected)?.label).toBe("Fast");
+    expect((await run({ command: "effort" })).options?.find(option => option.selected)?.label).toBe("High");
   });
 
   it("offers exact OpenRouter models with known free choices and no unapproved default or native account", async () => {
@@ -405,7 +412,7 @@ describe("outward ACP commands", () => {
 
     const modelChoice = (await run({ command: "models" })).options![0]!.token;
     const effortChoice = (await run({ command: "effort" })).options!
-      .find((option) => !option.selected && option.token.split(":").length === 3)!.token;
+      .find((option) => option.label === "High")!.token;
     const pending = connectWithAcpInitialization(acp.client({ name: "generic" }), app, (agent) =>
       agent.request(acp.methods.agent.session.prompt, {
         sessionId: "s1", prompt: [{ type: "text", text: "long task" }],
@@ -425,8 +432,10 @@ describe("outward ACP commands", () => {
     expect((await pending).stopReason).toBe("end_turn");
     await run({ command: "models", select: modelChoice });
     await run({ command: "effort", select: effortChoice });
-    expect(db.getSetting("codex")).not.toBe("previous-model");
-    expect(db.getSetting(effortSettingKey("codex"))).toBe("high");
+    expect(db.getSetting("codex")).toBe("previous-model");
+    expect(db.getSetting(effortSettingKey("codex"))).toBeNull();
+    expect((await run({ command: "models" })).options?.find(option => option.selected)?.token).toBe(modelChoice);
+    expect((await run({ command: "effort" })).options?.find(option => option.selected)?.token).toBe(effortChoice);
   });
 
   it("allows narration status but fences narration changes during an active Run", async () => {
@@ -468,9 +477,10 @@ describe("outward ACP commands", () => {
     expect(view.options?.length).toBeGreaterThan(0);
     expect(JSON.stringify(view)).not.toContain("inline_keyboard");
     // A concrete level, not the "use default" option.
-    const target = view.options!.find((o) => !o.selected && o.token.split(":").length === 3)!;
+    const target = view.options!.find((o) => o.label === "High")!;
     await run({ command: "effort", select: target.token });
-    expect(db.getSetting(effortSettingKey("codex"))).toBe("high");
+    expect(db.getSetting(effortSettingKey("codex"))).toBeNull();
+    expect((await run({ command: "effort" })).options?.find(option => option.selected)?.token).toBe(target.token);
     await expect(run({ command: "effort", select: "effort:codex:extreme" })).rejects.toMatchObject({ code: -32602 });
     await expect(run({ command: "effort", select: "effort:claude:high" })).rejects.toMatchObject({ code: -32602 });
   });
