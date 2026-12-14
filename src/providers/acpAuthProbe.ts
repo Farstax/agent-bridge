@@ -12,6 +12,7 @@ const ACP_AUTH_PROBE_PROMPT = "Reply with exactly OK.";
 
 export interface AcpApiKeyProbeOptions {
   readonly label: string;
+  readonly credentialEnvVar?: string;
   readonly command: string;
   readonly args: readonly string[];
   readonly env: NodeJS.ProcessEnv;
@@ -29,9 +30,15 @@ export interface AcpApiKeyProbeOptions {
  */
 export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), `agent-bridge-${options.label.toLowerCase()}-acp-auth-`));
-  const childEnv = options.prepareEnv
+  const preparedEnv = options.prepareEnv
     ? options.prepareEnv(root, { ...options.env, HOME: root })
     : { ...options.env, HOME: root };
+
+  const childEnv = Object.fromEntries(Object.entries(preparedEnv).filter(([key]) =>
+    key !== "CREDENTIALS_DIRECTORY" &&
+    (!/^(?:CODEX_API_KEY|OPENAI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|GEMINI_API_KEY|GOOGLE_API_KEY|XAI_API_KEY|GROK_CODE_XAI_API_KEY|CURSOR_API_KEY|CURSOR_AUTH_TOKEN|OPENROUTER_API_KEY)$/.test(key)
+      || key === options.credentialEnvVar),
+  ));
 
   const probeId = randomUUID();
   const child = spawn(options.command, [...options.args], {
@@ -72,7 +79,7 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
         outcome: { outcome: "cancelled" },
       }))
       .onNotification(acp.methods.client.session.update, ({ params: { update } }) => {
-        if (options.selectModel && update.sessionUpdate === "agent_message_chunk"
+        if (update.sessionUpdate === "agent_message_chunk"
             && update.content.type === "text") answer += update.content.text;
       });
 
@@ -113,11 +120,8 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
         sessionId: session.sessionId,
         prompt: [{ type: "text", text: ACP_AUTH_PROBE_PROMPT }],
       });
-      if (options.selectModel && (result.stopReason !== "end_turn" || answer.trim() !== "OK")) {
+      if ((result.stopReason !== "end_turn" || answer.trim() !== "OK")) {
         throw new Error(`${options.label} ACP auth probe did not complete a verified answer`);
-      }
-      if (result.stopReason === "cancelled") {
-        throw new Error(`${options.label} ACP auth probe was cancelled`);
       }
     });
 

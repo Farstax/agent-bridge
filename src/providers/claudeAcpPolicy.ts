@@ -51,6 +51,7 @@ export async function verifyClaudeAcpApiKey(
   const command = resolveClaudeAcpCommand(env);
   await runAcpApiKeyProbe({
     label: "Claude",
+    credentialEnvVar: "ANTHROPIC_API_KEY",
     command,
     args: resolveClaudeAcpArgs(env),
     env: { ...env },

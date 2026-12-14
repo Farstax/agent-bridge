@@ -44,6 +44,7 @@ export async function verifyCodexAcpApiKey(
   if (!env.CODEX_API_KEY?.trim()) throw new Error("CODEX_API_KEY is not configured");
   await runAcpApiKeyProbe({
     label: "Codex",
+    credentialEnvVar: "CODEX_API_KEY",
     command: resolveCodexAcpCommand(env),
     args: resolveCodexAcpArgs(env),
     env: { ...env },

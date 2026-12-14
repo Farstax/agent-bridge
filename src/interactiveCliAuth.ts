@@ -7,7 +7,6 @@ import {
   isProviderApiKeyConfigured,
   isProviderApiKeyVerified,
   verifyConfiguredProviderApiKeys,
-  type ProviderApiKeyProbeExecutor,
   type VerifyProviderApiKeyOptions,
 } from "./providers/apiKeyAuth.js";
 import { resolveAgyAcpAuthPaths } from "./providers/agyAvailability.js";
@@ -44,19 +43,12 @@ export interface InteractiveCliAuthStartupOptions extends VerifyProviderApiKeyOp
   cwd?: string;
 }
 
-/**
- * Establish bounded native API-key evidence before the interactive runtime
- * makes its first synchronous routing decision. Tests may inject the probe
- * executor; production uses the provider CLIs.
- */
+/** Establish registered ACP API-key evidence before synchronous routing. */
 export async function prepareInteractiveCliAuth(
   env: Record<string, string | undefined> = process.env,
-  options?: ProviderApiKeyProbeExecutor | VerifyProviderApiKeyOptions,
+  options: VerifyProviderApiKeyOptions = {},
 ): Promise<void> {
-  const opts: VerifyProviderApiKeyOptions = typeof options === "function"
-    ? { execFile: options }
-    : (options ?? {});
-  await verifyConfiguredProviderApiKeys({ env, ...opts });
+  await verifyConfiguredProviderApiKeys({ env, ...options });
 }
 
 /**

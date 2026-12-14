@@ -94,6 +94,7 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
     assertOpenCodeAcpVersion(command);
     await runAcpApiKeyProbe({
       label: "OpenRouter",
+    credentialEnvVar: "OPENROUTER_API_KEY",
       command,
       args: ["acp"],
       env,

@@ -125,7 +125,9 @@ acp.agent({ name: "fake-qualification-acp-agent" })
       throw acp.RequestError.internalError({ message: "usage limit reached" });
     }
 
+    if (process.env.FAKE_ACP_CAPTURE_ENV) writeFileSync(process.env.FAKE_ACP_CAPTURE_ENV, JSON.stringify(process.env));
     let text = prompt === "Reply with exactly OK." ? "OK" : "native protocol response";
+    if (prompt === "Reply with exactly OK." && process.env.FAKE_ACP_PROBE_ANSWER !== undefined) text = process.env.FAKE_ACP_PROBE_ANSWER;
     if (isGrounding) {
       const { fact, marker } = readGroundingFixture();
       text = mode === "grounding_omit_instruction" ? fact
@@ -137,6 +139,6 @@ acp.agent({ name: "fake-qualification-acp-agent" })
       sessionId: ctx.params.sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
     });
-    return { stopReason: "end_turn" };
+    return { stopReason: process.env.FAKE_ACP_PROBE_STOP ?? "end_turn" };
   })
   .connect(stream);
