@@ -6,7 +6,8 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
 import { openDb, type BridgeDb } from "../src/db.js";
 import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
-import { effortSettingKey } from "../src/effort.js";
+import { effortSettingKey, resolveEffort } from "../src/effort.js";
+import { readModelPreference } from "../src/bridge.js";
 import { clearAcpSessionConfigSnapshot, replaceAcpSessionConfigSnapshot } from "../src/acp/sessionConfig.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { listRunContinuations, requestRunContinuation } from "../src/runContinuation.js";
@@ -131,6 +132,13 @@ describe("outward ACP commands", () => {
     }
     expect(db.getSetting("codex")).toBe("fast");
     expect(db.getSetting(effortSettingKey("codex"))).toBe("low");
+    const reopened = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    dbs.push(reopened);
+    const firstIdentity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    expect(readModelPreference(reopened, "codex", firstIdentity).value).toBe("deep");
+    expect(resolveEffort("codex", reopened, {}, firstIdentity)).toBe("high");
+    expect(readModelPreference(reopened, "claude", firstIdentity).value).toBeNull();
+    expect(resolveEffort("claude", reopened, {}, firstIdentity)).toBeNull();
     const defaultToken = (await run({ command: "models" })).options!.find(option => option.label === "Use provider default")!.token;
     await run({ command: "models", select: defaultToken });
     expect((await run({ command: "models" })).options?.find(option => option.selected)?.label).toBe("Use provider default");
@@ -138,6 +146,14 @@ describe("outward ACP commands", () => {
     await run({ command: "models", select: "workspace-default" });
     expect((await run({ command: "models" })).options?.find(option => option.selected)?.label).toBe("Fast");
     expect((await run({ command: "effort" })).options?.find(option => option.selected)?.label).toBe("High");
+    await run({ command: "effort", select: "workspace-default" });
+    expect(resolveEffort("codex", reopened, {}, firstIdentity)).toBe("low");
+    db.setSetting("codex", "deep");
+    db.setSetting(effortSettingKey("codex"), "high");
+    expect((await run({ command: "models" })).options?.find(option => option.selected)?.label).toBe("Deep");
+    expect((await run({ command: "effort" })).options?.find(option => option.selected)?.label).toBe("High");
+    expect((await run({ sessionId: "s2", command: "models" })).options?.find(option => option.selected)?.label).toBe("Fast");
+    expect((await run({ sessionId: "s2", command: "effort" })).options?.find(option => option.selected)?.label).toBe("Low");
   });
 
   it("offers exact OpenRouter models with known free choices and no unapproved default or native account", async () => {

@@ -17,4 +17,5 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npx vitest run test/acpOutwardCommands.test.ts
+      - run: npx vitest run test/acpOutwardCommands.test.ts test/engineModelFallbackParity.test.ts test/acpSessionConfig.test.ts test/acpOpaqueEffort.test.ts test/acpTelegramConfigCallback.test.ts test/antigravityModelEffort.test.ts test/opencodeAcpPolicy.test.ts
+      - run: npm run typecheck

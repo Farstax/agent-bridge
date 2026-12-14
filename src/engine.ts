@@ -780,7 +780,7 @@ export class BridgeEngine {
     const modelPreference = isRouteableKind(this.kind) ? readModelPreference(this.db, this.kind, identity) : null;
     const effortPreference = resolveEffortPreference(executionKind, this.db, process.env, identity);
     const model = workstream && modelPreference?.providerDefault ? null
-      : modelPreference?.value || this.opts.botConfig.modelPreference[0] || null;
+      : modelPreference?.value || (this.kind === "opencode" ? null : this.opts.botConfig.modelPreference[0]) || null;
     const providerDefaults = workstream ? { model: modelPreference?.providerDefault ?? false, effort: effortPreference.providerDefault } : undefined;
     const cwd = this._workingDir(executionKind, chatKey);
 
@@ -833,7 +833,7 @@ export class BridgeEngine {
             effort: effortPreference.value,
             toolMode: "default",
             readOnlySideQuestion: true,
-             providerDefaults,
+            providerDefaults,
           },
           { conversationId: `${chatKey}:btw`, runId: sideExecutionId },
       ));
@@ -2416,7 +2416,7 @@ export class BridgeEngine {
     const modelPreference = isRouteableKind(this.kind) ? readModelPreference(this.db, this.kind, identity) : null;
     const effortPreference = resolveEffortPreference(executionKind, this.db, process.env, identity);
     const configuredModel = workstream && modelPreference?.providerDefault ? null
-      : modelPreference?.value || this.opts.botConfig.modelPreference[0] || null;
+      : modelPreference?.value || (this.kind === "opencode" ? null : this.opts.botConfig.modelPreference[0]) || null;
     const providerDefaults = workstream ? { model: !modelFallback && Boolean(modelPreference?.providerDefault), effort: effortPreference.providerDefault } : undefined;
     const selection: SurfaceNeutralTurnInput["taskSelection"] = body.taskSelection;
     const bindingChatKey = selection?.sessionChatKey ?? chatKey;
@@ -2539,7 +2539,7 @@ export class BridgeEngine {
             effort,
             modelRequired: Boolean(taskSelection?.model),
             effortRequired: Boolean(taskSelection?.effort),
-             providerDefaults,
+            providerDefaults,
             taskScoped: Boolean(selection?.sessionChatKey),
             preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
           },
@@ -2687,7 +2687,7 @@ export class BridgeEngine {
                 effort,
                 modelRequired: Boolean(taskSelection?.model),
                 effortRequired: Boolean(taskSelection?.effort),
-             providerDefaults,
+                providerDefaults,
                 taskScoped: Boolean(selection?.sessionChatKey),
                 preferProviderDefaults: this.opts.surfaceIdentity === "acp:outward",
               },

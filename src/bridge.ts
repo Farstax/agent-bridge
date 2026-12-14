@@ -89,7 +89,7 @@ export function applyModelSelection(
   value: string | null | undefined,
   identity?: ConversationIdentity,
 ): void {
-  const next = value === "reset" && !isAcpConfigKind(kind) ? undefined : value;
+  const next = value === "reset" && kind !== "opencode" && identity?.surfaceIdentity !== "acp:outward" ? null : value;
   storeConfigPreference(db, kind, "model", modelPreferenceKey(kind, identity), next);
 }
 

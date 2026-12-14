@@ -352,7 +352,7 @@ export class AcpCommands {
       }
       const selected = options.find((option) => option.selected);
       if (name !== "models" || provider !== "opencode") {
-        options.push({ label: "Use workspace default", selected: !selected, token: "workspace-default" });
+        options.push({ label: "Use workspace default", selected: false, token: "workspace-default" });
       }
       return {
         command: name, text: result.text, options,
