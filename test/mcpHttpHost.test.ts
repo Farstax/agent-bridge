@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { request } from "node:http";
 import { generateKeyPairSync, sign } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -35,9 +35,11 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
   setPolicy();
   const rpc = new StdioRpc(dbPath, root, root, { BRIDGE_TEST_FINISH_ACCEPTED: "1" });
   await rpc.initialize();
+  let revokeBeforeMutation = false;
   const peer: AcpPeer = {
     async request(method, params) {
       const result = await rpc.request(method, params);
+      if (revokeBeforeMutation) { revokeBeforeMutation = false; setPolicy(); }
       if (result.error) throw Object.assign(new Error(result.error.message), { code: result.error.code });
       return result.result;
     },
@@ -76,7 +78,7 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
       { "cf-access-jwt-assertion": token({ nbf: Math.floor(Date.now()/1000)+3600 }) },
       { "cf-access-jwt-assertion": good, origin: "https://untrusted.invalid" },
     ].entries()) {
-      const response = await raw(headers);
+      const response = await raw(headers as Record<string,string>);
       expect([401,403], "negative authorization case " + index).toContain(response.status);
       await response.body?.cancel();
     }
@@ -92,6 +94,10 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
     const id = (await read.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId as string;
     const message = { workstreamId: id, message: "hold:remote", requestId: "remote-1" };
+    revokeBeforeMutation = true;
+    expect((await read.callTool({ name: "send_message", arguments: message })).isError).toBe(true);
+    expect(existsSync(join(root, "executions.log"))).toBe(false);
+    setPolicy({ mode: "read-write" });
     expect((await read.callTool({ name: "send_message", arguments: message })).structuredContent).toMatchObject({ outcome: "accepted", state: "running" });
     await read.close();
     const again = await connect();
@@ -121,7 +127,7 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     const stopId = (await again.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId;
     await again.callTool({ name: "send_message", arguments: { workstreamId: stopId, message: "hold:stop", requestId: "stop-1" } });
     expect((await again.callTool({ name: "stop_workstream", arguments: { workstreamId: stopId } })).structuredContent?.stop).toMatch(/^(confirmed|pending)$/);
-    expect(existsSync(join(root, "executions.log"))).toBe(true);
+    expect(readFileSync(join(root, "executions.log"), "utf8").split("\n").filter(line => line.includes("hold:remote"))).toHaveLength(1);
   } finally {
     writeFileSync(join(root, "release-remote"), "");
     writeFileSync(join(root, "release-stop"), "");
