@@ -1,4 +1,4 @@
-name: Focused MCP gateway evaluation
+name: Focused remote MCP verification
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -22,4 +22,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - run: npm run typecheck
+      - run: bash -n scripts/rollout-agent-bridge.sh
       - run: npx vitest run test/mcpHttpHost.test.ts test/mcpStdioHost.test.ts test/mcpWorkstreamAdapter.test.ts
