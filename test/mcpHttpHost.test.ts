@@ -63,6 +63,8 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
   const raw = (headers: Record<string,string>, body = JSON.stringify({ jsonrpc: "2.0", id: 80, method: "tools/call", params: { name: "list_workstreams", arguments: {} } })) => fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body });
   try {
     const read = await connect();
+    expect(read.getInstructions()).toMatch(/read.only/i);
+    expect(read.getInstructions()).not.toMatch(/create_workstream|send_message|stop_workstream/);
     expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["get_workstream", "list_workstreams"]);
     expect((await read.callTool({ name: "list_workstreams", arguments: {} })).structuredContent).toMatchObject({ workstreams: [] });
     for (const name of ["create_workstream", "send_message", "stop_workstream"]) {
