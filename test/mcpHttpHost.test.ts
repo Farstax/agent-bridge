@@ -1,4 +1,6 @@
 import { once } from "node:events";
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
 import { request } from "node:http";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -103,6 +105,7 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     expect((await read.callTool({ name: "send_message", arguments: message })).structuredContent).toMatchObject({ outcome: "accepted", state: "running" });
     await read.close();
     const again = await connect();
+    expect(again.getInstructions()).toContain("send_message");
     expect((await again.callTool({ name: "send_message", arguments: message })).structuredContent).toMatchObject({ outcome: "accepted" });
     expect((await again.callTool({ name: "get_workstream", arguments: { workstreamId: id } })).structuredContent).toMatchObject({ status: { state: "running" } });
     expect((await again.callTool({ name: "send_message", arguments: { workstreamId: id, message: "second", requestId: "remote-2" } })).structuredContent).toMatchObject({ outcome: "accepted", state: "queued" });
@@ -136,6 +139,61 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     await Promise.all(clients.map(c => c.close().catch(() => {})));
     await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
     await rpc.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60000);
+
+it("starts the real standalone HTTP entrypoint only with enabled policy and closes its listener on shutdown", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mcp-http-entrypoint-")));
+  const dbPath = join(root, "bridge.sqlite"), configPath = join(root, "remote.json");
+  const reservation = createServer();
+  const children: ReturnType<typeof launch>[] = [];
+  let port: number;
+  function launch() {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/mcp/stdio.ts", "--http"], {
+      cwd: process.cwd(), stdio: ["ignore", "ignore", "pipe"],
+      env: { PATH: process.env.PATH, HOME: root, NODE_ENV: "test", BRIDGE_PROJECT_DIR: root, DB_PATH: dbPath,
+        BRIDGE_ACP_WORKSPACE_ROOT: root, BRIDGE_MCP_HTTP_CONFIG: configPath },
+    });
+    let stderr = "";
+    child.stderr!.on("data", chunk => { stderr += String(chunk); });
+    const exited = once(child, "close");
+    const handle = { child, exited, stderr: () => stderr };
+    children.push(handle);
+    return handle;
+  }
+  try {
+    openDb(dbPath, { databaseRole: "interactive" }).close();
+    reservation.listen(0, "127.0.0.1");
+    await once(reservation, "listening");
+    const address = reservation.address();
+    if (!address || typeof address === "string") throw new Error("no reserved port");
+    port = address.port;
+    await new Promise<void>(resolve => reservation.close(() => resolve()));
+    const url = "http://127.0.0.1:" + port + "/mcp";
+    writeFileSync(configPath, JSON.stringify({ ...policy, port, enabled: false }), { mode: 0o600 });
+    const disabled = launch();
+    expect(await disabled.exited, disabled.stderr()).toEqual([78, null]);
+    await expect(fetch(url, { signal: AbortSignal.timeout(1000) })).rejects.toThrow();
+    writeFileSync(configPath, JSON.stringify({ ...policy, port }), { mode: 0o600 });
+    const enabled = launch();
+    await waitFor(async () => {
+      if (enabled.child.exitCode !== null || enabled.child.signalCode) throw new Error("HTTP host exited: " + enabled.stderr());
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(500) });
+        await response.body?.cancel();
+        return response.status === 401;
+      } catch { return false; }
+    });
+    enabled.child.kill("SIGTERM");
+    expect(await enabled.exited, enabled.stderr()).toEqual([0, null]);
+    await expect(fetch(url, { signal: AbortSignal.timeout(1000) })).rejects.toThrow();
+  } finally {
+    if (reservation.listening) await new Promise<void>(resolve => reservation.close(() => resolve()));
+    for (const { child, exited } of children) {
+      if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL");
+      await exited.catch(() => {});
+    }
     rmSync(root, { recursive: true, force: true });
   }
 }, 60000);
