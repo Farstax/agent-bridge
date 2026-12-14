@@ -9,6 +9,7 @@ import type { SensorRegistry } from "../sensors/registry.js";
 import type { SensorReport } from "../sensors/types.js";
 import { formatSensorReports } from "../sensors/telegram.js";
 import { supportsReadOnlyBtw } from "../providers/registry.js";
+import { isProviderApiKeyConfigured } from "../providers/apiKeyAuth.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { OUTWARD_ACP_SURFACE, type OutwardStopResult, type OutwardWorkstreamControl } from "./execution.js";
@@ -341,7 +342,7 @@ export class AcpCommands {
       const result = handleCommand(provider, `/${name}`, { db, chatId: session.conversationId, config, surfaceIdentity: OUTWARD_ACP_SURFACE });
       if (!result || result.kind !== "keyboard_message") throw new Error(`/${name} returned no options`);
       let options = keyboardOptions(result.reply_markup);
-      if (name === "models" && provider === "opencode" && process.env.OPENROUTER_API_KEY?.trim()) {
+      if (name === "models" && provider === "opencode" && isProviderApiKeyConfigured("opencode")) {
         // The key authorizes OpenRouter, not another native account or an unspecified default.
         // Preserve the opaque selection token and use the actual advertised ID for cost labels.
         options = options.flatMap(option => {

@@ -2,13 +2,18 @@ import { describe, expect, it, vi } from "vitest";
 import type { ProviderInvocationRequest } from "../src/providers/types.js";
 import { opencodeAcpPolicy } from "../src/providers/opencodeAcpPolicy.js";
 import { runAcpApiKeyProbe } from "../src/providers/acpAuthProbe.js";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { clearProviderApiKeyVerificationCache, filterProviderCredentialEnv, verifyProviderApiKey } from "../src/providers/apiKeyAuth.js";
 
 vi.mock("node:fs", async (importOriginal) => ({
   ...await importOriginal<typeof import("node:fs")>(),
   lstatSync: vi.fn(() => ({ isDirectory: () => true, uid: 0, mode: 0o755 })),
   readdirSync: vi.fn(() => []),
 }));
-vi.mock("../src/providers/opencodeAcpConfig.js", () => ({
+vi.mock("../src/providers/opencodeAcpConfig.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/providers/opencodeAcpConfig.js")>(),
   resolveOpenCodeAcpCommand: () => "/managed/opencode",
   assertOpenCodeAcpVersion: vi.fn(),
 }));
@@ -47,7 +52,7 @@ describe("OpenCode ACP policy", () => {
     const trusted = opencodeAcpPolicy.buildChildEnv!({ ...request, executionMode: "trusted" }, env);
     expect(JSON.parse(trusted.OPENCODE_CONFIG_CONTENT).policies).toHaveLength(2);
     expect(opencodeAcpPolicy.buildChildEnv!({ ...request, model: "openai/gpt", executionMode: "trusted" }, env))
-      .toEqual({ OPENROUTER_API_KEY: "" });
+      .toEqual({ OPENROUTER_API_KEY: "", CREDENTIALS_DIRECTORY: "" });
   });
 
   it("isolates the OpenRouter database even when the native account uses OPENCODE_DB", () => {
@@ -75,6 +80,32 @@ describe("OpenCode ACP policy", () => {
       category: "model", explicitValue: request.model, required: true,
     }));
     expect(() => opencodeAcpPolicy.sessionSettings!({ ...request, prompt: "", model: null }, env)).not.toThrow();
+  });
+
+  it("uses a systemd credential for model discovery and explicit OpenRouter runs without leaking it into a native account", async () => {
+    const root = mkdtempSync(join(tmpdir(), "opencode-credential-"));
+    try {
+      writeFileSync(join(root, "OPENROUTER_API_KEY"), "file-candidate");
+      const fileEnv = { HOME: "/home/test", CREDENTIALS_DIRECTORY: root, OPENROUTER_API_KEY: "" };
+      const discovery = { ...request, prompt: "", model: null };
+      const discoveryEnv = opencodeAcpPolicy.buildChildEnv!(discovery, fileEnv);
+      expect(discoveryEnv.OPENCODE_DB).toContain("opencode-openrouter");
+      expect(JSON.parse(discoveryEnv.OPENCODE_CONFIG_CONTENT).agents.title.disabled).toBe(true);
+      expect(() => opencodeAcpPolicy.sessionSettings!({ ...request, model: null }, fileEnv)).toThrow(/Select an advertised/);
+      expect(opencodeAcpPolicy.sessionSettings!(request, fileEnv).config).toContainEqual(expect.objectContaining({
+        category: "model", explicitValue: request.model, required: true,
+      }));
+      expect(await verifyProviderApiKey("opencode", { env: fileEnv, acpProbe: async () => {} })).toBe(true);
+      const openRouterEnv = opencodeAcpPolicy.buildChildEnv!(request, fileEnv);
+      expect(filterProviderCredentialEnv("opencode", { ...fileEnv, ...openRouterEnv }).OPENROUTER_API_KEY).toBe("file-candidate");
+      const nativeEnv = opencodeAcpPolicy.buildChildEnv!({ ...request, executionMode: "trusted", model: "openai/gpt" }, fileEnv);
+      const child = filterProviderCredentialEnv("opencode", { ...fileEnv, ...nativeEnv });
+      expect(child.OPENROUTER_API_KEY).toBeUndefined();
+      expect(child.CREDENTIALS_DIRECTORY).toBeUndefined();
+    } finally {
+      clearProviderApiKeyVerificationCache();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("verifies credentials only through a free OpenRouter model, not paid or other accounts", async () => {

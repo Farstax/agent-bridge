@@ -156,8 +156,12 @@ describe("outward ACP commands", () => {
     expect((await run({ sessionId: "s2", command: "effort" })).options?.find(option => option.selected)?.label).toBe("Low");
   });
 
-  it("offers exact OpenRouter models with known free choices and no unapproved default or native account", async () => {
-    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+  it.each(["environment", "credential file"] as const)("offers exact OpenRouter models with known free choices and no unapproved default or native account (%s)", async (source) => {
+    const credentialRoot = mkdtempSync(join(tmpdir(), "agent-bridge-openrouter-credential-"));
+    roots.push(credentialRoot);
+    vi.stubEnv("CREDENTIALS_DIRECTORY", source === "credential file" ? credentialRoot : undefined);
+    vi.stubEnv("OPENROUTER_API_KEY", source === "environment" ? "test-key" : "");
+    if (source === "credential file") writeFileSync(join(credentialRoot, "OPENROUTER_API_KEY"), "test-key");
     clearAcpSessionConfigSnapshot("opencode");
     onTestFinished(() => { clearAcpSessionConfigSnapshot("opencode"); vi.unstubAllEnvs(); });
     const free = "openrouter/example/free-model:free";
