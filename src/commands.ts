@@ -13,10 +13,9 @@ import { join } from "node:path";
 import type { BridgeConfig, BotKind, RouteableBotKind } from "./types.js";
 import type { ChainCliKind } from "./providers/types.js";
 import type { BridgeDb } from "./db.js";
-import { buildModelKeyboard, buildModelsText, modelPreferenceKey } from "./bridge.js";
-import { isAcpProviderDefaultSelected } from "./acp/sessionConfig.js";
+import { buildModelKeyboard, buildModelsText, readModelPreference } from "./bridge.js";
 import { listLocalCatalog } from "./skills.js";
-import { buildEffortKeyboard, buildEffortText, resolveEffort } from "./effort.js";
+import { buildEffortKeyboard, buildEffortText, resolveEffortPreference } from "./effort.js";
 import { buildBusyMessageModeKeyboard, resolveLaneBusyMessageMode, type BusyMessageMode } from "./busyMessageMode.js";
 import { persistProviderSession } from "./providers/sessionRuntime.js";
 import { cancelPendingRunContinuationsForChat } from "./runContinuation.js";
@@ -234,21 +233,23 @@ export function handleCommand(
   if (text === "/models") {
     const bot = (kind in config.bots ? config.bots[kind as BotKind] : undefined) ?? { command: "", modelPreference: [], token: "" };
     const identity = { surfaceIdentity, chatKey: chatId };
-    const providerDefaultSelected = kind === "opencode" ? false : isAcpProviderDefaultSelected(db, kind, "model");
+    const workstream = surfaceIdentity === "acp:outward";
+    const { value, providerDefault } = readModelPreference(db, kind, identity);
+    const current = value ?? (workstream && kind !== "opencode" && !providerDefault ? bot.modelPreference[0] : null);
     return {
       kind: "keyboard_message",
       text: buildModelsText(kind, { db, config, identity }),
-      reply_markup: buildModelKeyboard(kind, bot.modelPreference, db.getSetting(modelPreferenceKey(kind, identity)), providerDefaultSelected),
+      reply_markup: buildModelKeyboard(kind, bot.modelPreference, current, providerDefault, workstream),
     };
   }
 
   if (text === "/effort") {
-    const current = resolveEffort(kind, db);
-    const providerDefaultSelected = isAcpProviderDefaultSelected(db, kind, "thought_level");
+    const workstream = surfaceIdentity === "acp:outward";
+    const { value: current, providerDefault } = resolveEffortPreference(kind, db, process.env, { surfaceIdentity, chatKey: chatId });
     return {
       kind: "keyboard_message",
-      text: buildEffortText(kind, current, providerDefaultSelected),
-      reply_markup: buildEffortKeyboard(kind, current, providerDefaultSelected),
+      text: buildEffortText(kind, current, providerDefault, workstream),
+      reply_markup: buildEffortKeyboard(kind, current, providerDefault, workstream),
     };
   }
 

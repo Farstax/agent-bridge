@@ -8,10 +8,12 @@
 import {
   getAcpSessionConfigOption,
   hasAcpProviderDefaultIntent,
-  isAcpProviderDefaultSelected,
+  readConfigPreference,
+  storeConfigPreference,
 } from "./acp/sessionConfig.js";
 import { buildAcpTelegramConfigCallbackData } from "./acp/telegramConfigCallback.js";
 import type { BridgeDb } from "./db.js";
+import type { ConversationIdentity } from "./conversationIdentity.js";
 import type { BotKind, RouteableBotKind } from "./types.js";
 import { isAcpBackedBot } from "./providers/registry.js";
 
@@ -66,10 +68,11 @@ export function applyEffortSelection(
   db: { setSetting(key: string, value: string | null): void },
   kind: RouteableBotKind,
   value: string,
+  identity?: ConversationIdentity,
 ): EffortLevel | null {
   const next = value === "reset" ? resolveDefaultEffort(kind) : value;
   if (!isEffortLevel(next)) return null;
-  storeEffortPreference(db, kind, value === "reset" ? null : next);
+  storeEffortPreference(db, kind, value === "reset" ? undefined : next, identity);
   return next;
 }
 
@@ -77,13 +80,16 @@ export function applyEffortSelection(
 export function storeEffortPreference(
   db: { setSetting(key: string, value: string | null): void },
   kind: RouteableBotKind,
-  value: string | null,
+  value: string | null | undefined,
+  identity?: ConversationIdentity,
 ): void {
-  db.setSetting(effortSettingKey(kind), value);
+  storeConfigPreference(db, kind, "thought_level", effortSettingKey(kind, identity), value);
 }
 
-export function effortSettingKey(kind: RouteableBotKind): string {
-  return `effort:${kind}`;
+export function effortSettingKey(kind: RouteableBotKind, identity?: ConversationIdentity): string {
+  return identity?.surfaceIdentity === "acp:outward"
+    ? `effort:${kind}:${JSON.stringify([identity.surfaceIdentity, identity.chatKey])}`
+    : `effort:${kind}`;
 }
 
 export function normalizeEffort(value: string | null | undefined): BridgeEffortLevel {
@@ -111,26 +117,35 @@ export function resolveEffort(
   kind: RouteableBotKind,
   db: Pick<BridgeDb, "getSetting">,
   env: NodeJS.ProcessEnv = process.env,
+  identity?: ConversationIdentity,
 ): EffortLevel | null {
-  const saved = db.getSetting(effortSettingKey(kind));
+  return resolveEffortPreference(kind, db, env, identity).value;
+}
+
+export function resolveEffortPreference(
+  kind: RouteableBotKind,
+  db: Pick<BridgeDb, "getSetting">,
+  env: NodeJS.ProcessEnv = process.env,
+  identity?: ConversationIdentity,
+): { value: EffortLevel | null; providerDefault: boolean } {
+  const { value, providerDefault } = readConfigPreference(db, kind, "thought_level", effortSettingKey(kind, identity));
   if (isAcpEffortKind(kind)) {
-    if (isAcpProviderDefaultSelected(db, kind, "thought_level")) return null;
-    // ACP request effort is explicit persisted user state only. Operator env
-    // preference is applied separately during live ACP negotiation.
-    return saved?.trim() || null;
+    // Operator env preference is applied separately during live ACP negotiation.
+    return { value: providerDefault ? null : value?.trim() || null, providerDefault };
   }
-  return normalizeEffort(saved || resolveDefaultEffort(kind, env));
+  return { value: normalizeEffort(value || resolveDefaultEffort(kind, env)), providerDefault: false };
 }
 
 export function buildEffortKeyboard(
   kind: RouteableBotKind,
   currentEffort: EffortLevel | null,
   providerDefaultSelected = isAcpEffortKind(kind) && hasAcpProviderDefaultIntent(kind, "thought_level"),
+  workstream = false,
 ) {
   if (isAcpEffortKind(kind)) {
     const option = getAcpSessionConfigOption(kind, "thought_level");
     const candidates = option?.options ?? [];
-    const providerCurrent = typeof option?.currentValue === "string"
+    const providerCurrent = !workstream && typeof option?.currentValue === "string"
       ? option.currentValue
       : null;
     const selected = providerDefaultSelected ? null : currentEffort ?? providerCurrent;
@@ -166,6 +181,7 @@ export function buildEffortText(
   kind: RouteableBotKind,
   currentEffort: EffortLevel | null,
   providerDefaultSelected = isAcpEffortKind(kind) && hasAcpProviderDefaultIntent(kind, "thought_level"),
+  workstream = false,
 ): string {
   if (isAcpEffortKind(kind)) {
     const option = getAcpSessionConfigOption(kind, "thought_level");
@@ -175,7 +191,7 @@ export function buildEffortText(
         "The live ACP session has not advertised a reasoning selector yet.",
       ].join("\n");
     }
-    const providerCurrent = typeof option.currentValue === "string" ? option.currentValue : "provider default";
+    const providerCurrent = !workstream && typeof option.currentValue === "string" ? option.currentValue : "provider default";
     const available = (option.options ?? [])
       .map((candidate) => {
         const label = candidate.name && candidate.name !== candidate.value
@@ -184,7 +200,7 @@ export function buildEffortText(
         return candidate.description ? `${label}: ${candidate.description}` : label;
       });
     return [
-      `Effort for ${kind}: ${providerDefaultSelected ? `provider default (${providerCurrent})` : currentEffort ?? providerCurrent}`,
+      `Effort for ${kind}: ${providerDefaultSelected ? (workstream ? "provider default" : `provider default (${providerCurrent})`) : currentEffort ?? providerCurrent}`,
       "Default: provider-controlled",
       option.description ?? "Available values come from the active ACP agent.",
       ...(available.length > 0 ? ["Available:", ...available.map((value) => `- ${value}`)] : []),

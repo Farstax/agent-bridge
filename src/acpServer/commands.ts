@@ -1,6 +1,5 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { resolveAcpTelegramConfigCallback } from "../acp/telegramConfigCallback.js";
-import { getAcpSessionConfigOption } from "../acp/sessionConfig.js";
 import { applyEffortSelection, storeEffortPreference } from "../effort.js";
 import { applyModelSelection } from "../bridge.js";
 import { handleCommand, normalizeCommand } from "../commands.js";
@@ -351,12 +350,13 @@ export class AcpCommands {
           return [{ ...option, label: option.label + (value.endsWith(":free") ? " (Free)" : " (Check pricing)") }];
         });
       }
-      const selected = options.find((option) => option.selected && !/^(?:use provider default|reset to default)$/i.test(option.label));
-      const snapshot = getAcpSessionConfigOption(provider, name === "models" ? "model" : "thought_level");
-      const observed = provider !== "opencode" && typeof snapshot?.currentValue === "string" ? snapshot.currentValue.trim() : "";
+      const selected = options.find((option) => option.selected);
+      if (name !== "models" || provider !== "opencode") {
+        options.push({ label: "Use workspace default", selected: false, token: "workspace-default" });
+      }
       return {
         command: name, text: result.text, options,
-        ...(selected?.label || observed ? { effectiveValue: selected?.label || observed } : {}),
+        ...(selected ? { effectiveValue: selected.label } : {}),
       };
     };
     if (select === undefined) return view();
@@ -373,25 +373,31 @@ export class AcpCommands {
 }
 
 function applySettingSelection(db: BridgeDb, provider: RouteableBotKind, name: "models" | "effort", token: string, chatKey: string): void {
+  const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey };
+  if (token === "workspace-default") {
+    if (name === "effort") storeEffortPreference(db, provider, undefined, identity);
+    else applyModelSelection(db, provider, undefined, identity);
+    return;
+  }
   const acpSelection = resolveAcpTelegramConfigCallback(token);
   if (acpSelection) {
     if (acpSelection.providerId !== provider || (!acpSelection.useProviderDefault && acpSelection.value === null)) {
       throw acp.RequestError.invalidParams({ field: "select" }, "option is no longer offered; list the command again");
     }
     const next = acpSelection.useProviderDefault ? null : acpSelection.value!;
-    if (acpSelection.category === "thought_level") storeEffortPreference(db, provider, next);
-    else applyModelSelection(db, provider, next, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey });
+    if (acpSelection.category === "thought_level") storeEffortPreference(db, provider, next, identity);
+    else applyModelSelection(db, provider, next, identity);
     return;
   }
   const [action, kind, ...rest] = token.split(":");
   const value = rest.join(":");
   if (kind !== provider) throw acp.RequestError.invalidParams({ field: "select" }, "option belongs to another provider");
   if (name === "effort" && action === "effort") {
-    if (!applyEffortSelection(db, provider, value)) throw acp.RequestError.invalidParams({ field: "select" }, "unsupported effort");
+    if (!applyEffortSelection(db, provider, value, identity)) throw acp.RequestError.invalidParams({ field: "select" }, "unsupported effort");
     return;
   }
   if (name === "models" && action === "model") {
-    applyModelSelection(db, provider, value, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey });
+    applyModelSelection(db, provider, value, identity);
     return;
   }
   throw acp.RequestError.invalidParams({ field: "select" }, "option does not match the command");

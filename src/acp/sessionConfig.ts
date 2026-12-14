@@ -47,8 +47,8 @@ export interface AcpSessionConfigPlan {
   readonly stale: readonly AcpStaleSessionConfigValue[];
 }
 
-export function acpProviderDefaultSettingKey(providerId: string, category: string): string {
-  return `$acp:provider-default:${providerId}:${category}`;
+export function acpProviderDefaultSettingKey(providerId: string, category: string, scopedKey?: string): string {
+  return `$acp:provider-default:${providerId}:${category}${scopedKey ? `:${scopedKey}` : ""}`;
 }
 
 const providerDefaultIntents = new Set<string>();
@@ -75,6 +75,42 @@ export function isAcpProviderDefaultSelected(
   category: string,
 ): boolean {
   return db.getSetting(acpProviderDefaultSettingKey(providerId, category)) === "1";
+}
+
+/** Resolve a scoped preference, inheriting the existing workspace preference when absent.
+ * OpenCode models are conversation-specific spending authority and never inherit. */
+export function readConfigPreference(
+  db: { getSetting(key: string): string | null },
+  providerId: string,
+  category: "model" | "thought_level",
+  key: string,
+): { value: string | null; providerDefault: boolean } {
+  const workspaceKey = category === "model" ? providerId : `effort:${providerId}`;
+  const value = db.getSetting(key);
+  if (providerId === "opencode" && category === "model") return { value, providerDefault: false };
+  if (key !== workspaceKey) {
+    const providerDefault = db.getSetting(acpProviderDefaultSettingKey(providerId, category, key)) === "1";
+    if (value !== null || providerDefault) return { value, providerDefault };
+  }
+  return {
+    value: key === workspaceKey ? value : db.getSetting(workspaceKey),
+    providerDefault: isAcpProviderDefaultSelected(db, providerId, category),
+  };
+}
+
+/** Null selects native provider default; undefined clears a scoped override. */
+export function storeConfigPreference(
+  db: { setSetting(key: string, value: string | null): void },
+  providerId: string,
+  category: "model" | "thought_level",
+  key: string,
+  value: string | null | undefined,
+): void {
+  const workspaceKey = category === "model" ? providerId : `effort:${providerId}`;
+  db.setSetting(key, value ?? null);
+  if (key !== workspaceKey && !(providerId === "opencode" && category === "model")) {
+    db.setSetting(acpProviderDefaultSettingKey(providerId, category, key), value === null ? "1" : null);
+  }
 }
 
 function advertisedValues(option: AcpSessionConfigOptionSnapshot): readonly string[] {
@@ -143,13 +179,14 @@ export function acpSessionConfigIntents(
     readonly modelRequired?: boolean;
     readonly effort: string | null;
     readonly effortRequired?: boolean;
+    readonly providerDefaults?: { readonly model: boolean; readonly effort: boolean };
   },
   preferences: AcpSessionConfigPreferences = {},
 ): readonly AcpSessionConfigIntent[] {
   const intents: AcpSessionConfigIntent[] = [];
   // Required caller targets (an explicit provider:model) are explicit
   // authority and must not be shadowed by the interactive user's default choice.
-  const forceModelDefault = !request.modelRequired && hasAcpProviderDefaultIntent(providerId, "model");
+  const forceModelDefault = !request.modelRequired && (request.providerDefaults?.model ?? hasAcpProviderDefaultIntent(providerId, "model"));
   const modelPreference = forceModelDefault ? [] : preferences.model ?? [];
   if (forceModelDefault || request.model || modelPreference.length > 0) {
     intents.push({
@@ -161,7 +198,7 @@ export function acpSessionConfigIntents(
     });
   }
 
-  const forceThoughtDefault = !request.effortRequired && hasAcpProviderDefaultIntent(providerId, "thought_level");
+  const forceThoughtDefault = !request.effortRequired && (request.providerDefaults?.effort ?? hasAcpProviderDefaultIntent(providerId, "thought_level"));
   const thoughtPreference = forceThoughtDefault ? [] : preferences.thoughtLevel ?? [];
   if (forceThoughtDefault || request.effort || thoughtPreference.length > 0) {
     intents.push({

@@ -5,6 +5,11 @@ import { join } from "node:path";
 import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
 import { applyModelSelection } from "../src/bridge.js";
+import { storeEffortPreference } from "../src/effort.js";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import { runAcpTurn } from "../src/acp/client.js";
+import { acpTurnResultToCliResult } from "../src/providers/acpRuntime.js";
+import { codexAcpPolicy } from "../src/providers/codexAcpPolicy.js";
 import type { ProviderInvocationRequest } from "../src/providers/types.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import type { BridgeEvent } from "../src/events/types.js";
@@ -156,6 +161,83 @@ describe("same-provider model fallback uses the normal provider-attempt success 
   });
 });
 
+describe("Workstream ACP configuration at the Core boundary", () => {
+  it("negotiates independent model and effort choices, including native default and task overrides", async () => {
+    const db = openDb(":memory:");
+    const surfaceIdentity = "acp:outward";
+    const identity = (chatKey: string) => ({ surfaceIdentity, chatKey });
+    const observations = new Map<string, string[]>();
+    const engine = new BridgeEngine({
+      surfaceIdentity, kind: "codex",
+      botConfig: { command: "codex", modelPreference: [] },
+      allowedUserIds: new Set(["42"]), executionMode: "safe",
+      pollIntervalMs: 1000, workingDir: process.cwd(),
+    }, db, client(), { runProviderInvocation: async (_k, _i, cwd, _o, request, ids) => {
+      const option = (id: string, category: "model" | "thought_level", values: string[]) => ({
+        id, name: id, category, type: "select" as const, currentValue: values[0],
+        options: values.map(value => ({ value, name: value })),
+      });
+      let options = [option("m", "model", ["native", "fast", "deep"]), option("e", "thought_level", ["medium", "low", "high"])];
+      const peer = acp.agent({ name: "workstream-config-fixture" })
+        .onRequest(acp.methods.agent.initialize, async () => ({ protocolVersion: acp.PROTOCOL_VERSION, agentCapabilities: {} }))
+        .onRequest(acp.methods.agent.session.new, async () => ({ sessionId: ids.runId, configOptions: options }))
+        .onRequest(acp.methods.agent.session.setConfigOption, async ({ params }) => {
+          options = options.map(o => o.id === params.configId ? { ...o, currentValue: String(params.value) } : o);
+          return { configOptions: options };
+        })
+        .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+          observations.set(ids.runId, options.map(o => o.currentValue));
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
+          });
+          return { stopReason: "end_turn", usage: { inputTokens: 11, outputTokens: 7 } };
+        });
+      const result = await runAcpTurn({
+        peer, cwd, ...ids, existingAcpSessionId: null, prompt: request.prompt,
+        executionMode: request.executionMode,
+        sessionConfig: codexAcpPolicy.sessionSettings!(request, {}).config,
+      });
+      return acpTurnResultToCliResult("codex", result, codexAcpPolicy);
+    } });
+    const run = async (chatKey: string, runId: string, taskSelection?: { provider: "codex"; model: string; effort: string }) => {
+      const lane = db.acquireLock(surfaceIdentity, chatKey)!;
+      const events: BridgeEvent[] = [];
+      try {
+        await engine.executeSurfaceNeutralTurn({
+          prompt: "task", sessionId: null, chatId: chatKey, chatKey, laneHandle: lane, runId, taskSelection,
+          eventContext: { runId, bot: "codex", chatId: chatKey, chatKey },
+          collect: event => events.push(event),
+        });
+        expect(events.find(event => event.type === "run.completed")).toMatchObject({
+          telemetry: { provider: "codex", inputTokens: 11, outputTokens: 7 },
+        });
+      } finally { db.unlock(lane); }
+    };
+    try {
+      applyModelSelection(db, "codex", null);
+      storeEffortPreference(db, "codex", null);
+      applyModelSelection(db, "codex", "deep", identity("a"));
+      storeEffortPreference(db, "codex", "high", identity("a"));
+      applyModelSelection(db, "codex", "fast", identity("b"));
+      storeEffortPreference(db, "codex", "low", identity("b"));
+      await Promise.all([run("a", "run-a"), run("b", "run-b")]);
+      expect(observations.get("run-a")).toEqual(["deep", "high"]);
+      expect(observations.get("run-b")).toEqual(["fast", "low"]);
+      applyModelSelection(db, "codex", null, identity("a"));
+      await Promise.all([run("a", "native-a"), run("b", "still-b")]);
+      expect(observations.get("native-a")).toEqual(["native", "high"]);
+      expect(observations.get("still-b")).toEqual(["fast", "low"]);
+      await run("a", "task-a", { provider: "codex", model: "fast", effort: "low" });
+      expect(observations.get("task-a")).toEqual(["fast", "low"]);
+      await run("a", "after-task");
+      expect(observations.get("after-task")).toEqual(["native", "high"]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("OpenCode explicit model authority", () => {
   it("uses each conversation's own model at the actual shared engine invocation boundary", async () => {
     const db = openDb(":memory:");
@@ -164,7 +246,7 @@ describe("OpenCode explicit model authority", () => {
     const requests: ProviderInvocationRequest[] = [];
     const engine = new BridgeEngine({
       surfaceIdentity, kind: "opencode",
-      botConfig: { command: "opencode", modelPreference: [] },
+      botConfig: { command: "opencode", modelPreference: ["openrouter/example/paid-model"] },
       allowedUserIds: new Set(["42"]), executionMode: "safe",
       pollIntervalMs: 1000, workingDir: process.cwd(),
     }, db, client(), { runProviderInvocation: vi.fn(async (_k, _i, _cwd, _o, request) => {

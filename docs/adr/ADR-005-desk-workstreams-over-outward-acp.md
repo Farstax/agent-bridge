@@ -43,7 +43,13 @@ forwarded to the provider; Bridge commands require the explicit command extensio
 legacy ACP v1 clients continue to reject concurrent prompts (see Busy messages). `/sensors` and `/autonomy` fail closed because this local ACP
 surface has no authorisation context for those controls. `/stop` uses the
 active outward Run cancellation path; `/reset` requires explicit confirmation
-and runs under the conversation lane fence.
+and runs under the conversation lane fence. Model and effort choices are scoped
+to the Workstream conversation and provider, inheriting workspace settings until
+overridden. "Use workspace default" clears one override; "Use provider default"
+explicitly leaves that field provider-controlled. Task-specific choices take
+precedence without changing persisted preferences. OpenCode model choices remain
+explicit conversation-scoped spending authority and never inherit a workspace
+model.
 
 Embedded ACP `image` and `resource` payloads are staged for one Run in a
 private, randomly named directory under the validated Workstream `cwd`. Supported files
