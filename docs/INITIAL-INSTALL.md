@@ -195,3 +195,109 @@ SLACK_ALLOWED_USER_IDS=U0123ABCD
 Pass the values through your normal privileged installation environment, along with the required `--release`, `--runtime-user`, `--node-bin` arguments. The installer refuses half-configured Slack credentials, rotating token classes, group-readable secret files and pre-existing database targets. It does **not** store raw tokens in environment defaults: it records only their file paths and creates a dedicated role-`slack` DB. Acceptance requires current Slack Socket Mode readiness with a verified team/app identity, not only `systemd active`.
 
 Adding Slack to an **existing** active installation is not a fresh installation: do not rerun `agent-bridge-install.py`. Use the operator-managed Slack unit and guarded deployment inventory/reconciliation procedures rather than introducing another release activation path. See [the standalone Slack guide](slack.md) for app setup, Socket Mode constraints, tokens, commands, and independent first-message verification.
+
+## Optional remote MCP for a standalone installation (#1389)
+
+Remote MCP is off by default. Complete the ordinary installer or guarded upgrade first; no Farstax Platform account, inbound router port, new database or OAuth server is needed. The supported reference is Cloudflare Tunnel plus an Access application with Managed OAuth. The host uses the existing outward ACP connection and Workstream MCP adapter over Streamable HTTP (JSON responses, no persistent MCP session). A client disconnect does not stop an accepted Run.
+
+**Authority:** read-only exposes `list_workstreams` and `get_workstream`; read-write additionally exposes `create_workstream`, `send_message` and `stop_workstream`. Read access discloses private Workstream history. Write access can exercise the configured provider's existing authority, including spending and potentially unrestricted host access. Prefer an isolated machine/VM. Never enable write merely to test connectivity.
+
+### 1. Prepare Cloudflare Access before publishing a route
+
+Use a Cloudflare-managed domain and a dedicated hostname such as `mcp.example.com`. Follow [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) and [self-hosted application setup](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/). In Zero Trust, create a self-hosted Access application for the whole hostname, enable Managed OAuth, and allow only the intended owner's identity via your configured identity provider. Do not add Bypass or broad Service Auth policies. Configure the client's actual registered callback/redirect allowlist, short token duration and least-privilege refresh duration according to the Cloudflare and client documentation. Record the application's AUD tag, team domain and exact owner email. Never copy OAuth tokens or client secrets into Agent Bridge defaults.
+
+Managed OAuth handles public resource/authorization-server discovery, authorization, registration where supported, PKCE and token exchange. Cloudflare sends the signed `Cf-Access-Jwt-Assertion` to the origin. The origin verifies the signature against the configured JWKS, issuer, audience, expiry, and owner email; an unverified forwarded email or opaque bearer token is not authority. See [validate Access JWTs](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/).
+
+### 2. Enrol the local host
+
+For fresh and existing standalone installations, use the shipped optional unit **after** successful installation/upgrade. Verify the active release, runtime account and chosen existing installer-owned interactive service in `/etc/agent-bridge/rollout.conf`. The unit inherits that service's shared, release and private defaults, including its existing DB, provider selection and safety settings. Select Telegram, Discord or Slack with the shared interactive database; legacy dedicated DBs and Platform-managed units are not supported by this enrolment. Do not rerun the installer, edit the inventory, copy credentials, or create a database. Do this in an idle maintenance window without concurrent rollout. For installations with custom provider overrides or credential drop-ins, first verify equivalent provider authority; this reference uses the stock standalone defaults.
+
+Set these variables for the actual installation (workspace must be the existing canonical outward ACP workspace directory, not a newly created directory):
+
+```bash
+OWNER=agentbridge
+PARENT=agent-bridge-interactive.service
+CURRENT=/opt/agent-bridge/releases/current
+WORKSPACE=/absolute/existing/workspace
+sudo systemctl show "$PARENT" -p User -p EnvironmentFiles -p FragmentPath -p DropInPaths
+sudo systemctl is-active "$PARENT"
+```
+
+Verify the actual runtime user, absolute existing project path and existing canonical interactive DB in the selected defaults privately. The runtime must be able to read the workspace, project and DB. No secrets should be printed. Create the root-owned policy:
+
+```bash
+sudoedit /etc/agent-bridge/remote-mcp.json
+```
+
+```json
+{
+  "enabled": true,
+  "issuer": "https://YOUR-TEAM.cloudflareaccess.com",
+  "jwksUrl": "https://YOUR-TEAM.cloudflareaccess.com/cdn-cgi/access/certs",
+  "audience": "YOUR-ACCESS-APPLICATION-AUD",
+  "ownerEmail": "owner@example.com",
+  "hostname": "mcp.example.com",
+  "mode": "read"
+}
+```
+
+Replace all placeholders, including the team domain and actual AUD. This file contains no credentials. Port defaults to 8765; if necessary set the integer `port` to another unused local port. The origin header defaults to Cloudflare's signed assertion; alternatively an operator-managed standard JWT issuer can explicitly set `"jwtHeader": "authorization"`, but must supply equivalent discovery, OAuth and revocation externally. Do not use both. The host always binds only to IPv4 loopback. Policy, parent directory and defaults must not be group/world writable.
+
+```bash
+sudo chown root:"$(id -gn "$OWNER")" /etc/agent-bridge/remote-mcp.json
+sudo chmod 0640 /etc/agent-bridge/remote-mcp.json
+sudoedit /etc/default/agent-bridge-remote-mcp
+```
+
+Put only the following two assignments in that defaults file, replacing the workspace with the actual canonical path (no whitespace or shell quoting):
+
+```ini
+BRIDGE_MCP_HTTP_CONFIG=/etc/agent-bridge/remote-mcp.json
+BRIDGE_ACP_WORKSPACE_ROOT=/absolute/existing/workspace
+```
+
+```bash
+sudo chown root:root /etc/default/agent-bridge-remote-mcp
+sudo chmod 0600 /etc/default/agent-bridge-remote-mcp
+# Render the stock auxiliary unit; do not add local overrides.
+# Use the verified OWNER, PARENT and CURRENT values from above.
+sed -e "s|BRIDGE_MCP_PARENT_UNIT|$PARENT|g" \
+    -e "s|BRIDGE_MCP_PARENT_DEFAULTS|${PARENT%.service}|g" \
+    -e "s|BRIDGE_MCP_CURRENT_POINTER|$CURRENT|g" \
+    -e "s|BRIDGE_USER|$OWNER|g" \
+    "$CURRENT/systemd/agent-bridge-remote-mcp.service" |
+    sudo install -m 0644 -o root -g root /dev/stdin /etc/systemd/system/agent-bridge-remote-mcp.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now agent-bridge-remote-mcp.service
+sudo systemctl is-active agent-bridge-remote-mcp.service
+ss -ltn '( sport = :8765 )'
+curl -i http://127.0.0.1:8765/mcp
+```
+
+Expect exactly a loopback listener and HTTP 401 from the unauthenticated request. A missing/invalid/disabled policy or unknown authority fails closed. No remote endpoint exists without the explicit opt-in. Guarded rollout validates the auxiliary unit, stops and proves its cgroup empty with the existing services, and verifies its restart if enabled; rollback to a release without the HTTP host leaves it inactive. Owner policy persists outside the release. Do not add the auxiliary to the database inventory. Do not upgrade while intentionally leaving a revoked service enabled: disable the unit after accepted Runs settle, as below. If a future release changes the stock unit, reconcile the installed unit with that release under the deployment owner's authority before enabling it.
+
+### 3. Publish the protected outbound tunnel
+
+Install `cloudflared` from Cloudflare's official packages. Follow [create a remotely managed tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/). Create a named tunnel, install its connector using the dashboard's OS-specific service command (handle the tunnel token privately), and confirm it is healthy. Avoid temporary Quick Tunnels. Create a published application route for the Access-protected whole hostname `mcp.example.com` with service `http://127.0.0.1:8765`. Keep the origin local, the public endpoint HTTPS, and the Access policy enabled for every path. Do not forward any router port or expose the listener directly. If a tunnel is already installed, use its existing configuration owner rather than replacing its credentials.
+
+### 4. Connect and verify the personal agent
+
+From outside the home network, verify:
+```bash
+curl -i -H 'Accept: application/json, text/event-stream' https://mcp.example.com/mcp
+```
+
+Require unauthenticated denial and an OAuth discovery challenge usable by the actual client, not an HTML login page or bypass. Follow the advertised protected-resource and authorization-server metadata. Configure Muse (or another compatible cloud-hosted personal agent) with Streamable HTTP URL `https://mcp.example.com/mcp`, OAuth authentication and the actual client redirect/registration details supported by Cloudflare Managed OAuth. Sign in as the approved owner. Do not paste bearer or assertion tokens into prompts. The precise Muse configuration and Cloudflare plan/client interoperability must be established by installed-runtime qualification; do not assume a generic SDK test proves it.
+
+Verify read-only discovery and history and rejection of all three mutation tools even when invoked directly. To authorise write, atomically replace the policy with the same trust fields and `"mode": "read-write"` (root-owned 0640); no restart is required. Confirm all five tools, create a test Workstream, send a safe prompt with a unique request ID, repeat the same request ID to check a single durable admission, disconnect, reconnect and read its result. Verify queue/Stop and provider/safety-mode/spending parity. A GET/DELETE on an authenticated stateless endpoint returns 405; POST uses the MCP SDK and JSON responses. Record any client limitation rather than weakening authentication.
+
+### 5. Revoke or disable
+
+Atomically replace the policy with `"enabled": false` (or remove the policy) to deny subsequent operations immediately at the local operation boundary, including existing clients. Downgrade to `"mode": "read"` to withdraw mutation authority only. Changing issuer, audience, owner, host, port or keys requires restarting with the newly approved trust configuration. Do not use policy restoration to recreate revoked grants. Revoke the client's OAuth grant/session in Access, remove its Allow authorisation and verify new requests and refresh are denied; already issued edge credentials may have a propagation/expiry window, so **local revocation comes first**. Remove the published route if no longer needed. Allow already accepted Runs to settle through existing Workstream mechanisms before stopping/disabling the unit:
+
+```bash
+sudo systemctl disable --now agent-bridge-remote-mcp.service
+ss -ltn '( sport = :8765 )'
+```
+
+Do not shut down a tunnel connector shared by unrelated services. Retain the disabled policy and root-owned enrolment unless deliberately removing them. Verify local and remote denial, no listener after disable, no loss of accepted results and normal native messaging. Existing local stdio MCP remains available according to its existing local process authority.
