@@ -9,9 +9,7 @@ it.each(["enabled", "disabled", "override"])("guarded rollout contains the optio
   const fixture = createFixture();
   const parent = "agent-bridge-interactive.service", remote = "agent-bridge-remote-mcp.service";
   const template = readFileSync(new URL("../systemd/agent-bridge-remote-mcp.service", import.meta.url), "utf8");
-  const source = join(fixture.project, "src/mcp/http.ts");
-  mkdirSync(dirname(source), { recursive: true });
-  writeFileSync(source, "// optional remote MCP host fixture\n");
+  // The shared fixture links src/ to the checkout. Do not write through it.
   writeFileSync(join(fixture.project, "systemd", remote), template);
   const { currentPointer } = prepareImmutableRelease(fixture, fixture.previousCommit);
   rewriteConfig(fixture, lines => [...lines.filter(line => !line.startsWith("unit=") && !line.startsWith("database=")), "unit=" + parent, "database=" + fixture.dbPaths[3]]);
