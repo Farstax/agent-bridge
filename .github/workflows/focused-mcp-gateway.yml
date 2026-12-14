@@ -5,6 +5,9 @@ on:
     branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: focused-mcp-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   gateway:
     if: github.event.pull_request.head.ref == 'feature/1389-remote-mcp'
@@ -19,14 +22,4 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - name: Fetch versioned upstream candidate and verify published digest
-        run: |
-          set -eu
-          asset=agentgateway-linux-amd64
-          release=https://api.github.com/repos/agentgateway/agentgateway/releases/tags/v1.8.1
-          digest=$(curl -fsSL "$release" | jq -er --arg name "$asset" '.assets[] | select(.name == $name) | .digest | select(startswith("sha256:")) | sub("^sha256:"; "")')
-          curl -fsSL -o "$RUNNER_TEMP/agentgateway" "https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/$asset"
-          echo "$digest  $RUNNER_TEMP/agentgateway" | sha256sum -c -
-          chmod 700 "$RUNNER_TEMP/agentgateway"
-          echo "GATEWAY_BIN=$RUNNER_TEMP/agentgateway" >> "$GITHUB_ENV"
-      - run: npx vitest run test/mcpGatewayCandidate.test.ts test/mcpStdioHost.test.ts test/mcpWorkstreamAdapter.test.ts
+      - run: npx vitest run test/mcpHttpHost.test.ts test/mcpStdioHost.test.ts test/mcpWorkstreamAdapter.test.ts
