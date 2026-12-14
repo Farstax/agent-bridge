@@ -1,0 +1,128 @@
+import { once } from "node:events";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { createLocalJWKSet } from "jose";
+import { expect, it } from "vitest";
+import { openDb } from "../src/db.js";
+import { createRemoteMcpHttpServer } from "../src/mcp/http.js";
+import type { AcpPeer } from "../src/mcp/workstreamMcp.js";
+import { StdioRpc, waitFor } from "./support/stdioRpc.js";
+
+const issuer = "https://example.cloudflareaccess.com";
+const audience = "bridge-app";
+const ownerEmail = "owner@example.test";
+const policy = { enabled: true, issuer, jwksUrl: issuer + "/cdn-cgi/access/certs", audience, ownerEmail, hostname: "mcp.example.test" };
+const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+const keys = createLocalJWKSet({ keys: [{ ...publicKey.export({ format: "jwk" }), kid: "test", alg: "RS256", use: "sig" }] });
+function token(claims: Record<string, unknown> = {}) {
+  const head = Buffer.from(JSON.stringify({ alg: "RS256", kid: "test" })).toString("base64url");
+  const now = Math.floor(Date.now()/1000);
+  const body = Buffer.from(JSON.stringify({ iss: issuer, aud: [audience], sub: "owner-id", email: ownerEmail, exp: now+600, iat: now, ...claims })).toString("base64url");
+  const input = head + "." + body;
+  return input + "." + sign("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url");
+}
+
+it("authenticates each HTTP operation, restricts tools and preserves real ACP durable work across reconnects", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mcp-http-")));
+  const dbPath = join(root, "bridge.sqlite"), configPath = join(root, "remote.json");
+  openDb(dbPath, { databaseRole: "interactive" }).close();
+  const setPolicy = (patch: Record<string, unknown> = {}) => writeFileSync(configPath, JSON.stringify({ ...policy, ...patch }), { mode: 0o600 });
+  setPolicy();
+  const rpc = new StdioRpc(dbPath, root, root, { BRIDGE_TEST_FINISH_ACCEPTED: "1" });
+  await rpc.initialize();
+  const peer: AcpPeer = {
+    async request(method, params) {
+      const result = await rpc.request(method, params);
+      if (result.error) throw Object.assign(new Error(result.error.message), { code: result.error.code });
+      return result.result;
+    },
+    onUpdate(listener) { rpc.updateListeners.add(listener); return () => rpc.updateListeners.delete(listener); },
+  };
+  const { server } = createRemoteMcpHttpServer(peer, root, configPath, keys);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("no HTTP address");
+  expect(address.address).toBe("127.0.0.1");
+  const url = new URL("http://127.0.0.1:" + address.port + "/mcp");
+  const clients: Client[] = [];
+  const good = token();
+  const connect = async () => {
+    const client = new Client({ name: "remote-test", version: "1" });
+    clients.push(client);
+    await client.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { "cf-access-jwt-assertion": good } } }));
+    return client;
+  };
+  const raw = (headers: Record<string,string>, body = JSON.stringify({ jsonrpc: "2.0", id: 80, method: "tools/call", params: { name: "list_workstreams", arguments: {} } })) => fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body });
+  try {
+    const read = await connect();
+    expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["get_workstream", "list_workstreams"]);
+    expect((await read.callTool({ name: "list_workstreams", arguments: {} })).structuredContent).toMatchObject({ workstreams: [] });
+    for (const name of ["create_workstream", "send_message", "stop_workstream"]) {
+      const denied = await read.callTool({ name, arguments: {} }).catch(() => ({ isError: true }));
+      expect(denied.isError).toBe(true);
+    }
+    for (const headers of [
+      {}, { "cf-access-authenticated-user-email": ownerEmail }, { authorization: "Bearer " + good },
+      { "cf-access-jwt-assertion": "invalid" }, { "cf-access-jwt-assertion": token({ aud: ["wrong"] }) },
+      { "cf-access-jwt-assertion": token({ iss: "https://wrong.example.test" }) },
+      { "cf-access-jwt-assertion": token({ email: "other@example.test" }) },
+      { "cf-access-jwt-assertion": token({ exp: Math.floor(Date.now()/1000)-1 }) },
+      { "cf-access-jwt-assertion": token({ nbf: Math.floor(Date.now()/1000)+3600 }) },
+      { "cf-access-jwt-assertion": good, origin: "https://untrusted.invalid" },
+      { "cf-access-jwt-assertion": good, host: "untrusted.invalid" },
+    ]) {
+      const response = await raw(headers);
+      expect([401,403]).toContain(response.status);
+      await response.body?.cancel();
+    }
+    const valid = { "cf-access-jwt-assertion": good };
+    expect((await raw(valid, "x".repeat(140_000))).status).toBe(413);
+    setPolicy({ mode: "read-write" });
+    // Same client, freshly authorised operation; there is no cached session grant.
+    expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+    const id = (await read.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId as string;
+    const message = { workstreamId: id, message: "hold:remote", requestId: "remote-1" };
+    expect((await read.callTool({ name: "send_message", arguments: message })).structuredContent).toMatchObject({ outcome: "accepted", state: "running" });
+    await read.close();
+    const again = await connect();
+    expect((await again.callTool({ name: "send_message", arguments: message })).structuredContent).toMatchObject({ outcome: "accepted" });
+    expect((await again.callTool({ name: "get_workstream", arguments: { workstreamId: id } })).structuredContent).toMatchObject({ status: { state: "running" } });
+    expect((await again.callTool({ name: "send_message", arguments: { workstreamId: id, message: "second", requestId: "remote-2" } })).structuredContent).toMatchObject({ outcome: "accepted", state: "queued" });
+    setPolicy();
+    const denied = await again.callTool({ name: "stop_workstream", arguments: { workstreamId: id } }).catch(() => ({ isError: true }));
+    expect(denied.isError).toBe(true);
+    setPolicy({ enabled: false });
+    expect((await raw(valid)).status).toBe(403);
+    setPolicy();
+    chmodSync(configPath, 0o666);
+    expect((await raw(valid)).status).toBe(403);
+    chmodSync(configPath, 0o600);
+    rmSync(configPath);
+    expect((await raw(valid)).status).toBe(403);
+    setPolicy({ mode: "read-write" });
+    writeFileSync(join(root, "release-remote"), "");
+    await waitFor(async () => {
+      const result = await again.callTool({ name: "get_workstream", arguments: { workstreamId: id } });
+      return (result.structuredContent?.status as {state?: string})?.state === "idle";
+    });
+    const result = (await again.callTool({ name: "get_workstream", arguments: { workstreamId: id } })).structuredContent!;
+    expect(result.messages).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("done:hold:remote") })]));
+    expect((await again.callTool({ name: "get_workstream", arguments: { workstreamId: "foreign" } })).isError).toBe(true);
+    const stopId = (await again.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId;
+    await again.callTool({ name: "send_message", arguments: { workstreamId: stopId, message: "hold:stop", requestId: "stop-1" } });
+    expect((await again.callTool({ name: "stop_workstream", arguments: { workstreamId: stopId } })).structuredContent?.stop).toMatch(/^(confirmed|pending)$/);
+    expect(existsSync(join(root, "executions.log"))).toBe(true);
+  } finally {
+    writeFileSync(join(root, "release-remote"), "");
+    writeFileSync(join(root, "release-stop"), "");
+    await Promise.all(clients.map(c => c.close().catch(() => {})));
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    await rpc.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60000);
