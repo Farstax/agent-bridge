@@ -1,0 +1,22 @@
+name: Queued ACP operation identity focused RED (temporary)
+on:
+  push:
+    branches: [test/1401-focused-red]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c47af89470255a83b61efb6d3c4f1b188f29e2ed
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "c47af89470255a83b61efb6d3c4f1b188f29e2ed"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npm test -- test/acpOutwardBusyMessages.test.ts -t 'idempotent for a repeated request id|interrupt mode stops|does not replay a prompt whose execution may have started'
