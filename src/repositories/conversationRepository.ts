@@ -1,6 +1,23 @@
 import type Database from "better-sqlite3";
 
 export const OUTWARD_USER_TURN_OPERATION_PREFIX = "outward-user-turn-operation:v1:";
+export const OUTWARD_USER_TURN_COLLABORATION_PREFIX = "outward-user-turn-collaboration:v1:";
+
+/** Presentation-only provenance of an independently accepted collaboration prompt. */
+export interface CollaborationPromptOrigin {
+  kind: "delegated" | "resumption";
+  sessionId?: string;
+  title: string | null;
+}
+
+export interface AcceptedCollaborationTurn {
+  receiptId: number;
+  kind: CollaborationPromptOrigin["kind"];
+  sourceSessionId: string;
+  sourceChatKey: string;
+  destinationSessionId: string;
+  workspace: string;
+}
 
 export const DEFAULT_CONTEXT_MAX_CHARS = 50_000;
 export const DEFAULT_CONTEXT_RECENT_TURN_LIMIT = 200;
@@ -239,7 +256,7 @@ export class ConversationRepository {
 
   /** Read-only keyset pages of complete outward Workstream exchanges. Cursor is an exclusive durable row ID. */
   getConvHistoryPage(chatKey: string, limit: number, beforeId?: number, surfaceIdentity?: string): {
-    turns: Array<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string }>;
+    turns: Array<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin }>;
     nextCursor: number | null;
     turnCount: number;
   } {
@@ -260,9 +277,9 @@ export class ConversationRepository {
     const firstId = roots[Math.min(limit, roots.length) - 1]!.id;
     const previous = this.db.prepare(`SELECT COUNT(*) AS n FROM conversation_turns
       WHERE ${scope} AND role = 'user' AND id < ?`).get(...args, firstId) as { n: number };
-    const rows = this.db.prepare(`SELECT id, role, text, created_at FROM conversation_turns
+    const rows = this.db.prepare(`SELECT id, role, text, created_at, surface_identity FROM conversation_turns
       WHERE ${scope} AND id >= ? AND id < ?
-      ORDER BY id ASC`).all(...args, firstId, ceiling) as Array<{ id: number; role: string; text: string; created_at: string }>;
+      ORDER BY id ASC`).all(...args, firstId, ceiling) as Array<{ id: number; role: string; text: string; created_at: string; surface_identity: string | null }>;
     let ordinal = previous.n - 1;
     const readOperation = this.db.prepare("SELECT value FROM settings WHERE key = ?");
     const turns = rows.map((row) => {
@@ -272,10 +289,34 @@ export class ConversationRepository {
       const operationId = row.role === "user"
         ? (readOperation.get(OUTWARD_USER_TURN_OPERATION_PREFIX + row.id) as { value: string } | undefined)?.value
         : undefined;
+      const collaboration = row.role === "user" && surface === "acp:outward" && row.surface_identity === surface
+        ? (readOperation.get(OUTWARD_USER_TURN_COLLABORATION_PREFIX + row.id) as { value: string } | undefined)?.value
+        : undefined;
+      const collaborationOrigin = collaboration ? this.projectCollaborationOrigin(chatKey, collaboration) : undefined;
       return { id: row.id, role: row.role as "user" | "assistant", text: row.text,
-        createdAt: row.created_at, ordinal, ...(operationId ? { operationId } : {}) };
+        createdAt: row.created_at, ordinal, ...(operationId ? { operationId } : {}),
+        ...(collaborationOrigin ? { collaborationOrigin } : {}) };
     });
     return { turns, nextCursor: roots.length > limit ? firstId : null, turnCount: total.n };
+  }
+
+  private projectCollaborationOrigin(chatKey: string, saved: string): CollaborationPromptOrigin | undefined {
+    let evidence: AcceptedCollaborationTurn;
+    try { evidence = JSON.parse(saved) as AcceptedCollaborationTurn; } catch { return undefined; }
+    if (!evidence || !["delegated", "resumption"].includes(evidence.kind) ||
+        !Number.isSafeInteger(evidence.receiptId) || evidence.receiptId < 1 ||
+        ![evidence.sourceSessionId, evidence.sourceChatKey, evidence.destinationSessionId, evidence.workspace].every(v => typeof v === "string" && v.length > 0)) return undefined;
+    // Resolve only within the accepted destination workspace, including archived
+    // sources. An absent source name must not expose a foreign session identity.
+    const source = this.db.prepare(`SELECT source.session_id AS sessionId, source.title
+      FROM outward_acp_sessions destination
+      LEFT JOIN outward_acp_sessions source ON source.session_id = ? AND source.conversation_id = ?
+        AND source.cwd = destination.cwd
+      WHERE destination.session_id = ? AND destination.conversation_id = ? AND destination.cwd = ?`)
+      .get(evidence.sourceSessionId, evidence.sourceChatKey, evidence.destinationSessionId, chatKey, evidence.workspace)
+      as { sessionId: string | null; title: string | null } | undefined;
+    return source ? { kind: evidence.kind, title: source.title,
+      ...(source.sessionId ? { sessionId: source.sessionId } : {}) } : undefined;
   }
 
   buildConvContext(
