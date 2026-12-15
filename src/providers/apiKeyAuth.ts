@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readProviderCredential } from "./runtimeEnvironment.js";
+import { hasSystemdProviderCredential, readProviderCredential } from "./runtimeEnvironment.js";
 import type { BotKind } from "../types.js";
 import { resolveProviderRuntime } from "./acpRuntime.js";
 import { applyProviderChildEnvPolicy, getAcpProviderPolicy } from "./registry.js";
@@ -60,6 +60,7 @@ const PROVIDER_SECRET_ENV_KEY_SET = new Set<string>(PROVIDER_SECRET_ENV_KEYS);
 export const PROVIDER_API_KEY_NEGATIVE_CACHE_TTL_MS = 30_000;
 const verificationCache = new Map<string, boolean>();
 const verificationFailures = new Map<string, number>();
+const verificationInvalidated = new Set<string>();
 const verificationInFlight = new Map<string, Promise<boolean>>();
 
 export type AcpApiKeyProbeExecutor = (
@@ -103,7 +104,14 @@ export function isProviderApiKeyVerified(provider: ProviderId, env: Env = proces
   if (!isManagedProviderId(provider)) return false;
   const apiKey = getConfiguredProviderApiKey(provider, env);
   if (!apiKey) return false;
-  return verificationCache.get(cacheKey(provider, apiKey, env)) === true;
+  const key = cacheKey(provider, apiKey, env);
+  if (verificationCache.get(key) === true) return true;
+  if (verificationInvalidated.has(key)) return false;
+  // Platform verifies candidate keys via agent-bridge-verify-provider-api-key
+  // before installing root-owned LoadCredentialEncrypted files; treat mounted
+  // systemd credentials as pre-verified across cold outward ACP spawns unless
+  // an in-process verification explicitly failed for this exact key fingerprint.
+  return hasSystemdProviderCredential(PROVIDER_API_KEY_AUTH[provider].envVar, env);
 }
 
 /**
@@ -144,6 +152,7 @@ export function redactProviderApiKeySecrets(text: string, env: Env = process.env
 export function clearProviderApiKeyVerificationCache(): void {
   verificationCache.clear();
   verificationFailures.clear();
+  verificationInvalidated.clear();
   verificationInFlight.clear();
 }
 
@@ -207,8 +216,10 @@ export async function verifyProviderApiKey(
       if (verified) {
         verificationCache.set(key, true);
         verificationFailures.delete(key);
+        verificationInvalidated.delete(key);
       } else {
         verificationFailures.set(key, Date.now());
+        verificationInvalidated.add(key);
       }
     }
     return verified;
@@ -228,6 +239,7 @@ export async function verifyConfiguredProviderApiKeys(
 ): Promise<void> {
   const env = options.env ?? process.env;
   const providers = (Object.keys(PROVIDER_API_KEY_AUTH) as ManagedProviderId[])
-    .filter((provider) => isProviderApiKeyConfigured(provider, env));
+    .filter((provider) => isProviderApiKeyConfigured(provider, env)
+      && (options.useCache === false || !isProviderApiKeyVerified(provider, env)));
   await Promise.all(providers.map((provider) => verifyProviderApiKey(provider, { ...options, env })));
 }

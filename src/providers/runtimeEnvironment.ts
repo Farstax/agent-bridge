@@ -5,6 +5,17 @@ import type { ProviderId } from "./types.js";
 
 export type ProviderRuntimeEnv = Record<string, string | undefined>;
 
+/** True when a non-empty systemd-projected credential file exists for this provider key. */
+export function hasSystemdProviderCredential(name: string, env: ProviderRuntimeEnv): boolean {
+  const directory = env.CREDENTIALS_DIRECTORY?.trim();
+  if (!directory) return false;
+  try {
+    return Boolean(readFileSync(join(directory, name), "utf8").trim());
+  } catch {
+    return false;
+  }
+}
+
 /** Resolve a canonical systemd credential before its legacy environment value. */
 export function readProviderCredential(name: string, env: ProviderRuntimeEnv): string | null {
   const directory = env.CREDENTIALS_DIRECTORY?.trim();
