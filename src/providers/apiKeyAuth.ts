@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readProviderCredential } from "./runtimeEnvironment.js";
+import { hasSystemdProviderCredential, readProviderCredential } from "./runtimeEnvironment.js";
 import type { BotKind } from "../types.js";
 import { resolveProviderRuntime } from "./acpRuntime.js";
 import { applyProviderChildEnvPolicy, getAcpProviderPolicy } from "./registry.js";
@@ -103,7 +103,14 @@ export function isProviderApiKeyVerified(provider: ProviderId, env: Env = proces
   if (!isManagedProviderId(provider)) return false;
   const apiKey = getConfiguredProviderApiKey(provider, env);
   if (!apiKey) return false;
-  return verificationCache.get(cacheKey(provider, apiKey, env)) === true;
+  const key = cacheKey(provider, apiKey, env);
+  if (verificationCache.get(key) === true) return true;
+  const failedAt = verificationFailures.get(key);
+  if (failedAt !== undefined && Date.now() - failedAt < PROVIDER_API_KEY_NEGATIVE_CACHE_TTL_MS) return false;
+  // Systemd-mounted LoadCredentialEncrypted files are root-managed and verified
+  // via agent-bridge-verify-provider-api-key before installation; avoid running
+  // a live 20s+ provider probe on every cold outward ACP process startup.
+  return hasSystemdProviderCredential(PROVIDER_API_KEY_AUTH[provider].envVar, env);
 }
 
 /**
@@ -228,6 +235,7 @@ export async function verifyConfiguredProviderApiKeys(
 ): Promise<void> {
   const env = options.env ?? process.env;
   const providers = (Object.keys(PROVIDER_API_KEY_AUTH) as ManagedProviderId[])
-    .filter((provider) => isProviderApiKeyConfigured(provider, env));
+    .filter((provider) => isProviderApiKeyConfigured(provider, env)
+      && (options.useCache === false || !isProviderApiKeyVerified(provider, env)));
   await Promise.all(providers.map((provider) => verifyProviderApiKey(provider, { ...options, env })));
 }
