@@ -313,8 +313,7 @@ export class ConversationRepository {
       LEFT JOIN outward_acp_sessions source ON source.session_id = ? AND source.conversation_id = ?
         AND source.cwd = destination.cwd
       WHERE destination.session_id = ? AND destination.conversation_id = ? AND destination.cwd = ?`)
-      .get(evidence.sourceSessionId, evidence.sourceChatKey, evidence.destinationSessionId, chatKey, evidence.workspace)
-      as { sessionId: string | null; title: string | null } | undefined;
+      .get(evidence.sourceSessionId, evidence.sourceChatKey, evidence.destinationSessionId, chatKey, evidence.workspace) as { sessionId: string | null; title: string | null } | undefined;
     return source ? { kind: evidence.kind, title: source.title,
       ...(source.sessionId ? { sessionId: source.sessionId } : {}) } : undefined;
   }

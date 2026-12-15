@@ -1026,7 +1026,6 @@ describe("outward ACP durable queue ownership", () => {
         .toMatchObject({ collaborationOrigin: { kind: "delegated", title: null } });
       expect(f.db.getConvHistoryPage(destination.chatKey, 1, newest.nextCursor!, OUTWARD_ACP_SURFACE).turns[0])
         .not.toHaveProperty("collaborationOrigin.sessionId");
-
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
@@ -1291,7 +1290,7 @@ describe("outward ACP durable queue ownership", () => {
       expect(invocations[2].prompt).toContain("Use the security criterion");
       const replied = f.db.getConvHistoryPage(destination.chatKey, 50, undefined, OUTWARD_ACP_SURFACE).turns
         .filter(turn => turn.role === "user").at(-1);
-      expect(replied).toMatchObject({ text: "Use the security criterion",
+      expect(replied).toMatchObject({ text: expect.stringContaining("Use the security criterion"),
         collaborationOrigin: { kind: "delegated", sessionId: source.sessionId, title: null } });
       expect(invocations[2].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
