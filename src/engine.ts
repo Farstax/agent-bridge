@@ -2481,7 +2481,7 @@ export class BridgeEngine {
     const executionLane = this._executionLane(chatKey);
     // An outcome is a durable provider claim, not a reason to execute the
     // original task again because its final presentation was omitted.
-    const recordedOutcomeWithoutAnswer = (error: unknown): CliResult | null => {
+    const recordedOutcomeWithoutAnswer = (error: unknown, previousAnswer = ""): CliResult | null => {
       if (!runId || this._isCancelling(executionLane) || !this.db.ownsLock(laneHandle)) return null;
       if (error instanceof MissingAcpAnswerError && (error.stopReason === "refusal" || error.stopReason === "cancelled")) return null;
       const evidence = readProviderFailureEvidence(error);
@@ -2490,8 +2490,15 @@ export class BridgeEngine {
       // failed fresh-session attempt. The submitted ACP session is authoritative.
       if (!nativeSession || !hasAuthoritativeRunOutcome(this.db, runId, ordinaryWorkstreamId)) return null;
       const disposition = readRunOutcome(this.db, runId)!;
+      // Only an admitted ordinary outward wake may finish quietly: its
+      // successor link was committed under the Workstream lane before execution.
+      const quietContinuation = !previousAnswer.trim() && error instanceof MissingAcpAnswerError
+        && error.stopReason === "end_turn" && disposition.status === "continue" && ordinaryWorkstreamId
+        && listRunContinuations(this.db, this.surfaceIdentity).some(wake =>
+          !wake.capacityWait && wake.state === "claimed" && wake.successorRunId === runId
+          && wake.chatKey === chatKey && wake.outwardSessionId === ordinaryWorkstreamId);
       return {
-        text: "The agent recorded " + disposition.status
+        text: quietContinuation ? "" : "The agent recorded " + disposition.status
           + " but did not provide a final answer. Recorded details: " + disposition.detail,
         sessionId: nativeSession,
         ...(error instanceof MissingAcpAnswerError ? { stopReason: error.stopReason } : {}),
@@ -2699,7 +2706,7 @@ export class BridgeEngine {
         } catch (error) {
           if (error instanceof LostExecutionLeaseError) throw error;
           if (this._isCancelling(executionLane)) throw error;
-          const recovered = recordedOutcomeWithoutAnswer(error);
+          const recovered = recordedOutcomeWithoutAnswer(error, stagedResult.text);
           if (recovered) reconciled = { stdout: "", parsed: recovered };
           else outcomeUnconfirmed();
         }
