@@ -97,8 +97,11 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
     assertOpenCodeAcpVersion(command);
     await runAcpApiKeyProbe({
       label: "OpenRouter",
-    credentialEnvVar: "OPENROUTER_API_KEY",
+      credentialEnvVar: "OPENROUTER_API_KEY",
       command,
+      // Cold opencode ACP startup alone takes ~12s on small hosts; allow free-tier fallbacks.
+      timeoutMs: 45_000,
+      maxModelAttempts: 3,
       args: ["acp"],
       env,
       selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
