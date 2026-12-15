@@ -1,0 +1,23 @@
+name: Focused continuation regression (temporary)
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  focused:
+    if: github.event.pull_request.draft == true && github.head_ref == 'fix/1393-continuation-history'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run test/acpOutwardWorkstreams.test.ts test/acpOutwardQueueDrain.test.ts test/runOutcomeEngine.test.ts
