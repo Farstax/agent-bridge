@@ -8,6 +8,8 @@ import { resolveProviderRuntime } from "./acpRuntime.js";
 import type { ProviderInvocationRequest } from "./types.js";
 
 const CONFIG_DISCOVERY_TIMEOUT_MS = 15_000;
+// Cold opencode ACP startup + 300+ OpenRouter model catalogue load takes ~12–17s on small hosts.
+const OPENCODE_CONFIG_DISCOVERY_TIMEOUT_MS = 25_000;
 
 export interface AcpProviderConfigDiscoveryInput {
   readonly bot: RouteableBotKind;
@@ -43,8 +45,9 @@ export async function discoverAcpProviderConfig(input: AcpProviderConfigDiscover
     Object.entries(input.env ?? {}).filter((entry): entry is [string, string] => entry[1] !== undefined),
   );
   Object.assign(contextEnv, providerEnv);
+  const discoveryTimeoutMs = input.bot === "opencode" ? OPENCODE_CONFIG_DISCOVERY_TIMEOUT_MS : CONFIG_DISCOVERY_TIMEOUT_MS;
   const runId = `config-discovery:${randomUUID()}`;
-  const options: CliOptions = { bot: input.bot, timeoutMs: CONFIG_DISCOVERY_TIMEOUT_MS, idleTimeoutMs: CONFIG_DISCOVERY_TIMEOUT_MS, contextEnv, chatId: runId };
+  const options: CliOptions = { bot: input.bot, timeoutMs: discoveryTimeoutMs, idleTimeoutMs: discoveryTimeoutMs, contextEnv, chatId: runId };
   const result = await runSupervisedStdioSession(
     runtime.executable, [...runtime.args], input.cwd, options,
     async (io) => runAcpSessionSetup({
