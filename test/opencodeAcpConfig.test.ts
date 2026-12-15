@@ -3,6 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertOpenCodeAcpVersion, OPENCODE_ACP_VERSION, resolveOpenCodeAcpCommand } from "../src/providers/opencodeAcpConfig.js";
+import { normalizeProviderVersion } from "../src/providers/qualification.js";
+import { inspectResolvedProviderRuntime } from "../src/providers/doctor.js";
+import { resolveProviderRuntime } from "../src/providers/acpRuntime.js";
 
 const tempDirs: string[] = [];
 
@@ -46,7 +49,12 @@ describe("opencodeAcpConfig", () => {
     `opencode v${OPENCODE_ACP_VERSION}-rc.1`,
     `opencode v${OPENCODE_ACP_VERSION}+dirty`,
     `opencode v${OPENCODE_ACP_VERSION}.1`,
+    `${OPENCODE_ACP_VERSION}.1`,
     `opencode 0.${OPENCODE_ACP_VERSION}`,
+    `0.${OPENCODE_ACP_VERSION}`,
+    `${OPENCODE_ACP_VERSION}-rc.1`,
+    `1.0.0 v${OPENCODE_ACP_VERSION}`,
+    `x 1.0.0\nopencode v${OPENCODE_ACP_VERSION}`,
     `foov${OPENCODE_ACP_VERSION}`,
     "opencode unknown",
   ])("rejects mismatched or malformed version output %j", (output) => {
@@ -54,5 +62,25 @@ describe("opencodeAcpConfig", () => {
     expect(() => assertOpenCodeAcpVersion(bin)).toThrow(
       `OpenCode ACP executable version mismatch: expected ${OPENCODE_ACP_VERSION}`,
     );
+  });
+
+  it("normalizes leading v prefix in qualification and doctor version checks", () => {
+    expect(normalizeProviderVersion(`opencode v${OPENCODE_ACP_VERSION}`)).toBe(OPENCODE_ACP_VERSION);
+    expect(normalizeProviderVersion(`v${OPENCODE_ACP_VERSION}`)).toBe(OPENCODE_ACP_VERSION);
+    const runtime = resolveProviderRuntime("opencode", {});
+    const okCheck = inspectResolvedProviderRuntime(
+      runtime,
+      () => true,
+      () => `opencode v${OPENCODE_ACP_VERSION}`,
+    );
+    expect(okCheck.status).toBe("available");
+    expect(okCheck.reason).toBeUndefined();
+    const mismatchCheck = inspectResolvedProviderRuntime(
+      runtime,
+      () => true,
+      () => "opencode v2.3.1",
+    );
+    expect(mismatchCheck.status).toBe("invalid");
+    expect(mismatchCheck.reason).toContain("observed 2.3.1");
   });
 });

@@ -232,8 +232,8 @@ export function buildQualificationSupervisorOptions(
 
 export function normalizeProviderVersion(raw: string): string {
   const trimmed = raw.trim();
-  const match = trimmed.match(/\b\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b/);
-  return match?.[0] ?? trimmed;
+  const match = trimmed.match(/(?<![0-9.])\bv?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?![0-9A-Za-z.+-])/);
+  return match?.[1] ?? trimmed;
 }
 
 function assertReleaseLockedVersion(
