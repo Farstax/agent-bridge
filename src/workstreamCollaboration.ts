@@ -4,6 +4,7 @@ import type { InteractiveTurnInput } from "./interactiveIngress.js";
 import { currentNativeActorAllowed } from "./interactiveEnv.js";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./repositories/outwardAcpSessionRepository.js";
+import { OUTWARD_USER_TURN_COLLABORATION_PREFIX, type AcceptedCollaborationTurn } from "./repositories/conversationRepository.js";
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
 import { EventReceiptRepository, type CollaborationMessageFilter } from "./repositories/eventReceiptRepository.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
@@ -452,6 +453,24 @@ function authorisedCollaboration(
 
 export function authorisedOutwardCollaboration(db: BridgeDb, key: string, session: OutwardAcpSessionRecord, prompt?: string, completedRunId?: string): boolean {
   return authorisedCollaboration(db, key, session, prompt, completedRunId);
+}
+
+/** Capture presentation evidence while the exact authorised receipt and new
+ * accepted user turn are owned by the same outward admission transaction.
+ * The receipt's mutable Run link and eventual payload compaction do not own
+ * historical attribution. This snapshot never enters execution authority. */
+export function recordOutwardCollaborationTurn(db: BridgeDb, key: string, turnId: number): void {
+  const receipt = db.getWorkstreamCollaborationReceipt(key);
+  if (!receipt || !["task", "reply", "resume"].includes(receipt.event_kind)) return;
+  const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+  db.setSetting(OUTWARD_USER_TURN_COLLABORATION_PREFIX + turnId, JSON.stringify({
+    receiptId: receipt.id,
+    kind: receipt.event_kind === "resume" ? "resumption" : "delegated",
+    sourceSessionId: payload.source.sessionId,
+    sourceChatKey: payload.source.chatKey,
+    destinationSessionId: payload.destination.sessionId,
+    workspace: receipt.authority_scope,
+  } satisfies AcceptedCollaborationTurn));
 }
 
 export function authorisedNativeCollaboration(db: BridgeDb, key: string, surface: string, row: NativeDeliveryRow, allowed: ReadonlySet<string>): boolean {

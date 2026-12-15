@@ -16,6 +16,7 @@ import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import { listDeskArtifacts, readDeskArtifact } from "./artifacts.js";
 import { ACP_MESSAGE_SEPARATOR } from "../acp/logicalMessages.js";
+import type { CollaborationPromptOrigin } from "../repositories/conversationRepository.js";
 import {
   bridgeAgentCapabilities,
   BRIDGE_ACP_AGENT_INFO,
@@ -37,7 +38,7 @@ export interface OutwardAcpSessionStore {
   /** Durable Run authority for generated files. */
   isCompletedRun?(conversationId: string, runId: string): boolean;
   historyPage?(conversationId: string, beforeId?: number): {
-    turns: ReadonlyArray<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string }>;
+    turns: ReadonlyArray<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin }>;
     nextCursor: number | null;
     turnCount: number;
   };
@@ -234,14 +235,14 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           throw acp.RequestError.invalidParams({ field: "beforeId" }, "invalid history cursor");
         }
         const page = sessions.historyPage(session.conversationId, beforeId as number | undefined);
-        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true }> = [];
+        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true; collaborationOrigin?: CollaborationPromptOrigin }> = [];
         for (const turn of page.turns) {
           const id = `${session.sessionId}:${turn.role}:${turn.ordinal}`;
           const last = messages.at(-1);
           if (turn.role === "assistant" && last?.id === id) {
             last.text += (last.text && turn.text ? ACP_MESSAGE_SEPARATOR : "") + turn.text;
             last.createdAt = turn.createdAt;
-          } else messages.push({ id, role: turn.role, text: turn.text, createdAt: turn.createdAt, state: "complete", ...(turn.role === "user" && turn.operationId ? { operationId: turn.operationId } : {}) });
+          } else messages.push({ id, role: turn.role, text: turn.text, createdAt: turn.createdAt, state: "complete", ...(turn.role === "user" && turn.operationId ? { operationId: turn.operationId } : {}), ...(turn.role === "user" && turn.collaborationOrigin ? { collaborationOrigin: turn.collaborationOrigin } : {}) });
         }
         // Display-only messages are separate from provider-facing conversation_turns.
         // Present it on the newest page; transcript cursors/ordinals remain unchanged.

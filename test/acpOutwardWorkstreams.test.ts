@@ -428,6 +428,12 @@ describe("outward ACP Workstreams (#1101)", () => {
     }
     const notice = { id: "display:notice", role: "assistant" as const, text: "Retained notice", createdAt: new Date().toISOString(), state: "complete" as const };
     f.sessions.queuedDisplay = () => [notice];
+    const originalHistoryPage = f.sessions.historyPage!;
+    f.sessions.historyPage = (conversationId, beforeId) => {
+      const page = originalHistoryPage(conversationId, beforeId);
+      return { ...page, turns: page.turns.map(turn => turn.ordinal === 55 && turn.role === "user"
+        ? { ...turn, collaborationOrigin: { kind: "delegated" as const, sessionId: "source", title: "Chief Agent" } } : turn) };
+    };
     const app = agent(f, { workstreams: executor(f.db, []) });
     const init = await connectWithAcpInitialization(acp.client({ name: "desk" }), app, (peer) =>
       peer.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
@@ -437,7 +443,7 @@ describe("outward ACP Workstreams (#1101)", () => {
     );
     expect(first.messages).toHaveLength(101);
     expect(first.messages.at(-1)).toEqual({ ...notice, displayOnly: true });
-    expect(first.messages[0]).toMatchObject({ id: "history-1:user:55", text: "question 55", operationId: "op-known-55" });
+    expect(first.messages[0]).toMatchObject({ id: "history-1:user:55", text: "question 55", operationId: "op-known-55", collaborationOrigin: { kind: "delegated", sessionId: "source", title: "Chief Agent" } });
     expect(first.messages[1]).not.toHaveProperty("operationId");
     expect(first.messages.at(-2)).toMatchObject({ id: "history-1:assistant:104", text: "answer 104" });
     expect(first.turnCount).toBe(105);

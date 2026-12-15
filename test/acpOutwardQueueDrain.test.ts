@@ -630,6 +630,10 @@ describe("outward ACP durable queue ownership", () => {
       expect(listCollaborationMessages(f.db, source)).toHaveLength(3);
       const resumed = f.db.raw.prepare("SELECT status FROM event_receipts WHERE source = 'workstream-collaboration' AND event_kind = 'resume'").all();
       expect(resumed).toEqual(expectedEvents.map(() => ({ status: "completed" })));
+      const userHistory = f.db.getConvHistoryPage(origin.chatKey, 50, undefined, OUTWARD_ACP_SURFACE).turns
+        .filter(turn => turn.role === "user");
+      expect(userHistory.filter(turn => turn.collaborationOrigin?.kind === "resumption")).toHaveLength(expectedEvents.length);
+      expect(userHistory.filter(turn => turn.collaborationOrigin?.kind === "delegated")).toHaveLength(0);
       const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
       expect(lookupProviderSession(f.db, origin, "claude")).toBe("orchestrator-ordinary-next");
       expect(f.db.executionCapacityCount()).toBe(0);
@@ -1000,6 +1004,28 @@ describe("outward ACP durable queue ownership", () => {
       expect(attempted).toEqual(["claude"]);
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
       expect(getStoredCliPreference(f.db, destination)).toBeFalsy();
+      sessions.update(source.sessionId, { title: "Agent Chief", archived: true });
+      // A later human prompt with identical text must never inherit the receipt.
+      f.db.addConvTurn(destination.chatKey, "user", "delegated review", "claude", { surfaceIdentity: OUTWARD_ACP_SURFACE });
+      const newest = f.db.getConvHistoryPage(destination.chatKey, 1, undefined, OUTWARD_ACP_SURFACE);
+      expect(newest.turns[0]).not.toHaveProperty("collaborationOrigin");
+      const older = f.db.getConvHistoryPage(destination.chatKey, 1, newest.nextCursor!, OUTWARD_ACP_SURFACE);
+      expect(older.turns[0]).toMatchObject({
+        text: "delegated review",
+        collaborationOrigin: { kind: "delegated", title: "Agent Chief" },
+      });
+      expect(older.turns.find(turn => turn.role === "assistant")).not.toHaveProperty("collaborationOrigin");
+      expect(f.db.getConvHistoryPage(origin.chatKey, 50, undefined, OUTWARD_ACP_SURFACE).turns).toEqual([]);
+      const { admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
+      admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE, Date.now() + 40 * 24 * 60 * 60 * 1000);
+      expect(f.db.getEventReceipt(receipt.id)?.payload_json).toBe("{}");
+      expect(f.db.getConvHistoryPage(destination.chatKey, 1, newest.nextCursor!, OUTWARD_ACP_SURFACE)).toEqual(older);
+      // A source outside the accepted workspace must not leak its name or ID.
+      f.db.raw.prepare("UPDATE outward_acp_sessions SET cwd = ? WHERE session_id = ?").run(join(f.root, "other"), source.sessionId);
+      expect(f.db.getConvHistoryPage(destination.chatKey, 1, newest.nextCursor!, OUTWARD_ACP_SURFACE).turns[0])
+        .toMatchObject({ collaborationOrigin: { kind: "delegated", title: null } });
+      expect(f.db.getConvHistoryPage(destination.chatKey, 1, newest.nextCursor!, OUTWARD_ACP_SURFACE).turns[0])
+        .not.toHaveProperty("collaborationOrigin.sessionId");
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
@@ -1262,6 +1288,10 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.getEventReceipt(reply.id)?.status).toBe("completed");
       expect(invocations[2]).toMatchObject({ provider: "claude", model: fresh ? "opus" : "sonnet", effort: invocations[0].effort, sessionId: "task-session" });
       expect(invocations[2].prompt).toContain("Use the security criterion");
+      const replied = f.db.getConvHistoryPage(destination.chatKey, 50, undefined, OUTWARD_ACP_SURFACE).turns
+        .filter(turn => turn.role === "user").at(-1);
+      expect(replied).toMatchObject({ text: expect.stringContaining("Use the security criterion"),
+        collaborationOrigin: { kind: "delegated", sessionId: source.sessionId, title: null } });
       expect(invocations[2].prompt).not.toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
       const { collaborationTaskExecution } = await import("../src/workstreamCollaboration.js");
