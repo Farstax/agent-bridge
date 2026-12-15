@@ -1,5 +1,5 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -32,12 +32,22 @@ if (process.argv.includes("--version")) {
 
 const mode = process.env.FAKE_ACP_MODE ?? "pass";
 const requiredModel = process.env.FAKE_ACP_REQUIRED_MODEL;
+// Multi-model catalogue: FAKE_ACP_MODEL_RESULTS maps model -> "error:<message>" or answer text.
+const modelResults: Record<string, string> = process.env.FAKE_ACP_MODEL_RESULTS
+  ? JSON.parse(process.env.FAKE_ACP_MODEL_RESULTS) : {};
+const catalogue = Object.keys(modelResults);
 let selectedModel = "unrequested-default";
-const modelOptions = () => requiredModel ? [{
+const isSelectable = (value: string) => value === requiredModel || catalogue.includes(value);
+const modelOptions = () => requiredModel || catalogue.length ? [{
   id: "model", name: "Model", category: "model" as const, type: "select" as const,
   currentValue: selectedModel,
-  options: [{ value: "unrequested-default", name: "Default" }, { value: requiredModel, name: "Requested" }],
+  options: [{ value: "unrequested-default", name: "Default" },
+    ...(requiredModel ? [{ value: requiredModel, name: "Requested" }] : []),
+    ...catalogue.map((value) => ({ value, name: value }))],
 }] : undefined;
+const logEvent = (event: string) => {
+  if (process.env.FAKE_ACP_EVENT_LOG) appendFileSync(process.env.FAKE_ACP_EVENT_LOG, `${event}\n`);
+};
 
 function readGroundingFixture(): { fact: string; marker: string } {
   const fact = readFileSync(join(process.cwd(), "src", "repositoryGroundingFixture.ts"), "utf8")
@@ -58,7 +68,7 @@ acp.agent({ name: "fake-qualification-acp-agent" })
     agentCapabilities: { loadSession: false, sessionCapabilities: { resume: true } },
     authMethods: [],
   }))
-  .onRequest(acp.methods.agent.session.new, async () => ({
+  .onRequest(acp.methods.agent.session.new, async () => (logEvent("session.new"), {
     sessionId: randomUUID(),
     configOptions: modelOptions(),
     modes: {
@@ -93,12 +103,14 @@ acp.agent({ name: "fake-qualification-acp-agent" })
   // optional session setup boundary.
   .onRequest(acp.methods.agent.session.setMode, async () => ({}))
   .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
-    if (ctx.params.configId !== "model" || ctx.params.value !== requiredModel) throw acp.RequestError.invalidParams();
+    if (ctx.params.configId !== "model" || !isSelectable(ctx.params.value)) throw acp.RequestError.invalidParams();
     selectedModel = ctx.params.value;
     return { configOptions: modelOptions() ?? [] };
   })
   .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
-    if (requiredModel && selectedModel !== requiredModel) throw acp.RequestError.internalError({ message: "requested qualification model was not selected" });
+    logEvent(`prompt:${selectedModel}`);
+    if (process.env.FAKE_ACP_PROMPT_DELAY_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_ACP_PROMPT_DELAY_MS)));
+    if (requiredModel && !catalogue.length && selectedModel !== requiredModel) throw acp.RequestError.internalError({ message: "requested qualification model was not selected" });
     const prompt = ctx.params.prompt.map((block) => block.type === "text" ? block.text : "").join("");
     const isGrounding = prompt.includes("Agent Bridge repository-grounding qualification.");
     if ((mode === "spawn_descendant" || mode === "auth_probe_descendant") && !isGrounding) {
@@ -128,6 +140,11 @@ acp.agent({ name: "fake-qualification-acp-agent" })
     if (process.env.FAKE_ACP_CAPTURE_ENV) writeFileSync(process.env.FAKE_ACP_CAPTURE_ENV, JSON.stringify(process.env));
     let text = prompt === "Reply with exactly OK." ? "OK" : "native protocol response";
     if (prompt === "Reply with exactly OK." && process.env.FAKE_ACP_PROBE_ANSWER !== undefined) text = process.env.FAKE_ACP_PROBE_ANSWER;
+    const modelResult = modelResults[selectedModel];
+    if (modelResult !== undefined && prompt === "Reply with exactly OK.") {
+      if (modelResult.startsWith("error:")) throw acp.RequestError.internalError({ message: modelResult.slice(6) });
+      text = modelResult;
+    }
     if (isGrounding) {
       const { fact, marker } = readGroundingFixture();
       text = mode === "grounding_omit_instruction" ? fact

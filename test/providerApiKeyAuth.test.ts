@@ -82,6 +82,81 @@ describe("provider API-key authentication", () => {
     }
   }, 20_000);
 
+  describe("bounded model-attempt retries", () => {
+    const fakeArgs = [resolve("node_modules/tsx/dist/cli.mjs"), resolve("test/support/fakeQualificationAcpAgent.ts")];
+    const free = (name: string) => `openrouter/example/${name}:free`;
+    const probe = (results: Record<string, string>, extra: Record<string, unknown> = {}, log?: string) => runAcpApiKeyProbe({
+      label: "OpenRouter test", command: process.execPath, args: fakeArgs,
+      env: { PATH: process.env.PATH, FAKE_ACP_MODEL_RESULTS: JSON.stringify(results),
+        ...(log ? { FAKE_ACP_EVENT_LOG: log } : {}) },
+      selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
+      ...extra,
+    });
+    const logPath = () => {
+      const root = mkdtempSync(join(tmpdir(), "acp-probe-log-"));
+      tempDirs.push(root);
+      return join(root, "events.log");
+    };
+
+    it("honours a caller-supplied timeoutMs instead of the 15s default", async () => {
+      const started = Date.now();
+      await expect(runAcpApiKeyProbe({
+        label: "OpenRouter test", command: process.execPath, args: fakeArgs,
+        env: { PATH: process.env.PATH, FAKE_ACP_PROMPT_DELAY_MS: "10000" },
+        timeoutMs: 400,
+      })).rejects.toThrow(/timed out after 400ms/);
+      expect(Date.now() - started).toBeLessThan(8_000);
+    }, 20_000);
+
+    it("retries the next free model inside the same ACP session after a rate limit", async () => {
+      const log = logPath();
+      await probe({ [free("a")]: "error:429 rate limit exceeded, retry later", [free("b")]: "OK." },
+        { maxModelAttempts: 3 }, log);
+      expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+        "session.new", `prompt:${free("a")}`, `prompt:${free("b")}`,
+      ]);
+    }, 20_000);
+
+    it("retries after a non-OK answer and accepts a later exact OK", async () => {
+      await expect(probe({ [free("a")]: "Sure, here you go", [free("b")]: "OK" }, { maxModelAttempts: 3 })).resolves.toBeUndefined();
+    }, 20_000);
+
+    it("tries only the first model by default", async () => {
+      const log = logPath();
+      await expect(probe({ [free("a")]: "error:429 rate limit", [free("b")]: "OK" }, {}, log)).rejects.toThrow();
+      expect(readFileSync(log, "utf8")).not.toContain(free("b"));
+    }, 20_000);
+
+    it.each(["401 Unauthorized", "Invalid API key"])(
+      "fails fast without trying further models on auth failure (%s)", async (message) => {
+        const log = logPath();
+        await expect(probe({ [free("a")]: `error:${message}`, [free("b")]: "OK" }, { maxModelAttempts: 3 }, log)).rejects.toThrow();
+        expect(readFileSync(log, "utf8")).not.toContain(free("b"));
+      }, 20_000);
+
+    it("accepts trivial trailing punctuation only on an exact OK answer", async () => {
+      await expect(probe({ [free("a")]: "ok!" })).resolves.toBeUndefined();
+      for (const answer of ["OK, done", ""]) {
+        await expect(probe({ [free("a")]: answer })).rejects.toThrow(/verified answer/);
+      }
+    }, 30_000);
+
+    it("rejects a non-end_turn stop reason even with an OK answer", async () => {
+      await expect(runAcpApiKeyProbe({
+        label: "test", command: process.execPath, args: fakeArgs,
+        env: { PATH: process.env.PATH, FAKE_ACP_PROBE_ANSWER: "OK.", FAKE_ACP_PROBE_STOP: "max_tokens" },
+        maxModelAttempts: 3,
+      })).rejects.toThrow(/verified answer/);
+    }, 20_000);
+
+    it("exhausts the attempt budget and reports the failure", async () => {
+      const log = logPath();
+      await expect(probe({ [free("a")]: "error:429 rate limit", [free("b")]: "error:503 overloaded",
+        [free("c")]: "error:429 rate limit", [free("d")]: "OK" }, { maxModelAttempts: 3 }, log)).rejects.toThrow();
+      expect(readFileSync(log, "utf8")).not.toContain(free("d"));
+    }, 20_000);
+  });
+
   it("rejects an auth probe when the advertised catalogue has no free OpenRouter model", async () => {
     await expect(runAcpApiKeyProbe({
       label: "OpenRouter test",

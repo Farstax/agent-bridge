@@ -9,6 +9,19 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 
 const ACP_AUTH_PROBE_TIMEOUT_MS = 15_000;
 const ACP_AUTH_PROBE_PROMPT = "Reply with exactly OK.";
+const ACP_AUTH_FAILURE_PATTERN =
+  /\b(?:401|403)\b|unauthori[sz]ed|invalid[\s_-]*api[\s_-]*key|authentication|forbidden/i;
+const ACP_AUTH_PROBE_ANSWER_PATTERN = /^OK[.!]?$/i;
+
+function describeProbeError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const data = (error as { data?: unknown }).data;
+  let detail = "";
+  if (data !== undefined) {
+    try { detail = typeof data === "string" ? data : JSON.stringify(data); } catch { /* unserialisable */ }
+  }
+  return `${error.message} ${detail}`;
+}
 
 export interface AcpApiKeyProbeOptions {
   readonly label: string;
@@ -20,8 +33,18 @@ export interface AcpApiKeyProbeOptions {
   readonly sessionMeta?: Readonly<Record<string, unknown>>;
   /** When probing a metered model catalogue, authorize only an advertised matching model. */
   readonly selectModel?: (value: string) => boolean;
+  /** Whole-probe deadline in milliseconds (default 15s). */
+  readonly timeoutMs?: number;
+  /**
+   * With `selectModel`, try up to this many matching models sequentially inside
+   * the one ACP session when a model fails transiently or answers non-OK
+   * (default 1). Authentication failures always fail fast.
+   */
+  readonly maxModelAttempts?: number;
   readonly prepareEnv?: (root: string, env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
 }
+
+class VerifiedAnswerError extends Error {}
 
 /**
  * Verify a provider key through the exact ACP program selected for production.
@@ -40,6 +63,8 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
       || key === options.credentialEnvVar),
   ));
 
+  const timeoutMs = options.timeoutMs ?? ACP_AUTH_PROBE_TIMEOUT_MS;
+  const maxModelAttempts = Math.max(1, Math.floor(options.maxModelAttempts ?? 1));
   const probeId = randomUUID();
   const child = spawn(options.command, [...options.args], {
     cwd: root,
@@ -101,12 +126,30 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
         cwd: root,
         mcpServers: [],
       });
-      if (options.selectModel) {
-        const config = session.configOptions?.find((option) => option.category === "model" && option.type === "select");
-        if (!config || config.type !== "select") throw new Error(`${options.label} ACP auth probe has no model selector`);
-        const model = config.options.find((option) => "value" in option && options.selectModel!(option.value));
-        if (!model || !("value" in model)) throw new Error(`${options.label} ACP auth probe has no authorized model`);
-        if (config.currentValue !== model.value) {
+      const prompt = async (): Promise<void> => {
+        answer = "";
+        const result = await agent.request(acp.methods.agent.session.prompt, {
+          sessionId: session.sessionId,
+          prompt: [{ type: "text", text: ACP_AUTH_PROBE_PROMPT }],
+        });
+        if (result.stopReason !== "end_turn" || !ACP_AUTH_PROBE_ANSWER_PATTERN.test(answer.trim())) {
+          throw new VerifiedAnswerError(`${options.label} ACP auth probe did not complete a verified answer`);
+        }
+      };
+      if (!options.selectModel) {
+        await prompt();
+        return;
+      }
+      const config = session.configOptions?.find((option) => option.category === "model" && option.type === "select");
+      if (!config || config.type !== "select") throw new Error(`${options.label} ACP auth probe has no model selector`);
+      const models = config.options
+        .filter((option): option is typeof option & { value: string } => "value" in option && options.selectModel!(option.value))
+        .slice(0, maxModelAttempts);
+      if (models.length === 0) throw new Error(`${options.label} ACP auth probe has no authorized model`);
+      let currentValue = config.currentValue;
+      let lastError: unknown;
+      for (const model of models) {
+        if (currentValue !== model.value) {
           const selected = await agent.request(acp.methods.agent.session.setConfigOption, {
             sessionId: session.sessionId, configId: config.id, value: model.value,
           });
@@ -114,19 +157,21 @@ export async function runAcpApiKeyProbe(options: AcpApiKeyProbeOptions): Promise
           if (!confirmed.configOptions?.some((option) => option.id === config.id && option.currentValue === model.value)) {
             throw new Error(`${options.label} ACP auth probe did not select the authorized model`);
           }
+          currentValue = model.value;
+        }
+        try {
+          await prompt();
+          return;
+        } catch (error) {
+          if (!(error instanceof VerifiedAnswerError) && ACP_AUTH_FAILURE_PATTERN.test(describeProbeError(error))) throw error;
+          lastError = error;
         }
       }
-      const result = await agent.request(acp.methods.agent.session.prompt, {
-        sessionId: session.sessionId,
-        prompt: [{ type: "text", text: ACP_AUTH_PROBE_PROMPT }],
-      });
-      if ((result.stopReason !== "end_turn" || answer.trim() !== "OK")) {
-        throw new Error(`${options.label} ACP auth probe did not complete a verified answer`);
-      }
+      throw lastError;
     });
 
     const timeout = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(`${options.label} ACP auth probe timed out after ${ACP_AUTH_PROBE_TIMEOUT_MS}ms`)), ACP_AUTH_PROBE_TIMEOUT_MS);
+      timer = setTimeout(() => reject(new Error(`${options.label} ACP auth probe timed out after ${timeoutMs}ms`)), timeoutMs);
     });
     await Promise.race([probe, spawnFailure, earlyClose, timeout]);
   } finally {

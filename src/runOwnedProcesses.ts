@@ -19,6 +19,16 @@ export function currentBootId(): string | null {
   } catch { return null; }
 }
 
+/** True only when /proc proves this exact instance has exited and merely awaits
+ * reaping: it can no longer run, fork or hold resources, but kill(pid, 0) still succeeds. */
+function isExactInstanceDead(pid: number, startTicks: string): boolean {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return (rest[0] === "Z" || rest[0] === "X") && rest[19] === startTicks;
+  } catch { return false; }
+}
+
 /** PID reuse or confirmed process absence, never an unreadable process identity. */
 export function isProcessInstanceAbsent(pid: number, startTicks: string): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
@@ -26,7 +36,7 @@ export function isProcessInstanceAbsent(pid: number, startTicks: string): boolea
     return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
   const ticks = readProcessStartTicks(pid);
-  return ticks !== null && ticks !== startTicks;
+  return ticks !== null && (ticks !== startTicks || isExactInstanceDead(pid, startTicks));
 }
 
 /** One durable owner format for every lane lock and capacity slot: the exact
@@ -136,7 +146,11 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid, known = ne
         observed.add(pid);
         owned.push({ pid, startTicks });
       } else if (established && environment === null) {
-        return null;
+        // An exited-but-unreaped instance has no readable environment; only that
+        // proven-dead exact instance is released, any other unreadable one is ambiguous.
+        if (!isProcessInstanceAbsent(pid, startTicks)) return null;
+        known.delete(pid);
+        vanished = true;
       } else {
         known.delete(pid);
       }
