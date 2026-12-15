@@ -1000,6 +1000,19 @@ describe("outward ACP durable queue ownership", () => {
       expect(attempted).toEqual(["claude"]);
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
       expect(getStoredCliPreference(f.db, destination)).toBeFalsy();
+      sessions.update(source.sessionId, { title: "Agent Chief", archived: true });
+      // A later human prompt with identical text must never inherit the receipt.
+      f.db.addConvTurn(destination.chatKey, "user", "delegated review", "claude", { surfaceIdentity: OUTWARD_ACP_SURFACE });
+      const newest = f.db.getConvHistoryPage(destination.chatKey, 1, undefined, OUTWARD_ACP_SURFACE);
+      expect(newest.turns[0]).not.toHaveProperty("collaborationOrigin");
+      const older = f.db.getConvHistoryPage(destination.chatKey, 1, newest.nextCursor!, OUTWARD_ACP_SURFACE);
+      expect(older.turns[0]).toMatchObject({
+        text: "delegated review",
+        collaborationOrigin: { kind: "delegated", title: "Agent Chief" },
+      });
+      expect(older.turns.find(turn => turn.role === "assistant")).not.toHaveProperty("collaborationOrigin");
+      expect(f.db.getConvHistoryPage(origin.chatKey, 50, undefined, OUTWARD_ACP_SURFACE).turns).toEqual([]);
+
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
