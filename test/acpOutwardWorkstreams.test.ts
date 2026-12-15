@@ -395,7 +395,7 @@ describe("outward ACP Workstreams (#1101)", () => {
     const final = "2026-11-27T08:47:00Z";
     const next = "2026-11-27T08:49:00Z";
     add("user", "Finish the work", submitted);
-    add("assistant", "Progress. ", first);
+    add("assistant", "Progress.", first);
     add("assistant", "Completed.", final);
     // Move the combined exchange to an older page; it must still retain its final time.
     for (let i = 0; i < 50; i++) {
@@ -411,7 +411,7 @@ describe("outward ACP Workstreams (#1101)", () => {
     const previous = await call<Page>(app, WORKSTREAM_METHODS.historyPage, { ...params, beforeId: page.nextCursor });
     expect(previous.messages).toEqual([
       { id: "history-time:user:0", role: "user", text: "Finish the work", createdAt: submitted, state: "complete" },
-      { id: "history-time:assistant:0", role: "assistant", text: "Progress. Completed.", createdAt: final, state: "complete" },
+      { id: "history-time:assistant:0", role: "assistant", text: "Progress.\n\nCompleted.", createdAt: final, state: "complete" },
     ]);
     expect(await call<Page>(app, WORKSTREAM_METHODS.historyPage, { ...params, beforeId: page.nextCursor })).toEqual(previous);
   });
