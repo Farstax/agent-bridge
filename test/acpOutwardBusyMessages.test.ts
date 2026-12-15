@@ -306,14 +306,21 @@ describe("outward ACP busy-message admission over real stdio", () => {
     const two = await prompt(b, sid, "second", meta);
     expect(two.result._meta["agent-bridge"].queueId).toBe(one.result._meta["agent-bridge"].queueId);
     expect((await status(b, sid)).queued).toBe(1);
+    const repeated = await prompt(b, sid, "second", { ...meta, "agent-bridge/request-id": "client-req-2" });
+    expect(repeated.result._meta["agent-bridge"].queueId).not.toBe(one.result._meta["agent-bridge"].queueId);
     release("one"); await first;
-    await waitFor(() => executions().length === 2);
+    await waitFor(() => executions().length === 3);
     const replay = await waitFor(async () => {
       const receipt = await prompt(b, sid, "second", meta);
       return receipt.result?._meta?.["agent-bridge"]?.outcome === "settled" ? receipt : false;
     });
     expect(replay.result._meta["agent-bridge"]).toMatchObject({ outcome: "settled", status: "done" });
-    expect(executions().map((e) => e.prompt)).toEqual(["hold:one", "second"]);
+    expect(executions().map((e) => e.prompt)).toEqual(["hold:one", "second", "second"]);
+    const history = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    expect(history.filter((message: any) => message.role === "user" && message.text === "second")).toEqual([
+      expect.objectContaining({ state: "complete", operationId: "client-req-1" }),
+      expect.objectContaining({ state: "complete", operationId: "client-req-2" }),
+    ]);
   }, 60000);
 
   it("atomically admits one of two concurrent copies of the same request ID and attachment", async () => {
@@ -511,11 +518,15 @@ describe("outward ACP busy-message admission over real stdio", () => {
     const b = agent(); await b.initialize();
     const set = await b.request("_agent-bridge/commands/run", { sessionId: sid, cwd: root, command: "queue_mode", select: "queue_mode:interrupt" });
     expect(set.result.text).toContain("Busy-message mode: interrupt");
-    const receipt = await prompt(b, sid, "urgent", OPT_IN);
+    const receipt = await prompt(b, sid, "urgent", { ...OPT_IN, "agent-bridge/request-id": "interrupt:urgent" });
     expect(["queued", "running", "settled"]).toContain(receipt.result._meta["agent-bridge"].outcome);
     expect((await first).result.stopReason).toBe("cancelled");
     await waitFor(() => executions().some((e) => e.prompt === "urgent"));
     expect(executions().filter((e) => e.prompt === "hold:one")).toHaveLength(1);
+    const history = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    expect(history.filter((message: any) => message.role === "user" && message.text === "urgent")).toEqual([
+      expect.objectContaining({ state: "complete", operationId: "interrupt:urgent" }),
+    ]);
   }, 60000);
 
   it("Stop during an interrupt cancels the replacement Run and queued follow-up", async () => {
@@ -661,7 +672,8 @@ describe("outward ACP busy-message admission over real stdio", () => {
     void prompt(a, sid, "hold:one");
     await waitFor(() => executions().length === 1);
     const b = agent(); await b.initialize();
-    expect((await prompt(b, sid, "after crash", OPT_IN)).result._meta["agent-bridge"].outcome).toBe("queued");
+    expect((await prompt(b, sid, "after crash", { ...OPT_IN, "agent-bridge/request-id": "recovered-request" })).result._meta["agent-bridge"].outcome).toBe("queued");
+    await b.close(); // Reconcile from history using a fresh connection, not the acknowledgement.
     await a.kill("SIGKILL");
 
     // A fresh process recovers the stale lane on its next submission and then
@@ -674,6 +686,10 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(ran.filter((p) => p === "hold:one")).toHaveLength(1);
     expect(ran.filter((p) => p === "after crash")).toHaveLength(1);
     expect(ran.indexOf("after crash")).toBeLessThan(ran.indexOf("fresh"));
+    const history = (await c.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    expect(history.filter((message: any) => message.role === "user" && message.text === "after crash")).toEqual([
+      expect.objectContaining({ state: "complete", operationId: "recovered-request" }),
+    ]);
   }, 90000);
   it("keeps a remote Stop authoritative over a held injected steer from another real ACP process", async () => {
     const a = agent(); await a.initialize();
