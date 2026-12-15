@@ -212,7 +212,19 @@ export function acpSessionConfigIntents(
   return intents;
 }
 
+export const ACP_CONFIG_SNAPSHOT_REFRESH_MS = 15 * 60_000;
+
+export function acpConfigSnapshotSettingKey(providerId: string): string {
+  return `$acp:config-snapshot:${providerId}`;
+}
+
+export interface PersistedAcpSessionConfigSnapshot {
+  readonly savedAt: number;
+  readonly options: readonly AcpSessionConfigOptionSnapshot[];
+}
+
 const snapshots = new Map<string, readonly AcpSessionConfigOptionSnapshot[]>();
+const snapshotSavedAt = new Map<string, number>();
 const staleValues = new Map<string, readonly AcpStaleSessionConfigValue[]>();
 
 function normalizeOption(value: AcpSessionConfigOptionSnapshot): AcpSessionConfigOptionSnapshot {
@@ -235,22 +247,81 @@ function normalizeOption(value: AcpSessionConfigOptionSnapshot): AcpSessionConfi
   };
 }
 
+function isValidPersistedOption(value: unknown): value is AcpSessionConfigOptionSnapshot {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.id !== "string" || !candidate.id) return false;
+  if (candidate.options !== undefined) {
+    if (!Array.isArray(candidate.options)) return false;
+    for (const item of candidate.options) {
+      if (!item || typeof item !== "object" || typeof (item as Record<string, unknown>).value !== "string") {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function readPersistedAcpSessionConfigSnapshot(
+  db: { getSetting(key: string): string | null },
+  providerId: string,
+): PersistedAcpSessionConfigSnapshot | null {
+  const raw = db.getSetting(acpConfigSnapshotSettingKey(providerId));
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.savedAt !== "number" || !Number.isFinite(record.savedAt)) return null;
+    if (!Array.isArray(record.options) || record.options.length === 0) return null;
+    if (!record.options.every(isValidPersistedOption)) return null;
+    return {
+      savedAt: record.savedAt,
+      options: record.options.map(normalizeOption),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function persistAcpSessionConfigSnapshot(
+  db: { setSetting(key: string, value: string | null): void },
+  providerId: string,
+  configOptions: readonly AcpSessionConfigOptionSnapshot[],
+  now = Date.now(),
+): void {
+  if (configOptions.length === 0) return;
+  const normalized = configOptions.map(normalizeOption);
+  db.setSetting(
+    acpConfigSnapshotSettingKey(providerId),
+    JSON.stringify({ savedAt: now, options: normalized }),
+  );
+}
+
 export function replaceAcpSessionConfigSnapshot(
   providerId: string,
   configOptions: readonly AcpSessionConfigOptionSnapshot[],
   stale: readonly AcpStaleSessionConfigValue[] = [],
+  savedAt = Date.now(),
 ): void {
   snapshots.set(providerId, configOptions.map(normalizeOption));
+  snapshotSavedAt.set(providerId, savedAt);
   staleValues.set(providerId, stale.map((entry) => ({ ...entry })));
 }
 
 export function clearAcpSessionConfigSnapshot(providerId: string): void {
   snapshots.delete(providerId);
+  snapshotSavedAt.delete(providerId);
   staleValues.delete(providerId);
 }
 
 export function hasAcpSessionConfigSnapshot(providerId: string): boolean {
   return snapshots.has(providerId);
+}
+
+export function getAcpSessionConfigSnapshotAgeMs(providerId: string, now = Date.now()): number | null {
+  const savedAt = snapshotSavedAt.get(providerId);
+  return savedAt === undefined ? null : Math.max(0, now - savedAt);
 }
 
 export function getAcpSessionConfigOption(
