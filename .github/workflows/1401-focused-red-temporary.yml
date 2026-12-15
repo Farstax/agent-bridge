@@ -1,4 +1,4 @@
-name: Queued ACP operation identity focused RED (temporary)
+name: Queued ACP operation identity focused GREEN (temporary)
 on:
   push:
     branches: [test/1401-focused-red]
@@ -8,15 +8,22 @@ jobs:
   focused:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - "test/acpOutwardBusyMessages.test.ts"
+          - "test/acpOutwardQueueDrain.test.ts test/acpOutwardCapacityRecovery.test.ts"
+          - "test/acpOutwardPrompt.test.ts test/acpOutwardServer.test.ts test/acpOutwardCancellationRace.test.ts"
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c47af89470255a83b61efb6d3c4f1b188f29e2ed
+          ref: 7f8bfe2a5d1ee68de07b00828d8760b315036eec
           persist-credentials: false
-      - run: test "$(git rev-parse HEAD)" = "c47af89470255a83b61efb6d3c4f1b188f29e2ed"
+      - run: test "$(git rev-parse HEAD)" = "7f8bfe2a5d1ee68de07b00828d8760b315036eec"
       - uses: actions/setup-node@v4
         with:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/acpOutwardBusyMessages.test.ts -t 'idempotent for a repeated request id|interrupt mode stops|does not replay a prompt whose execution may have started'
+      - run: npm test -- ${{ matrix.suite }}
