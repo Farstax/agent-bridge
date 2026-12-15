@@ -1154,8 +1154,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // Persist the real client operation ID in the same transaction as
           // the user turn. This metadata is for Desk reconciliation only and
           // never changes provider context, transcript text or execution.
-          if (input.requestId && /^[A-Za-z0-9._:-]{1,128}$/.test(input.requestId)) {
-            db.setSetting(OUTWARD_USER_TURN_OPERATION_PREFIX + turnId, input.requestId);
+          const requestPrefix = requestKey(input.session, "");
+          const operationId = queued
+            ? queued.key.startsWith(requestPrefix) ? queued.key.slice(requestPrefix.length) : undefined
+            : input.requestId;
+          if (operationId && /^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) {
+            db.setSetting(OUTWARD_USER_TURN_OPERATION_PREFIX + turnId, operationId);
           }
           // The normal transcript replaces the display-only queue record atomically.
           if (queued) retireQueuedDisplay(db, queued.key);

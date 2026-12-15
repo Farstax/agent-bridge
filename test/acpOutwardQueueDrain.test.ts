@@ -2197,17 +2197,20 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await executor.shutdown(); f.cleanup(); }
   });
 
-  it("a supervised owner drains accepted work with no connected client", async () => {
+  it.each(["acp-queue:k1", "acp-request:other-session:client-id", "acp-request:s1:invalid id"])("a supervised owner drains accepted work without inventing client identity (%s)", async (key) => {
     const f = fixture();
     try {
       f.db.enqueueMsg(OUTWARD_ACP_SURFACE, f.session.conversationId, {
-        prompt: "accepted earlier", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: "acp-queue:k1",
+        prompt: "accepted earlier", chatId: f.session.sessionId, chatType: "acp", scheduledOccurrenceKey: key,
       });
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual(["accepted earlier"]);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
-      expect(JSON.parse(f.db.getSetting("outward-queue-receipt:acp-queue:k1")!)).toMatchObject({ status: "done" });
+      expect(JSON.parse(f.db.getSetting(`outward-queue-receipt:${key}`)!)).toMatchObject({ status: "done" });
+      const turns = f.db.getConvHistoryPage(f.session.conversationId, 5, undefined, OUTWARD_ACP_SURFACE).turns.filter(turn => turn.role === "user");
+      expect(turns).toHaveLength(1);
+      expect(turns[0]?.operationId).toBeUndefined();
       // Draining again must not execute settled work a second time.
       await f.executor.drainAllQueued();
       expect(f.ran).toEqual(["accepted earlier"]);
