@@ -1,17 +1,23 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { runAcpSessionSetup } from "../src/acp/index.js";
 import {
+  ACP_CONFIG_SNAPSHOT_MAX_AGE_MS,
   ACP_CONFIG_SNAPSHOT_REFRESH_MS,
   acpConfigSnapshotSettingKey,
   clearAcpSessionConfigSnapshot,
   getAcpSessionConfigOption,
   persistAcpSessionConfigSnapshot,
+  readPersistedAcpSessionConfigSnapshot,
   replaceAcpSessionConfigSnapshot,
   type AcpSessionConfigOptionSnapshot,
 } from "../src/acp/sessionConfig.js";
 import { openDb } from "../src/db.js";
 import { resolveExecutionMode } from "../src/config.js";
-import { pendingAcpConfigBackgroundRefresh, prepareInteractiveAcpConfigControl } from "../src/interactiveAcpConfig.js";
+import {
+  clearAcpConfigRefreshBackoffForTests,
+  pendingAcpConfigBackgroundRefreshForTests,
+  prepareInteractiveAcpConfigControl,
+} from "../src/interactiveAcpConfig.js";
 import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { createFakeAcpAgent } from "./support/fakeAcpAgent.js";
 
@@ -33,6 +39,7 @@ const effortOptions: readonly AcpSessionConfigOptionSnapshot[] = [{
 
 afterEach(() => {
   clearAcpSessionConfigSnapshot("codex");
+  clearAcpConfigRefreshBackoffForTests();
 });
 
 describe("ACP config discovery", () => {
@@ -232,8 +239,86 @@ describe("ACP config discovery", () => {
       expect(discoverCalls).toBe(1);
 
       releaseRefresh();
-      await pendingAcpConfigBackgroundRefresh("codex");
+      await pendingAcpConfigBackgroundRefreshForTests("codex");
       expect(getAcpSessionConfigOption("codex", "model")?.options?.map((o) => o.value)).toEqual(["refreshed-model"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("preserves the last-known snapshot and backs off when a background refresh fails or returns empty options", async () => {
+    const db = openDb(":memory:");
+    try {
+      const staleSavedAt = Date.now() - ACP_CONFIG_SNAPSHOT_REFRESH_MS - 1_000;
+      persistAcpSessionConfigSnapshot(db, "codex", modelOptions, staleSavedAt);
+      // Persisted snapshot strips per-session currentValue so runtime selections never leak across chats.
+      expect(readPersistedAcpSessionConfigSnapshot(db, "codex")?.options[0].currentValue).toBeUndefined();
+
+      let discoverCalls = 0;
+      // Simulate discover overwriting in-memory snapshot with empty options (like discoverAcpProviderConfig does).
+      await prepareInteractiveAcpConfigControl({
+        kind: "codex",
+        commandText: "/models",
+        surfaceIdentity: "acp:outward",
+        chatKey: "acp:ws-empty-bg",
+        db,
+        executionMode: "safe",
+        discover: async () => {
+          discoverCalls += 1;
+          replaceAcpSessionConfigSnapshot("codex", [], []);
+          return { sessionId: "empty-bg", configOptions: [] };
+        },
+      });
+      await pendingAcpConfigBackgroundRefreshForTests("codex");
+      expect(discoverCalls).toBe(1);
+      // Good snapshot was restored instead of leaving an empty catalogue.
+      expect(getAcpSessionConfigOption("codex", "model")?.options?.map((o) => o.value)).toEqual(["provider-default"]);
+
+      // Backoff prevents immediate retry storm on the next call.
+      await prepareInteractiveAcpConfigControl({
+        kind: "codex",
+        commandText: "/models",
+        surfaceIdentity: "acp:outward",
+        chatKey: "acp:ws-empty-bg",
+        db,
+        executionMode: "safe",
+        discover: async () => {
+          discoverCalls += 1;
+          throw new Error("should be skipped during failure backoff");
+        },
+      });
+      expect(discoverCalls).toBe(1);
+
+      // Once backoff clears, a throwing refresh still restores the previous snapshot cleanly.
+      clearAcpConfigRefreshBackoffForTests("codex");
+      await prepareInteractiveAcpConfigControl({
+        kind: "codex",
+        commandText: "/models",
+        surfaceIdentity: "acp:outward",
+        chatKey: "acp:ws-empty-bg",
+        db,
+        executionMode: "safe",
+        discover: async () => {
+          discoverCalls += 1;
+          replaceAcpSessionConfigSnapshot("codex", effortOptions, []);
+          throw new Error("transient failure");
+        },
+      });
+      await pendingAcpConfigBackgroundRefreshForTests("codex");
+      expect(discoverCalls).toBe(2);
+      expect(getAcpSessionConfigOption("codex", "model")?.options?.map((o) => o.value)).toEqual(["provider-default"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("ignores persisted snapshots older than max age or with future timestamps", async () => {
+    const db = openDb(":memory:");
+    try {
+      persistAcpSessionConfigSnapshot(db, "codex", modelOptions, Date.now() - ACP_CONFIG_SNAPSHOT_MAX_AGE_MS - 1_000);
+      expect(readPersistedAcpSessionConfigSnapshot(db, "codex")).toBeNull();
+      persistAcpSessionConfigSnapshot(db, "codex", modelOptions, Date.now() + 60_000);
+      expect(readPersistedAcpSessionConfigSnapshot(db, "codex")).toBeNull();
     } finally {
       db.close();
     }

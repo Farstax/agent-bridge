@@ -213,6 +213,8 @@ export function acpSessionConfigIntents(
 }
 
 export const ACP_CONFIG_SNAPSHOT_REFRESH_MS = 15 * 60_000;
+export const ACP_CONFIG_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60_000;
+const ACP_CONFIG_SNAPSHOT_SCHEMA_VERSION = 1;
 
 export function acpConfigSnapshotSettingKey(providerId: string): string {
   return `$acp:config-snapshot:${providerId}`;
@@ -227,14 +229,17 @@ const snapshots = new Map<string, readonly AcpSessionConfigOptionSnapshot[]>();
 const snapshotSavedAt = new Map<string, number>();
 const staleValues = new Map<string, readonly AcpStaleSessionConfigValue[]>();
 
-function normalizeOption(value: AcpSessionConfigOptionSnapshot): AcpSessionConfigOptionSnapshot {
+function normalizeOption(
+  value: AcpSessionConfigOptionSnapshot,
+  includeCurrentValue = true,
+): AcpSessionConfigOptionSnapshot {
   return {
     id: value.id,
     ...(value.name ? { name: value.name } : {}),
     ...(value.description ? { description: value.description } : {}),
     ...(value.category ? { category: value.category } : {}),
     ...(value.type ? { type: value.type } : {}),
-    ...(value.currentValue !== undefined ? { currentValue: value.currentValue } : {}),
+    ...(includeCurrentValue && value.currentValue !== undefined ? { currentValue: value.currentValue } : {}),
     ...(value.options
       ? {
           options: value.options.map((option) => ({
@@ -265,6 +270,7 @@ function isValidPersistedOption(value: unknown): value is AcpSessionConfigOption
 export function readPersistedAcpSessionConfigSnapshot(
   db: { getSetting(key: string): string | null },
   providerId: string,
+  now = Date.now(),
 ): PersistedAcpSessionConfigSnapshot | null {
   const raw = db.getSetting(acpConfigSnapshotSettingKey(providerId));
   if (!raw) return null;
@@ -272,12 +278,15 @@ export function readPersistedAcpSessionConfigSnapshot(
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object") return null;
     const record = parsed as Record<string, unknown>;
+    if (record.schemaVersion !== ACP_CONFIG_SNAPSHOT_SCHEMA_VERSION) return null;
     if (typeof record.savedAt !== "number" || !Number.isFinite(record.savedAt)) return null;
+    // Ignore expired or future-skewed persisted snapshots so callers fall back to live discovery.
+    if (record.savedAt > now || now - record.savedAt > ACP_CONFIG_SNAPSHOT_MAX_AGE_MS) return null;
     if (!Array.isArray(record.options) || record.options.length === 0) return null;
     if (!record.options.every(isValidPersistedOption)) return null;
     return {
       savedAt: record.savedAt,
-      options: record.options.map(normalizeOption),
+      options: record.options.map((option) => normalizeOption(option, false)),
     };
   } catch {
     return null;
@@ -291,11 +300,26 @@ export function persistAcpSessionConfigSnapshot(
   now = Date.now(),
 ): void {
   if (configOptions.length === 0) return;
-  const normalized = configOptions.map(normalizeOption);
+  // Strip per-session currentValue so one chat's runtime selection never leaks across restarts.
+  const normalized = configOptions.map((option) => normalizeOption(option, false));
   db.setSetting(
     acpConfigSnapshotSettingKey(providerId),
-    JSON.stringify({ savedAt: now, options: normalized }),
+    JSON.stringify({ schemaVersion: ACP_CONFIG_SNAPSHOT_SCHEMA_VERSION, savedAt: now, options: normalized }),
   );
+}
+
+export function getAcpSessionConfigSnapshot(providerId: string): {
+  readonly options: readonly AcpSessionConfigOptionSnapshot[];
+  readonly savedAt: number;
+  readonly stale: readonly AcpStaleSessionConfigValue[];
+} | null {
+  const options = snapshots.get(providerId);
+  if (!options) return null;
+  return {
+    options,
+    savedAt: snapshotSavedAt.get(providerId) ?? 0,
+    stale: staleValues.get(providerId) ?? [],
+  };
 }
 
 export function replaceAcpSessionConfigSnapshot(
@@ -304,7 +328,7 @@ export function replaceAcpSessionConfigSnapshot(
   stale: readonly AcpStaleSessionConfigValue[] = [],
   savedAt = Date.now(),
 ): void {
-  snapshots.set(providerId, configOptions.map(normalizeOption));
+  snapshots.set(providerId, configOptions.map((option) => normalizeOption(option, true)));
   snapshotSavedAt.set(providerId, savedAt);
   staleValues.set(providerId, stale.map((entry) => ({ ...entry })));
 }
@@ -319,9 +343,10 @@ export function hasAcpSessionConfigSnapshot(providerId: string): boolean {
   return snapshots.has(providerId);
 }
 
-export function getAcpSessionConfigSnapshotAgeMs(providerId: string, now = Date.now()): number | null {
+export function isAcpSessionConfigSnapshotStale(providerId: string, now = Date.now()): boolean {
   const savedAt = snapshotSavedAt.get(providerId);
-  return savedAt === undefined ? null : Math.max(0, now - savedAt);
+  if (savedAt === undefined) return true;
+  return savedAt > now || now - savedAt >= ACP_CONFIG_SNAPSHOT_REFRESH_MS;
 }
 
 export function getAcpSessionConfigOption(

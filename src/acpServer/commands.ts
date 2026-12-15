@@ -478,7 +478,7 @@ function cleanOpenRouterDisplayName(rawLabel: string, value: string): string {
 
 function isOpenRouterFreeModel(value: string): boolean {
   const lower = value.toLowerCase();
-  return lower.endsWith(":free") || lower === "openrouter/openrouter/free" || lower === "openrouter/free";
+  return lower.endsWith(":free") || lower === "openrouter/openrouter/free";
 }
 
 function isOpenRouterMetaRouter(value: string): boolean {
@@ -520,9 +520,9 @@ export function formatOpenRouterModelOptions(options: readonly AcpCommandOption[
     const rankDiff = openRouterSortRank(a) - openRouterSortRank(b);
     if (rankDiff !== 0) return rankDiff;
     if (!a.router && a.tier === "paid" && !b.router && b.tier === "paid") {
-      const groupDiff = (a.group ?? "").localeCompare(b.group ?? "", undefined, { sensitivity: "base" });
+      const groupDiff = (a.group ?? "").localeCompare(b.group ?? "", "en", { sensitivity: "base" });
       if (groupDiff !== 0) return groupDiff;
     }
-    return (a.displayName ?? a.label).localeCompare(b.displayName ?? b.label, undefined, { sensitivity: "base" });
+    return (a.displayName ?? a.label).localeCompare(b.displayName ?? b.label, "en", { sensitivity: "base" });
   });
 }
