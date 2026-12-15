@@ -119,8 +119,9 @@ export function inspectResolvedProviderRuntime(
 }
 
 function normalizedVersion(raw: string): string {
-  const match = raw.trim().match(/\b\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?\b/);
-  return match?.[0] ?? raw.trim();
+  const trimmed = raw.trim();
+  const match = trimmed.match(/(?<![0-9.])\bv?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?![0-9A-Za-z.+-])/);
+  return match?.[1] ?? trimmed;
 }
 
 function inspectProvider(
