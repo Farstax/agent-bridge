@@ -1337,6 +1337,64 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it("retains one delegated user turn and its origin through durable capacity recovery", async () => {
+    const f = fixture();
+    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
+    sessions.update(source.sessionId, { title: "Agent Chief" });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: source.conversationId };
+    const destination = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("orchestrator-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    const runs: string[] = [];
+    let worker!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(f.session, message),
+      (key, disposition) => worker.projectQueueDisposition(key, disposition));
+    worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], enableDeferredCapacity: true,
+      lookupSession: id => sessions.get(id),
+      createEngine: () => ({
+        executeSurfaceNeutralTurn: async input => {
+          runs.push(input.runId);
+          input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+            chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
+          if (runs.length === 1) throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+          recordRunOutcome(f.db, { runId: input.runId, ...destination, provider: "codex", status: "complete", detail: "verified",
+            lock: { serviceId: input.laneHandle.serviceId, runId: input.laneHandle.runId, acquisitionId: input.laneHandle.acquisitionId } });
+          input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
+            chatKey: input.chatKey, text: "reviewed", sessionId: "provider" }));
+          return { text: "reviewed", sessionId: "provider", stopReason: "end_turn" };
+        },
+        recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey),
+      }),
+    });
+    const history = () => f.db.getConvHistoryPage(destination.chatKey, 50, undefined, OUTWARD_ACP_SURFACE).turns;
+    try {
+      const receipt = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId },
+        { operationId: "review", targetSessionId: f.session.sessionId, prompt: "delegated review" });
+      f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
+      await f.db.settleLaneRun(lane, "orchestrator-run");
+      f.db.unlock(lane);
+      await core.recoverPendingQueue(destination.chatKey);
+      const wait = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
+      expect(wait).toMatchObject({ state: "pending", capacityWait: true });
+      expect(runs).toHaveLength(1);
+      const accepted = history().filter(turn => turn.role === "user");
+      expect(accepted).toHaveLength(1);
+      expect(accepted[0]).toMatchObject({ text: "delegated review",
+        collaborationOrigin: { kind: "delegated", sessionId: source.sessionId, title: "Agent Chief" } });
+      const claimed = claimDueRunContinuation(f.db, wait.id, Date.parse(wait.dueAt) + 1, { runId: "capacity-worker" })!;
+      expect(await resumeOutwardCapacityWait(f.db, id => sessions.get(id), worker, claimed)).toBe(true);
+      expect(outwardCapacityCompletionProven(f.db, claimed)).toBe(true);
+      settleRunContinuation(f.db, wait.id, "completed", undefined, Date.now(), claimed.claimToken);
+      expect(new Set(runs).size).toBe(2);
+      expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
+      expect(history().filter(turn => turn.role === "user")).toEqual(accepted);
+      expect(history().filter(turn => turn.role === "assistant")).toMatchObject([{ text: "reviewed" }]);
+    } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("lets only the claimed capacity successor resume ahead of younger queued input", async () => {
     const f = fixture();
     let rejectFirst!: () => void;
