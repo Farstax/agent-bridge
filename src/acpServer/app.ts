@@ -15,6 +15,7 @@ import { OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type Outwar
 import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import { listDeskArtifacts, readDeskArtifact } from "./artifacts.js";
+import { ACP_MESSAGE_SEPARATOR } from "../acp/logicalMessages.js";
 import {
   bridgeAgentCapabilities,
   BRIDGE_ACP_AGENT_INFO,
@@ -238,7 +239,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           const id = `${session.sessionId}:${turn.role}:${turn.ordinal}`;
           const last = messages.at(-1);
           if (turn.role === "assistant" && last?.id === id) {
-            last.text += turn.text;
+            last.text += (last.text && turn.text ? ACP_MESSAGE_SEPARATOR : "") + turn.text;
             last.createdAt = turn.createdAt;
           } else messages.push({ id, role: turn.role, text: turn.text, createdAt: turn.createdAt, state: "complete", ...(turn.role === "user" && turn.operationId ? { operationId: turn.operationId } : {}) });
         }

@@ -1,4 +1,5 @@
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
+import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 import { mkdtempSync, realpathSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2037,6 +2038,76 @@ describe("outward ACP durable queue ownership", () => {
       await core.recoverPendingQueue(identity.chatKey);
       expect(calls).toEqual(["claude"]);
     } finally { await executor.shutdown(); f.cleanup(); }
+  });
+
+  it.each(["quiet", "initial missing", "terminal missing", "transport failure", "meaningful"] as const)
+    ("settles ordinary continuation history without fabricating quiet responses (%s)", async scenario => {
+    const f = fixture();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
+    const runIds: string[] = [];
+    let executor!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, message => executor.executeQueuedMessage(f.session, message),
+      (key, disposition) => executor.projectQueueDisposition(key, disposition));
+    executor = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: lookup,
+      createEngine: (_session, provider) => {
+        let input: import("../src/engine.js").SurfaceNeutralTurnInput;
+        const engine = new BridgeEngine({
+          kind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE, botConfig: { command: provider, modelPreference: [] },
+          allowedUserIds: new Set(), executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+          fullConfig: { dbPath: join(f.root, "bridge.sqlite") } as any,
+        }, f.db, NO_DELIVERY, {
+          runProviderInvocation: async () => {
+            runIds.push(input.runId);
+            const index = runIds.length;
+            const status = index < 3 ? "continue" : "complete";
+            const detail = index < 3 ? "check result" : "verified";
+            if (status === "continue") requestRunContinuation(f.db, {
+              originRunId: input.runId, ...identity, provider, reason: detail, afterSeconds: 5,
+              outwardSessionId: f.session.sessionId,
+            });
+            recordRunOutcome(f.db, { runId: input.runId, ...identity, provider, status, detail, lock: input.laneHandle });
+            if (index === 2 && scenario === "transport failure") {
+              throw attachProviderFailureEvidence(new Error("ECONNRESET after outcome"), { promptSubmitted: true, sessionId: "bound" });
+            }
+            if ((index === 1 && scenario === "initial missing") || (index === 2 && scenario !== "meaningful")
+              || (index === 3 && scenario === "terminal missing")) {
+              throw new MissingAcpAnswerError(provider, "live text", "bound", "end_turn");
+            }
+            return { text: index === 1 ? "Meaningful progress." : index === 2 ? "New progress." : "Final report.",
+              sessionId: "bound", stopReason: "end_turn" };
+          },
+        });
+        return { executeSurfaceNeutralTurn: turn => { input = turn; return engine.executeSurfaceNeutralTurn(turn); },
+          recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
+      },
+    });
+    try {
+      await executor.execute(base(f.session, "inspect result", { ordinaryContinuations: true }));
+      const history = () => f.db.getRecentConvTurns(identity.chatKey, 10, undefined, OUTWARD_ACP_SURFACE);
+      const initialAnswer = scenario === "initial missing" ? expect.stringContaining("recorded continue") : "Meaningful progress.";
+      const answers = () => history().filter(turn => turn.role === "assistant").map(turn => turn.text);
+      expect(answers()).toEqual([initialAnswer]);
+      const dispatch = (wake: Parameters<typeof resumeOutwardOrdinaryContinuation>[3]) =>
+        resumeOutwardOrdinaryContinuation(f.db, lookup, executor, wake);
+      const firstWake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(wake => wake.state === "pending")!;
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(firstWake.dueAt) + 1);
+      expect(runIds).toHaveLength(2);
+      expect(f.db.getRun(runIds[1])).toMatchObject({ status: "done", outcome_status: "continue", session_id: "bound" });
+      expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(wake => wake.id === firstWake.id)).toMatchObject({ state: "completed", successorRunId: runIds[1] });
+      const continuedAnswers = [initialAnswer, ...(scenario === "transport failure" ? [expect.stringContaining("recorded continue")]
+        : scenario === "meaningful" ? ["New progress."] : [])];
+      expect(answers()).toEqual(continuedAnswers);
+      const secondWake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(wake => wake.state === "pending")!;
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(secondWake.dueAt) + 1);
+      expect(runIds).toHaveLength(3);
+      expect(f.db.getRun(runIds[2])).toMatchObject({ status: "done", outcome_status: "complete" });
+      expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(wake => wake.id === secondWake.id)).toMatchObject({ state: "completed", successorRunId: runIds[2] });
+      expect(history().filter(turn => turn.role === "user").map(turn => turn.text)).toEqual(["inspect result"]);
+      expect(answers()).toEqual([...continuedAnswers, scenario === "terminal missing"
+        ? expect.stringContaining("recorded complete") : "Final report."]);
+    } finally { await executor.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
   it.each([false, true])("retains the same ordinary wake after proven pre-submission provider quota failure (queued=%s)", async (queued) => {
