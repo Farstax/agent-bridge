@@ -1,8 +1,9 @@
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, it, expect } from 'vitest';
+import { afterEach, it, expect, vi } from 'vitest';
 import {
+  PROVIDER_API_KEY_NEGATIVE_CACHE_TTL_MS,
   clearProviderApiKeyVerificationCache,
   getConfiguredProviderApiKey,
   filterProviderCredentialEnv,
@@ -13,6 +14,7 @@ import {
 } from '../src/providers/apiKeyAuth.js';
 
 afterEach(() => {
+  vi.useRealTimers();
   clearProviderApiKeyVerificationCache();
 });
 
@@ -83,11 +85,28 @@ it('treats systemd-projected credentials as pre-verified on startup without bloc
     })).resolves.toBe(true);
     expect(probeCalls).toBe(1);
 
-    // An explicit failed cached verification overrides pre-verified status.
+    // An explicit failed cached verification overrides pre-verified status durably, even past the 30s negative-cache TTL.
+    vi.useFakeTimers();
     await expect(verifyProviderApiKey('opencode', {
       env,
       acpProbe: async () => { throw new Error('authentication required'); },
     })).resolves.toBe(false);
     expect(isProviderApiKeyVerified('opencode', env)).toBe(false);
+    vi.advanceTimersByTime(PROVIDER_API_KEY_NEGATIVE_CACHE_TTL_MS + 1_000);
+    expect(isProviderApiKeyVerified('opencode', env)).toBe(false);
+
+    // Subsequent successful verification restores verified status.
+    await expect(verifyProviderApiKey('opencode', {
+      env,
+      acpProbe: async () => { probeCalls += 1; },
+    })).resolves.toBe(true);
+    expect(isProviderApiKeyVerified('opencode', env)).toBe(true);
+    expect(probeCalls).toBe(2);
+
+    // Empty credential files and raw env-only keys do not count as pre-verified.
+    writeFileSync(join(root, 'ANTHROPIC_API_KEY'), '   \n');
+    expect(isProviderApiKeyVerified('claude', env)).toBe(false);
+    expect(isProviderApiKeyVerified('opencode', { OPENROUTER_API_KEY: 'raw-unverified' })).toBe(false);
+    expect(isProviderApiKeyVerified('opencode', { CREDENTIALS_DIRECTORY: join(root, 'missing-dir') })).toBe(false);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
