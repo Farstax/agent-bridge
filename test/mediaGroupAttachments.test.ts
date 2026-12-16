@@ -5,6 +5,8 @@ import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
+import { dispatchUnifiedTelegramUpdate } from "../src/interactiveBot.js";
+import { admitInteractivePolledUpdate } from "../src/telegramPollAdmission.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 
 function providerResult(text = "done", sessionId = "11111111-1111-4111-8111-111111111111") {
@@ -68,6 +70,27 @@ function album(caption = "review album") {
   ] as any[];
 }
 
+async function dispatchPolledAlbum(db: ReturnType<typeof openDb>, subject: BridgeEngine, caption?: string) {
+  const receipts = album(caption).map((message, index) => {
+    const update = { update_id: 100 + index, message };
+    const { receipt } = admitInteractivePolledUpdate(db, "codex", update);
+    expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+    return { update, receipt };
+  });
+  await Promise.all(receipts.map(({ update, receipt }) => dispatchUnifiedTelegramUpdate(
+    update, "100:7", "telegram:interactive", subject,
+    async (turn) => { await subject.handleInteractiveTurn(turn); }, receipt.id,
+  )));
+  return receipts.map(({ receipt }) => receipt.id);
+}
+
+function expectAlbumReceiptsCompleted(db: ReturnType<typeof openDb>, ids: number[]) {
+  const receipts = ids.map(id => db.getEventReceipt(id));
+  expect(receipts.map(row => row?.status)).toEqual(["completed", "completed"]);
+  expect(receipts[0]?.run_id).toBeTruthy();
+  expect(receipts[1]?.run_id).toBe(receipts[0]?.run_id);
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -79,7 +102,7 @@ describe("Telegram media group attachment ownership", () => {
     const runProviderInvocation = vi.fn().mockResolvedValue(providerResult());
     const subject = engine(db, c, runProviderInvocation);
 
-    await subject.handleMessages(album());
+    const receiptIds = await dispatchPolledAlbum(db, subject);
 
     expect(c.getFilePath.mock.calls.map((call: any[]) => call[0])).toEqual(["photo-id", "doc-id"]);
     expect(runProviderInvocation).toHaveBeenCalledOnce();
@@ -90,6 +113,8 @@ describe("Telegram media group attachment ownership", () => {
     ]);
     expect(paths).toHaveLength(2);
     expect(paths.every((value) => !existsSync(value))).toBe(true);
+    expectAlbumReceiptsCompleted(db, receiptIds);
+    expect(db.getRecentConvTurns("100:7", 10).filter(turn => turn.role === "user").map(turn => turn.text)).toEqual(["review album"]);
     db.close();
   });
 
@@ -130,7 +155,7 @@ describe("Telegram media group attachment ownership", () => {
     } as any]);
     await vi.waitFor(() => expect(runProviderInvocation).toHaveBeenCalledOnce());
 
-    await subject.handleMessages(album("queued album"));
+    const receiptIds = await dispatchPolledAlbum(db, subject, "queued album");
     expect(runProviderInvocation).toHaveBeenCalledOnce();
     const queued = db.dequeueMsgs("telegram:interactive", "100:7").find((row) => row.prompt === "queued album");
     expect(queued).toBeDefined();
@@ -143,6 +168,7 @@ describe("Telegram media group attachment ownership", () => {
 
     expect(runProviderInvocation).toHaveBeenCalledTimes(2);
     expect(retainedPaths.every((value) => !existsSync(value))).toBe(true);
+    expectAlbumReceiptsCompleted(db, receiptIds);
     db.close();
   });
 

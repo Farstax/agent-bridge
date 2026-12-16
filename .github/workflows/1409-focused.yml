@@ -1,0 +1,23 @@
+name: Focused Telegram album regression (temporary)
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+concurrency:
+  group: focused-telegram-album-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  focused:
+    if: github.head_ref == 'fix/1409-telegram-album-receipts'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npm test -- test/mediaGroupAttachments.test.ts test/telegramPollAdmission.test.ts test/telegramUnifiedIngress.test.ts test/queueDisposition.test.ts test/eventStore.test.ts
