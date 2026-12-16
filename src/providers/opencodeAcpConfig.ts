@@ -2,6 +2,15 @@ import { execFileSync } from "node:child_process";
 
 export const OPENCODE_ACP_VERSION = "2.3.2";
 
+const HIDDEN_OPENROUTER_MODELS = new Set([
+  // Repeatedly enters runaway tool-calling loops on real workspaces (#1406).
+  "openrouter/scaledown/toolcall:free",
+]);
+
+export function isHiddenOpenRouterModel(modelId: string): boolean {
+  return HIDDEN_OPENROUTER_MODELS.has(modelId.trim().toLowerCase());
+}
+
 export function resolveOpenCodeAcpCommand(env: Record<string, string | undefined> = process.env): string {
   const configured = env.OPENCODE_ACP_COMMAND?.trim();
   return configured && configured !== "opencode" ? configured : "/usr/local/bin/opencode";

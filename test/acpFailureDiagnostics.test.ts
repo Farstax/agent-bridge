@@ -118,4 +118,19 @@ describe("ACP failure diagnostics", () => {
     expect(diagnostic.message).toContain("localharness");
     expect(diagnostic.message).toContain("ANTIGRAVITY_HARNESS_PATH");
   });
+
+  it("retains OpenCode ACP data.errorName and classifies upstream rate-limit as fallback-eligible", () => {
+    const error = Object.assign(new Error("Internal error: Provider returned error"), {
+      data: { service: "session", errorName: "provider.rate-limit" },
+    });
+    const diagnostic = buildAcpFailureDiagnosticEvent("opencode", error, {
+      ...eventContext,
+      bot: "opencode",
+    }, {});
+
+    expect(diagnostic.message).toContain("Provider returned error");
+    expect(diagnostic.message).toContain("providerErrorName: provider.rate-limit");
+    expect(diagnostic.classification).toBe("capacity_exhausted");
+    expect(diagnostic.fallbackEligible).toBe(true);
+  });
 });

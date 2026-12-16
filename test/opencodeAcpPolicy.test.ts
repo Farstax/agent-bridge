@@ -2,16 +2,29 @@ import { describe, expect, it, vi } from "vitest";
 import type { ProviderInvocationRequest } from "../src/providers/types.js";
 import { opencodeAcpPolicy } from "../src/providers/opencodeAcpPolicy.js";
 import { runAcpApiKeyProbe } from "../src/providers/acpAuthProbe.js";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearProviderApiKeyVerificationCache, filterProviderCredentialEnv, verifyProviderApiKey } from "../src/providers/apiKeyAuth.js";
 
-vi.mock("node:fs", async (importOriginal) => ({
-  ...await importOriginal<typeof import("node:fs")>(),
-  lstatSync: vi.fn(() => ({ isDirectory: () => true, uid: 0, mode: 0o755 })),
-  readdirSync: vi.fn(() => []),
-}));
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    lstatSync: vi.fn((path: Parameters<typeof actual.lstatSync>[0]) => {
+      if (String(path).startsWith("/opt/agent-bridge/host-components/opencode-acp/empty-config")) {
+        return { isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false, uid: 0, mode: 0o755 } as ReturnType<typeof actual.lstatSync>;
+      }
+      return actual.lstatSync(path);
+    }),
+    readdirSync: vi.fn((path: Parameters<typeof actual.readdirSync>[0]) => {
+      if (String(path).startsWith("/opt/agent-bridge/host-components/opencode-acp/empty-config")) {
+        return [] as unknown as ReturnType<typeof actual.readdirSync>;
+      }
+      return actual.readdirSync(path);
+    }),
+  };
+});
 vi.mock("../src/providers/opencodeAcpConfig.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/providers/opencodeAcpConfig.js")>(),
   resolveOpenCodeAcpCommand: () => "/managed/opencode",
@@ -112,6 +125,7 @@ describe("OpenCode ACP policy", () => {
     await opencodeAcpPolicy.verifyApiKey!(env);
     const options = vi.mocked(runAcpApiKeyProbe).mock.calls[0][0];
     expect(options.selectModel!("openrouter/example/model:free")).toBe(true);
+    expect(options.selectModel!("openrouter/scaledown/toolcall:free")).toBe(false);
     expect(options.selectModel!("openrouter/example/model")).toBe(false);
     expect(options.selectModel!("openai/example:free")).toBe(false);
     expect(options.selectModel!("openrouter/free")).toBe(false);
@@ -120,6 +134,39 @@ describe("OpenCode ACP policy", () => {
     expect(prepared.OPENCODE_DB).toBe("/tmp/probe/data/opencode/opencode.db");
     for (const agent of ["title", "summary", "compaction"]) {
       expect(JSON.parse(prepared.OPENCODE_CONFIG_CONTENT!).agents[agent].disabled).toBe(true);
+    }
+  });
+
+  it("loads verified regular-file repository instructions up to git root while keeping project config disabled and rejecting symlinks", () => {
+    const outer = mkdtempSync(join(tmpdir(), "opencode-repo-instr-"));
+    try {
+      const secretOutside = join(outer, "outside-secret.md");
+      writeFileSync(secretOutside, "TOP_SECRET");
+      const repoRoot = join(outer, "repo");
+      const nested = join(repoRoot, "packages", "app");
+      mkdirSync(join(repoRoot, ".git"), { recursive: true });
+      mkdirSync(nested, { recursive: true });
+      writeFileSync(join(repoRoot, "AGENTS.md"), "# root agents\n");
+      writeFileSync(join(repoRoot, "CLAUDE.md"), "# root claude\n");
+      writeFileSync(join(repoRoot, "packages", "CLAUDE.md"), "# packages claude\n");
+      symlinkSync(secretOutside, join(nested, "AGENTS.md"));
+      writeFileSync(join(nested, "CLAUDE.md"), "# nested claude\n");
+
+      const child = opencodeAcpPolicy.buildChildEnv!(request, env, nested);
+      expect(child.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1");
+      const config = JSON.parse(child.OPENCODE_CONFIG_CONTENT);
+      // Root AGENTS.md wins over root CLAUDE.md; symlinked nested AGENTS.md is skipped in favor of regular nested CLAUDE.md.
+      expect(config.instructions).toEqual([
+        realpathSync(join(repoRoot, "AGENTS.md")),
+        realpathSync(join(repoRoot, "packages", "CLAUDE.md")),
+        realpathSync(join(nested, "CLAUDE.md")),
+      ]);
+
+      // Discovery calls (empty prompt) do not inject repository instructions.
+      const discovery = opencodeAcpPolicy.buildChildEnv!({ ...request, prompt: "", model: null }, env, nested);
+      expect(JSON.parse(discovery.OPENCODE_CONFIG_CONTENT).instructions).toBeUndefined();
+    } finally {
+      rmSync(outer, { recursive: true, force: true });
     }
   });
 });

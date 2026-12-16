@@ -227,4 +227,50 @@ describe("provider error classification", () => {
       expect(getNextFallbackModel("gpt-5.1-codex", prefs)).toBe("gpt-5.1-codex-mini");
     });
   });
+
+  describe("ACP OpenCode structured error.data.errorName", () => {
+    it("classifies OpenCode provider.rate-limit behind generic 'Provider returned error' as capacity_exhausted and fallback-eligible", () => {
+      // Observed live against OpenRouter upstream 429 on opencode v2.3.2:
+      // OpenCode emits RequestError.internalError({ service: "session", errorName: "provider.rate-limit" }, "Provider returned error").
+      const error = RequestError.internalError(
+        { service: "session", errorName: "provider.rate-limit" },
+        "Provider returned error",
+      );
+      expect(classifyProviderError("opencode", error)).toMatchObject({
+        kind: "capacity_exhausted",
+        reason: "acp:opencodeErrorName:provider.rate-limit",
+      });
+      expect(isFallbackEligibleProviderError(classifyProviderError("opencode", error))).toBe(true);
+      expect(isCapacityExhaustedError(error)).toBe(true);
+    });
+
+    it("classifies OpenCode quota, auth, and transient structured errorName values", () => {
+      for (const name of ["provider.quota", "provider.free-limit", "provider.chatgpt-limit"]) {
+        const err = RequestError.internalError({ service: "session", errorName: name }, "Provider returned error");
+        expect(classifyProviderError("opencode", err).kind).toBe("capacity_exhausted");
+      }
+      expect(classifyProviderError("opencode", RequestError.internalError({ service: "session", errorName: "provider.auth" }, "Provider returned error")).kind)
+        .toBe("auth_required");
+      for (const name of ["provider.transport", "provider.internal", "provider.timeout", "ServerUnavailable", "CatalogNotReady"]) {
+        const err = RequestError.internalError({ service: "session", errorName: name }, "Provider returned error");
+        expect(classifyProviderError("opencode", err).kind).toBe("transient");
+      }
+    });
+
+    it("does not leak OpenCode errorName mapping into other providers or ignore unknown errorName message patterns", () => {
+      const rateLimit = RequestError.internalError({ service: "session", errorName: "provider.rate-limit" }, "Provider returned error");
+      for (const providerId of ["codex", "claude", "grok", "agy", "cursor", "custom-acp"] as const) {
+        expect(classifyProviderError(providerId, rateLimit).kind).toBe("unknown");
+      }
+      // Unknown OpenCode errorName still falls through to message-based classification.
+      const modelMissing = RequestError.internalError(
+        { service: "session", errorName: "provider.invalid-request" },
+        "model not found: openrouter/example/missing",
+      );
+      expect(classifyProviderError("opencode", modelMissing).kind).toBe("model_unavailable");
+      // Prototype keys are never treated as mapped error names.
+      const proto = RequestError.internalError({ service: "session", errorName: "toString" }, "Provider returned error");
+      expect(classifyProviderError("opencode", proto).kind).toBe("unknown");
+    });
+  });
 });

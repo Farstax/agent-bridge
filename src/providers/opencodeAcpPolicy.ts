@@ -1,11 +1,11 @@
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { acpSessionConfigIntents } from "../acp/sessionConfig.js";
 import { runAcpApiKeyProbe } from "./acpAuthProbe.js";
 import { readProviderCredential } from "./runtimeEnvironment.js";
 import type { AcpProviderPolicy } from "./acpRuntime.js";
-import { assertOpenCodeAcpVersion, resolveOpenCodeAcpCommand } from "./opencodeAcpConfig.js";
+import { assertOpenCodeAcpVersion, isHiddenOpenRouterModel, resolveOpenCodeAcpCommand } from "./opencodeAcpConfig.js";
 import type { ProviderInvocationRequest } from "./types.js";
 
 // OpenCode may run tools without an ACP permission request. Keep native
@@ -21,14 +21,117 @@ const openRouterPolicies = [
   { action: "provider.use", resource: "openrouter", effect: "allow" },
 ];
 
-function isolatedConfigEnv(root: string, policies: readonly { action: string; resource: string; effect: string }[], openRouterModel?: string | null): Record<string, string> {
+function isPathInside(root: string, candidate: string): boolean {
+  if (candidate === root) return true;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return candidate.startsWith(prefix);
+}
+
+function safeRealpath(path: string): string | null {
+  try {
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function hasGitBoundary(dir: string): boolean {
+  try {
+    const stat = lstatSync(join(dir, ".git"));
+    return (typeof stat.isDirectory === "function" && stat.isDirectory())
+      || (typeof stat.isFile === "function" && stat.isFile());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * OPENCODE_DISABLE_PROJECT_CONFIG=1 blocks untrusted repo opencode.json files
+ * (which could weaken policies or add plugins/MCPs), but also suppresses
+ * OpenCode's automatic project AGENTS.md discovery. Pass only verified
+ * regular, non-symlink repository instruction files (AGENTS.md, falling back
+ * to CLAUDE.md per directory) strictly within the repo boundary via
+ * OPENCODE_CONFIG_CONTENT.instructions.
+ */
+function discoverRepositoryInstructions(
+  cwd: string | undefined,
+  env: Record<string, string | undefined>,
+): string[] {
+  const trimmedCwd = cwd?.trim();
+  if (!trimmedCwd) return [];
+  const resolvedCwd = safeRealpath(trimmedCwd);
+  if (!resolvedCwd) return [];
+
+  const resolvedHome = safeRealpath(env.HOME?.trim() || homedir());
+  const searchFloor = resolvedHome && isPathInside(resolvedHome, resolvedCwd) ? resolvedHome : null;
+
+  // Walk upward to locate the nearest git repository root without climbing above HOME.
+  let gitRoot: string | null = null;
+  let cursor = resolvedCwd;
+  while (true) {
+    if (hasGitBoundary(cursor)) {
+      gitRoot = cursor;
+      break;
+    }
+    if (searchFloor && cursor === searchFloor) break;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+
+  const stopDir = gitRoot ?? resolvedCwd;
+  const directories: string[] = [];
+  let dir = resolvedCwd;
+  while (true) {
+    directories.push(dir);
+    if (dir === stopDir) break;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  directories.reverse();
+
+  const instructions: string[] = [];
+  const seen = new Set<string>();
+  for (const current of directories) {
+    for (const filename of ["AGENTS.md", "CLAUDE.md"] as const) {
+      const candidate = join(current, filename);
+      try {
+        const stat = lstatSync(candidate);
+        if (typeof stat.isSymbolicLink === "function" && stat.isSymbolicLink()) continue;
+        if (typeof stat.isFile !== "function" || !stat.isFile()) continue;
+      } catch {
+        continue;
+      }
+      const resolved = safeRealpath(candidate);
+      if (!resolved || !isPathInside(stopDir, resolved) || seen.has(resolved)) continue;
+      seen.add(resolved);
+      instructions.push(resolved);
+      // AGENTS.md takes precedence over CLAUDE.md in the same directory.
+      break;
+    }
+  }
+  return instructions;
+}
+
+function isolatedConfigEnv(
+  root: string,
+  policies: readonly { action: string; resource: string; effect: string }[],
+  openRouterModel?: string | null,
+  instructions?: readonly string[],
+): Record<string, string> {
   const agents = openRouterModel === undefined ? {} : {
     agents: Object.fromEntries(["title", "summary", "compaction"].map(agent => [agent,
       openRouterModel ? { model: openRouterModel } : { disabled: true }])),
   };
   return {
     OPENCODE_CONFIG: "",
-    OPENCODE_CONFIG_CONTENT: JSON.stringify({ policies, ...(openRouterModel ? { model: openRouterModel } : {}), ...agents }),
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      policies,
+      ...(openRouterModel ? { model: openRouterModel } : {}),
+      ...agents,
+      ...(instructions && instructions.length > 0 ? { instructions } : {}),
+    }),
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
     OPENCODE_CONFIG_DIR: join(root, "opencode"),
     XDG_CONFIG_HOME: root,
@@ -61,7 +164,7 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
   resolveArgs: (_env, entry) => [...(entry.distribution.binary?.["linux-x86_64"]?.args ?? [])],
   validateRuntime: runtime => assertOpenCodeAcpVersion(runtime.executable),
   qualificationEnvKeys: ["OPENCODE_ACP_COMMAND", "OPENROUTER_API_KEY", "XDG_DATA_HOME"],
-  buildChildEnv(request, env): Record<string, string> {
+  buildChildEnv(request, env, cwd): Record<string, string> {
     const openRouter = usesOpenRouter(request, env);
     const safe = request.executionMode === "safe";
     // Explicit native-account selection must suppress both credential sources.
@@ -69,11 +172,12 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
     if (!safe && !openRouter) return nativeAccountEnv;
     assertManagedConfigHome();
     const dataHome = join(env.HOME?.trim() || homedir(), ".local", "share", "agent-bridge", "opencode-openrouter");
+    const instructions = request.prompt ? discoverRepositoryInstructions(cwd, env) : [];
     return {
       ...isolatedConfigEnv(isolatedConfigHome, [
         ...(safe ? safePolicies : []),
         ...(openRouter ? openRouterPolicies : []),
-      ], openRouter ? request.model : undefined),
+      ], openRouter ? request.model : undefined, instructions),
       OPENCODE_TEST_HOME: env.HOME?.trim() || homedir(),
       // Account data and native sessions remain OpenCode-owned. API-key
       // runs cannot select cached ChatGPT credentials or vice versa.
@@ -104,7 +208,7 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
       maxModelAttempts: 3,
       args: ["acp"],
       env,
-      selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free"),
+      selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free") && !isHiddenOpenRouterModel(value),
       prepareEnv: (root, childEnv) => ({
         ...childEnv,
         ...isolatedConfigEnv(join(root, "config"), [...safePolicies, ...openRouterPolicies], null),

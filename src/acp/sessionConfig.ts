@@ -1,3 +1,5 @@
+import { isHiddenOpenRouterModel } from "../providers/opencodeAcpConfig.js";
+
 export type AcpConfigCategory = "model" | "thought_level" | string;
 
 export interface AcpSessionConfigValueOption {
@@ -232,7 +234,9 @@ const staleValues = new Map<string, readonly AcpStaleSessionConfigValue[]>();
 function normalizeOption(
   value: AcpSessionConfigOptionSnapshot,
   includeCurrentValue = true,
+  providerId?: string,
 ): AcpSessionConfigOptionSnapshot {
+  const filterHidden = providerId === "opencode" && value.category === "model";
   return {
     id: value.id,
     ...(value.name ? { name: value.name } : {}),
@@ -242,11 +246,13 @@ function normalizeOption(
     ...(includeCurrentValue && value.currentValue !== undefined ? { currentValue: value.currentValue } : {}),
     ...(value.options
       ? {
-          options: value.options.map((option) => ({
-            value: option.value,
-            ...(option.name ? { name: option.name } : {}),
-            ...(option.description ? { description: option.description } : {}),
-          })),
+          options: value.options
+            .filter((option) => !filterHidden || !isHiddenOpenRouterModel(option.value))
+            .map((option) => ({
+              value: option.value,
+              ...(option.name ? { name: option.name } : {}),
+              ...(option.description ? { description: option.description } : {}),
+            })),
         }
       : {}),
   };
@@ -286,7 +292,7 @@ export function readPersistedAcpSessionConfigSnapshot(
     if (!record.options.every(isValidPersistedOption)) return null;
     return {
       savedAt: record.savedAt,
-      options: record.options.map((option) => normalizeOption(option, false)),
+      options: record.options.map((option) => normalizeOption(option, false, providerId)),
     };
   } catch {
     return null;
@@ -301,7 +307,7 @@ export function persistAcpSessionConfigSnapshot(
 ): void {
   if (configOptions.length === 0) return;
   // Strip per-session currentValue so one chat's runtime selection never leaks across restarts.
-  const normalized = configOptions.map((option) => normalizeOption(option, false));
+  const normalized = configOptions.map((option) => normalizeOption(option, false, providerId));
   db.setSetting(
     acpConfigSnapshotSettingKey(providerId),
     JSON.stringify({ schemaVersion: ACP_CONFIG_SNAPSHOT_SCHEMA_VERSION, savedAt: now, options: normalized }),
@@ -328,7 +334,7 @@ export function replaceAcpSessionConfigSnapshot(
   stale: readonly AcpStaleSessionConfigValue[] = [],
   savedAt = Date.now(),
 ): void {
-  snapshots.set(providerId, configOptions.map((option) => normalizeOption(option, true)));
+  snapshots.set(providerId, configOptions.map((option) => normalizeOption(option, true, providerId)));
   snapshotSavedAt.set(providerId, savedAt);
   staleValues.set(providerId, stale.map((entry) => ({ ...entry })));
 }

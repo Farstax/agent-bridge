@@ -89,6 +89,12 @@ export function boundedProviderFailureDiagnostic(
     for (const detail of structured) {
       if (!parts.some((part) => part.includes(detail))) uniquePush(parts, `provider: ${detail}`);
     }
+    const errorName = normalized.data && typeof normalized.data === "object"
+      ? (normalized.data as Record<string, unknown>).errorName
+      : undefined;
+    if (typeof errorName === "string" && errorName.trim() && !parts.some((part) => part.includes(errorName.trim()))) {
+      uniquePush(parts, `providerErrorName: ${errorName.trim()}`);
+    }
     current = normalized.cause;
   }
 
