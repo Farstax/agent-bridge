@@ -16,7 +16,7 @@ import type {
 import { Readable, Writable } from "node:stream";
 import { bridgeInitializeRequest } from "./capabilities.js";
 import { mapAcpPermissionRequest } from "./permissions.js";
-import { AcpReplayGate, liveDeliveryText, type AcpObservedUpdate } from "./replay.js";
+import { AcpReplayGate, liveDeliveryMessages, liveDeliveryText, type AcpObservedUpdate } from "./replay.js";
 import { createLogicalPreviewTextStream, reconstructLogicalMessages, renderLogicalMessages } from "./logicalMessages.js";
 import { createAcpEventTrace } from "./eventTrace.js";
 import {
@@ -43,7 +43,7 @@ const IN_BAND_FAILURE_TEXT_MARKERS: Readonly<Record<string, readonly RegExp[]>> 
   agy: [/could not find doneCh for checkpoint/i],
 };
 
-// Agy's complete quota reply: the whole answer is the banner and nothing else,
+// Agy's complete terminal logical message is the banner and nothing else,
 // so a quoted excerpt or an answer discussing quotas never matches.
 const AGY_QUOTA_BANNER =
   /^\s*Usage Limit Reached\s+You have reached your current quota for this period\.(?:\s+Your limit will reset in ((?:\d+ (?:days?|hours?|minutes?)(?:, | and )?)+)\.?)?\s*$/i;
@@ -65,12 +65,12 @@ function relativeResetMs(text: string): number | null {
   return total > 0 ? total : null;
 }
 
-function inBandFailureDiagnostic(providerId: string | undefined, liveText: string): AcpSystemError | null {
+function inBandFailureDiagnostic(providerId: string | undefined, liveText: string, terminalText: string): AcpSystemError | null {
   if (providerId === "agy") {
-    const banner = AGY_QUOTA_BANNER.exec(liveText) ?? AGY_INDIVIDUAL_QUOTA_BANNER.exec(liveText);
+    const banner = AGY_QUOTA_BANNER.exec(terminalText) ?? AGY_INDIVIDUAL_QUOTA_BANNER.exec(terminalText);
     if (banner) {
       const ms = banner[1] ? relativeResetMs(banner[1]) : null;
-      return new AcpSystemError(liveText, "usageLimitExceeded", ms === null ? undefined : new Date(Date.now() + ms).toISOString());
+      return new AcpSystemError(terminalText, "usageLimitExceeded", ms === null ? undefined : new Date(Date.now() + ms).toISOString());
     }
   }
   const markers = providerId ? IN_BAND_FAILURE_TEXT_MARKERS[providerId] : undefined;
@@ -772,9 +772,10 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       if (diagnostic !== null) throw new AcpSystemError(diagnostic);
     }
 
-    const liveText = liveDeliveryText(updates, acpSessionId);
+    const messages = liveDeliveryMessages(updates, acpSessionId);
+    const liveText = renderLogicalMessages(messages);
     if (promptResponse.stopReason !== "cancelled") {
-      const inBandFailure = inBandFailureDiagnostic(input.providerId, liveText);
+      const inBandFailure = inBandFailureDiagnostic(input.providerId, liveText, messages.at(-1)?.text ?? "");
       if (inBandFailure !== null) throw inBandFailure;
     }
     return {
