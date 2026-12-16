@@ -4,58 +4,25 @@ export const CLAUDE_OAUTH_REFRESH_CONTENTION_MARKER =
   "another Claude Code process is refreshing it or exited mid-refresh";
 const CLAUDE_OAUTH_REFRESH_CONTENTION_PATTERN = /another Claude Code process is refreshing it or exited mid-refresh/i;
 
-const CAPACITY_PATTERNS: Readonly<Record<ProviderId, readonly RegExp[]>> = {
-  codex: [
-    /MODEL_CAPACITY_EXHAUSTED/,
-    /No capacity available/i,
-    /rateLimitExceeded/,
-    /RESOURCE_EXHAUSTED/,
-    /quota (?:reached|exceeded)/i,
-    /hit your (?:session |usage |weekly )?limit/i,
-    /session limit/i,
-    /usage limit/i,
-    /\bresets\b/i,
-    /api_error_status"?:\s*429/i,
-  ],
-  claude: [
-    /overloaded_error/i,
-    /\bOverloaded\b/,
-    /api_error_status"?:\s*429/i,
-    /quota (?:reached|exceeded)/i,
-    /hit your (?:session |usage |weekly )?limit/i,
-    /usage limit/i,
-    /rate limit/i,
-  ],
-  agy: [
-    /No capacity available/i,
-    /RESOURCE_EXHAUSTED/,
-    /quota (?:reached|exceeded)/i,
-    /hit your (?:session |usage |weekly )?limit/i,
-    /session limit/i,
-    /usage limit/i,
-    /\bresets\b/i,
-  ],
-  grok: [
-    /No capacity available/i,
-    /RESOURCE_EXHAUSTED/,
-    /quota (?:reached|exceeded)/i,
-    /hit your (?:session |usage |weekly )?limit/i,
-    /usage limit/i,
-    /rate limit/i,
-    /\b402\b.*Payment Required/i,
-    /usage balance exhausted/i,
-  ],
-  cursor: [
-    /No capacity available/i,
-    /RESOURCE_EXHAUSTED/,
-    /quota (?:reached|exceeded)/i,
-    /hit your (?:session |usage |weekly )?limit/i,
-    /usage limit/i,
-    /rate limit/i,
-    /Upgrade your plan to continue/i,
-  ],
-  opencode: [/\brate limit\b/i, /\b429\b/, /quota (?:reached|exceeded)/i, /\b402\b.*Payment Required/i],
-  "custom-acp": [],
+// Shared provider-origin wording must not require scanning other providers.
+const SHARED_CAPACITY_PATTERNS: readonly RegExp[] = [
+  /No capacity available/i,
+  /RESOURCE_EXHAUSTED/,
+  /quota (?:reached|exceeded)/i,
+  /hit your (?:session |usage |weekly )?limit/i,
+  /session limit/i,
+  /usage limit/i,
+  /rate limit/i,
+  /api_error_status"?:\s*429/i,
+];
+
+const CAPACITY_PATTERNS: Partial<Readonly<Record<ProviderId, readonly RegExp[]>>> = {
+  codex: [/MODEL_CAPACITY_EXHAUSTED/, /rateLimitExceeded/, /\bresets\b/i],
+  claude: [/overloaded_error/i, /\bOverloaded\b/],
+  agy: [/\bresets\b/i],
+  grok: [/\b402\b.*Payment Required/i, /usage balance exhausted/i],
+  cursor: [/Upgrade your plan to continue/i],
+  opencode: [/\b429\b/, /\b402\b.*Payment Required/i],
 };
 
 const AUTH_PATTERNS: readonly RegExp[] = [
@@ -228,7 +195,8 @@ export function classifyProviderError(providerId: ProviderId, error: Error | str
   const authReason = matchReason(message, AUTH_PATTERNS);
   if (authReason) return { kind: "auth_required", reason: authReason };
 
-  const capacityReason = matchReason(message, CAPACITY_PATTERNS[providerId]);
+  const capacityReason = matchReason(message, SHARED_CAPACITY_PATTERNS)
+    ?? matchReason(message, CAPACITY_PATTERNS[providerId] ?? []);
   if (capacityReason) return { kind: "capacity_exhausted", reason: capacityReason };
 
   const modelReason = matchReason(message, MODEL_UNAVAILABLE_PATTERNS);
