@@ -686,16 +686,15 @@ export class BridgeEngine {
       const scheduledOccurrenceKeys = [...new Set(messages.map((message) => message.scheduledOccurrenceKey).filter((key): key is string => Boolean(key)))];
       if (scheduledOccurrenceKeys.length > 1) {
         const groupId = primaryMessage.mediaGroupId;
-        const receiptIds = scheduledOccurrenceKeys.flatMap(eventReceiptIds);
+        const receiptIds = scheduledOccurrenceKeys.map(eventReceiptIds);
         if (!this.surfaceIdentity.startsWith("telegram:") || !groupId ||
-            messages.some(message => message.mediaGroupId !== groupId || !message.scheduledOccurrenceKey?.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) ||
-            receiptIds.length !== scheduledOccurrenceKeys.length ||
-            scheduledOccurrenceKeys.some(key => eventReceiptIds(key).length !== 1)) {
+            messages.some(message => message.mediaGroupId !== groupId || !message.scheduledOccurrenceKey) ||
+            receiptIds.some(ids => ids.length !== 1)) {
           throw new Error("interactive group crossed scheduled occurrence boundary");
         }
         // An album is one input and one queue row, but every Telegram update
         // retains its original receipt identity through Run admission and settlement.
-        scheduledOccurrenceKeys.splice(0, scheduledOccurrenceKeys.length, EVENT_RECEIPT_CORRELATION_PREFIX + receiptIds.join(","));
+        scheduledOccurrenceKeys.splice(0, scheduledOccurrenceKeys.length, EVENT_RECEIPT_CORRELATION_PREFIX + receiptIds.flat().join(","));
       }
       const hookCtx: HookContext = { chatId, chatKey, threadId, userId };
 

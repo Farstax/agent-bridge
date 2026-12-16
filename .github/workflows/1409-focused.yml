@@ -20,4 +20,6 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/mediaGroupAttachments.test.ts test/telegramPollAdmission.test.ts test/telegramUnifiedIngress.test.ts test/queueDisposition.test.ts test/eventStore.test.ts
+      - run: npm test -- test/mediaGroupAttachments.test.ts test/telegramPollAdmission.test.ts test/telegramUnifiedIngress.test.ts test/queueDisposition.test.ts test/eventStore.test.ts test/queueDurableRecovery.test.ts test/scheduledRunCorrelationEngine.test.ts test/interactiveCapacityFallback.test.ts test/slackIngress.test.ts test/slackDispatch.test.ts
+      - run: npm run typecheck
+      - run: bash scripts/arch-lint.sh src

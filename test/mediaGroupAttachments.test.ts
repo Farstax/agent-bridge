@@ -3,7 +3,9 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
-import { openDb } from "../src/db.js";
+import { openDb, RUN_CONTINUATION_PREFIX } from "../src/db.js";
+import { adaptTelegramMessage } from "../src/interactiveIngress.js";
+import { SCHEDULED_OCCURRENCE_PREFIX } from "../src/scheduledRunCorrelation.js";
 import { BridgeEngine } from "../src/engine.js";
 import { dispatchUnifiedTelegramUpdate } from "../src/interactiveBot.js";
 import { admitInteractivePolledUpdate, dispatchInteractivePollReceipt } from "../src/telegramPollAdmission.js";
@@ -112,6 +114,7 @@ describe("Telegram media group attachment ownership", () => {
       "notes.txt",
     ]);
     expect(paths).toHaveLength(2);
+    expect(runProviderInvocation.mock.calls[0][4].attachments).toEqual(paths);
     expect(paths.every((value) => !existsSync(value))).toBe(true);
     expectAlbumReceiptsCompleted(db, receiptIds);
     await dispatchPolledAlbum(db, subject);
@@ -177,6 +180,72 @@ describe("Telegram media group attachment ownership", () => {
     expect(retainedPaths!.every((value) => !existsSync(value))).toBe(true);
     expectAlbumReceiptsCompleted(db, receiptIds!);
     db.close();
+  });
+
+  it("recovers one queued album and both receipt identities after reopening the database", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bridge-album-recovery-"));
+    const dbPath = join(dir, "bridge.sqlite");
+    let db = openDb(dbPath);
+    const c = client();
+    const runProviderInvocation = vi.fn().mockResolvedValue(providerResult());
+    let retainedPaths: string[] = [];
+    try {
+      const lane = db.acquireLock("telegram:interactive", "100:7")!;
+      const receiptIds = await dispatchPolledAlbum(db, engine(db, c, runProviderInvocation));
+      const rows = db.dequeueMsgs("telegram:interactive", "100:7");
+      expect(rows).toHaveLength(1);
+      retainedPaths = rows[0].attachments;
+      expect(retainedPaths).toHaveLength(2);
+      db.unlock(lane);
+      db.close();
+
+      db = openDb(dbPath);
+      const recovered = engine(db, c, runProviderInvocation);
+      expect(await recovered.recoverPendingQueue("100:7")).toBe(true);
+      expect(runProviderInvocation).toHaveBeenCalledOnce();
+      expect(runProviderInvocation.mock.calls[0][4].attachments).toEqual(retainedPaths);
+      expectAlbumReceiptsCompleted(db, receiptIds);
+      expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
+      await dispatchPolledAlbum(db, recovered);
+      expect(runProviderInvocation).toHaveBeenCalledOnce();
+    } finally {
+      if (db.raw.open) {
+        BridgeEngine.discardPendingMessages(db, "telegram:interactive", "100:7");
+        db.close();
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+    expect(retainedPaths.every(path => !existsSync(path))).toBe(true);
+  });
+
+  it("reports unexpected album preparation errors once and fails every receipt", async () => {
+    const db = openDb(":memory:");
+    const c = client();
+    const runProviderInvocation = vi.fn();
+    const subject = engine(db, c, runProviderInvocation);
+    try {
+      vi.spyOn(subject, "handleInteractiveMessages").mockRejectedValueOnce(new Error("unexpected preparation error"));
+      const ids = await dispatchPolledAlbum(db, subject);
+      expect(ids.map(id => db.getEventReceipt(id)?.status)).toEqual(["failed", "failed"]);
+      expect(c.sendMessage).toHaveBeenCalledTimes(1);
+      expect(runProviderInvocation).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it.each([SCHEDULED_OCCURRENCE_PREFIX, RUN_CONTINUATION_PREFIX])("keeps independently claimed %s work out of Telegram albums", async prefix => {
+    const db = openDb(":memory:");
+    const c = client();
+    const runProviderInvocation = vi.fn();
+    const subject = engine(db, c, runProviderInvocation);
+    try {
+      const turns = album().map((message, i) => ({
+        ...adaptTelegramMessage(message, "telegram:interactive", "100:7")!,
+        scheduledOccurrenceKey: prefix + String(i + 1),
+      }));
+      await expect(subject.handleInteractiveMessages(turns)).rejects.toThrow("interactive group crossed scheduled occurrence boundary");
+      expect(runProviderInvocation).not.toHaveBeenCalled();
+      expect(c.getFilePath).not.toHaveBeenCalled();
+    } finally { db.close(); }
   });
 
   it("cancels both receipts and removes files when Stop discards a queued album", async () => {

@@ -41,7 +41,7 @@ export interface InteractiveTurnInput {
   mediaGroupId?: string;
   /** Passive, read-only evidence from the same immediate surface conversation. */
   surroundingContext?: InteractiveSurroundingContextMessage[];
-  /** Internal authoritative correlation for a previously claimed scheduled occurrence. */
+  /** Internal authoritative correlation for ingress receipts, scheduled occurrences or continuations. */
   scheduledOccurrenceKey?: string;
   /** Original supervised ordinary wake claimant; never populated from transport input. */
   continuationClaimToken?: string;
