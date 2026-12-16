@@ -30,6 +30,18 @@ describe("Claude weekly limit (2026-10-10 incident)", () => {
 });
 
 describe("provider recovery verdict", () => {
+  it("does not import another provider's private capacity wording into the actual provider", () => {
+    const error = tagged("Upgrade your plan to continue", false);
+    expect(decideProviderRecovery("cursor", error).reason).toBe("capacity");
+    expect(decideProviderRecovery("codex", error)).toMatchObject({
+      classification: { kind: "unknown" }, reason: "provider_transport_failure",
+    });
+  });
+
+  it("recognizes genuinely shared capacity wording without a second provider classification", () => {
+    expect(classifyProviderError("claude", new Error("session limit reached")).kind).toBe("capacity_exhausted");
+    expect(classifyProviderError("codex", new Error("rate limit exceeded")).kind).toBe("capacity_exhausted");
+  });
   it("makes an evidenced provider failure eligible for inspection-first recovery", () => {
     expect(decideProviderRecovery("codex", tagged("Internal error: boom", false)))
       .toMatchObject({ reason: "provider_transport_failure", freshSessionRetry: true });
