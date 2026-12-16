@@ -51,10 +51,7 @@ export function decideProviderRecovery(
     ? error.cause : error;
   const classification = provider ? classifyProviderError(provider, providerError) : classifyAnyProviderError(providerError);
   const authRequired = classification.kind === "auth_required";
-  // Capacity wording is shared across provider CLIs (e.g. "session limit"), so
-  // the category check stays provider-agnostic as it was at every old call site.
-  const capacityExhausted = isFallbackEligibleProviderError(classification)
-    || isFallbackEligibleProviderError(classifyAnyProviderError(providerError));
+  const capacityExhausted = isFallbackEligibleProviderError(classification);
   // Only evidence on this failure establishes provenance; prior attempts
   // cannot turn a subsequent Bridge-local failure into a provider failure.
   const currentEvidence = mergeProviderFailureEvidence(
