@@ -9,11 +9,13 @@ type Env = Record<string, string | undefined>;
 
 export interface ProviderApiKeyAuthCapability {
   readonly envVar: string;
-  readonly verification: "bounded_acp_turn";
+  readonly verification: "bounded_acp_turn" | "key_endpoint";
   readonly notes: string;
 }
 
-type ProviderApiKeyAuthDefinition = Omit<ProviderApiKeyAuthCapability, "verification">;
+type ProviderApiKeyAuthDefinition = Omit<ProviderApiKeyAuthCapability, "verification"> & {
+  readonly verification?: ProviderApiKeyAuthCapability["verification"];
+};
 
 export const PROVIDER_API_KEY_AUTH: Readonly<Record<ManagedProviderId, ProviderApiKeyAuthDefinition>> = {
   codex: {
@@ -38,7 +40,8 @@ export const PROVIDER_API_KEY_AUTH: Readonly<Record<ManagedProviderId, ProviderA
   },
   opencode: {
     envVar: "OPENROUTER_API_KEY",
-    notes: "OpenCode verifies OpenRouter through an isolated bounded ACP turn using an advertised free model.",
+    verification: "key_endpoint",
+    notes: "OpenCode verifies OpenRouter through OpenRouter's GET /api/v1/key metadata endpoint after checking the managed OpenCode binary version.",
   },
 };
 
@@ -79,7 +82,8 @@ export function getProviderApiKeyCapability(provider: string): ProviderApiKeyAut
   if (!Object.prototype.hasOwnProperty.call(PROVIDER_API_KEY_AUTH, provider)) return null;
   const providerId = provider as ManagedProviderId;
   if (!getAcpProviderPolicy(providerId)?.verifyApiKey) return null;
-  return { ...PROVIDER_API_KEY_AUTH[providerId], verification: "bounded_acp_turn" };
+  const definition = PROVIDER_API_KEY_AUTH[providerId];
+  return { ...definition, verification: definition.verification ?? "bounded_acp_turn" };
 }
 
 export function getConfiguredProviderApiKey(provider: ProviderId, env: Env = process.env): string | null {
