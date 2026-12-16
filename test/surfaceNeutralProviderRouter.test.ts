@@ -599,6 +599,51 @@ describe("surface-neutral provider availability (#954)", () => {
     } finally { db.close(); }
   });
 
+  it("inspects AGY partial work through Claude when Codex is known exhausted", async () => {
+    const db = openDb(":memory:");
+    const identity = { surfaceIdentity: "acp:outward", chatKey: "agy-quota" };
+    const runId = "agy-quota-run";
+    db.insertRun(runId, identity, "antigravity");
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey, false)!;
+    const calls: string[] = [];
+    const effects: string[] = [];
+    const reconciliation = { used: false };
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: identity.surfaceIdentity,
+      initialProvider: "antigravity", providerChain: ["antigravity", "codex", "claude"],
+      isProviderAvailable: provider => provider !== "codex",
+      engineForProvider: provider => ({
+        executeSurfaceNeutralTurn: async (turn: any) => {
+          calls.push(provider);
+          expect(turn.runId).toBe(runId);
+          expect(db.getRun(runId).bot).toBe(provider);
+          if (provider === "antigravity") {
+            effects.push("step one");
+            throw attachProviderFailureEvidence(new Error("Individual quota reached. Please upgrade your subscription to increase your limits."), { promptSubmitted: true });
+          }
+          expect(turn.prompt).toContain("Inspect earlier tool effects");
+          expect(effects).toEqual(["step one"]);
+          effects.push("step two");
+          recordRunOutcome(db, {
+            runId, ...identity, provider, status: "complete", detail: "verified both steps",
+            lock: { serviceId: lane.serviceId, runId: lane.runId, acquisitionId: lane.acquisitionId },
+          });
+          return { text: "Verified both steps", sessionId: "claude-session", stopReason: "end_turn" };
+        },
+      }) as any,
+    });
+    try {
+      const result = await router.executeSurfaceNeutralTurn({
+        ...turnInput(vi.fn()), ...identity, runId, laneHandle: lane, reconciliation,
+      });
+      expect(result.text).toBe("Verified both steps");
+      expect(calls).toEqual(["antigravity", "claude"]);
+      expect(effects).toEqual(["step one", "step two"]);
+      expect(reconciliation.used).toBe(true);
+      expect(db.getRun(runId)).toMatchObject({ bot: "claude", outcome_status: "complete" });
+    } finally { db.unlock(lane); db.close(); }
+  });
+
   it("skips an unavailable middle provider after a capacity failure", async () => {
     const { db, router, calls } = routerWith(
       ["codex", "claude", "grok"],
