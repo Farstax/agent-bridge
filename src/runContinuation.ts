@@ -6,7 +6,8 @@
  */
 import { RUN_CONTINUATION_PREFIX, WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type EventReceipt, type ExecutionLaneHandle } from "./db.js";
 import { randomUUID } from "node:crypto";
-import type { InteractiveTurnInput } from "./interactiveIngress.js";
+import { EVENT_RECEIPT_CORRELATION_PREFIX, type InteractiveTurnInput } from "./interactiveIngress.js";
+import { settleQueueCorrelation, type QueueDisposition } from "./queueDisposition.js";
 import type { RouteableBotKind } from "./types.js";
 import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/sessionRuntime.js";
 import { requestCollaborationResumption, collaborationBindingIdentity, cancelCollaborationResumptions, nativeCollaborationRunEvidence } from "./workstreamCollaboration.js";
@@ -445,6 +446,19 @@ export function capacityCompletionProven(db: BridgeDb, wait: RunContinuation): b
     && (wait.outward !== undefined || !db.hasAnyPendingMessageId(wait.surfaceIdentity, wait.chatKey, wait.retainedPendingMessageIds!));
 }
 
+/** Retire the exact capacity-owned queue inputs and their ingress receipts in
+ * the caller's continuation transaction. Other correlation kinds keep their
+ * existing continuation/scheduled settlement owners. */
+function retireCapacityInput(db: BridgeDb, wait: RunContinuation, ids: number[], disposition: QueueDisposition): boolean {
+  const rows = db.dequeueMsgs(wait.surfaceIdentity, wait.chatKey).filter(row => ids.includes(row.id));
+  if (!db.retireQueuedPendingMsgs(wait.surfaceIdentity, wait.chatKey, ids)) return false;
+  for (const row of rows) {
+    if (row.scheduledOccurrenceKey?.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX))
+      settleQueueCorrelation(db, row.scheduledOccurrenceKey, disposition);
+  }
+  return true;
+}
+
 /** A linked successor is the durable disposition, not a new dispatch budget.
  * Reconcile any surviving exact queue receipts before releasing the capacity hold.
  * Called inside the continuation transaction; never take over an existing lane.
@@ -462,7 +476,7 @@ function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, n
     try {
       const rows = db.claimPendingMsgs(lane, ids);
       for (const row of rows) db.releasePendingClaim(lane, row.id);
-      if (rows.length !== ids.length || !db.retireQueuedPendingMsgs(wait.surfaceIdentity, wait.chatKey, ids)) return;
+      if (rows.length !== ids.length || !retireCapacityInput(db, wait, ids, { status: run.status, runId: wait.successorRunId, reason: run.error ?? undefined })) return;
     } finally {
       db.unlock(lane);
     }
@@ -1398,10 +1412,11 @@ export async function scanRunContinuations(
             if (claimantAlive === true || (claimExpiresAtMs > nowMs && claimantAlive !== false)) return null;
           }
 
-          if (ids.length > 0 && !current.expiryDeliveryPending) {
+          const retainedIds = current.retainedPendingMessageIds ?? [];
+          if (retainedIds.length > 0 && !current.expiryDeliveryPending) {
             if (db.hasChatLock(current.chatKey)
-              || db.isAnyPendingMessageClaimed(current.surfaceIdentity, current.chatKey, ids)
-              || !db.retireQueuedPendingMsgs(current.surfaceIdentity, current.chatKey, ids)) return null;
+              || db.isAnyPendingMessageClaimed(current.surfaceIdentity, current.chatKey, retainedIds)
+              || !retireCapacityInput(db, current, retainedIds, { status: "expired", reason: "capacity_wait_expired" })) return null;
           }
 
           const updated: RunContinuation = {
