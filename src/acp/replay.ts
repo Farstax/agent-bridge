@@ -38,11 +38,15 @@ export class AcpReplayGate {
  * reconstructed into logical messages so this and live preview share one
  * boundary contract.
  */
-export function liveDeliveryText(
+export function liveDeliveryMessages(
   updates: readonly AcpObservedUpdate[],
   sessionId?: string,
-): string {
+) {
   const relevant = updates.filter((update) =>
     update.channel === "live" && (!sessionId || update.notification.sessionId === sessionId));
-  return renderLogicalMessages(reconstructLogicalMessages(relevant.map((update) => update.notification.update)));
+  return reconstructLogicalMessages(relevant.map((update) => update.notification.update));
+}
+
+export function liveDeliveryText(updates: readonly AcpObservedUpdate[], sessionId?: string): string {
+  return renderLogicalMessages(liveDeliveryMessages(updates, sessionId));
 }
