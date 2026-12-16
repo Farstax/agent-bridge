@@ -489,9 +489,15 @@ export async function handleUnavailableCliUpdate(
 
 function providerControlTarget(update: TelegramUpdate): { action: "model" | "effort"; targetKind: CliKind } | null {
   const data = String(update.callback_query?.data ?? "");
-  const [action, targetKind] = data.split(":");
-  if ((action !== "model" && action !== "effort") || !isValidCliKind(targetKind)) return null;
-  return { action, targetKind };
+  const [rawAction, targetKind] = data.split(":");
+  if (!isValidCliKind(targetKind)) return null;
+  if (rawAction === "model" || rawAction === "acpm" || rawAction === "acpmd" || rawAction === "acpmp") {
+    return { action: "model", targetKind };
+  }
+  if (rawAction === "effort" || rawAction === "acpe" || rawAction === "acped") {
+    return { action: "effort", targetKind };
+  }
+  return null;
 }
 
 /** Keep Telegram controls on the engine callback path, outside conversational turns. */

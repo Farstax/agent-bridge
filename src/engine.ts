@@ -41,6 +41,7 @@ import { isShutdownRequested } from "./cliSupervisor.js";
 import { MissingAcpAnswerError, supportsProvisionalAnswers } from "./providers/acpRuntime.js";
 import { buildAcpFailureDiagnosticEvent, hasAcpFailureDiagnostic } from "./providers/acpFailureDiagnostic.js";
 import { isAcpBackedBot, providerIdForBotName, supportsReadOnlyBtw } from "./providers/registry.js";
+import { isOpenRouterModelMode } from "./providers/openrouterModels.js";
 import { decideProviderRecovery, type ProviderFallbackReason } from "./providers/recoveryVerdict.js";
 import {
   attachProviderFailureEvidence,
@@ -56,11 +57,17 @@ import { deleteQueuedAttachments, downloadSurfaceAttachment } from "./fileDownlo
 import { cleanOutputDir, prepareOutputDir, uploadOutputFiles } from "./fileOutput.js";
 import { createPollErrorState, planPollError, notePollSuccess } from "./polling.js";
 import { sendSurfaceMessage, sendMessageWithProgress, PreviewCleanupError } from "./messageDelivery.js";
-import { applyModelSelection, buildModelKeyboard, buildModelsText, getCliWorkingDir, readModelPreference } from "./bridge.js";
+import { applyModelSelection, buildModelKeyboard, buildModelsText, findModelKeyboardPage, getCliWorkingDir, readModelPreference } from "./bridge.js";
 import { handleCommand, normalizeCommand, buildTelegramCommands, isAntigravityNarrationVisible } from "./commands.js";
 import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, resolveLaneBusyMessageMode, setLaneBusyMessageMode, type BusyMessageMode } from "./busyMessageMode.js";
 import { applyEffortSelection, buildEffortKeyboard, buildEffortText, resolveDefaultEffort, resolveEffortPreference, storeEffortPreference, type EffortLevel } from "./effort.js";
-import { resolveAcpTelegramConfigCallback } from "./acp/telegramConfigCallback.js";
+import {
+  getAcpSessionConfigOption,
+  hasAcpSessionConfigSnapshot,
+  readPersistedAcpSessionConfigSnapshot,
+  replaceAcpSessionConfigSnapshot,
+} from "./acp/sessionConfig.js";
+import { resolveAcpTelegramConfigCallback, resolveAcpTelegramModelPageCallback } from "./acp/telegramConfigCallback.js";
 import { getCodexUsageText } from "./codexUsage.js";
 import { clearHandoffRequired, isProviderFallbackHandoffRequired } from "./handoffState.js";
 import { createSurfaceNeutralProviderRouter } from "./surfaceNeutralProviderRouter.js";
@@ -2936,6 +2943,50 @@ export class BridgeEngine {
     if (!isRouteableKind(this.kind) || !this.opts.fullConfig) return;
 
     const data = String(callbackQuery?.data || "");
+    if (isAcpBackedBot(this.kind) && !hasAcpSessionConfigSnapshot(this.kind)) {
+      const persisted = readPersistedAcpSessionConfigSnapshot(this.db, this.kind);
+      if (persisted) replaceAcpSessionConfigSnapshot(this.kind, persisted.options, [], persisted.savedAt);
+    }
+
+    const pageNav = resolveAcpTelegramModelPageCallback(data);
+    if (pageNav) {
+      if (pageNav.providerId !== this.kind) return;
+      const messageId = callbackQuery.message?.message_id;
+      const chatId = callbackQuery.message?.chat?.id;
+      const threadId = callbackQuery.message?.message_thread_id;
+      if (!chatId || !messageId) return;
+      if (!getAcpSessionConfigOption(this.kind, "model")) {
+        await this.client.answerCallbackQuery({
+          callback_query_id: callbackQuery.id,
+          text: "That model list has expired. Run /models again.",
+        });
+        return;
+      }
+      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, callbackQuery.message?.chat?.type ?? "private", threadId) };
+      const { value, providerDefault } = readModelPreference(this.db, this.kind, identity);
+      await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
+      await this.client.editMessageText({
+        chat_id: chatId,
+        message_id: messageId,
+        text: buildModelsText(this.kind, {
+          db: this.db,
+          config: this.opts.fullConfig,
+          identity,
+          page: pageNav.page,
+          filter: pageNav.filter,
+        }),
+        reply_markup: buildModelKeyboard(
+          this.kind,
+          this.opts.botConfig.modelPreference,
+          value,
+          providerDefault,
+          false,
+          { page: pageNav.page, filter: pageNav.filter },
+        ),
+      });
+      return;
+    }
+
     const acpSelection = resolveAcpTelegramConfigCallback(data);
     if (acpSelection) {
       if (acpSelection.providerId !== this.kind) return;
@@ -2969,19 +3020,30 @@ export class BridgeEngine {
         return;
       }
 
+      if (acpSelection.useProviderDefault && isOpenRouterModelMode(this.kind)) {
+        await this.client.answerCallbackQuery({
+          callback_query_id: callbackQuery.id,
+          text: "OpenRouter requires selecting a specific model. Run /models again.",
+        });
+        return;
+      }
+
       const next = acpSelection.useProviderDefault ? null : acpSelection.value!;
       const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, callbackQuery.message?.chat?.type ?? "private", threadId) };
       applyModelSelection(this.db, this.kind, next, identity);
+      const page = findModelKeyboardPage(this.kind, next);
       await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
       await this.client.editMessageText({
         chat_id: chatId,
         message_id: messageId,
-        text: buildModelsText(this.kind, { db: this.db, config: this.opts.fullConfig, identity }),
+        text: buildModelsText(this.kind, { db: this.db, config: this.opts.fullConfig, identity, page }),
         reply_markup: buildModelKeyboard(
           this.kind,
           this.opts.botConfig.modelPreference,
           next,
           acpSelection.useProviderDefault,
+          false,
+          { page },
         ),
       });
       await this.sendText(chatId, {

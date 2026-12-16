@@ -22,10 +22,15 @@ import {
   readConfigPreference,
   storeConfigPreference,
   isAcpSessionConfigValueStale,
+  type AcpSessionConfigOptionSnapshot,
 } from "./acp/sessionConfig.js";
-import { buildAcpTelegramConfigCallbackData } from "./acp/telegramConfigCallback.js";
+import {
+  buildAcpTelegramConfigCallbackData,
+  buildAcpTelegramModelPageCallbackData,
+} from "./acp/telegramConfigCallback.js";
 import { isCursorRouteable } from "./providers/cursorAvailability.js";
 import { isGrokRouteable } from "./providers/grokAvailability.js";
+import { formatOpenRouterModelEntries, isOpenRouterModelMode } from "./providers/openrouterModels.js";
 import { isAcpBackedBot } from "./providers/registry.js";
 import { classifyAnyProviderError, classifyProviderError, isFallbackEligibleProviderError } from "./providers/errorClassification.js";
 import { resolveCustomAcpWorkingDir } from "./providers/externalAcpLaunch.js";
@@ -93,18 +98,104 @@ export function applyModelSelection(
   storeConfigPreference(db, kind, "model", modelPreferenceKey(kind, identity), next);
 }
 
+export const TELEGRAM_MODELS_PAGE_SIZE = 10;
+
+export interface ModelMenuOptions {
+  readonly page?: number;
+  readonly filter?: string;
+}
+
+interface AcpModelDisplayEntry {
+  readonly value: string;
+  readonly label: string;
+  readonly displayName: string;
+  readonly group?: string;
+  readonly description?: string;
+  readonly searchText: string;
+}
+
+function resolveAcpModelDisplayEntries(
+  kind: string,
+  option: AcpSessionConfigOptionSnapshot | null,
+): { openRouter: boolean; allowProviderDefault: boolean; entries: AcpModelDisplayEntry[] } {
+  const openRouter = isOpenRouterModelMode(kind);
+  if (openRouter) {
+    const entries = formatOpenRouterModelEntries(option?.options ?? []).map((entry) => ({
+      value: entry.value,
+      label: entry.label,
+      displayName: entry.displayName,
+      group: entry.group,
+      searchText: `${entry.label} ${entry.displayName} ${entry.group} ${entry.tier} ${entry.value}`.toLowerCase(),
+    }));
+    return { openRouter: true, allowProviderDefault: false, entries };
+  }
+  const entries = (option?.options ?? []).map((candidate) => ({
+    value: candidate.value,
+    label: candidate.name ?? candidate.value,
+    displayName: candidate.name ?? candidate.value,
+    ...(candidate.description ? { description: candidate.description } : {}),
+    searchText: `${candidate.name ?? ""} ${candidate.value} ${candidate.description ?? ""}`.toLowerCase(),
+  }));
+  return { openRouter: false, allowProviderDefault: true, entries };
+}
+
+function normalizeModelFilter(filter?: string): string {
+  return String(filter ?? "").trim().replace(/\s+/g, " ");
+}
+
+function filterModelDisplayEntries(
+  entries: readonly AcpModelDisplayEntry[],
+  filter?: string,
+): AcpModelDisplayEntry[] {
+  const normalized = normalizeModelFilter(filter).toLowerCase();
+  if (!normalized) return [...entries];
+  const tokens = normalized.split(" ").filter(Boolean);
+  return entries.filter((entry) => tokens.every((token) => entry.searchText.includes(token)));
+}
+
+function paginateEntries<T>(entries: readonly T[], requestedPage?: number): {
+  page: number;
+  totalPages: number;
+  items: T[];
+} {
+  const totalPages = Math.max(1, Math.ceil(entries.length / TELEGRAM_MODELS_PAGE_SIZE));
+  const page = typeof requestedPage === "number" && Number.isSafeInteger(requestedPage)
+    ? Math.max(0, Math.min(requestedPage, totalPages - 1))
+    : 0;
+  const start = page * TELEGRAM_MODELS_PAGE_SIZE;
+  return {
+    page,
+    totalPages,
+    items: entries.slice(start, start + TELEGRAM_MODELS_PAGE_SIZE),
+  };
+}
+
+export function findModelKeyboardPage(
+  kind: string,
+  value: string | null | undefined,
+  filter?: string,
+): number {
+  if (!value || !isAcpConfigKind(kind)) return 0;
+  const { entries } = resolveAcpModelDisplayEntries(kind, getAcpSessionConfigOption(kind, "model"));
+  const filtered = filterModelDisplayEntries(entries, filter);
+  const index = filtered.findIndex((entry) => entry.value === value);
+  return index >= 0 ? Math.floor(index / TELEGRAM_MODELS_PAGE_SIZE) : 0;
+}
+
 export function buildModelKeyboard(
   kind: string,
   modelPreference: string[],
   currentModel?: string | null,
   providerDefaultSelected = isAcpConfigKind(kind) && hasAcpProviderDefaultIntent(kind, "model"),
   workstream = false,
+  menuOptions?: ModelMenuOptions,
 ): any {
   if (isAcpConfigKind(kind)) {
     const option = getAcpSessionConfigOption(kind, "model");
+    const { allowProviderDefault, entries: allEntries } = resolveAcpModelDisplayEntries(kind, option);
     const currentIsAdvertised = Boolean(
       currentModel
-      && option?.options?.some((candidate) => candidate.value === currentModel)
+      && allEntries.some((candidate) => candidate.value === currentModel)
       && (workstream || !isAcpSessionConfigValueStale(kind, "model", currentModel)),
     );
     const selected = kind === "opencode"
@@ -116,17 +207,48 @@ export function buildModelKeyboard(
         : !workstream && typeof option?.currentValue === "string"
           ? option.currentValue
           : null;
-    const modelButtons = (option?.options ?? []).map((candidate) => [{
-      text: selected === candidate.value ? `✓ ${candidate.name ?? candidate.value}` : (candidate.name ?? candidate.value),
+    if (workstream) {
+      const modelButtons = allEntries.map((candidate) => [{
+        text: selected === candidate.value ? `✓ ${candidate.label}` : candidate.label,
+        callback_data: buildAcpTelegramConfigCallbackData(kind, "model", candidate.value),
+      }]);
+      return {
+        inline_keyboard: [
+          ...modelButtons,
+          ...(allowProviderDefault ? [[{
+            text: providerDefaultSelected ? "✓ Use provider default" : "Use provider default",
+            callback_data: buildAcpTelegramConfigCallbackData(kind, "model", null),
+          }]] : []),
+        ],
+      };
+    }
+
+    const filter = normalizeModelFilter(menuOptions?.filter);
+    const filtered = filterModelDisplayEntries(allEntries, filter);
+    const { page, totalPages, items } = paginateEntries(filtered, menuOptions?.page);
+    const modelButtons = items.map((candidate) => [{
+      text: selected === candidate.value ? `✓ ${candidate.label}` : candidate.label,
       callback_data: buildAcpTelegramConfigCallbackData(kind, "model", candidate.value),
     }]);
+    const navRow: Array<{ text: string; callback_data: string }> = [];
+    if (totalPages > 1) {
+      if (page > 0) {
+        const prevCallback = buildAcpTelegramModelPageCallbackData(kind, page - 1, filter);
+        if (prevCallback) navRow.push({ text: `◀ Prev (${page}/${totalPages})`, callback_data: prevCallback });
+      }
+      if (page + 1 < totalPages) {
+        const nextCallback = buildAcpTelegramModelPageCallbackData(kind, page + 1, filter);
+        if (nextCallback) navRow.push({ text: `Next ▶ (${page + 2}/${totalPages})`, callback_data: nextCallback });
+      }
+    }
     return {
       inline_keyboard: [
         ...modelButtons,
-        [{
+        ...(navRow.length > 0 ? [navRow] : []),
+        ...(allowProviderDefault && !filter ? [[{
           text: providerDefaultSelected ? "✓ Use provider default" : "Use provider default",
           callback_data: buildAcpTelegramConfigCallbackData(kind, "model", null),
-        }],
+        }]] : []),
       ],
     };
   }
@@ -143,7 +265,16 @@ export function buildModelKeyboard(
   };
 }
 
-export function buildModelsText(kind: string, { db, config, identity }: { db: BridgeDb; config: BridgeConfig; identity?: ConversationIdentity }): string {
+export function buildModelsText(
+  kind: string,
+  { db, config, identity, page, filter }: {
+    db: BridgeDb;
+    config: BridgeConfig;
+    identity?: ConversationIdentity;
+    page?: number;
+    filter?: string;
+  },
+): string {
   const bot = (kind in config.bots ? config.bots[kind as BotKind] : undefined) ?? { command: "", modelPreference: [], token: "" };
   const workstream = identity?.surfaceIdentity === "acp:outward";
   const preference = readModelPreference(db, kind, identity);
@@ -162,39 +293,75 @@ export function buildModelsText(kind: string, { db, config, identity }: { db: Br
         available,
       ].join("\n");
     }
-    const advertised = option.options ?? [];
+    const { openRouter, entries: allEntries } = resolveAcpModelDisplayEntries(kind, option);
+    const savedEntry = saved ? allEntries.find((candidate) => candidate.value === saved) : undefined;
     const savedAdvertised = Boolean(
-      saved
-      && advertised.some((candidate) => candidate.value === saved)
+      savedEntry
       && (workstream || !isAcpSessionConfigValueStale(kind, "model", saved)),
     );
-    const current = kind === "opencode" ? saved ?? "no model selected" : providerDefaultSelected
+    const current = kind === "opencode"
+      ? (savedEntry && openRouter ? `${savedEntry.displayName} (${savedEntry.value})` : saved ?? "no model selected")
+      : providerDefaultSelected
       ? `provider default${!workstream && typeof option.currentValue === "string" ? ` (${option.currentValue})` : ""}`
       : savedAdvertised
         ? saved!
         : !workstream && typeof option.currentValue === "string"
           ? option.currentValue
           : "provider default";
-    const available = advertised.length > 0
+    const normalizedFilter = workstream ? "" : normalizeModelFilter(filter);
+    const filtered = filterModelDisplayEntries(allEntries, normalizedFilter);
+    const stale = saved && !savedAdvertised && !providerDefaultSelected
+      ? `\nStored override ${saved} is no longer advertised${kind === "opencode" ? "; select an available model before running" : " and is ignored"}.`
+      : "";
+
+    if (!workstream && normalizedFilter && filtered.length === 0) {
+      return [
+        `[${kind} model settings]`,
+        "",
+        `Current: ${current}`,
+        `No models match "${normalizedFilter}" (${allEntries.length} available).`,
+        "Try /models or /models <search> with a different term.",
+        ...(stale ? [stale.trim()] : []),
+      ].join("\n");
+    }
+
+    const { page: safePage, totalPages, items } = workstream
+      ? { page: 0, totalPages: 1, items: allEntries }
+      : paginateEntries(filtered, page);
+    const paginated = !workstream && (allEntries.length > TELEGRAM_MODELS_PAGE_SIZE || normalizedFilter.length > 0);
+    const start = safePage * TELEGRAM_MODELS_PAGE_SIZE + 1;
+    const end = start + items.length - 1;
+    const listHeading = normalizedFilter
+      ? `Filter "${normalizedFilter}" (${start}-${end} of ${filtered.length}, page ${safePage + 1}/${totalPages}):`
+      : totalPages > 1
+        ? `Showing ${start}-${end} of ${allEntries.length} models (page ${safePage + 1}/${totalPages}):`
+        : "Available:";
+    const available = items.length > 0
       ? [
-          "Available:",
-          ...advertised.map((candidate) => {
-            const label = candidate.name && candidate.name !== candidate.value
-              ? `${candidate.name} (${candidate.value})`
+          listHeading,
+          ...items.map((candidate) => {
+            if (openRouter) {
+              return `- [${candidate.group}] ${candidate.label}`;
+            }
+            const label = candidate.displayName !== candidate.value
+              ? `${candidate.displayName} (${candidate.value})`
               : candidate.value;
             return `- ${candidate.description ? `${label}: ${candidate.description}` : label}`;
           }),
         ].join("\n")
       : "Available: provider-controlled";
-    const stale = saved && !savedAdvertised && !providerDefaultSelected
-      ? `\nStored override ${saved} is no longer advertised${kind === "opencode" ? "; select an available model before running" : " and is ignored"}.`
-      : "";
+    const filterTip = paginated
+      ? (openRouter
+        ? "Tip: use /models <search> to filter (e.g. /models free, /models anthropic)."
+        : "Tip: use /models <search> to filter.")
+      : null;
     return [
       `[${kind} model settings]`,
       "",
       `Current: ${current}`,
       ...(option.description ? [`${option.name ?? "Model"}: ${option.description}`] : []),
       available,
+      ...(filterTip ? [filterTip] : []),
       ...(stale ? [stale.trim()] : []),
       "",
       "Select a model below:",

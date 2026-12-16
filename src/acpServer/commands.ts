@@ -10,8 +10,7 @@ import type { SensorRegistry } from "../sensors/registry.js";
 import type { SensorReport } from "../sensors/types.js";
 import { formatSensorReports } from "../sensors/telegram.js";
 import { supportsReadOnlyBtw } from "../providers/registry.js";
-import { isProviderApiKeyConfigured } from "../providers/apiKeyAuth.js";
-import { isHiddenOpenRouterModel } from "../providers/opencodeAcpConfig.js";
+import { formatOpenRouterModelEntries, isOpenRouterModelMode } from "../providers/openrouterModels.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { OUTWARD_ACP_SURFACE, type OutwardStopResult, type OutwardWorkstreamControl } from "./execution.js";
@@ -352,7 +351,7 @@ export class AcpCommands {
       const result = handleCommand(provider, `/${name}`, { db, chatId: session.conversationId, config, surfaceIdentity: OUTWARD_ACP_SURFACE });
       if (!result || result.kind !== "keyboard_message") throw new Error(`/${name} returned no options`);
       let options = keyboardOptions(result.reply_markup);
-      if (name === "models" && provider === "opencode" && isProviderApiKeyConfigured("opencode")) {
+      if (name === "models" && isOpenRouterModelMode(provider)) {
         // The key authorizes OpenRouter, not another native account or an unspecified default.
         // Preserve the opaque selection token and use the actual advertised ID for cost/group metadata.
         options = formatOpenRouterModelOptions(options);
@@ -410,120 +409,27 @@ function applySettingSelection(db: BridgeDb, provider: RouteableBotKind, name: "
   throw acp.RequestError.invalidParams({ field: "select" }, "option does not match the command");
 }
 
-const OPENROUTER_VENDOR_LABELS: Record<string, string> = {
-  "aion-labs": "Aion Labs",
-  allenai: "AllenAI",
-  amazon: "Amazon",
-  anthropic: "Anthropic",
-  "arcee-ai": "Arcee AI",
-  baidu: "Baidu",
-  bytedance: "ByteDance",
-  cohere: "Cohere",
-  deepcogito: "Deep Cogito",
-  deepseek: "DeepSeek",
-  eleutherai: "EleutherAI",
-  essentialai: "EssentialAI",
-  google: "Google",
-  "ibm-granite": "IBM Granite",
-  inception: "Inception",
-  inflection: "Inflection",
-  kwaipilot: "KwaiPilot",
-  liquid: "Liquid",
-  meta: "Meta",
-  "meta-llama": "Meta",
-  microsoft: "Microsoft",
-  minimax: "MiniMax",
-  mistralai: "Mistral",
-  moonshotai: "Moonshot AI",
-  morph: "Morph",
-  neversleep: "NeverSleep",
-  nousresearch: "Nous Research",
-  nvidia: "NVIDIA",
-  openai: "OpenAI",
-  perplexity: "Perplexity",
-  qwen: "Qwen",
-  rekaai: "Reka",
-  relace: "Relace",
-  sao10k: "Sao10K",
-  stepfun: "StepFun",
-  tencent: "Tencent",
-  thedrummer: "TheDrummer",
-  writer: "Writer",
-  "x-ai": "xAI",
-  xiaomi: "Xiaomi",
-  "z-ai": "Z-AI",
-};
-
-function openRouterVendorGroup(value: string): string {
-  const parts = value.split("/");
-  if (parts.length < 3) return "Other";
-  const rawVendor = parts[1].replace(/^~+/, "").toLowerCase();
-  if (!rawVendor) return "Other";
-  const known = OPENROUTER_VENDOR_LABELS[rawVendor];
-  if (known) return known;
-  return rawVendor
-    .split(/[-_]+/)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(" ");
-}
-
-function cleanOpenRouterDisplayName(rawLabel: string, value: string): string {
-  const cleaned = rawLabel
-    .replace(/^openrouter\//i, "")
-    .replace(/\s*\(free\)\s*$/i, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-  return cleaned || value.replace(/^openrouter\//i, "");
-}
-
-function isOpenRouterFreeModel(value: string): boolean {
-  const lower = value.toLowerCase();
-  return lower.endsWith(":free") || lower === "openrouter/openrouter/free";
-}
-
-function isOpenRouterMetaRouter(value: string): boolean {
-  return value.toLowerCase().startsWith("openrouter/openrouter/");
-}
-
-function openRouterSortRank(option: AcpCommandOption): number {
-  if (option.router && option.tier === "free") return 0;
-  if (option.router) return 1;
-  if (option.tier === "free") return 2;
-  return 3;
-}
-
 export function formatOpenRouterModelOptions(options: readonly AcpCommandOption[]): AcpCommandOption[] {
-  const tokenToValue = new Map<string, string | null>();
-  for (const candidate of getAcpSessionConfigOption("opencode", "model")?.options ?? []) {
+  const byToken = new Map<string, AcpCommandOption>();
+  for (const option of options) byToken.set(option.token, option);
+  const rawOptions = getAcpSessionConfigOption("opencode", "model")?.options ?? [];
+  const tokenCounts = new Map<string, number>();
+  for (const candidate of rawOptions) {
     const token = buildAcpTelegramConfigCallbackData("opencode", "model", candidate.value);
-    const existing = tokenToValue.get(token);
-    if (existing === undefined) tokenToValue.set(token, candidate.value);
-    else if (existing !== candidate.value) tokenToValue.set(token, null);
+    tokenCounts.set(token, (tokenCounts.get(token) ?? 0) + 1);
   }
-  const enriched = options.flatMap((option): AcpCommandOption[] => {
-    const value = tokenToValue.get(option.token) ?? null;
-    if (!value?.startsWith("openrouter/") || isHiddenOpenRouterModel(value)) return [];
-    const router = isOpenRouterMetaRouter(value);
-    const free = isOpenRouterFreeModel(value);
-    const displayName = cleanOpenRouterDisplayName(option.label, value);
-    const group = router ? "Routers" : openRouterVendorGroup(value);
+  return formatOpenRouterModelEntries(rawOptions).flatMap((entry): AcpCommandOption[] => {
+    const token = buildAcpTelegramConfigCallbackData("opencode", "model", entry.value);
+    if (tokenCounts.get(token) !== 1) return [];
+    const option = byToken.get(token);
+    if (!option) return [];
     return [{
       ...option,
-      label: `${displayName} (${free ? "Free" : "Check pricing"})`,
-      displayName,
-      group,
-      tier: free ? "free" : "paid",
-      ...(router ? { router: true } : {}),
+      label: entry.label,
+      displayName: entry.displayName,
+      group: entry.group,
+      tier: entry.tier,
+      ...(entry.router ? { router: true } : {}),
     }];
-  });
-  return enriched.sort((a, b) => {
-    const rankDiff = openRouterSortRank(a) - openRouterSortRank(b);
-    if (rankDiff !== 0) return rankDiff;
-    if (!a.router && a.tier === "paid" && !b.router && b.tier === "paid") {
-      const groupDiff = (a.group ?? "").localeCompare(b.group ?? "", "en", { sensitivity: "base" });
-      if (groupDiff !== 0) return groupDiff;
-    }
-    return (a.displayName ?? a.label).localeCompare(b.displayName ?? b.label, "en", { sensitivity: "base" });
   });
 }

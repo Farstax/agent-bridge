@@ -11,8 +11,14 @@ export interface AcpTelegramConfigCallbackResolution {
   readonly value: string | null;
 }
 
+export interface AcpTelegramModelPageCallbackResolution {
+  readonly providerId: string;
+  readonly page: number;
+  readonly filter: string;
+}
+
 const ACTIONS = {
-  model: { value: "acpm", default: "acpmd" },
+  model: { value: "acpm", default: "acpmd", page: "acpmp" },
   thought_level: { value: "acpe", default: "acped" },
 } as const;
 
@@ -85,4 +91,51 @@ export function resolveAcpTelegramConfigCallback(
   );
   const value = matchedValues.size === 1 ? matchedValues.values().next().value ?? null : null;
   return { providerId, category, useProviderDefault: false, value };
+}
+
+function normalizeModelPageFilter(filter?: string): string {
+  return String(filter ?? "").trim().replace(/\s+/g, " ");
+}
+
+/**
+ * Encode a bounded Telegram pagination callback for `/models`. Returns null if
+ * an unusually long filter cannot fit within Telegram's 64-byte callback limit.
+ */
+export function buildAcpTelegramModelPageCallbackData(
+  providerId: string,
+  page: number,
+  filter?: string,
+): string | null {
+  if (!providerId || !Number.isSafeInteger(page) || page < 0) return null;
+  const normalizedFilter = normalizeModelPageFilter(filter);
+  const callbackData = normalizedFilter
+    ? `${ACTIONS.model.page}:${providerId}:${page}:${normalizedFilter}`
+    : `${ACTIONS.model.page}:${providerId}:${page}`;
+  if (Buffer.byteLength(callbackData, "utf8") > MAX_TELEGRAM_CALLBACK_BYTES) {
+    return null;
+  }
+  return callbackData;
+}
+
+/**
+ * Decode a `/models` pagination callback while preserving colons inside filters
+ * (such as `:free`).
+ */
+export function resolveAcpTelegramModelPageCallback(
+  data: string,
+): AcpTelegramModelPageCallbackResolution | null {
+  const prefix = `${ACTIONS.model.page}:`;
+  if (!data.startsWith(prefix)) return null;
+  const rest = data.slice(prefix.length);
+  const providerEnd = rest.indexOf(":");
+  if (providerEnd <= 0) return null;
+  const providerId = rest.slice(0, providerEnd);
+  const afterProvider = rest.slice(providerEnd + 1);
+  const pageEnd = afterProvider.indexOf(":");
+  const pageRaw = pageEnd === -1 ? afterProvider : afterProvider.slice(0, pageEnd);
+  if (!/^\d+$/.test(pageRaw)) return null;
+  const page = Number(pageRaw);
+  if (!Number.isSafeInteger(page) || page < 0) return null;
+  const filter = pageEnd === -1 ? "" : normalizeModelPageFilter(afterProvider.slice(pageEnd + 1));
+  return { providerId, page, filter };
 }

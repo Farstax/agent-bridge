@@ -7,7 +7,9 @@ import { buildModelKeyboard } from "../src/bridge.js";
 import { buildEffortKeyboard } from "../src/effort.js";
 import {
   buildAcpTelegramConfigCallbackData,
+  buildAcpTelegramModelPageCallbackData,
   resolveAcpTelegramConfigCallback,
+  resolveAcpTelegramModelPageCallback,
 } from "../src/acp/telegramConfigCallback.js";
 
 describe("ACP Telegram config callbacks", () => {
@@ -120,5 +122,29 @@ describe("ACP Telegram config callbacks", () => {
       useProviderDefault: true,
       value: null,
     });
+  });
+
+  it("encodes and decodes bounded /models pagination callbacks including filters with colons", () => {
+    const plain = buildAcpTelegramModelPageCallbackData("opencode", 2);
+    expect(plain).toBe("acpmp:opencode:2");
+    expect(resolveAcpTelegramModelPageCallback(plain!)).toEqual({
+      providerId: "opencode",
+      page: 2,
+      filter: "",
+    });
+
+    const filtered = buildAcpTelegramModelPageCallbackData("opencode", 1, "  google   :free ");
+    expect(filtered).toBe("acpmp:opencode:1:google :free");
+    expect(Buffer.byteLength(filtered!, "utf8")).toBeLessThanOrEqual(64);
+    expect(resolveAcpTelegramModelPageCallback(filtered!)).toEqual({
+      providerId: "opencode",
+      page: 1,
+      filter: "google :free",
+    });
+
+    expect(buildAcpTelegramModelPageCallbackData("opencode", 1, "x".repeat(60))).toBeNull();
+    expect(buildAcpTelegramModelPageCallbackData("opencode", -1)).toBeNull();
+    expect(resolveAcpTelegramModelPageCallback("acpmp:opencode:notanumber")).toBeNull();
+    expect(resolveAcpTelegramModelPageCallback("acpmp::1")).toBeNull();
   });
 });
