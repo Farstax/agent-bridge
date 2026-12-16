@@ -67,7 +67,7 @@ import {
 } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
 import { recoveryCopySurfaceIdentity } from "./db/recoveryCopyIsolation.js";
-import { admitInteractivePolledUpdate, INTERACTIVE_POLL_RECEIPT_SOURCE } from "./telegramPollAdmission.js";
+import { admitInteractivePolledUpdate, dispatchInteractivePollReceipt, INTERACTIVE_POLL_RECEIPT_SOURCE } from "./telegramPollAdmission.js";
 
 loadInteractiveEnvFile();
 
@@ -700,7 +700,7 @@ async function processAdmittedInteractiveUpdate(
 
           if (chatId != null) {
             onDeferred(dispatchUnifiedTelegramUpdate(typedUpdate, chatKey, surfaceIdentity, engines[pref], async (turn) => {
-              await dispatchInteractiveTurnWithFallback(turn, {
+              return dispatchInteractiveTurnWithFallback(turn, {
                 engines,
                 fallbackChain,
                 deferCapacity: true,
@@ -736,40 +736,11 @@ async function processAdmittedInteractiveUpdate(
   }
 }
 
-/** A claimed but uncorrelated receipt is unsafe to blindly replay after a crash. */
-async function dispatchInteractivePollReceipt(receipt: { id: number; payload_json: string }): Promise<void> {
-  if (!db.claimEventReceiptDispatch(receipt.id)) return;
-  let handedOff = false;
-  const finish = (status: "completed" | "failed", errorClass?: string) => {
-    db.finishEventReceipt(receipt.id, {
-      status,
-      ...(errorClass ? { error_class: errorClass } : {}),
-    });
-  };
-  try {
-    const update = JSON.parse(receipt.payload_json) as TelegramUpdate;
-    await processAdmittedInteractiveUpdate(update, (operation) => {
-      handedOff = true;
-      void operation.then(
-        () => finish("completed"),
-        (error) => {
-          console.error("[interactive] deferred Telegram dispatch failed", error);
-          finish("failed", "telegram_dispatch_failed");
-        },
-      );
-    }, receipt.id);
-    if (!handedOff) finish("completed");
-  } catch (error) {
-    console.error("[interactive] Telegram receipt processing failed", error);
-    if (!handedOff) finish("failed", "telegram_processing_failed");
-  }
-}
-
 // A committed receipt never needs Telegram to redeliver it after restart.
 // Re-drive only never-started receipts; do not auto-resubmit a potentially
 // running/side-effecting dispatch after uncertain delivery.
 for (const receipt of db.listEventReceipts(INTERACTIVE_POLL_RECEIPT_SOURCE, ["received"])) {
-  await dispatchInteractivePollReceipt(receipt);
+  await dispatchInteractivePollReceipt(db, receipt, processAdmittedInteractiveUpdate);
 }
 const uncertainPollReceipts = db.listEventReceipts(INTERACTIVE_POLL_RECEIPT_SOURCE, ["dispatching", "run_created"]);
 if (uncertainPollReceipts.length > 0) {
@@ -800,7 +771,7 @@ for (;;) {
       if (admitted.created || admitted.receipt.status === "received") {
         // Command/callback work stays sequential. Provider Runs detach via
         // onDeferred as soon as dispatch starts; polling never awaits the Run.
-        await dispatchInteractivePollReceipt(admitted.receipt);
+        await dispatchInteractivePollReceipt(db, admitted.receipt, processAdmittedInteractiveUpdate);
       }
     }
   } catch (err) {
