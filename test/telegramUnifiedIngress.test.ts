@@ -5,6 +5,15 @@ import { dispatchUnifiedTelegramUpdate, handleUnavailableCliUpdate, isAuthorized
 import { targetTelegramAbortUpdate } from "../src/telegramCommandTarget.js";
 import { busyMessageModeSettingKey } from "../src/busyMessageMode.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
+import {
+  clearAcpSessionConfigSnapshot,
+  persistAcpSessionConfigSnapshot,
+} from "../src/acp/sessionConfig.js";
+import {
+  buildAcpTelegramConfigCallbackData,
+  buildAcpTelegramModelPageCallbackData,
+} from "../src/acp/telegramConfigCallback.js";
+import { readModelPreference } from "../src/bridge.js";
 
 function client() {
   return {
@@ -247,5 +256,96 @@ describe("unified Telegram callback ingress", () => {
       expect(targetTelegramAbortUpdate(message(text, updateId), botUsername)).toBeNull();
     }
     expect(targetTelegramAbortUpdate(message("/reset@CrawlerInteractiveBot", 16), "crawlerinteractivebot")?.message?.text).toBe("/reset");
+  });
+
+  it("paginates and selects OpenRouter models over Telegram callbacks after hydrating persisted snapshot", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    clearAcpSessionConfigSnapshot("opencode");
+    const db = openDb(":memory:");
+    const telegram = client();
+    const runCli = vi.fn();
+    const engine = new BridgeEngine({
+      surfaceIdentity: "telegram:interactive",
+      kind: "opencode",
+      botConfig: { command: "opencode", modelPreference: [] },
+      allowedUserIds: new Set(["42"]),
+      executionMode: "trusted",
+      pollIntervalMs: 1,
+      fullConfig: { bots: { opencode: { command: "opencode", modelPreference: [] } } } as any,
+    }, db, telegram, { runCli });
+    const messageDispatch = vi.fn();
+
+    try {
+      const options = [
+        { value: "openrouter/openrouter/free", name: "openrouter/Free Models Router" },
+        { value: "openrouter/openrouter/auto", name: "openrouter/Auto Router" },
+        { value: "openai/native-model", name: "Native Model" },
+        ...Array.from({ length: 23 }, (_, i) => ({
+          value: `openrouter/anthropic/claude-model-${String(i).padStart(2, "0")}`,
+          name: `openrouter/Claude Model ${String(i).padStart(2, "0")}`,
+        })),
+      ];
+      // Persist only in SQLite (simulating a cold process restart with empty in-memory cache).
+      persistAcpSessionConfigSnapshot(db, "opencode", [{
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        options,
+      }]);
+
+      const page2Cb = buildAcpTelegramModelPageCallbackData("opencode", 1)!;
+      await dispatchUnifiedTelegramUpdate(callback(page2Cb), "100:7", "telegram:interactive", engine, messageDispatch);
+
+      expect(telegram.answerCallbackQuery).toHaveBeenCalledWith({ callback_query_id: `cb-${page2Cb}` });
+      expect(telegram.editMessageText).toHaveBeenCalledTimes(1);
+      const page2Edit = telegram.editMessageText.mock.calls[0][0];
+      expect(page2Edit.text).toContain("page 2/3");
+      expect(page2Edit.text.length).toBeLessThan(4096);
+      const page2Rows = page2Edit.reply_markup.inline_keyboard as Array<Array<{ text: string; callback_data: string }>>;
+      expect(page2Rows.length).toBeLessThanOrEqual(11);
+      expect(page2Rows.at(-1)?.map((b) => b.callback_data)).toEqual(["acpmp:opencode:0", "acpmp:opencode:2"]);
+
+      // Select a model from page 2.
+      const chosenValue = "openrouter/anthropic/claude-model-10";
+      const selectCb = buildAcpTelegramConfigCallbackData("opencode", "model", chosenValue);
+      await dispatchUnifiedTelegramUpdate(callback(selectCb), "100:7", "telegram:interactive", engine, messageDispatch);
+
+      expect(readModelPreference(db, "opencode", { surfaceIdentity: "telegram:interactive", chatKey: "100:7" }).value).toBe(chosenValue);
+      expect(telegram.editMessageText).toHaveBeenCalledTimes(2);
+      const selectEdit = telegram.editMessageText.mock.calls[1][0];
+      expect(selectEdit.text).toContain("page 2/3");
+      expect(selectEdit.text.length).toBeLessThan(4096);
+      const selectButtons = (selectEdit.reply_markup.inline_keyboard as Array<Array<{ text: string }>>).flat();
+      expect(selectButtons.some((b) => b.text === "✓ Claude Model 10 (Check pricing)")).toBe(true);
+      expect(telegram.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        text: expect.stringContaining(chosenValue),
+      }));
+
+      // Reject provider-default and non-OpenRouter callbacks in OpenRouter mode.
+      for (const forbiddenCb of [
+        buildAcpTelegramConfigCallbackData("opencode", "model", null),
+        buildAcpTelegramConfigCallbackData("opencode", "model", "openai/native-model"),
+      ]) {
+        await dispatchUnifiedTelegramUpdate(callback(forbiddenCb), "100:7", "telegram:interactive", engine, messageDispatch);
+        expect(telegram.answerCallbackQuery).toHaveBeenLastCalledWith({
+          callback_query_id: `cb-${forbiddenCb}`,
+          text: "OpenRouter requires selecting an advertised OpenRouter model. Run /models again.",
+        });
+      }
+      expect(readModelPreference(db, "opencode", { surfaceIdentity: "telegram:interactive", chatKey: "100:7" }).value).toBe(chosenValue);
+
+      // Switching active provider makes old OpenCode ACP pagination/model buttons stale.
+      const otherEngine = codexEngine(db, telegram, runCli);
+      await dispatchUnifiedTelegramUpdate(callback(page2Cb), "100:7", "telegram:interactive", otherEngine, messageDispatch);
+      expect(telegram.answerCallbackQuery).toHaveBeenLastCalledWith({
+        callback_query_id: `cb-${page2Cb}`,
+        text: "Stale model menu: active provider is codex. Reopen /models.",
+      });
+    } finally {
+      clearAcpSessionConfigSnapshot("opencode");
+      vi.unstubAllEnvs();
+      db.close();
+    }
   });
 });

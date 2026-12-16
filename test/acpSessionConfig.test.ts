@@ -1,5 +1,5 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runAcpTurn } from "../src/acp/client.js";
 import { buildAcpTelegramConfigCallbackData } from "../src/acp/telegramConfigCallback.js";
 import {
@@ -13,7 +13,7 @@ import {
   replaceAcpSessionConfigSnapshot,
   setAcpProviderDefaultIntent,
 } from "../src/acp/sessionConfig.js";
-import { buildModelKeyboard, buildModelsText } from "../src/bridge.js";
+import { buildModelKeyboard, buildModelsText, handleCommand } from "../src/bridge.js";
 import { buildEffortKeyboard, buildEffortText, resolveEffort } from "../src/effort.js";
 import { loadBotsConfig } from "../src/config.js";
 
@@ -497,5 +497,107 @@ describe("ACP Telegram controls", () => {
       { text: "✓ Use provider default", callback_data: buildAcpTelegramConfigCallbackData("claude", "thought_level", null) },
     ]);
     setAcpProviderDefaultIntent("claude", "thought_level", false);
+  });
+
+  it("paginates, enriches, and filters large OpenRouter /models catalogues for Telegram while preserving outward ACP fullness", () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    const openRouterOptions = [
+      { value: "openrouter/openrouter/auto", name: "openrouter/Auto Router" },
+      { value: "openrouter/openrouter/free", name: "openrouter/Free Models Router" },
+      { value: "openrouter/scaledown/toolcall:free", name: "openrouter/Toolcall (free)" },
+      { value: "openrouter/google/gemma-4-26b-a4b-it:free", name: "openrouter/Gemma 4 26B A4B (free)" },
+      { value: "openrouter/nvidia/nemotron-3.5-lightning:free", name: "openrouter/Nemotron 3.5 Lightning (free)" },
+      { value: "openrouter/~anthropic/claude-opus-4.6", name: "openrouter/Claude Opus 4.6" },
+      { value: "openai/native-account-model", name: "Native Account Model" },
+      ...Array.from({ length: 330 }, (_, index) => ({
+        value: `openrouter/vendor-${String(index % 15).padStart(2, "0")}/model-${String(index).padStart(3, "0")}`,
+        name: `openrouter/Model ${String(index).padStart(3, "0")}`,
+      })),
+    ];
+    replaceAcpSessionConfigSnapshot("opencode", [{
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      options: openRouterOptions,
+    }]);
+
+    try {
+      const config = { bots: loadBotsConfig({}) } as any;
+      const db = { getSetting: () => null } as any;
+
+      const firstPage = handleCommand("opencode", "/models", {
+        db,
+        chatId: "-1001:2",
+        config,
+        surfaceIdentity: "telegram:interactive",
+      });
+      expect(firstPage?.kind).toBe("keyboard_message");
+      if (firstPage?.kind !== "keyboard_message") return;
+
+      expect(firstPage.text.length).toBeLessThan(4096);
+      const markupBytes = Buffer.byteLength(JSON.stringify(firstPage.reply_markup), "utf8");
+      expect(markupBytes).toBeLessThan(4096);
+      const rows = firstPage.reply_markup.inline_keyboard as Array<Array<{ text: string; callback_data: string }>>;
+      expect(rows.length).toBeLessThanOrEqual(11);
+      expect(rows.flat().every((button) => Buffer.byteLength(button.callback_data, "utf8") <= 64)).toBe(true);
+      expect(rows[0][0].text).toBe("Free Models Router (Free)");
+      expect(rows[1][0].text).toBe("Auto Router (Check pricing)");
+      expect(rows[2][0].text).toBe("Gemma 4 26B A4B (Free)");
+      expect(rows[3][0].text).toBe("Nemotron 3.5 Lightning (Free)");
+      expect(rows.flat().some((button) => button.text.includes("Use provider default"))).toBe(false);
+      expect(rows.flat().some((button) => button.text.includes("Native Account"))).toBe(false);
+      expect(rows.flat().some((button) => button.text.includes("Toolcall"))).toBe(false);
+      expect(rows.at(-1)?.some((button) => button.callback_data.startsWith("acpmp:opencode:1"))).toBe(true);
+
+      const filtered = handleCommand("opencode", "/models anthropic", {
+        db,
+        chatId: "-1001:2",
+        config,
+        surfaceIdentity: "telegram:interactive",
+      });
+      expect(filtered?.kind).toBe("keyboard_message");
+      if (filtered?.kind !== "keyboard_message") return;
+      const filteredButtons = (filtered.reply_markup.inline_keyboard as Array<Array<{ text: string }>>).flat();
+      expect(filteredButtons.map((b) => b.text)).toEqual(["Claude Opus 4.6 (Check pricing)"]);
+
+      const freeOnly = handleCommand("opencode", "/models :free", {
+        db,
+        chatId: "-1001:2",
+        config,
+        surfaceIdentity: "telegram:interactive",
+      });
+      expect(freeOnly?.kind).toBe("keyboard_message");
+      if (freeOnly?.kind !== "keyboard_message") return;
+      const freeButtons = (freeOnly.reply_markup.inline_keyboard as Array<Array<{ text: string }>>).flat();
+      expect(freeButtons.map((b) => b.text)).toEqual([
+        "Gemma 4 26B A4B (Free)",
+        "Nemotron 3.5 Lightning (Free)",
+      ]);
+
+      const noMatch = handleCommand("opencode", "/models nonexistent-xyz", {
+        db,
+        chatId: "-1001:2",
+        config,
+        surfaceIdentity: "telegram:interactive",
+      });
+      expect(noMatch?.kind).toBe("message");
+      if (noMatch?.kind === "message") {
+        expect(noMatch.text).toContain("No models match");
+      }
+
+      const outward = handleCommand("opencode", "/models", {
+        db,
+        chatId: "acp:c1",
+        config,
+        surfaceIdentity: "acp:outward",
+      });
+      expect(outward?.kind).toBe("keyboard_message");
+      if (outward?.kind !== "keyboard_message") return;
+      expect(outward.reply_markup.inline_keyboard.length).toBeGreaterThan(300);
+    } finally {
+      clearAcpSessionConfigSnapshot("opencode");
+      vi.unstubAllEnvs();
+    }
   });
 });

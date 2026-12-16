@@ -234,12 +234,18 @@ export function handleCommand(
     const bot = (kind in config.bots ? config.bots[kind as BotKind] : undefined) ?? { command: "", modelPreference: [], token: "" };
     const identity = { surfaceIdentity, chatKey: chatId };
     const workstream = surfaceIdentity === "acp:outward";
+    const filter = workstream ? "" : String(prompt || "").trim().replace(/^\/models\S*\s*/i, "").trim();
     const { value, providerDefault } = readModelPreference(db, kind, identity);
     const current = value ?? (workstream && kind !== "opencode" && !providerDefault ? bot.modelPreference[0] : null);
+    const modelsText = buildModelsText(kind, { db, config, identity, filter });
+    const replyMarkup = buildModelKeyboard(kind, bot.modelPreference, current, providerDefault, workstream, { filter });
+    if (!workstream && Array.isArray(replyMarkup?.inline_keyboard) && replyMarkup.inline_keyboard.length === 0) {
+      return { kind: "message", text: modelsText };
+    }
     return {
       kind: "keyboard_message",
-      text: buildModelsText(kind, { db, config, identity }),
-      reply_markup: buildModelKeyboard(kind, bot.modelPreference, current, providerDefault, workstream),
+      text: modelsText,
+      reply_markup: replyMarkup,
     };
   }
 
