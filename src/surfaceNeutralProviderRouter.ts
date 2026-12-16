@@ -128,6 +128,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           freshProviderSession: attemptMode !== "initial"
             || (input.requireBoundProviderSession === true && provider !== options.initialProvider),
           reconciliation,
+          recoveryInspectionAttempt: priorEvidence?.promptSubmitted === true,
           suppressTransientRetry: reconciliation.used || attemptMode === "recovery" || input.suppressTransientRetry,
           eventContext: { ...input.eventContext, bot: provider },
           // BridgeEngine emits run.started for every actual CLI process,
@@ -156,6 +157,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         };
         try {
           const result = await engine.executeSurfaceNeutralTurn(providerInput);
+          if (providerInput.recoveryInspectionAttempt) reconciliation.used = true;
           const completed = [...attemptEvents].reverse().find(
             (event): event is Extract<BridgeEvent, { type: "run.completed" }> => event.type === "run.completed",
           );
