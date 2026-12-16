@@ -30,6 +30,8 @@ import {
   linkCapacityContinuationRun,
 } from "../src/runContinuation.js";
 import { BridgeEngine } from "../src/engine.js";
+import { EVENT_RECEIPT_CORRELATION_PREFIX } from "../src/interactiveIngress.js";
+import { admitInteractivePolledUpdate } from "../src/telegramPollAdmission.js";
 
 const paths: string[] = [];
 
@@ -46,6 +48,23 @@ function requestForActiveRun(
 ) {
   db.insertRun(input.originRunId, { surfaceIdentity: input.surfaceIdentity, chatKey: input.chatKey }, input.provider);
   return requestRunContinuation(db, input, nowMs);
+}
+
+function enqueueReceiptAlbum(db: ReturnType<typeof openDb>, chatKey = "123") {
+  const receiptIds = [1, 2].map(updateId => {
+    const { receipt } = admitInteractivePolledUpdate(db, "codex", {
+      update_id: updateId,
+      message: { message_id: updateId, chat: { id: Number(chatKey), type: "private" }, from: { id: 42 },
+        media_group_id: "album", caption: "original task" } as any,
+    });
+    expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+    return receipt.id;
+  });
+  const id = db.enqueueMsg("telegram:interactive", chatKey, {
+    prompt: "original task", chatId: Number(chatKey), chatType: "private",
+    scheduledOccurrenceKey: EVENT_RECEIPT_CORRELATION_PREFIX + receiptIds.join(","),
+  });
+  return { id, receiptIds };
 }
 
 function completeOriginRun(db: ReturnType<typeof openDb>, runId: string): void {
@@ -760,6 +779,7 @@ describe("ordinary Run continuation", () => {
 
   it("expires the original capacity lifetime without dispatching and reports it once", async () => {
     const { db } = setup();
+    const { id, receiptIds } = enqueueReceiptAlbum(db);
     const continuation = requestForActiveRun(db, {
       originRunId: "run-capacity-expiry",
       surfaceIdentity: "telegram:interactive",
@@ -768,12 +788,16 @@ describe("ordinary Run continuation", () => {
       reason: "all permitted providers are temporarily at capacity",
       afterSeconds: 5,
       capacityWait: true,
+      retainedPendingMessageIds: [id],
     }, 1_000);
+    for (const receiptId of receiptIds) db.linkEventReceiptRun(receiptId, continuation.originRunId);
     expect(db.updateRunFailed(continuation.originRunId, "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
     const expired = vi.fn();
     await scanRunContinuations(db, "telegram:interactive", vi.fn(), Date.parse(continuation.expiresAt), { onCapacityExpired: expired });
     expect(expired).toHaveBeenCalledTimes(1);
     expect(listRunContinuations(db)[0]).toEqual(expect.objectContaining({ state: "expired" }));
+    expect(db.hasAnyPendingMessageId("telegram:interactive", "123", [id])).toBe(false);
+    expect(receiptIds.map(id => db.getEventReceipt(id)?.status)).toEqual(["failed", "failed"]);
     db.close();
   });
 
@@ -1336,12 +1360,13 @@ describe("ordinary Run continuation", () => {
   it.each(["done", "failed", "cancelled"] as const)("retires a retained receipt after its linked successor is terminal (%s)", async (status) => {
     const { db, path } = setup();
     const identity = { surfaceIdentity: "telegram:interactive", chatKey: "123" };
-    const id = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "original task", chatId: 123, chatType: "private" });
+    const { id, receiptIds } = enqueueReceiptAlbum(db);
     const otherId = db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "unrelated task", chatId: 123, chatType: "private" });
     const wait = requestForActiveRun(db, {
       ...identity, originRunId: "retained-origin", provider: "codex", reason: "capacity wait",
       afterSeconds: 5, capacityWait: true, retainedPendingMessageIds: [id],
     }, 1_000);
+    for (const receiptId of receiptIds) db.linkEventReceiptRun(receiptId, wait.originRunId);
     db.updateRunFailed(wait.originRunId, "MODEL_CAPACITY_EXHAUSTED");
     const claim = claimDueRunContinuation(db, wait.id, 6_000, { leaseMs: 500 })!;
     db.insertRun("retained-successor", identity, "codex");
@@ -1359,6 +1384,8 @@ describe("ordinary Run continuation", () => {
       expect(listRunContinuations(reopened)[0].state).toBe(status === "done" ? "completed" : status);
       expect(reopened.hasAnyPendingMessageId(identity.surfaceIdentity, identity.chatKey, [id])).toBe(false);
       expect(reopened.hasAnyPendingMessageId(identity.surfaceIdentity, identity.chatKey, [otherId])).toBe(true);
+      expect(receiptIds.map(id => reopened.getEventReceipt(id)?.status)).toEqual([status === "done" ? "completed" : status, status === "done" ? "completed" : status]);
+      expect(receiptIds.map(id => reopened.getEventReceipt(id)?.result_reference)).toEqual(["retained-successor", "retained-successor"]);
     } finally { reopened.close(); }
   });
 
