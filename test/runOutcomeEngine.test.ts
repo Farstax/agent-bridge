@@ -111,15 +111,14 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
 }
 
 describe("ordinary Run objective settlement", () => {
-  it("reports missing objective status independently after provider recovery and preserves the answer", async () => {
+  it("does not grant a second reconciliation after provider recovery and preserves the answer", async () => {
     const { db, engine, handle, invocation } = fixture("missing-twice");
     try {
       const result = await engine.executePromptAsync(
         "Complete the task", null, "chat", { reconciliation: { used: true } },
         () => {}, [], undefined, "run-one", null, "chat", handle,
       );
-      expect(invocation).toHaveBeenCalledTimes(2);
-      expect(invocation.mock.calls[1][4].prompt).toContain("missing outcome reconciliation");
+      expect(invocation).toHaveBeenCalledTimes(1);
       expect(result.text).toContain("Original user-facing answer");
       expect(result.text).toMatch(/completion is unconfirmed/i);
       expect(db.getRun("run-one").outcome_status).toBeNull();
