@@ -9,6 +9,7 @@ import {
   getAcpSessionConfigOption,
   hasAcpProviderDefaultIntent,
   planAcpSessionConfig,
+  readPersistedAcpSessionConfigSnapshot,
   replaceAcpSessionConfigSnapshot,
   setAcpProviderDefaultIntent,
 } from "../src/acp/sessionConfig.js";
@@ -414,6 +415,46 @@ it("uses config replayed during session/load when the load response omits config
     expect(resumed.sessionMode).toBe("resume");
     expect(resumed.acpSessionId).toBe("session-1");
     expect(calls).toEqual([]);
+  });
+
+  it("filters hidden OpenRouter models from live and persisted opencode snapshots", () => {
+    const store = new Map<string, string>();
+    const db = {
+      getSetting: (k: string) => store.get(k) ?? null,
+      setSetting: (k: string, v: string | null) => {
+        if (v === null) store.delete(k);
+        else store.set(k, v);
+      },
+    };
+    const now = Date.now();
+    // Simulate a pre-existing SQLite snapshot containing openrouter/scaledown/toolcall:free.
+    store.set("$acp:config-snapshot:opencode", JSON.stringify({
+      schemaVersion: 1,
+      savedAt: now,
+      options: [{
+        id: "model",
+        type: "select",
+        category: "model",
+        options: [
+          { value: "openrouter/openrouter/free", name: "openrouter/Free Models Router" },
+          { value: "openrouter/scaledown/toolcall:free", name: "openrouter/Toolcall (free)" },
+        ],
+      }],
+    }));
+    const hydrated = readPersistedAcpSessionConfigSnapshot(db, "opencode", now + 1000);
+    expect(hydrated?.options[0]?.options?.map((o) => o.value)).toEqual(["openrouter/openrouter/free"]);
+
+    replaceAcpSessionConfigSnapshot("opencode", [{
+      id: "model",
+      type: "select",
+      category: "model",
+      options: [
+        { value: "openrouter/openrouter/free", name: "openrouter/Free Models Router" },
+        { value: "openrouter/scaledown/toolcall:free", name: "openrouter/Toolcall (free)" },
+      ],
+    }]);
+    expect(getAcpSessionConfigOption("opencode", "model")?.options?.map((o) => o.value)).toEqual(["openrouter/openrouter/free"]);
+    clearAcpSessionConfigSnapshot("opencode");
   });
 });
 

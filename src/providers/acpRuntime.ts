@@ -106,6 +106,7 @@ export interface AcpProviderPolicy {
   readonly buildChildEnv?: (
     request: ProviderInvocationRequest,
     env: Record<string, string | undefined>,
+    cwd?: string,
   ) => Record<string, string>;
   /** Standard ACP session metadata/mode/config selected from Bridge provider policy. */
   readonly sessionSettings?: (
@@ -576,7 +577,7 @@ export async function runResolvedAcpProviderTurn(
   let sessionSettings: ReturnType<NonNullable<typeof policy.sessionSettings>> | undefined;
   try {
     policy.validateRuntime?.(runtime, effectiveEnv);
-    providerEnv = policy.buildChildEnv?.(request, effectiveEnv) ?? {};
+    providerEnv = policy.buildChildEnv?.(request, effectiveEnv, cwd) ?? {};
     sessionSettings = policy.sessionSettings?.(request, effectiveEnv, cwd);
   } catch (error) {
     throw attachProviderFailureEvidence(redactAcpFailure(error, effectiveEnv), { promptSubmitted: false });

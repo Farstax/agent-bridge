@@ -488,6 +488,8 @@ interface QualificationStructuredErrorData {
   readonly errorInfo?: string | Readonly<Record<string, unknown>>;
   /** Compatibility alias supplied by the Codex ACP adapter. */
   readonly codexErrorInfo?: string | Readonly<Record<string, unknown>>;
+  /** Structured service error name supplied by OpenCode ACP. */
+  readonly errorName?: string;
 }
 
 function qualificationDiagnostic(error: Error, env: QualificationEnv): string {
@@ -495,7 +497,7 @@ function qualificationDiagnostic(error: Error, env: QualificationEnv): string {
   const structured = data && typeof data === "object"
     ? data as QualificationStructuredErrorData
     : null;
-  const info = structured?.errorInfo ?? structured?.codexErrorInfo;
+  const info = structured?.errorInfo ?? structured?.codexErrorInfo ?? structured?.errorName;
   const infoLabel = typeof info === "string"
     ? info
     : info && typeof info === "object"

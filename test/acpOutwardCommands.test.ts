@@ -195,6 +195,7 @@ describe("outward ACP commands", () => {
         options: [
           { value: "openrouter/openai/gpt-5", name: "openrouter/GPT-5" },
           { value: "openrouter/scaledown/toolcall:free", name: "openrouter/Toolcall (free)" },
+          { value: "openrouter/nvidia/nemotron-3.5-lightning:free", name: "openrouter/Nemotron 3.5 Lightning (free)" },
           { value: "openrouter/openrouter/auto", name: "openrouter/Auto Router" },
           { value: "openrouter/openrouter/free", name: "openrouter/Free Models Router" },
           { value: "openrouter/~anthropic/claude-opus-4.6", name: "openrouter/Claude Opus 4.6" },
@@ -216,7 +217,7 @@ describe("outward ACP commands", () => {
       { label: "Free Models Router (Free)", displayName: "Free Models Router", group: "Routers", tier: "free", router: true },
       { label: "Auto Router (Check pricing)", displayName: "Auto Router", group: "Routers", tier: "paid", router: true },
       { label: "Gemma 4 26B A4B (Free)", displayName: "Gemma 4 26B A4B", group: "Google", tier: "free", router: undefined },
-      { label: "Toolcall (Free)", displayName: "Toolcall", group: "Scaledown", tier: "free", router: undefined },
+      { label: "Nemotron 3.5 Lightning (Free)", displayName: "Nemotron 3.5 Lightning", group: "NVIDIA", tier: "free", router: undefined },
       { label: "Claude Opus 4.6 (Check pricing)", displayName: "Claude Opus 4.6", group: "Anthropic", tier: "paid", router: undefined },
       { label: "Llama 4 Scout (Check pricing)", displayName: "Llama 4 Scout", group: "Meta", tier: "paid", router: undefined },
       { label: "GPT-5 (Check pricing)", displayName: "GPT-5", group: "OpenAI", tier: "paid", router: undefined },

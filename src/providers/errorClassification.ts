@@ -152,6 +152,7 @@ interface AcpStructuredErrorData {
   readonly message?: string;
   readonly details?: string;
   readonly codexErrorInfo?: string | Readonly<Record<string, unknown>>;
+  readonly errorName?: string;
   readonly additionalDetails?: string;
 }
 
@@ -186,10 +187,33 @@ function classifyAcpCodexErrorInfo(data: AcpStructuredErrorData): ProviderErrorC
   return { kind: ACP_CODEX_STRUCTURED_ERROR_INFO_KIND[key] ?? "unknown", reason: `acp:codexErrorInfo:${key}` };
 }
 
+const ACP_OPENCODE_ERROR_NAME_KIND: Readonly<Record<string, ProviderErrorClassification["kind"]>> = {
+  "provider.rate-limit": "capacity_exhausted",
+  "provider.quota": "capacity_exhausted",
+  "provider.free-limit": "capacity_exhausted",
+  "provider.chatgpt-limit": "capacity_exhausted",
+  "provider.auth": "auth_required",
+  "provider.transport": "transient",
+  "provider.internal": "transient",
+  "provider.timeout": "transient",
+  ServerUnavailable: "transient",
+  CatalogNotReady: "transient",
+};
+
+function classifyAcpOpenCodeErrorName(data: AcpStructuredErrorData): ProviderErrorClassification | null {
+  const errorName = data.errorName;
+  if (typeof errorName !== "string" || !Object.hasOwn(ACP_OPENCODE_ERROR_NAME_KIND, errorName)) return null;
+  return { kind: ACP_OPENCODE_ERROR_NAME_KIND[errorName], reason: `acp:opencodeErrorName:${errorName}` };
+}
+
 export function classifyProviderError(providerId: ProviderId, error: Error | string): ProviderErrorClassification {
   const data = acpErrorData(error);
   if (data?.codexErrorInfo !== undefined) {
     const structured = classifyAcpCodexErrorInfo(data);
+    if (structured) return structured;
+  }
+  if (providerId === "opencode" && data?.errorName !== undefined) {
+    const structured = classifyAcpOpenCodeErrorName(data);
     if (structured) return structured;
   }
   if (providerId === "claude" && isClaudeOAuthRefreshContention(error)) {

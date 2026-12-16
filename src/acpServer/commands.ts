@@ -11,6 +11,7 @@ import type { SensorReport } from "../sensors/types.js";
 import { formatSensorReports } from "../sensors/telegram.js";
 import { supportsReadOnlyBtw } from "../providers/registry.js";
 import { isProviderApiKeyConfigured } from "../providers/apiKeyAuth.js";
+import { isHiddenOpenRouterModel } from "../providers/opencodeAcpConfig.js";
 import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { OUTWARD_ACP_SURFACE, type OutwardStopResult, type OutwardWorkstreamControl } from "./execution.js";
@@ -502,7 +503,7 @@ export function formatOpenRouterModelOptions(options: readonly AcpCommandOption[
   }
   const enriched = options.flatMap((option): AcpCommandOption[] => {
     const value = tokenToValue.get(option.token) ?? null;
-    if (!value?.startsWith("openrouter/")) return [];
+    if (!value?.startsWith("openrouter/") || isHiddenOpenRouterModel(value)) return [];
     const router = isOpenRouterMetaRouter(value);
     const free = isOpenRouterFreeModel(value);
     const displayName = cleanOpenRouterDisplayName(option.label, value);
