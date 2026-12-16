@@ -244,7 +244,7 @@ describe("provider API-key authentication", () => {
     };
     expect(getProviderApiKeyCapability(provider)).toMatchObject({
       envVar: "OPENROUTER_API_KEY",
-      verification: "bounded_acp_turn",
+      verification: "key_endpoint",
     });
     // Use the existing probe seam; this does not establish real upstream auth.
     const bot = "opencode" as Parameters<typeof filterProviderCredentialEnv>[0];

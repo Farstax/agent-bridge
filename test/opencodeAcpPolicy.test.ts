@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ProviderInvocationRequest } from "../src/providers/types.js";
-import { opencodeAcpPolicy } from "../src/providers/opencodeAcpPolicy.js";
+import { OPENROUTER_KEY_INFO_URL, opencodeAcpPolicy, verifyOpenRouterApiKey } from "../src/providers/opencodeAcpPolicy.js";
+import { assertOpenCodeAcpVersion } from "../src/providers/opencodeAcpConfig.js";
 import { runAcpApiKeyProbe } from "../src/providers/acpAuthProbe.js";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -121,19 +122,59 @@ describe("OpenCode ACP policy", () => {
     }
   });
 
-  it("verifies credentials only through a free OpenRouter model, not paid or other accounts", async () => {
-    await opencodeAcpPolicy.verifyApiKey!(env);
-    const options = vi.mocked(runAcpApiKeyProbe).mock.calls[0][0];
-    expect(options.selectModel!("openrouter/example/model:free")).toBe(true);
-    expect(options.selectModel!("openrouter/scaledown/toolcall:free")).toBe(false);
-    expect(options.selectModel!("openrouter/example/model")).toBe(false);
-    expect(options.selectModel!("openai/example:free")).toBe(false);
-    expect(options.selectModel!("openrouter/free")).toBe(false);
-    const prepared = options.prepareEnv!("/tmp/probe", { ...env, OPENCODE_DB: "/home/test/native/opencode.db" });
-    expect(prepared.XDG_DATA_HOME).toBe("/tmp/probe/data");
-    expect(prepared.OPENCODE_DB).toBe("/tmp/probe/data/opencode/opencode.db");
-    for (const agent of ["title", "summary", "compaction"]) {
-      expect(JSON.parse(prepared.OPENCODE_CONFIG_CONTENT!).agents[agent].disabled).toBe(true);
+  it("verifies OpenRouter keys via GET /api/v1/key after checking the managed OpenCode version without invoking a model", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ data: { label: "sk-or-...", is_free_tier: true } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    try {
+      await opencodeAcpPolicy.verifyApiKey!(env);
+      expect(assertOpenCodeAcpVersion).toHaveBeenCalledWith("/managed/opencode");
+      expect(runAcpApiKeyProbe).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchSpy.mock.calls[0];
+      expect(url).toBe(OPENROUTER_KEY_INFO_URL);
+      expect(init).toMatchObject({
+        method: "GET",
+        redirect: "error",
+        headers: { Authorization: "Bearer test-key", Accept: "application/json" },
+      });
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("fails closed before network calls when OpenCode version check fails or key is blank", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      await expect(opencodeAcpPolicy.verifyApiKey!({ HOME: "/home/test", OPENROUTER_API_KEY: "   " }))
+        .rejects.toThrow(/authentication required/);
+      vi.mocked(assertOpenCodeAcpVersion).mockImplementationOnce(() => { throw new Error("opencode too old"); });
+      await expect(opencodeAcpPolicy.verifyApiKey!(env)).rejects.toThrow(/opencode too old/);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("rejects non-OK responses, network failures, and malformed payloads without leaking the key", async () => {
+    const secret = "sk-or-v1-SENTINEL_SECRET_KEY";
+    const cases: Array<typeof fetch> = [
+      async () => new Response(`{"error":"invalid ${secret}"}`, { status: 401 }),
+      async () => new Response("forbidden", { status: 403 }),
+      async () => new Response("error", { status: 500 }),
+      async () => { throw new Error(`socket failure ${secret}`); },
+      async () => new Response("not json", { status: 200 }),
+      async () => new Response(JSON.stringify({ data: null }), { status: 200 }),
+      async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
+    ];
+    for (const fetchImpl of cases) {
+      const error = await verifyOpenRouterApiKey(secret, fetchImpl).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).not.toContain(secret);
     }
   });
 

@@ -2,11 +2,48 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { acpSessionConfigIntents } from "../acp/sessionConfig.js";
-import { runAcpApiKeyProbe } from "./acpAuthProbe.js";
 import { readProviderCredential } from "./runtimeEnvironment.js";
 import type { AcpProviderPolicy } from "./acpRuntime.js";
-import { assertOpenCodeAcpVersion, isHiddenOpenRouterModel, resolveOpenCodeAcpCommand } from "./opencodeAcpConfig.js";
+import { assertOpenCodeAcpVersion, resolveOpenCodeAcpCommand } from "./opencodeAcpConfig.js";
 import type { ProviderInvocationRequest } from "./types.js";
+
+export const OPENROUTER_KEY_INFO_URL = "https://openrouter.ai/api/v1/key";
+const OPENROUTER_KEY_VERIFY_TIMEOUT_MS = 10_000;
+
+export async function verifyOpenRouterApiKey(
+  apiKey: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  const trimmed = apiKey.trim();
+  if (!trimmed) throw new Error("OpenRouter authentication required");
+  let response: Response;
+  try {
+    response = await fetchImpl(OPENROUTER_KEY_INFO_URL, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${trimmed}`,
+        Accept: "application/json",
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(OPENROUTER_KEY_VERIFY_TIMEOUT_MS),
+    });
+  } catch {
+    throw new Error("OpenRouter API key verification request failed");
+  }
+  if (!response.ok) {
+    throw new Error(`OpenRouter API key verification failed (HTTP ${response.status})`);
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error("OpenRouter API key verification returned invalid JSON");
+  }
+  const data = payload && typeof payload === "object" ? (payload as { data?: unknown }).data : null;
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("OpenRouter API key verification returned unexpected payload");
+  }
+}
 
 // OpenCode may run tools without an ACP permission request. Keep native
 // hard-deny policy on the consequential tool boundary (Phase 1, #1275).
@@ -196,28 +233,10 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
     return { config: acpSessionConfigIntents("opencode", { ...request, modelRequired: Boolean(request.model) }) };
   },
   async verifyApiKey(env) {
-    if (!env.OPENROUTER_API_KEY?.trim()) throw new Error("OpenRouter authentication required");
+    const apiKey = env.OPENROUTER_API_KEY?.trim();
+    if (!apiKey) throw new Error("OpenRouter authentication required");
     const command = resolveOpenCodeAcpCommand(env);
     assertOpenCodeAcpVersion(command);
-    await runAcpApiKeyProbe({
-      label: "OpenRouter",
-      credentialEnvVar: "OPENROUTER_API_KEY",
-      command,
-      // Cold opencode ACP startup alone takes ~12s on small hosts; allow free-tier fallbacks.
-      timeoutMs: 45_000,
-      maxModelAttempts: 3,
-      args: ["acp"],
-      env,
-      selectModel: value => value.startsWith("openrouter/") && value.endsWith(":free") && !isHiddenOpenRouterModel(value),
-      prepareEnv: (root, childEnv) => ({
-        ...childEnv,
-        ...isolatedConfigEnv(join(root, "config"), [...safePolicies, ...openRouterPolicies], null),
-        OPENCODE_TEST_HOME: root,
-        XDG_DATA_HOME: join(root, "data"),
-        OPENCODE_DB: join(root, "data", "opencode", "opencode.db"),
-        XDG_STATE_HOME: join(root, "state"),
-        XDG_CACHE_HOME: join(root, "cache"),
-      }),
-    });
+    await verifyOpenRouterApiKey(apiKey);
   },
 };
