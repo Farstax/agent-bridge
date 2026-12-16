@@ -239,6 +239,8 @@ export interface SurfaceNeutralTurnInput {
   /** Presentation must retire an abandoned preview before the next attempt. */
   beforeProviderRecovery?: () => Promise<void>;
   suppressTransientRetry?: boolean;
+  /** This invocation must inspect possibly executed earlier work. */
+  recoveryInspectionAttempt?: boolean;
   /** One shared allowance for reconciliation of possibly executed work. */
   reconciliation?: { used: boolean };
   /** Trusted, request-authorised Desk Workstream for ordinary outcomes/continuations. */
@@ -1425,6 +1427,7 @@ export class BridgeEngine {
                     onAnswerDelta: supportsProvisionalAnswers(provider) ? onAnswerDelta : undefined,
                     suppressTransientRetry: turn.suppressTransientRetry,
                     reconciliation: turn.reconciliation,
+                    recoveryInspectionAttempt: turn.recoveryInspectionAttempt,
                     steeredTurn: input.turn,
                     executionCapacityClaim: turn.executionCapacityClaim,
                     onProviderExecutionSettled: turn.onProviderExecutionSettled,
@@ -2280,7 +2283,6 @@ export class BridgeEngine {
       {
         ...body,
         reconciliation: body.reconciliation ?? { used: false },
-        outcomeReconciliation: body.outcomeReconciliation ?? { used: false },
       },
       onProgress,
       attachments,
@@ -2323,7 +2325,8 @@ export class BridgeEngine {
           collaborationAuthorised: input.collaborationAuthorised,
           executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true,
-          suppressTransientRetry: input.suppressTransientRetry, reconciliation: input.reconciliation },
+          suppressTransientRetry: input.suppressTransientRetry, reconciliation: input.reconciliation,
+           recoveryInspectionAttempt: input.recoveryInspectionAttempt },
         () => {},
         input.attachments ?? [],
         input.eventContext,
@@ -2637,7 +2640,7 @@ export class BridgeEngine {
       // entire execute/deliver path would lose files and the original answer.
       const eligibleOutcome = runId !== null && !isVerificationOnly && this.kind !== "autonomous"
         && authorisedOutcome && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath);
-      const outcomeReconciliation = body.outcomeReconciliation as { used: boolean };
+      if (body.recoveryInspectionAttempt) reconciliation.used = true;
       const outcomeUnconfirmed = () => {
         const note = "Objective completion is unconfirmed: the provider finished, but Agent Bridge could not verify or record the outcome. Inspect the answer and prior work before treating the objective as complete or retrying it.";
         stagedResult = { ...stagedResult, text: `${stagedResult.text}\n\n${note}`.trim() };
@@ -2646,10 +2649,10 @@ export class BridgeEngine {
       // a forgotten helper invocation. Never prompt a refusing provider a
       // second time simply to obtain a shell-command disposition.
       if (eligibleOutcome && stagedResult.stopReason !== "refusal" && !readRunOutcome(this.db, runId!)) {
-        if (outcomeReconciliation.used || missingOutcomeRetries() === 0 || !stagedResult.sessionId) {
+        if (reconciliation.used || missingOutcomeRetries() === 0 || !stagedResult.sessionId) {
           outcomeUnconfirmed();
         } else {
-        outcomeReconciliation.used = true;
+        reconciliation.used = true;
         const reconcilePrompt = [
           "[Agent Bridge missing outcome reconciliation]",
           "The previous provider turn ended without a required objective disposition.",
