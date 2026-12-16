@@ -506,9 +506,9 @@ export async function dispatchUnifiedTelegramUpdate(
   chatKey: string,
   surfaceIdentity: string,
   engine: UnifiedTelegramUpdateEngine,
-  dispatchMessage: (turn: InteractiveTurnInput) => Promise<void>,
+  dispatchMessage: (turn: InteractiveTurnInput) => Promise<ExecutionOutcome | void>,
   receiptId?: number,
-): Promise<void> {
+): Promise<ExecutionOutcome | void> {
   if (update.callback_query) {
     const control = providerControlTarget(update);
     if (control && control.targetKind !== engine.kind) {
@@ -524,7 +524,7 @@ export async function dispatchUnifiedTelegramUpdate(
   const turn = adaptTelegramUpdate(update, surfaceIdentity, chatKey);
   if (turn) {
     if (receiptId !== undefined) turn.scheduledOccurrenceKey = `${EVENT_RECEIPT_CORRELATION_PREFIX}${receiptId}`;
-    await dispatchMessage(turn);
+    return dispatchMessage(turn);
   }
 }
 

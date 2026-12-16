@@ -18,8 +18,14 @@ export interface InteractiveSurroundingContextMessage {
   text: string;
 }
 
-/** `scheduledOccurrenceKey` value prefix correlating a turn to its durable admission receipt. */
+/** One durable queue key correlates a logical turn to its ingress receipt(s). */
 export const EVENT_RECEIPT_CORRELATION_PREFIX = "event-receipt:";
+
+export function eventReceiptIds(key: string): number[] {
+  if (!key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) return [];
+  const ids = key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length).split(",").map(Number);
+  return ids.every(id => Number.isSafeInteger(id) && id > 0) ? ids : [];
+}
 
 export interface InteractiveTurnInput {
   surfaceIdentity: string;
@@ -35,7 +41,7 @@ export interface InteractiveTurnInput {
   mediaGroupId?: string;
   /** Passive, read-only evidence from the same immediate surface conversation. */
   surroundingContext?: InteractiveSurroundingContextMessage[];
-  /** Internal authoritative correlation for a previously claimed scheduled occurrence. */
+  /** Internal authoritative correlation for ingress receipts, scheduled occurrences or continuations. */
   scheduledOccurrenceKey?: string;
   /** Original supervised ordinary wake claimant; never populated from transport input. */
   continuationClaimToken?: string;

@@ -6,7 +6,7 @@
  * A marked row is never executed again; only its disposition is recorded.
  * Transports supply a projection (receipt, history) that commits with it.
  */
-import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
+import { EVENT_RECEIPT_CORRELATION_PREFIX, eventReceiptIds } from "./interactiveIngress.js";
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type ExecutionLaneHandle } from "./db.js";
 import { cancelPendingRunContinuation, listRunContinuations, ordinaryContinuationAdmission, ordinarySuccessorDisposition, RUN_CONTINUATION_PREFIX, settleCollaborationTask, settleRunContinuation, type RunContinuation } from "./runContinuation.js";
 import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
@@ -35,14 +35,14 @@ export function settleQueueCorrelation(
     if (!receipt) return { ...disposition, status: "failed", reason: "collaboration_receipt_missing" };
     settleCollaborationTask(db, receipt, status, runId, reason);
   } else if (correlationKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
-    const receiptId = Number(correlationKey.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length));
-    if (!Number.isSafeInteger(receiptId)) return disposition;
-    if (runId) db.linkEventReceiptRun(receiptId, runId);
-    db.finishEventReceipt(receiptId, {
-      status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : status === "uncertain" ? "ambiguous" : "failed",
-      ...(status === "uncertain" ? { preservePayload: true } : {}),
-      ...(runId ? { result_reference: runId } : { error_class: reason ?? status }),
-    });
+    for (const receiptId of eventReceiptIds(correlationKey)) {
+      if (runId) db.linkEventReceiptRun(receiptId, runId);
+      db.finishEventReceipt(receiptId, {
+        status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : status === "uncertain" ? "ambiguous" : "failed",
+        ...(status === "uncertain" ? { preservePayload: true } : {}),
+        ...(runId ? { result_reference: runId } : { error_class: reason ?? status }),
+      });
+    }
   } else if (correlationKey.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) {
     if (!runId || !linkScheduledOccurrenceRun(db, correlationKey, runId)) {
       markScheduledOccurrenceFailed(db, correlationKey, reason ?? status);

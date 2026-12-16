@@ -12,7 +12,7 @@
 
 import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.js";
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition } from "./runOutcome.js";
-import { EVENT_RECEIPT_CORRELATION_PREFIX } from "./interactiveIngress.js";
+import { EVENT_RECEIPT_CORRELATION_PREFIX, eventReceiptIds } from "./interactiveIngress.js";
 import { observeNativeCollaboration, bindNativeCollaborationRun, nativeCollaborationRunSession, authorisedNativeCollaboration, admitCollaborationResumptions, collaborationTaskExecution, deliverNativeCollaborationMessages } from "./workstreamCollaboration.js";
 import { persistAugmentFallback } from "./augmentFallback.js";
 import { randomUUID } from "node:crypto";
@@ -332,9 +332,14 @@ export class BridgeEngine {
       runCliAsync,
       runProviderInvocation: exec.runProviderInvocation ?? _runProviderInvocation,
     };
-    this.mediaBuffer = new InteractiveTurnBuffer<ExecutionOutcome>((_groupId, turns) => {
-      return this.handleInteractiveMessages(turns).catch((err) => {
+    this.mediaBuffer = new InteractiveTurnBuffer<ExecutionOutcome>((groupId, turns) => {
+      return this.handleInteractiveMessages(turns).catch(async (err): Promise<ExecutionOutcome> => {
         console.error(`[${this.kind}] mediaBuffer flush error`, err);
+        const turn = turns[0];
+        if (groupId && turn) await this.sendText(turn.delivery.chatId, {
+          text: "Error: Unable to process this album. Check prior results before repeating your request.",
+          message_thread_id: turn.threadId,
+        }).catch(() => undefined);
         return "failed";
       });
     }, 1500);
@@ -679,7 +684,18 @@ export class BridgeEngine {
       const chatId = primaryMessage.delivery.chatId;
       const userId = primaryMessage.actorId;
       const scheduledOccurrenceKeys = [...new Set(messages.map((message) => message.scheduledOccurrenceKey).filter((key): key is string => Boolean(key)))];
-      if (scheduledOccurrenceKeys.length > 1) throw new Error("interactive group crossed scheduled occurrence boundary");
+      if (scheduledOccurrenceKeys.length > 1) {
+        const groupId = primaryMessage.mediaGroupId;
+        const receiptIds = scheduledOccurrenceKeys.map(eventReceiptIds);
+        if (!this.surfaceIdentity.startsWith("telegram:") || !groupId ||
+            messages.some(message => message.mediaGroupId !== groupId || !message.scheduledOccurrenceKey) ||
+            receiptIds.some(ids => ids.length !== 1)) {
+          throw new Error("interactive group crossed scheduled occurrence boundary");
+        }
+        // An album is one input and one queue row, but every Telegram update
+        // retains its original receipt identity through Run admission and settlement.
+        scheduledOccurrenceKeys.splice(0, scheduledOccurrenceKeys.length, EVENT_RECEIPT_CORRELATION_PREFIX + receiptIds.flat().join(","));
+      }
       const hookCtx: HookContext = { chatId, chatKey, threadId, userId };
 
       const inputRunId = randomUUID();
@@ -1083,7 +1099,7 @@ export class BridgeEngine {
           bindNativeCollaborationRun(this.db, this.surfaceIdentity, chatKey, runId, workspace, userId, chatId, chatType, threadId);
         for (const key of scheduledOccurrenceKeys) {
           if (key.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX)) {
-            this.db.linkEventReceiptRun(Number(key.slice(EVENT_RECEIPT_CORRELATION_PREFIX.length)), runId);
+            for (const id of eventReceiptIds(key)) this.db.linkEventReceiptRun(id, runId);
           } else if (key.startsWith(SCHEDULED_OCCURRENCE_PREFIX) && !linkScheduledOccurrenceRun(this.db, key, runId)) {
             throw new Error(`scheduled occurrence correlation unavailable: ${key}`);
           }

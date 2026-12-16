@@ -39,3 +39,43 @@ export function admitInteractivePolledUpdate(
     return admitted;
   });
 }
+
+/** A claimed but uncorrelated receipt is unsafe to blindly replay after a crash. */
+export async function dispatchInteractivePollReceipt(
+  db: BridgeDb,
+  receipt: Pick<EventReceipt, "id" | "payload_json">,
+  processUpdate: (update: TelegramUpdate, onDeferred: (operation: Promise<unknown>) => void, receiptId: number) => Promise<void>,
+): Promise<void> {
+  if (!db.claimEventReceiptDispatch(receipt.id)) return;
+  let handedOff = false;
+  const finish = (status: "completed" | "failed" | "cancelled", errorClass?: string) => {
+    db.finishEventReceipt(receipt.id, {
+      status,
+      ...(errorClass ? { error_class: errorClass } : {}),
+    });
+  };
+  try {
+    const update = JSON.parse(receipt.payload_json) as TelegramUpdate;
+    await processUpdate(update, (operation) => {
+      handedOff = true;
+      void operation.then(
+        (outcome) => {
+          // Queue/Run ownership settles accepted work. A resolved dispatch is
+          // not proof of successful execution or of an empty durable queue.
+          if (outcome === "queued" || outcome === "deferred") return;
+          if (outcome === "failed") finish("failed", "telegram_dispatch_failed");
+          else if (outcome === "fenced") finish("cancelled", "telegram_dispatch_fenced");
+          else finish("completed");
+        },
+        (error) => {
+          console.error("[interactive] deferred Telegram dispatch failed", error);
+          finish("failed", "telegram_dispatch_failed");
+        },
+      );
+    }, receipt.id);
+    if (!handedOff) finish("completed");
+  } catch (error) {
+    console.error("[interactive] Telegram receipt processing failed", error);
+    if (!handedOff) finish("failed", "telegram_processing_failed");
+  }
+}

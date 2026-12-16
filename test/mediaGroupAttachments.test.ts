@@ -3,8 +3,12 @@ import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
-import { openDb } from "../src/db.js";
+import { openDb, RUN_CONTINUATION_PREFIX } from "../src/db.js";
+import { adaptTelegramMessage } from "../src/interactiveIngress.js";
+import { SCHEDULED_OCCURRENCE_PREFIX } from "../src/scheduledRunCorrelation.js";
 import { BridgeEngine } from "../src/engine.js";
+import { dispatchUnifiedTelegramUpdate } from "../src/interactiveBot.js";
+import { admitInteractivePolledUpdate, dispatchInteractivePollReceipt } from "../src/telegramPollAdmission.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 
 function providerResult(text = "done", sessionId = "11111111-1111-4111-8111-111111111111") {
@@ -68,6 +72,27 @@ function album(caption = "review album") {
   ] as any[];
 }
 
+async function dispatchPolledAlbum(db: ReturnType<typeof openDb>, subject: BridgeEngine, caption?: string) {
+  const receipts = album(caption).map((message, index) =>
+    admitInteractivePolledUpdate(db, "codex", { update_id: 100 + index, message }).receipt);
+  const dispatched: Promise<unknown>[] = [];
+  await Promise.all(receipts.map(receipt => dispatchInteractivePollReceipt(db, receipt, async (update, onDeferred, id) => {
+    const operation = dispatchUnifiedTelegramUpdate(update, "100:7", "telegram:interactive", subject,
+      turn => subject.handleInteractiveTurn(turn), id);
+    onDeferred(operation);
+    dispatched.push(operation);
+  })));
+  await Promise.all(dispatched);
+  return receipts.map(receipt => receipt.id);
+}
+
+function expectAlbumReceiptsCompleted(db: ReturnType<typeof openDb>, ids: number[]) {
+  const receipts = ids.map(id => db.getEventReceipt(id));
+  expect(receipts.map(row => row?.status)).toEqual(["completed", "completed"]);
+  expect(receipts[0]?.run_id).toBeTruthy();
+  expect(receipts[1]?.run_id).toBe(receipts[0]?.run_id);
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -79,7 +104,7 @@ describe("Telegram media group attachment ownership", () => {
     const runProviderInvocation = vi.fn().mockResolvedValue(providerResult());
     const subject = engine(db, c, runProviderInvocation);
 
-    await subject.handleMessages(album());
+    const receiptIds = await dispatchPolledAlbum(db, subject);
 
     expect(c.getFilePath.mock.calls.map((call: any[]) => call[0])).toEqual(["photo-id", "doc-id"]);
     expect(runProviderInvocation).toHaveBeenCalledOnce();
@@ -89,7 +114,12 @@ describe("Telegram media group attachment ownership", () => {
       "notes.txt",
     ]);
     expect(paths).toHaveLength(2);
+    expect(runProviderInvocation.mock.calls[0][4].attachments).toEqual(paths);
     expect(paths.every((value) => !existsSync(value))).toBe(true);
+    expectAlbumReceiptsCompleted(db, receiptIds);
+    await dispatchPolledAlbum(db, subject);
+    expect(runProviderInvocation).toHaveBeenCalledOnce();
+    expect(db.getRecentConvTurns("100:7", 10).filter(turn => turn.role === "user").map(turn => turn.text)).toEqual(["review album"]);
     db.close();
   });
 
@@ -103,7 +133,8 @@ describe("Telegram media group attachment ownership", () => {
     const runProviderInvocation = vi.fn().mockResolvedValue(providerResult());
     const subject = engine(db, c, runProviderInvocation);
 
-    await subject.handleMessages(album());
+    const receiptIds = await dispatchPolledAlbum(db, subject);
+    expect(receiptIds.map(id => db.getEventReceipt(id)?.status)).toEqual(["failed", "failed"]);
 
     expect(c.getFilePath.mock.calls.map((call: any[]) => call[0])).toEqual(["photo-id", "doc-id"]);
     expect(runProviderInvocation).not.toHaveBeenCalled();
@@ -130,20 +161,112 @@ describe("Telegram media group attachment ownership", () => {
     } as any]);
     await vi.waitFor(() => expect(runProviderInvocation).toHaveBeenCalledOnce());
 
-    await subject.handleMessages(album("queued album"));
-    expect(runProviderInvocation).toHaveBeenCalledOnce();
-    const queued = db.dequeueMsgs("telegram:interactive", "100:7").find((row) => row.prompt === "queued album");
-    expect(queued).toBeDefined();
-    expect(queued!.attachments).toHaveLength(2);
-    expect(queued!.attachments.every((value) => existsSync(value))).toBe(true);
-
-    const retainedPaths = [...queued!.attachments];
-    releaseFirst(providerResult("first done"));
-    await first;
-
+    let receiptIds: number[];
+    let retainedPaths: string[];
+    try {
+      receiptIds = await dispatchPolledAlbum(db, subject, "queued album");
+      expect(runProviderInvocation).toHaveBeenCalledOnce();
+      expect(receiptIds.map(id => db.getEventReceipt(id)?.status)).toEqual(["dispatching", "dispatching"]);
+      const queued = db.dequeueMsgs("telegram:interactive", "100:7").find((row) => row.prompt === "queued album");
+      expect(queued).toBeDefined();
+      expect(queued!.attachments).toHaveLength(2);
+      expect(queued!.attachments.every((value) => existsSync(value))).toBe(true);
+      retainedPaths = [...queued!.attachments];
+    } finally {
+      releaseFirst(providerResult("first done"));
+      await first;
+    }
     expect(runProviderInvocation).toHaveBeenCalledTimes(2);
-    expect(retainedPaths.every((value) => !existsSync(value))).toBe(true);
+    expect(retainedPaths!.every((value) => !existsSync(value))).toBe(true);
+    expectAlbumReceiptsCompleted(db, receiptIds!);
     db.close();
+  });
+
+  it("recovers one queued album and both receipt identities after reopening the database", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bridge-album-recovery-"));
+    const dbPath = join(dir, "bridge.sqlite");
+    let db = openDb(dbPath);
+    const c = client();
+    const runProviderInvocation = vi.fn().mockResolvedValue(providerResult());
+    let retainedPaths: string[] = [];
+    try {
+      const lane = db.acquireLock("telegram:interactive", "100:7")!;
+      const receiptIds = await dispatchPolledAlbum(db, engine(db, c, runProviderInvocation));
+      const rows = db.dequeueMsgs("telegram:interactive", "100:7");
+      expect(rows).toHaveLength(1);
+      retainedPaths = rows[0].attachments;
+      expect(retainedPaths).toHaveLength(2);
+      db.unlock(lane);
+      db.close();
+
+      db = openDb(dbPath);
+      const recovered = engine(db, c, runProviderInvocation);
+      expect(await recovered.recoverPendingQueue("100:7")).toBe(true);
+      expect(runProviderInvocation).toHaveBeenCalledOnce();
+      expect(runProviderInvocation.mock.calls[0][4].attachments).toEqual(retainedPaths);
+      expectAlbumReceiptsCompleted(db, receiptIds);
+      expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
+      await dispatchPolledAlbum(db, recovered);
+      expect(runProviderInvocation).toHaveBeenCalledOnce();
+    } finally {
+      if (db.raw.open) {
+        BridgeEngine.discardPendingMessages(db, "telegram:interactive", "100:7");
+        db.close();
+      }
+      await rm(dir, { recursive: true, force: true });
+    }
+    expect(retainedPaths.every(path => !existsSync(path))).toBe(true);
+  });
+
+  it("reports unexpected album preparation errors once and fails every receipt", async () => {
+    const db = openDb(":memory:");
+    const c = client();
+    const runProviderInvocation = vi.fn();
+    const subject = engine(db, c, runProviderInvocation);
+    try {
+      vi.spyOn(subject, "handleInteractiveMessages").mockRejectedValueOnce(new Error("unexpected preparation error"));
+      const ids = await dispatchPolledAlbum(db, subject);
+      expect(ids.map(id => db.getEventReceipt(id)?.status)).toEqual(["failed", "failed"]);
+      expect(c.sendMessage).toHaveBeenCalledTimes(1);
+      expect(runProviderInvocation).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it.each([SCHEDULED_OCCURRENCE_PREFIX, RUN_CONTINUATION_PREFIX])("keeps independently claimed %s work out of Telegram albums", async prefix => {
+    const db = openDb(":memory:");
+    const c = client();
+    const runProviderInvocation = vi.fn();
+    const subject = engine(db, c, runProviderInvocation);
+    try {
+      const turns = album().map((message, i) => ({
+        ...adaptTelegramMessage(message, "telegram:interactive", "100:7")!,
+        scheduledOccurrenceKey: prefix + String(i + 1),
+      }));
+      await expect(subject.handleInteractiveMessages(turns)).rejects.toThrow("interactive group crossed scheduled occurrence boundary");
+      expect(runProviderInvocation).not.toHaveBeenCalled();
+      expect(c.getFilePath).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
+  it("cancels both receipts and removes files when Stop discards a queued album", async () => {
+    const db = openDb(":memory:");
+    const c = client();
+    const runProviderInvocation = vi.fn();
+    const subject = engine(db, c, runProviderInvocation);
+    const lane = db.acquireLock("telegram:interactive", "100:7")!;
+    try {
+      const receiptIds = await dispatchPolledAlbum(db, subject);
+      const rows = db.dequeueMsgs("telegram:interactive", "100:7");
+      expect(rows).toHaveLength(1);
+      expect(rows[0].attachments).toHaveLength(2);
+      BridgeEngine.discardPendingMessages(db, "telegram:interactive", "100:7");
+      expect(receiptIds.map(id => db.getEventReceipt(id)?.status)).toEqual(["cancelled", "cancelled"]);
+      expect(rows[0].attachments.every(path => !existsSync(path))).toBe(true);
+      expect(runProviderInvocation).not.toHaveBeenCalled();
+    } finally {
+      db.unlock(lane);
+      db.close();
+    }
   });
 
   it("does not delete a legacy queued attachment path outside a run-owned upload directory", async () => {
