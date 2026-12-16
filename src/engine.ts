@@ -3020,15 +3020,14 @@ export class BridgeEngine {
         return;
       }
 
-      if (acpSelection.useProviderDefault && isOpenRouterModelMode(this.kind)) {
+      const next = acpSelection.useProviderDefault ? null : acpSelection.value!;
+      if (isOpenRouterModelMode(this.kind) && (!next || !next.startsWith("openrouter/"))) {
         await this.client.answerCallbackQuery({
           callback_query_id: callbackQuery.id,
-          text: "OpenRouter requires selecting a specific model. Run /models again.",
+          text: "OpenRouter requires selecting an advertised OpenRouter model. Run /models again.",
         });
         return;
       }
-
-      const next = acpSelection.useProviderDefault ? null : acpSelection.value!;
       const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, callbackQuery.message?.chat?.type ?? "private", threadId) };
       applyModelSelection(this.db, this.kind, next, identity);
       const page = findModelKeyboardPage(this.kind, next);
