@@ -1320,7 +1320,8 @@ export function deferCapacityBeforeAdmission(
 
 /** Older capacity records cannot prove that the original prompt was never submitted. */
 export function continuationRequiresInspection(wake: RunContinuation): boolean {
-  return wake.requiresInspection === true || (wake.capacityWait === true && wake.requiresInspection === undefined);
+  return wake.reconciliationUsed === true || wake.requiresInspection === true
+    || (wake.capacityWait === true && wake.requiresInspection === undefined);
 }
 
 export function requeueContinuationAfterCapacity(
