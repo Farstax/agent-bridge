@@ -44,7 +44,7 @@ import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutw
 import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
-import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, type RunContinuation } from "../runContinuation.js";
+import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, cancelPendingRunContinuationsForChat, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, continuationRequiresInspection, type RunContinuation } from "../runContinuation.js";
 
 
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
@@ -997,7 +997,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let capacityOpportunity: CapacityRetryOpportunity | undefined;
     let capacityRequiresInspection = false;
     const reconciliation = { used: input.capacityResume?.reconciliationUsed === true
-      || input.ordinaryResume?.reconciliationUsed === true };
+      || input.ordinaryResume?.reconciliationUsed === true, requiresInspection: false };
     let encounteredAuthRequired = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
@@ -1104,6 +1104,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
               !bindingMatches) {
             throw new OrdinaryWakeRefused("outward ordinary continuation Workstream or provider authority changed");
           }
+          reconciliation.used ||= claimed.reconciliationUsed === true;
+          reconciliation.requiresInspection ||= continuationRequiresInspection(claimed);
         }
         // Run persistence belongs to the existing shared EventStore. Keep
         // ACP receipt/claim correlation in this same fenced transaction.
@@ -1139,9 +1141,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         } else if (input.capacityResume) {
           // Persist the exact continuation claim -> successor link before any
           // provider can execute, so a crash cannot lead to blind replay.
-          if (!linkCapacityContinuationRun(db, input.capacityResume.id, input.capacityResume.claimToken, runId)) {
+          const wait = listRunContinuations(db, OUTWARD_ACP_SURFACE).find(item => item.id === input.capacityResume!.id && item.claimToken === input.capacityResume!.claimToken);
+          if (!wait || !linkCapacityContinuationRun(db, input.capacityResume.id, input.capacityResume.claimToken, runId)) {
             throw new Error("outward ACP capacity continuation claim was lost");
           }
+          reconciliation.used ||= wait.reconciliationUsed === true;
+          reconciliation.requiresInspection ||= continuationRequiresInspection(wait);
         } else {
           // A resumed turn must never append the original user request again.
           const turnId = db.addConvTurn(input.session.conversationId, "user", input.prompt, provider, {
@@ -1336,7 +1341,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           capacityOpportunity = combineCapacityRetryOpportunities(capacityOpportunity, opportunity);
           capacityRequiresInspection ||= recovery?.requiresInspection === true;
         },
-        deferCapacity: (queued || input.deferCapacity) && this.supportsDeferredCapacity,
+        deferCapacity: (queued || input.deferCapacity || Boolean(input.capacityResume)) && this.supportsDeferredCapacity,
         onProviderRecoveryDecision: (reason, exhausted, transition) => {
           if (reason !== null) resetAttemptPresentation();
           // A Bridge-authored, metadata-only transition; never provider text or transcript.
@@ -1456,6 +1461,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         exhausted: recoveryChainExhausted,
         opportunity: capacityOpportunity,
         authRequired: encounteredAuthRequired,
+        requiresInspection: capacityRequiresInspection,
         ...(reconciliation.used ? { reconciliationUsed: true as const } : {}),
         resume,
         newWait: (queued || input.deferCapacity) && this.supportsDeferredCapacity ? () => ({

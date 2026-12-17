@@ -97,7 +97,7 @@ import {
   type FinalDeliveryPhase,
 } from "./executionLaneCoordinator.js";
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
-import { cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice, type RunContinuation } from "./runContinuation.js";
+import { cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueContinuationAfterCapacity, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice, continuationRequiresInspection, type RunContinuation } from "./runContinuation.js";
 import { capacityWaitNotice, combineCapacityRetryOpportunities, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
 class BtwAdmissionClosedError extends Error {
@@ -244,7 +244,7 @@ export interface SurfaceNeutralTurnInput {
   reportProviderFailure?: NativeProviderFailureReport;
   reconcileMissingOutcome?: <T>(invoke: () => Promise<T>) => Promise<T | null>;
   /** One shared allowance for reconciliation of possibly executed work. */
-  reconciliation?: { used: boolean };
+  reconciliation?: SteeredTurn["reconciliation"];
   /** Trusted, request-authorised Desk Workstream for ordinary outcomes/continuations. */
   ordinaryWorkstreamId?: string;
   /** Stable, workspace-owned Workstream ID for optional on-demand context sources. */
@@ -1039,9 +1039,11 @@ export class BridgeEngine {
     let lease: ReturnType<typeof acquireRunExecutionCapacity> | undefined;
     let deliverySettlementError: unknown;
     let admissionCommitted = false;
-    const turn: SteeredTurn = { prompt, recorded: false, reconciliation: {
+    const reconciliation = {
       used: capacityContinuation?.reconciliationUsed === true || ordinaryReconciliationUsed === true,
-    } };
+      requiresInspection: false,
+    };
+    const turn: SteeredTurn = { prompt, recorded: false, reconciliation };
     /** Core settlement; this surface contributes only its history projection. */
     const settle = (
       terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"],
@@ -1089,6 +1091,8 @@ export class BridgeEngine {
         store.admitRun(runId, chatKey, this._executionKind(), { handle: laneHandle!, ids: inputIds() });
         const workspace = this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir();
         const bindWakeAuthority = (wake: RunContinuation) => {
+          reconciliation.used ||= wake.reconciliationUsed === true;
+          reconciliation.requiresInspection ||= continuationRequiresInspection(wake);
           const native = wake.nativeActor;
           if (native && native.actorId === String(userId) && this.opts.allowedUserIds.has(native.actorId) &&
               String(wake.delivery?.chatId) === String(chatId) && wake.delivery?.chatType === chatType &&
@@ -1140,7 +1144,7 @@ export class BridgeEngine {
         executionCapacity: lease, executionMode, verificationOnly, turn,
         providerPrompt: augmentContext
           ? prependAugmentContinuation(augmentContext.activePrompt, prompt)
-          : capacityContinuation ? prependProviderFallbackContinuation(prompt) : undefined,
+          : capacityContinuation || reconciliation.requiresInspection ? prependProviderFallbackContinuation(prompt) : undefined,
         requireBoundProviderSession: Boolean(ordinaryId && !verificationOnly || taskExecution?.resumeProvider),
         taskSelection, collaborationAuthorised: collaborationKey ? collaborationAuthorised : undefined,
         routing: verificationOnly ? undefined : routing,
@@ -1245,6 +1249,7 @@ export class BridgeEngine {
         status: "failed", reason: toUserMessage(providerError),
         capacity: {
           exhausted: recoveryChainExhausted, opportunity: retry, authRequired: encounteredAuthRequired,
+          requiresInspection: capacityRequiresInspection,
           ...(turn.reconciliation?.used ? { reconciliationUsed: true as const } : {}),
           resume: capacityContinuation ?? (ordinaryId && ordinaryClaimToken ? { id: ordinaryId, claimToken: ordinaryClaimToken } : undefined),
           newWait: routing?.deferCapacity ? () => {

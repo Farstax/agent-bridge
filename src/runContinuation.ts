@@ -86,6 +86,8 @@ export interface RunContinuation {
   depth?: number;
   /** A settled capacity rejection may re-enter the existing fallback path. */
   capacityWait?: true;
+  /** Prior work may have executed. False requires positive non-submission evidence; legacy capacity waits are unknown. */
+  requiresInspection?: boolean;
   /** Durable retries preserve an inspection recovery already consumed by an uncertain attempt. */
   reconciliationUsed?: true;
   /** The initial capacity notice is a durable one-shot delivery decision. */
@@ -119,6 +121,7 @@ export interface RequestRunContinuationInput {
   /** Transport delivery coordinates, persisted as-is at request time. Omit only for legacy/test callers that rely on the one-time decode fallback in parse(). */
   delivery?: { chatId: string | number; chatType: string; threadId?: string | number };
   capacityWait?: boolean;
+  requiresInspection?: boolean;
   reconciliationUsed?: true;
   retainedPendingMessageIds?: number[];
   outward?: { sessionId: string; prompt: string; attachmentCount: number; receiptKey?: string; ordinaryContinuations?: true };
@@ -184,6 +187,7 @@ function parse(value: string): RunContinuation | null {
     if (candidate.selectionRevision !== undefined && (!Number.isSafeInteger(candidate.selectionRevision) || candidate.selectionRevision < 0)) return null;
     if (candidate.depth !== undefined && (!Number.isSafeInteger(candidate.depth) || candidate.depth < 0)) return null;
     if (candidate.capacityWait !== undefined && candidate.capacityWait !== true) return null;
+    if (candidate.requiresInspection !== undefined && typeof candidate.requiresInspection !== "boolean") return null;
     if (candidate.reconciliationUsed !== undefined && candidate.reconciliationUsed !== true) return null;
     if (candidate.rolloutRecoveryOnly !== undefined && candidate.rolloutRecoveryOnly !== true) return null;
     if (candidate.recoveryOriginalTurnId !== undefined
@@ -275,6 +279,9 @@ export function requestRunContinuation(
     (input.outward.receiptKey !== undefined && (typeof input.outward.receiptKey !== "string" || input.outward.receiptKey.length > 512))
     || (input.outward.ordinaryContinuations !== undefined && input.outward.ordinaryContinuations !== true)
   )) throw new Error("invalid outward ACP continuation payload");
+  if (input.requiresInspection !== undefined && typeof input.requiresInspection !== "boolean") {
+    throw new Error("invalid capacity execution evidence");
+  }
   if (input.reconciliationUsed !== undefined && input.reconciliationUsed !== true) {
     throw new Error("invalid capacity recovery state");
   }
@@ -320,6 +327,7 @@ export function requestRunContinuation(
       ? { ...existing.nativeActor, ...existing.delivery }
       : !existing && (originRun?.status === "running" || (input.capacityWait && originRun?.status === "failed"))
         ? nativeCollaborationRunEvidence(db, surfaceIdentity, chatKey, originRunId) : undefined;
+    const requiresInspection = existing && continuationRequiresInspection(existing) ? true : input.requiresInspection ?? existing?.requiresInspection;
     const continuation: RunContinuation = {
       version: 1,
       id,
@@ -339,6 +347,7 @@ export function requestRunContinuation(
         delivery: { chatId: native.chatId, chatType: native.chatType, threadId: native.threadId } }
         : input.delivery ? { delivery: input.delivery } : {}),
       ...(input.capacityWait ? { capacityWait: true as const } : {}),
+      ...(requiresInspection !== undefined ? { requiresInspection } : {}),
       ...(input.reconciliationUsed || existing?.reconciliationUsed ? { reconciliationUsed: true as const } : {}),
       ...(input.outward ? { outward: input.outward } : existing?.outward ? { outward: existing.outward } : {}),
       ...(input.outwardSessionId ? { outwardSessionId: input.outwardSessionId,
@@ -1309,12 +1318,17 @@ export function deferCapacityBeforeAdmission(
   });
 }
 
+/** Older capacity records cannot prove that the original prompt was never submitted. */
+export function continuationRequiresInspection(wake: RunContinuation): boolean {
+  return wake.requiresInspection === true || (wake.capacityWait === true && wake.requiresInspection === undefined);
+}
+
 export function requeueContinuationAfterCapacity(
   db: BridgeDb,
   id: string,
   claimantToken: string,
   lane: ExecutionLaneHandle,
-  retry: { kind: "host" } | { kind: "provider"; runId: string; opportunity: CapacityRetryOpportunity; reconciliationUsed?: true },
+  retry: { kind: "host" } | { kind: "provider"; runId: string; opportunity: CapacityRetryOpportunity; reconciliationUsed?: true; requiresInspection?: boolean },
   nowMs = Date.now(),
 ): boolean {
   return db.runWithLockFence(lane, () => db.runInTransaction(() => {
@@ -1333,8 +1347,11 @@ export function requeueContinuationAfterCapacity(
     }
     // Clamp to the original expiry even if it elapsed during this attempt.
     // The runner's existing expiry path, not this callback, owns retirement.
+    const requiresInspection = continuationRequiresInspection(current) ? true
+      : retry.kind === "provider" ? retry.requiresInspection ?? current.requiresInspection : current.requiresInspection;
     persistContinuationRetry(db, {
       ...current,
+      ...(requiresInspection !== undefined ? { requiresInspection } : {}),
       ...(retry.kind === "provider" && retry.reconciliationUsed ? { reconciliationUsed: true as const } : {}),
     }, nowMs,
       retry.kind === "host" ? HOST_CAPACITY_RETRY_SECONDS : providerCapacityRetrySeconds(retry.opportunity),

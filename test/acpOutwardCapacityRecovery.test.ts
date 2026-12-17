@@ -939,7 +939,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       });
       expect(attempted).toEqual(["codex", "claude"]);
       const original = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
-      expect(original).toMatchObject({ state: "pending", capacityWait: true, outward: { attachmentCount: 1 } });
+      expect(original).toMatchObject({ state: "pending", capacityWait: true, requiresInspection: submitted, outward: { attachmentCount: 1 } });
       const delay = Date.parse(original.dueAt) - Date.parse(original.requestedAt);
       expect(delay).toBeGreaterThanOrEqual(55_000);
       expect(delay).toBeLessThanOrEqual(65_000);
@@ -959,7 +959,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       await scanRunContinuations(db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(original.dueAt) + 1);
       expect(attempted).toEqual(["codex", "claude", "codex", "claude"]);
       const pending = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
-      expect(pending).toMatchObject({ id: original.id, state: "pending" });
+      expect(pending).toMatchObject({ id: original.id, state: "pending", requiresInspection: submitted });
       expect(pending.successorRunId).toBeUndefined();
       expect(Date.parse(pending.dueAt) - Date.parse(original.dueAt)).toBeGreaterThan(55_000);
       expect(Date.parse(pending.dueAt) - Date.parse(original.dueAt)).toBeLessThanOrEqual(66_000);

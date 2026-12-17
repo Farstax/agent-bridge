@@ -27,8 +27,8 @@ export interface SteeredTurn {
   readonly prompt: string;
   /** The first injection already recorded the original prompt. */
   recorded: boolean;
-  /** The one inspection-first recovery was already consumed before this turn. */
-  reconciliation?: { used: boolean };
+  /** The single inspection allowance, with execution evidence from an admitted wake. */
+  reconciliation?: { used: boolean; requiresInspection?: boolean };
 }
 
 /** Original objective held while an active Run may be amended. */

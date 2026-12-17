@@ -586,7 +586,7 @@ describe("ordinary Run continuation", () => {
     const identity = { surfaceIdentity: "telegram:interactive", chatKey: "124" };
     const wait = requestForActiveRun(db, {
       originRunId: "run-capacity-provider-retry", ...identity,
-      provider: "codex", reason: "uncertain provider execution", afterSeconds: 5, capacityWait: true,
+      provider: "codex", reason: "uncertain provider execution", afterSeconds: 5, capacityWait: true, requiresInspection: true,
     }, 1_000);
     expect(db.updateRunFailed(wait.originRunId, "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
     const claimed = claimDueRunContinuation(db, wait.id, 6_000)!;
@@ -595,9 +595,9 @@ describe("ordinary Run continuation", () => {
     expect(db.updateRunFailed("capacity-successor", "MODEL_CAPACITY_EXHAUSTED")).toBe(true);
     const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
     expect(requeueContinuationAfterCapacity(db, wait.id, claimed.claimToken!, lane, {
-      kind: "provider", runId: "capacity-successor", opportunity: {}, reconciliationUsed: true,
+      kind: "provider", runId: "capacity-successor", opportunity: {}, reconciliationUsed: true, requiresInspection: false,
     })).toBe(true);
-    expect(listRunContinuations(db)[0]).toMatchObject({ state: "pending", reconciliationUsed: true });
+    expect(listRunContinuations(db)[0]).toMatchObject({ state: "pending", reconciliationUsed: true, requiresInspection: true });
     db.close();
   });
 
