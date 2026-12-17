@@ -3,9 +3,10 @@ import type { BridgeEngine, SurfaceNeutralTurnInput } from "./engine.js";
 import type { BridgeEvent } from "./events/types.js";
 import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
 import { RunRepository } from "./repositories/runRepository.js";
-import { hasAuthoritativeRunOutcome, RunOutcomeReconciliationError } from "./runOutcome.js";
-import { providerIdForBotName } from "./providers/registry.js";
-import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
+import { hasAuthoritativeRunOutcome, resetAbandonedRunDisposition, RunOutcomeReconciliationError } from "./runOutcome.js";
+import { isAcpBackedBot, providerIdForBotName } from "./providers/registry.js";
+import { decideProviderRecovery, isInvalidProviderSessionError, type ProviderRecoveryDecision } from "./providers/recoveryVerdict.js";
+import { buildAcpFailureDiagnosticEvent, hasAcpFailureDiagnostic } from "./providers/acpFailureDiagnostic.js";
 import { providerCapacityOpportunity } from "./providers/capacityRetryTiming.js";
 import { CLAUDE_OAUTH_REFRESH_RETRY_DELAY_MS, TRANSIENT_RETRY_DELAY_MS } from "./providers/acpTransientRetry.js";
 import { isClaudeOAuthRefreshContention } from "./providers/errorClassification.js";
@@ -15,6 +16,10 @@ import { persistProviderSession } from "./providers/sessionRuntime.js";
 import { prependProviderFallbackContinuation } from "./promptWrapping.js";
 import type { BotKind, RouteableBotKind } from "./types.js";
 import { mergeProviderFailureEvidence, readProviderFailureEvidence, type ProviderFailureEvidence } from "./providers/failureEvidence.js";
+
+export type AlternateProviderModel = { model: string; from: string | null };
+/** Native execution reports the error and configured model alternative, never chooses recovery. */
+export type NativeProviderFailureReport = (error: Error, alternateModel: AlternateProviderModel | null) => ProviderRecoveryDecision;
 
 export interface SurfaceNeutralProviderRouterOptions<P extends RouteableBotKind = BotKind> {
   db: BridgeDb;
@@ -40,8 +45,7 @@ export interface SurfaceNeutralProviderRouter<P extends RouteableBotKind = BotKi
 
 /**
  * The Core's finite provider-attempt loop for an admitted Run, irrespective
- * of transport. BridgeEngine retains same-provider model fallback; this
- * owner decides fresh-session recovery and authorised provider transitions.
+ * of transport. Native execution reports failures and executes the selected attempt.
  */
 export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = BotKind>(
   options: SurfaceNeutralProviderRouterOptions<P>,
@@ -77,7 +81,9 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
       // Proven pre-submission failures may use the finite availability chain.
       // A possibly executed objective has ONE reconciliation across all attempts.
       const reconciliation = input.reconciliation ?? { used: false };
-      let attemptMode: "initial" | "recovery" | "fallback" = "initial";
+      let attemptMode: "initial" | "retry" | "recovery" | "model" | "fallback" = "initial";
+      let sameProviderRetried = false;
+      let modelFallback: AlternateProviderModel | undefined;
       let providerRetryDelayMs: number | undefined;
       const failures: string[] = [];
       let provider = fallback.getActiveCli(input.chatKey) as P;
@@ -92,6 +98,8 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             throw new Error("no available provider in the configured chain");
           }
           provider = next;
+          sameProviderRetried = false;
+          modelFallback = undefined;
           providerRetryDelayMs = undefined;
           attemptMode = "fallback";
           fallback.setActiveCli(input.chatKey, next);
@@ -112,7 +120,13 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         tried.add(provider);
         const engine = options.engineForProvider(provider);
         let attemptEvents: BridgeEvent[] = [];
-        let attemptStarted = false;
+        let reported: { error: Error; decision: ProviderRecoveryDecision; alternateModel: AlternateProviderModel | null } | undefined;
+        const reportProviderFailure: NativeProviderFailureReport = (error, alternateModel) => {
+          if (priorEvidence?.promptSubmitted && readProviderFailureEvidence(error)?.promptSubmitted !== false) reconciliation.used = true;
+          const decision = decideProviderRecovery(providerIdForBotName(provider), error, priorEvidence);
+          reported = { error, decision, alternateModel };
+          return decision;
+        };
         const providerInput: SurfaceNeutralTurnInput = {
           ...input,
           prompt: failures.length === 0 ? input.prompt : (attemptMode === "fallback" ? prependProviderFallbackContinuation : (prompt: string) => prompt)([
@@ -128,13 +142,15 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           // The original continuation session is mandatory only for its admitted
           // first attempt. A successor provider must never inherit that requirement.
           requireBoundProviderSession: input.requireBoundProviderSession === true
-            && attemptMode === "initial" && provider === options.initialProvider,
-          freshProviderSession: attemptMode !== "initial"
+            && (attemptMode === "initial" || attemptMode === "retry") && provider === options.initialProvider,
+          freshProviderSession: (attemptMode !== "initial" && attemptMode !== "retry")
             || (input.requireBoundProviderSession === true && provider !== options.initialProvider),
           reconciliation,
           recoveryInspectionAttempt: priorEvidence?.promptSubmitted === true,
           suppressTransientRetry: true,
           providerRetryDelayMs,
+          modelFallback,
+          reportProviderFailure,
           eventContext: { ...input.eventContext, bot: provider },
           // BridgeEngine emits run.started for every actual CLI process,
           // including same-provider model fallback and fresh-session retries.
@@ -147,7 +163,6 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
               return;
             }
             if (event.type === "run.started") {
-              attemptStarted = true;
               input.onProviderExecutionStarted?.();
               // Persist actual process evidence for interrupted-owner reconciliation.
               // Keep non-terminal attempt diagnostics, not an abandoned attempt's
@@ -180,7 +195,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           // Retry only a provider-origin failure and always hand off with
           // inspection-first context if earlier tool effects are uncertain.
           const failure = error instanceof Error ? error : new Error(String(error));
-          const decision = decideProviderRecovery(providerIdForBotName(provider), failure, priorEvidence);
+          const decision = reported?.error === failure ? reported.decision : reportProviderFailure(failure, null);
           // A completed/blocked outcome is not an abandoned attempt. Keep a
           // scheduled continuation when only its final presentation was lost;
           // for an actual provider failure, preserve the existing stale-wake
@@ -192,7 +207,6 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           const priorMayHaveExecuted = priorEvidence !== null && priorEvidence.promptSubmitted !== false;
           const unresolved = (): RunOutcomeReconciliationError =>
             new RunOutcomeReconciliationError(`Original intent remains unresolved after provider failure: ${toUserMessage(failure)}. Inspect prior results before repeating work.`, { cause: failure });
-          if (attemptMode !== "initial" && priorMayHaveExecuted && possiblyExecuted) reconciliation.used = true;
           if (reconciliation.used && !settled && input.mayContinueRecovery?.() !== false) {
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);
@@ -230,17 +244,42 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             if (input.mayContinueRecovery?.() === false) throw error;
             await input.beforeProviderRecovery?.();
           };
-          if (attemptMode !== "recovery" && decision.freshSessionRetry && probe(provider)) {
+          const invalidSession = isInvalidProviderSessionError(failure);
+          const canRetryProvider = !sameProviderRetried && decision.freshSessionRetry
+            && (!invalidSession || !providerInput.requireBoundProviderSession);
+          const alternative = reported?.alternateModel;
+          const canTryModel = decision.capacityExhausted && !modelFallback && alternative
+            && provider !== "opencode" && !providerInput.requireBoundProviderSession
+            && !(input.taskSelection?.provider === provider && input.taskSelection.model);
+          if (probe(provider) && (canRetryProvider || canTryModel)) {
             priorEvidence = mergeProviderFailureEvidence(priorEvidence, currentEvidence ?? { promptSubmitted: true });
             await beforeRecovery();
             if (input.mayContinueRecovery?.() === false) throw error;
-            handoff(provider, "provider_recovery");
+            if (canTryModel) {
+              modelFallback = alternative;
+              providerRetryDelayMs = undefined;
+              attemptMode = "model";
+              const providerId = providerIdForBotName(provider);
+              if (providerId && isAcpBackedBot(provider) && !hasAcpFailureDiagnostic(failure)) {
+                attemptEvents.push(buildAcpFailureDiagnosticEvent(providerId, failure, providerInput.eventContext, process.env, {
+                  retryEligible: true, promptSubmitted: currentEvidence?.promptSubmitted,
+                }));
+              }
+            } else {
+              sameProviderRetried = true;
+              providerRetryDelayMs = possiblyExecuted || invalidSession ? undefined
+                : providerIdForBotName(provider) === "claude" && isClaudeOAuthRefreshContention(failure)
+                  ? CLAUDE_OAUTH_REFRESH_RETRY_DELAY_MS : TRANSIENT_RETRY_DELAY_MS;
+              attemptMode = possiblyExecuted || invalidSession || providerInput.freshProviderSession ? "recovery" : "retry";
+            }
+            if (attemptMode === "retry") {
+              if (options.db.getRun(input.runId)?.status === "running") {
+                options.db.runWithLockFence(input.laneHandle, () => resetAbandonedRunDisposition(options.db, input.runId));
+              }
+            } else handoff(provider, "provider_recovery");
             for (const event of attemptEvents) {
               if (event.type === "run.diagnostic") input.collect(event);
             }
-            providerRetryDelayMs = possiblyExecuted ? undefined : providerIdForBotName(provider) === "claude" && isClaudeOAuthRefreshContention(failure)
-              ? CLAUDE_OAUTH_REFRESH_RETRY_DELAY_MS : TRANSIENT_RETRY_DELAY_MS;
-            attemptMode = "recovery";
             continue;
           }
           // Both routes use the same finite untried-provider selection; a
@@ -284,6 +323,8 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           handoff(next, `fallback_from_${provider}`);
           fallback.setActiveCli(input.chatKey, next);
           provider = next;
+          sameProviderRetried = false;
+          modelFallback = undefined;
           providerRetryDelayMs = undefined;
           attemptMode = "fallback";
           // The failed provider/model attempt was abandoned in favour of the

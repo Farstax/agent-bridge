@@ -39,10 +39,9 @@ import {
 } from "./cli.js";
 import { isShutdownRequested } from "./cliSupervisor.js";
 import { MissingAcpAnswerError, supportsProvisionalAnswers } from "./providers/acpRuntime.js";
-import { buildAcpFailureDiagnosticEvent, hasAcpFailureDiagnostic } from "./providers/acpFailureDiagnostic.js";
 import { isAcpBackedBot, providerIdForBotName, supportsReadOnlyBtw } from "./providers/registry.js";
 import { isOpenRouterModelMode } from "./providers/openrouterModels.js";
-import { decideProviderRecovery, type ProviderFallbackReason } from "./providers/recoveryVerdict.js";
+import { isInvalidProviderSessionError, type ProviderFallbackReason } from "./providers/recoveryVerdict.js";
 import {
   attachProviderFailureEvidence,
   readProviderFailureEvidence,
@@ -70,7 +69,7 @@ import {
 import { resolveAcpTelegramConfigCallback, resolveAcpTelegramModelPageCallback } from "./acp/telegramConfigCallback.js";
 import { getCodexUsageText } from "./codexUsage.js";
 import { clearHandoffRequired, isProviderFallbackHandoffRequired } from "./handoffState.js";
-import { createSurfaceNeutralProviderRouter } from "./surfaceNeutralProviderRouter.js";
+import { createSurfaceNeutralProviderRouter, type NativeProviderFailureReport, type AlternateProviderModel } from "./surfaceNeutralProviderRouter.js";
 import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { contextSourcesSignpost, prependWorkspaceContext } from "./workspaceContext.js";
 import { OutwardAcpSessionRepository } from "./repositories/outwardAcpSessionRepository.js";
@@ -240,6 +239,8 @@ export interface SurfaceNeutralTurnInput {
   beforeProviderRecovery?: () => Promise<void>;
   suppressTransientRetry?: boolean;
   providerRetryDelayMs?: number;
+  modelFallback?: AlternateProviderModel;
+  reportProviderFailure?: NativeProviderFailureReport;
   /** This invocation must inspect possibly executed earlier work. */
   recoveryInspectionAttempt?: boolean;
   /** One shared allowance for reconciliation of possibly executed work. */
@@ -1428,6 +1429,8 @@ export class BridgeEngine {
                     onAnswerDelta: supportsProvisionalAnswers(provider) ? onAnswerDelta : undefined,
                     suppressTransientRetry: turn.suppressTransientRetry,
                     providerRetryDelayMs: turn.providerRetryDelayMs,
+                    modelFallback: turn.modelFallback,
+                    reportProviderFailure: turn.reportProviderFailure,
                     reconciliation: turn.reconciliation,
                     recoveryInspectionAttempt: turn.recoveryInspectionAttempt,
                     steeredTurn: input.turn,
@@ -2278,22 +2281,36 @@ export class BridgeEngine {
     chatKey: string = String(chatId),
     laneHandle: ExecutionLaneHandle = undefined as never,
   ): Promise<StagedCliResult> {
-    return this._executeProviderAttempt(
-      prompt,
-      sessionId,
-      chatId,
-      {
-        ...body,
-        reconciliation: body.reconciliation ?? { used: false },
-      },
-      onProgress,
-      attachments,
-      eventContext,
-      runId,
-      collect,
-      chatKey,
-      laneHandle,
-    );
+    if (body.reportProviderFailure) {
+      return this._executeProviderAttempt(prompt, sessionId, chatId, body, onProgress,
+        attachments, eventContext, runId, collect, chatKey, laneHandle, body.modelFallback);
+    }
+    // Direct native callers use the same Core policy, with a single authorised provider.
+    const provider = this._executionKind();
+    const router = createSurfaceNeutralProviderRouter({
+      db: this.db, surfaceIdentity: this.surfaceIdentity, initialProvider: provider,
+      providerChain: [provider],
+      engineForProvider: () => ({
+        executeSurfaceNeutralTurn: turn => this._executeProviderAttempt(
+          turn.prompt, turn.freshProviderSession ? null : turn.sessionId, chatId,
+          { ...body, reconciliation: turn.reconciliation, recoveryInspectionAttempt: turn.recoveryInspectionAttempt,
+            suppressTransientRetry: turn.suppressTransientRetry, providerRetryDelayMs: turn.providerRetryDelayMs,
+            requireBoundProviderSession: turn.requireBoundProviderSession, reportProviderFailure: turn.reportProviderFailure },
+          onProgress, attachments, eventContext ? turn.eventContext : undefined, runId,
+          collect ? turn.collect : null, chatKey, laneHandle, turn.modelFallback,
+        ),
+      }),
+    });
+    return router.executeSurfaceNeutralTurn({
+      prompt, sessionId, chatId, chatKey, laneHandle, runId: runId ?? randomUUID(),
+      eventContext: eventContext ?? { runId: runId ?? "", bot: provider, chatId: String(chatId), chatKey },
+      collect: collect ?? (() => {}), reconciliation: body.reconciliation,
+      taskSelection: body.taskSelection, requireBoundProviderSession: body.requireBoundProviderSession,
+      ordinaryWorkstreamId: body.ordinaryWorkstreamId,
+      onProviderExecutionSettled: body.onProviderExecutionSettled,
+      mayContinueRecovery: () => this._canPublish(laneHandle) && body.collaborationAuthorised?.() !== false
+        && !this._isCancelling(this._executionLane(chatKey)),
+    });
   }
 
   async executeSurfaceNeutralTurn(input: SurfaceNeutralTurnInput): Promise<StagedCliResult> {
@@ -2313,7 +2330,7 @@ export class BridgeEngine {
     try {
       return await this.executePromptAsync(
         input.prompt,
-        input.sessionId,
+        input.freshProviderSession ? null : input.sessionId,
         input.chatId,
         // Surface-neutral runs never use messaging delivery. Outward ACP can
         // supply a fenced, durable artifact owner instead of discarding output.
@@ -2328,7 +2345,8 @@ export class BridgeEngine {
           executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true,
           suppressTransientRetry: input.suppressTransientRetry, providerRetryDelayMs: input.providerRetryDelayMs, reconciliation: input.reconciliation,
-           recoveryInspectionAttempt: input.recoveryInspectionAttempt },
+          modelFallback: input.modelFallback, reportProviderFailure: input.reportProviderFailure,
+          recoveryInspectionAttempt: input.recoveryInspectionAttempt },
         () => {},
         input.attachments ?? [],
         input.eventContext,
@@ -2431,7 +2449,7 @@ export class BridgeEngine {
      * capacity failure. It reuses this whole attempt (staging, hooks, artifact
      * publication, run.completed, ownership checks) with a fresh session.
      */
-    modelFallback?: { model: string; from: string | null },
+    modelFallback?: AlternateProviderModel,
   ): Promise<StagedCliResult> {
     if (!laneHandle) throw new Error("execution lane handle is required");
     const reconciliation: NonNullable<SurfaceNeutralTurnInput["reconciliation"]> = body.reconciliation;
@@ -2858,12 +2876,11 @@ export class BridgeEngine {
         await this._cleanTerminalOutputDir(outDir, "fenced provider attempt");
         throw new LostExecutionLeaseError();
       }
-      const recovery = decideProviderRecovery(
-        providerIdForBotName(executionKind),
-        error instanceof Error ? error : new Error(String(error)),
+      const failure = error instanceof Error ? error : new Error(String(error));
+      const nextModel = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
+      const recovery = (body.reportProviderFailure as NativeProviderFailureReport)(
+        failure, nextModel ? { model: nextModel, from: model } : null,
       );
-      if ((body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt
-        && readProviderFailureEvidence(error)?.promptSubmitted !== false) reconciliation.used = true;
       const providerFallbackReason = recovery.transportReason;
       const canDeliver = canPublish();
       // Only terminal execution may release here. Recoverable failures keep
@@ -2875,40 +2892,6 @@ export class BridgeEngine {
         await this._cleanTerminalOutputDir(outDir, providerFallbackReason ? "provider fallback" : "non-messaging Run");
       } else if (canDeliver) {
         await uploadOutputFiles(outDir, chatId, this.client, fileSendOptions, canPublish).catch(() => {});
-      }
-      const recoveryPrompt = () => {
-        if (readProviderFailureEvidence(error)?.promptSubmitted === false) return prompt;
-        (body as { recoveryInspectionAttempt?: boolean }).recoveryInspectionAttempt = true;
-        body.suppressTransientRetry = true;
-        return prependProviderFallbackContinuation(`Sanitised original error: ${toUserMessage(error instanceof Error ? error : new Error(String(error))).slice(0, 1_000)}\n\n${prompt}`);
-      };
-      if (mayRetry && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && sessionId && isInvalidProviderSessionError(error)) {
-        console.warn(`[${this.kind}] session ID invalid, retrying with fresh session...`);
-        const kind = this.kind;
-        this._discardAbandonedAttemptOutcome(laneHandle, runId);
-        if (isRouteableKind(kind)) this._runWithFence(laneHandle, () => persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, kind, null));
-        return this.executePromptAsync(recoveryPrompt(), null, chatId, body, onProgress, attachments, eventContext, runId, collect, chatKey, laneHandle);
-      }
-      // One bounded same-provider alternate-model attempt; the alternate attempt
-      // never falls back again.
-      if (mayRetry && this.kind !== "opencode" && !(body as { requireBoundProviderSession?: boolean }).requireBoundProviderSession && !modelFallback && !taskSelection?.model && recovery.capacityExhausted && this.opts.botConfig.modelPreference.length > 1) {
-        const fallbackModel = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
-        if (fallbackModel) {
-          this._discardAbandonedAttemptOutcome(laneHandle, runId);
-          // Preserve the failed attempt as reducer-inert audit evidence. The
-          // ACP runtime normally emits its own diagnostic; injected/legacy
-          // invocation paths must retain the same evidence without duplicates.
-          const providerId = providerIdForBotName(executionKind);
-          if (eventContext && collect && providerId && isAcpBackedBot(executionKind) && !hasAcpFailureDiagnostic(error)) {
-            collect(buildAcpFailureDiagnosticEvent(providerId, error, eventContext, process.env, {
-              retryEligible: true, promptSubmitted: readProviderFailureEvidence(error)?.promptSubmitted,
-            }));
-          }
-          return this._executeProviderAttempt(
-            recoveryPrompt(), null, chatId, body, onProgress, attachments, eventContext, runId, collect, chatKey, laneHandle,
-            { model: fallbackModel, from: model },
-          );
-        }
       }
       // A hard /stop, abort, fence or any other terminal ACP/native throw
       // that skipped the upload above (this attempt lost publish authority
@@ -2924,9 +2907,9 @@ export class BridgeEngine {
       // A positively identified invalid session still follows the existing
       // invalidation path.
       if (mayRetry && (isInvalidProviderSessionError(error) || (!recovery.capacityExhausted && !recovery.authRequired))) {
-        this._handleCircuitBreaker(error as Error, bindingChatKey, laneHandle);
+        this._handleCircuitBreaker(failure, bindingChatKey, laneHandle);
       }
-      throw error;
+      throw failure;
     }
   }
 
@@ -3194,33 +3177,7 @@ export class BridgeEngine {
   }
 }
 
-const INVALID_PROVIDER_SESSION_RE = /No conversation found with session ID|thread not found|session not found|conversation not found|Unknown session:|does not support resume or load for an existing session/i;
-
-function providerSessionErrorTexts(error: unknown, depth = 0, seen = new Set<unknown>()): string[] {
-  if (depth > 4 || error == null || seen.has(error)) return [];
-  if (typeof error === "string") return [error];
-  seen.add(error);
-  if (error instanceof Error) {
-    const extra = error as Error & { cause?: unknown; data?: unknown };
-    return [
-      extra.message,
-      ...providerSessionErrorTexts(extra.cause, depth + 1, seen),
-      ...providerSessionErrorTexts(extra.data, depth + 1, seen),
-    ];
-  }
-  if (typeof error === "object") {
-    const record = error as Record<string, unknown>;
-    return [
-      ...(typeof record.details === "string" ? [record.details] : []),
-      ...(typeof record.message === "string" ? [record.message] : []),
-    ];
-  }
-  return [];
-}
-
-export function isInvalidProviderSessionError(error: unknown): boolean {
-  return providerSessionErrorTexts(error).some((text) => INVALID_PROVIDER_SESSION_RE.test(text));
-}
+export { isInvalidProviderSessionError } from "./providers/recoveryVerdict.js";
 
 export function lookupEngineProviderSession(db: BridgeDb, identity: import("./conversationIdentity.js").ConversationIdentity, kind: RouteableBotKind): string | null {
   return lookupProviderSession(db, identity, kind);

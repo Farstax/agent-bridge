@@ -121,3 +121,32 @@ export function decideProviderRecovery(
     freshSessionRetry: reason === "provider_transport_failure",
   };
 }
+
+const INVALID_PROVIDER_SESSION_RE = /No conversation found with session ID|thread not found|session not found|conversation not found|Unknown session:|does not support resume or load for an existing session/i;
+
+function providerSessionErrorTexts(error: unknown, depth = 0, seen = new Set<unknown>()): string[] {
+  if (depth > 4 || error == null || seen.has(error)) return [];
+  if (typeof error === "string") return [error];
+  seen.add(error);
+  if (error instanceof Error) {
+    const extra = error as Error & { cause?: unknown; data?: unknown };
+    return [
+      extra.message,
+      ...providerSessionErrorTexts(extra.cause, depth + 1, seen),
+      ...providerSessionErrorTexts(extra.data, depth + 1, seen),
+    ];
+  }
+  if (typeof error === "object") {
+    const record = error as Record<string, unknown>;
+    return [
+      ...(typeof record.details === "string" ? [record.details] : []),
+      ...(typeof record.message === "string" ? [record.message] : []),
+    ];
+  }
+  return [];
+}
+
+export function isInvalidProviderSessionError(error: unknown): boolean {
+  return providerSessionErrorTexts(error).some((text) => INVALID_PROVIDER_SESSION_RE.test(text));
+}
+
