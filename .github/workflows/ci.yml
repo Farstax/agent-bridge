@@ -25,7 +25,8 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/acpOutwardCapacityRecovery.test.ts test/interactiveCapacityFallback.test.ts test/surfaceNeutralProviderRouter.test.ts
+      - run: npx tsc --noEmit
+      - run: npm test -- test/acpOutwardCapacityRecovery.test.ts test/interactiveCapacityFallback.test.ts test/surfaceNeutralProviderRouter.test.ts test/slackCapacityWaitParity.test.ts test/runContinuation.test.ts test/runOutcomeEngine.test.ts
   # #1318: two native Vitest shards (default two workers each) on separate
   # hosted runners. Vitest partitions test files, so each file runs exactly once.
   test-shard:

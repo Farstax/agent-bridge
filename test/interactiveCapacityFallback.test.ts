@@ -771,10 +771,10 @@ describe("interactive capacity fallback durable admission", () => {
       await scanRunContinuations(db, "telegram:interactive", wakeDispatched, Date.now() + 400_000);
 
       expect(wakeDispatched).toHaveBeenCalledTimes(1);
-      // Codex should have been called the second time and succeeded:
+      // The wake may first encounter the exhausted selected Claude, then Codex.
       expect(codexRun).toHaveBeenCalledTimes(2);
 
-      expect(claudeRun).toHaveBeenCalledTimes(1);
+      expect(claudeRun).toHaveBeenCalledTimes(2);
       if (wakeFailure) {
         expect(client.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringMatching(/intent remains unresolved/i) }));
       } else {

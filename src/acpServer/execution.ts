@@ -997,7 +997,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let capacityOpportunity: CapacityRetryOpportunity | undefined;
     let capacityRequiresInspection = false;
     const reconciliation = { used: input.capacityResume?.reconciliationUsed === true
-      || input.ordinaryResume?.reconciliationUsed === true };
+      || input.ordinaryResume?.reconciliationUsed === true, resumeInspection: Boolean(input.capacityResume) };
     let encounteredAuthRequired = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
