@@ -190,13 +190,13 @@ export async function steerClaimedMessages(db: BridgeDb, input: {
   mayBegin?: () => boolean;
   /** History and receipts. `owned` is false once Stop or recovery took the rows. */
   project: (verdict: SteerVerdict, owned: boolean) => void;
-}): Promise<{ verdict: SteerVerdict; owned: boolean; detachedTurn: boolean }> {
+}): Promise<{ verdict: SteerVerdict; owned: boolean }> {
   const { lane, rows } = input;
   const ids = rows.map((row) => row.id);
   const begun = db.runInTransaction(() => input.mayBegin?.() !== false && db.markPendingSteered(lane, ids));
   if (!begun) {
     for (const id of ids) db.releasePendingClaim(lane, id);
-    return { verdict: "not_injected", owned: false, detachedTurn: false };
+    return { verdict: "not_injected", owned: false };
   }
   let outcome: string | null = null;
   try { outcome = (await input.steer(rows.map((row) => row.prompt).join("\n\n"))).outcome; }
@@ -216,7 +216,7 @@ export async function steerClaimedMessages(db: BridgeDb, input: {
     }
     return stillOwned;
   });
-  return { verdict, owned, detachedTurn: outcome === "startedNewTurn" };
+  return { verdict, owned };
 }
 
 
@@ -301,21 +301,25 @@ export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHan
       return db.claimSteerableMsgs(lane, task.actorId, task.activeRowIds, options.queueId);
     });
     if (!rows.length) return leading().some(row => row.attachments.length) ? fallback() : null;
-    const { verdict, owned, detachedTurn } = await steerClaimedMessages(db, {
-      lane, rows, steer: steering.steer, mayBegin,
+    const { verdict, owned } = await steerClaimedMessages(db, {
+      lane, rows, mayBegin,
+      steer: async prompt => {
+        const acknowledgement = await steering.steer(prompt);
+        // Contain already-started work under its original Run/acquisition
+        // before fallible disposition, without awaiting Run settlement here.
+        if (acknowledgement.outcome === "startedNewTurn" && ownsRun()) {
+          console.error(`[steering] provider returned "startedNewTurn" on lane ${key}; containing its provider process`);
+          void options.contain("interrupt").catch(error => console.error("[steering] detached steering cancellation failed", error));
+        }
+        return acknowledgement;
+      },
       project: (verdict, owned) => options.project(rows, verdict, owned, steering.turn),
     });
     if (verdict === "injected" && steering.turn) steering.turn.recorded = true;
-    if (detachedTurn) return { mode: "interrupt" as const, unconfirmed: owned ? rows[0] : null };
     if (verdict === "uncertain" || !owned) return { mode: null, unconfirmed: verdict === "uncertain" && owned ? rows[0] : null };
     return verdict === "not_injected" || leading().some(row => row.attachments.length) ? fallback() : null;
   });
-  // Detached work has already crossed the provider boundary. Containment
-  // needs the original Run/acquisition, not permission to submit new work.
-  if (result?.mode === "interrupt" && ownsRun()) {
-    console.error(`[steering] provider returned "startedNewTurn" on lane ${key}; containing its provider process`);
-    void options.contain("interrupt").catch(error => console.error("[steering] detached steering cancellation failed", error));
-  } else if (result?.mode === "augment") {
+  if (result?.mode === "augment") {
     await result.containment;
   }
   return result?.unconfirmed ?? null;

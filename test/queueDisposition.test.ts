@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "../src/interactiveIngress.js";
 import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
-import { augmentQueuedMessages, settleQueueCorrelation } from "../src/queueDisposition.js";
+import { augmentQueuedMessages, retireAdmittedMessages, settleQueueCorrelation } from "../src/queueDisposition.js";
 
 describe("uncertain queue dispositions", () => {
   let db: ReturnType<typeof openDb>;
@@ -79,6 +79,45 @@ describe("detached steering containment", () => {
     expect(db.getAugmentContext(id)).toEqual({ activePrompt: "original objective" });
     expect(db.pendingMsgCount(surface, chatKey)).toBe(1);
   });
+
+  it.each(["projection", "receipt"] as const)(
+    "contains detached execution even when %s settlement rolls back", async (failure) => {
+      const lane = db.acquireLock(surface, chatKey)!;
+      db.insertRun("original", { surfaceIdentity: surface, chatKey }, "claude", lane);
+      const coordinator = executionLaneCoordinator(db, surface);
+      coordinator.setAugmentedTask(key, { runId: "original", prompt: "first", attachments: [] });
+      const payload = JSON.stringify({ text: "steered instruction" });
+      const receipt = db.createEventReceipt({ event_id: "evt", source: "telegram", event_kind: "message",
+        idempotency_key: "telegram:evt", received_at: new Date().toISOString(), occurred_at: new Date().toISOString(),
+        payload_json: payload, authority_scope: "telegram" });
+      db.claimEventReceiptDispatch(receipt.id);
+      const correlation = `${EVENT_RECEIPT_CORRELATION_PREFIX}${receipt.id}`;
+      const id = db.enqueueMsg(surface, chatKey, {
+        prompt: "steered instruction", chatId: 100, chatType: "private", scheduledOccurrenceKey: correlation,
+      });
+      const steer = vi.fn(async () => ({ outcome: "startedNewTurn" }));
+      coordinator.setSteerHandle(key, steer);
+      const error = new Error("settlement failed");
+      const project = vi.fn();
+      if (failure === "projection") project.mockImplementationOnce(() => { throw error; });
+      else vi.spyOn(db, "finishEventReceipt").mockImplementationOnce(() => { throw error; });
+      const contained = vi.fn();
+      const contain = vi.fn((mode: "augment" | "interrupt") => coordinator.requestCancellation(
+        key, mode, () => {}, async record => { contained(record.mode); },
+      ).promise);
+      await expect(augmentQueuedMessages(db, lane, "original", { project, contain })).rejects.toThrow(error);
+      expect(contained).toHaveBeenCalledExactlyOnceWith("interrupt");
+      expect(db.getPendingAdmission(lane, id)?.steeredRunId).toBe("original");
+      const retired = retireAdmittedMessages(db, lane, [{ id, chatKey, prompt: "steered instruction", scheduledOccurrenceKey: correlation }]);
+      expect(retired.retired[0]?.disposition.status).toBe("uncertain");
+      expect(db.getEventReceiptByIdempotencyKey("telegram:evt")).toMatchObject({
+        status: "ambiguous", payload_json: payload, error_class: "steering_interrupted",
+      });
+      await augmentQueuedMessages(db, lane, "original", { project, contain });
+      expect(steer).toHaveBeenCalledExactlyOnceWith("steered instruction");
+      expect(db.pendingMsgCount(surface, chatKey)).toBe(0);
+    },
+  );
 
   it.each(["revoked authority", "final delivery", "Stop", "successor Run", "successor acquisition"] as const)(
     "contains only the original owner after a detached acknowledgement: %s", async (race) => {
