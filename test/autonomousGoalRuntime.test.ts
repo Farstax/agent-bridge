@@ -177,6 +177,29 @@ describe("autonomous goal production runtime", () => {
     }
   });
 
+  it("carries a consumed mechanical inspection through a failed cycle but not a declared continue", async () => {
+    const { db, dbPath } = makeDb();
+    try {
+      createAutonomousGoal(db, { goalId: "inspection-bound", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 3 });
+      const engine = makeEngine(vi.fn(), db);
+      const observed: boolean[] = [];
+      mockSurfaceNeutral(engine, async (input: any) => {
+        observed.push(input.reconciliation.used);
+        if (observed.length === 1) {
+          input.reconciliation.used = true;
+          throw new Error("inspection attempt failed");
+        }
+        return cycleOutput(observed.length === 2 ? "continue" : "done", "observed current state");
+      });
+      await runNextAutonomousGoal(db, "inspection-bound", engine);
+      const recovery = db.getEventReceiptByIdempotencyKey("inspection-bound:wake:1")!;
+      expect(JSON.parse(recovery.payload_json).reconciliationUsed).toBe(true);
+      await drainAutonomousGoal(db, "inspection-bound", engine);
+      expect(observed).toEqual([false, true, false]);
+      expect(getAutonomousGoal(db, "inspection-bound")).toMatchObject({ status: "complete", cycle: 3 });
+    } finally { db.close(); removeDb(dbPath); }
+  });
+
   it("commits the exact admitted Run lane and wake receipt before provider execution", async () => {
     const { db, dbPath } = makeDb();
     try {

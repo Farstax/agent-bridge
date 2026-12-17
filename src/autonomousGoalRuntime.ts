@@ -497,6 +497,7 @@ export async function runNextAutonomousGoal(
   const coordinator = executionLaneCoordinator(db, AUTONOMOUS_RUN_SURFACE);
   const executionLane = JSON.stringify([AUTONOMOUS_RUN_SURFACE, goalChatKey(goalId)]);
   let lease: RunExecutionCapacity | undefined;
+  let channel: ReturnType<typeof createAutonomyDispositionChannel> | undefined;
   try {
     const current = getAutonomousGoal(db, goalId);
     const currentClaimed = recoverableWake(db, goalId);
@@ -547,11 +548,14 @@ export async function runNextAutonomousGoal(
       coordinator.markAborted(executionLane);
       abortCliProcess(executionLane);
     });
+    // Prepare the local declaration channel before committing admission.
+    // A failed local setup cannot leave an admitted Run without an executor.
+    const wakePayload = JSON.parse(currentWake.payload_json);
+    const dispositionChannel = channel = createAutonomyDispositionChannel(runId);
     const claim = claimWakeAndRun(db, goalId, currentWake.id, laneHandle, runId);
     if (!claim) return false;
     const { supervisorInputs } = claim;
     const eventStore = new EventStore(db, { surfaceIdentity: AUTONOMOUS_RUN_SURFACE, chatKey: goalChatKey(goalId) }, runId);
-    const dispositionChannel = createAutonomyDispositionChannel(runId);
     const mayContinueRecovery = () => db.ownsLock(laneHandle) &&
       db.getRun(runId)?.status === "running" && getAutonomousGoal(db, goalId).status === "active" &&
       !coordinator.isAborted(executionLane) && !isShutdownRequested();
@@ -559,7 +563,6 @@ export async function runNextAutonomousGoal(
     let disposition: AutonomyDispositionRecord | null = null;
     let error: string | undefined;
     let providerCancelled = false;
-    const wakePayload = JSON.parse(currentWake.payload_json);
     // A fresh bounded goal cycle is authorized by the Episode, not an extra
     // mechanical retry allowance. Retain a consumed inspection across failure.
     const reconciliation = { used: wakePayload.reconciliationUsed === true };
@@ -593,7 +596,6 @@ export async function runNextAutonomousGoal(
       }
     } finally {
       lease.release();
-      dispositionChannel.cleanup();
     }
     const failure = error !== undefined ? "provider_failure" : !disposition ? "missing_autonomy_disposition" : null;
     const terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"] = providerCancelled
@@ -604,13 +606,7 @@ export async function runNextAutonomousGoal(
     const settled: { outcome?: ReconcileOutcome } = {};
     await EventStore.settleAcceptedRunToTerminal(db, laneHandle, runId, () => {
       let projected: ReconcileOutcome | undefined;
-      const result = db.runWithLockFence(laneHandle, () => {
-        // A legacy technical completion without objective settlement is the
-        // only allowed done-to-failed correction. Normal Runs never do this.
-        if (terminal.status === "failed" && db.getRun(runId)?.status === "done") {
-          db.recoverUnreconciledAutonomousRun(laneHandle, currentWake.id, terminal.reason);
-        }
-        return EventStore.settleAcceptedRun(db, {
+      const settle = () => EventStore.settleAcceptedRun(db, {
         lane: laneHandle, runId, pendingIds: [], correlationKeys: [], terminal,
         stopped: () => {
           const run = db.getRun(runId);
@@ -619,8 +615,15 @@ export async function runNextAutonomousGoal(
         projectTerminal: status => {
           projected = reconcile(db, current, currentWake, runId, status, responseText, disposition, error, reconciliation.used);
         },
-        });
       });
+      // Only a pre-existing technical completion needs legacy correction.
+      // Normal settlement must let EventStore own the outer commit and stage rollback.
+      const result = terminal.status === "failed" && db.getRun(runId)?.status === "done"
+        ? db.runWithLockFence(laneHandle, () => {
+          db.recoverUnreconciledAutonomousRun(laneHandle, currentWake.id, terminal.reason);
+          return settle();
+        })
+        : settle();
       if (result.kind === "terminal") settled.outcome = projected;
       return result;
     }, (attempt, err) => console.error(`[autonomy] terminal settlement failed runId=${runId} attempt=${attempt}`, err),
@@ -649,6 +652,9 @@ export async function runNextAutonomousGoal(
     return true;
   } finally {
     lease?.release();
+    try { channel?.cleanup(); } catch (error) {
+      console.warn("[autonomy] disposition channel cleanup failed", error instanceof Error ? error.message : String(error));
+    }
     if (db.ownsLock(laneHandle)) coordinator.clearAborted(executionLane);
     db.unlock(laneHandle);
   }

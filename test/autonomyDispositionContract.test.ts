@@ -122,6 +122,24 @@ describe("run-scoped autonomous disposition contract", () => {
     }
   });
 
+  it.each(["done", "cancelled"] as const)("recovers an interrupted historical %s Run without dispatching it again", async (status) => {
+    const { db, dbPath } = makeDb();
+    try {
+      createAutonomousGoal(db, { goalId: "legacy", prompt: "Do work", constraints: [], bot: "claude", maxCycles: 2 });
+      const wake = db.getEventReceiptByIdempotencyKey("legacy:wake:0")!;
+      db.insertRun("legacy-run", { surfaceIdentity: "autonomous", chatKey: "autonomous:legacy" }, "claude");
+      db.linkEventReceiptRun(wake.id, "legacy-run");
+      if (status === "done") db.updateRunCompleted("legacy-run", "technical answer", "session");
+      else db.updateRunCancelled("legacy-run", "owner stop");
+      const execute = vi.fn(async () => ({ text: "must not run", sessionId: null }));
+      await runNextAutonomousGoal(db, "legacy", { executeSurfaceNeutralTurn: execute });
+      expect(execute).not.toHaveBeenCalled();
+      expect(db.getRun("legacy-run")?.status).toBe(status === "done" ? "failed" : "cancelled");
+      expect(db.getEventReceipt(wake.id)).toMatchObject({ status: status === "done" ? "failed" : "cancelled", error_class: "restart_recovery" });
+      expect(getAutonomousGoal(db, "legacy")).toMatchObject({ status: status === "done" ? "active" : "cancelled", cycle: 1 });
+    } finally { db.close(); removeDb(dbPath); }
+  });
+
   it("lets provider failure win over a disposition already recorded", async () => {
     const { db, dbPath } = makeDb();
     try {

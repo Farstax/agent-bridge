@@ -536,11 +536,30 @@ describe("two-stage provider recovery (#1281)", () => {
       });
       try {
         await expect(router.executeSurfaceNeutralTurn({
-          ...turnInput(vi.fn()), mayContinueRecovery: () => errorType !== "stop",
+          ...turnInput(vi.fn()), mayContinueRecovery: () => errorType !== "stop" || seen.length === 0,
         })).rejects.toThrow();
         expect(seen).toEqual(["codex"]);
       } finally { db.close(); }
     }
+  });
+
+  it("does not dispatch a selected provider after authority is lost during selection", async () => {
+    const db = openDb(":memory:");
+    let allowed = true;
+    const execute = vi.fn(async () => ({ text: "must not run", sessionId: "unexpected" }));
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "autonomous", initialProvider: "codex", providerChain: ["codex", "claude"],
+      engineForProvider: () => {
+        allowed = false;
+        return { executeSurfaceNeutralTurn: execute };
+      },
+    });
+    try {
+      await expect(router.executeSurfaceNeutralTurn({
+        ...turnInput(vi.fn()), mayContinueRecovery: () => allowed,
+      })).rejects.toThrow(/recovery authority lost/);
+      expect(execute).not.toHaveBeenCalled();
+    } finally { db.close(); }
   });
 
   it("a single-provider Workstream still bounds recovery and has no unauthorised fallback", async () => {
