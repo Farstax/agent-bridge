@@ -14,7 +14,7 @@ Inspect the relevant current implementation first so assumptions match live code
 1. **Observable outcome:** What the user or system sees when done.
 2. **Simplest baseline first:** Name the existing owner and state the smallest working change (including reuse, deletion, or doing nothing in code). Justify any additional state, flag, wrapper, or abstraction by naming the exact requirement that the baseline fails.
 3. **Non-goals and accepted risks:** Explicitly list out-of-scope items and ordinary operational failures we accept without adding defensive machinery, retry loops, or containment.
-4. **Acceptance criteria and proof method:** Observable pass and failure behavior paired with an executable proof path:
+4. **Acceptance criteria and proof method:** Define the smallest sufficient set of observable scenarios that distinguish the intended outcome from current behavior and plausible incorrect solutions. Cover successful and prohibited outcomes and affected invariants, pairing each with an executable proof path:
    - **A (Automated, preferred):** Deterministic unit, integration, or browser test at the real boundary.
    - **R (Agent runtime):** Bounded check against an identified environment with observable read-back.
    - **U (User validation, exception):** Owner observation only when an agent cannot establish it; state why.
