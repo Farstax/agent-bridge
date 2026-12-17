@@ -1783,6 +1783,20 @@ describe("outward ACP durable queue ownership", () => {
     } finally { release(); fault.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
   }, 10000);
 
+  it("retries exact lane release in final cleanup after a transient unlock failure", async () => {
+    const f = fixture();
+    const fault = vi.spyOn(f.db, "unlock").mockImplementationOnce(() => {
+      throw new Error("injected unlock failure");
+    });
+    try {
+      await f.executor.execute(base(f.session, "first")).catch(() => undefined);
+      expect(f.db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(false);
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "done" }]);
+      await f.executor.execute(base(f.session, "second"));
+      expect(f.ran).toEqual(["first", "second"]);
+    } finally { fault.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("retains accepted work when Run admission rolls back and retries without losing the request", async () => {
     const f = fixture();
     try {
