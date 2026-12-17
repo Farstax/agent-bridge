@@ -147,7 +147,7 @@ function removeDb(dbPath: string) {
 }
 
 describe("autonomous goal production runtime", () => {
-  it("retries a rolled-back terminal goal projection without executing the provider again", async () => {
+  it.each(["goal projection", "terminal event"])("retries a rolled-back %s without executing the provider again", async (boundary) => {
     const { db, dbPath } = makeDb();
     try {
       createAutonomousGoal(db, { goalId: "settlement-retry", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 2 });
@@ -156,8 +156,11 @@ describe("autonomous goal production runtime", () => {
         if (++projectionAttempts === 1) throw new Error("injected settlement write failure");
         return 0;
       });
-      db.raw.exec(`CREATE TRIGGER fail_autonomous_projection BEFORE UPDATE OF cycle ON autonomous_goals
-        WHEN OLD.goal_id = 'settlement-retry' BEGIN SELECT fail_autonomous_projection_once(); END`);
+      db.raw.exec(boundary === "goal projection"
+        ? `CREATE TRIGGER fail_autonomous_projection BEFORE UPDATE OF cycle ON autonomous_goals
+          WHEN OLD.goal_id = 'settlement-retry' BEGIN SELECT fail_autonomous_projection_once(); END`
+        : `CREATE TRIGGER fail_autonomous_projection BEFORE INSERT ON bridge_events
+          WHEN NEW.type = 'run.completed' BEGIN SELECT fail_autonomous_projection_once(); END`);
       const provider = vi.fn().mockResolvedValue(cycleOutput("done", "verified"));
       const engine = makeEngine(provider, db);
       await expect(runNextAutonomousGoal(db, "settlement-retry", engine)).resolves.toBe(true);
@@ -166,6 +169,7 @@ describe("autonomous goal production runtime", () => {
       expect(getAutonomousGoal(db, "settlement-retry")).toMatchObject({ status: "complete", cycle: 1 });
       expect(db.getEventReceiptByIdempotencyKey("settlement-retry:wake:0")).toMatchObject({ status: "completed" });
       expect(db.raw.prepare("SELECT status, final_text_preview FROM bridge_runs").all()).toEqual([{ status: "done", final_text_preview: "verified" }]);
+      expect(db.raw.prepare("SELECT COUNT(*) AS count FROM bridge_events WHERE type = 'run.completed'").get()).toEqual({ count: 1 });
       expect(db.hasExecutionLaneLock(AUTONOMOUS_RUN_SURFACE, "autonomous:settlement-retry")).toBe(false);
     } finally {
       db.close();

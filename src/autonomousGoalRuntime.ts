@@ -392,26 +392,10 @@ function boundedEvidence(goal: AutonomousGoal, evidence: string): string[] {
  * the orphaned ordinary Run and wake one fresh cycle with bounded evidence.
  */
 function recoverUnreconciledWake(db: BridgeDb, lane: ExecutionLaneHandle, goal: AutonomousGoal, receipt: any): void {
-  db.runInTransaction(() => {
-    const run = receipt.run_id ? db.getRun(receipt.run_id) : null;
-    const evidence = "recovered claimed autonomous wake without reconciliation; provider result not replayed";
-    const status = run?.status === "cancelled"
-      ? "cancelled"
-      : goal.cycle + 1 >= goal.maxCycles ? "budget_exhausted" : "active";
-    db.recoverUnreconciledAutonomousRun(lane, receipt.id, "autonomous wake orphaned during restart");
-    db.recordEventReceiptResult(receipt.id, { status: status === "cancelled" ? "cancelled" : "failed", error_class: "restart_recovery", result_reference: receipt.run_id ?? null });
-    db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = ?, evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
-      .run(goal.cycle + 1, status, JSON.stringify(boundedEvidence(goal, evidence)), goal.goalId);
-    if (status === "active" && receipt.run_id) carrySupervisorInputsForward(db, receipt.run_id);
-    settleSupervisorInputsForRun(db, receipt.run_id ?? "", status === "cancelled" ? "cancelled" : "failed", "restart_recovery");
-    if (status === "active") {
-      // The provider boundary may have been crossed before the crash. Never
-      // replay that Run; wake a fresh cycle with durable evidence instead.
-      scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_RECOVERY_WAKE_REASON, reconciliationUsed: true });
-    } else {
-      retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
-    }
-  });
+  db.recoverUnreconciledAutonomousRun(lane, receipt.id, "autonomous wake orphaned during restart");
+  const run = receipt.run_id ? db.getRun(receipt.run_id) : null;
+  reconcile(db, goal, receipt, receipt.run_id ?? null, run?.status === "cancelled" ? "cancelled" : "failed",
+    undefined, null, undefined, true, true);
 }
 
 interface ReconcileOutcome {
@@ -421,81 +405,63 @@ interface ReconcileOutcome {
   notify: boolean;
 }
 
+/** Goal policy only. The caller owns the exact lane-fenced Core settlement
+ * transaction; a failed transaction retries this projection, not the provider. */
 function reconcile(
   db: BridgeDb,
   goal: AutonomousGoal,
   receipt: any,
-  runId: string,
+  runId: string | null,
   status: "done" | "failed" | "cancelled",
   responseText: string | undefined,
   disposition: AutonomyDispositionRecord | null,
   error: string | undefined,
   reconciliationUsed: boolean,
+  restart = false,
 ): ReconcileOutcome {
-  return db.runInTransaction(() => {
-    const run = db.getRun(runId);
-    const currentGoal = getAutonomousGoal(db, goal.goalId);
-    const continuityEvidence = projectEvidence(responseText ?? error ?? "autonomous Run did not return evidence");
-    const nextEvidence = boundedEvidence(currentGoal, continuityEvidence);
+  const linked = db.getEventReceipt(receipt.id);
+  if (!linked || linked.status !== "run_created" || linked.run_id !== runId) throw new Error("autonomous wake settlement authority lost");
+  const run = runId ? db.getRun(runId) : null;
+  const currentGoal = getAutonomousGoal(db, goal.goalId);
+  const successful = status === "done";
+  if (successful && (responseText === undefined || !disposition)) throw new Error("successful autonomous Run lacks a disposition or answer");
+  const continuityEvidence = restart
+    ? "recovered claimed autonomous wake without reconciliation; provider result not replayed"
+    : status === "cancelled" ? `cancelled: ${run?.error ?? "owner stop"}`
+      : projectEvidence(responseText ?? error ?? "autonomous Run did not return evidence");
+  const nextCycle = currentGoal.cycle + 1;
+  const nextStatus: AutonomousGoalStatus = currentGoal.status !== "active" ? currentGoal.status
+    : status === "cancelled" ? "cancelled"
+      : successful && disposition?.disposition === "blocked" ? "blocked"
+        : successful && disposition?.disposition === "done" ? "complete"
+          : nextCycle >= currentGoal.maxCycles ? "budget_exhausted" : "active";
+  const receiptStatus = successful ? "completed" : status;
+  const errorClass = restart ? "restart_recovery"
+    : status === "failed" ? (error !== undefined ? "provider_failure" : "missing_autonomy_disposition")
+      : successful && disposition?.escalation ? `escalation_${disposition.escalation}` : null;
 
-    if (status === "cancelled") {
-      if (currentGoal.status === "active") {
-        db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = 'cancelled', evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
-          .run(goal.cycle + 1, JSON.stringify(boundedEvidence(currentGoal, `cancelled: ${run.error ?? "owner stop"}`)), goal.goalId);
-      }
-      db.recordEventReceiptResult(receipt.id, { status: "cancelled", error_class: null, result_reference: runId });
-      settleSupervisorInputsForRun(db, runId, "cancelled", "goal_cancelled");
-      retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
-      return { goalStatus: getAutonomousGoal(db, goal.goalId).status, disposition: null, evidence: responseText ?? "", notify: false };
-    }
-
-    if (status === "failed") {
-      const cause = error !== undefined ? "provider_failure" : "missing_autonomy_disposition";
-      const exhausted = goal.cycle + 1 >= goal.maxCycles;
-      if (currentGoal.status === "active") {
-        db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = ?, evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
-          .run(goal.cycle + 1, exhausted ? "budget_exhausted" : "active", JSON.stringify(nextEvidence), goal.goalId);
-        if (!exhausted) scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_RECOVERY_WAKE_REASON, reconciliationUsed });
-      }
-      db.recordEventReceiptResult(receipt.id, { status: "failed", error_class: cause, result_reference: runId });
-      if (getAutonomousGoal(db, goal.goalId).status === "active") carrySupervisorInputsForward(db, runId);
-      settleSupervisorInputsForRun(db, runId, "failed", cause);
-      if (getAutonomousGoal(db, goal.goalId).status !== "active") retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
-      const detail = error !== undefined ? (responseText ? `${error}\n${responseText}` : error) : responseText ?? "autonomous Run did not return evidence";
-      return { goalStatus: getAutonomousGoal(db, goal.goalId).status, disposition: null,
-        evidence: failureOutcomeEvidence(db, goal.goalId, error !== undefined ? "failed" : "ended without a disposition", detail), notify: false };
-    }
-
-    if (responseText === undefined || !disposition) throw new Error("successful autonomous Run lacks a disposition or answer");
-    // The escalation class is the durable terminal classification of a
-    // provider-declared blocked objective.
-    const escalationClass = disposition.escalation ? `escalation_${disposition.escalation}` : null;
-    db.recordEventReceiptResult(receipt.id, { status: "completed", error_class: escalationClass, result_reference: runId });
-    settleSupervisorInputsForRun(db, runId, "completed");
-
-    if (currentGoal.status !== "active") {
-      retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
-      return { goalStatus: currentGoal.status, disposition: disposition.disposition, evidence: responseText, notify: disposition.notify };
-    }
-
-    let nextStatus: AutonomousGoalStatus;
-    if (disposition.disposition === "blocked") {
-      nextStatus = "blocked";
-    } else if (disposition.disposition === "done") {
-      nextStatus = "complete";
-    } else {
-      nextStatus = goal.cycle + 1 >= goal.maxCycles ? "budget_exhausted" : "active";
-    }
-
+  if (currentGoal.status === "active") {
     db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = ?, evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
-      .run(goal.cycle + 1, nextStatus, JSON.stringify(nextEvidence), goal.goalId);
-    if (disposition.disposition === "continue" && nextStatus === "active") {
-      scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_CONTINUE_WAKE_REASON });
-    } else if (nextStatus !== "active") {
-      retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
-    }
-    return { goalStatus: nextStatus, disposition: disposition.disposition, evidence: responseText, notify: disposition.notify };
-  });
+      .run(nextCycle, nextStatus, JSON.stringify(boundedEvidence(currentGoal, continuityEvidence)), goal.goalId);
+  }
+  db.recordEventReceiptResult(receipt.id, { status: receiptStatus, error_class: errorClass, result_reference: runId });
+  if (runId) {
+    if (status === "failed" && nextStatus === "active") carrySupervisorInputsForward(db, runId);
+    settleSupervisorInputsForRun(db, runId, receiptStatus, restart ? "restart_recovery"
+      : status === "cancelled" ? "goal_cancelled" : status === "failed" ? errorClass ?? undefined : undefined);
+  }
+  if (nextStatus === "active" && currentGoal.status === "active") {
+    scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${nextCycle}`,
+      reason: successful ? AUTONOMY_CONTINUE_WAKE_REASON : AUTONOMY_RECOVERY_WAKE_REASON,
+      reconciliationUsed: !successful && reconciliationUsed });
+  } else if (nextStatus !== "active") {
+    retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
+  }
+  if (successful) return { goalStatus: nextStatus, disposition: disposition!.disposition, evidence: responseText!, notify: disposition!.notify };
+  if (status === "cancelled") return { goalStatus: nextStatus, disposition: null, evidence: responseText ?? "", notify: false };
+  const detail = error !== undefined ? (responseText ? `${error}\n${responseText}` : error) : responseText ?? continuityEvidence;
+  return { goalStatus: nextStatus, disposition: null, evidence: failureOutcomeEvidence(db, goal.goalId,
+    error !== undefined ? "failed" : "ended without a disposition", detail), notify: false };
 }
 
 // Provider-neutral observation point after a cycle has reconciled. It carries

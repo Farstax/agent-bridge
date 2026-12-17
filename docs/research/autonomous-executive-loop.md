@@ -1,8 +1,9 @@
 # Autonomous executive loop spike
 
-Status: research prototype for issue #389. This document records the boundary
-proved by the deterministic harness. It does not authorise unattended
-production execution.
+Status: historical research prototype for issue #389, superseded by
+`src/autonomousGoalRuntime.ts`. The prototype coordinator and its test-only
+database adapter were removed in #1419; the production-runtime tests retain
+the lifecycle invariants. This record does not authorise unattended execution.
 
 ## Result
 
@@ -68,18 +69,18 @@ changing a provider session, or mutating production state.
 
 ## Deterministic evidence
 
-`test/autonomousExecutiveLoop.test.ts` proves:
+The retired `test/autonomousExecutiveLoop.test.ts` proved the following.
+The same invariants are exercised against actual receipts and Runs in
+`test/autonomousGoalRuntime.test.ts` and the restart contract suite:
 
 - one goal drives three bounded cycles;
 - duplicate wake delivery creates one logical owning Run;
 - a coordinator restart after successor intent preserves the next cycle;
 - the maximum cycle bound produces `budget_exhausted`.
 
-The test uses `InMemoryAutonomousGoalStore` and a fake provider executor. This
-separates lifecycle correctness from provider availability and model output.
-The next qualification step is one controlled live-provider smoke that checks
-native delegation capability. It must remain bounded and must not change
-production state.
+The former harness used an in-memory goal store and a fake provider executor.
+The production runtime now owns these transitions with durable receipts and
+shared Core Run mechanics. Installed-provider qualification remains separate.
 
 ## Persistence decision
 

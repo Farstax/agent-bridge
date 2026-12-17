@@ -428,7 +428,7 @@ export class BridgeDb {
         throw new Error("unreconciled autonomous Run authority lost");
       }
       const lock = this.locks.listLocks(lane.surface).find(item => item.chat_key === lane.chatKey);
-      if (!lock || (lock.admitted_run_id !== null && lock.admitted_run_id !== run.run_id)
+      if (!lock || (lock.admitted_run_id !== null && (lock.admitted_run_id !== run.run_id || run.status !== "done"))
         || (legacy && this.locks.hasLaneLock(run.surface_identity, run.chat_id))) {
         throw new Error("unreconciled autonomous Run still owned");
       }
