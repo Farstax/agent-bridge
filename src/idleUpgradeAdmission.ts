@@ -251,17 +251,22 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
   // all candidates during these short, ambiguous ingress transitions.
   if (db.prepare("SELECT 1 FROM settings WHERE key LIKE 'outward-queue-reservation:%' AND value IS NOT NULL LIMIT 1").get()) return false;
   // A linked receipt or capacity claim has a durable Run owner. Unlinked
-  // or malformed ownership remains ambiguous and defers all cleanup.
+  // or malformed ownership remains ambiguous and defers all cleanup, but an
+  // unlinked receipt is a short ingress transition: beyond a day it is stuck,
+  // and must not stall every directory indefinitely (#1433).
   const ingress = db.prepare(`
-    SELECT r.surface_identity AS surfaceIdentity, r.chat_id AS chatKey
+    SELECT r.surface_identity AS surfaceIdentity, r.chat_id AS chatKey,
+      julianday(e.received_at) < julianday('now', '-1 day') AS stale
       FROM event_receipts e LEFT JOIN bridge_runs r ON r.run_id = e.run_id
       WHERE e.status IN ('dispatching', 'run_created')
-
-  `).all() as Array<{ surfaceIdentity: string | null; chatKey: string | null }>;
+  `).all() as Array<{ surfaceIdentity: string | null; chatKey: string | null; stale?: number | null }>;
   const capacity = db.prepare(`SELECT c.claim_id, c.execution_id, c.lease_expires_at, r.surface_identity AS surfaceIdentity, r.chat_id AS chatKey
     FROM execution_capacity_claims c LEFT JOIN bridge_runs r ON r.run_id = c.execution_id`).all() as Array<{ claim_id: string; execution_id: string; lease_expires_at: string; surfaceIdentity: string | null; chatKey: string | null }>;
   for (const lane of [...ingress, ...capacity.filter(row => !isCapacityClaimContained(db, row))]) {
-    if (!lane.surfaceIdentity || !lane.chatKey) return false;
+    if (!lane.surfaceIdentity || !lane.chatKey) {
+      if ("stale" in lane && lane.stale === 1) continue;
+      return false;
+    }
     if (conversationDirectorySettingKey({ surfaceIdentity: lane.surfaceIdentity, chatKey: lane.chatKey }) === directoryKey) return false;
   }
   const lanes = db.prepare(`
