@@ -57,11 +57,14 @@ describe("detached steering containment", () => {
       const steer = vi.fn(() => { submitted(); return acknowledgement; });
       coordinator.setSteerHandle(key, steer);
       const project = vi.fn();
-      const contain = vi.fn(async (_mode: "augment" | "interrupt") => {});
+      const contained = vi.fn();
+      const contain = vi.fn((mode: "augment" | "interrupt") => coordinator.requestCancellation(
+        key, mode, () => {}, async (record) => { contained(record.mode); },
+      ).promise);
       const pending = augmentQueuedMessages(db, lane, "original", { project, contain });
       await submission;
       expect(db.getPendingAdmission(lane, id)?.steeredRunId).toBe("original");
-      authorised = false;
+      if (race === "revoked authority") authorised = false;
       let releaseStop!: () => void;
       if (race === "final delivery") {
         coordinator.setFinalDelivery(key, { promise: Promise.resolve(), release: () => {} });
@@ -83,24 +86,30 @@ describe("detached steering containment", () => {
       acknowledge({ outcome: "startedNewTurn" });
       await pending;
       if (race === "Stop") {
-        expect(coordinator.getCancellation(key)?.mode).toBe("stop");
+        const stop = coordinator.getCancellation(key);
+        expect(stop?.mode).toBe("stop");
+        expect(contained).not.toHaveBeenCalled();
         releaseStop();
-        await coordinator.getCancellation(key)?.promise;
+        await stop?.promise;
       }
       if (race.startsWith("successor")) {
         expect(contain).not.toHaveBeenCalled();
         expect(db.getRun("successor")?.status).toBe("running");
-      } else if (race !== "Stop") {
+      } else {
         expect(contain).toHaveBeenCalledExactlyOnceWith("interrupt");
+        if (race !== "Stop") expect(contained).toHaveBeenCalledExactlyOnceWith("interrupt");
       }
       expect(project).toHaveBeenCalledWith(expect.arrayContaining([expect.objectContaining({ id })]), "uncertain", expect.any(Boolean), undefined);
       expect(steer).toHaveBeenCalledExactlyOnceWith("steered instruction");
-      if (race !== "successor acquisition") {
-        expect(db.pendingMsgCount(surface, chatKey)).toBe(0);
-        expect(db.getEventReceiptByIdempotencyKey("telegram:evt")).toMatchObject({
-          status: "ambiguous", payload_json: payload, error_class: "steering_unconfirmed",
-        });
-      }
+      expect(db.pendingMsgCount(surface, chatKey)).toBe(0);
+      expect(db.getEventReceiptByIdempotencyKey("telegram:evt")).toMatchObject({
+        status: "ambiguous", payload_json: payload, error_class: "steering_unconfirmed",
+      });
+      // Regaining permission must not resubmit the uncertain instruction.
+      authorised = true;
+      coordinator.clearFinalDelivery(key);
+      await augmentQueuedMessages(db, lane, "original", { project, contain });
+      expect(steer).toHaveBeenCalledTimes(1);
     },
   );
 });
