@@ -47,6 +47,41 @@ function mockEngine(db: ReturnType<typeof openDb>, run: (input: any) => Promise<
 }
 
 describe("first-class autonomy (#466)", () => {
+  it("defers a saturated Episode before Run admission and reuses its exact shared host claim on release", async () => {
+    const { db, dbPath } = makeDb();
+    const dir = mkdtempSync(join(tmpdir(), "autonomy-capacity-"));
+    writeFileSync(join(dir, "AUTONOMY.md"), "frozen authority");
+    const held = db.acquireExecutionCapacity(1, "other-surface", "other-acquisition")!;
+    const observations: Array<{ runId: string; claim: unknown; count: number }> = [];
+    vi.useFakeTimers();
+    try {
+      const engine = mockEngine(db, async (input) => {
+        observations.push({ runId: input.runId, claim: input.executionCapacityClaim, count: db.executionCapacityCount() });
+        declareDisposition(input.prompt, "done");
+        return { text: "verified" } as any;
+      });
+      const options = { db, autonomyDir: dir, maxCycles: 1, engineForBot: () => engine,
+        maxConcurrentExecutions: 1, executionCapacityDb: db };
+      const controller = new AutonomyController(options);
+      const { goal } = await controller.start({ bot: "claude" });
+      const before = { calls: observations.length, cycle: getAutonomousGoal(db, goal.goalId).cycle,
+        runs: db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs").get(),
+        wake: db.getEventReceiptByIdempotencyKey(goal.goalId + ":wake:0")?.status };
+      db.releaseExecutionCapacity(held);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(before).toEqual({ calls: 0, cycle: 0, runs: { n: 0 }, wake: "received" });
+      expect(getAutonomousGoal(db, goal.goalId)).toMatchObject({ status: "complete", cycle: 1 });
+      expect(observations).toHaveLength(1);
+      expect(observations[0]).toMatchObject({ claim: { executionId: observations[0].runId }, count: 1 });
+      expect(db.executionCapacityCount()).toBe(0);
+    } finally {
+      db.releaseExecutionCapacity(held);
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+      cleanup(db, dbPath);
+    }
+  });
+
   it("rejects Grok as a first-class autonomy provider", async () => {
     const { db, dbPath } = makeDb();
     const dir = mkdtempSync(join(tmpdir(), "autonomy-grok-"));

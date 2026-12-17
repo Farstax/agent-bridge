@@ -147,6 +147,32 @@ function removeDb(dbPath: string) {
 }
 
 describe("autonomous goal production runtime", () => {
+  it("retries a rolled-back terminal goal projection without executing the provider again", async () => {
+    const { db, dbPath } = makeDb();
+    try {
+      createAutonomousGoal(db, { goalId: "settlement-retry", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 2 });
+      let projectionAttempts = 0;
+      db.raw.function("fail_autonomous_projection_once", () => {
+        if (++projectionAttempts === 1) throw new Error("injected settlement write failure");
+        return 0;
+      });
+      db.raw.exec(`CREATE TRIGGER fail_autonomous_projection BEFORE UPDATE OF cycle ON autonomous_goals
+        WHEN OLD.goal_id = 'settlement-retry' BEGIN SELECT fail_autonomous_projection_once(); END`);
+      const provider = vi.fn().mockResolvedValue(cycleOutput("done", "verified"));
+      const engine = makeEngine(provider, db);
+      await expect(runNextAutonomousGoal(db, "settlement-retry", engine)).resolves.toBe(true);
+      expect(projectionAttempts).toBe(2);
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(getAutonomousGoal(db, "settlement-retry")).toMatchObject({ status: "complete", cycle: 1 });
+      expect(db.getEventReceiptByIdempotencyKey("settlement-retry:wake:0")).toMatchObject({ status: "completed" });
+      expect(db.raw.prepare("SELECT status, final_text_preview FROM bridge_runs").all()).toEqual([{ status: "done", final_text_preview: "verified" }]);
+      expect(db.hasExecutionLaneLock(AUTONOMOUS_RUN_SURFACE, "autonomous:settlement-retry")).toBe(false);
+    } finally {
+      db.close();
+      removeDb(dbPath);
+    }
+  });
+
   it("commits the exact admitted Run lane and wake receipt before provider execution", async () => {
     const { db, dbPath } = makeDb();
     try {
@@ -792,6 +818,44 @@ describe("autonomous goal production runtime", () => {
 });
 
 describe("runAutonomousGoalOperatorStandalone", () => {
+  it("retains the standalone wake and cycle budget while the shared host slot is occupied", async () => {
+    const { db, dbPath } = makeDb();
+    const held = db.acquireExecutionCapacity(1, "other-surface", "other-acquisition")!;
+    const observations: Array<{ runId: string; claim: unknown; count: number }> = [];
+    vi.stubEnv("AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS", "1");
+    vi.stubEnv("AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH", dbPath);
+    vi.useFakeTimers();
+    try {
+      createAutonomousGoal(db, { goalId: "standalone-capacity", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 1 });
+      const engineFactory = (runtimeDb: ReturnType<typeof openDb>) => {
+        const engine = makeEngine(vi.fn(), runtimeDb);
+        mockSurfaceNeutral(engine, async (input: any) => {
+          observations.push({ runId: input.runId, claim: input.executionCapacityClaim, count: db.executionCapacityCount() });
+          return cycleOutput("done", "verified");
+        });
+        return engine;
+      };
+      const run = runAutonomousGoalOperatorStandalone(dbPath, ["run", "standalone-capacity"], { engineFactory });
+      const before = { calls: observations.length, cycle: getAutonomousGoal(db, "standalone-capacity").cycle,
+        runs: db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs").get(),
+        wake: db.getEventReceiptByIdempotencyKey("standalone-capacity:wake:0")?.status };
+      db.releaseExecutionCapacity(held);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const result = await run;
+      expect(before).toEqual({ calls: 0, cycle: 0, runs: { n: 0 }, wake: "received" });
+      expect(result).toMatchObject({ status: "complete", cycle: 1 });
+      expect(observations).toHaveLength(1);
+      expect(observations[0]).toMatchObject({ claim: { executionId: observations[0].runId }, count: 1 });
+      expect(db.executionCapacityCount()).toBe(0);
+    } finally {
+      db.releaseExecutionCapacity(held);
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      db.close();
+      removeDb(dbPath);
+    }
+  });
+
   it("is a genuinely runnable single-call seam: opens its own db, creates under custom constraints/bot, and drains via a real (injectable) engine", async () => {
     const dbPath = join(tmpdir(), `autonomous-goal-standalone-${Date.now()}-${Math.random()}.sqlite`);
     // runAutonomousGoalOperatorStandalone uses openProductionDb, which fails
