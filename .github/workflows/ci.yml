@@ -105,3 +105,23 @@ jobs:
             }
             console.log("all qualification jobs succeeded");
           '
+
+  focused:
+    name: Focused lifecycle tests (draft only)
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Verify exact head
+        run: test "$(git rev-parse HEAD)" = "${EXPECTED_SHA}"
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run test/queueDisposition.test.ts test/acpAugmentSteering.test.ts test/acpOutwardBusyMessages.test.ts test/acpOutwardCancellationRace.test.ts test/acpOutwardQueueDrain.test.ts test/executionLaneCorrectness.test.ts test/engineStopPreviewWatchdog.test.ts test/interactiveCapacityFallback.test.ts test/db.test.ts
+      - run: npm run typecheck
