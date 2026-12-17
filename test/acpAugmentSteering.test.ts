@@ -306,6 +306,8 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     const c = client();
     const firstStarted = signal();
     const firstGate = signal();
+    const steerGate = signal();
+    const opts = options();
     const steerCalls: string[] = [];
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -318,6 +320,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     const mockRunProviderInvocation = vi.fn().mockImplementationOnce(async (_bot: string, _invocation: any, _cwd: string, opts: any) => {
       opts.onSteerReady?.(async (prompt: string) => {
         steerCalls.push(prompt);
+        await steerGate.promise;
         return { outcome: "startedNewTurn" };
       });
       firstStarted.release();
@@ -326,7 +329,7 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     });
 
     const engine = new BridgeEngine(
-      options(),
+      opts,
       db,
       c,
       { runProviderInvocation: mockRunProviderInvocation },
@@ -335,9 +338,20 @@ describe("ACP steering as the augment primitive (issue #748)", () => {
     const first = engine.handleMessages([message("first request")]);
     await firstStarted.promise;
     const second = engine.handleMessages([message("second request")]);
-    await waitForCondition(() => steerCalls.length > 0);
-    firstGate.release();
-    await Promise.all([first, second]);
+    let cancellation: Promise<void> | undefined;
+    try {
+      await waitForCondition(() => steerCalls.length > 0);
+      opts.allowedUserIds.delete("42");
+      steerGate.release();
+      await second;
+      // Containment must begin while the original lifecycle is still active.
+      expect(isAbortRequested(JSON.stringify(["telegram:interactive", "100:7"]))).toBe(true);
+      cancellation = (engine as any).laneCoordinator.getCancellation(JSON.stringify(["telegram:interactive", "100:7"]))?.promise;
+    } finally {
+      steerGate.release();
+      firstGate.release();
+      await Promise.all([first, second, cancellation]);
+    }
 
     expect(steerCalls).toEqual(["second request"]);
     // Fail closed: never resubmit content the provider may have already

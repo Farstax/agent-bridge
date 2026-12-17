@@ -241,15 +241,16 @@ export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHan
   const coordinator = executionLaneCoordinator(db, lane.surface);
   const key = JSON.stringify([lane.surface, lane.chatKey]);
   const task = coordinator.getAugmentedTask(key);
-  const current = () => {
+  const ownsRun = () => {
     const run = db.getRun(runId);
     return task?.runId === runId && coordinator.getAugmentedTask(key) === task &&
       run?.status === "running" && run.surface_identity === lane.surface && run.chat_id === lane.chatKey &&
-      db.ownsLock(lane) && !coordinator.hasCancellation(key) && !coordinator.isAborted(key) &&
-      !coordinator.hasFinalDelivery(key) && !db.getSetting(remoteStopKey(runId)) &&
-      (lane.surface !== "acp:outward" || !db.getSetting(stopFenceKey(lane.chatKey))) &&
-      task.authorised?.() !== false;
+      db.ownsLock(lane);
   };
+  const current = () => ownsRun() && !coordinator.hasCancellation(key) && !coordinator.isAborted(key) &&
+    !coordinator.hasFinalDelivery(key) && !db.getSetting(remoteStopKey(runId)) &&
+    (lane.surface !== "acp:outward" || !db.getSetting(stopFenceKey(lane.chatKey))) &&
+    task?.authorised?.() !== false;
   const mayBegin = () => current() && options.mayBegin?.() !== false;
   const leading = () => db.leadingAugmentMsgs(lane, task?.actorId, task?.activeRowIds, options.queueId);
   const result = await coordinator.steerInOrder(key, async () => {
@@ -305,7 +306,9 @@ export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHan
     const resume = (verdict === "not_injected" || leading().some(row => row.attachments.length)) && await fallback();
     return { mode: resume ? "augment" as const : null, unconfirmed: null };
   });
-  if (result?.mode && current()) {
+  // Detached work has already crossed the provider boundary. Containment
+  // needs the original Run/acquisition, not permission to submit new work.
+  if (result?.mode && (result.mode === "interrupt" ? ownsRun() : current())) {
     const mode = result.mode;
     if (mode === "interrupt") {
       console.error(`[steering] provider returned "startedNewTurn" on lane ${key}; containing its provider process`);
