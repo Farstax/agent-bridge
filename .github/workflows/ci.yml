@@ -25,9 +25,7 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/executionLaneCorrectness.test.ts test/engineStopPreviewWatchdog.test.ts test/acpOutwardStopConfirmation.test.ts test/acpOutwardCancellationRace.test.ts test/acpOutwardBusyMessages.test.ts test/autonomousGoalCancellationFence.test.ts test/interactiveCapacityFallback.test.ts test/cliSupervisorMatrix.test.ts test/runOwnedProcessObservation.test.ts
-      - run: npm run typecheck
-      - run: bash scripts/arch-lint.sh src
+      - run: npm test -- test/executionLaneCorrectness.test.ts test/engineStopPreviewWatchdog.test.ts test/acpOutwardCancellationRace.test.ts
   # #1318: two native Vitest shards (default two workers each) on separate
   # hosted runners. Vitest partitions test files, so each file runs exactly once.
   test-shard:

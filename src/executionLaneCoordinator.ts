@@ -6,7 +6,7 @@
  */
 
 import type { BridgeDb, ExecutionLaneHandle } from "./db.js";
-import { abortCliProcessAndWait, abortExecutionAndWait } from "./cliSupervisor.js";
+import { abortCliProcessAndWait, abortExecutionAndWait } from "./cli.js";
 import type { RunningRun } from "./repositories/runRepository.js";
 
 /** Containment of the lane's current execution. Steering never creates one. */
@@ -164,17 +164,19 @@ export class ExecutionLaneCoordinator {
 
   /** The supervised lifecycle owns process containment; the caller retains
    * the exact handle for its existing settlement or session mutation. */
-  async containExecution(
+  containExecution(
     lane: string, onContained?: () => void,
     cancellation?: { record: LaneCancellation; escalated: Promise<void> },
   ): Promise<ExecutionLaneHandle | null> {
+    const abort = () => {
+      this.fenceCancellation(lane);
+      return abortExecutionAndWait(lane, onContained);
+    };
     const delivery = this.getFinalDelivery(lane);
     // An answered turn may finish delivery unless an explicit Stop wins.
-    if (delivery && cancellation && cancellation.record.mode !== "stop") {
-      await Promise.race([delivery.promise, cancellation.escalated]);
-    }
-    this.fenceCancellation(lane);
-    return abortExecutionAndWait(lane, onContained);
+    return delivery && cancellation && cancellation.record.mode !== "stop"
+      ? Promise.race([delivery.promise, cancellation.escalated]).then(abort)
+      : abort();
   }
 
   /** The outer owner remains responsible for Run settlement. Join one local
