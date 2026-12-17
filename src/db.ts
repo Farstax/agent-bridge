@@ -656,10 +656,7 @@ export class BridgeDb {
   ): ExecutionLaneHandle | null {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
-      const pending = this.raw.prepare(
-        "SELECT 1 FROM pending_messages WHERE surface = ? AND scheduled_occurrence_key = ? LIMIT 1",
-      ).get(surface, requestKey);
-      if (pending || this.getSetting(receiptSettingKey) || this.getSetting(runLinkSettingKey)) return null;
+      if (this.queuedRequestEvidence(surface, chatKey, requestKey, receiptSettingKey, runLinkSettingKey)) return null;
       const reservation = this.getSetting(reservationSettingKey);
       const lock = this.raw.prepare(
         "SELECT 1 FROM execution_locks WHERE surface = ? AND chat_key = ? LIMIT 1",
@@ -671,6 +668,32 @@ export class BridgeDb {
       this.setSetting(reservationSettingKey, token);
       return lane;
     });
+  }
+
+  /** Interpret durable request evidence inside the caller's transaction.
+   * A receipt outranks a Run link; any Run link outranks a surviving queue row.
+   * A reservation is deliberately not evidence of execution. */
+  queuedRequestEvidence(
+    surface: string, chatKey: string, key: string, receiptSettingKey: string, runLinkSettingKey: string,
+  ):
+    | { kind: "receipt"; value: string }
+    | { kind: "run"; status: string; runId?: string; reason?: string }
+    | { kind: "existing"; id: number; position: number }
+    | null {
+    assertExecutionScope(surface, chatKey);
+    const receipt = this.getSetting(receiptSettingKey);
+    if (receipt) return { kind: "receipt", value: receipt };
+    const runId = this.getSetting(runLinkSettingKey);
+    if (runId) {
+      const run = this.getRun(runId);
+      if (!run || run.surface_identity !== surface || run.chat_id !== chatKey) {
+        return { kind: "run", status: "failed", reason: run ? "run_authority_lost" : "interrupted" };
+      }
+      return { kind: "run", status: run.status, runId,
+        ...(run.status === "failed" ? { reason: run.error ?? "interrupted" } : {}) };
+    }
+    const id = this.getPendingMessageIdByCorrelationKey(surface, key);
+    return id === null ? null : { kind: "existing", id, position: this.pendingMessagePosition(surface, chatKey, id) };
   }
 
   /**
@@ -690,38 +713,14 @@ export class BridgeDb {
     blocked?: "stop" | "capacity",
   ):
     | { kind: "queued"; id: number; position: number }
-    | { kind: "existing"; id: number; position: number }
-    | { kind: "running"; runId?: string }
+    | NonNullable<ReturnType<BridgeDb["queuedRequestEvidence"]>>
     | { kind: "reserved" }
-    | { kind: "receipt"; value: string }
     | { kind: "blocked"; reason: "stop" | "capacity" }
     | { kind: "full" } {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
-      const existing = this.raw.prepare(
-        "SELECT id FROM pending_messages WHERE surface = ? AND scheduled_occurrence_key = ? ORDER BY id LIMIT 1",
-      ).get(surface, msg.scheduledOccurrenceKey) as { id: number } | undefined;
-      if (existing) {
-        const position = Number((this.raw.prepare(
-          "SELECT COUNT(*) AS n FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' AND id <= ?",
-        ).get(surface, chatKey, existing.id) as { n: number }).n);
-        if (position === 0) {
-          const runId = this.getSetting(runLinkSettingKey);
-          const run = runId ? this.getRun(runId) : null;
-          if (run?.status === "running" && runId) return { kind: "running" as const, runId };
-        // A claimed queue row may not yet have created its Run. It remains
-        // accepted work, but is not evidence that provider execution started.
-        return { kind: "existing" as const, id: existing.id, position: 0 };
-        }
-        return { kind: "existing" as const, id: existing.id, position };
-      }
-      const runId = this.getSetting(runLinkSettingKey);
-      if (runId) {
-        const run = this.getRun(runId);
-        if (run?.status === "running") return { kind: "running" as const, runId };
-      }
-      const receipt = this.getSetting(receiptSettingKey);
-      if (receipt) return { kind: "receipt" as const, value: receipt };
+      const existing = this.queuedRequestEvidence(surface, chatKey, msg.scheduledOccurrenceKey, receiptSettingKey, runLinkSettingKey);
+      if (existing) return existing;
       if (blocked) return { kind: "blocked" as const, reason: blocked };
       const reservation = this.getSetting(reservationSettingKey);
       // A reservation is an in-flight owner, not evidence that a Run exists.

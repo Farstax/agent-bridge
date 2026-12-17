@@ -122,8 +122,10 @@ describe("BridgeDb ordinary Run state", () => {
     const decision = db.admitQueuedMessageOnce(surface, chatKey, {
       prompt: "must not repeat", chatId: "s1", chatType: "acp", scheduledOccurrenceKey: "acp-request:s1:request",
     }, 5, "receipt", "run-link", "reservation", "token");
-    expect(decision.kind).not.toBe("queued");
-    expect(decision.kind).not.toBe("running");
+    expect(decision).toMatchObject(evidence === "completed"
+      ? { status: "done", runId: "original" }
+      : { status: "failed", reason: "run_authority_lost" });
+    if (evidence === "foreign") expect(decision).not.toHaveProperty("runId");
     expect(db.dequeueMsgs(surface, chatKey)).toHaveLength(0);
   });
 

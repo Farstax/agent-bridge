@@ -1493,6 +1493,11 @@ describe("outward ACP durable queue ownership", () => {
       f.db.setSetting(`outward-cancel:${runs[0].run_id}`, new Date().toISOString());
       await new Promise((resolve) => setTimeout(resolve, 500));
       expect(f.db.getRun(runs[1].run_id)?.status).toBe("running");
+      // Let A's finally execute while B still owns the lane.
+      releaseNotification();
+      await direct;
+      expect(f.db.getRun(runs[1].run_id)?.status).toBe("running");
+      expect(f.db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(true);
       releaseSuccessor();
       await vi.waitFor(() => expect(f.db.getRun(runs[1].run_id)?.status).toBe("done"));
       await vi.waitFor(() => expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
