@@ -13,6 +13,7 @@ interface CapacityFailureDisposition {
   exhausted: boolean;
   opportunity?: CapacityRetryOpportunity;
   authRequired: boolean;
+  requiresInspection?: boolean;
   reconciliationUsed?: true;
   resume?: { id: string; claimToken: string };
   /** The transport has authorised unattended recovery and retained its input. */
@@ -299,6 +300,7 @@ export class EventStore {
       const prior = listRunContinuations(db, lane.surface).find(item => item.id === id);
       if (!requeueContinuationAfterCapacity(db, id, claimToken, lane, {
         kind: "provider", runId, opportunity: retry, reconciliationUsed: capacity.reconciliationUsed,
+        requiresInspection: capacity.requiresInspection,
       })) {
         throw new Error("continuation capacity retry lost its claim");
       }
@@ -309,6 +311,7 @@ export class EventStore {
         originRunId: runId, surfaceIdentity: lane.surface, chatKey: lane.chatKey,
         provider: bot as RouteableBotKind,
         reconciliationUsed: capacity.reconciliationUsed,
+        requiresInspection: capacity.requiresInspection,
         ...providerCapacityWaitPolicy(retry, capacity.authRequired),
       });
       retained = wait.retainedPendingMessageIds ?? [];
