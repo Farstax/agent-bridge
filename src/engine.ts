@@ -2226,7 +2226,7 @@ export class BridgeEngine {
       taskSelection: body.taskSelection, requireBoundProviderSession: body.requireBoundProviderSession,
       ordinaryWorkstreamId: body.ordinaryWorkstreamId,
       onProviderExecutionSettled: body.onProviderExecutionSettled,
-      mayContinueRecovery: () => this._canPublish(laneHandle) && body.collaborationAuthorised?.() !== false
+      mayContinueRecovery: () => this._canPublish(laneHandle) && body.mayContinueRecovery?.() !== false && body.collaborationAuthorised?.() !== false
         && !this._isCancelling(this._executionLane(chatKey)),
     });
   }
@@ -2260,6 +2260,7 @@ export class BridgeEngine {
           contextWorkstreamId: input.contextWorkstreamId,
           taskSelection: input.taskSelection,
           collaborationAuthorised: input.collaborationAuthorised,
+          mayContinueRecovery: input.mayContinueRecovery,
           executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true,
           providerRetryDelayMs: input.providerRetryDelayMs, reconciliation: input.reconciliation,

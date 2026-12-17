@@ -4,10 +4,9 @@ EXTENDS TLC
 \* the database transaction and do not represent process containment.
 VARIABLES goal, run, receipt, wake, disposition, reconciled, wasCancelled
 vars == <<goal, run, receipt, wake, disposition, reconciled, wasCancelled>>
-Init == /\ goal = "active" /\ run = "running" /\ receipt = "claimed"
+Init == /\ goal = "active" /\ run \in {"running", "done"} /\ receipt = "claimed"
         /\ wake = FALSE /\ disposition = "missing" /\ reconciled = FALSE /\ wasCancelled = FALSE
-ProviderDone == /\ run = "running" /\ run' = "done"
-                /\ UNCHANGED <<goal, receipt, wake, disposition, reconciled, wasCancelled>>
+\* A legacy initial done/claimed pair can be corrected; normal execution never creates it.
 CancelRun == /\ run = "running" /\ run' = "cancelled" /\ wasCancelled' = TRUE
              /\ UNCHANGED <<goal, receipt, wake, disposition, reconciled>>
 ReconcileMissing == /\ ~reconciled /\ run \in {"running", "done"} /\ disposition = "missing" /\ goal = "active"
@@ -16,7 +15,7 @@ ReconcileMissing == /\ ~reconciled /\ run \in {"running", "done"} /\ disposition
 ReconcileCancelled == /\ ~reconciled /\ run = "cancelled"
                       /\ goal' = "cancelled" /\ receipt' = "cancelled" /\ wake' = FALSE /\ reconciled' = TRUE
                       /\ UNCHANGED <<run, disposition, wasCancelled>>
-Next == ProviderDone \/ CancelRun \/ ReconcileMissing \/ ReconcileCancelled
+Next == CancelRun \/ ReconcileMissing \/ ReconcileCancelled
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ goal \in {"active", "cancelled"} /\ run \in {"running", "done", "failed", "cancelled"}
           /\ receipt \in {"claimed", "failed", "cancelled"} /\ wake \in BOOLEAN /\ reconciled \in BOOLEAN /\ disposition = "missing" /\ wasCancelled \in BOOLEAN

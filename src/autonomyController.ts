@@ -4,6 +4,7 @@ import { isAbsolute, join } from "node:path";
 import type { BotKind } from "./types.js";
 import type { BridgeDb } from "./db.js";
 import type { BridgeEngine } from "./engine.js";
+import type { ExecutionCapacityOptions } from "./executionCapacity.js";
 import {
   AUTONOMOUS_RUN_SURFACE,
   cancelAutonomousGoal,
@@ -69,7 +70,7 @@ export interface AutonomyControllerStatus {
   goal?: AutonomousGoal;
 }
 
-export interface AutonomyControllerOptions {
+export interface AutonomyControllerOptions extends ExecutionCapacityOptions {
   db: BridgeDb;
   autonomyDir: string;
   maxCycles: number;
@@ -381,7 +382,7 @@ export class AutonomyController {
       isProviderAvailable: this.options.isProviderAvailable,
       engineForProvider: this.options.engineForBot,
     });
-    void drainAutonomousGoal(this.options.db, goal.goalId, engine, (event) => this.onCycleReconciled(event))
+    void drainAutonomousGoal(this.options.db, goal.goalId, engine, (event) => this.onCycleReconciled(event), this.options)
       .catch((error) => this.options.log?.error?.("[autonomy] drain failed", error))
       .finally(() => this.draining.delete(goal.goalId));
   }

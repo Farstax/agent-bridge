@@ -1,3 +1,4 @@
+import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { execFileSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
@@ -91,7 +92,7 @@ function mockSurfaceNeutral(engine: BridgeEngine, implementation: (input: any) =
     adaptSurfaceResult(input, await implementation(input)));
 }
 
-function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, db: ReturnType<typeof openDb>) {
+function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, db: ReturnType<typeof openDb>, capacity = false) {
   const dispositionAwareRunCliAsync = async (...args: any[]) => {
     const result = await runCliAsync(...args) as { text: string; autonomyDisposition?: TestDisposition; autonomyNotify?: boolean };
     if (!result.autonomyDisposition) return result;
@@ -125,6 +126,7 @@ function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, 
   };
   return new BridgeEngine(
     {
+      ...(capacity ? { maxConcurrentExecutions: 1, executionCapacityDb: db } : {}),
       surfaceIdentity: AUTONOMOUS_RUN_SURFACE,
       kind: "autonomous",
       executionKind: "claude",
@@ -147,6 +149,85 @@ function removeDb(dbPath: string) {
 }
 
 describe("autonomous goal production runtime", () => {
+  it.each(["goal projection", "terminal event"])("retries a rolled-back %s without executing the provider again", async (boundary) => {
+    const { db, dbPath } = makeDb();
+    try {
+      createAutonomousGoal(db, { goalId: "settlement-retry", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 2 });
+      let projectionAttempts = 0;
+      db.raw.function("fail_autonomous_projection_once", () => {
+        if (++projectionAttempts === 1) throw new Error("injected settlement write failure");
+        return 0;
+      });
+      db.raw.exec(boundary === "goal projection"
+        ? `CREATE TRIGGER fail_autonomous_projection BEFORE UPDATE OF cycle ON autonomous_goals
+          WHEN OLD.goal_id = 'settlement-retry' BEGIN SELECT fail_autonomous_projection_once(); END`
+        : `CREATE TRIGGER fail_autonomous_projection BEFORE INSERT ON bridge_events
+          WHEN NEW.type = 'run.completed' BEGIN SELECT fail_autonomous_projection_once(); END`);
+      const provider = vi.fn().mockResolvedValue(cycleOutput("done", "verified"));
+      const engine = makeEngine(provider, db);
+      await expect(runNextAutonomousGoal(db, "settlement-retry", engine)).resolves.toBe(true);
+      expect(projectionAttempts).toBe(2);
+      expect(provider).toHaveBeenCalledTimes(1);
+      expect(getAutonomousGoal(db, "settlement-retry")).toMatchObject({ status: "complete", cycle: 1 });
+      expect(db.getEventReceiptByIdempotencyKey("settlement-retry:wake:0")).toMatchObject({ status: "completed" });
+      expect(db.raw.prepare("SELECT status, final_text_preview FROM bridge_runs").all()).toEqual([{ status: "done", final_text_preview: "verified" }]);
+      expect(db.raw.prepare("SELECT COUNT(*) AS count FROM bridge_events WHERE type = 'run.completed'").get()).toEqual({ count: 1 });
+      expect(db.hasExecutionLaneLock(AUTONOMOUS_RUN_SURFACE, "autonomous:settlement-retry")).toBe(false);
+    } finally {
+      db.close();
+      removeDb(dbPath);
+    }
+  });
+
+  it("carries a consumed mechanical inspection through a failed cycle but not a declared continue", async () => {
+    const { db, dbPath } = makeDb();
+    try {
+      createAutonomousGoal(db, { goalId: "inspection-bound", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 3 });
+      const engine = makeEngine(vi.fn(), db);
+      const observed: boolean[] = [];
+      mockSurfaceNeutral(engine, async (input: any) => {
+        observed.push(input.reconciliation.used);
+        if (observed.length === 1) {
+          input.reconciliation.used = true;
+          throw new Error("inspection attempt failed");
+        }
+        return cycleOutput(observed.length === 2 ? "continue" : "done", "observed current state");
+      });
+      await runNextAutonomousGoal(db, "inspection-bound", engine);
+      const recovery = db.getEventReceiptByIdempotencyKey("inspection-bound:wake:1")!;
+      expect(JSON.parse(recovery.payload_json).reconciliationUsed).toBe(true);
+      await drainAutonomousGoal(db, "inspection-bound", engine);
+      expect(observed).toEqual([false, true, false]);
+      expect(getAutonomousGoal(db, "inspection-bound")).toMatchObject({ status: "complete", cycle: 3 });
+    } finally { db.close(); removeDb(dbPath); }
+  });
+
+  it("commits the exact admitted Run lane and wake receipt before provider execution", async () => {
+    const { db, dbPath } = makeDb();
+    try {
+      createAutonomousGoal(db, { goalId: "fenced-admission", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 1 });
+      const engine = makeEngine(vi.fn(), db);
+      let observed: unknown;
+      let expected: unknown;
+      mockSurfaceNeutral(engine, async (input: any) => {
+        const other = openDb(dbPath, { serviceId: "admission-reader", runId: "reader" });
+        try {
+          observed = other.raw.prepare(`SELECT l.admitted_run_id, l.acquisition_id, r.status, e.run_id AS receipt_run_id, e.status AS receipt_status
+            FROM execution_locks l JOIN bridge_runs r ON r.chat_id = l.chat_key
+            JOIN event_receipts e ON e.run_id = r.run_id
+            WHERE l.surface = 'autonomous' AND r.run_id = ? AND e.event_kind = 'goal_wake'`).get(input.runId);
+          expected = { admitted_run_id: input.runId, acquisition_id: input.laneHandle.acquisitionId, status: "running", receipt_run_id: input.runId, receipt_status: "run_created" };
+        } finally { other.close(); }
+        return cycleOutput("done", "finished");
+      });
+      await runNextAutonomousGoal(db, "fenced-admission", engine);
+      expect(expected).toBeDefined();
+      expect(observed).toEqual(expected);
+      expect(db.hasExecutionLaneLock(AUTONOMOUS_RUN_SURFACE, "autonomous:fenced-admission")).toBe(false);
+      expect(getAutonomousGoal(db, "fenced-admission").status).toBe("complete");
+    } finally { db.close(); removeDb(dbPath); }
+  });
+
   it("inherits the complete bounded goal context into every execution seam input", async () => {
     const { db, dbPath } = makeDb();
     createAutonomousGoal(db, {
@@ -308,16 +389,21 @@ describe("autonomous goal production runtime", () => {
     const providerFinished = new Promise<unknown>((resolve) => { started = resolve; });
     const engine = makeEngine(vi.fn(), db);
     mockSurfaceNeutral(engine, async (input: any) => {
+      expect(input.executionCapacityClaim.executionId).toBe(input.runId);
+      expect(db.executionCapacityCount()).toBe(1);
+      expect(db.acquireExecutionCapacity(1, "competitor", "competitor")).toBeNull();
       await providerFinished;
+      expect(db.executionCapacityCount()).toBe(1);
       return cycleOutput("continue", "late progress") as any;
     });
 
-    const attempt = runNextAutonomousGoal(db, "cancel-race", engine);
+    const attempt = runNextAutonomousGoal(db, "cancel-race", engine, undefined, { maxConcurrentExecutions: 1, executionCapacityDb: db });
     while (db.raw.prepare("SELECT COUNT(*) AS count FROM bridge_runs WHERE chat_id = ?").get("autonomous:cancel-race").count !== 1) {
       await new Promise((resolve) => setImmediate(resolve));
     }
     const run = db.raw.prepare("SELECT run_id FROM bridge_runs WHERE chat_id = ?").get("autonomous:cancel-race") as { run_id: string };
     expect(db.updateRunCancelled(run.run_id, "operator fence")).toBe(true);
+    expect(db.executionCapacityCount()).toBe(1);
     started(undefined);
     await attempt;
 
@@ -326,6 +412,7 @@ describe("autonomous goal production runtime", () => {
     expect(db.raw.prepare("SELECT COUNT(*) AS count FROM event_receipts WHERE source = ?").get(AUTONOMOUS_EVENT_SOURCE)).toEqual({ count: 1 });
     expect(db.raw.prepare("SELECT COUNT(*) AS count FROM event_receipts WHERE source = ? AND status = 'received'").get(AUTONOMOUS_EVENT_SOURCE)).toEqual({ count: 0 });
 
+    expect(db.executionCapacityCount()).toBe(0);
     db.close();
     removeDb(dbPath);
   });
@@ -654,6 +741,28 @@ describe("autonomous goal production runtime", () => {
     removeDb(dbPath);
   });
 
+  it("keeps the exact host claim across native provider attempts", async () => {
+    const { db, dbPath } = makeDb();
+    createAutonomousGoal(db, { goalId: "attempt-capacity", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 1 });
+    const claims: any[] = [];
+    const provider = vi.fn(async () => {
+      const rows = db.raw.prepare("SELECT claim_id, execution_id FROM execution_capacity_claims").all();
+      expect(rows).toHaveLength(1);
+      expect(db.acquireExecutionCapacity(1, "competitor", "competitor")).toBeNull();
+      claims.push(rows[0]);
+      if (claims.length === 1) throw attachProviderFailureEvidence(new Error("Selected model is at capacity. Please try a different model."), { promptSubmitted: false });
+      return cycleOutput("done", "verified");
+    });
+    try {
+      await runNextAutonomousGoal(db, "attempt-capacity", makeEngine(provider, db, true), undefined,
+        { maxConcurrentExecutions: 1, executionCapacityDb: db });
+      expect(claims).toHaveLength(2);
+      expect(claims[1]).toEqual(claims[0]);
+      expect(getAutonomousGoal(db, "attempt-capacity").status).toBe("complete");
+      expect(db.executionCapacityCount()).toBe(0);
+    } finally { db.close(); removeDb(dbPath); }
+  });
+
   it("does not replay an unknown provider attempt after restart, and resumes the original goal in a fresh cycle", async () => {
     const { db, dbPath } = makeDb();
     createAutonomousGoal(db, {
@@ -678,10 +787,21 @@ describe("autonomous goal production runtime", () => {
     expect(reopened.raw.prepare("SELECT status FROM event_receipts WHERE id = ?").get(wake.id)).toEqual({ status: "failed" });
     expect(reopened.raw.prepare("SELECT status FROM bridge_runs WHERE run_id = ?").get(runId)).toEqual({ status: "failed" });
 
-    const recovered = makeEngine(vi.fn().mockResolvedValue(cycleOutput("done", "fresh recovery completed")), reopened);
-    await runNextAutonomousGoal(reopened, "claimed-crash", recovered);
+    const claims: unknown[] = [];
+    const recovered = makeEngine(vi.fn(async () => {
+      const rows = reopened.raw.prepare("SELECT claim_id, execution_id FROM execution_capacity_claims").all() as any[];
+      expect(rows).toHaveLength(1);
+      expect(rows[0].execution_id).not.toBe(runId);
+      expect(reopened.raw.prepare("SELECT status FROM bridge_runs WHERE run_id = ?").get(rows[0].execution_id)).toEqual({ status: "running" });
+      expect(reopened.acquireExecutionCapacity(1, "competitor", "competitor")).toBeNull();
+      claims.push(rows[0]);
+      return cycleOutput("done", "fresh recovery completed");
+    }), reopened, true);
+    await runNextAutonomousGoal(reopened, "claimed-crash", recovered, undefined, { maxConcurrentExecutions: 1, executionCapacityDb: reopened });
     expect(getAutonomousGoal(reopened, "claimed-crash")).toMatchObject({ status: "complete", cycle: 2 });
 
+    expect(claims).toHaveLength(1);
+    expect(reopened.executionCapacityCount()).toBe(0);
     reopened.close();
     removeDb(dbPath);
   });
@@ -766,6 +886,44 @@ describe("autonomous goal production runtime", () => {
 });
 
 describe("runAutonomousGoalOperatorStandalone", () => {
+  it("retains the standalone wake and cycle budget while the shared host slot is occupied", async () => {
+    const { db, dbPath } = makeDb();
+    const held = db.acquireExecutionCapacity(1, "other-surface", "other-acquisition")!;
+    const observations: Array<{ runId: string; claim: unknown; count: number }> = [];
+    vi.stubEnv("AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS", "1");
+    vi.stubEnv("AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH", dbPath);
+    vi.useFakeTimers();
+    try {
+      createAutonomousGoal(db, { goalId: "standalone-capacity", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 1 });
+      const engineFactory = (runtimeDb: ReturnType<typeof openDb>) => {
+        const engine = makeEngine(vi.fn(), runtimeDb);
+        mockSurfaceNeutral(engine, async (input: any) => {
+          observations.push({ runId: input.runId, claim: input.executionCapacityClaim, count: db.executionCapacityCount() });
+          return cycleOutput("done", "verified");
+        });
+        return engine;
+      };
+      const run = runAutonomousGoalOperatorStandalone(dbPath, ["run", "standalone-capacity"], { engineFactory });
+      const before = { calls: observations.length, cycle: getAutonomousGoal(db, "standalone-capacity").cycle,
+        runs: db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs").get(),
+        wake: db.getEventReceiptByIdempotencyKey("standalone-capacity:wake:0")?.status };
+      db.releaseExecutionCapacity(held);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const result = await run;
+      expect(before).toEqual({ calls: 0, cycle: 0, runs: { n: 0 }, wake: "received" });
+      expect(result).toMatchObject({ status: "complete", cycle: 1 });
+      expect(observations).toHaveLength(1);
+      expect(observations[0]).toMatchObject({ claim: { executionId: observations[0].runId }, count: 1 });
+      expect(db.executionCapacityCount()).toBe(0);
+    } finally {
+      db.releaseExecutionCapacity(held);
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      db.close();
+      removeDb(dbPath);
+    }
+  });
+
   it("is a genuinely runnable single-call seam: opens its own db, creates under custom constraints/bot, and drains via a real (injectable) engine", async () => {
     const dbPath = join(tmpdir(), `autonomous-goal-standalone-${Date.now()}-${Math.random()}.sqlite`);
     // runAutonomousGoalOperatorStandalone uses openProductionDb, which fails

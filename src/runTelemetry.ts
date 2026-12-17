@@ -158,16 +158,13 @@ export function finalizeRunTelemetry(runId: string | undefined, provider: Routea
     ...(retryCount > 0 ? { retryCount } : {}),
     ...(fallback ? { fallback } : {}),
   };
-  if (runId) {
-    const chatKey = chatByRun.get(runId);
-    clearRunTelemetry(runId);
-    if (chatKey) fallbackChainByChat.delete(chatKey);
-  }
   return result;
 }
 
 export function clearRunTelemetry(runId: string | undefined): void {
   if (!runId) return;
+  const chatKey = chatByRun.get(runId);
+  if (chatKey) fallbackChainByChat.delete(chatKey);
   attemptsByRun.delete(runId);
   fallbackByRun.delete(runId);
   parsedByRun.delete(runId);

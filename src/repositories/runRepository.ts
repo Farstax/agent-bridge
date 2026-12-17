@@ -74,15 +74,15 @@ export class RunRepository {
     return changes === 1;
   }
 
-  updateRunFailed(runId: string, error: string): boolean {
+  updateRunFailed(runId: string, error: string, text?: string): boolean {
     const endedAt = new Date().toISOString();
     const { changes } = this.db
       .prepare(
         `UPDATE bridge_runs
-         SET status = 'failed', ended_at = ?, error = ?
+         SET status = 'failed', ended_at = ?, error = ?, final_text_preview = COALESCE(?, final_text_preview)
          WHERE run_id = ? AND status = 'running'`
       )
-      .run(endedAt, error, runId);
+      .run(endedAt, error, text ?? null, runId);
     return changes === 1;
   }
 
@@ -136,7 +136,7 @@ export class RunRepository {
       .all() as RunningRun[];
   }
 
-  reconcileOrphanedRun(runId: string, endedAt: string, evidence: ReconciliationEvidence): boolean {
+  reconcileOrphanedRun(runId: string, endedAt: string, evidence: ReconciliationEvidence, expectedStatus: "running" | "done" = "running"): boolean {
     const nextSeq = (this.db.prepare(
       `SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM bridge_events WHERE run_id = ?`
     ).get(runId) as { next_seq: number }).next_seq;
@@ -148,15 +148,15 @@ export class RunRepository {
     const result = this.db.prepare(
       `UPDATE bridge_runs
        SET status = 'failed', ended_at = ?, error = ?
-       WHERE run_id = ? AND status = 'running'`
-    ).run(endedAt, evidence.errorMessage ?? evidence.reason, runId);
+       WHERE run_id = ? AND status = ?`
+    ).run(endedAt, evidence.errorMessage ?? evidence.reason, runId, expectedStatus);
     if (result.changes !== 1) return false;
     insert.run(`${runId}:${nextSeq}`, runId, nextSeq, "reconciliation.started", timestamp, JSON.stringify(evidence));
 
     insert.run(`${runId}:${nextSeq + 1}`, runId, nextSeq + 1, "run.reconciled", timestamp, JSON.stringify(evidence));
     insert.run(`${runId}:${nextSeq + 2}`, runId, nextSeq + 2, "reconciliation.completed", timestamp, JSON.stringify({
       reason: evidence.reason,
-      before: { status: "running", processState: evidence.processState, lockState: evidence.lockState },
+      before: { status: expectedStatus, processState: evidence.processState, lockState: evidence.lockState },
       after: { status: "failed", endedAt },
     }));
     return true;

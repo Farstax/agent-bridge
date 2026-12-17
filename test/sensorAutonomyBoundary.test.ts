@@ -12,7 +12,6 @@ const read = (path: string) => readFileSync(join(root, path), "utf8");
 
 // Every module that owns autonomous goals, continuation, run ingress or routines.
 const autonomyModules = [
-  "src/autonomousExecutiveLoop.ts",
   "src/autonomousGoalRuntime.ts",
   "src/autonomyController.ts",
   "src/autonomyDisposition.ts",

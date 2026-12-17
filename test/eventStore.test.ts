@@ -43,6 +43,36 @@ describe("EventStore", () => {
     expect(db.hasAnyPendingMessageId(surfaceIdentity, identity.chatKey, [id])).toBe(false);
   });
 
+  it("preserves retry and fallback evidence when terminal projection rolls back", async () => {
+    const { EventStore } = await import("../src/events/store.js");
+    const { type } = await import("../src/events/types.js");
+    const { noteRunProviderAttempt, finalizeRunTelemetry, clearRunTelemetry } = await import("../src/runTelemetry.js");
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "telemetry-rollback" };
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    const store = new EventStore(db, identity);
+    const runId = "telemetry-rollback";
+    store.admitRun(runId, identity.chatKey, "codex", { handle: lane, ids: [] });
+    noteRunProviderAttempt(runId, "codex", "first");
+    noteRunProviderAttempt(runId, "claude", "second");
+    store.queueCompleted(type.runCompleted({ runId, bot: "claude", chatId: identity.chatKey,
+      chatKey: identity.chatKey, text: "answer", sessionId: "native" }));
+    const input = { lane, runId, pendingIds: [], correlationKeys: [],
+      terminal: { status: "done" as const, store } };
+    expect(() => EventStore.settleAcceptedRun(db, { ...input,
+      projectTerminal: () => { throw new Error("rollback projection"); } })).toThrow("rollback projection");
+    expect(db.getRun(runId)?.status).toBe("running");
+    expect(finalizeRunTelemetry(runId, "claude")).toMatchObject({
+      retryCount: 1, fallback: { fromProvider: "codex", toProvider: "claude" },
+    });
+    expect(EventStore.settleAcceptedRun(db, input)).toEqual({ kind: "terminal", status: "done" });
+    const completed = db.getEventsForRun(runId).find(event => event.type === "run.completed")!;
+    expect(JSON.parse(completed.payload_json).telemetry).toMatchObject({
+      retryCount: 1, fallback: { fromProvider: "codex", toProvider: "claude" },
+    });
+    expect(finalizeRunTelemetry(runId, "claude")).not.toHaveProperty("retryCount");
+    clearRunTelemetry(runId);
+  });
+
   it.each(["failed", "continued", "cancelled-wake", "cancelled-successor", "capacity", "capacity-expired"])("correlates a delegated Workstream through %s settlement", async (outcome) => {
     db.close();
     rmSync(dbPath, { force: true });

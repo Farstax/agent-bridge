@@ -1,7 +1,7 @@
 import { captureCollaborationOriginSession } from "../workstreamCollaboration.js";
 import type { BridgeDb, ExecutionLaneHandle } from "../db.js";
 import { RunRepository } from "../repositories/runRepository.js";
-import { finalizeRunTelemetry } from "../runTelemetry.js";
+import { clearRunTelemetry, finalizeRunTelemetry } from "../runTelemetry.js";
 import type { BridgeEvent } from "./types.js";
 import type { ConversationIdentity } from "../conversationIdentity.js";
 import { cancelOriginatingOrdinaryContinuation, listRunContinuations, requestRunContinuation, requeueContinuationAfterCapacity, settleCollaborationTask, type RequestRunContinuationInput, type RunContinuation } from "../runContinuation.js";
@@ -32,13 +32,15 @@ interface AcceptedRunSettlement {
   claimToken?: string;
   terminal:
     /** `store` holds the staged completion or cancellation event. */
-    | { status: "done"; store: EventStore }
+    | { status: "done"; store: EventStore; text?: string; sessionId?: string | null }
     | { status: "cancelled"; reason: string; store?: EventStore }
-    | { status: "failed"; reason: string; capacity?: CapacityFailureDisposition; store?: EventStore };
+    | { status: "failed"; reason: string; text?: string; capacity?: CapacityFailureDisposition; store?: EventStore };
   /** Stop evidence, re-read inside the settlement transaction; it outranks every outcome. */
   stopped?: () => string | null;
   /** Transport history and session projection, before the Run becomes terminal. */
   project?: (status: SettledStatus | "deferred", store: EventStore) => void;
+  /** Domain receipt/goal projection of the actual terminal CAS, including a prior cancellation. */
+  projectTerminal?: (status: SettledStatus) => void;
   projectReceipt?: QueueProjection;
   projectDeferred?: (wait: RunContinuation | null) => void;
 }
@@ -129,55 +131,54 @@ export class EventStore {
     this.pendingCompleted = event;
   }
 
-  /** Persist the queued terminal event, or settle a recorded attempt failure. */
+  /** Legacy event-only callers retain best-effort delivery; admitted Runs
+   * use strict persistence below and retry the entire settlement transaction. */
   finalize(): void {
-    if (this.pendingCompleted) {
-      const { runId, chatKey } = this.pendingCompleted;
-      try {
-        const telemetry = finalizeRunTelemetry(
-          this.pendingCompleted.runId,
-          this.pendingCompleted.bot,
-          this.pendingCompleted.telemetry,
-        );
-        this._persistTerminal({ ...this.pendingCompleted, telemetry });
-      } catch (error) {
-        warnPersistenceFailure("finalize", runId, chatKey, error);
-      }
-      this.pendingCompleted = null;
-      this.pendingCancelled = null;
-      this.lastFailed = null;
-      return;
-    }
-    if (this.pendingCancelled) {
-      const { runId, chatKey } = this.pendingCancelled;
-      try {
-        this._persistTerminal(this.pendingCancelled);
-      } catch (error) {
-        warnPersistenceFailure("finalize", runId, chatKey, error);
-      }
-      this.pendingCancelled = null;
-      this.lastFailed = null;
-      return;
-    }
-    if (!this.lastFailed || this.terminalPersisted) return;
-    const { runId, chatKey } = this.lastFailed;
+    const event = this.pendingCompleted ?? this.pendingCancelled ?? this.lastFailed;
+    if (!event) return;
     try {
-      this._persistFailedTerminal(this.lastFailed);
+      this.persistStagedTerminal();
+      clearRunTelemetry(event.runId);
     } catch (error) {
-      warnPersistenceFailure("finalize", runId, chatKey, error);
+      warnPersistenceFailure("finalize", event.runId, event.chatKey, error);
+    } finally {
+      this.clearStagedTerminal();
     }
+  }
+
+  private persistStagedTerminal(): void {
+    if (this.pendingCompleted) {
+      const event = this.pendingCompleted;
+      this._persistTerminal({ ...event, telemetry: finalizeRunTelemetry(event.runId, event.bot, event.telemetry) });
+    } else if (this.pendingCancelled) {
+      this._persistTerminal(this.pendingCancelled);
+    } else if (this.lastFailed && !this.terminalPersisted) {
+      this._persistFailedTerminal(this.lastFailed);
+    }
+  }
+
+  private clearStagedTerminal(): void {
+    this.pendingCompleted = null;
+    this.pendingCancelled = null;
     this.lastFailed = null;
   }
 
   /** Terminal writes use the RunRepository CAS. Retire only the failed/cancelled Run's ordinary wake,
    * never a separately owned provider-capacity wait. */
-  private finalizeRun(runId: string, fallback?: { status: "failed" | "cancelled"; reason: string }): void {
+  private finalizeRun(runId: string, terminal: AcceptedRunSettlement["terminal"] | { status: "cancelled"; reason: string }): void {
     this.db.runInTransaction(() => {
-      this.finalize();
+      // A returned answer is evidence, not success, when the objective's required disposition is absent.
+      if (terminal.status === "failed" && terminal.text !== undefined && this.pendingCompleted) {
+        const event = this.pendingCompleted;
+        const telemetry = finalizeRunTelemetry(event.runId, event.bot, event.telemetry);
+        this._persistTerminal({ ...event, type: "run.failed", error: terminal.reason, telemetry });
+      } else this.persistStagedTerminal();
+      this.clearStagedTerminal();
       const run = this.db.getRun(runId);
-      if (run?.status === "running" && fallback) {
-        if (fallback.status === "cancelled") this.db.updateRunCancelled(runId, fallback.reason);
-        else this.db.updateRunFailed(runId, fallback.reason);
+      if (run?.status === "running") {
+        if (terminal.status === "cancelled") this.db.updateRunCancelled(runId, terminal.reason);
+        else if (terminal.status === "failed") this.db.updateRunFailed(runId, terminal.reason, terminal.text);
+        else if (terminal.text !== undefined) this.db.updateRunCompleted(runId, terminal.text, terminal.sessionId ?? null);
       }
       const settled = this.db.getRun(runId);
       if (settled?.status === "failed" || settled?.status === "cancelled") {
@@ -202,48 +203,62 @@ export class EventStore {
    */
   static settleAcceptedRun(db: BridgeDb, input: AcceptedRunSettlement): AcceptedRunResult {
     const { lane, runId } = input;
-    return db.runWithLockFence(lane, (): AcceptedRunResult => {
-      const run = db.getRun(runId);
-      if (!run) return { kind: "retained" };
-      if (run.surface_identity !== lane.surface || run.chat_id !== lane.chatKey) throw new Error("settlement Run authority lost");
-      const stopReason = input.stopped?.() ?? null;
-      const terminal = stopReason ? { status: "cancelled" as const, reason: stopReason } : input.terminal;
-      const ids = [...new Set(input.pendingIds)];
-      const owned = ids.filter((id) => db.ownsPendingClaim(lane, id));
-      // Only Stop may have retired this Run's accepted rows before it settled.
-      if (owned.length !== ids.length && terminal.status !== "cancelled") return { kind: "fenced" };
-      const capacity = terminal.status === "failed" ? terminal.capacity : undefined;
-      const defer = EventStore.mayDeferCapacity(db, runId, capacity);
-      if (run.status === "running") {
-        // A rolled-back settlement leaves staged events behind; they are not durable authority.
-        // Cancellation and failure reuse the admission store when it already holds the staged event.
-        const store = terminal.status === "done" ? terminal.store
-          : (terminal.store ?? new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId));
-        input.project?.(defer ? "deferred" : terminal.status, store);
-        store.finalizeRun(runId, terminal.status === "done" ? undefined : { status: terminal.status, reason: terminal.reason });
-        if (db.getRun(runId)?.status !== terminal.status) throw new Error("terminal Run settlement unavailable");
-      } else if (terminal.status === "done" && run.status !== "done") {
-        throw new Error("Run was already settled without this result");
-      }
-      if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
-      const status: SettledStatus = db.getRun(runId).status;
-      if (status === "done") captureCollaborationOriginSession(db, runId);
-      for (const key of input.correlationKeys) {
-        // Settle first: an absent projection must never skip the durable origin.
-        const disposition = settleQueueCorrelation(db, key, {
-          status, runId, ...(status === "failed" ? { reason: db.getRun(runId).error ?? undefined } : {}),
-        }, input.claimToken);
-        input.projectReceipt?.(key, disposition);
-      }
-      // Stop may already have retired the continuation before this Run settled.
-      // The exact linked Run still owns its collaboration receipt.
-      if (status === "cancelled") {
-        const receipt = db.getActiveWorkstreamCollaborationForRun(runId);
-        if (receipt) settleCollaborationTask(db, receipt, status, runId, db.getRun(runId).error ?? undefined);
-      }
-      if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
-      return { kind: "terminal", status };
-    });
+    const staged = input.terminal.store;
+    // Staging is in-memory evidence until the enclosing transaction commits.
+    const before = staged && { seq: staged.seq, runInserted: staged.runInserted, terminalPersisted: staged.terminalPersisted,
+      pendingCompleted: staged.pendingCompleted, pendingCancelled: staged.pendingCancelled, lastFailed: staged.lastFailed,
+      attemptFailurePersisted: staged.attemptFailurePersisted };
+    try {
+      const result = db.runWithLockFence(lane, (): AcceptedRunResult => {
+        const run = db.getRun(runId);
+        if (!run) return { kind: "retained" };
+        if (run.surface_identity !== lane.surface || run.chat_id !== lane.chatKey) throw new Error("settlement Run authority lost");
+        const stopReason = input.stopped?.() ?? null;
+        const terminal = stopReason ? { status: "cancelled" as const, reason: stopReason } : input.terminal;
+        const ids = [...new Set(input.pendingIds)];
+        const owned = ids.filter((id) => db.ownsPendingClaim(lane, id));
+        // Only Stop may have retired this Run's accepted rows before it settled.
+        if (owned.length !== ids.length && terminal.status !== "cancelled") return { kind: "fenced" };
+        const capacity = terminal.status === "failed" ? terminal.capacity : undefined;
+        const defer = EventStore.mayDeferCapacity(db, runId, capacity);
+        if (run.status === "running") {
+          // A rolled-back settlement leaves staged events behind; they are not durable authority.
+          // Cancellation and failure reuse the admission store when it already holds the staged event.
+          const store = terminal.status === "done" ? terminal.store
+            : (terminal.store ?? new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId));
+          input.project?.(defer ? "deferred" : terminal.status, store);
+          store.finalizeRun(runId, terminal);
+          if (db.getRun(runId)?.status !== terminal.status) throw new Error("terminal Run settlement unavailable");
+        } else if (terminal.status === "done" && run.status !== "done") {
+          throw new Error("Run was already settled without this result");
+        }
+        if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
+        const status: SettledStatus = db.getRun(runId).status;
+        input.projectTerminal?.(status);
+        if (status === "done") captureCollaborationOriginSession(db, runId);
+        for (const key of input.correlationKeys) {
+          // Settle first: an absent projection must never skip the durable origin.
+          const disposition = settleQueueCorrelation(db, key, {
+            status, runId, ...(status === "failed" ? { reason: db.getRun(runId).error ?? undefined } : {}),
+          }, input.claimToken);
+          input.projectReceipt?.(key, disposition);
+        }
+        // Stop may already have retired the continuation before this Run settled.
+        // The exact linked Run still owns its collaboration receipt.
+        if (status === "cancelled") {
+          const receipt = db.getActiveWorkstreamCollaborationForRun(runId);
+          if (receipt) settleCollaborationTask(db, receipt, status, runId, db.getRun(runId).error ?? undefined);
+        }
+        if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
+        return { kind: "terminal", status };
+      });
+      // Consume transient evidence only after the enclosing settlement commits.
+      if (result.kind === "terminal" || result.kind === "deferred") clearRunTelemetry(runId);
+      return result;
+    } catch (error) {
+      if (staged && before) Object.assign(staged, before);
+      throw error;
+    }
   }
 
   /** The lane was lost without a recovery that settled this Run. Its own owner
@@ -265,10 +280,11 @@ export class EventStore {
     runId: string,
     settle: () => AcceptedRunResult,
     onRetry: (attempt: number, error: unknown) => void,
+    isSettled: () => boolean = () => db.getRun(runId)?.status !== "running",
   ): Promise<void> {
     for (let attempt = 1; db.raw.open; attempt += 1) {
       try {
-        if (db.getRun(runId)?.status !== "running") return;
+        if (isSettled()) return;
         if (!db.ownsLock(lane)) {
           EventStore.settleFencedRun(db, runId);
           return;
@@ -353,7 +369,7 @@ export class EventStore {
   private _persistFailedTerminal(e: Extract<BridgeEvent, { type: "run.failed" }>): void {
     if (this.terminalPersisted) return;
     if (this.attemptFailurePersisted) {
-      const transitioned = this.db.updateRunFailed(e.runId, e.error);
+      const transitioned = this.db.updateRunFailed(e.runId, e.error, e.text);
       if (!transitioned) throw new Error("terminal run transition rejected");
       this.terminalPersisted = true;
       return;
@@ -407,7 +423,7 @@ export class EventStore {
       if (e.type === "run.completed") {
         transitioned = this.db.updateRunCompleted(e.runId, e.text, e.sessionId);
       } else if (e.type === "run.failed") {
-        transitioned = this.db.updateRunFailed(e.runId, e.error);
+        transitioned = this.db.updateRunFailed(e.runId, e.error, e.text);
       } else {
         transitioned = this.db.updateRunCancelled(e.runId, e.reason);
       }

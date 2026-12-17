@@ -66,7 +66,7 @@ This inventory is a starting point, not a claim of exhaustive repository coverag
 | Rollout admission | `src/idleUpgradeAdmission.ts`, `test/idleUpgradeAdmission.test.ts` | idle, deferred busy, unknown, admitted/fenced; multi-role partial failure, release and recovery | Model role fences, exact token, all writers, offline operation, crash and rollback. |
 | Process/lane ownership | `src/runOwnedProcesses.ts`, `src/executionLaneCoordinator.ts` | live, absent, ambiguous and live/stale locks | Executable tests cover exact supervised-child cancellation and owner identity; detached descendants do not gate normal settlement. |
 | Run outcome and outward projection | `src/runOutcome.ts`, `src/acpServer/execution.ts` | complete, continue, blocked; running, waiting, attention, failed, cancelled, expired, idle | Trace projection versus durable state and end-turn. |
-| Autonomous goals | `src/autonomousGoalRuntime.ts`, `src/autonomousExecutiveLoop.ts` | active, complete, blocked, cancelled, budget exhausted; cycle progress/complete/blocked | Inventory transition guards and tests. |
+| Autonomous goals | `src/autonomousGoalRuntime.ts` | active, complete, blocked, cancelled, budget exhausted; cycle progress/complete/blocked | Inventory transition guards and tests. |
 | ACP provider subagents | `src/acp/subagentActivity.ts` | spawned, completed, failed, interrupted | Identify whether this is a projection or an authority; map tests. |
 | Slack connection | `src/slackStatus.ts` | connecting, connected, reconnecting, disconnected, reconnect required, failed | Inspect event ordering, reconnect and tests. |
 | Provider qualification evidence and health | `src/providers/qualification.ts`, `test/acpQualificationBoundaries.test.ts` | checks pass, fail, not applicable, unsupported, unauthenticated, capacity exhausted, model unavailable, transient; overall pass, degraded, fail; health green, amber or red depending on evidence validity and identity | Audit persisted evidence replacement and runtime/candidate identity, stale and malformed evidence, check aggregation and transitions; test mapping and model pending. |
@@ -193,7 +193,7 @@ java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 1 -config RunTermina
 
 ## Autonomous Run reconciliation exception
 
-`AutonomyReconcile.tla` represents a narrow missing-disposition path in `src/autonomousGoalRuntime.ts`: an already `done` provider Run may be reclassified `failed`, while an already `cancelled` Run remains cancelled. TLC explored five distinct states and checked four invariants. Allowing the missing-disposition action to overwrite a cancelled Run produces a `CancelledRunNotOverwritten` counterexample. This model omits budgets, Stop after provider completion, orphan recovery, database interleavings, actual process termination and all successful dispositions; it is not a refinement proof.
+`AutonomyReconcile.tla` represents atomic missing-disposition settlement through Core, with an initial legacy done/claimed pair as the only correction path; cancelled Runs remain cancelled. The previous model's TLC run explored five distinct states and checked four invariants. Those historical counts do not qualify the changed model. Allowing the missing-disposition action to overwrite a cancelled Run produces a `CancelledRunNotOverwritten` counterexample. This model omits budgets, Stop after provider completion, orphan recovery, database interleavings, actual process termination and all successful dispositions; it is not a refinement proof.
 
 A new test in `test/autonomyDispositionContract.test.ts` explicitly marks the provider Run done before returning without a disposition, then checks the failed Run, failed receipt and fresh recovery cycle. That suite plus `autonomousGoalCancellationFence.test.ts` passed locally (10 tests). This demonstrates the intended exception at this boundary, not that all late-result races are covered.
 
@@ -326,3 +326,19 @@ detached-tool survival and PID reuse between a final identity check and signal
 remain outside its boundary. `test/cliSupervisorMatrix.test.ts` covers normal
 provider completion with a detached tool; `test/laneRecovery.test.ts` covers
 exact-owner recovery; cancellation fixtures cover supervised process groups.
+
+## Combined autonomy settlement verification
+
+The current bounded AutonomyReconcile configuration was checked with the trusted
+TLC 2.19 release v1.7.4 JAR (SHA-256
+`936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`)
+on OpenJDK 17.0.21.1: 6 generated states, 5 distinct states, depth 3, no violation.
+The configured invariants are TypeOK, CancelWins, NoFalseWake and
+CancelledRunNotOverwritten. This small model checks only its declared abstract
+transitions; SQLite rollback, competing processes, host capacity and provider
+execution require the executable acceptance tests.
+
+The same trusted checker and runtime also checked AutonomousGoal.cfg:
+13 generated and distinct states, depth 5, no violation. Its goal-level
+Claim/Continue/Terminal/Cancel abstraction does not prove host-capacity ownership,
+actual process competition or SQLite transaction atomicity.

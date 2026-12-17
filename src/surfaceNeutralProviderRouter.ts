@@ -213,6 +213,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           },
         };
         try {
+          if (input.mayContinueRecovery?.() === false) throw new Error("recovery authority lost");
           const result = await engine.executeSurfaceNeutralTurn(providerInput);
           if (inspecting) reconciliation.used = true;
           // Engine staged a real answer and retained its artifacts, but its

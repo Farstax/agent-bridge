@@ -221,10 +221,23 @@ describe("bounded autonomous Episode succession (#512)", () => {
     const dir = autonomyDir();
     const dbPath = join(dir, "autonomy.sqlite");
     const db = openDb(dbPath, { serviceId: "test-autonomy-fallback", runId: "process-3" });
-    const claude = { executeSurfaceNeutralTurn: vi.fn().mockRejectedValue(attachProviderFailureEvidence(new Error("usage limit reached"), { promptSubmitted: false })) };
+    const claims: any[] = [];
+    const observe = (input: any) => {
+      const claim = input.executionCapacityClaim;
+      expect(claim).toBeDefined();
+      expect(claim.executionId).toBe(input.runId);
+      expect(db.executionCapacityCount()).toBe(1);
+      expect(db.acquireExecutionCapacity(1, "competitor", "competitor")).toBeNull();
+      expect(db.raw.prepare("SELECT claim_id, execution_id FROM execution_capacity_claims").all())
+        .toEqual([{ claim_id: claim.claimId, execution_id: input.runId }]);
+      claims.push(claim);
+    };
+    const claude = { executeSurfaceNeutralTurn: vi.fn(async (input: any) => { observe(input); throw attachProviderFailureEvidence(new Error("usage limit reached"), { promptSubmitted: false }); }) };
     const codex = dispositionEngine("done", false, "fallback completed the work");
+    const complete = codex.executeSurfaceNeutralTurn.getMockImplementation()!;
+    codex.executeSurfaceNeutralTurn.mockImplementation(async (input: any) => { observe(input); return complete(input); });
     const controller = new AutonomyController({
-      db,
+      db, maxConcurrentExecutions: 1, executionCapacityDb: db,
       autonomyDir: dir,
       maxCycles: 3,
       requireEpisodeApproval: true,
@@ -242,6 +255,9 @@ describe("bounded autonomous Episode succession (#512)", () => {
     expect((db.raw.prepare("SELECT COUNT(*) AS count FROM autonomous_goals").get() as any).count).toBe(1);
     expect((db.raw.prepare("SELECT COUNT(*) AS count FROM bridge_runs").get() as any).count).toBe(1);
 
+    expect(claims).toHaveLength(2);
+    expect(claims[1]).toEqual(claims[0]);
+    expect(db.executionCapacityCount()).toBe(0);
     db.close();
     rmSync(dir, { recursive: true, force: true });
   });
