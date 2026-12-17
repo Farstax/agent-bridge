@@ -25,7 +25,7 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/agyInBandQuota.test.ts test/providerRecoveryVerdict.test.ts test/providers.errorClassification.test.ts test/transientRetryLadderEndToEnd.test.ts test/runOutcomeEngine.test.ts test/surfaceNeutralProviderRouter.test.ts test/engineProviderRecoveryEvidence.test.ts
+      - run: npm test -- test/agyInBandQuota.test.ts test/providerRecoveryVerdict.test.ts test/providers.errorClassification.test.ts test/transientRetryLadderEndToEnd.test.ts test/runOutcomeEngine.test.ts test/surfaceNeutralProviderRouter.test.ts test/engineProviderRecoveryEvidence.test.ts test/engineModelFallbackParity.test.ts test/transientSameProviderFreshSessionRetry.test.ts test/acpTransientRetrySuppression.test.ts test/transientRetrySameSession.test.ts
 
   # #1318: two native Vitest shards (default two workers each) on separate
   # hosted runners. Vitest partitions test files, so each file runs exactly once.

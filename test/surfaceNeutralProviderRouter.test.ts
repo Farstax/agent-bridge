@@ -644,6 +644,41 @@ describe("surface-neutral provider availability (#954)", () => {
     } finally { db.unlock(lane); db.close(); }
   });
 
+  it.each([false, true])("does not infer Codex rejection non-execution from quota wording (submitted=%s)", async (promptSubmitted) => {
+    const db = openDb(":memory:");
+    const calls: string[] = [];
+    const reconciliation = { used: false };
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:outward", initialProvider: "antigravity",
+      providerChain: ["antigravity", "codex", "claude"],
+      engineForProvider: provider => ({
+        executeSurfaceNeutralTurn: async (turn: any) => {
+          calls.push(provider);
+          if (provider === "antigravity") throw attachProviderFailureEvidence(
+            new Error("Individual quota reached. Please upgrade your subscription to increase your limits."),
+            { promptSubmitted: true },
+          );
+          expect(turn.prompt).toContain("Inspect earlier tool effects");
+          if (provider === "codex") throw attachProviderFailureEvidence(
+            new Error("usage limit reached"), { promptSubmitted },
+          );
+          return { text: "verified remainder", sessionId: "claude-session" };
+        },
+      }) as any,
+    });
+    try {
+      const result = router.executeSurfaceNeutralTurn({ ...input(), reconciliation });
+      if (promptSubmitted) {
+        await expect(result).rejects.toThrow(/intent remains unresolved/i);
+        expect(calls).toEqual(["antigravity", "codex"]);
+      } else {
+        await expect(result).resolves.toMatchObject({ text: "verified remainder" });
+        expect(calls).toEqual(["antigravity", "codex", "claude"]);
+      }
+      expect(reconciliation.used).toBe(true);
+    } finally { db.close(); }
+  });
+
   it("skips an unavailable middle provider after a capacity failure", async () => {
     const { db, router, calls } = routerWith(
       ["codex", "claude", "grok"],
