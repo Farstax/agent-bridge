@@ -239,7 +239,6 @@ export interface SurfaceNeutralTurnInput {
   onProviderRecoveryDecision?: (reason: ProviderFallbackReason | null, exhausted: boolean, transition?: { fromProvider: RouteableBotKind; toProvider: RouteableBotKind }) => void | Promise<void>;
   /** Presentation must retire an abandoned preview before the next attempt. */
   beforeProviderRecovery?: () => Promise<void>;
-  suppressTransientRetry?: boolean;
   providerRetryDelayMs?: number;
   modelFallback?: AlternateProviderModel;
   reportProviderFailure?: NativeProviderFailureReport;
@@ -1368,7 +1367,6 @@ export class BridgeEngine {
     runId: string;
     eventContext: CliOptions["eventContext"];
     collect: (event: BridgeEvent) => void;
-    suppressTransientRetry?: boolean;
     providerPrompt?: string;
     executionCapacity?: RunExecutionCapacity;
     turn: SteeredTurn;
@@ -1428,7 +1426,6 @@ export class BridgeEngine {
                   input.chatId, {
                     message_thread_id: input.threadId,
                     onAnswerDelta: supportsProvisionalAnswers(provider) ? onAnswerDelta : undefined,
-                    suppressTransientRetry: turn.suppressTransientRetry,
                     providerRetryDelayMs: turn.providerRetryDelayMs,
                     modelFallback: turn.modelFallback,
                     reportProviderFailure: turn.reportProviderFailure,
@@ -1456,7 +1453,6 @@ export class BridgeEngine {
             onProviderExecutionSettled: input.executionCapacity?.release,
             requireBoundProviderSession: input.requireBoundProviderSession,
             taskSelection: input.taskSelection,
-            suppressTransientRetry: input.suppressTransientRetry,
             beforeProviderRecovery: abandonAttempt,
             mayContinueRecovery: () => input.collaborationAuthorised?.() !== false && !this._isCancelling(this._executionLane(input.chatKey)) && this.db.ownsLock(input.laneHandle),
             onProviderCapacity: input.onProviderCapacity,
@@ -2295,7 +2291,7 @@ export class BridgeEngine {
         executeSurfaceNeutralTurn: turn => this._executeProviderAttempt(
           turn.prompt, turn.freshProviderSession ? null : turn.sessionId, chatId,
           { ...body, reconciliation: turn.reconciliation, reconcileMissingOutcome: turn.reconcileMissingOutcome,
-            suppressTransientRetry: turn.suppressTransientRetry, providerRetryDelayMs: turn.providerRetryDelayMs,
+            providerRetryDelayMs: turn.providerRetryDelayMs,
             requireBoundProviderSession: turn.requireBoundProviderSession, reportProviderFailure: turn.reportProviderFailure },
           onProgress, attachments, eventContext ? turn.eventContext : undefined, runId,
           collect ? turn.collect : null, chatKey, laneHandle, turn.modelFallback,
@@ -2345,7 +2341,7 @@ export class BridgeEngine {
           collaborationAuthorised: input.collaborationAuthorised,
           executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true,
-          suppressTransientRetry: input.suppressTransientRetry, providerRetryDelayMs: input.providerRetryDelayMs, reconciliation: input.reconciliation,
+          providerRetryDelayMs: input.providerRetryDelayMs, reconciliation: input.reconciliation,
           modelFallback: input.modelFallback, reportProviderFailure: input.reportProviderFailure,
           reconcileMissingOutcome: input.reconcileMissingOutcome },
         () => {},
@@ -2453,7 +2449,6 @@ export class BridgeEngine {
     modelFallback?: AlternateProviderModel,
   ): Promise<StagedCliResult> {
     if (!laneHandle) throw new Error("execution lane handle is required");
-    const reconciliation: NonNullable<SurfaceNeutralTurnInput["reconciliation"]> = body.reconciliation;
     const threadId = body.message_thread_id;
     const publishArtifacts = (body as { publishArtifacts?: boolean }).publishArtifacts !== false;
     const canPublish = () => this._canPublish(laneHandle) && body.collaborationAuthorised?.() !== false;
@@ -2580,7 +2575,7 @@ export class BridgeEngine {
               (body as { onProviderExecutionStarted?: () => void }).onProviderExecutionStarted?.();
             },
             onSteerReady: (steer) => this.laneCoordinator.setSteerHandle(executionLane, steer, body.steeredTurn),
-            suppressTransientRetry: (body as { suppressTransientRetry?: boolean }).suppressTransientRetry,
+            suppressTransientRetry: true,
             providerRetryDelayMs: body.providerRetryDelayMs,
           },
           {
@@ -2761,7 +2756,7 @@ export class BridgeEngine {
             const failure = error instanceof Error ? error : new Error(String(error));
             const alternative = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
             const decision = (body.reportProviderFailure as NativeProviderFailureReport)(failure, alternative ? { model: alternative, from: model } : null);
-            reportingFailure = decision.reason !== null && !reconciliation.used;
+            reportingFailure = decision.recoverable;
             // The original native result is real even if reporting could not start.
             // Keep that binding under the Run fence; never attribute it to a successor.
             if (reportingFailure && stagedResult.sessionId && !isInvalidProviderSessionError(failure)) {
@@ -2893,12 +2888,11 @@ export class BridgeEngine {
       const recovery = (body.reportProviderFailure as NativeProviderFailureReport)(
         failure, nextModel ? { model: nextModel, from: model } : null,
       );
-      const providerFallbackReason = recovery.transportReason;
+      const providerFallbackReason = recovery.reason !== "capacity" && recovery.reason !== "auth_required" ? recovery.reason : null;
       const canDeliver = canPublish();
       // Only terminal execution may release here. Recoverable failures keep
       // the exact slot through model/session/provider attempts.
-      const mayRetry = !reconciliation.used && recovery.reason !== null && canDeliver
-        && !(runId && hasAuthoritativeRunOutcome(this.db, runId, ordinaryWorkstreamId));
+      const mayRetry = recovery.recoverable && canDeliver;
       if (!mayRetry) body.onProviderExecutionSettled?.();
       if (providerFallbackReason || !publishArtifacts) {
         await this._cleanTerminalOutputDir(outDir, providerFallbackReason ? "provider fallback" : "non-messaging Run");
@@ -2918,7 +2912,7 @@ export class BridgeEngine {
       // able to survive repeated quota windows without losing its authority.
       // A positively identified invalid session still follows the existing
       // invalidation path.
-      if (mayRetry && (isInvalidProviderSessionError(error) || (!recovery.capacityExhausted && !recovery.authRequired))) {
+      if (mayRetry && (isInvalidProviderSessionError(error) || (recovery.reason !== "capacity" && recovery.reason !== "auth_required"))) {
         this._handleCircuitBreaker(failure, bindingChatKey, laneHandle);
       }
       throw failure;

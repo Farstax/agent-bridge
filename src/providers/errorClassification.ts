@@ -227,6 +227,10 @@ export function isClaudeRuntimeAuthFailure(error: Error | string): boolean {
 }
 
 export function classifyAnyProviderError(error: Error | string): ProviderErrorClassification {
+  // An identity-free diagnostic must still respect authoritative structured categories, including unknown.
+  const data = acpErrorData(error);
+  if (data?.codexErrorInfo !== undefined) return classifyProviderError("codex", error);
+  if (data?.errorName && Object.hasOwn(ACP_OPENCODE_ERROR_NAME_KIND, data.errorName)) return classifyProviderError("opencode", error);
   for (const providerId of PROVIDER_IDS) {
     const classification = classifyProviderError(providerId, error);
     if (classification.kind !== "unknown") return classification;
