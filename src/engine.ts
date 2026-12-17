@@ -89,6 +89,7 @@ import { resolveTimeoutsForKind } from "./timeouts.js";
 import { SCRATCHPAD_GUIDANCE, prependAugmentContinuation, prependHandoffModel, prependProviderFallbackContinuation } from "./promptWrapping.js";
 import {
   executionLaneCoordinator,
+  confirmCancellation,
   type ExecutionLaneCoordinator,
   type LaneCancellation,
   type PreProviderIngressScope,
@@ -539,11 +540,7 @@ export class BridgeEngine {
       const say = (text: string) => this.sendText(turn.delivery.chatId, { text, message_thread_id: turn.threadId });
       // Cancellation is already running. Confirm only after its exact Run and lane settle.
       const contained = stopping.contained.then(() => this._foreignLaneReleased(turn.chatKey));
-      let timer: NodeJS.Timeout | undefined;
-      const confirmed = await Promise.race([
-        contained.then(() => true),
-        new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), STOP_CONFIRMATION_MS); }),
-      ]).finally(() => clearTimeout(timer));
+      const confirmed = await confirmCancellation(contained, STOP_CONFIRMATION_MS);
       if (!confirmed) {
         await say("🛑 Stop requested. The running provider has not confirmed that it ended yet. New messages wait until it does.");
         void contained.then(() => say("🛑 Execution aborted by user."))
@@ -1661,41 +1658,15 @@ export class BridgeEngine {
   private _cancelLane(chatKey: string, mode: "augment" | "interrupt" | "stop", settlement?: Promise<void>): LaneCancellation {
     const executionLane = this._executionLane(chatKey);
     const externalLaneOwner = settlement !== undefined;
-    const existing = this.laneCoordinator.getCancellation(executionLane);
-    if (existing) {
-      if (mode === "stop" && existing.mode !== "stop") {
-        existing.mode = "stop";
-        this._installStopFence(chatKey, executionLane);
-        existing.escalate();
-      } else if (mode === "interrupt" && existing.mode === "augment") {
-        existing.mode = "interrupt";
-      }
-      return existing;
-    }
-
-    let escalate!: () => void;
-    const escalated = new Promise<void>((resolve) => { escalate = resolve; });
-    let confirm!: () => void;
-    const contained = new Promise<void>((resolve) => { confirm = resolve; });
-    const record: LaneCancellation = { mode, promise: Promise.resolve(), contained, escalate };
-    if (mode === "stop") this._installStopFence(chatKey, executionLane);
-    this.laneCoordinator.setCancellation(executionLane, record);
-
-    const finish = () => {
-      if (this.laneCoordinator.getCancellation(executionLane) !== record) return;
-      this.laneCoordinator.clearAborted(executionLane);
-      this.laneCoordinator.clearResetting(executionLane);
-      this.laneCoordinator.clearCancellation(executionLane);
-    };
-    record.promise = (async () => {
+    return this.laneCoordinator.requestCancellation(executionLane, mode,
+      () => this._installStopFence(chatKey, executionLane), async (record, escalated, confirm, finish) => {
       let handle: ExecutionLaneHandle | null = null;
       try {
         const finalDelivery = this.laneCoordinator.getFinalDelivery(executionLane);
         // The answered turn may still commit; only Stop discards it.
         if (finalDelivery && record.mode === "interrupt") await Promise.race([finalDelivery.promise, escalated]);
         if (finalDelivery && record.mode === "augment") await finalDelivery.promise;
-        this.laneCoordinator.markResetting(executionLane);
-        this.laneCoordinator.markAborted(executionLane);
+        this.laneCoordinator.fenceCancellation(executionLane);
         handle = await abortExecutionAndWait(executionLane, confirm);
         if (record.mode === "augment") await settlement;
         // An external Run owner settles inside the drainer. Let that drainer
@@ -1712,13 +1683,11 @@ export class BridgeEngine {
         if (handle && !externalLaneOwner && !this.laneCoordinator.hasCancellation(executionLane) && !this.laneCoordinator.getDrainer(executionLane)
           && this.db.ownsLock(handle)) this.db.unlock(handle);
       }
-    })();
-    return record;
+    });
   }
 
   private _installStopFence(chatKey: string, executionLane: string): void {
-    this.laneCoordinator.markResetting(executionLane);
-    this.laneCoordinator.markAborted(executionLane);
+    this.laneCoordinator.fenceCancellation(executionLane);
     // A genuine /stop is the only signal that must synchronously abort every
     // open pre-provider ingress scope (voice download/transcription, etc.)
     // on this lane. An interrupt must not.

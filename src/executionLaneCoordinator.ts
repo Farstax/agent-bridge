@@ -17,6 +17,23 @@ export interface LaneCancellation {
   escalate: () => void;
 }
 
+/** Wait for containment or an operation failure, never for the outer Run to
+ * settle itself. The latter may depend on this very containment. */
+export function awaitCancellationContainment(cancellation: LaneCancellation): Promise<void> {
+  return Promise.race([cancellation.contained, cancellation.promise]);
+}
+
+/** A caller's confirmation deadline does not cancel the owned operation. */
+export async function confirmCancellation(operation: Promise<void>, waitMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      operation.then(() => true),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), waitMs); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 export interface PreProviderIngressScope {
   readonly controller: AbortController;
   state: "preparing" | "aborted" | "claimed";
@@ -85,6 +102,50 @@ export class ExecutionLaneCoordinator {
     if (!expected || this.cancellationOperations.get(lane) === expected) this.cancellationOperations.delete(lane);
   }
   cancellationCount(): number { return this.cancellationOperations.size; }
+
+  /** One local cancellation decision per lane. The execution owner supplies
+   * containment and settlement mechanics; duplicate requests join, and only
+   * a stronger intent can escalate the operation. */
+  requestCancellation(
+    lane: string, mode: LaneCancellation["mode"], installStopFence: () => void,
+    run: (record: LaneCancellation, escalated: Promise<void>, confirm: () => void, finish: () => void) => Promise<void>,
+  ): LaneCancellation {
+    const existing = this.getCancellation(lane);
+    if (existing) {
+      if (mode === "stop" && existing.mode !== "stop") {
+        existing.mode = "stop";
+        installStopFence();
+        existing.escalate();
+      } else if (mode === "interrupt" && existing.mode === "augment") {
+        existing.mode = "interrupt";
+      }
+      return existing;
+    }
+    let escalate!: () => void;
+    const escalated = new Promise<void>((resolve) => { escalate = resolve; });
+    let confirm!: () => void;
+    const contained = new Promise<void>((resolve) => { confirm = resolve; });
+    const record: LaneCancellation = { mode, promise: Promise.resolve(), contained, escalate };
+    if (mode === "stop") installStopFence();
+    this.setCancellation(lane, record);
+    const finish = () => {
+      if (this.getCancellation(lane) !== record) return;
+      this.clearAborted(lane);
+      this.clearResetting(lane);
+      this.clearCancellation(lane, record);
+    };
+    record.promise = (async () => {
+      try { await run(record, escalated, confirm, finish); }
+      finally { finish(); }
+    })();
+    return record;
+  }
+
+  /** Fence local execution without retiring other accepted work. */
+  fenceCancellation(lane: string): void {
+    this.markResetting(lane);
+    this.markAborted(lane);
+  }
 
   beginPreProviderIngress(lane: string): PreProviderIngressScope {
     // A scope always starts open. It is only aborted by an explicit stop/reset

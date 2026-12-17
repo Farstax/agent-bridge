@@ -25,7 +25,7 @@ import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessa
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
 import { EventStore } from "../events/store.js";
 import { type as eventType, type BridgeEvent, type RunCompletedEvent } from "../events/types.js";
-import { executionLaneCoordinator } from "../executionLaneCoordinator.js";
+import { awaitCancellationContainment, confirmCancellation, executionLaneCoordinator, type LaneCancellation } from "../executionLaneCoordinator.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../platform.js";
 import { configuredOutwardProviderChain } from "../providers/selection.js";
 import { clearHandoffRequired } from "../handoffState.js";
@@ -68,10 +68,9 @@ type RunCancelledEvent = Extract<BridgeEvent, { type: "run.cancelled" }>;
 
 type ActiveOutwardExecution = {
   readonly session: OutwardAcpSessionRecord;
-  cancelRequested: boolean;
   augmentCancelled: boolean;
   cancelReason: "user" | "shutdown" | null;
-  cancelPromise: Promise<void> | null;
+  cancellation: LaneCancellation | null;
   settled: boolean;
   readonly lane: ExecutionLaneHandle;
   readonly provider: RouteableBotKind;
@@ -703,52 +702,34 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   private async cancelRun(session: OutwardAcpSessionRecord, reason: "user" | "shutdown" = "user"): Promise<OutwardStopResult> {
     const record = this.active.get(session.conversationId);
     if (!record) return this.requestRemoteStop(session);
-    record.cancelRequested = true;
     // An explicit Stop remains user-owned even if connection shutdown follows it.
     record.cancelReason = reason === "user" ? "user" : (record.cancelReason ?? "shutdown");
-    if (record.cancelPromise) return this.awaitBoundedLocalStop(record.cancelPromise);
-
     const lane = executionLane(session.conversationId);
     const coordinator = executionLaneCoordinator(this.options.db, OUTWARD_ACP_SURFACE);
-    const operation = (async () => {
-      coordinator.markResetting(lane);
-      coordinator.markAborted(lane);
-      try {
-        // Cancellation can arrive before BridgeEngine has registered its CLI
-        // lifecycle or child. Keep asserting the abort until the owning outer
-        // Run settles so neither a later lifecycle nor a later child can miss it.
+    const mode = this.options.db.getSetting(stopFenceKey(session.conversationId)) ? "stop" : "interrupt";
+    // A completed containment still belongs to this exact outer Run. Do not
+    // start another operation while its terminal projection is finishing.
+    if (!record.cancellation || coordinator.getCancellation(lane) === record.cancellation) {
+      record.cancellation = coordinator.requestCancellation(lane, mode, () => {
+        coordinator.fenceCancellation(lane);
+        coordinator.abortPreProviderIngress(lane);
+      }, async (_cancellation, _escalated, confirm) => {
+        coordinator.fenceCancellation(lane);
+        // The outer Run can be admitted before a provider lifecycle exists.
+        // Keep asserting the abort until that Run reports settlement.
         while (!record.settled) {
           await abortCliProcessAndWait(lane);
           if (record.settled) break;
           await sweepDelay(record.done);
         }
-      } finally {
-        coordinator.clearAborted(lane);
-        coordinator.clearResetting(lane);
-      }
-    })();
-    record.cancelPromise = operation;
-    void operation.catch(() => undefined).then(() => {
-      if (record.cancelPromise === operation) record.cancelPromise = null;
-    });
-    // The owner may ignore SIGTERM or never return; keep its cancellation
-    // running, leave admission fenced, and report pending instead of hanging.
-    return this.awaitBoundedLocalStop(operation);
-  }
-
-  private async awaitBoundedLocalStop(operation: Promise<void>): Promise<OutwardStopResult> {
-    const waitMs = this.options.remoteStopWaitMs ?? 2 * 6_000;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      return await Promise.race([
-        operation.then(() => "confirmed" as const, () => "pending" as const),
-        new Promise<OutwardStopResult>((resolve) => {
-          timer = setTimeout(() => resolve("pending"), waitMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+        confirm();
+      });
     }
+    // Joining an augment must not wait on its full operation from the outer
+    // Run's own cleanup; the augment can itself be waiting on record.done.
+    const operation = Promise.all([awaitCancellationContainment(record.cancellation), record.done]).then(() => undefined);
+    const confirmed = await confirmCancellation(operation, this.options.remoteStopWaitMs ?? 2 * 6_000).catch(() => false);
+    return confirmed ? "confirmed" : "pending";
   }
 
   /** Cancel all active requests and wait until their outer Run persistence settles. */
@@ -1015,7 +996,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       authorisedOutwardCollaboration(db, collaborationKey, input.session, queued && !input.ordinaryResume ? input.prompt : undefined, completedRunId);
     const stopped = () => db.getRun(runId)?.status === "running" && !collaborationAuthorised()
       ? "collaboration authority revoked"
-      : active?.augmentCancelled ? "user" : active?.cancelRequested ? active.cancelReason ?? "shutdown"
+      : active?.augmentCancelled ? "user" : active?.cancelReason ? active.cancelReason
       : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user"
         : executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getCancellation(executionLane(input.session.conversationId))?.mode === "augment" ? "user" : null;
     const settle = (
@@ -1178,10 +1159,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const done = new Promise<void>((resolve) => { finishDone = resolve; });
       active = {
         session: input.session,
-        cancelRequested: isAcpRequestCancelled(input.signal),
         augmentCancelled: false,
         cancelReason: isAcpRequestCancelled(input.signal) ? "shutdown" : null,
-        cancelPromise: null,
+        cancellation: null,
         settled: false,
         lane,
         provider,
@@ -1227,7 +1207,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         } catch { /* A lost notification cannot undo a durably admitted Run. */ }
       }
 
-      if (active.cancelRequested) {
+      if (active.cancelReason) {
         settle({ status: "cancelled", reason: active.cancelReason ?? "shutdown" }, (_status, store) =>
           store.collect(cancelledEvent(runId, provider, input.session, active!.cancelReason ?? "shutdown")));
         return { stopReason: "cancelled" };
@@ -1318,17 +1298,17 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // already admitted Run. Only an explicit request cancellation or
         // the durable Stop/ownership fence suppresses recovery.
         ...(collaborationKey ? { collaborationAuthorised: () => collaborationAuthorised() } : {}),
-        mayContinueRecovery: () => collaborationAuthorised() && !active?.cancelRequested && !isAcpRequestCancelled(input.signal)
+        mayContinueRecovery: () => collaborationAuthorised() && !active?.cancelReason && !isAcpRequestCancelled(input.signal)
           && !db.getSetting(stopFenceKey(input.session.conversationId)) && db.ownsLock(lane),
         onProviderExecutionStarted: resetAttemptPresentation,
         onAnswerDelta: input.answerPreview === true ? (delta) => {
-          if (!delta || active?.cancelRequested || input.signal.aborted) return;
+          if (!delta || active?.cancelReason || input.signal.aborted) return;
           previewEmitted = true;
           enqueueUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: delta } });
         } : undefined,
         onInterimCommentary: input.interimCommentary === true ? (text, messageKey) => {
           if (text === null) { resetCommentary(); return; }
-          if (active?.cancelRequested || input.signal.aborted || text.length === 0 || text.length > 280
+          if (active?.cancelReason || input.signal.aborted || text.length === 0 || text.length > 280
             || /[\u0000-\u001f\u007f\u2028\u2029]/.test(text)) return;
           commentaryEmitted = true;
           enqueueUpdate({
@@ -1358,7 +1338,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         },
       });
 
-      let cancelled = active.cancelRequested || result.stopReason === "cancelled";
+      let cancelled = active.cancelReason !== null || result.stopReason === "cancelled";
       if (cancelled) resetCommentary();
       // The router may have fallen back to a different provider mid-turn;
       // attribute persistence to whichever provider actually produced the
@@ -1416,7 +1396,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         disarmCancellation();
         await db.settleLaneRun(lane, runId);
         active.settled = true;
-        while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
+        if (active.cancellation) await awaitCancellationContainment(active.cancellation).catch(() => undefined);
         if (this.active.get(input.session.conversationId) === active) this.active.delete(input.session.conversationId);
         if (!queued) {
           db.unlock(lane);
@@ -1571,7 +1551,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // and any cancellation have settled and its exact fence is cleared.
         await db.settleLaneRun(lane, runId);
         active.settled = true;
-        while (active.cancelPromise) await active.cancelPromise.catch(() => undefined);
+        if (active.cancellation) await awaitCancellationContainment(active.cancellation).catch(() => undefined);
       }
       if (active && this.active.get(input.session.conversationId) === active) {
         this.active.delete(input.session.conversationId);
@@ -1932,7 +1912,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       db.releasePendingClaim(record.lane, row.id);
       return false;
     }
-    const stopRequested = () => record.cancelRequested || Boolean(db.getSetting(stopFenceKey(session.conversationId)));
+    const stopRequested = () => record.cancelReason !== null || Boolean(db.getSetting(stopFenceKey(session.conversationId)));
     let steered = false;
     const { detachedTurn } = await steerClaimedMessages(db, {
       lane: record.lane, rows: [row], steer, mayBegin: () => !stopRequested(),
