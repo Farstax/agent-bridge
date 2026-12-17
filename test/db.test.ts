@@ -94,6 +94,39 @@ describe("BridgeDb ordinary Run state", () => {
     expect(db.getRun("terminal-race")).toEqual(original);
   });
 
+  it("prefers the authoritative Stop receipt to a still-owned queue row and Run at atomic ACP admission", () => {
+    const surface = "acp:outward", chatKey = "acp:chat", key = "acp-request:s1:request";
+    const msg = { prompt: "only once", chatId: "s1", chatType: "acp", scheduledOccurrenceKey: key };
+    const admit = () => db.admitQueuedMessageOnce(surface, chatKey, msg, 5,
+      "receipt", "run-link", "reservation", "token");
+    const accepted = admit();
+    expect(accepted.kind).toBe("queued");
+    const lane = db.acquireLock(surface, chatKey)!;
+    expect(db.claimNextPendingMsg(lane)).not.toBeNull();
+    db.insertRun("original", { surfaceIdentity: surface, chatKey }, "codex", lane);
+    db.setSetting("run-link", "original");
+    const receipt = JSON.stringify({ status: "cancelled", reason: "stopped" });
+    db.setSetting("receipt", receipt);
+    // A contender that reached atomic admission after Stop must not infer
+    // running or queued from the still-owned row or provider Run.
+    expect(admit()).toEqual({ kind: "receipt", value: receipt });
+    expect(db.dequeueMsgs(surface, chatKey)).toHaveLength(1);
+    expect(db.getRun("original")?.status).toBe("running");
+  });
+
+  it.each(["completed", "foreign"] as const)("never admits fresh ACP work against an existing %s Run link", (evidence) => {
+    const surface = "acp:outward", chatKey = "acp:chat";
+    db.insertRun("original", { surfaceIdentity: surface, chatKey: evidence === "foreign" ? "acp:other" : chatKey }, "codex");
+    if (evidence === "completed") db.updateRunCompleted("original", "done", "native");
+    db.setSetting("run-link", "original");
+    const decision = db.admitQueuedMessageOnce(surface, chatKey, {
+      prompt: "must not repeat", chatId: "s1", chatType: "acp", scheduledOccurrenceKey: "acp-request:s1:request",
+    }, 5, "receipt", "run-link", "reservation", "token");
+    expect(decision.kind).not.toBe("queued");
+    expect(decision.kind).not.toBe("running");
+    expect(db.dequeueMsgs(surface, chatKey)).toHaveLength(0);
+  });
+
   it("uses one durable receipt-admission decision across both entry points and connections", () => {
     const dir = mkdtempSync(join(tmpdir(), "bridge-receipt-admission-"));
     const firstDb = openDb(join(dir, "bridge.sqlite"));

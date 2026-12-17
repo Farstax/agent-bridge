@@ -2660,8 +2660,8 @@ describe("outward ACP durable queue ownership", () => {
       expect(steered).toHaveLength(1);
 
       coordinator.clearSteerHandle(lane);
-      const queued = await f.executor.execute(base(f.session, "follow up 1", { busyMessages: true }));
-      expect((queued._meta as any)["agent-bridge"].outcome).toBe("queued");
+      const queued = f.executor.execute(base(f.session, "follow up 1", { busyMessages: true }));
+      await vi.waitFor(() => expect(coordinator.getCancellation(lane)?.mode).toBe("augment"));
       coordinator.setSteerHandle(lane, async (text) => { steered.push(text); return { outcome: "injected" }; });
       const late = await f.executor.execute(base(f.session, "late addition", { busyMessages: true, requestId: "r3" }));
       expect((late._meta as any)["agent-bridge"].outcome).toBe("queued");
@@ -2671,6 +2671,7 @@ describe("outward ACP durable queue ownership", () => {
       coordinator.clearSteerHandle(lane);
       release();
       await expect(first).resolves.toMatchObject({ stopReason: "cancelled" });
+      expect((await queued)._meta?.["agent-bridge"]).toMatchObject({ outcome: "queued" });
       await f.executor.drainQueued(f.session);
       expect(f.ran).toHaveLength(3);
       expect(f.ran[2]).toBe("late addition");
