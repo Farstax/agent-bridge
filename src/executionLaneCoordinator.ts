@@ -38,7 +38,7 @@ export async function confirmCancellation(operation: Promise<void>, waitMs: numb
 
 /** Outer Run owners can admit before the provider lifecycle is registered.
  * This is their existing terminal projection, not another cancellation store. */
-interface AdmittedCancellation {
+export interface AdmittedCancellation {
   cancelReason: "user" | "shutdown" | null;
   settled: boolean;
   readonly done: Promise<void>;
@@ -179,16 +179,17 @@ export class ExecutionLaneCoordinator {
       : abort();
   }
 
-  /** The outer owner remains responsible for Run settlement. Join one local
-   * cancellation, asserting abort through late provider registration. */
-  async cancelAdmittedRun(
+  /** Every outward cancellation (including augment) joins this operation.
+   * The outer Run may have been admitted before provider registration. */
+  requestAdmittedCancellation(
     lane: string, mode: LaneCancellation["mode"], run: AdmittedCancellation,
-    reason: "user" | "shutdown", waitMs: number,
-  ): Promise<boolean> {
-    run.cancelReason = reason === "user" ? "user" : (run.cancelReason ?? "shutdown");
-    if (run.settled) return confirmCancellation(run.done, waitMs);
-    const cancellation = this.requestCancellation(lane, mode, () => undefined,
-      async (_record, _escalated, confirm, finish) => {
+  ): LaneCancellation {
+    return this.requestCancellation(lane, mode, () => undefined,
+      async (record, escalated, confirm, finish) => {
+        const delivery = this.getFinalDelivery(lane);
+        if (delivery && record.mode === "augment") {
+          await Promise.race([delivery.promise, escalated]);
+        }
         this.fenceCancellation(lane);
         while (!run.settled) {
           await abortCliProcessAndWait(lane);
@@ -196,20 +197,29 @@ export class ExecutionLaneCoordinator {
             await Promise.race([run.done, new Promise<void>((resolve) => setTimeout(resolve, 10))]);
           }
         }
-        // The outer owner is waiting for containment before releasing its
-        // lane. Clear this operation before allowing that owner to advance.
+        // The outer owner waits for containment before releasing its lane.
+        // Clear this operation before allowing that owner to advance.
         finish();
         confirm();
       });
+  }
+
+  async cancelAdmittedRun(
+    lane: string, mode: LaneCancellation["mode"], run: AdmittedCancellation,
+    reason: "user" | "shutdown", waitMs: number,
+  ): Promise<boolean> {
+    run.cancelReason = reason === "user" ? "user" : (run.cancelReason ?? "shutdown");
+    if (run.settled) return confirmCancellation(run.done, waitMs);
+    const cancellation = this.requestAdmittedCancellation(lane, mode, run);
     const operation = Promise.all([awaitCancellationContainment(cancellation), run.done]).then(() => undefined);
     return confirmCancellation(operation, waitMs).catch(() => false);
   }
 
-  /** Never wait for an augment operation that itself awaits outer settlement. */
+  /** The outer Run must not release its acquisition before containment ends. */
   async settleAdmittedCancellation(lane: string, run: AdmittedCancellation): Promise<void> {
     run.settled = true;
     const cancellation = this.getCancellation(lane);
-    if (run.cancelReason && cancellation) await awaitCancellationContainment(cancellation).catch(() => undefined);
+    if (cancellation) await awaitCancellationContainment(cancellation).catch(() => undefined);
   }
 
   beginPreProviderIngress(lane: string): PreProviderIngressScope {

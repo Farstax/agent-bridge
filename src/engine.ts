@@ -92,6 +92,7 @@ import {
   waitForForeignLaneRelease,
   type ExecutionLaneCoordinator,
   type LaneCancellation,
+  type AdmittedCancellation,
   type PreProviderIngressScope,
   type SteeredTurn,
     type LaneDrainer,
@@ -1664,34 +1665,32 @@ export class BridgeEngine {
   }
 
   /** Shared Core fallback for a surface with an outer durable Run owner. */
-  async resumeAmendedObjective(chatKey: string, settlement?: Promise<void>): Promise<void> {
-    await this._cancelLane(chatKey, "augment", settlement).promise;
+  async resumeAmendedObjective(chatKey: string, run: AdmittedCancellation): Promise<void> {
+    const cancellation = this.laneCoordinator.requestAdmittedCancellation(this._executionLane(chatKey), "augment", run);
+    await cancellation.promise;
+    await run.done;
   }
 
   /** Contain the lane's current execution. Starts at once: no steering call,
    * notice or (for Stop) delivery is awaited before the provider is aborted. */
-  private _cancelLane(chatKey: string, mode: "augment" | "interrupt" | "stop", settlement?: Promise<void>): LaneCancellation {
+  private _cancelLane(chatKey: string, mode: "augment" | "interrupt" | "stop"): LaneCancellation {
     const executionLane = this._executionLane(chatKey);
-    const externalLaneOwner = settlement !== undefined;
     return this.laneCoordinator.requestCancellation(executionLane, mode,
-        () => { BridgeEngine.discardStoppedWork(this.db, this.surfaceIdentity, chatKey, "originating Run cancelled by user"); },
+      () => { BridgeEngine.discardStoppedWork(this.db, this.surfaceIdentity, chatKey, "originating Run cancelled by user"); },
       async (record, escalated, confirm, finish) => {
       let handle: ExecutionLaneHandle | null = null;
       try {
         handle = await this.laneCoordinator.containExecution(executionLane, confirm, { record, escalated });
-        if (record.mode === "augment") await settlement;
-        // An external Run owner settles inside the drainer. Let that drainer
-        // keep its queue lease and advance after the cancellation clears.
-        if (!externalLaneOwner) await this.laneCoordinator.getDrainer(executionLane)?.promise;
+        await this.laneCoordinator.getDrainer(executionLane)?.promise;
         finish();
-        if (handle && !externalLaneOwner) await this._drainQueueAndUnlock(handle, undefined, 0, false, record.mode === "augment");
+        if (handle) await this._drainQueueAndUnlock(handle, undefined, 0, false, record.mode === "augment");
         if (!this.db.listRunningRuns(this.surfaceIdentity).some((run) => run.chat_id === chatKey)) {
           this.laneCoordinator.clearAugmentedTask(executionLane);
         }
       } finally {
         finish();
         // A later cancellation that interrupted this drain may already be draining the same lane handle.
-        if (handle && !externalLaneOwner && !this.laneCoordinator.hasCancellation(executionLane) && !this.laneCoordinator.getDrainer(executionLane)
+        if (handle && !this.laneCoordinator.hasCancellation(executionLane) && !this.laneCoordinator.getDrainer(executionLane)
           && this.db.ownsLock(handle)) this.db.unlock(handle);
       }
     });

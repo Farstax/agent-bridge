@@ -847,8 +847,7 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     db.close();
   }, 12_000);
 
-  it("lets Stop start containment at once when it upgrades an interrupt behind final delivery", async () => {
-    const mode = "interrupt";
+  it.each(["interrupt", "augment"] as const)("lets Stop start containment at once when it upgrades %s behind final delivery", async (mode) => {
     const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: `upgrade-${mode}` });
     const engine = new BridgeEngine(options("cursor"), db, client());
     const chatKey = "100:7";

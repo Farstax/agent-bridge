@@ -1845,7 +1845,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // provider's lifecycle waits for that steering operation to settle.
           try {
             await this.options.createEngine(session, result.resume.provider as BotKind)
-              .resumeAmendedObjective?.(session.conversationId, result.resume.done);
+              .resumeAmendedObjective?.(session.conversationId, result.resume);
           } catch (error) {
             console.warn("[acp:outward] augment cancellation containment failed; queued follow-up retained", error);
           }
