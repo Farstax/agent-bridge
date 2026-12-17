@@ -138,6 +138,24 @@ describe("interactive capacity fallback durable admission", () => {
       expect(codexRun).toHaveBeenCalledTimes(1);
       expect(claudeRun).toHaveBeenCalledTimes(1);
       expect(db.pendingMsgCount("telegram:interactive", "100")).toBe(1);
+      const retained = db.dequeueMsgs("telegram:interactive", "100")[0];
+      await dispatchInteractiveWithFallback({
+        update_id: 10_101,
+        message: {
+          message_id: 102,
+          chat: { id: 100, type: "private" },
+          from: { id: 42, first_name: "Test" },
+          text: "later independent request",
+        },
+      }, "100", deps);
+      // New input must remain behind the exact capacity-held objective. In
+      // particular it cannot strand the retained row under a dead claim.
+      expect(db.dequeueMsgs("telegram:interactive", "100").map(row => row.prompt))
+        .toEqual(["keep this exact request", "later independent request"]);
+      expect(db.isAnyPendingMessageClaimed("telegram:interactive", "100", [retained.id])).toBe(false);
+      expect(db.hasExecutionLaneLock("telegram:interactive", "100")).toBe(false);
+      expect(codexRun).toHaveBeenCalledTimes(1);
+      expect(claudeRun).toHaveBeenCalledTimes(1);
     } finally {
       db.close();
     }

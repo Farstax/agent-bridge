@@ -57,7 +57,7 @@ import { createPollErrorState, planPollError, notePollSuccess } from "./polling.
 import { sendSurfaceMessage, sendMessageWithProgress, PreviewCleanupError } from "./messageDelivery.js";
 import { applyModelSelection, buildModelKeyboard, buildModelsText, findModelKeyboardPage, getCliWorkingDir, readModelPreference } from "./bridge.js";
 import { handleCommand, normalizeCommand, buildTelegramCommands, isAntigravityNarrationVisible } from "./commands.js";
-import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, resolveLaneBusyMessageMode, setLaneBusyMessageMode, type BusyMessageMode } from "./busyMessageMode.js";
+import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, setLaneBusyMessageMode } from "./busyMessageMode.js";
 import { applyEffortSelection, buildEffortKeyboard, buildEffortText, resolveDefaultEffort, resolveEffortPreference, storeEffortPreference, type EffortLevel } from "./effort.js";
 import {
   getAcpSessionConfigOption,
@@ -77,7 +77,7 @@ import type { BridgeEvent } from "./events/types.js";
 import { type as eventType } from "./events/types.js";
 import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
-import { authoriseQueuedWake, refuseQueuedMessage, retireAdmittedMessages, settleQueueCorrelation, steerClaimedMessages, type QueueProjection } from "./queueDisposition.js";
+import { messageAdmissionPolicy, authoriseQueuedWake, refuseQueuedMessage, retireAdmittedMessages, settleQueueCorrelation, steerClaimedMessages, type QueueProjection } from "./queueDisposition.js";
 import type { RunningRun } from "./repositories/runRepository.js";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BTW_PENDING_OCCURRENCE_KEY, requiresIndependentQueueRun, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
@@ -736,12 +736,10 @@ export class BridgeEngine {
         await this.sendText(chatId, { text: "Could not download all attachments. Please upload the album again.", message_thread_id: threadId });
         return "failed";
       }
-      // Final delivery is a finished turn: nothing is left to steer or interrupt.
-      const honorBusyMode = primaryMessage.queueOnly !== true && !this.laneCoordinator.hasFinalDelivery(executionLane);
       try {
         return await this._executeAndSend({
           rawPrompt: prompt, chatId, chatKey, chatType: primaryMessage.delivery.chatType, threadId, userId, hookCtx,
-          attachments, honorBusyMode, scheduledOccurrenceKeys, preProviderScope,
+          attachments, queueOnly: primaryMessage.queueOnly === true, scheduledOccurrenceKeys, preProviderScope,
           executionMode: primaryMessage.executionMode, verificationOnly: primaryMessage.verificationOnly === true,
           ordinaryClaimToken: primaryMessage.continuationClaimToken, routing,
         });
@@ -894,7 +892,7 @@ export class BridgeEngine {
     laneHandle?: ExecutionLaneHandle | null;
     drainOnCompletion?: boolean;
     manageLifecycle?: boolean;
-    honorBusyMode?: boolean;
+    queueOnly?: boolean;
     claimedPendingIds?: number[];
     scheduledOccurrenceKeys?: string[];
     preProviderScope?: PreProviderIngressScope | null;
@@ -907,7 +905,7 @@ export class BridgeEngine {
   }): Promise<ExecutionOutcome> {
     const {
       rawPrompt, chatId, chatKey, chatType, threadId, userId, hookCtx, attachments,
-      drainOnCompletion = true, manageLifecycle = true, honorBusyMode = false,
+      drainOnCompletion = true, manageLifecycle = true, queueOnly = true,
       claimedPendingIds = [], scheduledOccurrenceKeys = [], preProviderScope = null,
       executionMode, verificationOnly = false, capacityContinuation, ordinaryReconciliationUsed, ordinaryClaimToken, routing,
     } = input;
@@ -980,35 +978,40 @@ export class BridgeEngine {
       // the claim fail; after the claim, the ordinary durable lane owns stop.
       if (preProviderScope && !this.laneCoordinator.claimPreProviderIngress(this._executionLane(chatKey), preProviderScope)) return "fenced";
       if (!this._ownedLocally(chatKey)) this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
-      const admission = this.db.runInTransaction(() => {
+      const accepted = this.db.runInTransaction(() => {
         if (ordinaryId && !ordinaryContinuationAdmission(this.db, identity, ordinaryId, ordinaryClaimToken)) return null;
+        const policy = messageAdmissionPolicy(this.db, this.surfaceIdentity, chatKey, this.opts.busyMessageMode ?? "augment",
+          queueOnly || verificationOnly || scheduledOccurrenceKeys.some(key => requiresIndependentQueueRun(key) || key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)));
         const result = this.db.admitMessage(this.surfaceIdentity, chatKey, {
           prompt, chatId, threadId, chatType, userId, attachments,
           scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
-        }, MAX_QUEUE_DEPTH);
+        }, MAX_QUEUE_DEPTH, Boolean(policy.blocked));
         if (ordinaryId && (result.kind === "queued" || result.kind === "execute_claimed")) {
           const rowId = this.db.getPendingMessageIdByCorrelationKey(this.surfaceIdentity, ordinaryKeys[0]);
           if (rowId === null || !bindOrdinaryContinuationQueue(this.db, identity, ordinaryId, ordinaryClaimToken, rowId)) {
             throw new Error("ordinary continuation queue authority lost");
           }
         }
-        return result;
+        return { admission: result, policy };
       });
-      if (!admission) return "fenced";
+      if (!accepted) return "fenced";
+      const { admission, policy: { action, blocked, mode } } = accepted;
       if (admission.kind === "full") {
         await this.sendText(chatId, { text: `⏳ Queue is full (max ${MAX_QUEUE_DEPTH}). Please wait.`, message_thread_id: threadId });
         return "failed";
       }
       if (admission.kind === "queued") {
         this._scheduleDurableQueueRecovery(chatKey);
-        const busyMode = honorBusyMode ? this._busyMessageMode(chatKey) : "queue";
-        if (busyMode === "augment") await this._steerQueued(chatKey);
-        else if (busyMode === "interrupt") {
+        if (action === "augment") await this._steerQueued(chatKey);
+        else if (action === "interrupt") {
           // Containment starts first; a slow notice cannot delay it.
           const interrupted = this._cancelLane(chatKey, "interrupt").promise;
           const notice = this.sendText(chatId, { text: `⏹️ Interrupting current work...`, message_thread_id: threadId })
             .catch((error) => console.warn(`[${this.kind}] interrupt notice failed`, error));
           await Promise.all([interrupted, notice]);
+        } else if (blocked === "stop" && mode === "interrupt") {
+          // Join existing Stop settlement without requesting another cancellation.
+          await this.laneCoordinator.getCancellation(this._executionLane(chatKey))?.promise;
         }
         return "queued";
       }
@@ -1771,6 +1774,7 @@ export class BridgeEngine {
     const executionLane = this._executionLane(chatKey);
     const shutdownRequested = () => isShutdownRequested();
     if (hasPendingCapacityWait(this.db, this.surfaceIdentity, chatKey, activeContinuationId)) {
+      if (initial) this.db.releasePendingClaim(handle, initial.id);
       if (this.db.ownsLock(handle)) this.db.unlock(handle);
       return;
     }
@@ -3128,10 +3132,6 @@ export class BridgeEngine {
 
   async sendText(chatId: number | string, body: any): Promise<number | string | null> {
     return sendSurfaceMessage({ client: this.client, kind: this._deliveryKind(), chatId, body });
-  }
-
-  private _busyMessageMode(chatKey: string): BusyMessageMode {
-    return resolveLaneBusyMessageMode(this.db, this.surfaceIdentity, chatKey, this.opts.busyMessageMode ?? "augment");
   }
 
   private _executionKind(): RouteableBotKind {

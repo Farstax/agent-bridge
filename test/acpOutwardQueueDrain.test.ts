@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { EventStore } from "../src/events/store.js";
 import type { QueueProjection } from "../src/queueDisposition.js";
 import { openDb } from "../src/db.js";
-import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
+import { executionLaneCoordinator, remoteStopKey, requestRemoteCancellation } from "../src/executionLaneCoordinator.js";
 import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
 import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
@@ -1434,7 +1434,16 @@ describe("outward ACP durable queue ownership", () => {
       await a;
       const wait = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
       expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)).toMatchObject([{ id: wait.id, state: "pending", capacityWait: true }]);
+      for (const busyMessages of [false, true]) {
+        await expect(worker.execute({ session: f.session, prompt: "later request", busyMessages, requestId: "later",
+          signal: new AbortController().signal, onUpdate: () => undefined })).rejects.toMatchObject({ code: -32002 });
+      }
+      expect(ran).toHaveLength(1);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(1);
       const claimed = claimDueRunContinuation(f.db, wait.id, Date.parse(wait.dueAt) + 1, { runId: "capacity-worker" })!;
+      await expect(worker.execute({ session: f.session, prompt: "wrong claimant",
+        capacityResume: { id: wait.id, claimToken: "wrong-token" },
+        signal: new AbortController().signal, onUpdate: () => undefined })).rejects.toMatchObject({ code: -32002 });
       const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
       expect(await resumeOutwardCapacityWait(f.db, lookup, worker, claimed)).toBe(true);
       expect(outwardCapacityCompletionProven(f.db, claimed)).toBe(true);
@@ -1530,7 +1539,7 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
-  it("admits legacy B while A delivery is blocked and drops A's stale unsent updates", async () => {
+  it.each([false, true])("admits B while A delivery is blocked (busy opt-in %s) and drops stale unsent updates", async (busyMessages) => {
     const f = fixture(undefined, 0, true);
     let releaseProvider!: () => void; let releaseNotification!: () => void; let enteredNotification!: () => void;
     const provider = new Promise<void>((resolve) => { releaseProvider = resolve; });
@@ -1538,6 +1547,7 @@ describe("outward ACP durable queue ownership", () => {
     const entered = new Promise<void>((resolve) => { enteredNotification = resolve; });
     f.hold(provider);
     const updates: string[] = [];
+    setLaneBusyMessageMode(f.db, OUTWARD_ACP_SURFACE, f.session.conversationId, "interrupt", "queue");
     const first = f.executor.execute({ session: f.session, prompt: "A", signal: new AbortController().signal, answerPreview: true,
       onUpdate: async (update) => {
         updates.push(update.content?.text ?? "");
@@ -1548,8 +1558,8 @@ describe("outward ACP durable queue ownership", () => {
       releaseProvider();
       await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at ASC LIMIT 1")
         .get(f.session.conversationId)).toEqual({ status: "done" }));
-      const second = f.executor.execute({ session: f.session, prompt: "B", signal: new AbortController().signal,
-        onUpdate: async () => undefined });
+      const second = f.executor.execute({ session: f.session, prompt: "B", busyMessages, requestId: "B",
+        signal: new AbortController().signal, onUpdate: async () => undefined });
       await second;
       expect(f.ran.filter((prompt) => prompt === "B")).toHaveLength(1);
       releaseNotification();
@@ -1559,6 +1569,28 @@ describe("outward ACP durable queue ownership", () => {
         .filter((turn) => turn.role === "assistant")).toHaveLength(2);
     } finally { releaseProvider(); releaseNotification(); await first; f.cleanup(); }
   }, 10_000);
+
+  it("does not let an interrupt selected for a settled Run cancel its successor", async () => {
+    const f = fixture();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const oldLane = f.db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    try {
+      f.db.insertRun("earlier-run", identity, "codex");
+      f.db.updateRunCompleted("earlier-run", "done", "earlier-native");
+      f.db.unlock(oldLane);
+      const nextLane = f.db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      f.db.insertRun("later-run", identity, "codex");
+      try {
+        expect(await requestRemoteCancellation(f.db, identity.surfaceIdentity, identity.chatKey, 0, "earlier-run")).toBe(true);
+        expect(f.db.getSetting(remoteStopKey("later-run"))).toBeNull();
+        expect(f.db.getRun("later-run")?.status).toBe("running");
+        expect(f.db.ownsLock(nextLane)).toBe(true);
+      } finally {
+        f.db.updateRunCompleted("later-run", "done", "later-native");
+        f.db.unlock(nextLane);
+      }
+    } finally { f.cleanup(); }
+  });
 
   it("cancels B through its owner while A's completed notification remains blocked", async () => {
     const f = fixture(2_000);

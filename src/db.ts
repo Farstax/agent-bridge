@@ -623,6 +623,26 @@ export class BridgeDb {
     return new Map(rows.map((row) => [row.chatKey, row.n]));
   }
 
+  /** FIFO and live Run ownership are checked atomically with lane acquisition.
+   * Only the oldest queued work or an authorised capacity successor may pass
+   * earlier rows. Recovery remains the responsibility of the existing owner. */
+  acquireMessageLane(surface: string, chatKey: string, allowEarlierRows = false): ExecutionLaneHandle | null {
+    assertExecutionScope(surface, chatKey);
+    return this.runInTransaction(() => {
+      if ((!allowEarlierRows && this.pendingMsgCount(surface, chatKey) > 0) ||
+          this.listRunningRuns(surface).some(run => run.chat_id === chatKey)) return null;
+      return this.locks.acquire(surface, chatKey);
+    });
+  }
+
+  private enqueueBoundedMessage(
+    surface: string, chatKey: string, msg: Parameters<BridgeDb["enqueueMsg"]>[2], maxDepth: number,
+  ): { kind: "full" } | { kind: "queued"; id: number; position: number } {
+    const pending = this.pendingMsgCount(surface, chatKey);
+    if (pending >= maxDepth) return { kind: "full" };
+    return { kind: "queued", id: this.enqueueMsg(surface, chatKey, msg), position: pending + 1 };
+  }
+
   /** Acquire the idle lane and reserve an idempotent ACP request in one transaction. */
   acquireLaneForIdempotentRequest(
     surface: string,
@@ -645,7 +665,7 @@ export class BridgeDb {
       ).get(surface, chatKey);
       if (reservation && lock) return null;
       if (reservation) this.raw.prepare("DELETE FROM settings WHERE key = ?").run(reservationSettingKey);
-      const lane = this.locks.acquire(surface, chatKey);
+      const lane = this.acquireMessageLane(surface, chatKey);
       if (!lane) return null;
       this.setSetting(reservationSettingKey, token);
       return lane;
@@ -666,14 +686,14 @@ export class BridgeDb {
     runLinkSettingKey: string,
     reservationSettingKey: string,
     reservationToken: string,
-    blockedSettingKey?: string,
+    blocked?: "stop" | "capacity",
   ):
     | { kind: "queued"; id: number; position: number }
     | { kind: "existing"; id: number; position: number }
     | { kind: "running"; runId?: string }
     | { kind: "reserved" }
     | { kind: "receipt"; value: string }
-    | { kind: "blocked" }
+    | { kind: "blocked"; reason: "stop" | "capacity" }
     | { kind: "full" } {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
@@ -701,16 +721,14 @@ export class BridgeDb {
       }
       const receipt = this.getSetting(receiptSettingKey);
       if (receipt) return { kind: "receipt" as const, value: receipt };
-      if (blockedSettingKey && this.getSetting(blockedSettingKey)) return { kind: "blocked" as const };
+      if (blocked) return { kind: "blocked" as const, reason: blocked };
       const reservation = this.getSetting(reservationSettingKey);
       // A reservation is an in-flight owner, not evidence that a Run exists.
       // Callers must resolve it before promising the client execution started.
       if (reservation && reservation !== reservationToken) return { kind: "reserved" as const };
-      const pending = this.pendingMsgCount(surface, chatKey);
-      if (pending >= maxDepth) return { kind: "full" as const };
-      const id = this.enqueueMsg(surface, chatKey, msg);
-      if (reservation === reservationToken) this.raw.prepare("DELETE FROM settings WHERE key = ?").run(reservationSettingKey);
-      return { kind: "queued" as const, id, position: pending + 1 };
+      const accepted = this.enqueueBoundedMessage(surface, chatKey, msg, maxDepth);
+      if (accepted.kind === "queued" && reservation === reservationToken) this.raw.prepare("DELETE FROM settings WHERE key = ?").run(reservationSettingKey);
+      return accepted;
     });
   }
 
@@ -1370,20 +1388,21 @@ export class BridgeDb {
     chatKey: string,
     msg: { prompt: string; chatId: number | string; threadId?: number | string; chatType: string; userId?: number | string; attachments?: string[]; scheduledOccurrenceKey?: string },
     maxDepth: number,
+    laneBlocked = false,
   ): { kind: "execute_current"; handle: ExecutionLaneHandle } | { kind: "queued"; position: number } | { kind: "full" } |
      { kind: "execute_claimed"; position: number; handle: ExecutionLaneHandle; claimed: ReturnType<BridgeDb["claimNextPendingMsg"]> & {} } {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
-      const pending = this.pendingMsgCount(surface, chatKey);
-      const directHandle = pending === 0 ? this.locks.acquire(surface, chatKey) : null;
+      const directHandle = laneBlocked ? null : this.acquireMessageLane(surface, chatKey);
       if (directHandle) return { kind: "execute_current" as const, handle: directHandle };
-      if (pending >= maxDepth) return { kind: "full" as const };
-      this.enqueueMsg(surface, chatKey, msg);
-      const position = pending + 1;
-      const queueHandle = this.locks.acquire(surface, chatKey);
+      const accepted = this.enqueueBoundedMessage(surface, chatKey, msg, maxDepth);
+      if (accepted.kind === "full") return accepted;
+      const { position } = accepted;
+      const queueHandle = laneBlocked ? null : this.acquireMessageLane(surface, chatKey, true);
       if (queueHandle) {
         const claimed = this.claimNextPendingMsg(queueHandle);
         if (claimed) return { kind: "execute_claimed" as const, position, handle: queueHandle, claimed };
+        this.unlock(queueHandle);
       }
       return { kind: "queued" as const, position };
     });

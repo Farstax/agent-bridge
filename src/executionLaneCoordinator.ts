@@ -425,11 +425,16 @@ export async function waitForLaneSettlement(
 }
 
 export async function requestRemoteCancellation(
-  db: BridgeDb, surface: string, chatKey: string, waitMs: number,
+  db: BridgeDb, surface: string, chatKey: string, waitMs: number, expectedRunId?: string,
 ): Promise<boolean> {
-  const runIds = db.listRunningRuns(surface).filter((run) => run.chat_id === chatKey).map((run) => run.run_id);
-  if (laneSettlementProven(db, surface, chatKey, runIds)) return true;
-  for (const runId of runIds) db.setSetting(remoteStopKey(runId), new Date().toISOString());
+  const runIds = db.runInTransaction(() => {
+    const ids = db.listRunningRuns(surface).filter(run => run.chat_id === chatKey &&
+      (!expectedRunId || run.run_id === expectedRunId)).map(run => run.run_id);
+    for (const runId of ids) db.setSetting(remoteStopKey(runId), new Date().toISOString());
+    return ids;
+  });
+  // A busy action belongs to the Run observed at admission, not a later successor.
+  if ((expectedRunId && !runIds.length) || laneSettlementProven(db, surface, chatKey, runIds)) return true;
   // Requests whose owner died never get consumed; retain the existing expiry.
   db.raw.prepare("DELETE FROM settings WHERE key LIKE 'outward-cancel:%' AND (value IS NULL OR value < ?)")
     .run(new Date(Date.now() - 60 * 60 * 1000).toISOString());
