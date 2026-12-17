@@ -73,6 +73,7 @@ type ActiveOutwardExecution = {
   settled: boolean;
   readonly lane: ExecutionLaneHandle;
   readonly provider: RouteableBotKind;
+  readonly retainedId: string | null;
   readonly done: Promise<void>;
   readonly finishDone: () => void;
 };
@@ -1119,6 +1120,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         settled: false,
         lane,
         provider,
+        retainedId: queued?.retainedId ?? null,
         done,
         finishDone,
       };
@@ -1810,25 +1812,27 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const { db } = this.options;
     const record = this.active.get(session.conversationId);
     if (!record || record.runId !== expectedRunId) return false;
-    const stopRequested = () => record.cancelReason !== null || Boolean(db.getSetting(stopFenceKey(session.conversationId)));
+    const stopRequested = () => record.cancelReason !== null || Boolean(db.getSetting(stopFenceKey(session.conversationId))) ||
+      Boolean(db.getSetting(remoteStopKey(expectedRunId)));
     let steered = false;
     await augmentQueuedMessages(db, record.lane, expectedRunId, {
       queueId,
       mayBegin: () => this.active.get(session.conversationId) === record && !record.settled && !stopRequested(),
-      accepts: row => Boolean(row.scheduledOccurrenceKey && !db.getSetting(queueReceiptKey(row.scheduledOccurrenceKey))),
+      accepts: row => String(row.chatId) === session.sessionId && Boolean(row.scheduledOccurrenceKey && !db.getSetting(queueReceiptKey(row.scheduledOccurrenceKey))),
       project: (rows, verdict, owned) => {
         const row = rows[0];
         const key = row.scheduledOccurrenceKey!;
-        // Stop's cancelled receipt stays authoritative over a late provider reply.
+        // Confirmed consumption is history evidence, even when Stop already
+        // owns the receipt. Never overwrite that authoritative disposition.
+        if (verdict === "injected") db.recordInjectedTurns(record.lane, rows, record.provider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
         if (verdict === "not_injected" || db.getSetting(queueReceiptKey(key))) return;
         if (verdict !== "injected" || !owned || stopRequested()) {
-          this.writeQueueReceipt(key, { status: "uncertain", runId: record.lane.runId,
+          this.writeQueueReceipt(key, { status: "uncertain", runId: expectedRunId,
             reason: verdict === "injected" ? "steering_claim_lost" : "steering_unconfirmed", prompt: row.prompt });
           return;
         }
-        db.recordInjectedTurns(record.lane, rows, record.provider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
         retireQueuedDisplay(db, key);
-        this.writeQueueReceipt(key, { status: "steered", runId: record.lane.runId });
+        this.writeQueueReceipt(key, { status: "steered", runId: expectedRunId });
         steered = true;
       },
       prepareAttachments: async (task, row) => {
@@ -1843,7 +1847,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         const retainedId = amended.length ? `acp-queue-augment-${randomUUID()}` : null;
         if (retainedId) {
           try {
-            await retainOutwardAcpAttachmentsForWait(session.cwd, amended, retainedId, oldId ?? undefined, task.attachments.length);
+            await retainOutwardAcpAttachmentsForWait(session.cwd, amended, retainedId, oldId ?? undefined, task.attachments.length, record.retainedId ?? undefined);
           } catch (error) {
             await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
             throw error;
