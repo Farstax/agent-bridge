@@ -150,7 +150,7 @@ describe("ACP prompt submission evidence at the runtime boundary", () => {
     const result = await runAcpTurn({
       peer, providerId: "codex", cwd: process.cwd(), conversationId: "stop", runId: "stop",
       existingAcpSessionId: null, prompt: "must not submit", executionMode: "trusted",
-      quotaFailure: codexAcpPolicy.quotaFailure, abortRequested: () => stopped,
+      quotaFailure: codexAcpPolicy.sessionSettings?.(request, {}).quotaFailure, abortRequested: () => stopped,
     });
     expect(stopped).toBe(true);
     expect(result.stopReason).toBe("cancelled");

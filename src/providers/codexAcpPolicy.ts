@@ -74,7 +74,15 @@ function sessionSettings(
     model: request.preferProviderDefaults ? [] : splitPreference(env.CODEX_MODEL_PREFERENCE),
     thoughtLevel: !request.preferProviderDefaults && env.CODEX_EFFORT?.trim() ? [env.CODEX_EFFORT.trim()] : [],
   });
-  return config.length > 0 ? { config } : {};
+  // The pinned ACP quota endpoint is account-level, not thread-scoped. Do
+  // not interpret subscription pools for explicitly configured native routes
+  // or alternate authentication; let the selected provider attempt normally.
+  const alternateRoute = env.MODEL_PROVIDER?.trim() || env.CODEX_CONFIG?.trim()
+    || env.DEFAULT_AUTH_REQUEST?.trim() || env.CODEX_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
+  return {
+    ...(config.length > 0 ? { config } : {}),
+    ...(!alternateRoute ? { quotaFailure: codexQuotaFailure } : {}),
+  };
 }
 
 type CodexAgentMessageChunk =
@@ -135,6 +143,22 @@ export function selectCodexAcpAnswer(result: AcpTurnResult): { text: string; mis
   };
 }
 
+const codexQuotaFailure: NonNullable<AcpProviderSessionSettings["quotaFailure"]> = (status, config) => {
+  const selected = config.find(option => option.category === "model" && option.type === "select")?.currentValue;
+  if (typeof selected !== "string" || !selected) return null;
+  // codex-acp v2.14.1 AccountQuota.exceededData: prefer the selected
+  // model bucket, otherwise the ordinary Codex plan. Credits can serve
+  // as an alternative payment pool; missing/unknown states prove nothing.
+  const model = selected.replace(/\[.*?\]$/, "");
+  const poolId = model === "credits" || model.startsWith("limit:") ? `limit:${model}` : model;
+  const plan = status.pools.find(pool => pool.poolId === poolId)
+    ?? status.pools.find(pool => pool.poolId === "codex");
+  const credits = status.pools.find(pool => pool.poolId === "credits");
+  return plan?.state === "exhausted" && credits?.state === "exhausted"
+    ? "Codex plan and credits exhausted before prompt submission"
+    : null;
+};
+
 const CODEX_QUALIFICATION_ENV_KEYS = [
   "CODEX_ACP_COMMAND",
   "CODEX_ACP_ARGS",
@@ -146,6 +170,7 @@ const CODEX_QUALIFICATION_ENV_KEYS = [
   "NO_BROWSER",
   "CODEX_PATH",
   "CODEX_HOME",
+  "CODEX_CONFIG",
   "MODEL_PROVIDER",
   "BRIDGE_CURRENT_RELEASE_DIR",
 ] as const;
@@ -179,20 +204,5 @@ export const codexAcpPolicy: AcpProviderPolicy = {
     };
   },
   sessionSettings,
-  quotaFailure(status, config) {
-    const selected = config.find(option => option.category === "model" && option.type === "select")?.currentValue;
-    if (typeof selected !== "string" || !selected) return null;
-    // codex-acp v2.14.1 AccountQuota.exceededData: prefer the selected
-    // model bucket, otherwise the ordinary Codex plan. Credits can serve
-    // as an alternative payment pool; missing/unknown states prove nothing.
-    const model = selected.replace(/\[.*?\]$/, "");
-    const poolId = model === "credits" || model.startsWith("limit:") ? `limit:${model}` : model;
-    const plan = status.pools.find(pool => pool.poolId === poolId)
-      ?? status.pools.find(pool => pool.poolId === "codex");
-    const credits = status.pools.find(pool => pool.poolId === "credits");
-    return plan?.state === "exhausted" && credits?.state === "exhausted"
-      ? "Codex plan and credits exhausted before prompt submission"
-      : null;
-  },
   selectAnswer: selectCodexAcpAnswer,
 };
