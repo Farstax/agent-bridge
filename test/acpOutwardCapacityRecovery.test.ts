@@ -929,7 +929,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
     });
     const desk = makeExecutor();
     const worker = makeExecutor();
-    const input = { session, prompt: "accepted task", requestId: "retry", busyMessages: true,
+    const input = { session, prompt: "accepted task", requestId: "retry", busyMessages: true, mcpOrigin: "Muse",
       deferCapacity: true, signal: new AbortController().signal, onUpdate: () => undefined };
     try {
       await stageOutwardAcpAttachments(root, [
@@ -939,6 +939,9 @@ describe("outward ACP durable capacity worker (#1114)", () => {
         expect(response._meta).toMatchObject({ "agent-bridge": { outcome: "deferred" } });
       });
       expect(attempted).toEqual(["codex", "claude"]);
+      const acceptedUser = () => db.getConvHistoryPage(identity.chatKey, 10, undefined, OUTWARD_ACP_SURFACE).turns.filter(turn => turn.role === "user");
+      const accepted = acceptedUser();
+      expect(accepted).toEqual([expect.objectContaining({ text: "accepted task", collaborationOrigin: { kind: "mcp", title: "Muse" } })]);
       const original = listRunContinuations(db, OUTWARD_ACP_SURFACE)[0];
       expect(original).toMatchObject({ state: "pending", capacityWait: true, requiresInspection: submitted, outward: { attachmentCount: 1 } });
       const delay = Date.parse(original.dueAt) - Date.parse(original.requestedAt);
@@ -981,8 +984,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       await desk.execute(input); // The accepted request receipt must prevent a second Run.
       expect(attempted).toHaveLength(5);
       expect(db.getSetting(receiptKey)).toBe(receipt);
-      expect(db.getRecentConvTurns(identity.chatKey, 20, undefined, OUTWARD_ACP_SURFACE)
-        .filter((turn) => turn.role === "user").map((turn) => turn.text)).toEqual(["accepted task"]);
+      expect(acceptedUser()).toEqual(accepted);
     } finally { await desk.shutdown(); await worker.shutdown(); db.close(); }
   });
 
