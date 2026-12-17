@@ -332,7 +332,7 @@ exact-owner recovery; cancellation fixtures cover supervised process groups.
 The current bounded AutonomyReconcile configuration was checked with the trusted
 TLC 2.19 release v1.7.4 JAR (SHA-256
 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`)
-on OpenJDK 17.0.17: 6 generated states, 5 distinct states, depth 3, no violation.
+on OpenJDK 17.0.21.1: 6 generated states, 5 distinct states, depth 3, no violation.
 The configured invariants are TypeOK, CancelWins, NoFalseWake and
 CancelledRunNotOverwritten. This small model checks only its declared abstract
 transitions; SQLite rollback, competing processes, host capacity and provider
