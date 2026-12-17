@@ -1,4 +1,5 @@
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
+import { decideProviderRecovery } from "../src/providers/recoveryVerdict.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -83,6 +84,12 @@ describe("circuit breaker reacts to any consecutive provider error", () => {
       laneHandle, runId: `breaker-${++attempt}`,
       eventContext: { runId: `breaker-${attempt}`, bot: "codex", chatId: chatKey, chatKey },
       collect: () => {},
+      // Invoke a single native attempt with the Core verdict, so the actual
+      // router cannot advance or reset the binding before the next failure.
+      reportProviderFailure: error => {
+        const decision = decideProviderRecovery("codex", error);
+        return { ...decision, recoverable: decision.reason !== null };
+      },
     });
     try {
       runProviderInvocationMock.mockRejectedValue(new Error("ACP connection closed"));
