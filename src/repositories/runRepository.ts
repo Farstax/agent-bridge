@@ -74,15 +74,15 @@ export class RunRepository {
     return changes === 1;
   }
 
-  updateRunFailed(runId: string, error: string): boolean {
+  updateRunFailed(runId: string, error: string, text?: string): boolean {
     const endedAt = new Date().toISOString();
     const { changes } = this.db
       .prepare(
         `UPDATE bridge_runs
-         SET status = 'failed', ended_at = ?, error = ?
+         SET status = 'failed', ended_at = ?, error = ?, final_text_preview = COALESCE(?, final_text_preview)
          WHERE run_id = ? AND status = 'running'`
       )
-      .run(endedAt, error, runId);
+      .run(endedAt, error, text ?? null, runId);
     return changes === 1;
   }
 

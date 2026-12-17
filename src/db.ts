@@ -555,9 +555,9 @@ export class BridgeDb {
     return this.runs.updateRunCompleted(runId, text, sessionId);
   }
 
-  updateRunFailed(runId: string, error: string): boolean {
+  updateRunFailed(runId: string, error: string, text?: string): boolean {
     return this.runInTransaction(() => {
-      if (!this.runs.updateRunFailed(runId, error)) return false;
+      if (!this.runs.updateRunFailed(runId, error, text)) return false;
       this.cancelCollaborationQuestions("originRunId", runId);
       return true;
     });

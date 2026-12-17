@@ -312,6 +312,8 @@ const autonomyController = autonomyDb && autonomyDir && autonomyEngines ? new Au
   isProviderAvailable: (provider) => getAvailableCliKinds().has(provider as CliKind),
   autonomyDir,
   maxCycles: autonomyMaxCycles,
+  maxConcurrentExecutions: executionCapacity.maxConcurrentExecutions,
+  executionCapacityDb: executionCapacityDb ?? undefined,
   engineForBot: (bot) => {
     const engine = autonomyEngines[bot as CliKind];
     if (!engine) throw new Error(`provider ${bot} is not available for first-class autonomy`);

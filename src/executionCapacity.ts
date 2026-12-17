@@ -19,7 +19,7 @@ export class ProviderExecutionCapacityError extends Error {
  * detached tools do not retain provider capacity. Failed writes are retried. */
 export interface RunExecutionCapacity { readonly claim?: ExecutionCapacityClaim; readonly release: () => void }
 
-type ExecutionCapacityOptions = { maxConcurrentExecutions?: number; executionCapacityDb?: BridgeDb };
+export type ExecutionCapacityOptions = { maxConcurrentExecutions?: number; executionCapacityDb?: BridgeDb };
 
 /** Reserve once at the active Run boundary, before any provider side effect.
  * All attempts of that Run reuse the exact live claim. It counts provider

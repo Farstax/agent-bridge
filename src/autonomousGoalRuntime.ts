@@ -4,7 +4,11 @@ import { openProductionDb } from "./db.js";
 import { BridgeEngine, type SurfaceNeutralTurnInput } from "./engine.js";
 import { EventStore } from "./events/store.js";
 import { killRunOwnedDescendants } from "./runOwnedProcesses.js";
-import { loadBotsConfig, resolveExecutionMode } from "./config.js";
+import { loadBotsConfig, resolveExecutionCapacityConfig, resolveExecutionMode } from "./config.js";
+import { acquireRunExecutionCapacity, openExecutionCapacityCoordinator, ProviderExecutionCapacityError, type ExecutionCapacityOptions, type RunExecutionCapacity } from "./executionCapacity.js";
+import { HOST_CAPACITY_RETRY_SECONDS } from "./providers/capacityRetryTiming.js";
+import { executionLaneCoordinator } from "./executionLaneCoordinator.js";
+import { abortCliProcess } from "./cli.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "./soul.js";
 import { createAutonomyDispositionChannel, type AutonomyDisposition, type AutonomyDispositionRecord } from "./autonomyDisposition.js";
 import { isShutdownRequested } from "./cliSupervisor.js";
@@ -284,8 +288,7 @@ interface ClaimedWakeAndRun {
   supervisorInputs: string[];
 }
 
-function claimWakeAndRun(db: BridgeDb, goalId: string, receiptId: number, lane: ExecutionLaneHandle): ClaimedWakeAndRun | null {
-  const runId = randomUUID();
+function claimWakeAndRun(db: BridgeDb, goalId: string, receiptId: number, lane: ExecutionLaneHandle, runId: string): ClaimedWakeAndRun | null {
   const chatKey = goalChatKey(goalId);
   const supervisorInputs: string[] = [];
   const claimed = db.runWithLockFence(lane, () => {
@@ -427,6 +430,7 @@ function reconcile(
   goal: AutonomousGoal,
   receipt: any,
   runId: string,
+  status: "done" | "failed" | "cancelled",
   responseText: string | undefined,
   disposition: AutonomyDispositionRecord | null,
   error: string | undefined,
@@ -437,71 +441,39 @@ function reconcile(
     const continuityEvidence = projectEvidence(responseText ?? error ?? "autonomous Run did not return evidence");
     const nextEvidence = boundedEvidence(currentGoal, continuityEvidence);
 
-    if (run?.status === "cancelled") {
+    if (status === "cancelled") {
       if (currentGoal.status === "active") {
         db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = 'cancelled', evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
           .run(goal.cycle + 1, JSON.stringify(boundedEvidence(currentGoal, `cancelled: ${run.error ?? "owner stop"}`)), goal.goalId);
       }
-      db.raw.prepare("UPDATE event_receipts SET status = 'cancelled', result_reference = ? WHERE id = ? AND status = 'run_created'").run(runId, receipt.id);
+      db.recordEventReceiptResult(receipt.id, { status: "cancelled", error_class: null, result_reference: runId });
       settleSupervisorInputsForRun(db, runId, "cancelled", "goal_cancelled");
       retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
       return { goalStatus: getAutonomousGoal(db, goal.goalId).status, disposition: null, evidence: responseText ?? "", notify: false };
     }
 
-    if (error) {
-      db.raw.prepare("UPDATE bridge_runs SET status = 'failed', ended_at = CURRENT_TIMESTAMP, error = ?, final_text_preview = COALESCE(?, final_text_preview) WHERE run_id = ? AND status IN ('running', 'done')")
-        .run(error, responseText ?? null, runId);
-      // A provider error is never classified as an objective blocker from its
-      // text: CLI diagnostics include tool output such as a refused admission
-      // or an EACCES. Only a successful Run's declared `blocked <class>` ends
-      // the goal early; a persistent failure escalates at the cycle bound.
+    if (status === "failed") {
+      const cause = error !== undefined ? "provider_failure" : "missing_autonomy_disposition";
       const exhausted = goal.cycle + 1 >= goal.maxCycles;
       if (currentGoal.status === "active") {
         db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = ?, evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
           .run(goal.cycle + 1, exhausted ? "budget_exhausted" : "active", JSON.stringify(nextEvidence), goal.goalId);
-        if (!exhausted) {
-          // A failed operation is evidence, not a decision to abandon the
-          // owning goal. The next fresh cycle must diagnose current state,
-          // repair if authorised, then re-qualify before retrying.
-          scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_RECOVERY_WAKE_REASON });
-        }
-      }
-      db.raw.prepare("UPDATE event_receipts SET status = 'failed', error_class = ?, result_reference = ? WHERE id = ? AND status = 'run_created'").run("provider_failure", runId, receipt.id);
-      if (getAutonomousGoal(db, goal.goalId).status === "active") carrySupervisorInputsForward(db, runId);
-      settleSupervisorInputsForRun(db, runId, "failed", "provider_failure");
-      if (getAutonomousGoal(db, goal.goalId).status !== "active") retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
-      const errorDetail = responseText ? `${error}\n${responseText}` : error;
-      return { goalStatus: getAutonomousGoal(db, goal.goalId).status, disposition: null, evidence: failureOutcomeEvidence(db, goal.goalId, "failed", errorDetail), notify: false };
-    }
-
-    if (responseText === undefined) {
-      throw new Error("autonomous Run reconciled without provider response or provider error");
-    }
-
-    if (!disposition) {
-      const missing = "missing_autonomy_disposition";
-      db.raw.prepare("UPDATE bridge_runs SET status = 'failed', ended_at = CURRENT_TIMESTAMP, error = ?, final_text_preview = ? WHERE run_id = ? AND status IN ('running', 'done')")
-        .run(missing, responseText, runId);
-      if (currentGoal.status === "active") {
-        // An undeclared outcome is not an escalation. Keep the goal and let a
-        // fresh bounded Cycle observe current truth and declare it.
-        const exhausted = goal.cycle + 1 >= goal.maxCycles;
-        db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = ?, evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
-          .run(goal.cycle + 1, exhausted ? "budget_exhausted" : "active", JSON.stringify(nextEvidence), goal.goalId);
         if (!exhausted) scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_RECOVERY_WAKE_REASON });
       }
-      db.raw.prepare("UPDATE event_receipts SET status = 'failed', error_class = ?, result_reference = ? WHERE id = ? AND status = 'run_created'").run(missing, runId, receipt.id);
+      db.recordEventReceiptResult(receipt.id, { status: "failed", error_class: cause, result_reference: runId });
       if (getAutonomousGoal(db, goal.goalId).status === "active") carrySupervisorInputsForward(db, runId);
-      settleSupervisorInputsForRun(db, runId, "failed", missing);
+      settleSupervisorInputsForRun(db, runId, "failed", cause);
       if (getAutonomousGoal(db, goal.goalId).status !== "active") retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
-      return { goalStatus: getAutonomousGoal(db, goal.goalId).status, disposition: null, evidence: failureOutcomeEvidence(db, goal.goalId, "ended without a disposition", responseText), notify: false };
+      const detail = error !== undefined ? (responseText ? `${error}\n${responseText}` : error) : responseText ?? "autonomous Run did not return evidence";
+      return { goalStatus: getAutonomousGoal(db, goal.goalId).status, disposition: null,
+        evidence: failureOutcomeEvidence(db, goal.goalId, error !== undefined ? "failed" : "ended without a disposition", detail), notify: false };
     }
 
-    db.updateRunCompleted(runId, responseText, null);
+    if (responseText === undefined || !disposition) throw new Error("successful autonomous Run lacks a disposition or answer");
     // The escalation class is the durable terminal classification of a
     // provider-declared blocked objective.
     const escalationClass = disposition.escalation ? `escalation_${disposition.escalation}` : null;
-    db.raw.prepare("UPDATE event_receipts SET status = 'completed', error_class = ?, result_reference = ? WHERE id = ? AND status = 'run_created'").run(escalationClass, runId, receipt.id);
+    db.recordEventReceiptResult(receipt.id, { status: "completed", error_class: escalationClass, result_reference: runId });
     settleSupervisorInputsForRun(db, runId, "completed");
 
     if (currentGoal.status !== "active") {
@@ -549,6 +521,7 @@ export async function runNextAutonomousGoal(
   goalId: string,
   engine: Pick<BridgeEngine, "executeSurfaceNeutralTurn">,
   onCycleReconciled?: (event: CycleReconciledEvent) => void,
+  capacity: ExecutionCapacityOptions = {},
 ): Promise<boolean> {
   if (isShutdownRequested()) return false;
   const goal = getAutonomousGoal(db, goalId);
@@ -558,6 +531,9 @@ export async function runNextAutonomousGoal(
   if (!wake && !claimed) return false;
   const laneHandle: ExecutionLaneHandle | null = db.acquireLock(AUTONOMOUS_RUN_SURFACE, goalChatKey(goalId));
   if (!laneHandle) throw new AutonomousGoalLaneUnavailableError(goalId);
+  const coordinator = executionLaneCoordinator(db, AUTONOMOUS_RUN_SURFACE);
+  const executionLane = JSON.stringify([AUTONOMOUS_RUN_SURFACE, goalChatKey(goalId)]);
+  let lease: RunExecutionCapacity | undefined;
   try {
     const current = getAutonomousGoal(db, goalId);
     const currentClaimed = recoverableWake(db, goalId);
@@ -602,17 +578,24 @@ export async function runNextAutonomousGoal(
       });
       return false;
     }
-    const claim = claimWakeAndRun(db, goalId, currentWake.id, laneHandle);
+    const runId = randomUUID();
+    // Host refusal is pre-admission: the wake, goal budget and supervisor input stay untouched.
+    lease = acquireRunExecutionCapacity(capacity, runId, laneHandle.acquisitionId, () => {
+      coordinator.markAborted(executionLane);
+      abortCliProcess(executionLane);
+    });
+    const claim = claimWakeAndRun(db, goalId, currentWake.id, laneHandle, runId);
     if (!claim) return false;
-    const { runId, supervisorInputs } = claim;
+    const { supervisorInputs } = claim;
     const eventStore = new EventStore(db, { surfaceIdentity: AUTONOMOUS_RUN_SURFACE, chatKey: goalChatKey(goalId) }, runId);
     const dispositionChannel = createAutonomyDispositionChannel(runId);
     const mayContinueRecovery = () => db.ownsLock(laneHandle) &&
       db.getRun(runId)?.status === "running" && getAutonomousGoal(db, goalId).status === "active" &&
-      !isShutdownRequested();
+      !coordinator.isAborted(executionLane) && !isShutdownRequested();
     let responseText: string | undefined;
     let disposition: AutonomyDispositionRecord | null = null;
     let error: string | undefined;
+    let providerCancelled = false;
     try {
       const input: SurfaceNeutralTurnInput = {
         prompt: buildPrompt(current, current.cycle + 1, current.evidence, JSON.parse(currentWake.payload_json).reason, dispositionChannel.commandPath, supervisorInputs),
@@ -624,6 +607,8 @@ export async function runNextAutonomousGoal(
         eventContext: { runId, bot: current.bot, chatId: goalChatKey(goalId), chatKey: goalChatKey(goalId), threadId: undefined, serviceId: laneHandle.serviceId, acquisitionId: laneHandle.acquisitionId },
         collect: (event) => event.type === "run.completed" ? eventStore.queueCompleted(event) : eventStore.collect(event),
         mayContinueRecovery,
+        executionCapacityClaim: lease.claim,
+        onProviderExecutionSettled: lease.release,
         onProviderExecutionStarted: () => {
           if (!mayContinueRecovery()) throw new Error("autonomous Run authority lost");
           dispositionChannel.reset();
@@ -633,17 +618,40 @@ export async function runNextAutonomousGoal(
         if (!mayContinueRecovery()) throw new Error("autonomous Run authority lost");
         const result = await engine.executeSurfaceNeutralTurn(input);
         responseText = result.text;
+        providerCancelled = result.stopReason === "cancelled";
         disposition = dispositionChannel.read();
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
       }
     } finally {
+      lease.release();
       dispositionChannel.cleanup();
     }
-    const outcome = db.runWithLockFence(laneHandle, () => {
-      eventStore.finalize();
-      return reconcile(db, current, currentWake, runId, responseText, disposition, error);
-    });
+    const failure = error !== undefined ? "provider_failure" : !disposition ? "missing_autonomy_disposition" : null;
+    const terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"] = providerCancelled
+      ? { status: "cancelled", reason: "provider", store: eventStore }
+      : failure
+        ? { status: "failed", reason: error ?? failure, text: responseText, store: eventStore }
+        : { status: "done", text: responseText, sessionId: null, store: eventStore };
+    const settled: { outcome?: ReconcileOutcome } = {};
+    await EventStore.settleAcceptedRunToTerminal(db, laneHandle, runId, () => {
+      let projected: ReconcileOutcome | undefined;
+      const result = EventStore.settleAcceptedRun(db, {
+        lane: laneHandle, runId, pendingIds: [], correlationKeys: [], terminal,
+        stopped: () => {
+          const run = db.getRun(runId);
+          return run?.status === "cancelled" ? run.error ?? "owner stop" : null;
+        },
+        projectTerminal: status => {
+          projected = reconcile(db, current, currentWake, runId, status, responseText, disposition, error);
+        },
+      });
+      if (result.kind === "terminal") settled.outcome = projected;
+      return result;
+    }, (attempt, err) => console.error(`[autonomy] terminal settlement failed runId=${runId} attempt=${attempt}`, err),
+    () => db.getEventReceiptByIdempotencyKey(currentWake.idempotency_key)?.status !== "run_created");
+    const outcome = settled.outcome;
+    if (!outcome) return false;
     await db.settleLaneRun(laneHandle, runId);
     if (onCycleReconciled) {
       try {
@@ -665,6 +673,8 @@ export async function runNextAutonomousGoal(
     }
     return true;
   } finally {
+    lease?.release();
+    if (db.ownsLock(laneHandle)) coordinator.clearAborted(executionLane);
     db.unlock(laneHandle);
   }
 }
@@ -674,10 +684,16 @@ export async function drainAutonomousGoal(
   goalId: string,
   engine: Pick<BridgeEngine, "executeSurfaceNeutralTurn">,
   onCycleReconciled?: (event: CycleReconciledEvent) => void,
+  capacity: ExecutionCapacityOptions = {},
 ): Promise<void> {
-  while (getAutonomousGoal(db, goalId).status === "active") {
-    const progressed = await runNextAutonomousGoal(db, goalId, engine, onCycleReconciled);
-    if (!progressed && getAutonomousGoal(db, goalId).status === "active") throw new AutonomousGoalProgressError(goalId);
+  while (!isShutdownRequested() && getAutonomousGoal(db, goalId).status === "active") {
+    try {
+      const progressed = await runNextAutonomousGoal(db, goalId, engine, onCycleReconciled, capacity);
+      if (!progressed && getAutonomousGoal(db, goalId).status === "active" && !isShutdownRequested()) throw new AutonomousGoalProgressError(goalId);
+    } catch (error) {
+      if (!(error instanceof ProviderExecutionCapacityError)) throw error;
+      await new Promise(resolve => setTimeout(resolve, HOST_CAPACITY_RETRY_SECONDS * 1_000));
+    }
   }
 }
 
@@ -730,6 +746,7 @@ export async function runAutonomousGoalOperator(
   args: string[],
   engine?: Pick<BridgeEngine, "executeSurfaceNeutralTurn">,
   onCycleReconciled?: (event: CycleReconciledEvent) => void,
+  capacity: ExecutionCapacityOptions = {},
 ): Promise<AutonomousGoal> {
   const [operation, goalId] = args;
   if (operation === "cancel") return cancelAutonomousGoal(db, goalId, args.slice(2).join(" ") || "owner stop");
@@ -755,7 +772,7 @@ export async function runAutonomousGoalOperator(
   }
   if (operation === "status") return getAutonomousGoal(db, goalId);
   if (operation === "run" && engine) {
-    await drainAutonomousGoal(db, goalId, engine, onCycleReconciled);
+    await drainAutonomousGoal(db, goalId, engine, onCycleReconciled, capacity);
     return getAutonomousGoal(db, goalId);
   }
   throw new Error("usage: create <goal-id> <prompt> [--constraints c1|c2] [--bot name] [--max-cycles N] | run <goal-id> | status <goal-id> | cancel <goal-id> [reason...]");
@@ -788,13 +805,13 @@ export function standaloneSoulContext(env: NodeJS.ProcessEnv = process.env): str
   });
 }
 
-export function buildStandaloneEngine(db: BridgeDb, bot: BotKind): BridgeEngine {
+export function buildStandaloneEngine(db: BridgeDb, bot: BotKind, capacity: ExecutionCapacityOptions = {}): BridgeEngine {
   const { executionKind, botConfig, executionMode } = standaloneBotConfig(bot);
   const client = { getUpdates: async () => ({ result: [], ok: true }), sendMessage: async () => ({ ok: true }), sendChatAction: async () => ({ ok: true }) } as any;
   return new BridgeEngine({
     surfaceIdentity: AUTONOMOUS_RUN_SURFACE, kind: "autonomous", executionKind, botConfig,
     allowedUserIds: new Set(["operator"]), executionMode, pollIntervalMs: 1000,
-    soulContext: standaloneSoulContext(),
+    ...capacity, soulContext: standaloneSoulContext(),
     // Surface-neutral Runs use the same conversation-scoped helper as
     // interactive Runs. This is the existing config conduit, not a separate
     // autonomy scratch path.
@@ -818,18 +835,26 @@ export async function runAutonomousGoalOperatorStandalone(
   databasePath: string,
   args: string[],
   options?: {
-    engineFactory?: (db: BridgeDb, bot: BotKind) => Pick<BridgeEngine, "executeSurfaceNeutralTurn">;
+    engineFactory?: (db: BridgeDb, bot: BotKind, capacity: ExecutionCapacityOptions) => Pick<BridgeEngine, "executeSurfaceNeutralTurn">;
     onCycleReconciled?: (event: CycleReconciledEvent) => void;
   },
 ): Promise<AutonomousGoal> {
-  const db = openProductionDb(databasePath, { serviceId: "autonomous-goal-operator", runId: randomUUID() });
+  const dbOptions = { serviceId: "autonomous-goal-operator", runId: randomUUID(),
+    installationId: process.env.AGENT_BRIDGE_INSTALLATION_ID,
+    requireInstallationIdentity: process.env.NODE_ENV === "production" && Boolean(process.env.AGENT_BRIDGE_INSTALLATION_ID?.trim()) };
+  const db = openProductionDb(databasePath, dbOptions);
+  let coordinator: BridgeDb | null = null;
   try {
     const [operation, goalId] = args;
+    const config = operation === "run" ? resolveExecutionCapacityConfig(process.env) : { maxConcurrentExecutions: 0, coordinatorDbPath: null };
+    coordinator = openExecutionCapacityCoordinator(config, databasePath, db, dbOptions);
+    const capacity = { maxConcurrentExecutions: config.maxConcurrentExecutions, executionCapacityDb: coordinator ?? undefined };
     const engine = operation === "run"
-      ? (options?.engineFactory ?? buildStandaloneEngine)(db, getAutonomousGoal(db, goalId).bot)
+      ? (options?.engineFactory ?? buildStandaloneEngine)(db, getAutonomousGoal(db, goalId).bot, capacity)
       : undefined;
-    return await runAutonomousGoalOperator(db, args, engine, options?.onCycleReconciled);
+    return await runAutonomousGoalOperator(db, args, engine, options?.onCycleReconciled, capacity);
   } finally {
+    if (coordinator && coordinator !== db) coordinator.close();
     db.close();
   }
 }

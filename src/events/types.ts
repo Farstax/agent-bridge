@@ -42,6 +42,9 @@ export interface RunCompletedEvent extends BridgeEventBase {
 export interface RunFailedEvent extends BridgeEventBase {
   type: "run.failed";
   error: string;
+  /** A completed exchange may still lack its required objective disposition. */
+  text?: string;
+  telemetry?: RunTelemetry;
   category?: "cli" | "timeout" | "transport" | "render" | "unknown";
 }
 
