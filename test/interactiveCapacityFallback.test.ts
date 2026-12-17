@@ -701,7 +701,7 @@ describe("interactive capacity fallback durable admission", () => {
     const codexRun = vi.fn().mockImplementation(async () => {
       codexCalls++;
       if (codexCalls === 1) {
-        throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
+        throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: wakeFailure });
       }
       if (wakeFailure) throw attachProviderFailureEvidence(new Error("socket hang up during resumed inspection"), { promptSubmitted: true });
       return "Result from Codex after wake";

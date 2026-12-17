@@ -81,18 +81,13 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
       // Proven pre-submission failures may use the finite availability chain.
       // A possibly executed objective has ONE reconciliation across all attempts.
       const reconciliation = input.reconciliation ?? { used: false };
-      if (reconciliation.resumeInspection && reconciliation.used) {
-        throw new RunOutcomeReconciliationError("Original intent remains unresolved: the capacity recovery inspection allowance was already consumed.");
-      }
       let attemptMode: "initial" | "retry" | "recovery" | "model" | "fallback" = "initial";
       let sameProviderRetried = false;
       let modelFallback: AlternateProviderModel | undefined;
       let providerRetryDelayMs: number | undefined;
       const failures: string[] = [];
       let provider = fallback.getActiveCli(input.chatKey) as P;
-      // Existing capacity wakes deliberately resume with inspection-first context,
-      // including legacy retained inputs. Their earlier execution is not proven absent.
-      let priorEvidence: ProviderFailureEvidence | null = reconciliation.resumeInspection ? { promptSubmitted: true } : null;
+      let priorEvidence: ProviderFailureEvidence | null = null;
       let retained: { result: StagedCliResult; provider: P; events: BridgeEvent[] } | undefined;
       const settleResult = (result: StagedCliResult, events: BridgeEvent[]) => {
         const completed = [...events].reverse().find((event): event is Extract<BridgeEvent, { type: "run.completed" }> => event.type === "run.completed");

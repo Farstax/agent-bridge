@@ -886,7 +886,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
     } finally { reopened.close(); }
   });
 
-  it.each(["capacity", "auth"] as const)("retries the recovered selection on a later claimed capacity wake (%s)", async (failure) => {
+  it.each([["capacity", false], ["auth", false], ["capacity", true]] as const)("retries the recovered selection on a later claimed capacity wake (%s, prior submission=%s)", async (failure, submitted) => {
     const root = mkdtempSync(join(tmpdir(), "bridge-capacity-reconsider-"));
     roots.push(root);
     const db = openDb(join(root, "state.sqlite"), { databaseRole: "interactive" });
@@ -916,13 +916,12 @@ describe("outward ACP durable capacity worker (#1114)", () => {
               ? "Authentication required" : "MODEL_CAPACITY_EXHAUSTED");
             throw attachProviderFailureEvidence(Object.assign(failureError, {
               data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },
-            }), { promptSubmitted: false });
+            }), { promptSubmitted: submitted && attempted.length === 1 });
           }
-          // The capacity resume is already inspection-first. It must not
-          // acquire a second invocation for missing-outcome reporting.
-          const report = vi.fn(async () => "unexpected reporting invocation");
-          expect(await turn.reconcileMissingOutcome!(report)).toBeNull();
-          expect(report).not.toHaveBeenCalled();
+          // Prior possible execution shares the reporting inspection allowance.
+          const report = vi.fn(async () => "reported");
+          expect(await turn.reconcileMissingOutcome!(report)).toBe(submitted ? null : "reported");
+          expect(report).toHaveBeenCalledTimes(submitted ? 0 : 1);
           return { text: "recovered result", sessionId: "codex-native", stopReason: "end_turn" };
         },
       }),

@@ -244,7 +244,7 @@ export interface SurfaceNeutralTurnInput {
   reportProviderFailure?: NativeProviderFailureReport;
   reconcileMissingOutcome?: <T>(invoke: () => Promise<T>) => Promise<T | null>;
   /** One shared allowance for reconciliation of possibly executed work. */
-  reconciliation?: SteeredTurn["reconciliation"];
+  reconciliation?: { used: boolean };
   /** Trusted, request-authorised Desk Workstream for ordinary outcomes/continuations. */
   ordinaryWorkstreamId?: string;
   /** Stable, workspace-owned Workstream ID for optional on-demand context sources. */
@@ -1041,7 +1041,6 @@ export class BridgeEngine {
     let admissionCommitted = false;
     const turn: SteeredTurn = { prompt, recorded: false, reconciliation: {
       used: capacityContinuation?.reconciliationUsed === true || ordinaryReconciliationUsed === true,
-      resumeInspection: Boolean(capacityContinuation),
     } };
     /** Core settlement; this surface contributes only its history projection. */
     const settle = (

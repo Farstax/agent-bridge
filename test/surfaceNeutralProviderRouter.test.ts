@@ -45,19 +45,6 @@ function turnInput(collect: (event: any) => void, onProviderExecutionStarted = v
 }
 
 describe("surface-neutral provider attempt isolation", () => {
-  it("does not restart a capacity inspection whose durable allowance was consumed", async () => {
-    const db = openDb(":memory:");
-    const execute = vi.fn(async () => ({ text: "must not run", sessionId: "unexpected" }));
-    const router = createSurfaceNeutralProviderRouter({
-      db, surfaceIdentity: "acp:outward", initialProvider: "codex", providerChain: ["codex"],
-      engineForProvider: () => ({ executeSurfaceNeutralTurn: execute }),
-    });
-    try {
-      await expect(router.executeSurfaceNeutralTurn({ ...turnInput(vi.fn()), reconciliation: { used: true, resumeInspection: true } })).rejects.toThrow(/inspection allowance was already consumed/);
-      expect(execute).not.toHaveBeenCalled();
-    } finally { db.close(); }
-  });
-
   it.each(["provider fallback", "fresh session"] as const)("allows recovery while a detached tool outlives the provider on %s", async (mode) => {
     vi.stubEnv("AGENT_BRIDGE_KILL_GRACE_MS", "100");
     const root = mkdtempSync(join(tmpdir(), "router-containment-"));
