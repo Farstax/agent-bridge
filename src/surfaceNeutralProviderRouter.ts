@@ -7,6 +7,8 @@ import { hasAuthoritativeRunOutcome, RunOutcomeReconciliationError } from "./run
 import { providerIdForBotName } from "./providers/registry.js";
 import { decideProviderRecovery } from "./providers/recoveryVerdict.js";
 import { providerCapacityOpportunity } from "./providers/capacityRetryTiming.js";
+import { CLAUDE_OAUTH_REFRESH_RETRY_DELAY_MS, TRANSIENT_RETRY_DELAY_MS } from "./providers/acpTransientRetry.js";
+import { isClaudeOAuthRefreshContention } from "./providers/errorClassification.js";
 import { toUserMessage } from "./cli.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 import { persistProviderSession } from "./providers/sessionRuntime.js";
@@ -76,6 +78,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
       // A possibly executed objective has ONE reconciliation across all attempts.
       const reconciliation = input.reconciliation ?? { used: false };
       let attemptMode: "initial" | "recovery" | "fallback" = "initial";
+      let providerRetryDelayMs: number | undefined;
       const failures: string[] = [];
       let provider = fallback.getActiveCli(input.chatKey) as P;
       let priorEvidence: ProviderFailureEvidence | null = null;
@@ -89,6 +92,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             throw new Error("no available provider in the configured chain");
           }
           provider = next;
+          providerRetryDelayMs = undefined;
           attemptMode = "fallback";
           fallback.setActiveCli(input.chatKey, next);
         }
@@ -129,7 +133,8 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             || (input.requireBoundProviderSession === true && provider !== options.initialProvider),
           reconciliation,
           recoveryInspectionAttempt: priorEvidence?.promptSubmitted === true,
-          suppressTransientRetry: reconciliation.used || attemptMode === "recovery" || input.suppressTransientRetry,
+          suppressTransientRetry: true,
+          providerRetryDelayMs,
           eventContext: { ...input.eventContext, bot: provider },
           // BridgeEngine emits run.started for every actual CLI process,
           // including same-provider model fallback and fresh-session retries.
@@ -233,6 +238,8 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             for (const event of attemptEvents) {
               if (event.type === "run.diagnostic") input.collect(event);
             }
+            providerRetryDelayMs = possiblyExecuted ? undefined : providerIdForBotName(provider) === "claude" && isClaudeOAuthRefreshContention(failure)
+              ? CLAUDE_OAUTH_REFRESH_RETRY_DELAY_MS : TRANSIENT_RETRY_DELAY_MS;
             attemptMode = "recovery";
             continue;
           }
@@ -277,6 +284,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           handoff(next, `fallback_from_${provider}`);
           fallback.setActiveCli(input.chatKey, next);
           provider = next;
+          providerRetryDelayMs = undefined;
           attemptMode = "fallback";
           // The failed provider/model attempt was abandoned in favour of the
           // next configured CLI. Preserve its non-terminal diagnostics for

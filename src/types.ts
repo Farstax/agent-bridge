@@ -172,6 +172,8 @@ export interface CliOptions {
    * full same-session retry cycle nested inside it.
    */
   suppressTransientRetry?: boolean;
+  /** Core-selected pre-submission retry; the runtime performs only the wait and native credential lock. */
+  providerRetryDelayMs?: number;
 }
 
 export interface CliProcessWatchContext {

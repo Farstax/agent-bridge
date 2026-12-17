@@ -24,7 +24,7 @@ import { createStreamingSecretRedactor } from "./streamingSecretRedactor.js";
 import type { ProviderId, ProviderInvocation, ProviderInvocationRequest } from "./types.js";
 import type { AcpRegistryAgentEntry } from "./acpRegistry.js";
 import { getLockedAcpRegistryEntry } from "./acpRegistry.js";
-import { AcpTransientRetryCancelledError, runWithAcpTransientRetry } from "./acpTransientRetry.js";
+import { AcpTransientRetryCancelledError, runWithAcpTransientRetry, waitForAcpTransientRetry } from "./acpTransientRetry.js";
 import { isClaudeRuntimeAuthFailure } from "./errorClassification.js";
 import {
   clearProviderRuntimeAuthDegraded,
@@ -687,15 +687,14 @@ export async function runResolvedAcpProviderTurn(
   let currentAttempt = 1;
   let priorAttemptRecorded = false;
   try {
-    // BridgeEngine's tier-2 same-provider fresh-session retry sets this after
-    // its own same-session retry (tier 1, below) already ran and failed --
-    // without this guard, that fresh-session attempt would unconditionally
-    // re-enter runWithAcpTransientRetry and get its own same-session retry
-    // nested inside it, doubling the attempt/wait budget (up to 2x the OAuth
-    // contention delay) instead of the intended single fresh-session attempt.
-    result = options.suppressTransientRetry
-      ? await runTurn(1)
-      : await runWithAcpTransientRetry(providerId as ProviderId, runTurn, {
+    // Core owns admitted Run recovery. Standalone provider consumers retain their existing bounded retry.
+    if (options.suppressTransientRetry) {
+      if (options.providerRetryDelayMs !== undefined) {
+        await waitForAcpTransientRetry(options.providerRetryDelayMs, abortRequested);
+        currentAttempt = 2;
+      }
+      result = await runTurn(currentAttempt as 1 | 2);
+    } else result = await runWithAcpTransientRetry(providerId as ProviderId, runTurn, {
         abortRequested,
         promptSubmitted: () => promptEverSubmitted,
         onRetryDecision: async (error, successorStarted) => {

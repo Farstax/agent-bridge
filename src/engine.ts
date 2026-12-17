@@ -239,6 +239,7 @@ export interface SurfaceNeutralTurnInput {
   /** Presentation must retire an abandoned preview before the next attempt. */
   beforeProviderRecovery?: () => Promise<void>;
   suppressTransientRetry?: boolean;
+  providerRetryDelayMs?: number;
   /** This invocation must inspect possibly executed earlier work. */
   recoveryInspectionAttempt?: boolean;
   /** One shared allowance for reconciliation of possibly executed work. */
@@ -1426,6 +1427,7 @@ export class BridgeEngine {
                     message_thread_id: input.threadId,
                     onAnswerDelta: supportsProvisionalAnswers(provider) ? onAnswerDelta : undefined,
                     suppressTransientRetry: turn.suppressTransientRetry,
+                    providerRetryDelayMs: turn.providerRetryDelayMs,
                     reconciliation: turn.reconciliation,
                     recoveryInspectionAttempt: turn.recoveryInspectionAttempt,
                     steeredTurn: input.turn,
@@ -2325,7 +2327,7 @@ export class BridgeEngine {
           collaborationAuthorised: input.collaborationAuthorised,
           executionCapacityClaim: input.executionCapacityClaim,
           requireBoundProviderSession: input.requireBoundProviderSession === true,
-          suppressTransientRetry: input.suppressTransientRetry, reconciliation: input.reconciliation,
+          suppressTransientRetry: input.suppressTransientRetry, providerRetryDelayMs: input.providerRetryDelayMs, reconciliation: input.reconciliation,
            recoveryInspectionAttempt: input.recoveryInspectionAttempt },
         () => {},
         input.attachments ?? [],
@@ -2560,6 +2562,7 @@ export class BridgeEngine {
             },
             onSteerReady: (steer) => this.laneCoordinator.setSteerHandle(executionLane, steer, body.steeredTurn),
             suppressTransientRetry: (body as { suppressTransientRetry?: boolean }).suppressTransientRetry,
+            providerRetryDelayMs: body.providerRetryDelayMs,
           },
           {
             prompt: invocation.prompt ?? promptForCli.prompt,
