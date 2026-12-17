@@ -175,7 +175,7 @@ export interface OutwardScheduleList {
   routines: Array<{ id: string; sessionId: string; title: string | null; name: string; schedule: ScheduledRoutine["schedule"]; timezone: string; enabled: boolean; nextAt: string | null; archived: boolean; resumable: boolean }>;
 }
 
-export type OutwardAcpExecutionEngine = Pick<BridgeEngine, "executeSurfaceNeutralTurn" | "recoverPendingQueue" | "resumeAmendedObjective">;
+export type OutwardAcpExecutionEngine = Pick<BridgeEngine, "executeSurfaceNeutralTurn" | "recoverPendingQueue">;
 
 export interface BridgeOutwardAcpPromptExecutorOptions {
   db: BridgeDb;
@@ -948,8 +948,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const stopped = () => db.getRun(runId)?.status === "running" && !collaborationAuthorised()
       ? "collaboration authority revoked"
       : active?.cancelReason ? active.cancelReason
-      : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user"
-        : executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getCancellation(executionLane(input.session.conversationId))?.mode === "augment" ? "user" : null;
+      : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user" : null;
     const settle = (
       terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"],
       project: NonNullable<Parameters<typeof EventStore.settleAcceptedRun>[1]["project"]>,
@@ -1817,7 +1816,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let steered = false;
     await augmentQueuedMessages(db, record.lane, expectedRunId, {
       queueId,
-      mayBegin: () => this.active.get(session.conversationId) === record && !record.settled && !stopRequested(),
+      mayBegin: () => this.active.get(session.conversationId) === record && record.cancelReason === null,
       accepts: row => String(row.chatId) === session.sessionId && Boolean(row.scheduledOccurrenceKey && !db.getSetting(queueReceiptKey(row.scheduledOccurrenceKey))),
       project: (rows, verdict, owned) => {
         const row = rows[0];
@@ -1861,11 +1860,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           },
         };
       },
-      // Persisted amendment supersedes this objective even if containment fails.
-      onAmended: () => { record.cancelReason = "user"; },
       contain: async mode => {
         if (mode === "interrupt") await this.cancelRun(session, "user", expectedRunId);
-        else await this.options.createEngine(session, record.provider as BotKind).resumeAmendedObjective?.(session.conversationId, record);
+        else {
+          const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
+          await coordinator.requestAdmittedCancellation(executionLane(session.conversationId), mode, record).promise;
+          await record.done;
+        }
       },
     });
     return steered;
@@ -2178,7 +2179,6 @@ export function createProductionOutwardAcpPromptExecutor(
         }),
         recoverPendingQueue: (chatKey, activeContinuationId, capacityClaimToken) =>
           engine.recoverPendingQueue(chatKey, activeContinuationId, capacityClaimToken),
-        resumeAmendedObjective: (chatKey, settlement) => engine.resumeAmendedObjective(chatKey, settlement),
       };
     },
   });

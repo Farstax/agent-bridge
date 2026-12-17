@@ -12,8 +12,8 @@ import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { markHandoffRequired, isHandoffRequired } from "../src/handoffState.js";
 import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
-import { BridgeEngine } from "../src/engine.js";
-import { SAFE_SURFACE_CAPABILITIES } from "../src/platform.js";
+import * as cli from "../src/cli.js";
+import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
 import { openDb } from "../src/db.js";
 import {
   BridgeOutwardAcpPromptExecutor,
@@ -31,7 +31,7 @@ describe("outward ACP cancellation ownership", () => {
     const ready = new Promise<void>((resolve) => { entered = resolve; });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    const containment = vi.fn().mockRejectedValue(new Error("containment failed"));
+    const containment = vi.spyOn(cli, "abortCliProcessAndWait").mockRejectedValueOnce(new Error("containment failed"));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const executor = new BridgeOutwardAcpPromptExecutor({
       db, providerChain: ["codex"], runId: () => "superseded",
@@ -41,7 +41,6 @@ describe("outward ACP cancellation ownership", () => {
           await gate;
           throw new Error("execution lane ownership lost");
         },
-        resumeAmendedObjective: containment,
         recoverPendingQueue: async () => false,
       }),
     });
@@ -70,6 +69,7 @@ describe("outward ACP cancellation ownership", () => {
       release();
       await first.catch(() => undefined);
       await executor.shutdown();
+      containment.mockRestore();
       warn.mockRestore();
       db.close();
       rmSync(root, { recursive: true, force: true });
@@ -182,14 +182,9 @@ describe("outward ACP cancellation ownership", () => {
       const engineEntered = new Promise<void>((resolve) => { enteredEngine = resolve; });
       let releaseLifecycle!: () => void;
       const lifecycleGate = new Promise<void>((resolve) => { releaseLifecycle = resolve; });
-      let enteredAugment!: () => void;
-      const augmentStarted = new Promise<void>((resolve) => { enteredAugment = resolve; });
       let observedAbort = false;
-      const engine = new BridgeEngine({
-        kind: "codex", surfaceIdentity: OUTWARD_ACP_SURFACE,
-        botConfig: { command: "codex", modelPreference: [] }, allowedUserIds: new Set(),
-        executionMode: "safe", pollIntervalMs: 1000, workingDir: root,
-      }, db, { capabilities: SAFE_SURFACE_CAPABILITIES } as any);
+      const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
+      const laneKey = JSON.stringify([OUTWARD_ACP_SURFACE, session.conversationId]);
       if (augment) setLaneBusyMessageMode(db, OUTWARD_ACP_SURFACE, session.conversationId, "augment", "queue");
 
       const executor = new BridgeOutwardAcpPromptExecutor({
@@ -198,11 +193,6 @@ describe("outward ACP cancellation ownership", () => {
         runId: () => "run-cancel-race",
         remoteStopWaitMs: 2_000,
         createEngine: () => ({
-          resumeAmendedObjective: (...args) => {
-            const pending = engine.resumeAmendedObjective(...args);
-            enteredAugment();
-            return pending;
-          },
           recoverPendingQueue: async () => false,
           executeSurfaceNeutralTurn: async (input) => {
             enteredEngine();
@@ -240,7 +230,7 @@ describe("outward ACP cancellation ownership", () => {
         session, prompt: "amend before registration", requestId: "amendment", busyMessages: true,
         signal: new AbortController().signal, onUpdate: () => undefined,
       }) : Promise.resolve();
-      if (augment) await augmentStarted;
+      if (augment) await vi.waitFor(() => expect(coordinator.getCancellation(laneKey)?.mode).toBe("augment"));
       const cancellation = executor.cancel(session);
       releaseLifecycle();
 
