@@ -12,6 +12,8 @@ import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { markHandoffRequired, isHandoffRequired } from "../src/handoffState.js";
 import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
+import { BridgeEngine } from "../src/engine.js";
+import { SAFE_SURFACE_CAPABILITIES } from "../src/platform.js";
 import { openDb } from "../src/db.js";
 import {
   BridgeOutwardAcpPromptExecutor,
@@ -166,7 +168,7 @@ describe("outward ACP cancellation ownership", () => {
     } finally { await executor.shutdown(); other.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("keeps cancellation asserted when it arrives before Bridge lifecycle registration", async () => {
+  it.each([false, true])("keeps cancellation asserted before lifecycle registration (existing augment: %s)", async (augment) => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-cancel-race-"));
     const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
     try {
@@ -180,12 +182,28 @@ describe("outward ACP cancellation ownership", () => {
       const engineEntered = new Promise<void>((resolve) => { enteredEngine = resolve; });
       let releaseLifecycle!: () => void;
       const lifecycleGate = new Promise<void>((resolve) => { releaseLifecycle = resolve; });
+      let enteredAugment!: () => void;
+      const augmentStarted = new Promise<void>((resolve) => { enteredAugment = resolve; });
+      let observedAbort = false;
+      const engine = new BridgeEngine({
+        kind: "codex", surfaceIdentity: OUTWARD_ACP_SURFACE,
+        botConfig: { command: "codex", modelPreference: [] }, allowedUserIds: new Set(),
+        executionMode: "safe", pollIntervalMs: 1000, workingDir: root,
+      }, db, { capabilities: SAFE_SURFACE_CAPABILITIES } as any);
+      if (augment) setLaneBusyMessageMode(db, OUTWARD_ACP_SURFACE, session.conversationId, "augment", "queue");
 
       const executor = new BridgeOutwardAcpPromptExecutor({
         db,
         providerChain: ["codex"] as const,
         runId: () => "run-cancel-race",
+        remoteStopWaitMs: 2_000,
         createEngine: () => ({
+          resumeAmendedObjective: (...args) => {
+            const pending = engine.resumeAmendedObjective(...args);
+            enteredAugment();
+            return pending;
+          },
+          recoverPendingQueue: async () => false,
           executeSurfaceNeutralTurn: async (input) => {
             enteredEngine();
             await lifecycleGate;
@@ -197,7 +215,7 @@ describe("outward ACP cancellation ownership", () => {
               while (!isAbortRequested(lane) && Date.now() < deadline) {
                 await delay(1);
               }
-              expect(isAbortRequested(lane)).toBe(true);
+              observedAbort = isAbortRequested(lane);
               return {
                 text: "cancelled work must not escape",
                 sessionId: null,
@@ -218,12 +236,20 @@ describe("outward ACP cancellation ownership", () => {
       });
       await engineEntered;
 
+      const amendment = augment ? executor.execute({
+        session, prompt: "amend before registration", requestId: "amendment", busyMessages: true,
+        signal: new AbortController().signal, onUpdate: () => undefined,
+      }) : Promise.resolve();
+      if (augment) await augmentStarted;
       const cancellation = executor.cancel(session);
       releaseLifecycle();
 
-      const [response] = await Promise.all([execution, cancellation]);
+      const [response, confirmation] = await Promise.all([execution, cancellation, amendment]);
+      expect(observedAbort).toBe(true);
+      expect(confirmation).toBe("confirmed");
       expect(response.stopReason).toBe("cancelled");
       expect(db.getRun("run-cancel-race")?.status).toBe("cancelled");
+      expect(db.pendingMsgCount(OUTWARD_ACP_SURFACE, session.conversationId)).toBe(0);
     } finally {
       db.close();
       rmSync(root, { recursive: true, force: true });

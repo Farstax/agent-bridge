@@ -302,6 +302,40 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     db.close(); rmSync(path, { force: true }); rmSync(childReady, { force: true });
   }, 30_000);
 
+  it("does not reset a native session while a foreign Run owns its lane", async () => {
+    const root = mkdtempSync(join(tmpdir(), "foreign-reset-"));
+    const path = join(root, "bridge.sqlite");
+    const surface = "telegram:interactive";
+    const chatKey = "100:7";
+    const db = openDb(path, { serviceId: surface, runId: "reset-requester" });
+    const owner = openDb(path, { serviceId: surface, runId: "reset-owner" });
+    try {
+      const c = client();
+      const engine = new BridgeEngine(options("cursor"), db, c, cliExec());
+      setCursorSession(db, chatKey, "foreign-session");
+      const lane = owner.acquireLock(surface, chatKey)!;
+      owner.insertRun("foreign-reset-run", { surfaceIdentity: surface, chatKey }, "cursor", lane);
+
+      await engine.handleMessages([message("/reset", 7)]);
+      expect(getCursorSession(db, chatKey)).toBe("foreign-session");
+      expect(db.getRun("foreign-reset-run")?.status).toBe("running");
+      expect(db.acquireLock(surface, chatKey)).toBeNull();
+
+      owner.updateRunCancelled("foreign-reset-run", "user");
+      await owner.settleLaneRun(lane, "foreign-reset-run");
+      expect(owner.unlock(lane)).toBe(true);
+      await engine.handleMessages([message("/reset", 7)]);
+      expect(getCursorSession(db, chatKey)).toBeNull();
+      const next = db.acquireLock(surface, chatKey);
+      expect(next).not.toBeNull();
+      db.unlock(next!);
+    } finally {
+      owner.close();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("interrupt mode aborts the active turn and admits the next message immediately instead of waiting in FIFO (Issue #177)", async () => {
     const path = join(tmpdir(), `interrupt-${Date.now()}-${Math.random()}.sqlite`);
     const childReady = join(tmpdir(), `interrupt-ready-${Date.now()}-${Math.random()}`);
@@ -813,8 +847,7 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     db.close();
   }, 12_000);
 
-  it("lets Stop start containment at once when it upgrades an interrupt behind final delivery", async () => {
-    const mode = "interrupt";
+  it.each(["interrupt", "augment"] as const)("lets Stop start containment at once when it upgrades %s behind final delivery", async (mode) => {
     const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: `upgrade-${mode}` });
     const engine = new BridgeEngine(options("cursor"), db, client());
     const chatKey = "100:7";
