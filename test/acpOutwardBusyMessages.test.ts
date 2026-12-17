@@ -223,11 +223,11 @@ describe("outward ACP busy-message admission over real stdio", () => {
   it("queues from a second process, preserves order and runs each message exactly once", async () => {
     const a = agent(); await a.initialize();
     const sid = await session(a);
-    const first = prompt(a, sid, "hold:one");
+    const first = prompt(a, sid, "hold:one", { ...OPT_IN, "agent-bridge/mcp-origin": "Muse" });
     await waitFor(() => executions().length === 1);
 
     const b = agent(); await b.initialize();
-    const receipt = await prompt(b, sid, "hold:two", OPT_IN);
+    const receipt = await prompt(b, sid, "hold:two", { ...OPT_IN, "agent-bridge/mcp-origin": "Research agent" });
     expect(receipt.result._meta["agent-bridge"]).toMatchObject({ outcome: "queued", mode: "queue", position: 1 });
     expect(typeof receipt.result._meta["agent-bridge"].queueId).toBe("number");
     const submittedAt = "2026-09-21T10:11:12.123Z";
@@ -240,6 +240,10 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(third.result._meta["agent-bridge"]).toMatchObject({ outcome: "queued", position: 2 });
     const live = await status(b, sid);
     expect(live).toMatchObject({ state: "running", queued: 2 });
+    const queuedHistory = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid })).result.messages;
+    expect.soft(queuedHistory.find((m: any) => m.text === "hold:one")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Muse" });
+    expect.soft(queuedHistory.find((m: any) => m.text === "hold:two")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Research agent" });
+    expect(queuedHistory.find((m: any) => m.text === "third")?.collaborationOrigin).toBeUndefined();
 
     release("one");
     await first;
@@ -260,6 +264,10 @@ describe("outward ACP busy-message admission over real stdio", () => {
       expect(completed?.time).toBeTruthy();
       expect(completed?.time).not.toBe(submittedAt);
     } finally { observed.close(); }
+    const history = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid })).result.messages;
+    expect(history.filter((m: any) => m.text === "hold:two")).toHaveLength(1);
+    expect(history.find((m: any) => m.text === "hold:two")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Research agent" });
+    expect(history.find((m: any) => m.text === "third")?.collaborationOrigin).toBeUndefined();
   }, 60000);
 
   it("does not steer a later local augment past an earlier attachment accepted by another process", async () => {
@@ -308,7 +316,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     const b = agent(); await b.initialize();
     // Steering requires the ACP process that owns the active provider Run.
     const augment = prompt(a, sid, "steered submission", {
-      ...OPT_IN, "agent-bridge/request-id": "timestamp-steered-001",
+      ...OPT_IN, "agent-bridge/request-id": "timestamp-steered-001", "agent-bridge/mcp-origin": "Muse",
     });
     await waitFor(() => existsSync(join(control, "steering.log")));
     const submittedAt = "2026-09-21T08:09:10.123Z";
@@ -330,6 +338,9 @@ describe("outward ACP busy-message admission over real stdio", () => {
         .get("steered submission") as { time: string } | undefined;
       expect(submitted?.time).toBe(submittedAt);
     } finally { observed.close(); }
+    const history = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid })).result.messages;
+    expect(history.find((m: any) => m.text === "steered submission")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Muse" });
+    expect(history.find((m: any) => m.text === "hold:steer")?.collaborationOrigin).toBeUndefined();
   }, 60000);
 
   it("is idempotent for a repeated request id before and after settlement", async () => {
