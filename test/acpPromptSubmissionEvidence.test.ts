@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import { runAcpTurn } from "../src/acp/client.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -81,10 +83,13 @@ describe("ACP prompt submission evidence at the runtime boundary", () => {
     ["quota-model-exhausted", false],
     ["quota-model-available", true],
     ["quota-plan-available", true],
+    ["quota-plan-unknown", true],
+    ["quota-plan-missing", true],
     ["quota-credit-available", true],
     ["quota-credit-unknown", true],
     ["quota-credit-missing", true],
     ["quota-error", true],
+    ["quota-timeout", true],
     ["quota-unsupported", true],
   ] as const)("uses native quota before prompt dispatch: %s", async (mode, submitted) => {
     const dir = mkdtempSync(join(tmpdir(), "acp-quota-evidence-"));
@@ -110,6 +115,33 @@ describe("ACP prompt submission evidence at the runtime boundary", () => {
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }, 30_000);
+
+  it("honours Stop received while reading native quota before dispatch", async () => {
+    let stopped = false;
+    let submitted = false;
+    const peer = acp.agent({ name: "quota-stop" })
+      .onRequest(acp.methods.agent.initialize, async () => ({ protocolVersion: acp.PROTOCOL_VERSION, agentCapabilities: { quota: {} } }))
+      .onRequest(acp.methods.agent.session.new, async () => ({ sessionId: "native", configOptions: [{
+        id: "model", name: "Model", type: "select", category: "model", currentValue: "selected-model",
+        options: [{ value: "selected-model", name: "Selected" }],
+      }] }))
+      .onRequest(acp.methods.agent.quota.status, async () => {
+        stopped = true;
+        return { pools: [{ poolId: "codex", state: "exhausted", meters: [] }, { poolId: "credits", state: "exhausted", meters: [] }] };
+      })
+      .onRequest(acp.methods.agent.session.prompt, async () => {
+        submitted = true;
+        return { stopReason: "end_turn" };
+      });
+    const result = await runAcpTurn({
+      peer, providerId: "codex", cwd: process.cwd(), conversationId: "stop", runId: "stop",
+      existingAcpSessionId: null, prompt: "must not submit", executionMode: "trusted",
+      quotaFailure: codexAcpPolicy.quotaFailure, abortRequested: () => stopped,
+    });
+    expect(stopped).toBe(true);
+    expect(result.stopReason).toBe("cancelled");
+    expect(submitted).toBe(false);
+  });
 
   it("tags an unclassified provider-owned setup failure without prompt submission", async () => {
     let error: unknown;

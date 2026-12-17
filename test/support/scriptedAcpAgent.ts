@@ -40,12 +40,15 @@ const app = acp.agent({ name: "scripted-acp-agent" })
   })
   .onRequest(acp.methods.agent.quota.status, async () => {
     if (mode === "quota-error") throw new Error("quota read unavailable");
+    if (mode === "quota-timeout") await new Promise<void>(() => {});
     if (mode === "quota-unsupported") throw new Error("quota was not advertised");
     const pools: acp.QuotaPool[] = [
       { poolId: "codex", state: mode === "quota-plan-available" ? "available" : "exhausted", meters: [] },
       { poolId: "credits", ...(mode === "quota-credit-unknown" ? {} : { state: mode === "quota-credit-available" ? "available" as const : "exhausted" as const }), meters: [] },
     ];
     if (mode === "quota-credit-missing") pools.pop();
+    if (mode === "quota-plan-unknown") delete pools[0].state;
+    if (mode === "quota-plan-missing") pools.shift();
     if (mode === "quota-model-available" || mode === "quota-model-exhausted") {
       pools[0].state = mode === "quota-model-exhausted" ? "available" : "exhausted";
       pools.push({ poolId: "selected-model", state: mode === "quota-model-available" ? "available" : "exhausted", meters: [] });
