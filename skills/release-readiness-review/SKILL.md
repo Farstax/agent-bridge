@@ -22,7 +22,7 @@ Record the head-pinned verdict (`source-review PASS` or actionable findings) in 
 
 Focus strictly on surfaces the diff can affect:
 
-- Real user or runtime path from entry point to final observable effect.
+- Trace the real user or runtime path from entry point to final observable effect. Against the independently derived intent, assess whether the tests reject plausible incorrect implementations: inspect assertion strength, test boundaries and observed RED/GREEN evidence where applicable.
 - Security, identity, credentials, or permission changes: verify effective authority at the final consequential operation (`actor -> authentication -> selection -> durable state -> credential -> target -> operation`).
 - State, migration, install, or deployment changes: verify only the relevant transitions (fresh, existing state, restart, rollback, retry) and real runtime/artifact behavior rather than mocks alone.
 - Unnecessary machinery: new flags, wrappers, registries, retry loops, duplicated owners, or code defending against speculative or accepted risks.
