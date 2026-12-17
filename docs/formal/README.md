@@ -337,3 +337,8 @@ The configured invariants are TypeOK, CancelWins, NoFalseWake and
 CancelledRunNotOverwritten. This small model checks only its declared abstract
 transitions; SQLite rollback, competing processes, host capacity and provider
 execution require the executable acceptance tests.
+
+The same trusted checker and runtime also checked AutonomousGoal.cfg:
+13 generated and distinct states, depth 5, no violation. Its goal-level
+Claim/Continue/Terminal/Cancel abstraction does not prove host-capacity ownership,
+actual process competition or SQLite transaction atomicity.

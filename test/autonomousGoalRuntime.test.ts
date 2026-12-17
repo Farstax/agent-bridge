@@ -1,3 +1,4 @@
+import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { execFileSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
@@ -91,7 +92,7 @@ function mockSurfaceNeutral(engine: BridgeEngine, implementation: (input: any) =
     adaptSurfaceResult(input, await implementation(input)));
 }
 
-function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, db: ReturnType<typeof openDb>) {
+function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, db: ReturnType<typeof openDb>, capacity = false) {
   const dispositionAwareRunCliAsync = async (...args: any[]) => {
     const result = await runCliAsync(...args) as { text: string; autonomyDisposition?: TestDisposition; autonomyNotify?: boolean };
     if (!result.autonomyDisposition) return result;
@@ -125,6 +126,7 @@ function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, 
   };
   return new BridgeEngine(
     {
+      ...(capacity ? { maxConcurrentExecutions: 1, executionCapacityDb: db } : {}),
       surfaceIdentity: AUTONOMOUS_RUN_SURFACE,
       kind: "autonomous",
       executionKind: "claude",
@@ -387,16 +389,21 @@ describe("autonomous goal production runtime", () => {
     const providerFinished = new Promise<unknown>((resolve) => { started = resolve; });
     const engine = makeEngine(vi.fn(), db);
     mockSurfaceNeutral(engine, async (input: any) => {
+      expect(input.executionCapacityClaim.executionId).toBe(input.runId);
+      expect(db.executionCapacityCount()).toBe(1);
+      expect(db.acquireExecutionCapacity(1, "competitor", "competitor")).toBeNull();
       await providerFinished;
+      expect(db.executionCapacityCount()).toBe(1);
       return cycleOutput("continue", "late progress") as any;
     });
 
-    const attempt = runNextAutonomousGoal(db, "cancel-race", engine);
+    const attempt = runNextAutonomousGoal(db, "cancel-race", engine, undefined, { maxConcurrentExecutions: 1, executionCapacityDb: db });
     while (db.raw.prepare("SELECT COUNT(*) AS count FROM bridge_runs WHERE chat_id = ?").get("autonomous:cancel-race").count !== 1) {
       await new Promise((resolve) => setImmediate(resolve));
     }
     const run = db.raw.prepare("SELECT run_id FROM bridge_runs WHERE chat_id = ?").get("autonomous:cancel-race") as { run_id: string };
     expect(db.updateRunCancelled(run.run_id, "operator fence")).toBe(true);
+    expect(db.executionCapacityCount()).toBe(1);
     started(undefined);
     await attempt;
 
@@ -405,6 +412,7 @@ describe("autonomous goal production runtime", () => {
     expect(db.raw.prepare("SELECT COUNT(*) AS count FROM event_receipts WHERE source = ?").get(AUTONOMOUS_EVENT_SOURCE)).toEqual({ count: 1 });
     expect(db.raw.prepare("SELECT COUNT(*) AS count FROM event_receipts WHERE source = ? AND status = 'received'").get(AUTONOMOUS_EVENT_SOURCE)).toEqual({ count: 0 });
 
+    expect(db.executionCapacityCount()).toBe(0);
     db.close();
     removeDb(dbPath);
   });
@@ -733,6 +741,28 @@ describe("autonomous goal production runtime", () => {
     removeDb(dbPath);
   });
 
+  it("keeps the exact host claim across native provider attempts", async () => {
+    const { db, dbPath } = makeDb();
+    createAutonomousGoal(db, { goalId: "attempt-capacity", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 1 });
+    const claims: any[] = [];
+    const provider = vi.fn(async () => {
+      const rows = db.raw.prepare("SELECT claim_id, execution_id FROM execution_capacity_claims").all();
+      expect(rows).toHaveLength(1);
+      expect(db.acquireExecutionCapacity(1, "competitor", "competitor")).toBeNull();
+      claims.push(rows[0]);
+      if (claims.length === 1) throw attachProviderFailureEvidence(new Error("Selected model is at capacity. Please try a different model."), { promptSubmitted: false });
+      return cycleOutput("done", "verified");
+    });
+    try {
+      await runNextAutonomousGoal(db, "attempt-capacity", makeEngine(provider, db, true), undefined,
+        { maxConcurrentExecutions: 1, executionCapacityDb: db });
+      expect(claims).toHaveLength(2);
+      expect(claims[1]).toEqual(claims[0]);
+      expect(getAutonomousGoal(db, "attempt-capacity").status).toBe("complete");
+      expect(db.executionCapacityCount()).toBe(0);
+    } finally { db.close(); removeDb(dbPath); }
+  });
+
   it("does not replay an unknown provider attempt after restart, and resumes the original goal in a fresh cycle", async () => {
     const { db, dbPath } = makeDb();
     createAutonomousGoal(db, {
@@ -757,10 +787,21 @@ describe("autonomous goal production runtime", () => {
     expect(reopened.raw.prepare("SELECT status FROM event_receipts WHERE id = ?").get(wake.id)).toEqual({ status: "failed" });
     expect(reopened.raw.prepare("SELECT status FROM bridge_runs WHERE run_id = ?").get(runId)).toEqual({ status: "failed" });
 
-    const recovered = makeEngine(vi.fn().mockResolvedValue(cycleOutput("done", "fresh recovery completed")), reopened);
-    await runNextAutonomousGoal(reopened, "claimed-crash", recovered);
+    const claims: unknown[] = [];
+    const recovered = makeEngine(vi.fn(async () => {
+      const rows = reopened.raw.prepare("SELECT claim_id, execution_id FROM execution_capacity_claims").all() as any[];
+      expect(rows).toHaveLength(1);
+      expect(rows[0].execution_id).not.toBe(runId);
+      expect(reopened.raw.prepare("SELECT status FROM bridge_runs WHERE run_id = ?").get(rows[0].execution_id)).toEqual({ status: "running" });
+      expect(reopened.acquireExecutionCapacity(1, "competitor", "competitor")).toBeNull();
+      claims.push(rows[0]);
+      return cycleOutput("done", "fresh recovery completed");
+    }), reopened, true);
+    await runNextAutonomousGoal(reopened, "claimed-crash", recovered, undefined, { maxConcurrentExecutions: 1, executionCapacityDb: reopened });
     expect(getAutonomousGoal(reopened, "claimed-crash")).toMatchObject({ status: "complete", cycle: 2 });
 
+    expect(claims).toHaveLength(1);
+    expect(reopened.executionCapacityCount()).toBe(0);
     reopened.close();
     removeDb(dbPath);
   });

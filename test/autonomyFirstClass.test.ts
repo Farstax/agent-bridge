@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { execFileSync } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -47,6 +47,53 @@ function mockEngine(db: ReturnType<typeof openDb>, run: (input: any) => Promise<
 }
 
 describe("first-class autonomy (#466)", () => {
+  it("admits one Run for the same wake across two barrier-synchronised processes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "autonomy-admission-"));
+    const dbPath = join(dir, "bridge.sqlite");
+    const db = openDb(dbPath);
+    createAutonomousGoalIfNoneActive(db, { goalId: "shared-wake", prompt: "frozen authority", constraints: [], bot: "claude", maxCycles: 1 });
+    recordAutonomousSupervisorInput(db, { goalId: "shared-wake", text: "supervisor proof", idempotencyKey: "shared-input" });
+    const providers: any[] = [];
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(BRIDGE_|AGENT_BRIDGE_)/.test(key)));
+    const children = ["one", "two"].map((id) => spawn(process.execPath,
+      ["--import", "tsx", join(import.meta.dirname, "support/autonomyAdmission.ts"), dbPath, id],
+      { env, stdio: ["ignore", "pipe", "pipe", "ipc"] }));
+    try {
+      const results = children.map((child) => new Promise<any>((resolve, reject) => {
+        let output = "";
+        child.stderr!.on("data", (chunk) => { output += chunk; });
+        child.once("error", reject);
+        child.on("message", (message: any) => { if (message.provider) {
+          providers.push(message);
+        }
+        if (message.result) {
+          resolve(message.result);
+          children.forEach((peer) => { if (peer.connected) peer.send({ release: true }); });
+        } });
+        child.once("exit", (code) => { if (code) reject(new Error(output)); });
+      }));
+      await Promise.all(children.map((child) => new Promise<void>((resolve) => {
+        child.on("message", (message: any) => { if (message.ready) resolve(); });
+      })));
+      const exits = children.map((child) => new Promise<void>((resolve) => child.once("exit", () => resolve())));
+      children.forEach((child) => child.send({ go: true }));
+      const admitted = await Promise.all(results);
+      await Promise.all(exits);
+      expect(admitted.filter((result) => result.admitted)).toHaveLength(1);
+      expect(providers).toHaveLength(1);
+      expect(providers[0].ownsLane).toBe(true);
+      for (const kind of [AUTONOMOUS_EVENT_KIND, AUTONOMOUS_SUPERVISOR_INPUT_KIND]) {
+        expect(providers[0].receipts).toContainEqual(expect.objectContaining({ event_kind: kind, status: "run_created", run_id: providers[0].runId }));
+      }
+      expect(db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs").get()).toEqual({ n: 1 });
+      expect(db.raw.prepare("SELECT COUNT(*) AS n FROM autonomous_goals").get()).toEqual({ n: 1 });
+    } finally {
+      children.forEach((child) => child.kill());
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("defers a saturated Episode before Run admission and reuses its exact shared host claim on release", async () => {
     const { db, dbPath } = makeDb();
     const dir = mkdtempSync(join(tmpdir(), "autonomy-capacity-"));
