@@ -601,6 +601,7 @@ export class BridgeEngine {
       if (isRouteableKind(this.kind) && isSlashCmd) {
         // Same normalization as handleCommand, including "/reset@bot".
         if (normalizeCommand(commandText) === "/reset") {
+          const kind = this.kind;
           let resetHandle: ExecutionLaneHandle | null = null;
           const unconfirmed = setTimeout(() => {
             void this.sendText(initialChatId, { text: "Reset requested. The running provider has not confirmed that it ended yet. The reset completes when it does.", message_thread_id: initialThreadId }).catch(() => undefined);
@@ -620,7 +621,7 @@ export class BridgeEngine {
               return "fenced";
             }
             this._discardPendingMessages(chatKey);
-            const response = this.db.runWithLockFence(resetHandle, () => handleCommand(this.kind, commandText, {
+            const response = this.db.runWithLockFence(resetHandle, () => handleCommand(kind, commandText, {
               db: this.db, chatId: chatKey, config: this._effectiveConfig(), surfaceIdentity: this.surfaceIdentity,
               defaultBusyMessageMode: this.opts.busyMessageMode ?? "augment",
             }));

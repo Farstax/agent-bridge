@@ -1,7 +1,7 @@
 /**
- * PURPOSE: Own transient execution-lane coordination shared across provider engines.
+ * PURPOSE: Own execution-lane coordination and cancellation shared across surfaces.
  * INPUTS: BridgeDb identity, stable surface identity, and lane-scoped state transitions.
- * OUTPUTS: Shared in-process coordination for ingress, cancellation, drainers, durable recovery, delivery, steering, and fences.
+ * OUTPUTS: Shared ingress, cancellation, drain, recovery, delivery, steering, and exact-owner Stop proof.
  * NEIGHBORS: src/engine.ts, src/db.ts, src/durableQueueRecovery.ts
  */
 
@@ -21,7 +21,7 @@ export interface LaneCancellation {
 
 /** Wait for containment or an operation failure, never for the outer Run to
  * settle itself. The latter may depend on this very containment. */
-export function awaitCancellationContainment(cancellation: LaneCancellation): Promise<void> {
+function awaitCancellationContainment(cancellation: LaneCancellation): Promise<void> {
   return Promise.race([cancellation.contained, cancellation.promise]);
 }
 

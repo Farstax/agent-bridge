@@ -656,7 +656,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return this.cancelRun(session);
   }
 
-  /** Clear Stop admission fencing only after no Run, lock, queue or capacity wait can still execute. */
+  /** Release the durable Stop fence only on Core settlement proof. */
   private clearSettledStopFence(session: OutwardAcpSessionRecord): boolean {
     const { db } = this.options;
     return clearSettledStopFence(db, OUTWARD_ACP_SURFACE, session.conversationId,
@@ -2042,8 +2042,6 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
     }));
   }
-
-
 }
 
 /** Source of truth for accepted queued user submission time; read before retiring the row. */
