@@ -26,7 +26,8 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/acpOutwardBusyMessages.test.ts -t 'does not steer a later local augment'
+      - run: npm test -- test/acpAugmentSteering.test.ts test/acpOutwardBusyMessages.test.ts test/acpOutwardCancellationRace.test.ts test/executionLaneCorrectness.test.ts test/queueDisposition.test.ts test/acpSteeringPolicy.test.ts test/db.test.ts
+      - run: npm run typecheck
   # #1318: two native Vitest shards (default two workers each) on separate
   # hosted runners. Vitest partitions test files, so each file runs exactly once.
   test-shard:
