@@ -28,7 +28,6 @@ import {
   parseCliResult,
   getNextFallbackModel,
   abortCliProcess,
-  abortExecutionAndWait,
   getActiveLaneHandle,
   beginExecutionLifecycle,
   completeExecutionLifecycle,
@@ -90,6 +89,7 @@ import { SCRATCHPAD_GUIDANCE, prependAugmentContinuation, prependHandoffModel, p
 import {
   executionLaneCoordinator,
   confirmCancellation,
+  waitForForeignLaneRelease,
   type ExecutionLaneCoordinator,
   type LaneCancellation,
   type PreProviderIngressScope,
@@ -534,12 +534,14 @@ export class BridgeEngine {
     if (!this._admitOnce(`${turn.surfaceIdentity}:${turn.chatKey}:${turn.messageId}`)) return "committed";
     const rawText = turn.text.trim().toLowerCase();
     if (rawText === "/stop" || rawText === "/cancel") {
-      cancelPendingRunContinuationsForChat(this.db, this.surfaceIdentity, turn.chatKey, "originating Run cancelled by user");
       const stopping = this._cancelLane(turn.chatKey, "stop");
       void stopping.promise.catch((error) => console.error(`[${this.kind}] stop cleanup failed`, error));
       const say = (text: string) => this.sendText(turn.delivery.chatId, { text, message_thread_id: turn.threadId });
-      // Cancellation is already running. Confirm only after its exact Run and lane settle.
-      const contained = stopping.contained.then(() => this._foreignLaneReleased(turn.chatKey));
+      // Local process containment can precede an irreversible delivery; a
+      // foreign owner needs the existing exact-owner recovery proof.
+      const contained = stopping.contained.then(() => waitForForeignLaneRelease(
+        this.db, this.surfaceIdentity, turn.chatKey, (runs) => this._announceInterrupted(runs),
+      ));
       const confirmed = await confirmCancellation(contained, STOP_CONFIRMATION_MS);
       if (!confirmed) {
         await say("🛑 Stop requested. The running provider has not confirmed that it ended yet. New messages wait until it does.");
@@ -596,36 +598,45 @@ export class BridgeEngine {
         }
       }
       if (isRouteableKind(this.kind) && isSlashCmd) {
-        let resetHandle: ExecutionLaneHandle | null = null;
-        // Same normalisation as handleCommand, so "/reset@bot" also aborts and releases the lane.
-        const isReset = normalizeCommand(commandText) === "/reset";
-        if (isReset) {
-          this.laneCoordinator.markResetting(executionLane);
-          this.laneCoordinator.markAborted(executionLane);
+        // Same normalization as handleCommand, including "/reset@bot".
+        if (normalizeCommand(commandText) === "/reset") {
+          let resetHandle: ExecutionLaneHandle | null = null;
           const unconfirmed = setTimeout(() => {
             void this.sendText(initialChatId, { text: "Reset requested. The running provider has not confirmed that it ended yet. The reset completes when it does.", message_thread_id: initialThreadId }).catch(() => undefined);
           }, STOP_CONFIRMATION_MS);
-          try { resetHandle = await abortExecutionAndWait(executionLane); }
-          finally { clearTimeout(unconfirmed); }
-          this._discardPendingMessages(chatKey);
+          try {
+            // Join and escalate an existing cancellation rather than competing
+            // for its process or clearing its fence.
+            if (this.laneCoordinator.hasCancellation(executionLane)) {
+              await this._cancelLane(chatKey, "stop").promise;
+            }
+            resetHandle = await this.laneCoordinator.containExecution(executionLane);
+            if (!resetHandle || !this.db.ownsLock(resetHandle)) {
+              resetHandle = this.db.acquireLock(this.surfaceIdentity, chatKey);
+            }
+            if (!resetHandle || this.db.listRunningRuns(this.surfaceIdentity).some((run) => run.chat_id === chatKey)) {
+              await this.sendText(initialChatId, { text: "Reset cannot proceed until the running execution confirms Stop.", message_thread_id: initialThreadId });
+              return "fenced";
+            }
+            this._discardPendingMessages(chatKey);
+            const response = this.db.runWithLockFence(resetHandle, () => handleCommand(this.kind, commandText, {
+              db: this.db, chatId: chatKey, config: this._effectiveConfig(), surfaceIdentity: this.surfaceIdentity,
+              defaultBusyMessageMode: this.opts.busyMessageMode ?? "augment",
+            }));
+            if (response?.kind === "message") await this.sendText(initialChatId, { text: response.text, message_thread_id: initialThreadId });
+            return "committed";
+          } finally {
+            clearTimeout(unconfirmed);
+            if (!this.laneCoordinator.hasCancellation(executionLane)) {
+              this.laneCoordinator.clearAborted(executionLane);
+              this.laneCoordinator.clearResetting(executionLane);
+            }
+            if (resetHandle) this.db.unlock(resetHandle);
+          }
         }
         const commandResponse = handleCommand(this.kind, commandText, { db: this.db, chatId: chatKey, config: this._effectiveConfig(), surfaceIdentity: this.surfaceIdentity, defaultBusyMessageMode: this.opts.busyMessageMode ?? "augment" });
         if (commandResponse) {
-          if (commandResponse.kind === "message") {
-            if (isReset) {
-              try { await this.sendText(initialChatId, { text: commandResponse.text, message_thread_id: initialThreadId }); }
-              finally {
-                // Reset has joined the aborted execution. Do not leave its
-                // in-memory fence on the next independently claimed task.
-                if (!this.laneCoordinator.hasCancellation(executionLane)) {
-                  this.laneCoordinator.clearAborted(executionLane);
-                }
-                this.laneCoordinator.clearResetting(executionLane);
-                if (resetHandle) this.db.unlock(resetHandle);
-              }
-            } else await this.sendText(initialChatId, { text: commandResponse.text, message_thread_id: initialThreadId });
-            return "committed";
-          }
+          if (commandResponse.kind === "message") { await this.sendText(initialChatId, { text: commandResponse.text, message_thread_id: initialThreadId }); return "committed"; }
           if (commandResponse.kind === "keyboard_message") { await this.sendText(initialChatId, { text: commandResponse.text, reply_markup: commandResponse.reply_markup, message_thread_id: initialThreadId }); return "committed"; }
           if (commandResponse.kind === "codex_usage") {
             try { await this.sendText(initialChatId, { text: await getCodexUsageText(), message_thread_id: initialThreadId }); }
@@ -1539,6 +1550,19 @@ export class BridgeEngine {
     return BridgeEngine.discardPendingMessages(this.db, this.surfaceIdentity, chatKey, beforeDiscard, afterDiscard);
   }
 
+  /** Stop retires wakes and accepted input in the same existing transaction.
+   * The authenticated transport can project its receipts and durable fence. */
+  static discardStoppedWork(
+    db: BridgeDb, surfaceIdentity: string, chatKey: string, reason: string,
+    ordinaryWorkstreamId?: string, beforeDiscard?: () => void,
+    afterDiscard?: (pending: DiscardedPendingMessage[]) => void,
+  ): DiscardedPendingMessage[] {
+    return BridgeEngine.discardPendingMessages(db, surfaceIdentity, chatKey, () => {
+      beforeDiscard?.();
+      cancelPendingRunContinuationsForChat(db, surfaceIdentity, chatKey, reason, Date.now(), ordinaryWorkstreamId);
+    }, afterDiscard);
+  }
+
   /** The same queue/receipt retirement operation also serves detached ACP Stop.
    * No adapter may substitute raw queue deletion for these durable transitions. */
   static discardPendingMessages(
@@ -1644,30 +1668,17 @@ export class BridgeEngine {
     await this._cancelLane(chatKey, "augment", settlement).promise;
   }
 
-  /** A lane that an earlier or foreign owner still holds has no local execution
-   * to abort. Its release by the lane's recovery policy is the only proof. */
-  private async _foreignLaneReleased(chatKey: string): Promise<void> {
-    while (this.db.raw.open && this.db.heldLaneKeys(this.surfaceIdentity).includes(chatKey)) {
-      this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
-      await new Promise((resolve) => { setTimeout(resolve, this.db.lockHeartbeatMs).unref(); });
-    }
-  }
-
   /** Contain the lane's current execution. Starts at once: no steering call,
    * notice or (for Stop) delivery is awaited before the provider is aborted. */
   private _cancelLane(chatKey: string, mode: "augment" | "interrupt" | "stop", settlement?: Promise<void>): LaneCancellation {
     const executionLane = this._executionLane(chatKey);
     const externalLaneOwner = settlement !== undefined;
     return this.laneCoordinator.requestCancellation(executionLane, mode,
-      () => this._installStopFence(chatKey, executionLane), async (record, escalated, confirm, finish) => {
+        () => { BridgeEngine.discardStoppedWork(this.db, this.surfaceIdentity, chatKey, "originating Run cancelled by user"); },
+      async (record, escalated, confirm, finish) => {
       let handle: ExecutionLaneHandle | null = null;
       try {
-        const finalDelivery = this.laneCoordinator.getFinalDelivery(executionLane);
-        // The answered turn may still commit; only Stop discards it.
-        if (finalDelivery && record.mode === "interrupt") await Promise.race([finalDelivery.promise, escalated]);
-        if (finalDelivery && record.mode === "augment") await finalDelivery.promise;
-        this.laneCoordinator.fenceCancellation(executionLane);
-        handle = await abortExecutionAndWait(executionLane, confirm);
+        handle = await this.laneCoordinator.containExecution(executionLane, confirm, { record, escalated });
         if (record.mode === "augment") await settlement;
         // An external Run owner settles inside the drainer. Let that drainer
         // keep its queue lease and advance after the cancellation clears.
@@ -1684,15 +1695,6 @@ export class BridgeEngine {
           && this.db.ownsLock(handle)) this.db.unlock(handle);
       }
     });
-  }
-
-  private _installStopFence(chatKey: string, executionLane: string): void {
-    this.laneCoordinator.fenceCancellation(executionLane);
-    // A genuine /stop is the only signal that must synchronously abort every
-    // open pre-provider ingress scope (voice download/transcription, etc.)
-    // on this lane. An interrupt must not.
-    this.laneCoordinator.abortPreProviderIngress(executionLane);
-    this._discardPendingMessages(chatKey);
   }
 
   private _canPublish(handle: ExecutionLaneHandle): boolean {

@@ -5,7 +5,9 @@
  * NEIGHBORS: src/engine.ts, src/db.ts, src/durableQueueRecovery.ts
  */
 
-import type { BridgeDb } from "./db.js";
+import type { BridgeDb, ExecutionLaneHandle } from "./db.js";
+import { abortCliProcessAndWait, abortExecutionAndWait } from "./cliSupervisor.js";
+import type { RunningRun } from "./repositories/runRepository.js";
 
 /** Containment of the lane's current execution. Steering never creates one. */
 export interface LaneCancellation {
@@ -32,6 +34,14 @@ export async function confirmCancellation(operation: Promise<void>, waitMs: numb
       new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), waitMs); }),
     ]);
   } finally { clearTimeout(timer); }
+}
+
+/** Outer Run owners can admit before the provider lifecycle is registered.
+ * This is their existing terminal projection, not another cancellation store. */
+interface AdmittedCancellation {
+  cancelReason: "user" | "shutdown" | null;
+  settled: boolean;
+  readonly done: Promise<void>;
 }
 
 export interface PreProviderIngressScope {
@@ -114,6 +124,7 @@ export class ExecutionLaneCoordinator {
     if (existing) {
       if (mode === "stop" && existing.mode !== "stop") {
         existing.mode = "stop";
+        this.fenceCancellation(lane, true);
         installStopFence();
         existing.escalate();
       } else if (mode === "interrupt" && existing.mode === "augment") {
@@ -126,7 +137,10 @@ export class ExecutionLaneCoordinator {
     let confirm!: () => void;
     const contained = new Promise<void>((resolve) => { confirm = resolve; });
     const record: LaneCancellation = { mode, promise: Promise.resolve(), contained, escalate };
-    if (mode === "stop") installStopFence();
+    if (mode === "stop") {
+      this.fenceCancellation(lane, true);
+      installStopFence();
+    }
     this.setCancellation(lane, record);
     const finish = () => {
       if (this.getCancellation(lane) !== record) return;
@@ -142,9 +156,58 @@ export class ExecutionLaneCoordinator {
   }
 
   /** Fence local execution without retiring other accepted work. */
-  fenceCancellation(lane: string): void {
+  fenceCancellation(lane: string, stop = false): void {
     this.markResetting(lane);
     this.markAborted(lane);
+    if (stop) this.abortPreProviderIngress(lane);
+  }
+
+  /** The supervised lifecycle owns process containment; the caller retains
+   * the exact handle for its existing settlement or session mutation. */
+  async containExecution(
+    lane: string, onContained?: () => void,
+    cancellation?: { record: LaneCancellation; escalated: Promise<void> },
+  ): Promise<ExecutionLaneHandle | null> {
+    const delivery = this.getFinalDelivery(lane);
+    // An answered turn may finish delivery unless an explicit Stop wins.
+    if (delivery && cancellation && cancellation.record.mode !== "stop") {
+      await Promise.race([delivery.promise, cancellation.escalated]);
+    }
+    this.fenceCancellation(lane);
+    return abortExecutionAndWait(lane, onContained);
+  }
+
+  /** The outer owner remains responsible for Run settlement. Join one local
+   * cancellation, asserting abort through late provider registration. */
+  async cancelAdmittedRun(
+    lane: string, mode: LaneCancellation["mode"], run: AdmittedCancellation,
+    reason: "user" | "shutdown", waitMs: number,
+  ): Promise<boolean> {
+    run.cancelReason = reason === "user" ? "user" : (run.cancelReason ?? "shutdown");
+    if (run.settled) return confirmCancellation(run.done, waitMs);
+    const cancellation = this.requestCancellation(lane, mode, () => undefined,
+      async (_record, _escalated, confirm, finish) => {
+        this.fenceCancellation(lane);
+        while (!run.settled) {
+          await abortCliProcessAndWait(lane);
+          if (!run.settled) {
+            await Promise.race([run.done, new Promise<void>((resolve) => setTimeout(resolve, 10))]);
+          }
+        }
+        // The outer owner is waiting for containment before releasing its
+        // lane. Clear this operation before allowing that owner to advance.
+        finish();
+        confirm();
+      });
+    const operation = Promise.all([awaitCancellationContainment(cancellation), run.done]).then(() => undefined);
+    return confirmCancellation(operation, waitMs).catch(() => false);
+  }
+
+  /** Never wait for an augment operation that itself awaits outer settlement. */
+  async settleAdmittedCancellation(lane: string, run: AdmittedCancellation): Promise<void> {
+    run.settled = true;
+    const cancellation = this.getCancellation(lane);
+    if (run.cancelReason && cancellation) await awaitCancellationContainment(cancellation).catch(() => undefined);
   }
 
   beginPreProviderIngress(lane: string): PreProviderIngressScope {
@@ -323,6 +386,89 @@ export class ExecutionLaneCoordinator {
       this.clearRecovery(lane);
     }
   }
+}
+
+/** Remote ACP cancellation keeps its existing durable key format, scoped
+ * to the exact Run; only its owning process or lane recovery may settle it. */
+export function remoteStopKey(runId: string): string { return `outward-cancel:${runId}`; }
+export function stopFenceKey(chatKey: string): string { return `outward-stop-fence:${chatKey}`; }
+
+function laneSettlementProven(db: BridgeDb, surface: string, chatKey: string, runIds?: readonly string[]): boolean {
+  const running = runIds
+    ? runIds.some((id) => db.getRun(id)?.status === "running")
+    : db.listRunningRuns(surface).some((run) => run.chat_id === chatKey);
+  return !running && !db.hasExecutionLaneLock(surface, chatKey);
+}
+
+export async function waitForLaneSettlement(
+  db: BridgeDb, surface: string, chatKey: string, waitMs: number,
+  runIds?: readonly string[], pollMs = 25,
+): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
+  while (!laneSettlementProven(db, surface, chatKey, runIds)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+  return true;
+}
+
+export async function requestRemoteCancellation(
+  db: BridgeDb, surface: string, chatKey: string, waitMs: number,
+): Promise<boolean> {
+  const runIds = db.listRunningRuns(surface).filter((run) => run.chat_id === chatKey).map((run) => run.run_id);
+  if (laneSettlementProven(db, surface, chatKey, runIds)) return true;
+  for (const runId of runIds) db.setSetting(remoteStopKey(runId), new Date().toISOString());
+  // Requests whose owner died never get consumed; retain the existing expiry.
+  db.raw.prepare("DELETE FROM settings WHERE key LIKE 'outward-cancel:%' AND (value IS NULL OR value < ?)")
+    .run(new Date(Date.now() - 60 * 60 * 1000).toISOString());
+  return waitForLaneSettlement(db, surface, chatKey, waitMs, runIds, 50);
+}
+
+/** Messaging's foreign owner is recovered only by the existing exact-owner
+ * recovery policy; local process containment may precede irreversible delivery. */
+export async function waitForForeignLaneRelease(
+  db: BridgeDb, surface: string, chatKey: string, recovered: (runs: RunningRun[]) => void,
+): Promise<void> {
+  while (db.raw.open && db.heldLaneKeys(surface).includes(chatKey)) {
+    recovered(db.recoverLane(surface, chatKey));
+    await new Promise((resolve) => { setTimeout(resolve, db.lockHeartbeatMs).unref(); });
+  }
+}
+
+export function clearSettledStopFence(
+  db: BridgeDb, surface: string, chatKey: string, hasDeferred: () => boolean,
+): boolean {
+  return db.runInTransaction(() => {
+    if (!laneSettlementProven(db, surface, chatKey) || hasDeferred()) return false;
+    // Post-Stop queue rows belong to the next Run, not the stopped one.
+    db.raw.prepare("DELETE FROM settings WHERE key = ?").run(stopFenceKey(chatKey));
+    return true;
+  });
+}
+
+export function reconcileStopFences(
+  db: BridgeDb, surface: string, hasDeferred: (chatKey: string) => boolean,
+): void {
+  const prefix = "outward-stop-fence:";
+  const rows = db.raw.prepare("SELECT key FROM settings WHERE key LIKE ? ORDER BY key")
+    .all(`${prefix}%`) as Array<{ key: string }>;
+  for (const { key } of rows) {
+    const chatKey = key.slice(prefix.length);
+    clearSettledStopFence(db, surface, chatKey, () => hasDeferred(chatKey));
+  }
+}
+
+/** Only the exact owner observes its durable request. */
+export function watchRemoteCancellation(
+  db: BridgeDb, runId: string, ownsRun: () => boolean, cancel: () => void,
+): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    try {
+      if (ownsRun() && db.getSetting(remoteStopKey(runId))) cancel();
+    } catch { /* a transient read failure is retried on the next tick */ }
+  }, 200);
+  timer.unref();
+  return timer;
 }
 
 const coordinatorByDb = new WeakMap<BridgeDb, Map<string, ExecutionLaneCoordinator>>();
