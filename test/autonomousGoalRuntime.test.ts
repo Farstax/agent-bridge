@@ -147,6 +147,32 @@ function removeDb(dbPath: string) {
 }
 
 describe("autonomous goal production runtime", () => {
+  it("commits the exact admitted Run lane and wake receipt before provider execution", async () => {
+    const { db, dbPath } = makeDb();
+    try {
+      createAutonomousGoal(db, { goalId: "fenced-admission", prompt: "Goal", constraints: [], bot: "claude", maxCycles: 1 });
+      const engine = makeEngine(vi.fn(), db);
+      let observed: unknown;
+      let expected: unknown;
+      mockSurfaceNeutral(engine, async (input: any) => {
+        const other = openDb(dbPath, { serviceId: "admission-reader", runId: "reader" });
+        try {
+          observed = other.raw.prepare(`SELECT l.admitted_run_id, l.acquisition_id, r.status, e.run_id AS receipt_run_id, e.status AS receipt_status
+            FROM execution_locks l JOIN bridge_runs r ON r.chat_id = l.chat_key
+            JOIN event_receipts e ON e.run_id = r.run_id
+            WHERE l.surface = 'autonomous' AND r.run_id = ? AND e.event_kind = 'goal_wake'`).get(input.runId);
+          expected = { admitted_run_id: input.runId, acquisition_id: input.laneHandle.acquisitionId, status: "running", receipt_run_id: input.runId, receipt_status: "run_created" };
+        } finally { other.close(); }
+        return cycleOutput("done", "finished");
+      });
+      await runNextAutonomousGoal(db, "fenced-admission", engine);
+      expect(expected).toBeDefined();
+      expect(observed).toEqual(expected);
+      expect(db.hasExecutionLaneLock(AUTONOMOUS_RUN_SURFACE, "autonomous:fenced-admission")).toBe(false);
+      expect(getAutonomousGoal(db, "fenced-admission").status).toBe("complete");
+    } finally { db.close(); removeDb(dbPath); }
+  });
+
   it("inherits the complete bounded goal context into every execution seam input", async () => {
     const { db, dbPath } = makeDb();
     createAutonomousGoal(db, {
