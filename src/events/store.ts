@@ -1,7 +1,7 @@
 import { captureCollaborationOriginSession } from "../workstreamCollaboration.js";
 import type { BridgeDb, ExecutionLaneHandle } from "../db.js";
 import { RunRepository } from "../repositories/runRepository.js";
-import { finalizeRunTelemetry } from "../runTelemetry.js";
+import { clearRunTelemetry, finalizeRunTelemetry } from "../runTelemetry.js";
 import type { BridgeEvent } from "./types.js";
 import type { ConversationIdentity } from "../conversationIdentity.js";
 import { cancelOriginatingOrdinaryContinuation, listRunContinuations, requestRunContinuation, requeueContinuationAfterCapacity, settleCollaborationTask, type RequestRunContinuationInput, type RunContinuation } from "../runContinuation.js";
@@ -138,6 +138,7 @@ export class EventStore {
     if (!event) return;
     try {
       this.persistStagedTerminal();
+      clearRunTelemetry(event.runId);
     } catch (error) {
       warnPersistenceFailure("finalize", event.runId, event.chatKey, error);
     } finally {
@@ -208,7 +209,7 @@ export class EventStore {
       pendingCompleted: staged.pendingCompleted, pendingCancelled: staged.pendingCancelled, lastFailed: staged.lastFailed,
       attemptFailurePersisted: staged.attemptFailurePersisted };
     try {
-      return db.runWithLockFence(lane, (): AcceptedRunResult => {
+      const result = db.runWithLockFence(lane, (): AcceptedRunResult => {
         const run = db.getRun(runId);
         if (!run) return { kind: "retained" };
         if (run.surface_identity !== lane.surface || run.chat_id !== lane.chatKey) throw new Error("settlement Run authority lost");
@@ -251,6 +252,9 @@ export class EventStore {
         if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
         return { kind: "terminal", status };
       });
+      // Consume transient evidence only after the enclosing settlement commits.
+      if (result.kind === "terminal" || result.kind === "deferred") clearRunTelemetry(runId);
+      return result;
     } catch (error) {
       if (staged && before) Object.assign(staged, before);
       throw error;
