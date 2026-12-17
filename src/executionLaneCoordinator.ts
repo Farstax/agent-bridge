@@ -185,7 +185,11 @@ export class ExecutionLaneCoordinator {
    * The outer Run may have been admitted before provider registration. */
   requestAdmittedCancellation(
     lane: string, mode: LaneCancellation["mode"], run: AdmittedCancellation,
+    reason: "user" | "shutdown" = "user",
   ): LaneCancellation {
+    // Record intent even if starting containment fails; terminal projection
+    // must not turn a committed amendment into a successful predecessor.
+    run.cancelReason = reason === "user" ? "user" : (run.cancelReason ?? "shutdown");
     return this.requestCancellation(lane, mode, () => undefined,
       async (record, escalated, confirm, finish) => {
         const delivery = this.getFinalDelivery(lane);
@@ -210,9 +214,8 @@ export class ExecutionLaneCoordinator {
     lane: string, mode: LaneCancellation["mode"], run: AdmittedCancellation,
     reason: "user" | "shutdown", waitMs: number,
   ): Promise<boolean> {
-    run.cancelReason = reason === "user" ? "user" : (run.cancelReason ?? "shutdown");
     if (run.settled) return confirmCancellation(run.done, waitMs);
-    const cancellation = this.requestAdmittedCancellation(lane, mode, run);
+    const cancellation = this.requestAdmittedCancellation(lane, mode, run, reason);
     const operation = Promise.all([awaitCancellationContainment(cancellation), run.done]).then(() => undefined);
     return confirmCancellation(operation, waitMs).catch(() => false);
   }

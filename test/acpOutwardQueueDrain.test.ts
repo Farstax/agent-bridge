@@ -1493,6 +1493,11 @@ describe("outward ACP durable queue ownership", () => {
       f.db.setSetting(`outward-cancel:${runs[0].run_id}`, new Date().toISOString());
       await new Promise((resolve) => setTimeout(resolve, 500));
       expect(f.db.getRun(runs[1].run_id)?.status).toBe("running");
+      // Let A's finally execute while B still owns the lane.
+      releaseNotification();
+      await direct;
+      expect(f.db.getRun(runs[1].run_id)?.status).toBe("running");
+      expect(f.db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(true);
       releaseSuccessor();
       await vi.waitFor(() => expect(f.db.getRun(runs[1].run_id)?.status).toBe("done"));
       await vi.waitFor(() => expect(f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE)
@@ -1777,6 +1782,20 @@ describe("outward ACP durable queue ownership", () => {
       expect(failures).toBeGreaterThan(4);
     } finally { release(); fault.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
   }, 10000);
+
+  it("retries exact lane release in final cleanup after a transient unlock failure", async () => {
+    const f = fixture();
+    const fault = vi.spyOn(f.db, "unlock").mockImplementationOnce(() => {
+      throw new Error("injected unlock failure");
+    });
+    try {
+      await f.executor.execute(base(f.session, "first")).catch(() => undefined);
+      expect(f.db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(false);
+      expect(f.db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "done" }]);
+      await f.executor.execute(base(f.session, "second"));
+      expect(f.ran).toEqual(["first", "second"]);
+    } finally { fault.mockRestore(); await f.executor.shutdown(); f.cleanup(); }
+  });
 
   it("retains accepted work when Run admission rolls back and retries without losing the request", async () => {
     const f = fixture();
@@ -2660,8 +2679,8 @@ describe("outward ACP durable queue ownership", () => {
       expect(steered).toHaveLength(1);
 
       coordinator.clearSteerHandle(lane);
-      const queued = await f.executor.execute(base(f.session, "follow up 1", { busyMessages: true }));
-      expect((queued._meta as any)["agent-bridge"].outcome).toBe("queued");
+      const queued = f.executor.execute(base(f.session, "follow up 1", { busyMessages: true }));
+      await vi.waitFor(() => expect(coordinator.getCancellation(lane)?.mode).toBe("augment"));
       coordinator.setSteerHandle(lane, async (text) => { steered.push(text); return { outcome: "injected" }; });
       const late = await f.executor.execute(base(f.session, "late addition", { busyMessages: true, requestId: "r3" }));
       expect((late._meta as any)["agent-bridge"].outcome).toBe("queued");
@@ -2671,6 +2690,7 @@ describe("outward ACP durable queue ownership", () => {
       coordinator.clearSteerHandle(lane);
       release();
       await expect(first).resolves.toMatchObject({ stopReason: "cancelled" });
+      expect((await queued)._meta?.["agent-bridge"]).toMatchObject({ outcome: "queued" });
       await f.executor.drainQueued(f.session);
       expect(f.ran).toHaveLength(3);
       expect(f.ran[2]).toBe("late addition");
