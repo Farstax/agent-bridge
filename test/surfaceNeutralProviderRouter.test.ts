@@ -631,7 +631,7 @@ describe("surface-neutral provider availability (#954)", () => {
     } finally { db.close(); }
   });
 
-  it("inspects AGY partial work through Claude when Codex is known exhausted", async () => {
+  it.each([false, true])("inspects AGY partial work through Claude when Codex is known exhausted (native preflight=%s)", async (nativePreflight) => {
     const db = openDb(":memory:");
     const identity = { surfaceIdentity: "acp:outward", chatKey: "agy-quota" };
     const runId = "agy-quota-run";
@@ -643,7 +643,7 @@ describe("surface-neutral provider availability (#954)", () => {
     const router = createSurfaceNeutralProviderRouter({
       db, surfaceIdentity: identity.surfaceIdentity,
       initialProvider: "antigravity", providerChain: ["antigravity", "codex", "claude"],
-      isProviderAvailable: provider => provider !== "codex",
+      isProviderAvailable: provider => nativePreflight || provider !== "codex",
       engineForProvider: provider => ({
         executeSurfaceNeutralTurn: async (turn: any) => {
           calls.push(provider);
@@ -655,6 +655,12 @@ describe("surface-neutral provider availability (#954)", () => {
           }
           expect(turn.prompt).toContain("Inspect earlier tool effects");
           expect(effects).toEqual(["step one"]);
+          expect(reconciliation.used).toBe(false);
+          if (provider === "codex") {
+            const error = attachProviderFailureEvidence(new Error("Codex usage limit reached before prompt submission"), { promptSubmitted: false });
+            expect(turn.reportProviderFailure(error, null).recoverable).toBe(true);
+            throw error;
+          }
           effects.push("step two");
           recordRunOutcome(db, {
             runId, ...identity, provider, status: "complete", detail: "verified both steps",
@@ -669,7 +675,7 @@ describe("surface-neutral provider availability (#954)", () => {
         ...turnInput(vi.fn()), ...identity, runId, laneHandle: lane, reconciliation,
       });
       expect(result.text).toBe("Verified both steps");
-      expect(calls).toEqual(["antigravity", "claude"]);
+      expect(calls).toEqual(nativePreflight ? ["antigravity", "codex", "claude"] : ["antigravity", "claude"]);
       expect(effects).toEqual(["step one", "step two"]);
       expect(reconciliation.used).toBe(true);
       expect(db.getRun(runId)).toMatchObject({ bot: "claude", outcome_status: "complete" });

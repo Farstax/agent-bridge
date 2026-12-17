@@ -6,6 +6,7 @@ import type {
   InitializeResponse,
   NewSessionResponse,
   PromptResponse,
+  QuotaStatusResponse,
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionNotification,
@@ -144,6 +145,8 @@ export interface AcpTurnInput {
   readonly abortRequested?: () => boolean;
   /** Called once, immediately before `session/prompt` is sent. */
   readonly onPromptSubmitted?: (sessionId: string) => void;
+  /** Provider-owned evaluation of fresh, same-connection quota evidence. */
+  readonly quotaFailure?: (status: QuotaStatusResponse, config: readonly AcpSessionConfigOptionSnapshot[]) => string | null;
   readonly signal?: AbortSignal;
   readonly stream?: Stream;
   readonly peer?: AgentApp;
@@ -717,6 +720,20 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     const blocks = promptBlocks(input.prompt);
     assertPromptCapabilities(blocks, initialize);
 
+    let quotaFailure: string | null = null;
+    if (input.quotaFailure && initialize.agentCapabilities?.quota
+        && !input.signal?.aborted && !input.abortRequested?.()) {
+      // Read only, after authoritative session configuration. Unavailable quota
+      // information must not prevent an otherwise authorised provider attempt.
+      const timeout = AbortSignal.timeout(2_000);
+      const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
+      const status = await agent.request(acp.methods.agent.quota.status, {}, {
+        cancellationSignal: signal, stopWaitingOnCancel: true,
+      }).catch(() => null);
+      if (status) quotaFailure = input.quotaFailure(status, latestConfigOptions);
+    }
+
+    // Stop/lost authority takes precedence even when it arrives during the read.
     if (input.signal?.aborted || input.abortRequested?.()) {
       remember({ kind: "stop", channel: "live", stopReason: "cancelled" });
       return {
@@ -734,6 +751,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
         initialize,
       };
     }
+
+    if (quotaFailure) throw new AcpSystemError(quotaFailure, "usageLimitExceeded");
 
     const cancel = () => {
       void agent.notify(acp.methods.agent.session.cancel, { sessionId: acpSessionId });

@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import type { ContentBlock, Usage } from "@agentclientprotocol/sdk/unstable";
 import { nodeStdioStream, runAcpTurn } from "../acp/index.js";
 import { createLogicalPreviewTextStream } from "../acp/logicalMessages.js";
-import type { AcpRetainedEvent, AcpSessionConfigRequest, AcpTurnResult } from "../acp/client.js";
+import type { AcpRetainedEvent, AcpSessionConfigRequest, AcpTurnInput, AcpTurnResult } from "../acp/client.js";
 import { replaceAcpSessionConfigSnapshot } from "../acp/sessionConfig.js";
 import { isAbortRequested, runSupervisedStdioSession } from "../cliSupervisor.js";
 import { cleanOutputDir } from "../fileOutput.js";
@@ -131,6 +131,8 @@ export interface AcpProviderPolicy {
     env: Record<string, string | undefined>,
     attempt: 1 | 2,
   ) => { lockFile: string; mode: "shared" | "exclusive" } | null;
+  /** Provider-specific pre-dispatch capacity interpretation; Core owns recovery. */
+  readonly quotaFailure?: AcpTurnInput["quotaFailure"];
   /** Provider-specific in-band failure recognition when ACP itself returns a normal terminal response. */
   readonly detectTurnError?: (result: AcpTurnResult) => Error | null;
   readonly selectAnswer?: (
@@ -648,6 +650,7 @@ export async function runResolvedAcpProviderTurn(
         authenticateMethodId: policy.authenticateMethodId?.(effectiveEnv),
         abortRequested,
         onPromptSubmitted: (sessionId) => { promptEverSubmitted = true; submittedSessionId = sessionId; },
+        quotaFailure: policy.quotaFailure,
         signal: io.signal,
         onSteerReady: policy.steeringSupported && options.onSteerReady
           ? (steer) => bridgeCallback(() => options.onSteerReady!(steer)) : undefined,

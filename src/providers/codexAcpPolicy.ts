@@ -179,5 +179,20 @@ export const codexAcpPolicy: AcpProviderPolicy = {
     };
   },
   sessionSettings,
+  quotaFailure(status, config) {
+    const selected = config.find(option => option.category === "model" && option.type === "select")?.currentValue;
+    if (typeof selected !== "string" || !selected) return null;
+    // codex-acp v2.14.1 AccountQuota.exceededData: prefer the selected
+    // model bucket, otherwise the ordinary Codex plan. Credits can serve
+    // as an alternative payment pool; missing/unknown states prove nothing.
+    const model = selected.replace(/\[.*?\]$/, "");
+    const poolId = model === "credits" || model.startsWith("limit:") ? `limit:${model}` : model;
+    const plan = status.pools.find(pool => pool.poolId === poolId)
+      ?? status.pools.find(pool => pool.poolId === "codex");
+    const credits = status.pools.find(pool => pool.poolId === "credits");
+    return plan?.state === "exhausted" && credits?.state === "exhausted"
+      ? "Codex plan and credits exhausted before prompt submission"
+      : null;
+  },
   selectAnswer: selectCodexAcpAnswer,
 };
