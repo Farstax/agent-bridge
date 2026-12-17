@@ -43,7 +43,7 @@ export interface OutwardAcpSessionStore {
     turnCount: number;
   };
   /** Display-only queued submissions and passive messages, never session/load replay. */
-  queuedDisplay?(sessionId: string): ReadonlyArray<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "pending" | "cancelled" | "failed" | "complete"; admitted?: true }>;
+  queuedDisplay?(sessionId: string): ReadonlyArray<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "pending" | "cancelled" | "failed" | "complete"; admitted?: true; collaborationOrigin?: CollaborationPromptOrigin }>;
   list?(cwd: string, options: { includeArchived?: boolean }): OutwardAcpSessionRecord[];
   update?(sessionId: string, change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null;
 }
@@ -432,6 +432,9 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
     const authorizedCwd = authorizeWorkspacePath(session.cwd, workspaceRoot);
     const prompt = promptText(ctx.params.prompt);
     const requestId = boundedRequestId(ctx.params._meta?.["agent-bridge/request-id"]);
+    // The trusted MCP host supplies a display name; an empty name means MCP with no registered label.
+    const mcpName = ctx.params._meta?.["agent-bridge/mcp-origin"];
+    const mcpOrigin = typeof mcpName === "string" ? mcpName.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 100) : undefined;
     const busyMessages = supportsWorkstreams && promptExecutor.supportsBusyMessages === true
       && ctx.params._meta?.["agent-bridge/busy-messages"] === 1;
     if (busyMessages && !requestId) {
@@ -451,6 +454,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           && ctx.params._meta?.["agent-bridge/ordinary-continuations"] === 1,
         busyMessages,
         requestId,
+        mcpOrigin,
         answerPreview: ctx.params._meta?.["agent-bridge/answer-preview"] === 1,
         interimCommentary: ctx.params._meta?.["agent-bridge/interim-commentary"] === 1,
         onUpdate: (update) => ctx.client.notify(acp.methods.client.session.update, {

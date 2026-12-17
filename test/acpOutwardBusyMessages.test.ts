@@ -631,11 +631,11 @@ describe("outward ACP busy-message admission over real stdio", () => {
     const b = agent(); await b.initialize();
     const requestId = "queued-before-stop";
     const file = { type: "resource", resource: { uri: "file:///stop.txt", mimeType: "text/plain", text: "must be discarded" } };
-    expect((await prompt(b, sid, "discarded queue item", { ...OPT_IN, "agent-bridge/request-id": requestId }, [file])).result._meta["agent-bridge"].outcome).toBe("queued");
+    expect((await prompt(b, sid, "discarded queue item", { ...OPT_IN, "agent-bridge/request-id": requestId, "agent-bridge/mcp-origin": "" }, [file])).result._meta["agent-bridge"].outcome).toBe("queued");
     expect(readdirSync(root).some((name) => name.startsWith(".agent-bridge-queued-attachments-"))).toBe(true);
     const queuedHistory = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
     expect(queuedHistory).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: `user-${requestId}`, text: expect.stringContaining("discarded queue item"), state: "pending" }),
+      expect.objectContaining({ id: `user-${requestId}`, text: expect.stringContaining("discarded queue item"), state: "pending", collaborationOrigin: { kind: "mcp", title: null } }),
     ]));
 
     const c = agent(); await c.initialize();
@@ -646,7 +646,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(readdirSync(root).some((name) => name.startsWith(".agent-bridge-queued-attachments-"))).toBe(false);
     const cancelledHistory = (await c.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
     expect(cancelledHistory).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: `user-${requestId}`, text: expect.stringContaining("discarded queue item"), state: "cancelled" }),
+      expect.objectContaining({ id: `user-${requestId}`, text: expect.stringContaining("discarded queue item"), state: "cancelled", collaborationOrigin: { kind: "mcp", title: null } }),
     ]));
     const isolated = await session(c);
     const otherHistory = (await c.request("_agent-bridge/workstreams/history_page", { sessionId: isolated, cwd: root })).result.messages;

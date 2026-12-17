@@ -111,7 +111,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
           // authority that lets the resident Run use its outcome and specialist-coordination helpers. A server without
           // the capability ignores them.
           _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": args.requestId,
-            "agent-bridge/defer-capacity": 1, "agent-bridge/ordinary-continuations": 1 },
+            "agent-bridge/defer-capacity": 1, "agent-bridge/ordinary-continuations": 1, "agent-bridge/mcp-origin": "" },
         });
         prompt.catch(() => undefined);
         const receipt = prompt.then((response) => ({ ...(response?._meta?.["agent-bridge"] ?? { state: response?.stopReason === "cancelled" ? "cancelled" : "completed" }) }));
