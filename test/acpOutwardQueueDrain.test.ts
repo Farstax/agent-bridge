@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { EventStore } from "../src/events/store.js";
 import type { QueueProjection } from "../src/queueDisposition.js";
 import { openDb } from "../src/db.js";
-import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
+import { executionLaneCoordinator, remoteStopKey, requestRemoteCancellation } from "../src/executionLaneCoordinator.js";
 import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
 import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
@@ -1569,6 +1569,28 @@ describe("outward ACP durable queue ownership", () => {
         .filter((turn) => turn.role === "assistant")).toHaveLength(2);
     } finally { releaseProvider(); releaseNotification(); await first; f.cleanup(); }
   }, 10_000);
+
+  it("does not let an interrupt selected for a settled Run cancel its successor", async () => {
+    const f = fixture();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const oldLane = f.db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    try {
+      f.db.insertRun("earlier-run", identity, "codex");
+      f.db.updateRunCompleted("earlier-run", "done", "earlier-native");
+      f.db.unlock(oldLane);
+      const nextLane = f.db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      f.db.insertRun("later-run", identity, "codex");
+      try {
+        expect(await requestRemoteCancellation(f.db, identity.surfaceIdentity, identity.chatKey, 0, "earlier-run")).toBe(true);
+        expect(f.db.getSetting(remoteStopKey("later-run"))).toBeNull();
+        expect(f.db.getRun("later-run")?.status).toBe("running");
+        expect(f.db.ownsLock(nextLane)).toBe(true);
+      } finally {
+        f.db.updateRunCompleted("later-run", "done", "later-native");
+        f.db.unlock(nextLane);
+      }
+    } finally { f.cleanup(); }
+  });
 
   it("cancels B through its owner while A's completed notification remains blocked", async () => {
     const f = fixture(2_000);

@@ -1997,10 +1997,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // The original durable occurrence survives the shorter ACP receipt retention.
       if (evidence.runId) return "queued";
       const turn = buildScheduledInteractiveTurn(routine, intendedAt, sessionId, key);
+      const policy = messageAdmissionPolicy(db, OUTWARD_ACP_SURFACE, session.conversationId, "queue", true);
       const admission = db.admitQueuedMessageOnce(OUTWARD_ACP_SURFACE, session.conversationId, {
         prompt: turn.text, chatId: sessionId, chatType: "acp", scheduledOccurrenceKey: key,
       }, MAX_QUEUE_DEPTH, queueReceiptKey(key), queueRunLinkKey(key), queueReservationKey(key), "",
-      stopFenceKey(session.conversationId));
+      policy.blocked === "stop" ? policy.blocked : undefined);
       if (admission.kind === "queued" && this.supportsOrdinaryContinuations) db.setSetting(ordinaryConsentKey(key), "1");
       return admission.kind === "queued" || admission.kind === "existing" || admission.kind === "running"
         ? "queued" : "failed";
