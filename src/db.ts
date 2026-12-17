@@ -410,14 +410,42 @@ export class BridgeDb {
     return this.locks.listLocks(surface).filter((lock) => lock.run_id !== this.runId).map((lock) => lock.chat_key);
   }
 
-  private _settleInterruptedRun(run: RunningRun): void {
+  /** Compatibility for a pre-atomic autonomous wake: the exact linked Run
+   * may have persisted technical completion without its objective result.
+   * Never correct an unrelated or cancelled Run, or recover a live provider. */
+  recoverUnreconciledAutonomousRun(lane: ExecutionLaneHandle, receiptId: number, reason: string): void {
+    this.runWithLockFence(lane, () => {
+      const receipt = this.raw.prepare(`SELECT run_id FROM event_receipts
+        WHERE id = ? AND source = 'autonomous' AND event_kind = 'goal_wake'
+          AND authority_scope = 'goal-constraints-only' AND status = 'run_created'
+          AND 'autonomous:' || json_extract(payload_json, '$.goalId') = ?`).get(receiptId, lane.chatKey) as { run_id: string | null } | undefined;
+      if (lane.surface !== "autonomous" || !receipt) throw new Error("unreconciled autonomous wake authority lost");
+      if (!receipt.run_id) return;
+      const run = this.getRun(receipt.run_id);
+      if (!run) return;
+      const legacy = run.surface_identity === "telegram:interactive";
+      if (run.chat_id !== lane.chatKey || (run.surface_identity !== lane.surface && !legacy)) {
+        throw new Error("unreconciled autonomous Run authority lost");
+      }
+      const lock = this.locks.listLocks(lane.surface).find(item => item.chat_key === lane.chatKey);
+      if (!lock || (lock.admitted_run_id !== null && lock.admitted_run_id !== run.run_id)
+        || (legacy && this.locks.hasLaneLock(run.surface_identity, run.chat_id))) {
+        throw new Error("unreconciled autonomous Run still owned");
+      }
+      if (run.status !== "running" && run.status !== "done") return;
+      if (hasLiveRecordedProvider(this.getEventsForRun(run.run_id))) throw new Error("unreconciled autonomous provider still live");
+      this._settleInterruptedRun(run, run.status, reason);
+    });
+  }
+
+  private _settleInterruptedRun(run: RunningRun, expectedStatus: "running" | "done" = "running", errorMessage = "Process interrupted by bridge restart"): void {
     const now = new Date().toISOString();
     if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
-      reason: "interrupted_owner", errorMessage: "Process interrupted by bridge restart",
+      reason: "interrupted_owner", errorMessage,
       reconciledAt: now, processState: "absent", lockState: "absent",
-    })) throw new ReconciliationLostRace();
+    }, expectedStatus)) throw new ReconciliationLostRace();
     this.cancelCollaborationQuestions("originRunId", run.run_id);
-    this._auditRecovery("run", run.run_id, { status: "running", processState: "absent", containmentState: "proven" }, { status: "failed" });
+    this._auditRecovery("run", run.run_id, { status: expectedStatus, processState: "absent", containmentState: "proven" }, { status: "failed" });
   }
 
   private _auditRecovery(kind: "lock" | "run", subjectId: string, before: unknown, after: unknown): void {

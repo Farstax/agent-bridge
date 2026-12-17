@@ -100,7 +100,7 @@ export function getAutonomousGoal(db: BridgeDb, goalId: string): AutonomousGoal 
   return rowToGoal(row);
 }
 
-function scheduleWake(db: BridgeDb, goalId: string, input: { key: string; reason: string }): boolean {
+function scheduleWake(db: BridgeDb, goalId: string, input: { key: string; reason: string; reconciliationUsed?: boolean }): boolean {
   const existing = db.getEventReceiptByIdempotencyKey(input.key);
   if (existing) return false;
   db.createEventReceipt({
@@ -110,7 +110,7 @@ function scheduleWake(db: BridgeDb, goalId: string, input: { key: string; reason
     idempotency_key: input.key,
     received_at: new Date().toISOString(),
     occurred_at: new Date().toISOString(),
-    payload_json: JSON.stringify({ goalId, reason: input.reason.slice(0, MAX_REASON_CHARS) }),
+    payload_json: JSON.stringify({ goalId, reason: input.reason.slice(0, MAX_REASON_CHARS), ...(input.reconciliationUsed ? { reconciliationUsed: true } : {}) }),
     authority_scope: AUTONOMOUS_RUN_AUTHORITY_SCOPE,
   });
   return true;
@@ -391,19 +391,15 @@ function boundedEvidence(goal: AutonomousGoal, evidence: string): string[] {
  * boundary may already have been crossed before the process died. Reconcile
  * the orphaned ordinary Run and wake one fresh cycle with bounded evidence.
  */
-function recoverUnreconciledWake(db: BridgeDb, goal: AutonomousGoal, receipt: any): void {
+function recoverUnreconciledWake(db: BridgeDb, lane: ExecutionLaneHandle, goal: AutonomousGoal, receipt: any): void {
   db.runInTransaction(() => {
     const run = receipt.run_id ? db.getRun(receipt.run_id) : null;
     const evidence = "recovered claimed autonomous wake without reconciliation; provider result not replayed";
     const status = run?.status === "cancelled"
       ? "cancelled"
       : goal.cycle + 1 >= goal.maxCycles ? "budget_exhausted" : "active";
-    if (run && run.status !== "cancelled") {
-      db.raw.prepare("UPDATE bridge_runs SET status = 'failed', ended_at = CURRENT_TIMESTAMP, error = ? WHERE run_id = ? AND status IN ('running', 'done')")
-        .run("autonomous wake orphaned during restart", run.run_id);
-    }
-    db.raw.prepare("UPDATE event_receipts SET status = ?, error_class = ?, result_reference = ? WHERE id = ? AND status = 'run_created'")
-      .run(status === "cancelled" ? "cancelled" : "failed", "restart_recovery", receipt.run_id ?? null, receipt.id);
+    db.recoverUnreconciledAutonomousRun(lane, receipt.id, "autonomous wake orphaned during restart");
+    db.recordEventReceiptResult(receipt.id, { status: status === "cancelled" ? "cancelled" : "failed", error_class: "restart_recovery", result_reference: receipt.run_id ?? null });
     db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = ?, evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
       .run(goal.cycle + 1, status, JSON.stringify(boundedEvidence(goal, evidence)), goal.goalId);
     if (status === "active" && receipt.run_id) carrySupervisorInputsForward(db, receipt.run_id);
@@ -411,7 +407,7 @@ function recoverUnreconciledWake(db: BridgeDb, goal: AutonomousGoal, receipt: an
     if (status === "active") {
       // The provider boundary may have been crossed before the crash. Never
       // replay that Run; wake a fresh cycle with durable evidence instead.
-      scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_RECOVERY_WAKE_REASON });
+      scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_RECOVERY_WAKE_REASON, reconciliationUsed: true });
     } else {
       retirePendingSupervisorInputs(db, goal.goalId, "episode_terminal");
     }
@@ -434,6 +430,7 @@ function reconcile(
   responseText: string | undefined,
   disposition: AutonomyDispositionRecord | null,
   error: string | undefined,
+  reconciliationUsed: boolean,
 ): ReconcileOutcome {
   return db.runInTransaction(() => {
     const run = db.getRun(runId);
@@ -458,7 +455,7 @@ function reconcile(
       if (currentGoal.status === "active") {
         db.raw.prepare("UPDATE autonomous_goals SET cycle = ?, status = ?, evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ?")
           .run(goal.cycle + 1, exhausted ? "budget_exhausted" : "active", JSON.stringify(nextEvidence), goal.goalId);
-        if (!exhausted) scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_RECOVERY_WAKE_REASON });
+        if (!exhausted) scheduleWake(db, goal.goalId, { key: `${goal.goalId}:wake:${goal.cycle + 1}`, reason: AUTONOMY_RECOVERY_WAKE_REASON, reconciliationUsed });
       }
       db.recordEventReceiptResult(receipt.id, { status: "failed", error_class: cause, result_reference: runId });
       if (getAutonomousGoal(db, goal.goalId).status === "active") carrySupervisorInputsForward(db, runId);
@@ -540,7 +537,7 @@ export async function runNextAutonomousGoal(
     if (current.status !== "active") return false;
     if (currentClaimed) {
       db.runWithLockFence(laneHandle, () => {
-        if (getAutonomousGoal(db, goalId).status === "active") recoverUnreconciledWake(db, current, currentClaimed);
+        if (getAutonomousGoal(db, goalId).status === "active") recoverUnreconciledWake(db, laneHandle, current, currentClaimed);
       });
       const recovered = getAutonomousGoal(db, goalId);
       if (recovered.status !== "active" && onCycleReconciled) {
@@ -596,9 +593,13 @@ export async function runNextAutonomousGoal(
     let disposition: AutonomyDispositionRecord | null = null;
     let error: string | undefined;
     let providerCancelled = false;
+    const wakePayload = JSON.parse(currentWake.payload_json);
+    // A fresh bounded goal cycle is authorized by the Episode, not an extra
+    // mechanical retry allowance. Retain a consumed inspection across failure.
+    const reconciliation = { used: wakePayload.reconciliationUsed === true };
     try {
       const input: SurfaceNeutralTurnInput = {
-        prompt: buildPrompt(current, current.cycle + 1, current.evidence, JSON.parse(currentWake.payload_json).reason, dispositionChannel.commandPath, supervisorInputs),
+        prompt: buildPrompt(current, current.cycle + 1, current.evidence, wakePayload.reason, dispositionChannel.commandPath, supervisorInputs),
         sessionId: null,
         chatId: 0,
         chatKey: goalChatKey(goalId),
@@ -607,6 +608,7 @@ export async function runNextAutonomousGoal(
         eventContext: { runId, bot: current.bot, chatId: goalChatKey(goalId), chatKey: goalChatKey(goalId), threadId: undefined, serviceId: laneHandle.serviceId, acquisitionId: laneHandle.acquisitionId },
         collect: (event) => event.type === "run.completed" ? eventStore.queueCompleted(event) : eventStore.collect(event),
         mayContinueRecovery,
+        reconciliation,
         executionCapacityClaim: lease.claim,
         onProviderExecutionSettled: lease.release,
         onProviderExecutionStarted: () => {
@@ -636,15 +638,22 @@ export async function runNextAutonomousGoal(
     const settled: { outcome?: ReconcileOutcome } = {};
     await EventStore.settleAcceptedRunToTerminal(db, laneHandle, runId, () => {
       let projected: ReconcileOutcome | undefined;
-      const result = EventStore.settleAcceptedRun(db, {
+      const result = db.runWithLockFence(laneHandle, () => {
+        // A legacy technical completion without objective settlement is the
+        // only allowed done-to-failed correction. Normal Runs never do this.
+        if (terminal.status === "failed" && db.getRun(runId)?.status === "done") {
+          db.recoverUnreconciledAutonomousRun(laneHandle, currentWake.id, terminal.reason);
+        }
+        return EventStore.settleAcceptedRun(db, {
         lane: laneHandle, runId, pendingIds: [], correlationKeys: [], terminal,
         stopped: () => {
           const run = db.getRun(runId);
           return run?.status === "cancelled" ? run.error ?? "owner stop" : null;
         },
         projectTerminal: status => {
-          projected = reconcile(db, current, currentWake, runId, status, responseText, disposition, error);
+          projected = reconcile(db, current, currentWake, runId, status, responseText, disposition, error, reconciliation.used);
         },
+        });
       });
       if (result.kind === "terminal") settled.outcome = projected;
       return result;
@@ -728,6 +737,7 @@ export async function cancelAutonomousGoal(
     if (run?.surface_identity === AUTONOMOUS_RUN_SURFACE && run.chat_id === goalChatKey(goalId) && run.status === "running") {
       return db.updateRunCancelled(run.run_id, reason) ? run.run_id as string : null;
     }
+    if (run?.surface_identity === AUTONOMOUS_RUN_SURFACE && run.chat_id === goalChatKey(goalId) && run.status === "cancelled") return null;
     const nextEvidence = boundedEvidence(goal, `cancelled: ${reason}`);
     const result = db.raw.prepare("UPDATE autonomous_goals SET status = 'cancelled', evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ? AND status = 'active'")
       .run(JSON.stringify(nextEvidence), goalId);
