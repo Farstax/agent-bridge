@@ -88,7 +88,11 @@ describe("first-class autonomy (#466)", () => {
       expect(db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs").get()).toEqual({ n: 1 });
       expect(db.raw.prepare("SELECT COUNT(*) AS n FROM autonomous_goals").get()).toEqual({ n: 1 });
     } finally {
-      children.forEach((child) => child.kill());
+      await Promise.all(children.map((child) => new Promise<void>((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        child.once("exit", () => resolve());
+        child.kill("SIGKILL");
+      })));
       db.close();
       rmSync(dir, { recursive: true, force: true });
     }
