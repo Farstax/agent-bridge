@@ -240,7 +240,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(third.result._meta["agent-bridge"]).toMatchObject({ outcome: "queued", position: 2 });
     const live = await status(b, sid);
     expect(live).toMatchObject({ state: "running", queued: 2 });
-    const queuedHistory = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid })).result.messages;
+    const queuedHistory = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
     expect.soft(queuedHistory.find((m: any) => m.text === "hold:one")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Muse" });
     expect.soft(queuedHistory.find((m: any) => m.text === "hold:two")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Research agent" });
     expect(queuedHistory.find((m: any) => m.text === "third")?.collaborationOrigin).toBeUndefined();
@@ -264,7 +264,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
       expect(completed?.time).toBeTruthy();
       expect(completed?.time).not.toBe(submittedAt);
     } finally { observed.close(); }
-    const history = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid })).result.messages;
+    const history = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
     expect(history.filter((m: any) => m.text === "hold:two")).toHaveLength(1);
     expect(history.find((m: any) => m.text === "hold:two")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Research agent" });
     expect(history.find((m: any) => m.text === "third")?.collaborationOrigin).toBeUndefined();
@@ -338,7 +338,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
         .get("steered submission") as { time: string } | undefined;
       expect(submitted?.time).toBe(submittedAt);
     } finally { observed.close(); }
-    const history = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid })).result.messages;
+    const history = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
     expect(history.find((m: any) => m.text === "steered submission")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Muse" });
     expect(history.find((m: any) => m.text === "hold:steer")?.collaborationOrigin).toBeUndefined();
   }, 60000);
