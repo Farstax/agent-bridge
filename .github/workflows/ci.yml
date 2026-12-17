@@ -13,6 +13,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  focused-admission-1417:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - run: npm test -- test/interactiveCapacityFallback.test.ts test/executionLaneCorrectness.test.ts -t 'holds the original admission|does not interrupt a finished turn'
   # #1318: two native Vitest shards (default two workers each) on separate
   # hosted runners. Vitest partitions test files, so each file runs exactly once.
   test-shard:

@@ -905,6 +905,56 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     db.close();
   });
 
+  it("does not interrupt a finished turn when final delivery begins during the next input's preparation", async () => {
+    const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: "delivery-admission-race" });
+    const c = client();
+    let releaseProvider!: (value: string) => void;
+    let releaseHook!: () => void;
+    let releaseDelivery!: () => void;
+    let hookEntered!: () => void;
+    let deliveryEntered!: () => void;
+    const provider = new Promise<string>(resolve => { releaseProvider = resolve; });
+    const hook = new Promise<void>(resolve => { releaseHook = resolve; });
+    const delivery = new Promise<void>(resolve => { releaseDelivery = resolve; });
+    const enteredHook = new Promise<void>(resolve => { hookEntered = resolve; });
+    const enteredDelivery = new Promise<void>(resolve => { deliveryEntered = resolve; });
+    const run = vi.fn().mockImplementationOnce(() => provider)
+      .mockResolvedValueOnce(cursorResult("second answer", "second-session"));
+    c.sendMessage.mockImplementation(async (body: any) => {
+      if (body.text === "first answer") { deliveryEntered(); await delivery; }
+      return { ok: true, result: { message_id: 1 } };
+    });
+    const engine = new BridgeEngine({
+      ...options("cursor"), busyMessageMode: "interrupt",
+      hooks: { onBeforeExecute: async (prompt: string) => {
+        if (prompt === "second request") { hookEntered(); await hook; }
+        return prompt;
+      } },
+    }, db, c, cliExec(run));
+    const first = engine.handleMessages([message("first request", 7)]);
+    let second: ReturnType<typeof engine.handleMessages> | undefined;
+    try {
+      await waitForCondition(() => run.mock.calls.length === 1);
+      second = engine.handleMessages([message("second request", 7)]);
+      await enteredHook;
+      releaseProvider(cursorResult("first answer", "first-session"));
+      await enteredDelivery;
+      releaseHook();
+      await waitForCondition(() => db.pendingMsgCount("telegram:interactive", "100:7") === 1);
+    } finally {
+      releaseProvider(cursorResult("first answer", "first-session"));
+      releaseHook();
+      releaseDelivery();
+      await Promise.all([first, second]);
+    }
+    try {
+      expect(c.sendMessage.mock.calls.map(([body]: [any]) => body.text))
+        .not.toContain("⏹️ Interrupting current work...");
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
+    } finally { db.close(); }
+  });
+
   it("does not finalize an async run when cancellation wins during output upload", async () => {
     const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: "upload-cancel" });
     const c = client();
