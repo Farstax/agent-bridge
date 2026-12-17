@@ -81,6 +81,7 @@ executor = new BridgeOutwardAcpPromptExecutor({
         input.collect(eventType.runCompleted({
           runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey,
           text, sessionId: "fake",
+          ...(submitted === "usage-fixture" ? { telemetry: { provider: "codex" as const, inputTokens: 12, outputTokens: 3 } } : {}),
         }));
         return { text, sessionId: "fake", stopReason: "end_turn" };
       } finally {

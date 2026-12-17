@@ -125,6 +125,49 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     } finally { await cleanOutputDir(dir); }
   }, 60000);
 
+  it("reads exact request evidence during queueing, after settlement and after an unrelated Run", async () => {
+    const a = await connect();
+    const first = await send(a, "hold:evidence", "evidence-first");
+    const id = first.body.workstreamId;
+    const second = await a.call("send_message", { workstreamId: id, message: "second objective", requestId: "evidence-second" });
+    expect(second.body.state).toBe("queued");
+    try {
+      const running = await a.call("get_workstream", { workstreamId: id, requestId: "evidence-first" });
+      expect(running.body.requestEvidence).toMatchObject({ requestId: "evidence-first", status: "running", runId: first.body.runId });
+      const queued = await a.call("get_workstream", { workstreamId: id, requestId: "evidence-second" });
+      expect(queued.body.requestEvidence).toMatchObject({ requestId: "evidence-second", status: "queued", queueId: second.body.queueId });
+    } finally { release("evidence"); }
+    await waitFor(async () => executions().length === 2 && (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const settled = await a.call("get_workstream", { workstreamId: id, requestId: "evidence-first" });
+    expect(settled.body.requestEvidence).toMatchObject({ requestId: "evidence-first", status: "done", runId: first.body.runId, objectiveDisposition: "unknown" });
+    expect(settled.body.status.lastRun.runId).not.toBe(first.body.runId);
+    expect((await a.call("get_workstream", { workstreamId: id, requestId: "missing" })).body.requestEvidence).toMatchObject({ status: "unavailable" });
+    expect(executions()).toHaveLength(2);
+  }, 60000);
+
+  it("searches the authorized history page without changing stable references or starting work", async () => {
+    const a = await connect();
+    const sent = await send(a, "needle-unique", "search-request");
+    const id = sent.body.workstreamId;
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const all = await a.call("get_workstream", { workstreamId: id });
+    const found = await a.call("get_workstream", { workstreamId: id, query: "NEEDLE-UNIQUE" });
+    expect(found.body.messages.map((m: any) => m.id)).toEqual(all.body.messages.filter((m: any) => m.text.includes("needle-unique")).map((m: any) => m.id));
+    expect((await a.call("get_workstream", { workstreamId: id, query: "no-match-here" })).body.messages).toEqual([]);
+    expect(executions()).toHaveLength(1);
+  }, 60000);
+
+  it("reports effective grants and retained usage without implying a charge or objective success", async () => {
+    const a = await connect();
+    const sent = await send(a, "usage-fixture", "usage-request");
+    const id = sent.body.workstreamId;
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const result = await a.call("get_workstream", { workstreamId: id, includeUsage: true });
+    expect(result.body.capabilities).toMatchObject({ tools: expect.arrayContaining(["get_workstream", "read_artifact"]), externalReply: "unavailable" });
+    expect(result.body.usage.runs).toEqual([expect.objectContaining({ runId: sent.body.runId, inputTokens: 12, outputTokens: 3, costUsd: null })]);
+    expect(executions()).toHaveLength(1);
+  }, 60000);
+
   it("keeps accepted work and its result after the MCP/ACP connection closes", async () => {
     const a = await connect();
     const sent = await send(a, "hold:disc", "req-disc");
