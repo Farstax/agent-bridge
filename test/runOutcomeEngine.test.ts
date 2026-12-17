@@ -37,7 +37,9 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
   let calls = 0;
   const invocation = vi.fn(async (_provider: unknown, _invocation: unknown, _cwd: unknown, options: any, request: any) => {
     calls += 1;
-    if (mode === "retry-throws" && calls === 2) throw new Error("provider quota exhausted after initial work");
+    if (mode === "retry-throws" && calls === 2) throw transportFailure
+      ? attachProviderFailureEvidence(new Error("Individual quota reached"), { promptSubmitted: false })
+      : new Error("provider quota exhausted after initial work");
     if (mode === "report-first-empty") {
       requestAgentBridgeOutcome(["complete", "--evidence", "verified"], options.contextEnv);
       throw missingFinalAnswer(transportFailure ? "submitted-native-session" : "same-acp-session");
@@ -141,6 +143,25 @@ describe("ordinary Run objective settlement", () => {
       expect(invocation).toHaveBeenCalledTimes(2);
       expect(successor).not.toHaveBeenCalled();
       expect(result.text).toMatch(/completion is unconfirmed/i);
+    } finally { db.close(); }
+  });
+
+  it("routes a proven unsubmitted reporting failure through Core inspection recovery", async () => {
+    const { db, engine, handle, invocation } = fixture("retry-throws", "acp:outward", true);
+    const successor = vi.fn(async () => ({ text: "Inspected previous results", sessionId: "codex-session" }));
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude", "codex"],
+      engineForProvider: provider => provider === "claude" ? engine : { executeSurfaceNeutralTurn: successor },
+    });
+    try {
+      const result = await router.executeSurfaceNeutralTurn({
+        prompt: "Perform the original work", sessionId: null, chatId: 0, chatKey: "chat",
+        runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect: vi.fn(),
+        eventContext: { runId: "run-one", bot: "claude", chatId: "chat", serviceId: handle.serviceId, acquisitionId: handle.acquisitionId },
+      });
+      expect(invocation).toHaveBeenCalledTimes(2);
+      expect(successor).toHaveBeenCalledTimes(1);
+      expect(result.text).toContain("Original user-facing answer");
     } finally { db.close(); }
   });
 

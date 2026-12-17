@@ -110,12 +110,12 @@ describe("same-provider model fallback uses the normal provider-attempt success 
     const preSubmit = attachProviderFailureEvidence(new Error("alternate model could not start"), { promptSubmitted: false });
     const runProviderInvocation = vi.fn()
       .mockRejectedValueOnce(CAPACITY)
-      .mockRejectedValueOnce(preSubmit);
+      .mockRejectedValue(preSubmit);
     const { db, runMessaging } = setup(runProviderInvocation);
     const reconciliation = { used: false };
     try {
       await expect(runMessaging(undefined, { reconciliation })).rejects.toThrow("alternate model could not start");
-      expect(runProviderInvocation).toHaveBeenCalledTimes(2);
+      expect(runProviderInvocation).toHaveBeenCalledTimes(3);
       expect(reconciliation.used).toBe(false);
     } finally { db.close(); }
   });

@@ -147,6 +147,7 @@ function classifyAcpCodexErrorInfo(data: AcpStructuredErrorData): ProviderErrorC
   const info = data.codexErrorInfo;
   if (info == null) return null;
   if (typeof info === "string") {
+    if (info === "usageLimitExceeded") return { kind: "capacity_exhausted", reason: `acp:codexErrorInfo:${info}`, accountWide: true };
     return { kind: ACP_CODEX_ERROR_INFO_KIND[info] ?? "unknown", reason: `acp:codexErrorInfo:${info}` };
   }
   const key = Object.keys(info)[0];
@@ -175,7 +176,7 @@ function classifyAcpOpenCodeErrorName(data: AcpStructuredErrorData): ProviderErr
 
 export function classifyProviderError(providerId: ProviderId, error: Error | string): ProviderErrorClassification {
   const data = acpErrorData(error);
-  if (data?.codexErrorInfo !== undefined) {
+  if (providerId === "codex" && data?.codexErrorInfo !== undefined) {
     const structured = classifyAcpCodexErrorInfo(data);
     if (structured) return structured;
   }
@@ -195,6 +196,8 @@ export function classifyProviderError(providerId: ProviderId, error: Error | str
   const authReason = matchReason(message, AUTH_PATTERNS);
   if (authReason) return { kind: "auth_required", reason: authReason };
 
+  const accountQuota = providerId === "agy" ? /Individual quota reached/i : providerId === "claude" ? /hit your (?:session|weekly) limit/i : null;
+  if (accountQuota?.test(message)) return { kind: "capacity_exhausted", reason: accountQuota.source, accountWide: true };
   const capacityReason = matchReason(message, SHARED_CAPACITY_PATTERNS)
     ?? matchReason(message, CAPACITY_PATTERNS[providerId] ?? []);
   if (capacityReason) return { kind: "capacity_exhausted", reason: capacityReason };

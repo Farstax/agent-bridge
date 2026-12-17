@@ -131,7 +131,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           ...input,
           prompt: failures.length === 0 ? input.prompt : (attemptMode === "fallback" ? prependProviderFallbackContinuation : (prompt: string) => prompt)([
             "[Agent Bridge provider recovery]",
-            "Original objective follows below. Inspect previous tool actions, repository state, artifacts and durable outcomes before any side effect. Inspect earlier tool effects and reconcile them against the original objective.",
+            "Original objective follows below. Inspect previous tool actions, repository state, artifacts and durable outcomes before any side effect; inspect durable conversation/Run evidence. Inspect earlier tool effects and reconcile them against the original objective.",
             "Preserve verified progress and perform only unfinished work. Do not retry an action whose result is uncertain without inspecting it first.",
             ...(failures.length <= 3 ? failures : [failures[0], ...failures.slice(-2)])
               .map((failure) => "Previous provider error: " + failure),
@@ -248,7 +248,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           const canRetryProvider = !sameProviderRetried && decision.freshSessionRetry
             && (!invalidSession || !providerInput.requireBoundProviderSession);
           const alternative = reported?.alternateModel;
-          const canTryModel = decision.capacityExhausted && !modelFallback && alternative
+          const canTryModel = decision.capacityExhausted && !(decision.classification.kind === "capacity_exhausted" && decision.classification.accountWide) && !modelFallback && alternative
             && provider !== "opencode" && !providerInput.requireBoundProviderSession
             && !(input.taskSelection?.provider === provider && input.taskSelection.model);
           if (probe(provider) && (canRetryProvider || canTryModel)) {
