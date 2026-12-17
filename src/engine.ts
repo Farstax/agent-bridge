@@ -985,7 +985,7 @@ export class BridgeEngine {
         const result = this.db.admitMessage(this.surfaceIdentity, chatKey, {
           prompt, chatId, threadId, chatType, userId, attachments,
           scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
-        }, MAX_QUEUE_DEPTH, Boolean(policy.blocked) || this._ownedLocally(chatKey));
+        }, MAX_QUEUE_DEPTH, Boolean(policy.blocked));
         if (ordinaryId && (result.kind === "queued" || result.kind === "execute_claimed")) {
           const rowId = this.db.getPendingMessageIdByCorrelationKey(this.surfaceIdentity, ordinaryKeys[0]);
           if (rowId === null || !bindOrdinaryContinuationQueue(this.db, identity, ordinaryId, ordinaryClaimToken, rowId)) {
