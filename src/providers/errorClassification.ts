@@ -147,7 +147,6 @@ function classifyAcpCodexErrorInfo(data: AcpStructuredErrorData): ProviderErrorC
   const info = data.codexErrorInfo;
   if (info == null) return null;
   if (typeof info === "string") {
-    if (info === "usageLimitExceeded") return { kind: "capacity_exhausted", reason: `acp:codexErrorInfo:${info}`, accountWide: true };
     return { kind: ACP_CODEX_ERROR_INFO_KIND[info] ?? "unknown", reason: `acp:codexErrorInfo:${info}` };
   }
   const key = Object.keys(info)[0];

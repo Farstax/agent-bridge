@@ -1,9 +1,9 @@
 import type { BridgeDb } from "./db.js";
-import type { BridgeEngine, SurfaceNeutralTurnInput } from "./engine.js";
+import type { BridgeEngine, StagedCliResult, SurfaceNeutralTurnInput } from "./engine.js";
 import type { BridgeEvent } from "./events/types.js";
 import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
 import { RunRepository } from "./repositories/runRepository.js";
-import { hasAuthoritativeRunOutcome, resetAbandonedRunDisposition, RunOutcomeReconciliationError } from "./runOutcome.js";
+import { hasAuthoritativeRunOutcome, missingOutcomeRetries, resetAbandonedRunDisposition, RunOutcomeReconciliationError } from "./runOutcome.js";
 import { isAcpBackedBot, providerIdForBotName } from "./providers/registry.js";
 import { decideProviderRecovery, isInvalidProviderSessionError, type ProviderRecoveryDecision } from "./providers/recoveryVerdict.js";
 import { buildAcpFailureDiagnosticEvent, hasAcpFailureDiagnostic } from "./providers/acpFailureDiagnostic.js";
@@ -88,6 +88,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
       const failures: string[] = [];
       let provider = fallback.getActiveCli(input.chatKey) as P;
       let priorEvidence: ProviderFailureEvidence | null = null;
+      let retained: { result: StagedCliResult; provider: P; events: BridgeEvent[] } | undefined;
       for (;;) {
         // Availability can change after initial selection. Skip an unavailable
         // provider and keep searching the finite authorised chain.
@@ -120,11 +121,12 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         tried.add(provider);
         const engine = options.engineForProvider(provider);
         let attemptEvents: BridgeEvent[] = [];
-        let reported: { error: Error; decision: ProviderRecoveryDecision; alternateModel: AlternateProviderModel | null } | undefined;
+        const report: { value?: { error: Error; decision: ProviderRecoveryDecision; alternateModel: AlternateProviderModel | null } } = {};
+        const inspecting = priorEvidence?.promptSubmitted === true;
         const reportProviderFailure: NativeProviderFailureReport = (error, alternateModel) => {
           if (priorEvidence?.promptSubmitted && readProviderFailureEvidence(error)?.promptSubmitted !== false) reconciliation.used = true;
           const decision = decideProviderRecovery(providerIdForBotName(provider), error, priorEvidence);
-          reported = { error, decision, alternateModel };
+          report.value = { error, decision, alternateModel };
           return decision;
         };
         const providerInput: SurfaceNeutralTurnInput = {
@@ -146,7 +148,18 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           freshProviderSession: (attemptMode !== "initial" && attemptMode !== "retry")
             || (input.requireBoundProviderSession === true && provider !== options.initialProvider),
           reconciliation,
-          recoveryInspectionAttempt: priorEvidence?.promptSubmitted === true,
+          reconcileMissingOutcome: async invoke => {
+            if (inspecting || reconciliation.used || missingOutcomeRetries() === 0 || input.mayContinueRecovery?.() === false) return null;
+            priorEvidence = { promptSubmitted: true };
+            try {
+              const result = await invoke();
+              reconciliation.used = true;
+              return result;
+            } catch (error) {
+              if (readProviderFailureEvidence(error)?.promptSubmitted !== false) reconciliation.used = true;
+              throw error;
+            }
+          },
           suppressTransientRetry: true,
           providerRetryDelayMs,
           modelFallback,
@@ -175,13 +188,12 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             attemptEvents.push(event);
           },
         };
-        try {
-          const result = await engine.executeSurfaceNeutralTurn(providerInput);
-          if (providerInput.recoveryInspectionAttempt) reconciliation.used = true;
-          const completed = [...attemptEvents].reverse().find(
+        const settleResult = (result: StagedCliResult, events = attemptEvents) => {
+          input.onProviderExecutionSettled?.();
+          const completed = [...events].reverse().find(
             (event): event is Extract<BridgeEvent, { type: "run.completed" }> => event.type === "run.completed",
           );
-          for (const event of attemptEvents) {
+          for (const event of events) {
             if (event.type === "run.completed" || (event.type === "run.cancelled" && result.stopReason !== "cancelled")) continue;
             input.collect(event);
           }
@@ -189,13 +201,35 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             input.collect({ ...completed, text: result.text, sessionId: result.sessionId });
           }
           return result;
+        };
+        const settleRetained = () => {
+          const saved = retained!;
+          if (options.db.getRun(input.runId)?.status === "running" && saved.provider !== provider) {
+            options.db.runWithLockFence(input.laneHandle, () => new RunRepository(options.db.raw).updateRunningRunBot(input.runId, saved.provider));
+          }
+          return settleResult({ ...saved.result, retainedProvider: saved.provider }, saved.events);
+        };
+        try {
+          const result = await engine.executeSurfaceNeutralTurn(providerInput);
+          if (inspecting) reconciliation.used = true;
+          // Engine staged a real answer and retained its artifacts, but its
+          // reporting-only exchange failed. Route that provider error, not
+          // the already executed original objective as an unexecuted prompt.
+          if (report.value?.decision.reason && !reconciliation.used) {
+            retained = { result, provider, events: attemptEvents };
+            throw report.value.error;
+          }
+          if (retained && result.stopReason !== "cancelled" && !hasAuthoritativeRunOutcome(options.db, input.runId, input.ordinaryWorkstreamId)) {
+            result.text = retained.result.text + "\n\n" + result.text;
+          }
+          return settleResult(result);
         } catch (error) {
           // Same authoritative verdict as interactive routing; this router only
           // advances along the chain it was constructed with.
           // Retry only a provider-origin failure and always hand off with
           // inspection-first context if earlier tool effects are uncertain.
           const failure = error instanceof Error ? error : new Error(String(error));
-          const decision = reported?.error === failure ? reported.decision : reportProviderFailure(failure, null);
+          const decision = report.value?.error === failure ? report.value.decision : reportProviderFailure(failure, null);
           // A completed/blocked outcome is not an abandoned attempt. Keep a
           // scheduled continuation when only its final presentation was lost;
           // for an actual provider failure, preserve the existing stale-wake
@@ -208,6 +242,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           const unresolved = (): RunOutcomeReconciliationError =>
             new RunOutcomeReconciliationError(`Original intent remains unresolved after provider failure: ${toUserMessage(failure)}. Inspect prior results before repeating work.`, { cause: failure });
           if (reconciliation.used && !settled && input.mayContinueRecovery?.() !== false) {
+            if (retained) return settleRetained();
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);
             throw failure instanceof RunOutcomeReconciliationError || failure.name === "MissingRunOutcomeError" ? failure : unresolved();
@@ -247,7 +282,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           const invalidSession = isInvalidProviderSessionError(failure);
           const canRetryProvider = !sameProviderRetried && decision.freshSessionRetry
             && (!invalidSession || !providerInput.requireBoundProviderSession);
-          const alternative = reported?.alternateModel;
+          const alternative = report.value?.alternateModel;
           const canTryModel = decision.capacityExhausted && !(decision.classification.kind === "capacity_exhausted" && decision.classification.accountWide) && !modelFallback && alternative
             && provider !== "opencode" && !providerInput.requireBoundProviderSession
             && !(input.taskSelection?.provider === provider && input.taskSelection.model);
@@ -300,6 +335,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
               { requiresInspection: priorMayHaveExecuted || possiblyExecuted },
             );
           }
+          if (!next && retained) return settleRetained();
           if (!next && (priorMayHaveExecuted || possiblyExecuted) && !deferQuota) {
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);
