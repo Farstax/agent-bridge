@@ -4,7 +4,7 @@ import { dirname, isAbsolute } from "node:path";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { z } from "zod";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createWorkstreamMcpServer, type AcpPeer } from "./workstreamMcp.js";
+import { createWorkstreamMcpServer, READ_WORKSTREAM_TOOLS, type AcpPeer } from "./workstreamMcp.js";
 
 const httpsUrl = z.string().url().refine(value => {
   const url = new URL(value);
@@ -125,7 +125,7 @@ export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath
         return peer.request(method, params);
       },
       onUpdate: listener => peer.onUpdate(listener),
-    }, { cwd, ...(mode === "read" ? { tools: ["list_workstreams", "get_workstream"] } : {}) });
+    }, { cwd, ...(mode === "read" ? { tools: READ_WORKSTREAM_TOOLS } : {}) });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.once("close", () => { void serverForRequest.close().catch(() => {}); });
     try {

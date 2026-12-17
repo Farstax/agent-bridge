@@ -20,11 +20,13 @@ export interface WorkstreamMcpOptions {
   admissionTimeoutMs?: number;
   /** Product-specific guidance from the embedding host, added to the generic brief (initialize instructions and send_message). */
   guidance?: string;
-  /** Tools to offer; unlisted tools are not registered, so a crafted call for one fails. Default: all five. */
+  /** Tools to offer; unlisted tools are not registered, so a crafted call for one fails. Default: all tools. */
   tools?: readonly WorkstreamToolName[];
 }
 
-export type WorkstreamToolName = "list_workstreams" | "create_workstream" | "send_message" | "get_workstream" | "stop_workstream";
+export const READ_WORKSTREAM_TOOLS = ["list_workstreams", "get_workstream", "list_artifacts", "read_artifact"] as const;
+const ALL_WORKSTREAM_TOOLS = [...READ_WORKSTREAM_TOOLS, "create_workstream", "send_message", "stop_workstream"] as const;
+export type WorkstreamToolName = typeof ALL_WORKSTREAM_TOOLS[number];
 
 /** Outward ACP extension methods; the real-boundary tests pin them to the server. */
 const WORKSTREAM_METHODS = {
@@ -32,6 +34,8 @@ const WORKSTREAM_METHODS = {
   historyPage: "_agent-bridge/workstreams/history_page",
   status: "_agent-bridge/workstreams/status",
   runCommand: "_agent-bridge/commands/run",
+  listArtifacts: "_agent-bridge/artifacts/list",
+  readArtifact: "_agent-bridge/artifacts/read",
 } as const;
 const COORDINATION_BRIEF = "Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. "
   + "create_workstream (or list_workstreams to continue one), then send_message; it returns once the message is durably accepted, not when the work finishes, so poll get_workstream for status and the result. "
@@ -57,7 +61,7 @@ function failure(error: unknown, extra: Record<string, unknown> = {}): CallToolR
 export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
   const { cwd } = options;
   const host = options.guidance?.trim();
-  const offered = new Set<string>(options.tools ?? ["list_workstreams", "create_workstream", "send_message", "get_workstream", "stop_workstream"]);
+  const offered = new Set<string>(options.tools ?? ALL_WORKSTREAM_TOOLS);
   const readOnly = !offered.has("create_workstream") && !offered.has("send_message") && !offered.has("stop_workstream");
   const brief = readOnly
     ? ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. This connection is read-only. Discover the available tools to inspect Workstream status and history."]
@@ -82,6 +86,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
         workstreams: workstreams.slice(0, LIST_LIMIT).map((w: any) => ({
           workstreamId: w.sessionId, title: w.title, archived: w.archived, createdAt: w.createdAt,
           state: w.status.state, queued: w.status.queued,
+          selectedProvider: w.status.selectedProvider, nextProvider: w.status.nextProvider, providers: w.status.providers,
         })),
         truncated: workstreams.length > LIST_LIMIT,
       });
@@ -134,12 +139,27 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       const page = await peer.request(WORKSTREAM_METHODS.historyPage, { sessionId: id, cwd, ...(before ? { beforeId: before } : {}) });
       return reply({
         workstreamId: id, title: workstream.title, archived: workstream.archived,
-        status: { state: status.state, queued: status.queued, lastRun: status.lastRun },
+        status: { state: status.state, queued: status.queued, lastRun: status.lastRun,
+          selectedProvider: status.selectedProvider, nextProvider: status.nextProvider, providers: status.providers,
+          hasProviderPreference: status.hasProviderPreference },
         messages: page.messages.map((m: any) => ({
+          id: m.id, operationId: m.operationId, admitted: m.admitted, displayOnly: m.displayOnly,
           role: m.role, state: m.state, createdAt: m.createdAt, text: String(m.text).slice(0, limit), truncated: String(m.text).length > limit,
         })),
         nextCursor: page.nextCursor,
       });
+    });
+
+  tool("list_artifacts", "List retained generated files from completed Runs of this Workstream. Artifact IDs are opaque; expiry and access are enforced by ACP.",
+    { workstreamId }, async ({ workstreamId: id }) => {
+      const { artifacts } = await peer.request(WORKSTREAM_METHODS.listArtifacts, { sessionId: id, cwd });
+      return reply({ workstreamId: id, artifacts });
+    });
+
+  tool("read_artifact", "Read a retained Workstream artifact by opaque ID. Returns its metadata and base64 bytes when available.",
+    { workstreamId, artifactId: z.string().min(1).max(64) }, async ({ workstreamId: id, artifactId }) => {
+      const result = await peer.request(WORKSTREAM_METHODS.readArtifact, { sessionId: id, cwd, artifactId });
+      return reply({ workstreamId: id, ...result }, result.status !== "found");
     });
 
   tool("stop_workstream", "Stop a Workstream: discard queued messages and cancel the running work. `pending` means cancellation was requested but is not yet confirmed.",
