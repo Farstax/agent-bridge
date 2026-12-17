@@ -284,24 +284,25 @@ interface ClaimedWakeAndRun {
   supervisorInputs: string[];
 }
 
-function claimWakeAndRun(db: BridgeDb, goalId: string, receiptId: number): ClaimedWakeAndRun | null {
+function claimWakeAndRun(db: BridgeDb, goalId: string, receiptId: number, lane: ExecutionLaneHandle): ClaimedWakeAndRun | null {
   const runId = randomUUID();
   const chatKey = goalChatKey(goalId);
-  let supervisorInputs: string[] = [];
-  const claimed = db.raw.transaction(() => {
-    const receipt = db.raw.prepare("SELECT status, event_kind FROM event_receipts WHERE id = ? AND source = 'autonomous'").get(receiptId) as { status: string; event_kind: string } | undefined;
-    if (!receipt || receipt.status !== "received") return false;
-    if (receipt.event_kind !== AUTONOMOUS_EVENT_KIND) throw new Error("refusing to claim non-wake autonomous receipt as a Run");
-    db.insertRun(runId, { surfaceIdentity: AUTONOMOUS_RUN_SURFACE, chatKey }, getAutonomousGoal(db, goalId).bot);
-    const result = db.raw.prepare("UPDATE event_receipts SET status = 'run_created', run_id = ? WHERE id = ? AND status = 'received' AND event_kind = ?").run(runId, receiptId, AUTONOMOUS_EVENT_KIND);
-    if (result.changes !== 1) throw new Error("autonomous wake claim lost");
+  const supervisorInputs: string[] = [];
+  const claimed = db.runWithLockFence(lane, () => {
+    const goal = getAutonomousGoal(db, goalId);
+    if (goal.status !== "active" || goal.cycle >= goal.maxCycles) return false;
+    const receipt = db.raw.prepare(`SELECT id FROM event_receipts WHERE id = ? AND source = 'autonomous'
+      AND event_kind = ? AND status = 'received' AND run_id IS NULL AND authority_scope = ?
+      AND json_extract(payload_json, '$.goalId') = ?`).get(receiptId, AUTONOMOUS_EVENT_KIND, AUTONOMOUS_RUN_AUTHORITY_SCOPE, goalId);
+    if (!receipt) return false;
+    db.insertRun(runId, { surfaceIdentity: AUTONOMOUS_RUN_SURFACE, chatKey }, goal.bot, lane);
+    db.linkEventReceiptRun(receiptId, runId);
 
     const pending = db.raw.prepare(`SELECT id, payload_json, error_class FROM event_receipts
-      WHERE source = 'autonomous' AND event_kind = ? AND status = 'received'
+      WHERE source = 'autonomous' AND event_kind = ? AND status = 'received' AND run_id IS NULL AND authority_scope = ?
         AND json_extract(payload_json, '$.goalId') = ? ORDER BY id LIMIT ?`)
-      .all(AUTONOMOUS_SUPERVISOR_INPUT_KIND, goalId, MAX_AUTONOMOUS_SUPERVISOR_INPUTS_PER_CYCLE) as Array<{ id: number; payload_json: string; error_class: string | null }>;
+      .all(AUTONOMOUS_SUPERVISOR_INPUT_KIND, AUTONOMOUS_RUN_AUTHORITY_SCOPE, goalId, MAX_AUTONOMOUS_SUPERVISOR_INPUTS_PER_CYCLE) as Array<{ id: number; payload_json: string; error_class: string | null }>;
     let total = 0;
-    const claimInput = db.raw.prepare("UPDATE event_receipts SET status = 'run_created', run_id = ? WHERE id = ? AND status = 'received' AND event_kind = ?");
     for (const row of pending) {
       let text = "";
       try {
@@ -315,12 +316,12 @@ function claimWakeAndRun(db: BridgeDb, goalId: string, receiptId: number): Claim
         continue;
       }
       if (total + text.length > MAX_AUTONOMOUS_SUPERVISOR_INPUT_TOTAL_CHARS) break;
-      if (claimInput.run(runId, row.id, AUTONOMOUS_SUPERVISOR_INPUT_KIND).changes !== 1) throw new Error("autonomous supervisor input claim lost");
+      db.linkEventReceiptRun(row.id, runId);
       supervisorInputs.push(row.error_class === "carried_forward" ? CARRIED_FORWARD_INPUT_PREFIX + text : text);
       total += text.length;
     }
     return true;
-  })();
+  });
   return claimed ? { runId, supervisorInputs } : null;
 }
 
@@ -562,7 +563,9 @@ export async function runNextAutonomousGoal(
     const currentClaimed = recoverableWake(db, goalId);
     if (current.status !== "active") return false;
     if (currentClaimed) {
-      recoverUnreconciledWake(db, current, currentClaimed);
+      db.runWithLockFence(laneHandle, () => {
+        if (getAutonomousGoal(db, goalId).status === "active") recoverUnreconciledWake(db, current, currentClaimed);
+      });
       const recovered = getAutonomousGoal(db, goalId);
       if (recovered.status !== "active" && onCycleReconciled) {
         // A non-terminal recovery stays quiet (the next cycle reports), but a
@@ -591,18 +594,22 @@ export async function runNextAutonomousGoal(
     if (current.cycle >= current.maxCycles) {
       // Re-check the budget at the one place a new Run is claimed so a
       // concurrent wake can never start a Run beyond maxCycles.
-      db.runInTransaction(() => {
+      db.runWithLockFence(laneHandle, () => {
+        if (getAutonomousGoal(db, goalId).status !== "active") return;
         db.raw.prepare("UPDATE autonomous_goals SET status = 'budget_exhausted', updated_at = CURRENT_TIMESTAMP WHERE goal_id = ? AND status = 'active'").run(goalId);
         db.raw.prepare("UPDATE event_receipts SET status = 'cancelled', error_class = 'budget_exhausted' WHERE id = ? AND status = 'received' AND event_kind = ?").run(currentWake.id, AUTONOMOUS_EVENT_KIND);
         retirePendingSupervisorInputs(db, goalId, "budget_exhausted");
       });
       return false;
     }
-    const claim = claimWakeAndRun(db, goalId, currentWake.id);
+    const claim = claimWakeAndRun(db, goalId, currentWake.id, laneHandle);
     if (!claim) return false;
     const { runId, supervisorInputs } = claim;
     const eventStore = new EventStore(db, { surfaceIdentity: AUTONOMOUS_RUN_SURFACE, chatKey: goalChatKey(goalId) }, runId);
     const dispositionChannel = createAutonomyDispositionChannel(runId);
+    const mayContinueRecovery = () => db.ownsLock(laneHandle) &&
+      db.getRun(runId)?.status === "running" && getAutonomousGoal(db, goalId).status === "active" &&
+      !isShutdownRequested();
     let responseText: string | undefined;
     let disposition: AutonomyDispositionRecord | null = null;
     let error: string | undefined;
@@ -616,21 +623,28 @@ export async function runNextAutonomousGoal(
         runId,
         eventContext: { runId, bot: current.bot, chatId: goalChatKey(goalId), chatKey: goalChatKey(goalId), threadId: undefined, serviceId: laneHandle.serviceId, acquisitionId: laneHandle.acquisitionId },
         collect: (event) => event.type === "run.completed" ? eventStore.queueCompleted(event) : eventStore.collect(event),
-        onProviderExecutionStarted: () => dispositionChannel.reset(),
+        mayContinueRecovery,
+        onProviderExecutionStarted: () => {
+          if (!mayContinueRecovery()) throw new Error("autonomous Run authority lost");
+          dispositionChannel.reset();
+        },
       };
       try {
+        if (!mayContinueRecovery()) throw new Error("autonomous Run authority lost");
         const result = await engine.executeSurfaceNeutralTurn(input);
         responseText = result.text;
         disposition = dispositionChannel.read();
       } catch (err) {
         error = err instanceof Error ? err.message : String(err);
-      } finally {
-        eventStore.finalize();
       }
     } finally {
       dispositionChannel.cleanup();
     }
-    const outcome = reconcile(db, current, currentWake, runId, responseText, disposition, error);
+    const outcome = db.runWithLockFence(laneHandle, () => {
+      eventStore.finalize();
+      return reconcile(db, current, currentWake, runId, responseText, disposition, error);
+    });
+    await db.settleLaneRun(laneHandle, runId);
     if (onCycleReconciled) {
       try {
         const after = getAutonomousGoal(db, goalId);
@@ -690,17 +704,14 @@ export async function cancelAutonomousGoal(
   reason: string,
   options?: { killRunOwnedDescendants?: (runId: string) => Promise<unknown> },
 ): Promise<AutonomousGoal> {
-  const goal = getAutonomousGoal(db, goalId);
-  if (goal.status !== "active") return goal;
-  const kill = options?.killRunOwnedDescendants ?? killRunOwnedDescendants;
-  const latestRun = db.raw.prepare("SELECT run_id, status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at DESC LIMIT 1").get(goalChatKey(goalId)) as { run_id?: string; status?: string } | undefined;
-  if (latestRun?.run_id && latestRun.status === "running") {
-    const fenced = db.updateRunCancelled(latestRun.run_id, reason);
-    if (!fenced) return getAutonomousGoal(db, goalId);
-    await kill(latestRun.run_id);
-    return getAutonomousGoal(db, goalId);
-  }
-  db.runInTransaction(() => {
+  const runId = db.runInTransaction(() => {
+    const goal = getAutonomousGoal(db, goalId);
+    if (goal.status !== "active") return null;
+    const wake = recoverableWake(db, goalId);
+    const run = wake?.run_id ? db.getRun(wake.run_id) : null;
+    if (run?.surface_identity === AUTONOMOUS_RUN_SURFACE && run.chat_id === goalChatKey(goalId) && run.status === "running") {
+      return db.updateRunCancelled(run.run_id, reason) ? run.run_id as string : null;
+    }
     const nextEvidence = boundedEvidence(goal, `cancelled: ${reason}`);
     const result = db.raw.prepare("UPDATE autonomous_goals SET status = 'cancelled', evidence_json = ?, updated_at = CURRENT_TIMESTAMP WHERE goal_id = ? AND status = 'active'")
       .run(JSON.stringify(nextEvidence), goalId);
@@ -708,7 +719,9 @@ export async function cancelAutonomousGoal(
       db.raw.prepare("UPDATE event_receipts SET status = 'cancelled', error_class = 'owner_stopped' WHERE source = 'autonomous' AND status = 'received' AND json_extract(payload_json, '$.goalId') = ?")
         .run(goalId);
     }
+    return null;
   });
+  if (runId) await (options?.killRunOwnedDescendants ?? killRunOwnedDescendants)(runId);
   return getAutonomousGoal(db, goalId);
 }
 

@@ -32,6 +32,54 @@ describe("detached steering containment", () => {
   beforeEach(() => { db = openDb(":memory:"); });
   afterEach(() => { db.close(); vi.restoreAllMocks(); });
 
+  it("contains a committed amendment before asynchronous snapshot cleanup can revoke submission authority", async () => {
+    const lane = db.acquireLock(surface, chatKey)!;
+    db.insertRun("original", { surfaceIdentity: surface, chatKey }, "claude", lane);
+    const coordinator = executionLaneCoordinator(db, surface);
+    let authorised = true;
+    coordinator.setAugmentedTask(key, {
+      runId: "original", prompt: "original objective", attachments: [], authorised: () => authorised,
+    });
+    const id = db.enqueueMsg(surface, chatKey, {
+      prompt: "amendment", chatId: 100, chatType: "private",
+    });
+    let cleanupStarted!: () => void;
+    const cleaning = new Promise<void>(resolve => { cleanupStarted = resolve; });
+    let finishCleanup!: () => void;
+    const cleanupGate = new Promise<void>(resolve => { finishCleanup = resolve; });
+    let finishContainment!: () => void;
+    const containmentGate = new Promise<void>(resolve => { finishContainment = resolve; });
+    const contained = vi.fn();
+    const pending = augmentQueuedMessages(db, lane, "original", {
+      project: vi.fn(),
+      prepareAttachments: async () => ({
+        attachments: [],
+        cleanup: async committed => {
+          expect(committed).toBe(true);
+          authorised = false;
+          cleanupStarted();
+          await cleanupGate;
+        },
+      }),
+      contain: mode => coordinator.requestCancellation(key, mode, () => {}, async record => {
+        contained(record.mode);
+        await containmentGate;
+      }).promise,
+    });
+    try {
+      await cleaning;
+      expect(db.getAugmentContext(id)).toEqual({ activePrompt: "original objective" });
+      expect(coordinator.getCancellation(key)?.mode).toBe("augment");
+      expect(contained).toHaveBeenCalledExactlyOnceWith("augment");
+    } finally {
+      finishCleanup();
+      finishContainment();
+      await pending;
+    }
+    expect(db.getAugmentContext(id)).toEqual({ activePrompt: "original objective" });
+    expect(db.pendingMsgCount(surface, chatKey)).toBe(1);
+  });
+
   it.each(["revoked authority", "final delivery", "Stop", "successor Run", "successor acquisition"] as const)(
     "contains only the original owner after a detached acknowledgement: %s", async (race) => {
       const lane = db.acquireLock(surface, chatKey)!;

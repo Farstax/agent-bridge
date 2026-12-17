@@ -91,7 +91,6 @@ import {
   waitForForeignLaneRelease,
   type ExecutionLaneCoordinator,
   type LaneCancellation,
-  type AdmittedCancellation,
   type PreProviderIngressScope,
   type SteeredTurn,
     type LaneDrainer,
@@ -1615,13 +1614,6 @@ export class BridgeEngine {
   /** Stop or interrupt owns the lane's current execution. */
   private _isCancelling(executionLane: string): boolean {
     return this.laneCoordinator.hasCancellation(executionLane) || this.laneCoordinator.isAborted(executionLane);
-  }
-
-  /** Shared Core fallback for a surface with an outer durable Run owner. */
-  async resumeAmendedObjective(chatKey: string, run: AdmittedCancellation): Promise<void> {
-    const cancellation = this.laneCoordinator.requestAdmittedCancellation(this._executionLane(chatKey), "augment", run);
-    await cancellation.promise;
-    await run.done;
   }
 
   /** Contain the lane's current execution. Starts at once: no steering call,

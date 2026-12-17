@@ -224,8 +224,9 @@ type AugmentRow = ReturnType<BridgeDb["dequeueMsgs"]>[number];
 type SteeredRows = ReturnType<BridgeDb["claimSteerableMsgs"]>;
 
 /** Core owns the entire accepted augment decision. Transports only project
- * evidence and prepare/retire their own attachments. Cancellation is requested
- * after serialization, because provider settlement itself waits for steering. */
+ * evidence and prepare/retire their own attachments. Committed amendments
+ * request cancellation synchronously; await containment outside serialization
+ * because provider settlement itself waits for steering. */
 export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHandle, runId: string, options: {
   queueId?: number;
   mayBegin?: () => boolean;
@@ -235,7 +236,6 @@ export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHan
     attachments: readonly string[];
     cleanup: (committed: boolean) => Promise<void>;
   } | null>;
-  onAmended?: () => void;
   contain: (mode: "augment" | "interrupt") => Promise<void>;
 }): Promise<AugmentRow | null> {
   const coordinator = executionLaneCoordinator(db, lane.surface);
@@ -247,14 +247,13 @@ export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHan
       run?.status === "running" && run.surface_identity === lane.surface && run.chat_id === lane.chatKey &&
       db.ownsLock(lane);
   };
-  const current = () => ownsRun() && !coordinator.hasCancellation(key) && !coordinator.isAborted(key) &&
+  const mayBegin = () => ownsRun() && !coordinator.hasCancellation(key) && !coordinator.isAborted(key) &&
     !coordinator.hasFinalDelivery(key) && !db.getSetting(remoteStopKey(runId)) &&
     (lane.surface !== "acp:outward" || !db.getSetting(stopFenceKey(lane.chatKey))) &&
-    task?.authorised?.() !== false;
-  const mayBegin = () => current() && options.mayBegin?.() !== false;
+    task?.authorised?.() !== false && options.mayBegin?.() !== false;
   const leading = () => db.leadingAugmentMsgs(lane, task?.actorId, task?.activeRowIds, options.queueId);
   const result = await coordinator.steerInOrder(key, async () => {
-    if (!task || !mayBegin()) return null;
+    if (!task) return null;
     const fallback = async () => {
       // While private snapshot bytes are read, claim the exact row so Stop
       // defers deletion until its lane has settled. No new durable state.
@@ -265,13 +264,13 @@ export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHan
         if (options.prepareAttachments && !db.claimPendingMsgs(lane, [first.id]).length) return null;
         return first;
       });
-      if (!row) return false;
+      if (!row) return null;
       let prepared: Awaited<ReturnType<NonNullable<typeof options.prepareAttachments>>> = null;
       let committed = false;
       try {
         if (options.prepareAttachments) {
           prepared = await options.prepareAttachments(task, row);
-          if (!prepared) return false;
+          if (!prepared) return null;
         }
         committed = db.runInTransaction(() => {
           if (options.prepareAttachments) {
@@ -281,21 +280,27 @@ export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHan
           if (!mayBegin() || leading()[0]?.id !== row.id || options.accepts?.(row) === false) return false;
           return persistAugmentFallback(db, lane, task.prompt, row, prepared?.attachments ?? [...task.attachments, ...row.attachments]);
         });
-        if (committed) options.onAmended?.();
-        return committed;
+        if (!committed) return null;
+        // Submission authority was checked in the committing transaction.
+        // Register containment before asynchronous snapshot retirement.
+        const containment = (async () => {
+          try { await options.contain("augment"); }
+          catch (error) { console.warn("[steering] augment cancellation containment failed; queued follow-up retained", error); }
+        })();
+        return { mode: "augment" as const, containment, unconfirmed: null };
       } finally {
         if (options.prepareAttachments && !committed) db.releasePendingClaim(lane, row.id);
         await prepared?.cleanup(committed);
       }
     };
     const steering = coordinator.getSteering(key);
-    if (!steering) return { mode: await fallback() ? "augment" as const : null, unconfirmed: null };
+    if (!steering) return fallback();
     const rows = db.runInTransaction(() => {
       const first = leading()[0];
       if (!mayBegin() || !first || options.accepts?.(first) === false) return [];
       return db.claimSteerableMsgs(lane, task.actorId, task.activeRowIds, options.queueId);
     });
-    if (!rows.length) return { mode: leading().some(row => row.attachments.length) && await fallback() ? "augment" as const : null, unconfirmed: null };
+    if (!rows.length) return leading().some(row => row.attachments.length) ? fallback() : null;
     const { verdict, owned, detachedTurn } = await steerClaimedMessages(db, {
       lane, rows, steer: steering.steer, mayBegin,
       project: (verdict, owned) => options.project(rows, verdict, owned, steering.turn),
@@ -303,20 +308,15 @@ export async function augmentQueuedMessages(db: BridgeDb, lane: ExecutionLaneHan
     if (verdict === "injected" && steering.turn) steering.turn.recorded = true;
     if (detachedTurn) return { mode: "interrupt" as const, unconfirmed: owned ? rows[0] : null };
     if (verdict === "uncertain" || !owned) return { mode: null, unconfirmed: verdict === "uncertain" && owned ? rows[0] : null };
-    const resume = (verdict === "not_injected" || leading().some(row => row.attachments.length)) && await fallback();
-    return { mode: resume ? "augment" as const : null, unconfirmed: null };
+    return verdict === "not_injected" || leading().some(row => row.attachments.length) ? fallback() : null;
   });
   // Detached work has already crossed the provider boundary. Containment
   // needs the original Run/acquisition, not permission to submit new work.
-  if (result?.mode && (result.mode === "interrupt" ? ownsRun() : current())) {
-    const mode = result.mode;
-    if (mode === "interrupt") {
-      console.error(`[steering] provider returned "startedNewTurn" on lane ${key}; containing its provider process`);
-      void options.contain(mode).catch(error => console.error("[steering] detached steering cancellation failed", error));
-    } else {
-      try { await options.contain(mode); }
-      catch (error) { console.warn("[steering] augment cancellation containment failed; queued follow-up retained", error); }
-    }
+  if (result?.mode === "interrupt" && ownsRun()) {
+    console.error(`[steering] provider returned "startedNewTurn" on lane ${key}; containing its provider process`);
+    void options.contain("interrupt").catch(error => console.error("[steering] detached steering cancellation failed", error));
+  } else if (result?.mode === "augment") {
+    await result.containment;
   }
   return result?.unconfirmed ?? null;
 }
