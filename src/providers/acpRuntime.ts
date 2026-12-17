@@ -61,6 +61,8 @@ export interface AcpProviderSessionSettings {
   readonly meta?: Readonly<Record<string, unknown>>;
   readonly modeId?: string;
   readonly config?: readonly AcpSessionConfigRequest[];
+  /** Native capacity interpretation for the selected session route. */
+  readonly quotaFailure?: AcpTurnInput["quotaFailure"];
 }
 
 /**
@@ -131,8 +133,6 @@ export interface AcpProviderPolicy {
     env: Record<string, string | undefined>,
     attempt: 1 | 2,
   ) => { lockFile: string; mode: "shared" | "exclusive" } | null;
-  /** Provider-specific pre-dispatch capacity interpretation; Core owns recovery. */
-  readonly quotaFailure?: AcpTurnInput["quotaFailure"];
   /** Provider-specific in-band failure recognition when ACP itself returns a normal terminal response. */
   readonly detectTurnError?: (result: AcpTurnResult) => Error | null;
   readonly selectAnswer?: (
@@ -650,7 +650,7 @@ export async function runResolvedAcpProviderTurn(
         authenticateMethodId: policy.authenticateMethodId?.(effectiveEnv),
         abortRequested,
         onPromptSubmitted: (sessionId) => { promptEverSubmitted = true; submittedSessionId = sessionId; },
-        quotaFailure: policy.quotaFailure,
+        quotaFailure: sessionSettings?.quotaFailure,
         signal: io.signal,
         onSteerReady: policy.steeringSupported && options.onSteerReady
           ? (steer) => bridgeCallback(() => options.onSteerReady!(steer)) : undefined,

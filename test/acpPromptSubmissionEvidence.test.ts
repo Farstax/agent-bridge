@@ -78,22 +78,35 @@ async function failureFor(mode: string, counter?: string, events: any[] = []): P
 }
 
 describe("ACP prompt submission evidence at the runtime boundary", () => {
-  it.each([
-    ["quota-exhausted", false],
-    ["quota-model-exhausted", false],
-    ["quota-model-available", true],
-    ["quota-plan-available", true],
-    ["quota-plan-unknown", true],
-    ["quota-plan-missing", true],
-    ["quota-credit-available", true],
-    ["quota-credit-unknown", true],
-    ["quota-credit-missing", true],
-    ["quota-error", true],
-    ["quota-timeout", true],
-    ["quota-unsupported", true],
-  ] as const)("uses native quota before prompt dispatch: %s", async (mode, submitted) => {
+  it.each<{
+    mode: string;
+    submitted: boolean;
+    probe?: boolean;
+    override?: Record<string, string>;
+  }>([
+    { mode: "quota-exhausted", submitted: false },
+    { mode: "quota-model-exhausted", submitted: false },
+    { mode: "quota-model-available", submitted: true },
+    { mode: "quota-plan-available", submitted: true },
+    { mode: "quota-plan-unknown", submitted: true },
+    { mode: "quota-plan-missing", submitted: true },
+    { mode: "quota-credit-available", submitted: true },
+    { mode: "quota-credit-unknown", submitted: true },
+    { mode: "quota-credit-missing", submitted: true },
+    { mode: "quota-error", submitted: true },
+    { mode: "quota-timeout", submitted: true },
+    { mode: "quota-unsupported", submitted: true, probe: false },
+    // The sessionless quota endpoint can still report an exhausted ChatGPT
+    // subscription when the selected provider/payment route is a different one.
+    { mode: "quota-explicit-provider", submitted: true, probe: false, override: { MODEL_PROVIDER: "gateway" } },
+    { mode: "quota-explicit-config", submitted: true, probe: false, override: { CODEX_CONFIG: '{"model_provider":"gateway"}' } },
+    { mode: "quota-explicit-auth", submitted: true, probe: false, override: { DEFAULT_AUTH_REQUEST: '{"methodId":"api-key"}' } },
+    { mode: "quota-explicit-key", submitted: true, probe: false, override: { CODEX_API_KEY: "test-key" } },
+    { mode: "quota-alternative-key", submitted: true, probe: false, override: { OPENAI_API_KEY: "test-key" } },
+  ])("uses native quota before prompt dispatch: $mode", async ({ mode, submitted, probe = true, override }) => {
     const dir = mkdtempSync(join(tmpdir(), "acp-quota-evidence-"));
     const promptCounter = join(dir, "prompt");
+    const quotaCounter = join(dir, "quota");
     try {
       let error: unknown;
       try {
@@ -101,13 +114,14 @@ describe("ACP prompt submission evidence at the runtime boundary", () => {
           ...request, model: "selected-model", modelRequired: true,
         }, process.cwd(), {
           timeoutMs: 20_000, idleTimeoutMs: 20_000,
-          contextEnv: { SCRIPTED_ACP_MODE: mode, SCRIPTED_ACP_PROMPT_COUNTER: promptCounter },
+          contextEnv: { ...override, SCRIPTED_ACP_MODE: mode, SCRIPTED_ACP_PROMPT_COUNTER: promptCounter, SCRIPTED_ACP_QUOTA_COUNTER: quotaCounter },
           suppressTransientRetry: true,
         }, { conversationId: mode, runId: mode });
       } catch (failure) { error = failure; }
       expect(error).toBeInstanceOf(Error);
       expect(readProviderFailureEvidence(error)).toMatchObject({ promptSubmitted: submitted });
       expect(existsSync(promptCounter)).toBe(submitted);
+      expect(existsSync(quotaCounter)).toBe(probe);
       if (!submitted) {
         expect(decideProviderRecovery("codex", error as Error).reason).toBe("capacity");
       } else {
@@ -136,7 +150,7 @@ describe("ACP prompt submission evidence at the runtime boundary", () => {
     const result = await runAcpTurn({
       peer, providerId: "codex", cwd: process.cwd(), conversationId: "stop", runId: "stop",
       existingAcpSessionId: null, prompt: "must not submit", executionMode: "trusted",
-      quotaFailure: codexAcpPolicy.quotaFailure, abortRequested: () => stopped,
+      quotaFailure: codexAcpPolicy.sessionSettings?.(request, {}).quotaFailure, abortRequested: () => stopped,
     });
     expect(stopped).toBe(true);
     expect(result.stopReason).toBe("cancelled");

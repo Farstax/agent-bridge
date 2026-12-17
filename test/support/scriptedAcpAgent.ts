@@ -39,6 +39,8 @@ const app = acp.agent({ name: "scripted-acp-agent" })
     return { configOptions: modelOptions() };
   })
   .onRequest(acp.methods.agent.quota.status, async () => {
+    const quotaCounter = process.env.SCRIPTED_ACP_QUOTA_COUNTER;
+    if (quotaCounter) writeFileSync(quotaCounter, "read");
     if (mode === "quota-error") throw new Error("quota read unavailable");
     if (mode === "quota-timeout") await new Promise<void>(() => {});
     if (mode === "quota-unsupported") throw new Error("quota was not advertised");
