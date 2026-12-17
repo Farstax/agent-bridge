@@ -261,6 +261,40 @@ describe("outward ACP busy-message admission over real stdio", () => {
     } finally { observed.close(); }
   }, 60000);
 
+  it("does not steer a later local augment past an earlier attachment accepted by another process", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    await a.request("_agent-bridge/commands/run", {
+      sessionId: sid, cwd: root, command: "queue_mode", select: "queue_mode:augment",
+    });
+    const first = prompt(a, sid, "hold:steer");
+    try {
+      await waitFor(() => executions().length === 1);
+      const b = agent(); await b.initialize();
+      const file = { type: "resource", resource: { uri: "file:///earlier.txt", mimeType: "text/plain", text: "earlier attachment" } };
+      const earlier = await prompt(b, sid, "earlier accepted work", OPT_IN, [file]);
+      expect(earlier.result._meta["agent-bridge"]).toMatchObject({ outcome: "queued", position: 1 });
+      release("steering-rpc");
+      const later = await prompt(a, sid, "later instruction", OPT_IN);
+      expect(later.result._meta["agent-bridge"].outcome).toBe("queued");
+      expect(existsSync(join(control, "steering.log"))).toBe(false);
+      const store = openDb(dbPath, { databaseRole: "interactive" });
+      try {
+        const conversationId = new OutwardAcpSessionRepository(store.raw).get(sid)!.conversationId;
+        const rows = store.dequeueMsgs("acp:outward", conversationId);
+        expect(rows.map(row => row.prompt)).toEqual(["earlier accepted work\n\n[Attached file: 01-earlier.txt]", "later instruction"]);
+        expect(store.getAugmentContext(rows[1].id)).toBeNull();
+      } finally { store.close(); }
+      release("steer");
+      expect((await first).result.stopReason).toBe("end_turn");
+      await waitFor(() => executions().length === 3);
+      expect(executions().slice(1).map(run => [run.prompt, run.attachments])).toEqual([
+        ["earlier accepted work\n\n[Attached file: 01-earlier.txt]", ["earlier attachment"]],
+        ["later instruction", []],
+      ]);
+    } finally { release("steer"); release("steering-rpc"); }
+  }, 60000);
+
   it("retains the accepted-at time when an augment message is steered into an active Run", async () => {
     const a = agent(); await a.initialize();
     const sid = await session(a);
