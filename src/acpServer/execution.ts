@@ -938,7 +938,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const laneKey = executionLane(input.session.conversationId);
     // One exact-owner retirement, after durable terminal settlement. It can
     // run before slow transport delivery; the finally path must not repeat it.
-    const retireOwner = async () => {
+    const retireOwner = async (phase: "before-delivery" | "finally") => {
       if (ownerRetired) return;
       if (signalAbort) input.signal.removeEventListener("abort", signalAbort);
       signalAbort = null;
@@ -952,7 +952,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       coordinator.clearAugmentedTask(laneKey, runId);
       if (active && this.active.get(input.session.conversationId) === active) this.active.delete(input.session.conversationId);
       if (!queued) {
-        try { db.unlock(lane); } catch { /* the durable lane owner determines recovery */ }
+        try { db.unlock(lane); }
+        catch (error) {
+          // Preserve the normal-path failure and its existing finally retry.
+          // Only the final attempt leaves recovery to the durable lane owner.
+          if (phase === "before-delivery") throw error;
+        }
       }
       ownerRetired = true;
       active?.finishDone();
@@ -1372,7 +1377,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           console.warn("[acp:outward] could not reclaim cancelled Desk artifacts");
         });
       }
-      await retireOwner();
+      await retireOwner("before-delivery");
       if (!cancelled && result.text && !previewEmitted) {
         enqueueUpdate({
           sessionUpdate: "agent_message_chunk",
@@ -1513,7 +1518,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           }),
         (attempt, error) => console.error(`[acp:outward] final Run settlement failed runId=${runId} attempt=${attempt}`, error),
       );
-      await retireOwner();
+      await retireOwner("finally");
       // Private snapshot cleanup remains tied to the queued reader's lifetime,
       // not to the outer Run's completion signal or transport delivery.
       if (queued?.retainedId && !db.ownsPendingClaim(lane, queued.id)) {
