@@ -41,6 +41,14 @@ describe("provider recovery verdict", () => {
   it("recognizes genuinely shared capacity wording without a second provider classification", () => {
     expect(classifyProviderError("claude", new Error("session limit reached")).kind).toBe("capacity_exhausted");
     expect(classifyProviderError("codex", new Error("rate limit exceeded")).kind).toBe("capacity_exhausted");
+    expect(classifyProviderError("claude", new Error("MODEL_CAPACITY_EXHAUSTED")).kind).toBe("capacity_exhausted");
+    for (const provider of ["claude", "agy"] as const) {
+      const error = Object.assign(tagged("root capacity rejection", true), { data: { codexErrorInfo: "usageLimitExceeded" } });
+      expect(decideProviderRecovery(provider, error).reason).toBe("capacity");
+      expect(readProviderFailureEvidence(error)?.promptSubmitted).toBe(true);
+    }
+    const agyQuota = Object.assign(tagged("Individual quota reached", true), { data: { codexErrorInfo: "usageLimitExceeded" } });
+    expect(classifyProviderError("agy", agyQuota)).toMatchObject({ kind: "capacity_exhausted", accountWide: true });
   });
   it("makes an evidenced provider failure eligible for inspection-first recovery", () => {
     expect(decideProviderRecovery("codex", tagged("Internal error: boom", false)))

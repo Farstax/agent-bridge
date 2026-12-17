@@ -6,6 +6,7 @@ const CLAUDE_OAUTH_REFRESH_CONTENTION_PATTERN = /another Claude Code process is 
 
 // Shared provider-origin wording must not require scanning other providers.
 const SHARED_CAPACITY_PATTERNS: readonly RegExp[] = [
+  /MODEL_CAPACITY_EXHAUSTED/,
   /No capacity available/i,
   /RESOURCE_EXHAUSTED/,
   /quota (?:reached|exceeded)/i,
@@ -17,7 +18,7 @@ const SHARED_CAPACITY_PATTERNS: readonly RegExp[] = [
 ];
 
 const CAPACITY_PATTERNS: Partial<Readonly<Record<ProviderId, readonly RegExp[]>>> = {
-  codex: [/MODEL_CAPACITY_EXHAUSTED/, /rateLimitExceeded/, /\bresets\b/i],
+  codex: [/rateLimitExceeded/, /\bresets\b/i],
   claude: [/overloaded_error/i, /\bOverloaded\b/],
   agy: [/\bresets\b/i],
   grok: [/\b402\b.*Payment Required/i, /usage balance exhausted/i],
@@ -175,9 +176,19 @@ function classifyAcpOpenCodeErrorName(data: AcpStructuredErrorData): ProviderErr
 
 export function classifyProviderError(providerId: ProviderId, error: Error | string): ProviderErrorClassification {
   const data = acpErrorData(error);
-  if (providerId === "codex" && data?.codexErrorInfo !== undefined) {
+  const message = data
+    ? [typeof error === "string" ? error : error.message, data.message, data.details, data.additionalDetails]
+      .filter((part): part is string => Boolean(part))
+      .join("\n")
+    : typeof error === "string" ? error : error.message;
+  const accountQuota = providerId === "agy" ? /Individual quota reached/i : providerId === "claude" ? /hit your (?:session|weekly) limit/i : null;
+  // The existing ACP adapter deliberately normalises root capacity signals
+  // (including Claude and AGY) into this structured field. Do not rescan
+  // foreign provider text or interpret capacity as non-execution.
+  if (data?.codexErrorInfo !== undefined) {
     const structured = classifyAcpCodexErrorInfo(data);
-    if (structured) return structured;
+    if (structured) return structured.kind === "capacity_exhausted" && accountQuota?.test(message)
+      ? { ...structured, accountWide: true } : structured;
   }
   if (providerId === "opencode" && data?.errorName !== undefined) {
     const structured = classifyAcpOpenCodeErrorName(data);
@@ -186,16 +197,10 @@ export function classifyProviderError(providerId: ProviderId, error: Error | str
   if (providerId === "claude" && isClaudeOAuthRefreshContention(error)) {
     return { kind: "transient", reason: CLAUDE_OAUTH_REFRESH_CONTENTION_PATTERN.source };
   }
-  const message = data
-    ? [typeof error === "string" ? error : error.message, data.message, data.details, data.additionalDetails]
-      .filter((part): part is string => Boolean(part))
-      .join("\n")
-    : typeof error === "string" ? error : error.message;
 
   const authReason = matchReason(message, AUTH_PATTERNS);
   if (authReason) return { kind: "auth_required", reason: authReason };
 
-  const accountQuota = providerId === "agy" ? /Individual quota reached/i : providerId === "claude" ? /hit your (?:session|weekly) limit/i : null;
   if (accountQuota?.test(message)) return { kind: "capacity_exhausted", reason: accountQuota.source, accountWide: true };
   const capacityReason = matchReason(message, SHARED_CAPACITY_PATTERNS)
     ?? matchReason(message, CAPACITY_PATTERNS[providerId] ?? []);

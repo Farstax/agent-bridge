@@ -155,10 +155,8 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         const providerInput: SurfaceNeutralTurnInput = {
           ...input,
           sessionId: attemptMode === "retry" && retained?.provider === provider ? retained.result.sessionId : input.sessionId,
-          prompt: failures.length === 0 ? input.prompt : (attemptMode === "fallback" ? prependProviderFallbackContinuation : (prompt: string) => prompt)([
+          prompt: failures.length === 0 ? input.prompt : prependProviderFallbackContinuation([
             "[Agent Bridge provider recovery]",
-            "Original objective follows below. Inspect previous tool actions, repository state, artifacts and durable outcomes before any side effect; inspect durable conversation/Run evidence. Inspect earlier tool effects and reconcile them against the original objective.",
-            "Preserve verified progress and perform only unfinished work. Do not retry an action whose result is uncertain without inspecting it first.",
             ...(failures.length <= 3 ? failures : [failures[0], ...failures.slice(-2)])
               .map((failure) => "Previous provider error: " + failure),
             "Sanitised original error: " + failures[0],
@@ -310,7 +308,8 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
               providerRetryDelayMs = possiblyExecuted || invalidSession ? undefined
                 : providerIdForBotName(provider) === "claude" && isClaudeOAuthRefreshContention(failure)
                   ? CLAUDE_OAUTH_REFRESH_RETRY_DELAY_MS : TRANSIENT_RETRY_DELAY_MS;
-              attemptMode = possiblyExecuted || invalidSession || providerInput.freshProviderSession ? "recovery" : "retry";
+              attemptMode = possiblyExecuted || invalidSession || providerInput.freshProviderSession
+                || (providerInput.requireBoundProviderSession && decision.classification.kind === "unknown") ? "recovery" : "retry";
             }
             if (attemptMode === "retry") {
               if (options.db.getRun(input.runId)?.status === "running") {
