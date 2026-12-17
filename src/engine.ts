@@ -736,7 +736,7 @@ export class BridgeEngine {
         await this.sendText(chatId, { text: "Could not download all attachments. Please upload the album again.", message_thread_id: threadId });
         return "failed";
       }
-       try {
+      try {
         return await this._executeAndSend({
           rawPrompt: prompt, chatId, chatKey, chatType: primaryMessage.delivery.chatType, threadId, userId, hookCtx,
           attachments, queueOnly: primaryMessage.queueOnly === true, scheduledOccurrenceKeys, preProviderScope,
@@ -995,7 +995,7 @@ export class BridgeEngine {
         return { admission: result, policy };
       });
       if (!accepted) return "fenced";
-      const { admission, policy: { action, blocked } } = accepted;
+      const { admission, policy: { action, blocked, mode } } = accepted;
       if (admission.kind === "full") {
         await this.sendText(chatId, { text: `⏳ Queue is full (max ${MAX_QUEUE_DEPTH}). Please wait.`, message_thread_id: threadId });
         return "failed";
@@ -1009,7 +1009,7 @@ export class BridgeEngine {
           const notice = this.sendText(chatId, { text: `⏹️ Interrupting current work...`, message_thread_id: threadId })
             .catch((error) => console.warn(`[${this.kind}] interrupt notice failed`, error));
           await Promise.all([interrupted, notice]);
-        } else if (blocked === "stop" && !queueOnly) {
+        } else if (blocked === "stop" && mode === "interrupt") {
           // Join existing Stop settlement without requesting another cancellation.
           await this.laneCoordinator.getCancellation(this._executionLane(chatKey))?.promise;
         }

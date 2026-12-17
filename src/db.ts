@@ -627,6 +627,7 @@ export class BridgeDb {
    * Only the oldest queued work or an authorised capacity successor may pass
    * earlier rows. Recovery remains the responsibility of the existing owner. */
   acquireMessageLane(surface: string, chatKey: string, allowEarlierRows = false): ExecutionLaneHandle | null {
+    assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
       if ((!allowEarlierRows && this.pendingMsgCount(surface, chatKey) > 0) ||
           this.listRunningRuns(surface).some(run => run.chat_id === chatKey)) return null;
