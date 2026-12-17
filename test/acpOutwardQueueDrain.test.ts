@@ -1434,7 +1434,16 @@ describe("outward ACP durable queue ownership", () => {
       await a;
       const wait = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
       expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE)).toMatchObject([{ id: wait.id, state: "pending", capacityWait: true }]);
+      for (const busyMessages of [false, true]) {
+        await expect(worker.execute({ session: f.session, prompt: "later request", busyMessages, requestId: "later",
+          signal: new AbortController().signal, onUpdate: () => undefined })).rejects.toMatchObject({ code: -32002 });
+      }
+      expect(ran).toHaveLength(1);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, identity.chatKey)).toBe(1);
       const claimed = claimDueRunContinuation(f.db, wait.id, Date.parse(wait.dueAt) + 1, { runId: "capacity-worker" })!;
+      await expect(worker.execute({ session: f.session, prompt: "wrong claimant",
+        capacityResume: { id: wait.id, claimToken: "wrong-token" },
+        signal: new AbortController().signal, onUpdate: () => undefined })).rejects.toMatchObject({ code: -32002 });
       const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
       expect(await resumeOutwardCapacityWait(f.db, lookup, worker, claimed)).toBe(true);
       expect(outwardCapacityCompletionProven(f.db, claimed)).toBe(true);

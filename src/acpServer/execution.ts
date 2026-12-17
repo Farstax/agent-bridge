@@ -17,7 +17,7 @@ import { loadBotsConfig, resolveExecutionCapacityConfig, resolveExecutionMode } 
 import { acquireRunExecutionCapacity, openExecutionCapacityCoordinator, ProviderExecutionCapacityError, type RunExecutionCapacity } from "../executionCapacity.js";
 import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import { prependAugmentContinuation, prependProviderFallbackContinuation } from "../promptWrapping.js";
-import { refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
+import { messageAdmissionPolicy, refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type DiscardedPendingMessage } from "../db.js";
 import { admitCollaborationResumptions, authorisedOutwardCollaboration, collaborationTaskExecution, collaborationBindingIdentity, recordOutwardCollaborationTurn } from "../workstreamCollaboration.js";
 import type { ExecutionLaneHandle } from "../db.js";
@@ -741,46 +741,39 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
       this.reconcileStopFences();
     }
-    if (db.getSetting(stopFenceKey(conversationId))) {
-      // Stop cancelled earlier work, not fresh opted-in user instructions.
-      // Keep their admission durable; Run creation stays fenced until cancellation settles.
-      if (optedIn && !input.ordinaryResume) return this.queueBehindActive(input);
-      throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Stop is still pending", { sessionId: input.session.sessionId });
-    }
-    if (hasPendingCapacityWait(db, OUTWARD_ACP_SURFACE, input.session.conversationId, input.capacityResume?.id)) {
-      if (input.ordinaryResume && requeueClaimedOrdinaryWake(db, input.ordinaryResume.id,
-          input.ordinaryResume.claimToken, Date.now(), HOST_CAPACITY_RETRY_SECONDS)) throw new OutwardCapacityRetry();
-      throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Workstream is awaiting provider capacity");
-    }
     const requestToken = optedIn && input.requestId ? randomUUID() : null;
     const reservationKey = input.requestId ? queueReservationKey(requestKey(input.session, input.requestId)) : null;
-    const acquire = () => requestToken && input.requestId && reservationKey
-      ? db.acquireLaneForIdempotentRequest(
-        OUTWARD_ACP_SURFACE, conversationId, requestKey(input.session, input.requestId),
-        reservationKey, queueReceiptKey(requestKey(input.session, input.requestId)),
-        queueRunLinkKey(requestKey(input.session, input.requestId)), requestToken,
-      )
-      : db.acquireLock(OUTWARD_ACP_SURFACE, conversationId);
+    const capacityResume = input.capacityResume && { ...input.capacityResume, sessionId: input.session.sessionId };
     const locallyOwned = () => this.active.has(conversationId);
-    const authorisedCapacitySuccessor = input.capacityResume && listRunContinuations(db, OUTWARD_ACP_SURFACE).some((wait) =>
-      wait.id === input.capacityResume!.id && wait.claimToken === input.capacityResume!.claimToken &&
-      wait.state === "claimed" && wait.capacityWait && wait.chatKey === conversationId &&
-      wait.outward?.sessionId === input.session.sessionId);
+    const acquire = () => db.runInTransaction(() => {
+      const policy = messageAdmissionPolicy(db, OUTWARD_ACP_SURFACE, conversationId, "queue", true, capacityResume);
+      const lane = policy.blocked || locallyOwned() ? null : requestToken && input.requestId && reservationKey
+        ? db.acquireLaneForIdempotentRequest(
+          OUTWARD_ACP_SURFACE, conversationId, requestKey(input.session, input.requestId),
+          reservationKey, queueReceiptKey(requestKey(input.session, input.requestId)),
+          queueRunLinkKey(requestKey(input.session, input.requestId)), requestToken,
+        )
+        : db.acquireMessageLane(OUTWARD_ACP_SURFACE, conversationId, policy.capacitySuccessor);
+      return { lane, blocked: policy.blocked };
+    });
     try {
-      // This process may still be containing the previous Run past its lane lease.
-      let lane = locallyOwned() ? null : acquire();
-      if (!lane && !locallyOwned() && !this.hasRunningRun(conversationId) &&
+      if (!locallyOwned() && !requestToken) db.recoverLane(OUTWARD_ACP_SURFACE, conversationId);
+      let attempt = acquire();
+      if (!attempt.lane && !attempt.blocked && !locallyOwned() && !this.hasRunningRun(conversationId) &&
           !(reservationKey && db.getSetting(reservationKey))) {
         db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
-        lane = acquire();
+        attempt = acquire();
       }
-      if (lane && (this.hasRunningRun(conversationId) ||
-          // Accepted earlier messages keep their order ahead of every new
-          // submission, including legacy clients that still fail fast. Only
-          // the exact claimed capacity successor may resume ahead of them.
-          (db.pendingMsgCount(OUTWARD_ACP_SURFACE, conversationId) > 0 && !authorisedCapacitySuccessor))) {
-        db.unlock(lane);
-        lane = null;
+      const { lane, blocked } = attempt;
+      if (blocked === "stop") {
+        // Stop cancelled earlier work, not fresh opted-in user instructions.
+        if (optedIn && !input.ordinaryResume) return this.queueBehindActive(input);
+        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Stop is still pending", { sessionId: input.session.sessionId });
+      }
+      if (blocked === "capacity") {
+        if (input.ordinaryResume && requeueClaimedOrdinaryWake(db, input.ordinaryResume.id,
+            input.ordinaryResume.claimToken, Date.now(), HOST_CAPACITY_RETRY_SECONDS)) throw new OutwardCapacityRetry();
+        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Workstream is awaiting provider capacity");
       }
       if (!lane) {
         if (input.capacityResume && db.runInTransaction(() =>
@@ -980,15 +973,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (this.closing) throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP server is closing");
         // A Stop that discarded this claimed row won: no Run may be created for it.
         if (queued && !db.ownsPendingClaim(lane, queued.id)) throw new QueuedMessageStopped();
-        if (db.getSetting(stopFenceKey(input.session.conversationId))) {
+        const policy = messageAdmissionPolicy(db, OUTWARD_ACP_SURFACE, input.session.conversationId, "queue", true,
+          input.capacityResume && { ...input.capacityResume, sessionId: input.session.sessionId });
+        if (policy.blocked === "stop") {
           if (queued) throw new QueuedMessageStopped();
           throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Stop is still pending", { sessionId: input.session.sessionId });
         }
         // Another process may have committed a capacity wait after the early
         // busy check but before this lane acquisition. Re-read it under the
         // lane fence so an ordinary continuation cannot overtake its owner.
-        if (input.ordinaryResume && hasPendingCapacityWait(db, OUTWARD_ACP_SURFACE,
-            input.session.conversationId, input.capacityResume?.id)) {
+        if (input.ordinaryResume && policy.blocked === "capacity") {
           const requeued = requeueClaimedOrdinaryWake(db, input.ordinaryResume.id,
             input.ordinaryResume.claimToken, Date.now(), HOST_CAPACITY_RETRY_SECONDS);
           const linkedQueue = db.hasPendingMessageForCorrelationKey(OUTWARD_ACP_SURFACE,
@@ -999,6 +993,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // A linked row remains Core-owned and queued; only an unqueued wake
           // needs its claim rotated back to pending here.
           return null;
+        }
+        if (policy.blocked === "capacity") {
+          if (queued) return null;
+          throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Workstream is awaiting provider capacity");
         }
         if (input.ordinaryResume) {
           const current = this.options.lookupSession?.(input.session.sessionId);
@@ -1649,7 +1647,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const { session } = input;
     // A supervised continuation must never interrupt or steer an unrelated
     // in-flight user Run, regardless of the user-selected busy-message mode.
-    const mode = input.ordinaryResume || hostCapacityWait ? "queue" : this.busyMode(session);
+    const queueOnly = Boolean(input.ordinaryResume || hostCapacityWait);
+    const replayMode = queueOnly ? "queue" : this.busyMode(session);
     const key = input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}`
       : input.requestId ? requestKey(session, input.requestId) : `acp-queue:${randomUUID()}`;
     const settled = db.getSetting(queueReceiptKey(key));
@@ -1661,10 +1660,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         const runId = db.getSetting(queueRunLinkKey(key));
         const run = runId ? db.getRun(runId) : null;
         if (run?.status === "running") return this.queueReceipt("running", { requestId: input.requestId, runId });
-        return this.queueReceipt("queued", { requestId: input.requestId, queueId: existing, position: 0, mode });
+        return this.queueReceipt("queued", { requestId: input.requestId, queueId: existing, position: 0, mode: replayMode });
       }
       return this.queueReceipt("queued", {
-        queueId: existing, mode,
+        queueId: existing, mode: replayMode,
         position,
         requestId: input.requestId,
       });
@@ -1679,19 +1678,18 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId);
       await retainOutwardAcpAttachmentsForWait(session.cwd, attachments, retainedId);
     }
-    let admission: ReturnType<BridgeDb["admitQueuedMessageOnce"]>;
-    let stopPendingAtAdmission = false;
+    let decision: { admission: ReturnType<BridgeDb["admitQueuedMessageOnce"]>; policy: ReturnType<typeof messageAdmissionPolicy> };
     try {
       // Authorisation for a queued Run commits with its single queue admission;
       // an independent worker cannot drain it between enqueue and consent.
-      admission = db.runInTransaction(() => {
+      decision = db.runInTransaction(() => {
         if (input.ordinaryResume) {
           const wake = ordinaryContinuationAdmission(db, this.identity(session), input.ordinaryResume.id, input.ordinaryResume.claimToken);
           if (!wake || wake.outwardSessionId !== session.sessionId || wake.provider !== input.ordinaryResume.provider) {
             throw new Error("outward ordinary continuation claim was cancelled or changed");
           }
         }
-        stopPendingAtAdmission = Boolean(db.getSetting(stopFenceKey(session.conversationId)));
+        const policy = messageAdmissionPolicy(db, OUTWARD_ACP_SURFACE, session.conversationId, "queue", queueOnly);
         const accepted = db.admitQueuedMessageOnce(OUTWARD_ACP_SURFACE, session.conversationId, {
           prompt: input.prompt,
           chatId: session.sessionId,
@@ -1714,12 +1712,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             db.setSetting(ordinaryConsentKey(key), "1");
           }
         }
-        return accepted;
+        return { admission: accepted, policy };
       });
     } catch (error) {
       await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
       throw error;
     }
+    const { admission, policy: { mode, action } } = decision;
     if (admission.kind !== "queued") {
       await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
       if (admission.kind === "full") {
@@ -1741,10 +1740,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
     const queueId = admission.id;
     let steered = false;
-    // Stop already owns cancellation. Do not cancel the newly accepted
-    // successor or steer it into a provider being stopped.
-    if (!input.ordinaryResume && !stopPendingAtAdmission && mode === "interrupt") await this.cancelRun(session);
-    else if (!input.ordinaryResume && !stopPendingAtAdmission && mode === "augment") {
+    if (action === "interrupt") await this.cancelRun(session);
+    else if (action === "augment") {
       try {
         steered = await this.trySteerQueued(session, queueId);
       } catch (error) {

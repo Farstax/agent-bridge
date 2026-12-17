@@ -8,8 +8,33 @@
  */
 import { EVENT_RECEIPT_CORRELATION_PREFIX, eventReceiptIds } from "./interactiveIngress.js";
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type ExecutionLaneHandle } from "./db.js";
-import { cancelPendingRunContinuation, listRunContinuations, ordinaryContinuationAdmission, ordinarySuccessorDisposition, RUN_CONTINUATION_PREFIX, settleCollaborationTask, settleRunContinuation, type RunContinuation } from "./runContinuation.js";
+import { resolveLaneBusyMessageMode, type BusyMessageMode } from "./busyMessageMode.js";
+import { executionLaneCoordinator, stopFenceKey } from "./executionLaneCoordinator.js";
+import { hasPendingCapacityWait, cancelPendingRunContinuation, listRunContinuations, ordinaryContinuationAdmission, ordinarySuccessorDisposition, RUN_CONTINUATION_PREFIX, settleCollaborationTask, settleRunContinuation, type RunContinuation } from "./runContinuation.js";
 import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
+
+/** Evaluate admission inside the same transaction as the lane or queue claim.
+ * Transport consent/defaults are inputs; only Core decides whether existing
+ * work may be interrupted or augmented. A capacity wait owns its lane until
+ * its exact claimed successor is admitted or the wait is settled. */
+export function messageAdmissionPolicy(
+  db: BridgeDb, surface: string, chatKey: string, defaultMode: BusyMessageMode, queueOnly: boolean,
+  capacityResume?: { id: string; claimToken: string; sessionId: string },
+): { blocked: "stop" | "capacity" | null; capacitySuccessor: boolean; mode: BusyMessageMode; action: BusyMessageMode } {
+  const coordinator = executionLaneCoordinator(db, surface);
+  const lane = JSON.stringify([surface, chatKey]);
+  const capacitySuccessor = Boolean(capacityResume && listRunContinuations(db, surface).some(wait =>
+    wait.id === capacityResume.id && wait.claimToken === capacityResume.claimToken &&
+    wait.state === "claimed" && wait.capacityWait && wait.chatKey === chatKey &&
+    wait.outward?.sessionId === capacityResume.sessionId));
+  const blocked = coordinator.getCancellation(lane)?.mode === "stop" ||
+    (surface === "acp:outward" && db.getSetting(stopFenceKey(chatKey))) ? "stop"
+    : hasPendingCapacityWait(db, surface, chatKey, capacitySuccessor ? capacityResume!.id : undefined) ? "capacity" : null;
+  const mode = queueOnly ? "queue" : resolveLaneBusyMessageMode(db, surface, chatKey, defaultMode);
+  const action = blocked || coordinator.hasFinalDelivery(lane) ||
+    !db.listRunningRuns(surface).some(run => run.chat_id === chatKey) ? "queue" : mode;
+  return { blocked, capacitySuccessor, mode, action };
+}
 
 export interface QueueDisposition {
   /** `uncertain`: a provider may have consumed the input; it is never retried. */

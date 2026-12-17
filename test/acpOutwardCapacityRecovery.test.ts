@@ -44,6 +44,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
     let invocations = 0;
     const executor = new BridgeOutwardAcpPromptExecutor({
       db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: (id) => repo.get(id),
+      maxConcurrentExecutions: 1, executionCapacityDb: db,
       runId: () => "ordinary-race-successor",
       createEngine: () => ({ executeSurfaceNeutralTurn: async (turn) => {
         invocations++;
@@ -55,10 +56,10 @@ describe("outward ACP durable capacity worker (#1114)", () => {
         return { text: "continued", sessionId: "ordinary-race-native-2", stopReason: "end_turn" as const };
       } }),
     });
-    const originalAcquire = db.acquireLock.bind(db);
+    const originalAcquire = db.acquireExecutionCapacity.bind(db);
     let interleaved = false;
-    const acquire = vi.spyOn(db, "acquireLock").mockImplementation((surface, chatKey) => {
-      if (!interleaved && surface === OUTWARD_ACP_SURFACE && chatKey === identity.chatKey) {
+    const acquire = vi.spyOn(db, "acquireExecutionCapacity").mockImplementation((...args) => {
+      if (!interleaved) {
         interleaved = true;
         capacity = requestRunContinuation(competingDb, {
           originRunId: "racing-capacity-origin", ...identity, provider: "codex", capacityWait: true,
@@ -66,7 +67,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
           outward: { sessionId: session.sessionId, prompt: "accepted capacity task", attachmentCount: 0 },
         }, now);
       }
-      return originalAcquire(surface, chatKey);
+      return originalAcquire(...args);
     });
     const dispatch = (wake: any) => resumeOutwardOrdinaryContinuation(db, (id) => repo.get(id), executor, wake);
     try {

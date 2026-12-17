@@ -26,7 +26,8 @@ jobs:
           node-version: 24.22.1
           cache: npm
       - run: npm ci
-      - run: npm test -- test/interactiveCapacityFallback.test.ts test/executionLaneCorrectness.test.ts -t 'holds the original admission|does not interrupt a finished turn'
+      - run: npm test -- test/interactiveCapacityFallback.test.ts test/executionLaneCorrectness.test.ts test/queueModeAcceptance.test.ts test/acpOutwardBusyMessages.test.ts test/acpOutwardQueueDrain.test.ts test/acpOutwardCapacityRecovery.test.ts test/queueDurableRecovery.test.ts test/executionCapacityProcesses.test.ts test/db.test.ts test/runContinuation.test.ts test/acpOutwardCancellationRace.test.ts test/acpAugmentSteering.test.ts
+      - run: npm run typecheck
   # #1318: two native Vitest shards (default two workers each) on separate
   # hosted runners. Vitest partitions test files, so each file runs exactly once.
   test-shard:
