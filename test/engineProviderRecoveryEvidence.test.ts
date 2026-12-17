@@ -4,6 +4,7 @@ import { BridgeEngine, type ProviderFallbackReason } from "../src/engine.js";
 import { ProviderFallbackChain } from "../src/providerFallback.js";
 import { dispatchClaimedInteractiveWithFallback, dispatchInteractiveWithFallback, setUserCliPreference } from "../src/interactiveBot.js";
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
+import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { recordRunOutcome, RunOutcomeReconciliationError } from "../src/runOutcome.js";
 import { listRunContinuations, requestRunContinuation } from "../src/runContinuation.js";
 import { createSurfaceNeutralProviderRouter } from "../src/surfaceNeutralProviderRouter.js";
@@ -188,6 +189,22 @@ describe("evidence-based provider recovery through the interactive route owner",
       expect(sourceRun).toHaveBeenCalledTimes(2);
       expect(targetRun).toHaveBeenCalledTimes(1);
       expect(texts.filter((t: string) => t === "answer from fallback")).toHaveLength(1);
+    } finally { db.close(); }
+  });
+
+  it("shares the same-provider retry between invalid-session and transient failures", async () => {
+    const db = openDb(":memory:");
+    persistProviderSession(db, { surfaceIdentity: "telegram:interactive", chatKey: "946" }, "codex", "stale-session");
+    const sourceRun = vi.fn()
+      .mockRejectedValueOnce(submitted("No conversation found with session ID: stale-session", false))
+      .mockRejectedValueOnce(submitted("socket hang up", false))
+      .mockResolvedValue({ text: "unexpected third attempt", sessionId: "wrong" });
+    try {
+      const result = await runCodexThenClaude(sourceRun, "codex", false, db);
+      expect(sourceRun).toHaveBeenCalledTimes(2);
+      expect(sourceRun.mock.calls[1][4].sessionId).toBeNull();
+      expect(result.targetRun).toHaveBeenCalledTimes(1);
+      expect(result.texts).toContain("answer from fallback");
     } finally { db.close(); }
   });
 

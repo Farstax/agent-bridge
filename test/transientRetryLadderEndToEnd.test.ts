@@ -7,18 +7,7 @@ import { openDb } from "../src/db.js";
 import type { BridgeDb } from "../src/db.js";
 import type { TelegramMessage } from "../src/types.js";
 
-// Unlike test/transientSameProviderFreshSessionRetry.test.ts (which mocks
-// runProviderInvocation and so bypasses acpRuntime.ts's own tier-1 same-session
-// retry entirely), this exercises the REAL runProviderInvocation ->
-// runAcpProviderTurn -> runResolvedAcpProviderTurn chain end to end -- tier 1
-// (same-session retry, inside runResolvedAcpProviderTurn) AND tier 2
-// (same-provider fresh-session retry, inside engine.ts) both run for real.
-// Only the two collaborators that would otherwise spawn a real child process
-// and speak real ACP wire protocol are mocked (runSupervisedStdioSession,
-// runAcpTurn), so the attempt-count assertion is a genuine end-to-end proof
-// that tier 2's fresh-session attempt does not get its own nested tier-1
-// retry (the exact gap review found: previously 4 total attempts -- 2 old
-// session + 2 fresh session -- instead of the intended 3).
+// Exercise the actual ACP runtime and Core router with only the process and wire exchange mocked.
 const runSupervisedStdioSessionMock = vi.fn(
   async (_executable: string, _args: string[], _cwd: string, _options: unknown, callback: (io: unknown) => unknown) =>
     callback({ stdin: new PassThrough(), stdout: new PassThrough(), signal: undefined }),
@@ -71,7 +60,7 @@ function makeMockClient() {
   } as any;
 }
 
-describe("end-to-end transient retry ladder: exactly 3 total attempts before fallback", () => {
+describe("end-to-end bounded Core recovery", () => {
   let dbPath: string;
   let db: BridgeDb;
 
@@ -89,7 +78,7 @@ describe("end-to-end transient retry ladder: exactly 3 total attempts before fal
     delete process.env.CODEX_ACP_COMMAND;
   });
 
-  it("a persistent transient failure produces exactly 3 real attempts (tier 1's 2 same-session + tier 2's 1 fresh-session), then falls back", async () => {
+  it("a persistent transient failure spends only one same-provider recovery retry", async () => {
     runAcpTurnMock.mockRejectedValue(new Error("Selected model is at capacity. Please try a different model."));
 
     const client = makeMockClient();
@@ -108,10 +97,7 @@ describe("end-to-end transient retry ladder: exactly 3 total attempts before fal
 
     await engine.handleMessages([makeMessage("hello")]);
 
-    // Tier 1 (same session, inside runResolvedAcpProviderTurn): 2 attempts.
-    // Tier 2 (same provider, fresh session, inside engine.ts): 1 attempt,
-    // with tier 1 suppressed for it. 2 + 1 = 3 total, not 4.
-    expect(runAcpTurnMock).toHaveBeenCalledTimes(3);
+    expect(runAcpTurnMock).toHaveBeenCalledTimes(2);
     expect(db.raw.prepare("SELECT status FROM bridge_runs").all()).toEqual([{ status: "failed" }]);
   }, 15_000);
 });

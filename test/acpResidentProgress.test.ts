@@ -162,7 +162,10 @@ describe("resident outward worker", () => {
       expect(detachedStart).not.toBeNull();
       await until(() => db.raw.prepare("SELECT 1 FROM bridge_runs WHERE surface_identity = ? AND chat_id = ? AND status = 'done'").get("acp:outward", "acp:a") !== undefined,
         `A Run did not settle: ${errors}`);
-      expect(db.raw.prepare("SELECT COUNT(*) AS n FROM execution_locks WHERE surface = ? AND chat_key = ?").get("acp:outward", "acp:a")).toMatchObject({ n: 0 });
+      // Terminal Run persistence precedes asynchronous lane settlement in the
+      // outward executor. Wait for the actual release, not just status=done.
+      await until(() => (db.raw.prepare("SELECT COUNT(*) AS n FROM execution_locks WHERE surface = ? AND chat_key = ?").get("acp:outward", "acp:a") as { n: number }).n === 0,
+        "A's settled Run did not release its lane");
       // B can claim its own slot as soon as A releases its lease.
       expect(db.raw.prepare(`SELECT claims.execution_id FROM execution_capacity_claims AS claims
         JOIN bridge_runs AS runs ON runs.run_id = claims.execution_id

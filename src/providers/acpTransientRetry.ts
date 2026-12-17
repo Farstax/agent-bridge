@@ -24,7 +24,7 @@ export type AcpTransientRetryWait = (
   abortRequested: () => boolean,
 ) => Promise<void>;
 
-async function defaultWait(delayMs: number, abortRequested: () => boolean): Promise<void> {
+export async function waitForAcpTransientRetry(delayMs: number, abortRequested: () => boolean): Promise<void> {
   let remaining = delayMs;
   while (remaining > 0) {
     if (abortRequested()) throw new AcpTransientRetryCancelledError();
@@ -83,7 +83,7 @@ export async function runWithAcpTransientRetry<T>(
       throw new AcpTransientRetryCancelledError();
     }
     try {
-      await (options.wait ?? defaultWait)(retryDelayMs, options.abortRequested);
+      await (options.wait ?? waitForAcpTransientRetry)(retryDelayMs, options.abortRequested);
     } catch (waitError) {
       await options.onRetryDecision?.(normalized, false);
       throw waitError;

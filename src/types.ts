@@ -164,14 +164,10 @@ export interface CliOptions {
   onSteerReady?: (steer: AcpSteerFn) => void;
   /** Called before ACP begins its one same-session transient successor attempt. */
   onProviderRetry?: () => void | Promise<void>;
-  /**
-   * Skip runWithAcpTransientRetry's own same-session retry for this attempt.
-   * Set by BridgeEngine's tier-2 same-provider fresh-session retry (after a
-   * tier-1 same-session retry already ran and failed) so a persistent
-   * transient error produces exactly one fresh-session attempt, not another
-   * full same-session retry cycle nested inside it.
-   */
+  /** Admitted Core Runs invoke the native adapter once; only standalone calls use native retry. */
   suppressTransientRetry?: boolean;
+  /** Core-selected pre-submission retry; the runtime performs only the wait and native credential lock. */
+  providerRetryDelayMs?: number;
 }
 
 export interface CliProcessWatchContext {

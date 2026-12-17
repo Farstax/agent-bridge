@@ -101,7 +101,7 @@ describe("bounded worktree lock wait (Desk Workstream starvation)", () => {
     expect(Date.now() - started).toBeLessThan(6_000);
     // Busy is neither provider quota nor a transport fault: no fallback, no capacity wait.
     const verdict = decideProviderRecovery("codex", outcome as Error);
-    expect(verdict).toMatchObject({ reason: null, capacityExhausted: false, transportReason: null, authRequired: false });
+    expect(verdict).toMatchObject({ reason: null });
   });
 
   it("lets independent worktrees run concurrently", async () => {

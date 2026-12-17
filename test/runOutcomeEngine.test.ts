@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { BridgeEngine } from "../src/engine.js";
 import { createSurfaceNeutralProviderRouter } from "../src/surfaceNeutralProviderRouter.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
+import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { attachProviderFailureEvidence, readProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { openDb } from "../src/db.js";
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, requestAgentBridgeOutcome } from "../src/runOutcome.js";
@@ -16,7 +17,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocked-after-retry" | "missing-twice" | "report-first" | "report-first-empty" | "report-on-reconcile-empty" | "continue-on-reconcile-empty" | "refusal-on-reconcile" | "report-continue" | "continue-no-wake" | "continue-cancelled-wake" | "continue-mismatched-wake" | "continue-mismatched-binding" | "retry-throws" | "refusal" | "continue-then-invalid-session" | "continue-then-model-fallback" | "continue-then-internal-retry", surfaceIdentity = "telegram:interactive", transportFailure = false) {
+function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocked-after-retry" | "missing-twice" | "report-first" | "report-first-empty" | "report-on-reconcile-empty" | "continue-on-reconcile-empty" | "refusal-on-reconcile" | "report-continue" | "continue-no-wake" | "continue-cancelled-wake" | "continue-mismatched-wake" | "continue-mismatched-binding" | "retry-throws" | "refusal" | "continue-then-invalid-session" | "continue-then-model-fallback" | "continue-then-internal-retry", surfaceIdentity = "telegram:interactive", transportFailure: boolean | "ambiguous" = false) {
   const dir = mkdtempSync(join(tmpdir(), "run-outcome-engine-")); dirs.push(dir);
   const path = join(dir, "bridge.sqlite");
   const db = openDb(path, { serviceId: "outcome-engine-test", runId: "process" });
@@ -37,7 +38,10 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
   let calls = 0;
   const invocation = vi.fn(async (_provider: unknown, _invocation: unknown, _cwd: unknown, options: any, request: any) => {
     calls += 1;
-    if (mode === "retry-throws" && calls === 2) throw new Error("provider quota exhausted after initial work");
+    if (mode === "retry-throws" && calls === 1) writeFileSync(join(request.outputDir, "original.txt"), "original artifact");
+    if (mode === "retry-throws" && calls === 2) throw transportFailure
+      ? attachProviderFailureEvidence(new Error("Individual quota reached"), { promptSubmitted: transportFailure === "ambiguous" })
+      : new Error("provider quota exhausted after initial work");
     if (mode === "report-first-empty") {
       requestAgentBridgeOutcome(["complete", "--evidence", "verified"], options.contextEnv);
       throw missingFinalAnswer(transportFailure ? "submitted-native-session" : "same-acp-session");
@@ -111,15 +115,14 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
 }
 
 describe("ordinary Run objective settlement", () => {
-  it("reports missing objective status independently after provider recovery and preserves the answer", async () => {
+  it("does not grant a second reconciliation after provider recovery and preserves the answer", async () => {
     const { db, engine, handle, invocation } = fixture("missing-twice");
     try {
       const result = await engine.executePromptAsync(
         "Complete the task", null, "chat", { reconciliation: { used: true } },
         () => {}, [], undefined, "run-one", null, "chat", handle,
       );
-      expect(invocation).toHaveBeenCalledTimes(2);
-      expect(invocation.mock.calls[1][4].prompt).toContain("missing outcome reconciliation");
+      expect(invocation).toHaveBeenCalledTimes(1);
       expect(result.text).toContain("Original user-facing answer");
       expect(result.text).toMatch(/completion is unconfirmed/i);
       expect(db.getRun("run-one").outcome_status).toBeNull();
@@ -142,6 +145,32 @@ describe("ordinary Run objective settlement", () => {
       expect(invocation).toHaveBeenCalledTimes(2);
       expect(successor).not.toHaveBeenCalled();
       expect(result.text).toMatch(/completion is unconfirmed/i);
+    } finally { db.close(); }
+  });
+
+  it.each([true, "ambiguous"] as const)("preserves a staged result and routes only proven unsubmitted reporting failures (%s)", async transportFailure => {
+    const { db, engine, handle, invocation } = fixture("retry-throws", "acp:outward", transportFailure);
+    const successor = vi.fn(async () => ({ text: "Inspected previous results", sessionId: "codex-session" }));
+    const retainFiles = vi.fn(async (dir: string) => {
+      expect(existsSync(join(dir, "original.txt"))).toBe(true);
+      rmSync(dir, { recursive: true, force: true });
+      return { retained: 1, discarded: 0 };
+    });
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude", "codex"],
+      engineForProvider: provider => provider === "claude" ? engine : { executeSurfaceNeutralTurn: successor },
+    });
+    try {
+      const result = await router.executeSurfaceNeutralTurn({
+        prompt: "Perform the original work", sessionId: null, chatId: 0, chatKey: "chat",
+        runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect: vi.fn(), onOutputArtifacts: retainFiles,
+        eventContext: { runId: "run-one", bot: "claude", chatId: "chat", serviceId: handle.serviceId, acquisitionId: handle.acquisitionId },
+      });
+      expect(invocation).toHaveBeenCalledTimes(2);
+      expect(retainFiles).toHaveBeenCalledTimes(1);
+      expect(successor).toHaveBeenCalledTimes(transportFailure === true ? 1 : 0);
+      if (transportFailure === true) expect(lookupProviderSession(db, { surfaceIdentity: "acp:outward", chatKey: "chat" }, "claude")).toBe("same-acp-session");
+      expect(result.text).toContain("Original user-facing answer");
     } finally { db.close(); }
   });
 

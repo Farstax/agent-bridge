@@ -8,7 +8,7 @@ export function isManagedProviderId(value: string): value is ManagedProviderId {
 }
 
 export type ProviderErrorClassification =
-  | { readonly kind: "capacity_exhausted"; readonly reason: string }
+  | { readonly kind: "capacity_exhausted"; readonly reason: string; readonly accountWide?: true }
   | { readonly kind: "auth_required"; readonly reason: string }
   | { readonly kind: "model_unavailable"; readonly reason: string }
   | { readonly kind: "transient"; readonly reason: string }

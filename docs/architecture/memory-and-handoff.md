@@ -126,7 +126,7 @@ No generated-summary call, project-memory promotion, or compaction cooldown is r
 
 When a provider reports an invalid or unusable native session, Agent Bridge clears that session and performs a bounded fresh retry with exact retained turns. The retry must not duplicate the current turn or wrap the prompt in nested handoff blocks.
 
-Provider-specific recovery rules remain owned by the provider runtime; the continuity evidence comes from retained turns.
+The Core surface-neutral provider router owns retry, alternate-model/provider selection and outcome reconciliation. Native provider adapters report evidence and execute the selected invocation. A provider-origin transient or invalid-session failure can spend one shared same-provider retry; the authorized alternate model does not reset that retry. Any successor after possible execution, including missing-outcome reporting, shares one inspection-first allowance. A prompt not submitted cannot spend that allowance; quota wording or stream silence never proves non-execution. Preserve the original staged answer and files when reporting fails. A proven account-wide quota rejection skips alternate models; existing capacity waits and native session authority remain unchanged.
 
 ## Context Helper
 

@@ -6,6 +6,7 @@ import { classifyProviderError } from "../src/providers/errorClassification.js";
 import {
   attachProviderFailureEvidence,
   readProviderFailureEvidence,
+  mergeProviderFailureEvidence,
 } from "../src/providers/failureEvidence.js";
 import { decideProviderRecovery } from "../src/providers/recoveryVerdict.js";
 import { MissingRunOutcomeError, RunOutcomeReconciliationError } from "../src/runOutcome.js";
@@ -25,26 +26,45 @@ describe("Claude weekly limit (2026-10-10 incident)", () => {
   it("requests capacity fallback instead of a same-session generic retry", () => {
     const decision = decideProviderRecovery("claude", tagged(weeklyLimit, true));
     expect(decision.reason).toBe("capacity");
-    expect(decision.freshSessionRetry).toBe(false);
   });
 });
 
 describe("provider recovery verdict", () => {
+  it("does not import another provider's private capacity wording into the actual provider", () => {
+    const error = tagged("Upgrade your plan to continue", false);
+    expect(decideProviderRecovery("cursor", error).reason).toBe("capacity");
+    expect(decideProviderRecovery("codex", error)).toMatchObject({
+      classification: { kind: "unknown" }, reason: "provider_transport_failure",
+    });
+  });
+
+  it("recognizes genuinely shared capacity wording without a second provider classification", () => {
+    expect(classifyProviderError("claude", new Error("session limit reached")).kind).toBe("capacity_exhausted");
+    expect(classifyProviderError("codex", new Error("rate limit exceeded")).kind).toBe("capacity_exhausted");
+    expect(classifyProviderError("claude", new Error("MODEL_CAPACITY_EXHAUSTED")).kind).toBe("capacity_exhausted");
+    for (const provider of ["claude", "agy"] as const) {
+      const error = Object.assign(tagged("root capacity rejection", true), { data: { codexErrorInfo: "usageLimitExceeded" } });
+      expect(decideProviderRecovery(provider, error).reason).toBe("capacity");
+      expect(readProviderFailureEvidence(error)?.promptSubmitted).toBe(true);
+    }
+    const agyQuota = Object.assign(tagged("Individual quota reached", true), { data: { codexErrorInfo: "usageLimitExceeded" } });
+    expect(classifyProviderError("agy", agyQuota)).toMatchObject({ kind: "capacity_exhausted", accountWide: true });
+  });
   it("makes an evidenced provider failure eligible for inspection-first recovery", () => {
     expect(decideProviderRecovery("codex", tagged("Internal error: boom", false)))
-      .toMatchObject({ reason: "provider_transport_failure", freshSessionRetry: true });
+      .toMatchObject({ reason: "provider_transport_failure" });
     expect(decideProviderRecovery("codex", tagged("Internal error: boom", true)))
-      .toMatchObject({ reason: "provider_transport_failure", freshSessionRetry: true });
+      .toMatchObject({ reason: "provider_transport_failure" });
   });
 
   it("does not route another provider after outcome reconciliation is exhausted", () => {
     const cause = tagged("Individual quota reached", true);
     const wrapped = new RunOutcomeReconciliationError("outcome reconciliation failed", { cause });
     expect(decideProviderRecovery("agy", wrapped)).toMatchObject({
-      classification: { kind: "capacity_exhausted" }, reason: null, capacityExhausted: false, freshSessionRetry: false,
+      classification: { kind: "capacity_exhausted" }, reason: null,
     });
     const missing = attachProviderFailureEvidence(new MissingRunOutcomeError("outcome still missing"), { promptSubmitted: true });
-    expect(decideProviderRecovery("agy", missing)).toMatchObject({ reason: null, capacityExhausted: false, freshSessionRetry: false });
+    expect(decideProviderRecovery("agy", missing)).toMatchObject({ reason: null });
     expect(decideProviderRecovery("agy", new RunOutcomeReconciliationError("validation-only")).reason).toBeNull();
   });
 
@@ -64,8 +84,8 @@ describe("provider recovery verdict", () => {
     const earlier = readProviderFailureEvidence(tagged("earlier provider failure", true));
     for (const message of ["ECONNRESET writing receipt", "permission denied storing history", "ENOENT removing artifact", "usage limit reached in local validation"]) {
       const local = new Error(message);
-      expect(decideProviderRecovery("codex", local, earlier)).toMatchObject({
-        reason: null, authRequired: false, capacityExhausted: false, freshSessionRetry: false,
+      expect(decideProviderRecovery("codex", local)).toMatchObject({
+        reason: null,
       });
     }
     const hook = new Error("permission denied");
@@ -77,7 +97,7 @@ describe("provider recovery verdict", () => {
     const error = new Error("all provider execution slots are occupied");
     error.name = "ProviderExecutionCapacityError";
     expect(decideProviderRecovery("codex", error)).toMatchObject({
-      reason: null, capacityExhausted: false, authRequired: false, transportReason: null,
+      reason: null,
     });
   });
 
@@ -86,14 +106,15 @@ describe("provider recovery verdict", () => {
       const cause = tagged("permission denied", true);
       cause.name = name;
       expect(decideProviderRecovery("codex", new RunOutcomeReconciliationError("reconciliation failed", { cause })))
-        .toMatchObject({ reason: null, capacityExhausted: false, authRequired: false });
+        .toMatchObject({ reason: null });
     }
   });
 
   it("keeps submission evidence monotonic across attempts of the same admitted action", () => {
     const laterSetupFailure = tagged("Internal error: setup failed", false);
     const earlier = readProviderFailureEvidence(tagged("first attempt died", true));
-    expect(decideProviderRecovery("codex", laterSetupFailure, earlier).reason).toBe("provider_transport_failure");
+    expect(mergeProviderFailureEvidence(earlier, readProviderFailureEvidence(laterSetupFailure))?.promptSubmitted).toBe(true);
+    expect(decideProviderRecovery("codex", laterSetupFailure).reason).toBe("provider_transport_failure");
   });
 
   it("preserves the existing categorical routes regardless of submission evidence", () => {
@@ -101,9 +122,8 @@ describe("provider recovery verdict", () => {
     expect(decideProviderRecovery("claude", tagged("Failed to authenticate", true)).reason).toBe("auth_required");
     expect(decideProviderRecovery("claude", tagged("model \"x\" not found", true)).reason).toBe("capacity");
     expect(decideProviderRecovery("codex", tagged("socket hang up", true)).reason).toBe("provider_transport_failure");
-    expect(decideProviderRecovery("codex", tagged("socket hang up", true)).freshSessionRetry).toBe(true);
     expect(decideProviderRecovery("codex", new ProviderStallError("stalled")))
-      .toMatchObject({ reason: "provider_stall", freshSessionRetry: false });
+      .toMatchObject({ reason: "provider_stall" });
     expect(decideProviderRecovery("codex", new CliTimeoutError("t", "hard")).reason).toBeNull();
     expect(decideProviderRecovery("codex", attachProviderFailureEvidence(new CliTimeoutError("t", "hard"), { promptSubmitted: false })).reason)
       .toBe("provider_transport_failure");
@@ -117,7 +137,6 @@ describe("provider recovery verdict", () => {
       "claude",
       tagged("Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh.", false),
     );
-    expect(decision.authRequired).toBe(false);
     expect(decision.classification.kind).toBe("transient");
     expect(decision.reason).toBe("provider_transport_failure");
   });
