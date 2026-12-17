@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,7 @@ import {
   type AcpProviderPolicy,
   type ResolvedProviderRuntime,
 } from "../src/providers/acpRuntime.js";
+import { codexAcpPolicy } from "../src/providers/codexAcpPolicy.js";
 import { readProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { decideProviderRecovery } from "../src/providers/recoveryVerdict.js";
 import type { ProviderInvocationRequest } from "../src/providers/types.js";
@@ -75,6 +76,41 @@ async function failureFor(mode: string, counter?: string, events: any[] = []): P
 }
 
 describe("ACP prompt submission evidence at the runtime boundary", () => {
+  it.each([
+    ["quota-exhausted", false],
+    ["quota-model-exhausted", false],
+    ["quota-model-available", true],
+    ["quota-plan-available", true],
+    ["quota-credit-available", true],
+    ["quota-credit-unknown", true],
+    ["quota-credit-missing", true],
+    ["quota-error", true],
+    ["quota-unsupported", true],
+  ] as const)("uses native quota before prompt dispatch: %s", async (mode, submitted) => {
+    const dir = mkdtempSync(join(tmpdir(), "acp-quota-evidence-"));
+    const promptCounter = join(dir, "prompt");
+    try {
+      let error: unknown;
+      try {
+        await runResolvedAcpProviderTurn(codexAcpPolicy, runtime, {
+          ...request, model: "selected-model", modelRequired: true,
+        }, process.cwd(), {
+          timeoutMs: 20_000, idleTimeoutMs: 20_000,
+          contextEnv: { SCRIPTED_ACP_MODE: mode, SCRIPTED_ACP_PROMPT_COUNTER: promptCounter },
+          suppressTransientRetry: true,
+        }, { conversationId: mode, runId: mode });
+      } catch (failure) { error = failure; }
+      expect(error).toBeInstanceOf(Error);
+      expect(readProviderFailureEvidence(error)).toMatchObject({ promptSubmitted: submitted });
+      expect(existsSync(promptCounter)).toBe(submitted);
+      if (!submitted) {
+        expect(decideProviderRecovery("codex", error as Error).reason).toBe("capacity");
+      } else {
+        expect(readProviderFailureEvidence(error)).toMatchObject({ sessionId: expect.any(String) });
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 30_000);
+
   it("tags an unclassified provider-owned setup failure without prompt submission", async () => {
     let error: unknown;
     try {
