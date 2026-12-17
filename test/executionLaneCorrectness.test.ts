@@ -952,6 +952,8 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
         .not.toContain("⏹️ Interrupting current work...");
       expect(run).toHaveBeenCalledTimes(2);
       expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
+      expect(db.getRecentConvTurns("100:7", 10).filter(turn => turn.role === "assistant").map(turn => turn.text))
+        .toEqual(["first answer", "second answer"]);
     } finally { db.close(); }
   });
 

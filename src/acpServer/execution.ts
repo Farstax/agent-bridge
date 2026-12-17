@@ -69,6 +69,7 @@ type RunCancelledEvent = Extract<BridgeEvent, { type: "run.cancelled" }>;
 
 type ActiveOutwardExecution = {
   readonly session: OutwardAcpSessionRecord;
+  readonly runId: string;
   augmentCancelled: boolean;
   cancelReason: "user" | "shutdown" | null;
   settled: boolean;
@@ -681,15 +682,15 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   }
 
   /** Cancel only the active Run, wherever its owner process is; the queue is untouched. */
-  private async cancelRun(session: OutwardAcpSessionRecord, reason: "user" | "shutdown" = "user"): Promise<OutwardStopResult> {
+  private async cancelRun(session: OutwardAcpSessionRecord, reason: "user" | "shutdown" = "user", expectedRunId?: string): Promise<OutwardStopResult> {
     const { db } = this.options;
     const record = this.active.get(session.conversationId);
-    const confirmed = record
+    const confirmed = record && (!expectedRunId || record.runId === expectedRunId)
       ? await executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).cancelAdmittedRun(
           executionLane(session.conversationId), db.getSetting(stopFenceKey(session.conversationId)) ? "stop" : "interrupt",
           record, reason, this.options.remoteStopWaitMs ?? 2 * 6_000,
         )
-      : await requestRemoteCancellation(db, OUTWARD_ACP_SURFACE, session.conversationId, this.options.remoteStopWaitMs ?? REMOTE_STOP_WAIT_MS);
+      : await requestRemoteCancellation(db, OUTWARD_ACP_SURFACE, session.conversationId, this.options.remoteStopWaitMs ?? REMOTE_STOP_WAIT_MS, expectedRunId);
     return confirmed ? "confirmed" : "pending";
   }
 
@@ -1118,6 +1119,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const done = new Promise<void>((resolve) => { finishDone = resolve; });
       active = {
         session: input.session,
+        runId,
         augmentCancelled: false,
         cancelReason: isAcpRequestCancelled(input.signal) ? "shutdown" : null,
         settled: false,
@@ -1697,9 +1699,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           attachments: attachments.length > 0 ? [`${RETAINED_ATTACHMENT_MARKER}${retainedId}`] : [],
           scheduledOccurrenceKey: key,
         }, MAX_QUEUE_DEPTH, queueReceiptKey(key), queueRunLinkKey(key), queueReservationKey(key), reservationToken ?? "",
-        // Only an existing continuation is barred by Stop. User submissions
-        // serialize against the Stop discard transaction and can follow it.
-        input.ordinaryResume ? stopFenceKey(session.conversationId) : undefined);
+        // Fresh user work may follow Stop's discard transaction, but a
+        // continuation cannot. Provider capacity keeps its existing refusal.
+        policy.blocked === "capacity" || (policy.blocked === "stop" && input.ordinaryResume) ? policy.blocked : undefined);
         if (accepted.kind === "queued") {
           if (input.ordinaryResume && !bindOrdinaryContinuationQueue(db, this.identity(session),
               input.ordinaryResume.id, input.ordinaryResume.claimToken, accepted.id)) {
@@ -1718,14 +1720,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
       throw error;
     }
-    const { admission, policy: { mode, action } } = decision;
+    const { admission, policy: { mode, action, actionRunId } } = decision;
     if (admission.kind !== "queued") {
       await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
       if (admission.kind === "full") {
         throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP queue is full", { sessionId: session.sessionId });
       }
       if (admission.kind === "blocked") {
-        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP Stop is still pending", { sessionId: session.sessionId });
+        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR,
+          admission.reason === "stop" ? "outward ACP Stop is still pending" : "outward ACP Workstream is awaiting provider capacity",
+          { sessionId: session.sessionId });
       }
       if (admission.kind === "existing") {
         return this.queueReceipt("queued", {
@@ -1740,10 +1744,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     }
     const queueId = admission.id;
     let steered = false;
-    if (action === "interrupt") await this.cancelRun(session);
-    else if (action === "augment") {
+    if (action === "interrupt") await this.cancelRun(session, "user", actionRunId);
+    else if (action === "augment" && actionRunId) {
       try {
-        steered = await this.trySteerQueued(session, queueId);
+        steered = await this.trySteerQueued(session, queueId, actionRunId);
       } catch (error) {
         console.warn("[acp:outward] augment preparation failed after queue admission", error);
       }
@@ -1789,10 +1793,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   }
 
   /** ACP-owned receipt and attachment handling around Core's augment policy. */
-  private trySteerQueued(session: OutwardAcpSessionRecord, queueId: number): Promise<boolean> {
+  private trySteerQueued(session: OutwardAcpSessionRecord, queueId: number, expectedRunId: string): Promise<boolean> {
     const coordinator = executionLaneCoordinator(this.options.db, OUTWARD_ACP_SURFACE);
     return coordinator
       .steerInOrder(executionLane(session.conversationId), async () => {
+        if (this.active.get(session.conversationId)?.runId !== expectedRunId) return false;
         const steered = await this.steerQueuedRow(session, queueId);
         if (steered) return true;
         const record = this.active.get(session.conversationId);
@@ -1803,7 +1808,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         let receiptStatus: string | null = null;
         try { receiptStatus = receipt ? String((JSON.parse(receipt) as { status?: unknown }).status ?? "") : null; } catch {}
         const activeRun = this.options.db.listRunningRuns(OUTWARD_ACP_SURFACE).some(run => run.chat_id === session.conversationId);
-        if (!record || record.settled || !activeRun
+        if (!record || record.runId !== expectedRunId || record.settled || !activeRun
             || coordinator.getFinalDelivery(lane)
             || receiptStatus === "uncertain" || receiptStatus === "cancelled") return false;
         if (!record.augmentCancelled) {

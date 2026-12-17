@@ -685,14 +685,14 @@ export class BridgeDb {
     runLinkSettingKey: string,
     reservationSettingKey: string,
     reservationToken: string,
-    blockedSettingKey?: string,
+    blocked?: "stop" | "capacity",
   ):
     | { kind: "queued"; id: number; position: number }
     | { kind: "existing"; id: number; position: number }
     | { kind: "running"; runId?: string }
     | { kind: "reserved" }
     | { kind: "receipt"; value: string }
-    | { kind: "blocked" }
+    | { kind: "blocked"; reason: "stop" | "capacity" }
     | { kind: "full" } {
     assertExecutionScope(surface, chatKey);
     return this.runInTransaction(() => {
@@ -720,7 +720,7 @@ export class BridgeDb {
       }
       const receipt = this.getSetting(receiptSettingKey);
       if (receipt) return { kind: "receipt" as const, value: receipt };
-      if (blockedSettingKey && this.getSetting(blockedSettingKey)) return { kind: "blocked" as const };
+      if (blocked) return { kind: "blocked" as const, reason: blocked };
       const reservation = this.getSetting(reservationSettingKey);
       // A reservation is an in-flight owner, not evidence that a Run exists.
       // Callers must resolve it before promising the client execution started.

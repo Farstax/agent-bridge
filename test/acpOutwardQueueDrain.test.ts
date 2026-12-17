@@ -1539,7 +1539,7 @@ describe("outward ACP durable queue ownership", () => {
     }
   });
 
-  it("admits legacy B while A delivery is blocked and drops A's stale unsent updates", async () => {
+  it.each([false, true])("admits B while A delivery is blocked (busy opt-in %s) and drops stale unsent updates", async (busyMessages) => {
     const f = fixture(undefined, 0, true);
     let releaseProvider!: () => void; let releaseNotification!: () => void; let enteredNotification!: () => void;
     const provider = new Promise<void>((resolve) => { releaseProvider = resolve; });
@@ -1547,6 +1547,7 @@ describe("outward ACP durable queue ownership", () => {
     const entered = new Promise<void>((resolve) => { enteredNotification = resolve; });
     f.hold(provider);
     const updates: string[] = [];
+    setLaneBusyMessageMode(f.db, OUTWARD_ACP_SURFACE, f.session.conversationId, "interrupt", "queue");
     const first = f.executor.execute({ session: f.session, prompt: "A", signal: new AbortController().signal, answerPreview: true,
       onUpdate: async (update) => {
         updates.push(update.content?.text ?? "");
@@ -1557,8 +1558,8 @@ describe("outward ACP durable queue ownership", () => {
       releaseProvider();
       await vi.waitFor(() => expect(f.db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ? ORDER BY started_at ASC LIMIT 1")
         .get(f.session.conversationId)).toEqual({ status: "done" }));
-      const second = f.executor.execute({ session: f.session, prompt: "B", signal: new AbortController().signal,
-        onUpdate: async () => undefined });
+      const second = f.executor.execute({ session: f.session, prompt: "B", busyMessages, requestId: "B",
+        signal: new AbortController().signal, onUpdate: async () => undefined });
       await second;
       expect(f.ran.filter((prompt) => prompt === "B")).toHaveLength(1);
       releaseNotification();

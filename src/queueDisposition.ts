@@ -20,7 +20,7 @@ import { linkScheduledOccurrenceRun, markScheduledOccurrenceFailed, SCHEDULED_OC
 export function messageAdmissionPolicy(
   db: BridgeDb, surface: string, chatKey: string, defaultMode: BusyMessageMode, queueOnly: boolean,
   capacityResume?: { id: string; claimToken: string; sessionId: string },
-): { blocked: "stop" | "capacity" | null; capacitySuccessor: boolean; mode: BusyMessageMode; action: BusyMessageMode } {
+): { blocked: "stop" | "capacity" | null; capacitySuccessor: boolean; mode: BusyMessageMode; action: BusyMessageMode; actionRunId?: string } {
   const coordinator = executionLaneCoordinator(db, surface);
   const lane = JSON.stringify([surface, chatKey]);
   const capacitySuccessor = Boolean(capacityResume && listRunContinuations(db, surface).some(wait =>
@@ -31,9 +31,9 @@ export function messageAdmissionPolicy(
     (surface === "acp:outward" && db.getSetting(stopFenceKey(chatKey))) ? "stop"
     : hasPendingCapacityWait(db, surface, chatKey, capacitySuccessor ? capacityResume!.id : undefined) ? "capacity" : null;
   const mode = queueOnly ? "queue" : resolveLaneBusyMessageMode(db, surface, chatKey, defaultMode);
-  const action = blocked || coordinator.hasFinalDelivery(lane) ||
-    !db.listRunningRuns(surface).some(run => run.chat_id === chatKey) ? "queue" : mode;
-  return { blocked, capacitySuccessor, mode, action };
+  const activeRun = mode !== "queue" && !blocked && !coordinator.hasFinalDelivery(lane)
+    ? db.listRunningRuns(surface).find(run => run.chat_id === chatKey) : undefined;
+  return { blocked, capacitySuccessor, mode, action: activeRun ? mode : "queue", actionRunId: activeRun?.run_id };
 }
 
 export interface QueueDisposition {

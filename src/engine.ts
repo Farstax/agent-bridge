@@ -992,10 +992,10 @@ export class BridgeEngine {
             throw new Error("ordinary continuation queue authority lost");
           }
         }
-        return { admission: result, action: policy.action };
+        return { admission: result, policy };
       });
       if (!accepted) return "fenced";
-      const { admission, action } = accepted;
+      const { admission, policy: { action, blocked } } = accepted;
       if (admission.kind === "full") {
         await this.sendText(chatId, { text: `⏳ Queue is full (max ${MAX_QUEUE_DEPTH}). Please wait.`, message_thread_id: threadId });
         return "failed";
@@ -1009,6 +1009,9 @@ export class BridgeEngine {
           const notice = this.sendText(chatId, { text: `⏹️ Interrupting current work...`, message_thread_id: threadId })
             .catch((error) => console.warn(`[${this.kind}] interrupt notice failed`, error));
           await Promise.all([interrupted, notice]);
+        } else if (blocked === "stop" && !queueOnly) {
+          // Join existing Stop settlement without requesting another cancellation.
+          await this.laneCoordinator.getCancellation(this._executionLane(chatKey))?.promise;
         }
         return "queued";
       }
