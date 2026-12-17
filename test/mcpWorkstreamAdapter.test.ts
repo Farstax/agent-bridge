@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
+import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
+import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
 import { createWorkstreamMcpServer, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
@@ -66,10 +68,10 @@ afterEach(async () => {
 });
 
 describe("MCP adapter over the real outward ACP boundary", () => {
-  it("lists exactly the five tools and accepts work durably before the provider finishes", async () => {
+  it("lists the original and artifact tools and accepts work durably before the provider finishes", async () => {
     const a = await connect();
     expect((await a.client.listTools()).tools.map((t) => t.name).sort())
-      .toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+      .toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
 
     const sent = await send(a, "hold:one", "req-1");
     expect(sent.isError).toBe(false);
@@ -80,6 +82,8 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const running = await a.call("get_workstream", { workstreamId: id });
     expect(running.body.status.state).toBe("running");
     expect(running.body.messages.map((m: any) => m.role)).toContain("user");
+    expect(running.body.messages.find((m: any) => m.role === "user")).toMatchObject({ id: expect.any(String), operationId: expect.stringContaining("req-1") });
+    expect(running.body.status).toMatchObject({ selectedProvider: "codex", providers: expect.arrayContaining([expect.objectContaining({ id: "codex", available: true })]) });
 
     // A retried request never executes twice.
     const retry = await a.call("send_message", { workstreamId: id, message: "hold:one", requestId: "req-1" });
@@ -93,6 +97,32 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect((await a.call("list_workstreams", {})).body.workstreams).toEqual([
       expect.objectContaining({ workstreamId: id, state: "idle", archived: false }),
     ]);
+  }, 60000);
+
+  it("lists and reads only completed Workstream artifacts by opaque id through ACP", async () => {
+    const a = await connect();
+    const sent = await send(a, "artifact fixture", "artifact-request");
+    const id = sent.body.workstreamId as string;
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const { result } = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: id, cwd: root });
+    const runId = result.status.lastRun.runId;
+    const conversationId = result.workstream.conversationId;
+    const dir = await prepareOutputDir(conversationId, "codex", runId);
+    const bytes = Buffer.from("exact artifact bytes\n");
+    try {
+      writeFileSync(join(dir, "report.txt"), bytes);
+      expect(await retainDeskArtifacts(dir, conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      const listed = await a.call("list_artifacts", { workstreamId: id });
+      expect(listed.body.artifacts).toEqual([expect.objectContaining({ id: expect.any(String), runId, name: "report.txt", size: bytes.length, mimeType: "text/plain", expiresAt: expect.any(String) })]);
+      const artifactId = listed.body.artifacts[0].id;
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId })).body).toMatchObject({ status: "found", base64: bytes.toString("base64") });
+      const other = (await a.call("create_workstream", {})).body.workstreamId;
+      expect((await a.call("read_artifact", { workstreamId: other, artifactId })).isError).toBe(true);
+      const foreign = await connect({ cwd: join(root, "other") });
+      expect((await foreign.call("list_artifacts", { workstreamId: id })).isError).toBe(true);
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId: "../report.txt" })).isError).toBe(true);
+      expect(executions()).toHaveLength(1);
+    } finally { await cleanOutputDir(dir); }
   }, 60000);
 
   it("keeps accepted work and its result after the MCP/ACP connection closes", async () => {
@@ -208,7 +238,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const instructions = client.getInstructions() ?? "";
     for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "owner's approval", "queued", "HOST-GUIDANCE-MARKER"]) expect(instructions).toContain(phrase);
     const tools = (await client.listTools()).tools;
-    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
     const send = tools.find((t) => t.name === "send_message")!.description ?? "";
     for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "queued", "HOST-GUIDANCE-MARKER"]) expect(send).toContain(phrase);
     // Generic by default: no product guidance and no hosting concepts.

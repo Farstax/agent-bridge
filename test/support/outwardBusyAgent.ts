@@ -112,6 +112,10 @@ const connection = createOutwardAcpAgent({
       .map((t) => ({ role: t.role as "user" | "assistant", text: t.text })),
     historyPage: (conversationId, beforeId) => db.getConvHistoryPage(conversationId, 50, beforeId, OUTWARD_ACP_SURFACE),
     queuedDisplay: (sessionId) => listQueuedDisplay(db, sessionId),
+    isCompletedRun: (conversationId, runId) => {
+      const run = db.getRun(runId);
+      return run?.surface_identity === OUTWARD_ACP_SURFACE && run?.chat_id === conversationId && run?.status === "done";
+    },
   },
   promptExecutor: executor, workstreams: executor, commands, workspaceRoot,
 }).connect(stream);
