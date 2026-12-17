@@ -8,7 +8,7 @@ import { decideProviderRecovery } from "../src/providers/recoveryVerdict.js";
 
 const BANNER = "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 5 days, 18 hours.";
 
-function textAgent(text: string | acp.SessionUpdate[]): acp.AgentApp {
+function textAgent(text: string | acp.SessionUpdate[], stopReason: "end_turn" | "refusal" = "end_turn"): acp.AgentApp {
   return acp.agent({ name: "in-band-text-agent" })
     .onRequest(acp.methods.agent.initialize, async () => ({ protocolVersion: acp.PROTOCOL_VERSION, agentCapabilities: {} }))
     .onRequest(acp.methods.agent.session.new, async () => ({ sessionId: "acp-in-band" }))
@@ -19,13 +19,13 @@ function textAgent(text: string | acp.SessionUpdate[]): acp.AgentApp {
       for (const update of updates) {
         await ctx.client.notify(acp.methods.client.session.update, { sessionId: ctx.params.sessionId, update });
       }
-      return { stopReason: "end_turn" };
+      return { stopReason };
     });
 }
 
-async function run(providerId: string, text: string | acp.SessionUpdate[]) {
+async function run(providerId: string, text: string | acp.SessionUpdate[], stopReason: "end_turn" | "refusal" = "end_turn") {
   return runAcpTurn({
-    providerId, peer: textAgent(text), cwd: process.cwd(), conversationId: "c", runId: "r",
+    providerId, peer: textAgent(text, stopReason), cwd: process.cwd(), conversationId: "c", runId: "r",
     existingAcpSessionId: null, prompt: "hi", executionMode: "trusted",
   });
 }
@@ -44,6 +44,11 @@ describe("provider-scoped in-band failure text", () => {
     expect(error?.name).toBe("AcpSystemError");
     expect(classifyProviderError("agy", error!).kind).toBe("capacity_exhausted");
     expect(capacityRetryAfterSeconds(error)).toBeGreaterThan(5 * 24 * 3600);
+  });
+
+  it("does not route around an explicit native refusal even when its text is a quota banner", async () => {
+    const result = await run("agy", BANNER, "refusal");
+    expect(result.stopReason).toBe("refusal");
   });
 
   it("does not treat a non-terminal logical quota message as a rejection", async () => {

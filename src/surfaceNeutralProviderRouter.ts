@@ -89,12 +89,33 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
       let provider = fallback.getActiveCli(input.chatKey) as P;
       let priorEvidence: ProviderFailureEvidence | null = null;
       let retained: { result: StagedCliResult; provider: P; events: BridgeEvent[] } | undefined;
+      const settleResult = (result: StagedCliResult, events: BridgeEvent[]) => {
+        const completed = [...events].reverse().find((event): event is Extract<BridgeEvent, { type: "run.completed" }> => event.type === "run.completed");
+        for (const event of events) {
+          if (event.type === "run.completed" || (event.type === "run.cancelled" && result.stopReason !== "cancelled")) continue;
+          input.collect(event);
+        }
+        if (completed) input.collect({ ...completed, text: result.text, sessionId: result.sessionId });
+        return result;
+      };
+      const settleRetained = () => {
+        input.onProviderExecutionSettled?.();
+        const saved = retained!;
+        if (input.mayContinueRecovery?.() === false) throw new Error("recovery authority lost");
+        if (options.db.getRun(input.runId)?.status === "running" && saved.provider !== provider) {
+          options.db.runWithLockFence(input.laneHandle, () => {
+            if (!new RunRepository(options.db.raw).updateRunningRunBot(input.runId, saved.provider)) throw new Error("Run provider attribution lost its active Run");
+          });
+        }
+        return settleResult({ ...saved.result, retainedProvider: saved.provider }, saved.events.filter(event => event.type !== "run.diagnostic"));
+      };
       for (;;) {
         // Availability can change after initial selection. Skip an unavailable
         // provider and keep searching the finite authorised chain.
         if (!probe(provider)) {
           const next = fallback.nextUntriedAvailable(input.chatKey, tried) as P | null;
           if (!next) {
+            if (retained) return settleRetained();
             console.error(`[surface-neutral-router] no available provider in chain ${ordered.join(",")} surface=${options.surfaceIdentity ?? "unknown"}`);
             throw new Error("no available provider in the configured chain");
           }
@@ -190,27 +211,6 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             attemptEvents.push(event);
           },
         };
-        const settleResult = (result: StagedCliResult, events = attemptEvents) => {
-          const completed = [...events].reverse().find(
-            (event): event is Extract<BridgeEvent, { type: "run.completed" }> => event.type === "run.completed",
-          );
-          for (const event of events) {
-            if (event.type === "run.completed" || (event.type === "run.cancelled" && result.stopReason !== "cancelled")) continue;
-            input.collect(event);
-          }
-          if (completed) {
-            input.collect({ ...completed, text: result.text, sessionId: result.sessionId });
-          }
-          return result;
-        };
-        const settleRetained = () => {
-          input.onProviderExecutionSettled?.();
-          const saved = retained!;
-          if (options.db.getRun(input.runId)?.status === "running" && saved.provider !== provider) {
-            options.db.runWithLockFence(input.laneHandle, () => new RunRepository(options.db.raw).updateRunningRunBot(input.runId, saved.provider));
-          }
-          return settleResult({ ...saved.result, retainedProvider: saved.provider }, saved.events);
-        };
         try {
           const result = await engine.executeSurfaceNeutralTurn(providerInput);
           if (inspecting) reconciliation.used = true;
@@ -224,7 +224,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           if (retained && result.stopReason !== "cancelled" && !hasAuthoritativeRunOutcome(options.db, input.runId, input.ordinaryWorkstreamId)) {
             result.text = retained.result.text + "\n\n" + result.text;
           }
-          return settleResult(result);
+          return settleResult(result, attemptEvents);
         } catch (error) {
           // Same authoritative verdict as interactive routing; this router only
           // advances along the chain it was constructed with.
@@ -237,14 +237,17 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           // for an actual provider failure, preserve the existing stale-wake
           // cleanup and inspection-first successor behaviour.
           const settled = hasAuthoritativeRunOutcome(options.db, input.runId, input.ordinaryWorkstreamId);
-          const recoverable = decision.recoverable;
+          const recoverable = decision.recoverable && input.mayContinueRecovery?.() !== false;
           const currentEvidence = readProviderFailureEvidence(failure);
           const possiblyExecuted = currentEvidence?.promptSubmitted !== false;
           const priorMayHaveExecuted = priorEvidence !== null && priorEvidence.promptSubmitted !== false;
           const unresolved = (): RunOutcomeReconciliationError =>
             new RunOutcomeReconciliationError(`Original intent remains unresolved after provider failure: ${toUserMessage(failure)}. Inspect prior results before repeating work.`, { cause: failure });
           if (decision.reason !== null && reconciliation.used && !settled && input.mayContinueRecovery?.() !== false) {
-            if (retained) return settleRetained();
+            if (retained) {
+              for (const event of attemptEvents) if (event.type === "run.diagnostic") input.collect(event);
+              return settleRetained();
+            }
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);
             throw failure instanceof RunOutcomeReconciliationError || failure.name === "MissingRunOutcomeError" ? failure : unresolved();
@@ -337,7 +340,10 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
               { requiresInspection: priorMayHaveExecuted || possiblyExecuted },
             );
           }
-          if (!next && retained) return settleRetained();
+          if (!next && retained) {
+            for (const event of attemptEvents) if (event.type === "run.diagnostic") input.collect(event);
+            return settleRetained();
+          }
           if (!next && (priorMayHaveExecuted || possiblyExecuted) && !deferQuota) {
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);

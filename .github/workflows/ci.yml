@@ -26,7 +26,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx tsc --noEmit
-      - run: npm test -- test/agyInBandQuota.test.ts test/providerRecoveryVerdict.test.ts test/providers.errorClassification.test.ts test/transientRetryLadderEndToEnd.test.ts test/runOutcomeEngine.test.ts test/surfaceNeutralProviderRouter.test.ts test/engineProviderRecoveryEvidence.test.ts test/engineModelFallbackParity.test.ts test/transientSameProviderFreshSessionRetry.test.ts test/acpTransientRetrySuppression.test.ts test/transientRetrySameSession.test.ts
+      - run: npm test -- test/agyInBandQuota.test.ts test/providerRecoveryVerdict.test.ts test/providers.errorClassification.test.ts test/transientRetryLadderEndToEnd.test.ts test/runOutcomeEngine.test.ts test/surfaceNeutralProviderRouter.test.ts test/engineProviderRecoveryEvidence.test.ts test/engineModelFallbackParity.test.ts test/transientSameProviderFreshSessionRetry.test.ts test/acpTransientRetrySuppression.test.ts test/transientRetrySameSession.test.ts test/acpOutwardCapacityRecovery.test.ts test/acpOutwardRecovery.test.ts test/engine.test.ts test/claimedInteractiveFallback.test.ts test/codexTransientCapacityFallback.test.ts test/engineProviderStallRecovery.test.ts test/interactiveCapacityFallback.test.ts test/slackCapacityWaitParity.test.ts test/runContinuationChainEngine.test.ts test/executionCapacity.test.ts
 
   # #1318: two native Vitest shards (default two workers each) on separate
   # hosted runners. Vitest partitions test files, so each file runs exactly once.

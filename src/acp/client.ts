@@ -765,7 +765,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     // Cancellation/fencing wins over provider status. Otherwise an ACP agent
     // that reports a systemError in-band must fail before answer selection so
     // diagnostic text cannot be promoted to an authoritative final answer.
-    if (promptResponse.stopReason !== "cancelled") {
+    if (promptResponse.stopReason !== "cancelled" && promptResponse.stopReason !== "refusal") {
       const usageLimited = usageLimitedDiagnostic(updates, acpSessionId);
       if (usageLimited !== null) throw new AcpSystemError(usageLimited, "usageLimitExceeded");
       const diagnostic = systemErrorDiagnostic(updates, acpSessionId);
@@ -774,7 +774,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
 
     const messages = liveDeliveryMessages(updates, acpSessionId);
     const liveText = renderLogicalMessages(messages);
-    if (promptResponse.stopReason !== "cancelled") {
+    if (promptResponse.stopReason !== "cancelled" && promptResponse.stopReason !== "refusal") {
       const inBandFailure = inBandFailureDiagnostic(input.providerId, liveText, messages.at(-1)?.text ?? "");
       if (inBandFailure !== null) throw inBandFailure;
     }

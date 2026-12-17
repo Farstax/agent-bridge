@@ -2762,7 +2762,10 @@ export class BridgeEngine {
             reportingFailure = decision.recoverable;
             // The original native result is real even if reporting could not start.
             // Keep that binding under the Run fence; never attribute it to a successor.
-            if (reportingFailure && stagedResult.sessionId && !isInvalidProviderSessionError(failure)) {
+            if (decision.reason && isInvalidProviderSessionError(failure)) {
+              this._runWithFence(laneHandle, () => persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, executionKind, null));
+              stagedResult.sessionId = null;
+            } else if (reportingFailure && stagedResult.sessionId) {
               this._runWithFence(laneHandle, () => persistEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey }, executionKind, stagedResult.sessionId, runId));
             }
           }
