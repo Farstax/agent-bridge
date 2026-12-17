@@ -216,6 +216,7 @@ export async function retainOutwardAcpAttachmentsForWait(
   continuationId: string,
   queuedSourceId?: string,
   stagedPrefixCount?: number,
+  activeSourceId?: string,
 ): Promise<void> {
   if (stagedPaths.length > MAX_FILES) throw new Error("attachment file limit exceeded");
   const workspace = await realpath(cwd);
@@ -223,10 +224,12 @@ export async function retainOutwardAcpAttachmentsForWait(
   // A claimed queue row may transfer its already verified snapshot into the
   // capacity wait. Read the exact manifest-owned bytes, never an arbitrary
   // retained path or a second unverified read after checking its digest.
-  if (queuedSourceId && !queuedSourceId.startsWith("acp-queue-")) throw new Error("invalid queued attachment source");
+  if ([queuedSourceId, activeSourceId].some(id => id && !id.startsWith("acp-queue-"))) throw new Error("invalid queued attachment source");
   const source = queuedSourceId ? await readRetainedAttachmentSnapshot(workspace, queuedSourceId) : undefined;
+  const active = activeSourceId ? await readRetainedAttachmentSnapshot(workspace, activeSourceId) : undefined;
   const prefixCount = stagedPrefixCount ?? 0;
   if (!Number.isSafeInteger(prefixCount) || prefixCount < 0 || prefixCount > stagedPaths.length
+      || (active && (active.length !== prefixCount || active.some((entry, index) => entry.path !== stagedPaths[index])))
       || (source && (source.length !== stagedPaths.length - prefixCount
         || source.some((entry, index) => entry.path !== stagedPaths[prefixCount + index])))) {
     throw new Error("queued attachment source changed");
@@ -239,8 +242,9 @@ export async function retainOutwardAcpAttachmentsForWait(
     const entries: RetainedEntry[] = [];
     let total = 0;
     const names = new Set<string>();
-      for (const [index, path] of stagedPaths.entries()) {
-      if (index < prefixCount || !source) {
+    for (const [index, path] of stagedPaths.entries()) {
+      const retained = index < prefixCount ? active?.[index] : source?.[index - prefixCount];
+      if (!retained) {
         const parent = await realpath(join(path, ".."));
         if (relative(workspace, parent).startsWith(`..${sep}`) || parent === workspace ||
             !basename(parent).startsWith(STAGING_PREFIX) || !(await verifiedOwnedDir(parent, OWNER_MARKER_CONTENT))) {
@@ -253,9 +257,7 @@ export async function retainOutwardAcpAttachmentsForWait(
       if (name === OWNER_MARKER || name === RETAINED_MANIFEST || names.has(name)) {
         throw new Error("invalid attachment name");
       }
-      const bytes = index >= prefixCount && source
-        ? source[index - prefixCount].bytes
-        : await readPrivateFile(path, MAX_FILE_BYTES);
+      const bytes = retained?.bytes ?? await readPrivateFile(path, MAX_FILE_BYTES);
       total += bytes.length;
       if (total > MAX_TOTAL_BYTES) throw new Error("attachment total size limit exceeded");
       await writeFile(join(temporary, name), bytes, { flag: "wx", mode: 0o600 });

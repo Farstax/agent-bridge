@@ -23,7 +23,7 @@ function agent(extraEnv: NodeJS.ProcessEnv = {}): StdioRpc {
   clients.push(client);
   return client;
 }
-const executions = (): Array<{ prompt: string; attachments: string[]; pid: number }> =>
+const executions = (): Array<{ prompt: string; attachments: string[]; pid: number; runId: string }> =>
   existsSync(join(control, "executions.log"))
     ? readFileSync(join(control, "executions.log"), "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
     : [];
@@ -123,30 +123,31 @@ describe("outward ACP busy-message admission over real stdio", () => {
     await waitFor(() => executions().length === 1);
     writeFileSync(join(control, "pause-drain"), "1");
 
-    const amended = await prompt(a, sid, "hold:second", { ...OPT_IN, "agent-bridge/request-id": "amend-1" });
+    const firstFile = { type: "resource", resource: { uri: "file:///first.txt", mimeType: "text/plain", text: "first amendment attachment" } };
+    const amended = await prompt(a, sid, "hold:second", { ...OPT_IN, "agent-bridge/request-id": "amend-1" }, [firstFile]);
     expect(amended.result._meta["agent-bridge"]).toMatchObject({
       outcome: "queued", queueId: expect.any(Number), mode: "augment", requestId: "amend-1",
     });
     release("original");
     expect((await first).result.stopReason).toBe("cancelled");
 
-    const b = agent({ BRIDGE_TEST_AUGMENT_CONTAINMENT_FAILURE: "1" });
+    // Start the existing supervised drainer without admitting unrelated work.
+    const b = agent({ BRIDGE_TEST_AUGMENT_CONTAINMENT_FAILURE: "1", BRIDGE_TEST_DRAIN_ON_START: "1" });
     await b.initialize();
-    // A second connection's admission wakes its own drainer. This already
-    // queued row executes before the wake-up submission.
-    const wake = await prompt(b, sid, "wake drainer", OPT_IN);
-    expect(wake.error).toBeUndefined();
     await waitFor(() => executions().length === 2);
     expect(executions()[1].pid).not.toBe(executions()[0].pid);
     expect(executions()[1].prompt).toContain("Prior objective:\n\nhold:original");
     expect(executions()[1].prompt).toContain("New follow-up:\n\nhold:second");
 
     writeFileSync(join(control, "allow-augment-containment"), "1");
-    const next = await prompt(b, sid, "third instruction", { ...OPT_IN, "agent-bridge/request-id": "amend-2" });
+    const secondFile = { type: "resource", resource: { uri: "file:///second.txt", mimeType: "text/plain", text: "second amendment attachment" } };
+    const next = await prompt(b, sid, "third instruction", { ...OPT_IN, "agent-bridge/request-id": "amend-2" }, [secondFile]);
     expect(next.result._meta["agent-bridge"]).toMatchObject({ outcome: expect.stringMatching(/^(queued|running|settled)$/), requestId: "amend-2" });
-    await waitFor(() => executions().length === 4);
-    const final = executions().find((entry) => entry.prompt.endsWith("New follow-up:\n\nthird instruction"))!;
+    await waitFor(() => executions().length === 3, 10000);
+    const final = executions()[2];
     expect(final.prompt).toContain("Prior objective:\n\nhold:original\n\nhold:second");
+    expect(final.prompt).toContain("New follow-up:\n\nthird instruction");
+    expect(final.attachments).toEqual(["first amendment attachment", "second amendment attachment"]);
     expect(final.prompt.match(/\[Agent Bridge augment continuation\]/g)).toHaveLength(1);
     expect(final.prompt).not.toContain("previous provider became unavailable");
 
@@ -157,9 +158,9 @@ describe("outward ACP busy-message admission over real stdio", () => {
     const db = openDb(dbPath, { databaseRole: "interactive" });
     try {
       expect(db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'user' ORDER BY id").all())
-        .toEqual(["hold:original", "hold:second", "wake drainer", "third instruction"].map((text) => ({ text })));
+        .toEqual(["hold:original", "hold:second\n\n[Attached file: 01-first.txt]", "third instruction\n\n[Attached file: 01-second.txt]"].map((text) => ({ text })));
       expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all())
-        .toEqual(["cancelled", "cancelled", "done", "done"].map((status) => ({ status })));
+        .toEqual(["cancelled", "cancelled", "done"].map((status) => ({ status })));
       expect(db.raw.prepare("SELECT key FROM settings WHERE key GLOB 'augment-fallback:v1:*'").all()).toEqual([]);
       expect(db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'assistant' AND text LIKE '%execution lane ownership lost%'").all()).toEqual([]);
     } finally {
@@ -261,6 +262,40 @@ describe("outward ACP busy-message admission over real stdio", () => {
     } finally { observed.close(); }
   }, 60000);
 
+  it("does not steer a later local augment past an earlier attachment accepted by another process", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    await a.request("_agent-bridge/commands/run", {
+      sessionId: sid, cwd: root, command: "queue_mode", select: "queue_mode:augment",
+    });
+    const first = prompt(a, sid, "hold:steer");
+    try {
+      await waitFor(() => executions().length === 1);
+      const b = agent(); await b.initialize();
+      const file = { type: "resource", resource: { uri: "file:///earlier.txt", mimeType: "text/plain", text: "earlier attachment" } };
+      const earlier = await prompt(b, sid, "earlier accepted work", OPT_IN, [file]);
+      expect(earlier.result._meta["agent-bridge"]).toMatchObject({ outcome: "queued", position: 1 });
+      release("steering-rpc");
+      const later = await prompt(a, sid, "later instruction", OPT_IN);
+      expect(later.result._meta["agent-bridge"].outcome).toBe("queued");
+      expect(existsSync(join(control, "steering.log"))).toBe(false);
+      const store = openDb(dbPath, { databaseRole: "interactive" });
+      try {
+        const conversationId = new OutwardAcpSessionRepository(store.raw).get(sid)!.conversationId;
+        const rows = store.dequeueMsgs("acp:outward", conversationId);
+        expect(rows.map(row => row.prompt)).toEqual(["earlier accepted work\n\n[Attached file: 01-earlier.txt]", "later instruction"]);
+        expect(store.getAugmentContext(rows[1].id)).toBeNull();
+      } finally { store.close(); }
+      release("steer");
+      expect((await first).result.stopReason).toBe("end_turn");
+      await waitFor(() => executions().length === 3);
+      expect(executions().slice(1).map(run => [run.prompt, run.attachments])).toEqual([
+        ["earlier accepted work\n\n[Attached file: 01-earlier.txt]", ["earlier attachment"]],
+        ["later instruction", []],
+      ]);
+    } finally { release("steer"); release("steering-rpc"); }
+  }, 60000);
+
   it("retains the accepted-at time when an augment message is steered into an active Run", async () => {
     const a = agent(); await a.initialize();
     const sid = await session(a);
@@ -285,6 +320,8 @@ describe("outward ACP busy-message admission over real stdio", () => {
     release("steering-rpc");
     const received = await augment;
     expect(received.result._meta["agent-bridge"].outcome).toBe("steered");
+    const replay = await prompt(a, sid, "steered submission", { ...OPT_IN, "agent-bridge/request-id": "timestamp-steered-001" });
+    expect(replay.result._meta["agent-bridge"]).toMatchObject({ outcome: "settled", status: "steered", runId: executions()[0].runId });
     release("steer");
     await first;
     const observed = openDb(dbPath, { databaseRole: "interactive" });

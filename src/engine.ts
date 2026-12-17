@@ -14,7 +14,6 @@ import { SCRATCH_SIGNPOST, readScratch, renderFreshScratch } from "./scratchpad.
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, readRunOutcome, hasAuthoritativeRunOutcome, resetAbandonedRunDisposition } from "./runOutcome.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX, eventReceiptIds } from "./interactiveIngress.js";
 import { observeNativeCollaboration, bindNativeCollaborationRun, nativeCollaborationRunSession, authorisedNativeCollaboration, admitCollaborationResumptions, collaborationTaskExecution, deliverNativeCollaborationMessages } from "./workstreamCollaboration.js";
-import { persistAugmentFallback } from "./augmentFallback.js";
 import { randomUUID } from "node:crypto";
 import { dirname, join, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -77,7 +76,7 @@ import type { BridgeEvent } from "./events/types.js";
 import { type as eventType } from "./events/types.js";
 import { EventStore } from "./events/store.js";
 import type { BridgeConfig, BotKind, RouteableBotKind, TelegramUpdate, TelegramMessage, TelegramCallbackQuery, CliResult, CliOptions } from "./types.js";
-import { messageAdmissionPolicy, authoriseQueuedWake, refuseQueuedMessage, retireAdmittedMessages, settleQueueCorrelation, steerClaimedMessages, type QueueProjection } from "./queueDisposition.js";
+import { messageAdmissionPolicy, authoriseQueuedWake, refuseQueuedMessage, retireAdmittedMessages, settleQueueCorrelation, augmentQueuedMessages, type QueueProjection } from "./queueDisposition.js";
 import type { RunningRun } from "./repositories/runRepository.js";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BTW_PENDING_OCCURRENCE_KEY, requiresIndependentQueueRun, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
@@ -995,14 +994,14 @@ export class BridgeEngine {
         return { admission: result, policy };
       });
       if (!accepted) return "fenced";
-      const { admission, policy: { action, blocked, mode } } = accepted;
+      const { admission, policy: { action, actionRunId, blocked, mode } } = accepted;
       if (admission.kind === "full") {
         await this.sendText(chatId, { text: `⏳ Queue is full (max ${MAX_QUEUE_DEPTH}). Please wait.`, message_thread_id: threadId });
         return "failed";
       }
       if (admission.kind === "queued") {
         this._scheduleDurableQueueRecovery(chatKey);
-        if (action === "augment") await this._steerQueued(chatKey);
+        if (action === "augment" && actionRunId) await this._steerQueued(chatKey, actionRunId);
         else if (action === "interrupt") {
           // Containment starts first; a slow notice cannot delay it.
           const interrupted = this._cancelLane(chatKey, "interrupt").promise;
@@ -1147,6 +1146,8 @@ export class BridgeEngine {
       admissionCommitted = true;
       const augmentContext = claimedPendingIds.map((id) => this.db.getAugmentContext(id)).find((value) => value !== null);
       this.laneCoordinator.setAugmentedTask(executionLane, {
+        runId,
+        authorised: () => collaborationAuthorised() && (userId == null || this.opts.allowedUserIds.has(String(userId))),
         prompt: augmentContext ? `${augmentContext.activePrompt}\n\n${prompt}` : prompt,
         attachments: [...attachments],
         activeRowIds: [...claimedPendingIds],
@@ -1336,7 +1337,7 @@ export class BridgeEngine {
         // Local ownership ends here whatever the database did; the durable lock keeps its own recovery.
         if (lockHeartbeat) clearInterval(lockHeartbeat);
         if (lifecycleToken) completeExecutionLifecycle(executionLane, lifecycleToken);
-        if (!this.laneCoordinator.hasCancellation(executionLane)) this.laneCoordinator.clearAugmentedTask(executionLane);
+        if (!this.laneCoordinator.hasCancellation(executionLane)) this.laneCoordinator.clearAugmentedTask(executionLane, runId);
       }
     }
   }
@@ -1591,76 +1592,24 @@ export class BridgeEngine {
     return pending;
   }
 
-  /**
-   * Augment: offer queued text to the running provider turn. This is a queue
-   * operation, not a cancellation: the active Run keeps its own outcome. Text
-   * that is not injected stays queued, and an uncertain submission is reported
-   * without being sent again.
-   */
-  private async _steerQueued(chatKey: string): Promise<void> {
-    const executionLane = this._executionLane(chatKey);
-    let resumeAmendedTask = false;
-    const unconfirmed = await this.laneCoordinator.steerInOrder(executionLane, async () => {
-      const steering = this.laneCoordinator.getSteering(executionLane);
-      const lane = getActiveLaneHandle(executionLane);
-      if (!lane || this._isCancelling(executionLane) || this.laneCoordinator.getFinalDelivery(executionLane)) return null;
-      const task = this.laneCoordinator.getAugmentedTask(executionLane);
-      if (!task || this.db.listRunningRuns(this.surfaceIdentity).every((run) => run.chat_id !== chatKey)) return null;
-      const activeIds = new Set(task.activeRowIds ?? []);
-      const pendingRows = () => {
-        const rows = this.db.dequeueMsgs(this.surfaceIdentity, chatKey).filter(row => !activeIds.has(row.id));
-        const boundary = rows.findIndex(row => requiresIndependentQueueRun(row.scheduledOccurrenceKey) ||
-          (task.actorId !== undefined && String(row.userId) !== task.actorId));
-        return boundary < 0 ? rows : rows.slice(0, boundary);
-      };
-      const persistFallback = () => {
-        const first = pendingRows()[0];
-        if (!first) return false;
-        return persistAugmentFallback(this.db, lane, task.prompt, first, [...task.attachments, ...first.attachments]);
-      };
-      const hasQueuedAttachments = () => pendingRows().some((row) => row.attachments.length > 0);
-      if (!steering) {
-        resumeAmendedTask = persistFallback();
-        return null;
-      }
-      const rows = this.db.claimSteerableMsgs(lane, task.actorId);
-      if (!rows.length) {
-        resumeAmendedTask = hasQueuedAttachments() && persistFallback();
-        return null;
-      }
-      const { turn } = steering;
-      const ownerKey = this._conversationOwnerKey();
-      const { verdict, owned, detachedTurn } = await steerClaimedMessages(this.db, {
-        lane, rows, steer: steering.steer,
-        // The provider has consumed this exact text: keep the accepted user
-        // turns even if Stop or lease loss took the rows.
-        project: (result) => {
-          if (result !== "injected") return;
-          this.db.recordInjectedTurns(lane, rows, this.kind,
-            { surfaceIdentity: this.surfaceIdentity, ...(ownerKey ? { ownerKey } : {}) },
-            turn && !turn.recorded ? turn.prompt : undefined);
-        },
-      });
-      if (turn && verdict === "injected") turn.recorded = true;
-      if (detachedTurn) {
-        // The agent violated the promptRequired opt-in: a turn that Bridge does
-        // not own may be running. Contain the process; queued input is kept.
-        console.error(`[${this.kind}] ACP steering returned "startedNewTurn" despite the promptRequired opt-in on lane ${executionLane}; containing its provider process.`);
-        void this._cancelLane(chatKey, "interrupt").promise
-          .catch((error) => console.error(`[${this.kind}] detached steering cancellation failed`, error));
-      }
-      if (verdict === "not_injected") resumeAmendedTask = persistFallback();
-      else if (verdict === "injected" && hasQueuedAttachments()) resumeAmendedTask = persistFallback();
-      return verdict === "uncertain" && owned ? rows[0] : null;
+  private async _steerQueued(chatKey: string, runId: string): Promise<void> {
+    const lane = getActiveLaneHandle(this._executionLane(chatKey));
+    if (!lane) return;
+    const ownerKey = this._conversationOwnerKey();
+    const unconfirmed = await augmentQueuedMessages(this.db, lane, runId, {
+      // Confirmed provider consumption is history evidence even if Stop
+      // or lease loss retired the accepted queue row.
+      project: (rows, verdict, _owned, turn) => {
+        if (verdict === "injected") this.db.recordInjectedTurns(lane, rows, this.kind,
+          { surfaceIdentity: this.surfaceIdentity, ...(ownerKey ? { ownerKey } : {}) },
+          turn && !turn.recorded ? turn.prompt : undefined);
+      },
+      contain: mode => this._cancelLane(chatKey, mode).promise,
     });
     if (unconfirmed) await this.sendText(unconfirmed.chatId, {
       text: "I could not confirm whether your added instruction reached the running task, so it was not sent again. Check the result before repeating it.",
       message_thread_id: unconfirmed.threadId ?? undefined,
     }).catch(() => undefined);
-    if (resumeAmendedTask && !this.laneCoordinator.getFinalDelivery(executionLane) && !this._isCancelling(executionLane)) {
-      try { await this._cancelLane(chatKey, "augment").promise; }
-      catch (error) { console.warn(`[${this.kind}] augment cancellation containment failed; queued follow-up retained`, error); }
-    }
   }
 
   /** Stop or interrupt owns the lane's current execution. */

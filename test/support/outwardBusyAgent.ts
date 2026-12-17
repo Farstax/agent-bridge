@@ -115,6 +115,7 @@ const connection = createOutwardAcpAgent({
   },
   promptExecutor: executor, workstreams: executor, commands, workspaceRoot,
 }).connect(stream);
+if (process.env.BRIDGE_TEST_DRAIN_ON_START === "1") void executor.drainAllQueued();
 await connection.closed;
 // Production stdio finishes accepted Runs after disconnect instead of cancelling them.
 if (process.env.BRIDGE_TEST_FINISH_ACCEPTED === "1") await executor.finishAcceptedRuns();

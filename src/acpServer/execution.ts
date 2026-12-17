@@ -9,7 +9,6 @@
  */
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
-import { persistAugmentFallback } from "../augmentFallback.js";
 import { realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { abortCliProcess, toUserMessage } from "../cli.js";
@@ -17,7 +16,7 @@ import { loadBotsConfig, resolveExecutionCapacityConfig, resolveExecutionMode } 
 import { acquireRunExecutionCapacity, openExecutionCapacityCoordinator, ProviderExecutionCapacityError, type RunExecutionCapacity } from "../executionCapacity.js";
 import { combineCapacityRetryOpportunities, HOST_CAPACITY_RETRY_SECONDS, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import { prependAugmentContinuation, prependProviderFallbackContinuation } from "../promptWrapping.js";
-import { messageAdmissionPolicy, refuseQueuedMessage, steerClaimedMessages, type QueueDisposition } from "../queueDisposition.js";
+import { messageAdmissionPolicy, refuseQueuedMessage, augmentQueuedMessages, type QueueDisposition } from "../queueDisposition.js";
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type DiscardedPendingMessage } from "../db.js";
 import { admitCollaborationResumptions, authorisedOutwardCollaboration, collaborationTaskExecution, collaborationBindingIdentity, recordOutwardCollaborationTurn } from "../workstreamCollaboration.js";
 import type { ExecutionLaneHandle } from "../db.js";
@@ -70,14 +69,11 @@ type RunCancelledEvent = Extract<BridgeEvent, { type: "run.cancelled" }>;
 type ActiveOutwardExecution = {
   readonly session: OutwardAcpSessionRecord;
   readonly runId: string;
-  augmentCancelled: boolean;
   cancelReason: "user" | "shutdown" | null;
   settled: boolean;
   readonly lane: ExecutionLaneHandle;
   readonly provider: RouteableBotKind;
-  readonly prompt: string;
-  readonly attachments: readonly string[];
-  readonly queued: boolean;
+  readonly retainedId: string | null;
   readonly done: Promise<void>;
   readonly finishDone: () => void;
 };
@@ -951,7 +947,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       authorisedOutwardCollaboration(db, collaborationKey, input.session, queued && !input.ordinaryResume ? input.prompt : undefined, completedRunId);
     const stopped = () => db.getRun(runId)?.status === "running" && !collaborationAuthorised()
       ? "collaboration authority revoked"
-      : active?.augmentCancelled ? "user" : active?.cancelReason ? active.cancelReason
+      : active?.cancelReason ? active.cancelReason
       : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user"
         : executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getCancellation(executionLane(input.session.conversationId))?.mode === "augment" ? "user" : null;
     const settle = (
@@ -1120,18 +1116,27 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       active = {
         session: input.session,
         runId,
-        augmentCancelled: false,
         cancelReason: isAcpRequestCancelled(input.signal) ? "shutdown" : null,
         settled: false,
         lane,
         provider,
-        prompt: augmentContext ? `${augmentContext.activePrompt}\n\n${input.prompt}` : input.prompt,
-        attachments: [...(input.attachments ?? [])],
-        queued: Boolean(queued),
+        retainedId: queued?.retainedId ?? null,
         done,
         finishDone,
       };
       this.active.set(input.session.conversationId, active);
+      const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
+      coordinator.setAugmentedTask(executionLane(input.session.conversationId), {
+        runId,
+        prompt: augmentContext ? `${augmentContext.activePrompt}\n\n${input.prompt}` : input.prompt,
+        attachments: [...(input.attachments ?? [])],
+        activeRowIds: queued ? [queued.id] : [],
+        authorised: () => {
+          const current = this.options.lookupSession?.(input.session.sessionId);
+          return collaborationAuthorised() && (!this.options.lookupSession ||
+            Boolean(current && !current.archivedAt && current.conversationId === input.session.conversationId && current.cwd === input.session.cwd));
+        },
+      });
       const owner = active;
       signalAbort = () => {
         // The SDK aborts request signals on both explicit JSON-RPC cancellation
@@ -1293,6 +1298,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         },
       });
 
+      // A finished provider cannot accept a late prepared amendment. Join any
+      // in-flight snapshot preparation before releasing its lane/attachments.
+      coordinator.clearAugmentedTask(executionLane(input.session.conversationId), runId);
+      await coordinator.clearSteerHandle(executionLane(input.session.conversationId));
       let cancelled = active.cancelReason !== null || result.stopReason === "cancelled";
       if (cancelled) resetCommentary();
       // The router may have fallen back to a different provider mid-turn;
@@ -1352,6 +1361,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         await db.settleLaneRun(lane, runId);
         await executionLaneCoordinator(db, OUTWARD_ACP_SURFACE)
           .settleAdmittedCancellation(executionLane(input.session.conversationId), active);
+        executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).clearAugmentedTask(executionLane(input.session.conversationId), runId);
         if (this.active.get(input.session.conversationId) === active) this.active.delete(input.session.conversationId);
         if (!queued) {
           db.unlock(lane);
@@ -1376,6 +1386,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // Provider execution has ended for this attempt. Free the host slot
       // before slow presentation, artifact cleanup or transport errors.
       executionCapacity.release();
+      if (active) {
+        const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
+        coordinator.clearAugmentedTask(executionLane(input.session.conversationId), runId);
+        await coordinator.clearSteerHandle(executionLane(input.session.conversationId));
+      }
       clearLivePreview?.();
       await discardDeskRunArtifacts(input.session.conversationId, runId).catch(() => {
         console.warn("[acp:outward] could not reclaim failed Desk artifacts");
@@ -1508,6 +1523,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         await executionLaneCoordinator(db, OUTWARD_ACP_SURFACE)
           .settleAdmittedCancellation(executionLane(input.session.conversationId), active);
       }
+      executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).clearAugmentedTask(executionLane(input.session.conversationId), runId);
       if (active && this.active.get(input.session.conversationId) === active) {
         this.active.delete(input.session.conversationId);
       }
@@ -1519,8 +1535,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       active?.finishDone();
       // Signal joined callers only after terminal Run settlement and lane cleanup.
-      if (!queued && !this.closing && (active?.augmentCancelled ||
-          !executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).hasCancellation(executionLane(input.session.conversationId)))) {
+      if (!queued && !this.closing && !executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).hasCancellation(executionLane(input.session.conversationId))) {
         this.scheduleDrain(input.session);
       }
     }
@@ -1792,103 +1807,67 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     });
   }
 
-  /** ACP-owned receipt and attachment handling around Core's augment policy. */
-  private trySteerQueued(session: OutwardAcpSessionRecord, queueId: number, expectedRunId: string): Promise<boolean> {
-    const coordinator = executionLaneCoordinator(this.options.db, OUTWARD_ACP_SURFACE);
-    return coordinator
-      .steerInOrder(executionLane(session.conversationId), async () => {
-        if (this.active.get(session.conversationId)?.runId !== expectedRunId) return false;
-        const steered = await this.steerQueuedRow(session, queueId);
-        if (steered) return true;
-        const record = this.active.get(session.conversationId);
-        const lane = executionLane(session.conversationId);
-        const row = this.options.db.dequeueMsgs(OUTWARD_ACP_SURFACE, session.conversationId).find(item => item.id === queueId);
-        const receipt = row?.scheduledOccurrenceKey
-          ? this.options.db.getSetting(queueReceiptKey(row.scheduledOccurrenceKey)) : null;
-        let receiptStatus: string | null = null;
-        try { receiptStatus = receipt ? String((JSON.parse(receipt) as { status?: unknown }).status ?? "") : null; } catch {}
-        const activeRun = this.options.db.listRunningRuns(OUTWARD_ACP_SURFACE).some(run => run.chat_id === session.conversationId);
-        if (!record || record.runId !== expectedRunId || record.settled || !activeRun
-            || coordinator.getFinalDelivery(lane)
-            || receiptStatus === "uncertain" || receiptStatus === "cancelled") return false;
-        if (!record.augmentCancelled) {
-          const accepted = row;
-          if (!accepted || !this.options.db.ownsLock(record.lane)) return false;
-          const oldMarker = accepted.attachments.find(item => item.startsWith(RETAINED_ATTACHMENT_MARKER));
-          const oldRetainedId = oldMarker ? oldMarker.slice(RETAINED_ATTACHMENT_MARKER.length) : null;
-          let queuedAttachments: string[] = [];
-          if (oldRetainedId) {
-            try { queuedAttachments = await readRetainedOutwardAcpAttachments(session.cwd, oldRetainedId); }
-            catch { return false; }
-          }
-          let retainedId: string | null = null;
-          let updated = false;
-          try {
-            const amendedAttachments = [...record.attachments, ...queuedAttachments];
-            if (amendedAttachments.length) {
-              retainedId = `acp-queue-augment-${randomUUID()}`;
-              await retainOutwardAcpAttachmentsForWait(session.cwd, amendedAttachments, retainedId, oldRetainedId ?? undefined, record.attachments.length);
-            }
-            updated = persistAugmentFallback(this.options.db, record.lane, record.prompt, accepted,
-              retainedId ? [`${RETAINED_ATTACHMENT_MARKER}${retainedId}`] : []);
-          } finally {
-            if (!updated && retainedId) await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
-          }
-          if (!updated) return false;
-          record.augmentCancelled = true;
-          if (oldRetainedId) await releaseRetainedOutwardAcpAttachments(session.cwd, oldRetainedId).catch(() => undefined);
-        }
-        return { resume: record } as const;
-      })
-      .then(async (result) => {
-        if (result === true) return true;
-        if (result && typeof result === "object" && "resume" in result) {
-          // Do not await lane cancellation from inside steerInOrder: the active
-          // provider's lifecycle waits for that steering operation to settle.
-          try {
-            await this.options.createEngine(session, result.resume.provider as BotKind)
-              .resumeAmendedObjective?.(session.conversationId, result.resume);
-          } catch (error) {
-            console.warn("[acp:outward] augment cancellation containment failed; queued follow-up retained", error);
-          }
-        }
-        return false;
-      });
-  }
-
-  private async steerQueuedRow(session: OutwardAcpSessionRecord, queueId: number): Promise<boolean> {
+  /** ACP owns wire receipts and private snapshots, not steering policy. */
+  private async trySteerQueued(session: OutwardAcpSessionRecord, queueId: number, expectedRunId: string): Promise<boolean> {
     const { db } = this.options;
     const record = this.active.get(session.conversationId);
-    const steer = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE).getSteering(executionLane(session.conversationId))?.steer;
-    if (!record || record.augmentCancelled || !steer) return false;
-    const claimed = db.claimPendingMsgs(record.lane, [queueId]);
-    const row = claimed[0];
-    if (!row) return false;
-    const key = row.scheduledOccurrenceKey;
-    if (row.attachments.length > 0 || !key) {
-      db.releasePendingClaim(record.lane, row.id);
-      return false;
-    }
-    const stopRequested = () => record.cancelReason !== null || Boolean(db.getSetting(stopFenceKey(session.conversationId)));
+    if (!record || record.runId !== expectedRunId) return false;
+    const stopRequested = () => record.cancelReason !== null || Boolean(db.getSetting(stopFenceKey(session.conversationId))) ||
+      Boolean(db.getSetting(remoteStopKey(expectedRunId)));
     let steered = false;
-    const { detachedTurn } = await steerClaimedMessages(db, {
-      lane: record.lane, rows: [row], steer, mayBegin: () => !stopRequested(),
-      project: (verdict, owned) => {
-        // Stop's cancelled receipt stays authoritative over a late provider reply.
+    await augmentQueuedMessages(db, record.lane, expectedRunId, {
+      queueId,
+      mayBegin: () => this.active.get(session.conversationId) === record && !record.settled && !stopRequested(),
+      accepts: row => String(row.chatId) === session.sessionId && Boolean(row.scheduledOccurrenceKey && !db.getSetting(queueReceiptKey(row.scheduledOccurrenceKey))),
+      project: (rows, verdict, owned) => {
+        const row = rows[0];
+        const key = row.scheduledOccurrenceKey!;
+        // Confirmed consumption is history evidence, even when Stop already
+        // owns the receipt. Never overwrite that authoritative disposition.
+        if (verdict === "injected") db.recordInjectedTurns(record.lane, rows, record.provider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
         if (verdict === "not_injected" || db.getSetting(queueReceiptKey(key))) return;
         if (verdict !== "injected" || !owned || stopRequested()) {
-          this.writeQueueReceipt(key, { status: "uncertain", runId: record.lane.runId,
+          this.writeQueueReceipt(key, { status: "uncertain", runId: expectedRunId,
             reason: verdict === "injected" ? "steering_claim_lost" : "steering_unconfirmed", prompt: row.prompt });
           return;
         }
-        db.recordInjectedTurns(record.lane, [row], record.provider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
         retireQueuedDisplay(db, key);
-        this.writeQueueReceipt(key, { status: "steered", runId: record.lane.runId });
+        this.writeQueueReceipt(key, { status: "steered", runId: expectedRunId });
         steered = true;
       },
+      prepareAttachments: async (task, row) => {
+        const marker = row.attachments.find(item => item.startsWith(RETAINED_ATTACHMENT_MARKER));
+        const oldId = marker ? marker.slice(RETAINED_ATTACHMENT_MARKER.length) : null;
+        let queuedAttachments: string[] = [];
+        if (oldId) {
+          try { queuedAttachments = await readRetainedOutwardAcpAttachments(session.cwd, oldId); }
+          catch { return null; }
+        }
+        const amended = [...task.attachments, ...queuedAttachments];
+        const retainedId = amended.length ? `acp-queue-augment-${randomUUID()}` : null;
+        if (retainedId) {
+          try {
+            await retainOutwardAcpAttachmentsForWait(session.cwd, amended, retainedId, oldId ?? undefined, task.attachments.length, record.retainedId ?? undefined);
+          } catch (error) {
+            await releaseRetainedOutwardAcpAttachments(session.cwd, retainedId).catch(() => undefined);
+            throw error;
+          }
+        }
+        return {
+          attachments: retainedId ? [`${RETAINED_ATTACHMENT_MARKER}${retainedId}`] : [],
+          cleanup: async committed => {
+            const retired = committed ? oldId : retainedId;
+            if (retired) await releaseRetainedOutwardAcpAttachments(session.cwd, retired).catch(() => undefined);
+          },
+        };
+      },
+      // Persisted amendment supersedes this objective even if containment fails.
+      onAmended: () => { record.cancelReason = "user"; },
+      contain: async mode => {
+        if (mode === "interrupt") await this.cancelRun(session, "user", expectedRunId);
+        else await this.options.createEngine(session, record.provider as BotKind).resumeAmendedObjective?.(session.conversationId, record);
+      },
     });
-    // A protocol-violating detached turn is contained with its provider process.
-    if (detachedTurn) void this.cancelRun(session).catch(() => console.warn("[acp:outward] detached steering cancellation failed"));
     return steered;
   }
 

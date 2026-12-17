@@ -60,10 +60,12 @@ export interface SteeredTurn {
 
 /** Original objective held while an active Run may be amended. */
 export interface AugmentedTask {
+  runId: string;
   prompt: string;
   attachments: string[];
   activeRowIds?: number[];
   actorId?: string;
+  authorised?: () => boolean;
 }
 
 export interface LaneDrainer {
@@ -347,7 +349,9 @@ export class ExecutionLaneCoordinator {
 
   setAugmentedTask(lane: string, task: AugmentedTask): void { this.augmentedTasks.set(lane, task); }
   getAugmentedTask(lane: string): AugmentedTask | undefined { return this.augmentedTasks.get(lane); }
-  clearAugmentedTask(lane: string): void { this.augmentedTasks.delete(lane); }
+  clearAugmentedTask(lane: string, runId?: string): void {
+    if (!runId || this.augmentedTasks.get(lane)?.runId === runId) this.augmentedTasks.delete(lane);
+  }
 
   getSteering(lane: string): Omit<LaneSteering, "end"> | undefined { return this.steerings.get(lane); }
   /** An acknowledgement belongs to its turn: one that is still missing when the

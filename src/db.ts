@@ -28,6 +28,7 @@ export function requiresIndependentQueueRun(key: string | null | undefined): boo
     || key?.startsWith(WORKSTREAM_COLLABORATION_PREFIX) === true;
 }
 import { AUGMENT_FALLBACK_SETTING_PREFIX } from "./augmentFallback.js";
+import { SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { RunRepository, type RunningRun } from "./repositories/runRepository.js";
 import { SessionRepository } from "./repositories/sessionRepository.js";
 import { AcpSessionRepository } from "./repositories/acpSessionRepository.js";
@@ -982,11 +983,12 @@ export class BridgeDb {
       if (!this.ownsLock(handle)) return false;
       const row = this.raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE id = ?")
         .get(id) as { key: string | null } | undefined;
-      if (!row || requiresIndependentQueueRun(row.key)) return false;
+      if (!row || requiresIndependentQueueRun(row.key) || row.key?.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) return false;
       const update = this.raw.prepare(`
         UPDATE pending_messages SET attachments_json = ?
         WHERE id = ? AND surface = ? AND chat_key = ? AND state = 'queued'
           AND claim_run_id IS NULL AND claim_acquisition_id IS NULL
+          AND admitted_run_id IS NULL AND steered_run_id IS NULL
       `).run(JSON.stringify(attachments), id, handle.surface, handle.chatKey);
       if (update.changes !== 1) return false;
       this.setSetting(`${AUGMENT_FALLBACK_SETTING_PREFIX}${id}`, JSON.stringify({ activePrompt }));
@@ -1319,17 +1321,35 @@ export class BridgeDb {
     });
   }
 
-  /** Claim the leading queued text of a busy lane for its running turn. Files,
-   * wakes and side questions need their own Run, and nothing overtakes them. */
-  claimSteerableMsgs(handle: ExecutionLaneHandle, actorId?: string): ReturnType<BridgeDb["claimPendingMsgs"]> {
+  /** Only the leading unstarted input can amend this Run. Its own admitted
+   * rows are excluded, but any other claimed, marked, independent or foreign
+   * actor row is a barrier. An existing durable amendment is not submitted again. */
+  leadingAugmentMsgs(handle: ExecutionLaneHandle, actorId?: string, activeIds: readonly number[] = [], onlyId?: number): ReturnType<BridgeDb["dequeueMsgs"]> {
+    if (!this.ownsLock(handle)) return [];
+    const pending = this.raw.prepare(`
+      SELECT id, prompt, chat_id AS chatId, thread_id AS threadId, chat_type AS chatType, user_id AS userId,
+             attachments_json AS attachmentsJson, scheduled_occurrence_key AS scheduledOccurrenceKey,
+             state, admitted_run_id AS admitted, steered_run_id AS steered
+      FROM pending_messages WHERE surface = ? AND chat_key = ? ORDER BY id ASC
+    `).all(handle.surface, handle.chatKey) as Array<Omit<ReturnType<BridgeDb["dequeueMsgs"]>[number], "attachments"> & {
+      attachmentsJson: string | null; state: string; admitted: string | null; steered: string | null;
+    }>;
+    const rows = pending.filter(row => !activeIds.includes(row.id));
+    const boundary = rows.findIndex(row => row.state !== "queued" || row.admitted || row.steered ||
+      requiresIndependentQueueRun(row.scheduledOccurrenceKey) || row.scheduledOccurrenceKey?.startsWith(SCHEDULED_OCCURRENCE_PREFIX) ||
+      (actorId !== undefined && String(row.userId) !== actorId) || this.getAugmentContext(row.id));
+    const leading = boundary < 0 ? rows : rows.slice(0, boundary);
+    const selected = onlyId === undefined ? leading : leading[0]?.id === onlyId ? leading.slice(0, 1) : [];
+    return selected.map(({ attachmentsJson, state: _state, admitted: _admitted, steered: _steered, ...row }) =>
+      ({ ...row, attachments: JSON.parse(attachmentsJson || "[]") }));
+  }
+
+  /** Claim leading text only; attachments must use durable augment fallback. */
+  claimSteerableMsgs(handle: ExecutionLaneHandle, actorId?: string, activeIds: readonly number[] = [], onlyId?: number): ReturnType<BridgeDb["claimPendingMsgs"]> {
     return this.runInTransaction(() => {
-      const queued = this.raw.prepare(`
-        SELECT id, user_id AS userId, scheduled_occurrence_key AS key, attachments_json AS attachments, admitted_run_id AS admitted, steered_run_id AS steered
-        FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'queued' ORDER BY id ASC
-      `).all(handle.surface, handle.chatKey) as Array<{ id: number; userId: string | null; key: string | null; attachments: string | null; admitted: string | null; steered: string | null }>;
-      const boundary = queued.findIndex((row) => row.admitted || row.steered || JSON.parse(row.attachments || "[]").length > 0
-        || requiresIndependentQueueRun(row.key) || (actorId !== undefined && String(row.userId) !== actorId));
-      const ids = (boundary < 0 ? queued : queued.slice(0, boundary)).map((row) => row.id);
+      const rows = this.leadingAugmentMsgs(handle, actorId, activeIds, onlyId);
+      const boundary = rows.findIndex(row => row.attachments.length > 0);
+      const ids = (boundary < 0 ? rows : rows.slice(0, boundary)).map(row => row.id);
       return ids.length ? this.claimPendingMsgs(handle, ids) : [];
     });
   }
