@@ -146,7 +146,7 @@ export interface AcpTurnInput {
   /** Called once, immediately before `session/prompt` is sent. */
   readonly onPromptSubmitted?: (sessionId: string) => void;
   /** Provider-owned evaluation of fresh, same-connection quota evidence. */
-  readonly quotaFailure?: (status: QuotaStatusResponse, config: readonly AcpSessionConfigOptionSnapshot[]) => Error | null;
+  readonly quotaFailure?: (status: QuotaStatusResponse, config: readonly AcpSessionConfigOptionSnapshot[]) => string | null;
   readonly signal?: AbortSignal;
   readonly stream?: Stream;
   readonly peer?: AgentApp;
@@ -720,7 +720,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     const blocks = promptBlocks(input.prompt);
     assertPromptCapabilities(blocks, initialize);
 
-    let quotaFailure: Error | null = null;
+    let quotaFailure: string | null = null;
     if (input.quotaFailure && initialize.agentCapabilities?.quota
         && !input.signal?.aborted && !input.abortRequested?.()) {
       // Read only, after authoritative session configuration. Unavailable quota
@@ -752,7 +752,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       };
     }
 
-    if (quotaFailure) throw quotaFailure;
+    if (quotaFailure) throw new AcpSystemError(quotaFailure, "usageLimitExceeded");
 
     const cancel = () => {
       void agent.notify(acp.methods.agent.session.cancel, { sessionId: acpSessionId });

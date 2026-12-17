@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { ContentBlock, SessionUpdate } from "@agentclientprotocol/sdk/unstable";
-import { AcpSystemError, type AcpTurnResult } from "../acp/client.js";
+import type { AcpTurnResult } from "../acp/client.js";
 import { acpSessionConfigIntents } from "../acp/sessionConfig.js";
 import type { AcpObservedUpdate } from "../acp/replay.js";
 import { reconstructLogicalMessages, renderLogicalMessages } from "../acp/logicalMessages.js";
@@ -191,7 +191,7 @@ export const codexAcpPolicy: AcpProviderPolicy = {
       ?? status.pools.find(pool => pool.poolId === "codex");
     const credits = status.pools.find(pool => pool.poolId === "credits");
     return plan?.state === "exhausted" && credits?.state === "exhausted"
-      ? new AcpSystemError("Codex plan and credits exhausted before prompt submission", "usageLimitExceeded")
+      ? "Codex plan and credits exhausted before prompt submission"
       : null;
   },
   selectAnswer: selectCodexAcpAnswer,
