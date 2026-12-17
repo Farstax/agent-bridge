@@ -691,7 +691,7 @@ describe("interactive capacity fallback durable admission", () => {
       }
     }
   });
-  it("executes and delivers the original task exactly once when continuation wakes and provider succeeds (P0)", async () => {
+  it.each([false, true])("settles the retained capacity task without a second inspection (wake failure=%s)", async (wakeFailure) => {
     const db = openDb(":memory:");
     const client = makeMockClient();
     const fallbackChain = new ProviderFallbackChain(["codex", "claude"], db, "telegram:interactive", () => true);
@@ -703,6 +703,7 @@ describe("interactive capacity fallback durable admission", () => {
       if (codexCalls === 1) {
         throw attachProviderFailureEvidence(new Error("MODEL_CAPACITY_EXHAUSTED"), { promptSubmitted: false });
       }
+      if (wakeFailure) throw attachProviderFailureEvidence(new Error("socket hang up during resumed inspection"), { promptSubmitted: true });
       return "Result from Codex after wake";
     });
 
@@ -773,18 +774,19 @@ describe("interactive capacity fallback durable admission", () => {
       // Codex should have been called the second time and succeeded:
       expect(codexRun).toHaveBeenCalledTimes(2);
 
-      // The message was delivered:
-      expect(client.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
-        chat_id: 100,
-        text: "Result from Codex after wake",
-      }));
+      expect(claudeRun).toHaveBeenCalledTimes(1);
+      if (wakeFailure) {
+        expect(client.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringMatching(/intent remains unresolved/i) }));
+      } else {
+        expect(client.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ chat_id: 100, text: "Result from Codex after wake" }));
+      }
 
       // The original retained task was completed and deleted from pending messages:
       expect(db.pendingMsgCount("telegram:interactive", "100")).toBe(0);
 
       // The continuation is marked completed:
       const settled = listRunContinuations(db, "telegram:interactive")[0];
-      expect(settled.state).toBe("completed");
+      expect(settled.state).toBe(wakeFailure ? "failed" : "completed");
     } finally {
       db.close();
     }

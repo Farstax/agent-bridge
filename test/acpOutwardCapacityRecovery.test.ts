@@ -918,6 +918,11 @@ describe("outward ACP durable capacity worker (#1114)", () => {
               data: { capacityResetsAt: new Date(Date.now() + 60_000).toISOString() },
             }), { promptSubmitted: false });
           }
+          // The capacity resume is already inspection-first. It must not
+          // acquire a second invocation for missing-outcome reporting.
+          const report = vi.fn(async () => "unexpected reporting invocation");
+          expect(await turn.reconcileMissingOutcome!(report)).toBeNull();
+          expect(report).not.toHaveBeenCalled();
           return { text: "recovered result", sessionId: "codex-native", stopReason: "end_turn" };
         },
       }),
