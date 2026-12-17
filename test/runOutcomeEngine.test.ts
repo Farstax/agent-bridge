@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { BridgeEngine } from "../src/engine.js";
 import { createSurfaceNeutralProviderRouter } from "../src/surfaceNeutralProviderRouter.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
+import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { attachProviderFailureEvidence, readProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { openDb } from "../src/db.js";
 import { MissingRunOutcomeError, RunOutcomeReconciliationError, requestAgentBridgeOutcome } from "../src/runOutcome.js";
@@ -37,6 +38,7 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
   let calls = 0;
   const invocation = vi.fn(async (_provider: unknown, _invocation: unknown, _cwd: unknown, options: any, request: any) => {
     calls += 1;
+    if (mode === "retry-throws" && calls === 1) writeFileSync(join(request.outputDir, "original.txt"), "original artifact");
     if (mode === "retry-throws" && calls === 2) throw transportFailure
       ? attachProviderFailureEvidence(new Error("Individual quota reached"), { promptSubmitted: transportFailure === "ambiguous" })
       : new Error("provider quota exhausted after initial work");
@@ -149,6 +151,11 @@ describe("ordinary Run objective settlement", () => {
   it.each([true, "ambiguous"] as const)("preserves a staged result and routes only proven unsubmitted reporting failures (%s)", async transportFailure => {
     const { db, engine, handle, invocation } = fixture("retry-throws", "acp:outward", transportFailure);
     const successor = vi.fn(async () => ({ text: "Inspected previous results", sessionId: "codex-session" }));
+    const retainFiles = vi.fn(async (dir: string) => {
+      expect(existsSync(join(dir, "original.txt"))).toBe(true);
+      rmSync(dir, { recursive: true, force: true });
+      return { retained: 1, discarded: 0 };
+    });
     const router = createSurfaceNeutralProviderRouter({
       db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude", "codex"],
       engineForProvider: provider => provider === "claude" ? engine : { executeSurfaceNeutralTurn: successor },
@@ -156,11 +163,13 @@ describe("ordinary Run objective settlement", () => {
     try {
       const result = await router.executeSurfaceNeutralTurn({
         prompt: "Perform the original work", sessionId: null, chatId: 0, chatKey: "chat",
-        runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect: vi.fn(),
+        runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect: vi.fn(), onOutputArtifacts: retainFiles,
         eventContext: { runId: "run-one", bot: "claude", chatId: "chat", serviceId: handle.serviceId, acquisitionId: handle.acquisitionId },
       });
       expect(invocation).toHaveBeenCalledTimes(2);
+      expect(retainFiles).toHaveBeenCalledTimes(1);
       expect(successor).toHaveBeenCalledTimes(transportFailure === true ? 1 : 0);
+      if (transportFailure === true) expect(lookupProviderSession(db, { surfaceIdentity: "acp:outward", chatKey: "chat" }, "claude")).toBe("same-acp-session");
       expect(result.text).toContain("Original user-facing answer");
     } finally { db.close(); }
   });

@@ -133,6 +133,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
         };
         const providerInput: SurfaceNeutralTurnInput = {
           ...input,
+          sessionId: attemptMode === "retry" && retained?.provider === provider ? retained.result.sessionId : input.sessionId,
           prompt: failures.length === 0 ? input.prompt : (attemptMode === "fallback" ? prependProviderFallbackContinuation : (prompt: string) => prompt)([
             "[Agent Bridge provider recovery]",
             "Original objective follows below. Inspect previous tool actions, repository state, artifacts and durable outcomes before any side effect; inspect durable conversation/Run evidence. Inspect earlier tool effects and reconcile them against the original objective.",
@@ -190,7 +191,6 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           },
         };
         const settleResult = (result: StagedCliResult, events = attemptEvents) => {
-          input.onProviderExecutionSettled?.();
           const completed = [...events].reverse().find(
             (event): event is Extract<BridgeEvent, { type: "run.completed" }> => event.type === "run.completed",
           );
@@ -204,6 +204,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           return result;
         };
         const settleRetained = () => {
+          input.onProviderExecutionSettled?.();
           const saved = retained!;
           if (options.db.getRun(input.runId)?.status === "running" && saved.provider !== provider) {
             options.db.runWithLockFence(input.laneHandle, () => new RunRepository(options.db.raw).updateRunningRunBot(input.runId, saved.provider));
@@ -242,7 +243,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           const priorMayHaveExecuted = priorEvidence !== null && priorEvidence.promptSubmitted !== false;
           const unresolved = (): RunOutcomeReconciliationError =>
             new RunOutcomeReconciliationError(`Original intent remains unresolved after provider failure: ${toUserMessage(failure)}. Inspect prior results before repeating work.`, { cause: failure });
-          if (reconciliation.used && !settled && input.mayContinueRecovery?.() !== false) {
+          if (decision.reason !== null && reconciliation.used && !settled && input.mayContinueRecovery?.() !== false) {
             if (retained) return settleRetained();
             await input.onProviderRecoveryDecision?.(null, false);
             for (const event of attemptEvents) input.collect(event);
@@ -327,10 +328,10 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           priorEvidence = mergeProviderFailureEvidence(priorEvidence, currentEvidence ?? { promptSubmitted: true });
           // No remaining provider can run. Release before quota telemetry or
           // terminal presentation; a real fallback keeps the exact claim.
-          if (!next) input.onProviderExecutionSettled?.();
+          if (!next && !retained) input.onProviderExecutionSettled?.();
           const deferQuota = decision.reason === "capacity" && !reconciliation.used
             && input.deferCapacity === true && Boolean(input.onProviderCapacity);
-          if (decision.reason === "capacity" && !reconciliation.used) {
+          if (decision.reason === "capacity" && !reconciliation.used && (next || !retained)) {
             input.onProviderCapacity?.(
               await providerCapacityOpportunity(provider, failure, options.fetchCodexCapacityResetAt),
               { requiresInspection: priorMayHaveExecuted || possiblyExecuted },

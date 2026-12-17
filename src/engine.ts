@@ -1421,7 +1421,7 @@ export class BridgeEngine {
               const engine = provider === initialProvider ? this : input.routing!.engineForProvider(provider);
               return {
                 executeSurfaceNeutralTurn: turn => engine.executePromptAsync(
-                  turn.prompt, turn.freshProviderSession ? null : provider === initialProvider ? input.sessionId
+                  turn.prompt, turn.freshProviderSession ? null : provider === initialProvider ? turn.sessionId
                     : lookupEngineProviderSession(this.db, { surfaceIdentity: this.surfaceIdentity, chatKey: input.taskSelection?.sessionChatKey ?? input.chatKey }, provider),
                   input.chatId, {
                     message_thread_id: input.threadId,
@@ -2658,6 +2658,7 @@ export class BridgeEngine {
       const eligibleOutcome = runId !== null && !isVerificationOnly && this.kind !== "autonomous"
         && authorisedOutcome && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath);
       let reportingFailure = false;
+      let reportingInvoked = false;
       const outcomeUnconfirmed = () => {
         const note = "Objective completion is unconfirmed: the provider finished, but Agent Bridge could not verify or record the outcome. Inspect the answer and prior work before treating the objective as complete or retrying it.";
         stagedResult = { ...stagedResult, text: `${stagedResult.text}\n\n${note}`.trim() };
@@ -2705,7 +2706,9 @@ export class BridgeEngine {
         let reconciled: Awaited<ReturnType<typeof this._runNativeOrAcp>> | null = null;
         try {
           if (body.collaborationAuthorised?.() === false) throw new LostExecutionLeaseError();
-          reconciled = await body.reconcileMissingOutcome(() => this._withExecutionCapacity(
+          reconciled = await body.reconcileMissingOutcome(() => {
+            reportingInvoked = true;
+            return this._withExecutionCapacity(
             runId!, laneHandle.acquisitionId,
             () => {
               this.laneCoordinator.markAborted(executionLane);
@@ -2744,7 +2747,7 @@ export class BridgeEngine {
               { conversationId: bindingChatKey, runId: runId! },
             ),
             body.executionCapacityClaim,
-          ));
+          ); });
           if (!reconciled) outcomeUnconfirmed();
         } catch (error) {
           if (error instanceof LostExecutionLeaseError) throw error;
@@ -2767,7 +2770,7 @@ export class BridgeEngine {
         this._renewLaneOrThrow(laneHandle);
         // A reconciliation is a distinct invocation: earlier negotiation is
         // not evidence of its configuration, including a lost final response.
-        if (reconciled || reportingFailure) stagedResult.effectiveConfig = undefined;
+        if (reportingInvoked) stagedResult.effectiveConfig = undefined;
         if (reconciled) {
         const reconciledResult: CliResult = reconciled.parsed ?? parseCliResult({ bot: executionKind, stdout: reconciled.stdout });
         stagedResult.effectiveConfig = reconciledResult.effectiveConfig;
