@@ -15,6 +15,8 @@ import { OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type Outwar
 import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import { listDeskArtifacts, readDeskArtifact } from "./artifacts.js";
+import { readWorkspaceContext } from "../workspaceContext.js";
+import type { CollaborationQuestionView } from "../workstreamCollaboration.js";
 import { ACP_MESSAGE_SEPARATOR } from "../acp/logicalMessages.js";
 import type { CollaborationPromptOrigin } from "../repositories/conversationRepository.js";
 import {
@@ -43,7 +45,7 @@ export interface OutwardAcpSessionStore {
     turnCount: number;
   };
   /** Display-only queued submissions and passive messages, never session/load replay. */
-  queuedDisplay?(sessionId: string): ReadonlyArray<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "pending" | "cancelled" | "failed" | "complete"; admitted?: true; collaborationOrigin?: CollaborationPromptOrigin }>;
+  queuedDisplay?(sessionId: string): ReadonlyArray<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "pending" | "cancelled" | "failed" | "complete"; admitted?: true; collaborationOrigin?: CollaborationPromptOrigin; question?: CollaborationQuestionView }>;
   list?(cwd: string, options: { includeArchived?: boolean }): OutwardAcpSessionRecord[];
   update?(sessionId: string, change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null;
 }
@@ -235,7 +237,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           throw acp.RequestError.invalidParams({ field: "beforeId" }, "invalid history cursor");
         }
         const page = sessions.historyPage(session.conversationId, beforeId as number | undefined);
-        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true; collaborationOrigin?: CollaborationPromptOrigin }> = [];
+        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true; collaborationOrigin?: CollaborationPromptOrigin; question?: CollaborationQuestionView }> = [];
         for (const turn of page.turns) {
           const id = `${session.sessionId}:${turn.role}:${turn.ordinal}`;
           const last = messages.at(-1);
@@ -273,7 +275,22 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       })
       .onRequest(WORKSTREAM_METHODS.status, objectParams, (ctx) => {
         const session = getKnown(ctx.params);
-        return { workstream: workstreamView(session), status: control.status(session) };
+        const requestId = optionalString(ctx.params, "requestId", 128);
+        if (requestId !== undefined && !boundedRequestId(requestId)) {
+          throw acp.RequestError.invalidParams({ field: "requestId" }, "invalid request id");
+        }
+        const includeUsage = optionalBoolean(ctx.params, "includeUsage") ?? false;
+        let context: ReturnType<typeof readWorkspaceContext> | undefined;
+        if (ctx.params.context !== undefined) {
+          const params = objectParams(ctx.params.context);
+          const scope = stringParam(params, "scope", 16);
+          if (scope !== "shared" && scope !== "workstream") throw acp.RequestError.invalidParams({ field: "scope" }, "unknown context scope");
+          context = readWorkspaceContext(session.cwd, session.sessionId, scope, stringParam(params, "filename", 128));
+        }
+        return { workstream: workstreamView(session), status: control.status(session),
+          ...(context ? { context } : {}),
+          ...(requestId ? { requestEvidence: control.requestEvidence?.(session, requestId) ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
+          ...(includeUsage ? { usage: control.usage?.(session) ?? { status: "unavailable" } } : {}) };
       })
       .onRequest(WORKSTREAM_METHODS.selectProvider, objectParams, (ctx) => {
         const session = getKnown(ctx.params);

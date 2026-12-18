@@ -81,6 +81,7 @@ executor = new BridgeOutwardAcpPromptExecutor({
         input.collect(eventType.runCompleted({
           runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey,
           text, sessionId: "fake",
+          ...(submitted === "usage-fixture" ? { telemetry: { provider: "codex" as const, inputTokens: 12, outputTokens: 3 } } : {}),
         }));
         return { text, sessionId: "fake", stopReason: "end_turn" };
       } finally {
@@ -112,6 +113,10 @@ const connection = createOutwardAcpAgent({
       .map((t) => ({ role: t.role as "user" | "assistant", text: t.text })),
     historyPage: (conversationId, beforeId) => db.getConvHistoryPage(conversationId, 50, beforeId, OUTWARD_ACP_SURFACE),
     queuedDisplay: (sessionId) => listQueuedDisplay(db, sessionId),
+    isCompletedRun: (conversationId, runId) => {
+      const run = db.getRun(runId);
+      return run?.surface_identity === OUTWARD_ACP_SURFACE && run?.chat_id === conversationId && run?.status === "done";
+    },
   },
   promptExecutor: executor, workstreams: executor, commands, workspaceRoot,
 }).connect(stream);

@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { getSharedSkillsHomeDir, resolveSkillPaths } from "./skills.js";
 import type { InteractiveSurroundingContextMessage } from "./interactiveIngress.js";
@@ -63,6 +63,69 @@ function hasInstalledSkills(env: NodeJS.ProcessEnv): boolean {
   } catch { return false; }
 }
 
+function canonicalContextRoot(configuredRoot?: string): string | null {
+  if (!configuredRoot || !isAbsolute(configuredRoot) || configuredRoot.length > 1024) return null;
+  try {
+    const root = realpathSync(configuredRoot);
+    return statSync(root).isDirectory() && root !== "/" ? root : null;
+  } catch { return null; }
+}
+
+const validWorkstreamId = (id: string): boolean => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id);
+
+// Validate each existing component, never following an alias to another
+// context. Only the signpost may advertise a not-yet-existing directory.
+function contextDirectory(root: string, parts: string[], allowMissing = false): string | null {
+  const segments = [".agent-bridge", "context", ...parts];
+  let path = root;
+  for (const segment of segments) {
+    path = join(path, segment);
+    try {
+      if (!lstatSync(path).isDirectory()) return null;
+    } catch (error) {
+      return allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT"
+        ? join(root, ...segments) : null;
+    }
+  }
+  return path;
+}
+
+/** Read one explicitly selected context document. The outward ACP caller
+ * resolves root and Workstream identity from its authorised session. No
+ * absolute paths, arbitrary directories or filesystem metadata are exposed. */
+export function readWorkspaceContext(root: string, workstreamId: string, scope: "shared" | "workstream", filename: string):
+  { status: "found"; source: string; text: string } | { status: "unavailable" } {
+  const unavailable = { status: "unavailable" } as const;
+  if (canonicalContextRoot(root) !== root || !validWorkstreamId(workstreamId) ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9_. -]{0,159}$/.test(filename) ||
+      (scope !== "shared" && scope !== "workstream")) return unavailable;
+  const parts = scope === "shared" ? ["shared"] : ["workstreams", workstreamId];
+  const directory = contextDirectory(root, parts);
+  if (!directory) return unavailable;
+  const path = join(directory, filename);
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_CONTEXT_CHARS || stat.nlink !== 1 ||
+        contextDirectory(root, parts) !== directory || realpathSync(path) !== path) return unavailable;
+    const current = lstatSync(path);
+    if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino) return unavailable;
+    // A bounded descriptor read remains bounded even when a file grows.
+    const buffer = Buffer.alloc(MAX_CONTEXT_CHARS + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const count = readSync(fd, buffer, size, buffer.length - size, null);
+      if (!count) break;
+      size += count;
+    }
+    if (size > MAX_CONTEXT_CHARS) return unavailable;
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size));
+    return text.includes("\0") ? unavailable : { status: "found", source: scope + "/" + filename, text };
+  } catch { return unavailable; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 /**
  * Discover persistent, optional filesystem context without loading its contents.
  * An absent safe Workstream directory is a pointer, not an instruction to create it.
@@ -70,33 +133,11 @@ function hasInstalledSkills(env: NodeJS.ProcessEnv): boolean {
  * Context is reference material, not authority; files are not Run/conversation state.
  */
 export function contextSourcesSignpost(env: NodeJS.ProcessEnv = process.env, workstreamId?: string, workstreamTitle?: string | null): string {
-  const configuredRoot = env.BRIDGE_PROJECT_DIR || env.BRIDGE_ACP_WORKSPACE_ROOT;
-  if (!configuredRoot || !isAbsolute(configuredRoot) || configuredRoot.length > 1024) return "";
-  let root: string;
-  try {
-    root = realpathSync(configuredRoot);
-    if (!statSync(root).isDirectory() || root === "/") return "";
-  } catch { return ""; }
-
-  // Validate each existing component before advertising either an existing or
-  // an optional missing directory. Never follow an alias to another context.
-  const contextDirectory = (parts: string[], allowMissing = false): string | null => {
-    const segments = [".agent-bridge", "context", ...parts];
-    let path = root;
-    for (const segment of segments) {
-      path = join(path, segment);
-      try {
-        if (!lstatSync(path).isDirectory()) return null;
-      } catch (error) {
-        return allowMissing && (error as NodeJS.ErrnoException).code === "ENOENT"
-          ? join(root, ...segments) : null;
-      }
-    }
-    return path;
-  };
-  const shared = contextDirectory(["shared"]);
-  const workstream = workstreamId && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(workstreamId)
-    ? contextDirectory(["workstreams", workstreamId], true)
+  const root = canonicalContextRoot(env.BRIDGE_PROJECT_DIR || env.BRIDGE_ACP_WORKSPACE_ROOT);
+  if (!root) return "";
+  const shared = contextDirectory(root, ["shared"]);
+  const workstream = workstreamId && validWorkstreamId(workstreamId)
+    ? contextDirectory(root, ["workstreams", workstreamId], true)
     : null;
   if (!shared && !workstream) return "";
   const signpost = [

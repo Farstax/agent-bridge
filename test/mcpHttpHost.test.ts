@@ -67,7 +67,7 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     const read = await connect();
     expect(read.getInstructions()).toMatch(/read.only/i);
     expect(read.getInstructions()).not.toMatch(/create_workstream|send_message|stop_workstream/);
-    expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["get_workstream", "list_workstreams"]);
+    expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["get_workstream", "list_artifacts", "list_workstreams", "read_artifact"]);
     expect((await read.callTool({ name: "list_workstreams", arguments: {} })).structuredContent).toMatchObject({ workstreams: [] });
     for (const name of ["create_workstream", "send_message", "stop_workstream"]) {
       const denied = await read.callTool({ name, arguments: {} }).catch(() => ({ isError: true }));
@@ -95,7 +95,7 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     expect((await raw(valid, "x".repeat(140_000))).status).toBe(413);
     setPolicy({ mode: "read-write" });
     // Same client, freshly authorised operation; there is no cached session grant.
-    expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+    expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
     const id = (await read.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId as string;
     const message = { workstreamId: id, message: "hold:remote", requestId: "remote-1" };
     revokeBeforeMutation = true;

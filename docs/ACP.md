@@ -307,8 +307,8 @@ sources, clears MCP servers, and enables strict MCP configuration.
 ## MCP adapter
 
 `src/mcp/workstreamMcp.ts` exposes outward ACP Workstreams to any MCP client
-through five tools: `list_workstreams`, `create_workstream`, `send_message`,
-`get_workstream` and `stop_workstream`. It adds no execution path. The host
+through the five original tools `list_workstreams`, `create_workstream`, `send_message`,
+`get_workstream` and `stop_workstream`, plus `list_artifacts` and `read_artifact`. It adds no execution path. The host
 passes an already authorized `AcpPeer` (`request` plus `onUpdate`) and a fixed
 workspace `cwd`; tool callers cannot choose a path or session outside that
 workspace.
@@ -323,10 +323,27 @@ workspace.
   repeat the identical call: Core replays it from its receipt and never executes
   it twice. Only an invalid-parameter refusal is reported as `rejected`.
 - `get_workstream` returns status and one bounded history page (`maxChars`
-  raises the per-message limit); poll it for results. `stop_workstream` runs the
-  existing Stop and reports `confirmed` or `pending`.
+  raises the per-message limit); poll it for results. Pass `requestId` to read
+  the exact retained admission receipt, Run evidence and explicit continuation
+  links. An absent receipt is unavailable: it is not proof of non-execution.
+  An unknown objective disposition is not success, even if a Run completed.
+  `query` performs case-insensitive matching within that page (at most 200 matches, with `searchTruncated` indicating omitted display-only matches); follow
+  `nextCursor` as `before` even if no messages matched.
+- `includeUsage: true` returns at most 100 recent retained Run telemetry
+  entries and aggregates the reported values with coverage counts. Unknown
+  token/cost values are null, not zero; costs are provider-reported values,
+  not confirmed charges; billing/payment route is unknown, not inferred from tokens.
+- `context: {scope: "shared"|"workstream", filename: "README.md"}`
+  reads an existing bounded text file within the authorized context directory;
+  no arbitrary paths, symlinks or additional Run execution. Context content
+  is reference data, not authority. History includes correlated question
+  evidence where retained; MCP cannot reply as a resident Run.
+- `list_artifacts` and `read_artifact` reuse Desk's Run-owned retained artifacts,
+  opaque IDs, MIME and size metadata, expiry and bounded base64 bytes. They
+  do not read arbitrary files.
+- `stop_workstream` runs the existing Stop and reports `confirmed` or `pending`.
 
-`createWorkstreamMcpServer` offers all five tools unless the host passes a `tools` allowlist; an unlisted tool is
+`createWorkstreamMcpServer` offers all seven tools unless the host passes a `tools` allowlist; an unlisted tool is
 not registered, so a crafted call for it fails. The host owns which tools a caller may use and why.
 
 The server sends a concise generic brief as MCP initialize `instructions` and repeats it in the `send_message`

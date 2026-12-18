@@ -1,10 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
+import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
+import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
+import { requestRunContinuation } from "../src/runContinuation.js";
 import { createWorkstreamMcpServer, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
@@ -66,10 +69,10 @@ afterEach(async () => {
 });
 
 describe("MCP adapter over the real outward ACP boundary", () => {
-  it("lists exactly the five tools and accepts work durably before the provider finishes", async () => {
+  it("lists the original and artifact tools and accepts work durably before the provider finishes", async () => {
     const a = await connect();
     expect((await a.client.listTools()).tools.map((t) => t.name).sort())
-      .toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+      .toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
 
     const sent = await send(a, "hold:one", "req-1");
     expect(sent.isError).toBe(false);
@@ -80,6 +83,8 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const running = await a.call("get_workstream", { workstreamId: id });
     expect(running.body.status.state).toBe("running");
     expect(running.body.messages.map((m: any) => m.role)).toContain("user");
+    expect(running.body.messages.find((m: any) => m.role === "user")).toMatchObject({ id: expect.any(String), operationId: expect.stringContaining("req-1") });
+    expect(running.body.status).toMatchObject({ selectedProvider: "codex", providers: expect.arrayContaining([expect.objectContaining({ id: "codex", available: true })]) });
     const display = (await a.rpc.request("_agent-bridge/workstreams/history_page", { sessionId: id, cwd: root })).result;
     expect(display.messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: "user", text: "hold:one", collaborationOrigin: { kind: "mcp", title: null } })]));
 
@@ -95,6 +100,180 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect((await a.call("list_workstreams", {})).body.workstreams).toEqual([
       expect.objectContaining({ workstreamId: id, state: "idle", archived: false }),
     ]);
+  }, 60000);
+
+  it("lists and reads only completed Workstream artifacts by opaque id through ACP", async () => {
+    const a = await connect();
+    const sent = await send(a, "artifact fixture", "artifact-request");
+    const id = sent.body.workstreamId as string;
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const { result } = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: id, cwd: root });
+    const runId = result.status.lastRun.runId;
+    const conversationId = result.workstream.conversationId;
+    const dir = await prepareOutputDir(conversationId, "codex", runId);
+    const bytes = Buffer.from("exact artifact bytes\n");
+    try {
+      writeFileSync(join(dir, "report.txt"), bytes);
+      expect(await retainDeskArtifacts(dir, conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      const listed = await a.call("list_artifacts", { workstreamId: id });
+      expect(listed.body.artifacts).toEqual([expect.objectContaining({ id: expect.any(String), runId, name: "report.txt", size: bytes.length, mimeType: "text/plain", expiresAt: expect.any(String) })]);
+      const artifactId = listed.body.artifacts[0].id;
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId })).body).toMatchObject({ status: "found", base64: bytes.toString("base64") });
+      const other = (await a.call("create_workstream", {})).body.workstreamId;
+      expect((await a.call("read_artifact", { workstreamId: other, artifactId })).isError).toBe(true);
+      const foreign = await connect({ cwd: join(root, "other") });
+      expect((await foreign.call("list_artifacts", { workstreamId: id })).isError).toBe(true);
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId: "../report.txt" })).isError).toBe(true);
+      // The original manifest cannot authorize an oversized replacement.
+      truncateSync(join(dir, "report.txt"), 8 * 1024 * 1024 + 1);
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
+      writeFileSync(join(dir, "report.txt"), bytes);
+      const manifestPath = join(dir, ".desk-artifacts.json");
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      manifest.expiresAt = new Date(0).toISOString();
+      writeFileSync(manifestPath, JSON.stringify(manifest));
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
+      expect((await a.call("list_artifacts", { workstreamId: id })).body.artifacts).toEqual([]);
+      expect(executions()).toHaveLength(1);
+    } finally { await cleanOutputDir(dir); }
+  }, 60000);
+
+  it("reads exact request evidence during queueing, after settlement and after an unrelated Run", async () => {
+    const a = await connect();
+    const first = await send(a, "hold:evidence", "evidence-first");
+    const id = first.body.workstreamId;
+    const second = await a.call("send_message", { workstreamId: id, message: "second objective", requestId: "evidence-second" });
+    expect(second.body.state).toBe("queued");
+    try {
+      const running = await a.call("get_workstream", { workstreamId: id, requestId: "evidence-first" });
+      expect(running.body.requestEvidence).toMatchObject({ requestId: "evidence-first", status: "running", runId: first.body.runId });
+      const queued = await a.call("get_workstream", { workstreamId: id, requestId: "evidence-second" });
+      expect(queued.body.requestEvidence).toMatchObject({ requestId: "evidence-second", status: "queued", queueId: second.body.queueId });
+    } finally { release("evidence"); }
+    await waitFor(async () => executions().length === 2 && (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const settled = await a.call("get_workstream", { workstreamId: id, requestId: "evidence-first" });
+    expect(settled.body.requestEvidence).toMatchObject({ requestId: "evidence-first", status: "done", runId: first.body.runId, objectiveDisposition: "unknown" });
+    expect(settled.body.status.lastRun.runId).not.toBe(first.body.runId);
+    // Fixtures for an explicit provider disposition and an authoritative
+    // Stop receipt: a completed exchange must not override a cancelled input.
+    const retained = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      retained.raw.prepare("UPDATE bridge_runs SET outcome_status = 'complete' WHERE run_id = ?").run(first.body.runId);
+      const read = () => a.call("get_workstream", { workstreamId: id, requestId: "evidence-first" });
+      expect((await read()).body.requestEvidence.objectiveDisposition).toBe("complete");
+      const key = `outward-queue-receipt:acp-request:${id}:evidence-first`;
+      const receipt = retained.getSetting(key)!;
+      retained.setSetting(key, JSON.stringify({ ...JSON.parse(receipt), status: "cancelled" }));
+      expect((await read()).body.requestEvidence).toMatchObject({ status: "cancelled", objectiveDisposition: "unknown" });
+      for (const status of ["steered", "uncertain"]) {
+        retained.setSetting(key, JSON.stringify({ ...JSON.parse(receipt), status }));
+        expect((await read()).body.requestEvidence).toMatchObject({ status, objectiveDisposition: "unknown", runs: [], continuations: [] });
+      }
+      retained.setSetting(key, receipt);
+    } finally { retained.close(); }
+    expect((await a.call("get_workstream", { workstreamId: id, requestId: "missing" })).body.requestEvidence).toMatchObject({ status: "unavailable" });
+    expect(executions()).toHaveLength(2);
+  }, 60000);
+
+  it("projects scoped continuation evidence without treating intermediate completion as objective success", async () => {
+    const a = await connect({ deferred: true });
+    const first = await send(a, "hold:continuation-evidence", "continuation-request");
+    const id = first.body.workstreamId;
+    const { result } = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: id, cwd: root });
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const wake = requestRunContinuation(db, { originRunId: first.body.runId, surfaceIdentity: "acp:outward",
+        chatKey: result.workstream.conversationId, provider: "codex", reason: "wait for evidence", afterSeconds: 120, outwardSessionId: id });
+      const read = await a.call("get_workstream", { workstreamId: id, requestId: "continuation-request" });
+      expect(read.body.requestEvidence).toMatchObject({ status: "running", objectiveDisposition: "unknown",
+        continuations: [{ id: wake.id, originRunId: first.body.runId, state: "pending", successorRunId: null }] });
+      expect(read.body.requestEvidence.continuations[0]).not.toHaveProperty("claimToken");
+      expect(db.queuedRequestEvidence("acp:outward", result.workstream.conversationId, `acp-request:${id}:continuation-request`,
+        `outward-queue-receipt:acp-request:${id}:continuation-request`, `outward-queue-run:acp-request:${id}:continuation-request`)).toMatchObject({ kind: "run", status: "running" });
+      expect(executions()).toHaveLength(1);
+    } finally { db.close(); release("continuation-evidence"); }
+  }, 60000);
+
+  it("projects correlated question state only to its authorized recipient through MCP", async () => {
+    const a = await connect();
+    const origin = (await a.call("create_workstream", {})).body.workstreamId;
+    const specialist = (await a.call("create_workstream", {})).body.workstreamId;
+    const originSession = (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: origin, cwd: root })).result.workstream;
+    const specialistSession = (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: specialist, cwd: root })).result.workstream;
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const now = new Date().toISOString();
+      const { receipt } = db.admitEventReceipt({
+        source: "workstream-collaboration", event_kind: "question", event_id: "readback-question",
+        idempotency_key: "readback-question-key", authority_scope: root, received_at: now, occurred_at: now,
+        payload_json: JSON.stringify({ version: 1, originRunId: "fixture", taskId: 123, prompt: "Which branch?",
+          source: { surfaceIdentity: "acp:outward", chatKey: specialistSession.conversationId, sessionId: specialist },
+          destination: { surfaceIdentity: "acp:outward", chatKey: originSession.conversationId, sessionId: origin } }),
+      });
+      expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+      const read = () => a.call("get_workstream", { workstreamId: origin });
+      const first = await read();
+      expect(first.body.messages).toEqual([expect.objectContaining({ id: "collaboration-question:" + receipt.id,
+        question: { questionId: receipt.id, operationId: "readback-question", taskId: 123, fromWorkstreamId: specialist, state: "open", replyReceiptId: null } })]);
+      expect(first.body.capabilities.externalReply).toBe("unavailable");
+      expect((await a.call("get_workstream", { workstreamId: specialist })).body.messages).toEqual([]);
+      db.finishEventReceipt(receipt.id, { status: "completed", result_reference: "456", preservePayload: true });
+      expect((await read()).body.messages).toEqual([expect.objectContaining({ id: "collaboration-question:" + receipt.id,
+        question: expect.objectContaining({ state: "answered", replyReceiptId: 456 }) })]);
+      expect(executions()).toHaveLength(0);
+    } finally { db.close(); }
+  }, 60000);
+
+  it("reads only bounded existing shared and Workstream context, never a sibling or alias", async () => {
+    const a = await connect();
+    const id = (await a.call("create_workstream", {})).body.workstreamId;
+    const other = (await a.call("create_workstream", {})).body.workstreamId;
+    const context = join(root, ".agent-bridge", "context");
+    const shared = join(context, "shared");
+    const own = join(context, "workstreams", id);
+    const sibling = join(context, "workstreams", other);
+    for (const dir of [shared, own, sibling]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(shared, "README.md"), "shared note");
+    writeFileSync(join(own, "README.md"), "own note");
+    writeFileSync(join(sibling, "README.md"), "sibling-only");
+    symlinkSync(join(sibling, "README.md"), join(own, "alias.md"));
+    writeFileSync(join(own, "oversize.md"), "x".repeat(100_000));
+    const read = (scope: string, filename: string) => a.call("get_workstream", { workstreamId: id, context: { scope, filename } });
+    expect((await read("shared", "README.md")).body.context).toMatchObject({ status: "found", source: "shared/README.md", text: "shared note" });
+    expect((await read("workstream", "README.md")).body.context).toMatchObject({ status: "found", source: "workstream/README.md", text: "own note" });
+    for (const filename of ["../" + other + "/README.md", join(sibling, "README.md"), "alias.md", "oversize.md"]) {
+      const result = await read("workstream", filename);
+      expect(result.isError || result.body.context?.status === "unavailable").toBe(true);
+    }
+    const foreign = await connect({ cwd: join(root, "other") });
+    expect((await foreign.call("get_workstream", { workstreamId: id, context: { scope: "shared", filename: "README.md" } })).isError).toBe(true);
+    expect(executions()).toHaveLength(0);
+  }, 60000);
+
+  it("searches the authorized history page without changing stable references or starting work", async () => {
+    const a = await connect();
+    const sent = await send(a, "needle-unique", "search-request");
+    const id = sent.body.workstreamId;
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const all = await a.call("get_workstream", { workstreamId: id });
+    const found = await a.call("get_workstream", { workstreamId: id, query: "NEEDLE-UNIQUE" });
+    expect(found.body.messages.map((m: any) => m.id)).toEqual(all.body.messages.filter((m: any) => m.text.includes("needle-unique")).map((m: any) => m.id));
+    expect((await a.call("get_workstream", { workstreamId: id, query: "no-match-here" })).body.messages).toEqual([]);
+    expect(executions()).toHaveLength(1);
+  }, 60000);
+
+  it("reports effective grants and retained usage without implying a charge or objective success", async () => {
+    const a = await connect();
+    const sent = await send(a, "usage-fixture", "usage-request");
+    const id = sent.body.workstreamId;
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const result = await a.call("get_workstream", { workstreamId: id, includeUsage: true });
+    expect(result.body.capabilities).toMatchObject({ tools: expect.arrayContaining(["get_workstream", "read_artifact"]), externalReply: "unavailable" });
+    expect(result.body.usage.runs).toEqual([expect.objectContaining({ runId: sent.body.runId, inputTokens: 12, outputTokens: 3, costUsd: null })]);
+    expect(result.body.usage.aggregate).toMatchObject({ inputTokens: { reportedTotal: 12, reportedRuns: 1 }, costUsd: { reportedTotal: null, reportedRuns: 0 } });
+    const other = (await a.call("create_workstream", {})).body.workstreamId;
+    expect((await a.call("get_workstream", { workstreamId: other, includeUsage: true })).body.usage.runs).toEqual([]);
+    expect(executions()).toHaveLength(1);
   }, 60000);
 
   it("keeps accepted work and its result after the MCP/ACP connection closes", async () => {
@@ -210,7 +389,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const instructions = client.getInstructions() ?? "";
     for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "owner's approval", "queued", "HOST-GUIDANCE-MARKER"]) expect(instructions).toContain(phrase);
     const tools = (await client.listTools()).tools;
-    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_workstreams", "send_message", "stop_workstream"]);
+    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
     const send = tools.find((t) => t.name === "send_message")!.description ?? "";
     for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "queued", "HOST-GUIDANCE-MARKER"]) expect(send).toContain(phrase);
     // Generic by default: no product guidance and no hosting concepts.

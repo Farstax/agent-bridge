@@ -668,14 +668,28 @@ function visibleCollaborationRows(db: BridgeDb, session: CollaborationConversati
     });
 }
 
+export interface CollaborationQuestionView {
+  questionId: number;
+  operationId: string;
+  taskId: number | null;
+  fromWorkstreamId: string;
+  state: "open" | "answered" | "cancelled";
+  replyReceiptId: number | null;
+}
+
 function projectCollaborationMessage(db: BridgeDb, receipt: EventReceipt, payload: TaskPayload): {
-  id: string; role: "assistant"; text: string; createdAt: string; state: "complete"; delivery?: Endpoint["delivery"];
+  id: string; role: "assistant"; text: string; createdAt: string; state: "complete"; delivery?: Endpoint["delivery"]; question?: CollaborationQuestionView;
 } {
   if (receipt.event_kind === "question") {
+    const state = receipt.status === "completed" ? "answered" : receipt.status === "cancelled" ? "cancelled" : "open";
+    const replyReceiptId = Number(receipt.result_reference);
     return {
+      question: { questionId: receipt.id, operationId: receipt.event_id, taskId: payload.taskId ?? null,
+        fromWorkstreamId: payload.source.sessionId, state,
+        replyReceiptId: state === "answered" && Number.isSafeInteger(replyReceiptId) && replyReceiptId > 0 ? replyReceiptId : null },
       id: "collaboration-question:" + receipt.id,
       role: "assistant",
-      text: `[Workstream question ${receipt.id} (${receipt.status === "completed" ? "answered" : receipt.status === "cancelled" ? "cancelled" : "open"})] From ${payload.source.sessionId}, task ${payload.taskId}:\n${payload.prompt}`,
+      text: `[Workstream question ${receipt.id} (${state})] From ${payload.source.sessionId}, task ${payload.taskId}:\n${payload.prompt}`,
       createdAt: receipt.received_at,
       state: "complete",
       ...(payload.destination.delivery ? { delivery: payload.destination.delivery } : {}),

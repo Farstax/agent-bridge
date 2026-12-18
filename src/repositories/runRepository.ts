@@ -124,6 +124,23 @@ export class RunRepository {
     return row ?? null;
   }
 
+  /** Retrieve at most a bounded recent window of scoped terminal telemetry. */
+  recentRunTelemetry(identity: ConversationIdentity, limit: number): Array<{
+    runId: string; provider: string; status: string; telemetry: Record<string, unknown> | null;
+  }> {
+    const rows = this.db.prepare(`SELECT r.run_id AS runId, r.bot AS provider, r.status,
+      (SELECT json_extract(e.payload_json, '$.telemetry') FROM bridge_events e
+       WHERE e.run_id = r.run_id AND e.type IN ('run.completed', 'run.failed')
+       AND json_valid(e.payload_json) ORDER BY e.seq DESC LIMIT 1) AS telemetryJson
+      FROM bridge_runs r WHERE r.surface_identity = ? AND r.chat_id = ?
+      ORDER BY r.started_at DESC, r.rowid DESC LIMIT ?`).all(identity.surfaceIdentity, identity.chatKey, limit) as
+      Array<{ runId: string; provider: string; status: string; telemetryJson: string | null }>;
+    return rows.map(({ telemetryJson, ...row }) => {
+      const telemetry = telemetryJson ? JSON.parse(telemetryJson) : null;
+      return { ...row, telemetry: telemetry && typeof telemetry === "object" && !Array.isArray(telemetry) ? telemetry : null };
+    });
+  }
+
   listRunningRuns(surfaceIdentity?: string): RunningRun[] {
     if (surfaceIdentity !== undefined) {
       return this.db
