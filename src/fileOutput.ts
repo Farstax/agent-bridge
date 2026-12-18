@@ -106,9 +106,12 @@ void cleanupExpiredRetainedOutputDirs().catch((error) => {
 export async function prepareOutputDir(chatId: number | string, kind: string, runId?: string): Promise<string> {
   await cleanupExpiredRetainedOutputDirs();
   const dir = join(BRIDGE_OUT_BASE, `${kind}-${String(chatId)}${runId ? `-${runId}` : ""}`);
-  // Wipe any files left by a previous partial run before handing the dir to the CLI.
-  clearRetentionTimer(dir);
-  await rm(dir, { recursive: true, force: true });
+  // A Run may re-enter during recovery; its output remains owned by that Run.
+  // Only legacy callers without a Run identity start a fresh directory.
+  if (!runId) {
+    clearRetentionTimer(dir);
+    await rm(dir, { recursive: true, force: true });
+  }
   // The shared parent may be used by more than one service account. Restrict
   // only the uniquely owned run directory, not the common /tmp container.
   await mkdir(BRIDGE_OUT_BASE, { recursive: true });

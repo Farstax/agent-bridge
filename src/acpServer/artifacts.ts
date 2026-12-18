@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { open, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { cleanOutputDir, cleanupExpiredRetainedOutputDirs } from "../fileOutput.js";
 
@@ -8,6 +8,7 @@ import { cleanOutputDir, cleanupExpiredRetainedOutputDirs } from "../fileOutput.
 // No public URLs, new service, or extra database are needed.
 const ROOT = "/tmp/bridge-out";
 const MANIFEST = ".desk-artifacts.json";
+const artifactFile = (id: string): string => `.artifact-${id}`;
 const RETENTION_MARKER = ".delivery-retained.json";
 const RETAIN_MS = 24 * 60 * 60 * 1000;
 const MAX_FILES = 8;
@@ -91,12 +92,20 @@ export async function retainDeskArtifacts(
   outDir: string, conversationId: string, runId: string, turnIndex: number,
 ): Promise<{ retained: number; discarded: number }> {
   const entries = await readdir(outDir, { withFileTypes: true });
-  const expiresAt = new Date(Date.now() + RETAIN_MS).toISOString();
-  const artifacts: DeskArtifact[] = [];
-  let total = 0;
+  const previous = await readManifest(outDir, conversationId);
+  if (previous && previous.runId !== runId) throw new Error("artifact Run ownership mismatch");
+  const expiresAt = previous?.expiresAt ?? new Date(Date.now() + RETAIN_MS).toISOString();
+  const artifacts: DeskArtifact[] = [...(previous?.artifacts ?? [])];
+  const previousBytes = artifacts.reduce((bytes, artifact) => bytes + artifact.size, 0);
+  let total = previousBytes;
   let discarded = 0;
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    if (entry.name === MANIFEST || entry.name === RETENTION_MARKER) continue;
+    if (entry.name === MANIFEST || entry.name === RETENTION_MARKER
+      || previous?.artifacts.some(artifact => artifactFile(artifact.id) === entry.name)) continue;
+    if (previous?.artifacts.some(artifact => artifact.name === entry.name)) {
+      // Older manifests still use the original filename.
+      continue;
+    }
     const path = join(outDir, entry.name);
     const mimeType = MIME[extname(entry.name).toLowerCase()];
     if (!entry.isFile() || !safeName(entry.name) || !mimeType || artifacts.length >= MAX_FILES) {
@@ -130,23 +139,39 @@ export async function retainDeskArtifacts(
   // than evicting still-valid artifacts to admit new output.
   const alreadyRetained = (await listDeskArtifacts(conversationId))
     .reduce((bytes, artifact) => bytes + artifact.size, 0);
-  if (alreadyRetained + total > MAX_CONVERSATION_RETAINED_BYTES
-    || (await guestRetainedBytes()) + total > MAX_GUEST_RETAINED_BYTES) {
+  if (alreadyRetained + total - previousBytes > MAX_CONVERSATION_RETAINED_BYTES
+    || (await guestRetainedBytes()) + total - previousBytes > MAX_GUEST_RETAINED_BYTES) {
+    if (previous) {
+      const additions = artifacts.slice(previous.artifacts.length);
+      for (const artifact of additions) await unlink(join(outDir, artifact.name));
+      return { retained: previous.artifacts.length, discarded: discarded + additions.length };
+    }
     await cleanOutputDir(outDir);
     return { retained: 0, discarded: discarded + artifacts.length };
   }
+  const pendingManifest = join(outDir, `${MANIFEST}.${randomUUID()}.tmp`);
   try {
+    // Move admitted bytes away from provider-selected filenames before publishing.
+    for (const artifact of artifacts.slice(previous?.artifacts.length ?? 0)) {
+      await rename(join(outDir, artifact.name), join(outDir, artifactFile(artifact.id)));
+    }
     const manifest: Manifest = { conversationId, runId, expiresAt, artifacts };
     // Write the expiry marker first so interruption before the manifest
     // cannot leave an unbounded orphan that the existing sweeper ignores.
-    await writeFile(join(outDir, RETENTION_MARKER), JSON.stringify({ expiresAt }), { mode: 0o600, flag: "wx" });
-    await writeFile(join(outDir, MANIFEST), JSON.stringify(manifest), { mode: 0o600, flag: "wx" });
-    await cleanupExpiredRetainedOutputDirs();
-    return { retained: artifacts.length, discarded };
+    if (!previous) await writeFile(join(outDir, RETENTION_MARKER), JSON.stringify({ expiresAt }), { mode: 0o600, flag: "wx" });
+    await writeFile(pendingManifest, JSON.stringify(manifest), { mode: 0o600, flag: "wx" });
+    await rename(pendingManifest, join(outDir, MANIFEST));
   } catch (error) {
-    await cleanOutputDir(outDir);
+    await unlink(pendingManifest).catch(() => undefined);
+    for (const artifact of artifacts.slice(previous?.artifacts.length ?? 0)) {
+      await unlink(join(outDir, artifactFile(artifact.id))).catch(() => undefined);
+    }
+    if (!previous) await cleanOutputDir(outDir);
     throw error;
   }
+  // Publication has committed: expiry sweeping must not roll back published bytes.
+  await cleanupExpiredRetainedOutputDirs();
+  return { retained: artifacts.length, discarded };
 }
 
 async function manifests(conversationIds: readonly string[]): Promise<Array<{ dir: string; data: Manifest }>> {
@@ -193,7 +218,8 @@ export async function readDeskArtifact(conversationId: string, id: string): Prom
     const artifact = data.artifacts.find((entry) => entry.id === id && safeName(entry.name));
     if (!artifact) continue;
     if (Date.parse(artifact.expiresAt) <= Date.now()) return { status: "expired" };
-    const handle = await open(join(dir, artifact.name), constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null);
+    const handle = await open(join(dir, artifactFile(artifact.id)), constants.O_RDONLY | constants.O_NOFOLLOW)
+      .catch(() => open(join(dir, artifact.name), constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null));
     if (!handle) return { status: "not_found" };
     try {
       const stat = await handle.stat();

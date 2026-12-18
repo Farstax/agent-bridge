@@ -2761,7 +2761,8 @@ export class BridgeEngine {
             }
           } catch (error) {
             console.error(`[${this.kind}] Desk artifact retention failed`, error instanceof Error ? error.name : "unknown");
-            await this._cleanTerminalOutputDir(outDir, "Desk artifact failure");
+            // The artifact owner rolls back failed additions; prior retained files
+            // remain available until their existing expiry or cancellation.
             stagedResult = { ...stagedResult, text: `${stagedResult.text}\n\nGenerated files could not be delivered. Please try again.` };
           }
         } else {

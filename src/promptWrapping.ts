@@ -105,7 +105,7 @@ function wrapResponseStyle(prompt: string, soulContext: string | null, includeRe
 
 const ATTACHMENT_ANNOTATION_PREFIX = "[Attached file saved at: ";
 const OUTPUT_DIR_INSTRUCTION = "If you are explicitly asked to share or generate a file for the user, save it to ";
-const OUTPUT_DIR_SUFFIX = " — the bridge handles delivery; omit file paths from your response. Do NOT place any internal scratchpad files, planning logs, or temporary scripts in this directory unless explicitly requested.";
+const OUTPUT_DIR_SUFFIX = " — the bridge handles delivery; omit file paths from your response. If a native generation tool saves the requested deliverable elsewhere, copy that exact generated file into this directory before answering. A generated image or tool result is not a delivery receipt. Inspect existing generated files before recovery; do not regenerate completed output just because objective completion is unconfirmed. If staging is unavailable or fails, say the file could not be delivered instead of claiming successful delivery. Do NOT place any internal scratchpad files, planning logs, or temporary scripts in this directory unless explicitly requested.";
 
 export function appendAttachmentAnnotations(prompt: string, attachments: string[]): string {
   if (!attachments.length) return prompt;

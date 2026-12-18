@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { retainDeskArtifacts, listDeskArtifacts, readDeskArtifact } from "../src/acpServer/artifacts.js";
 import { BridgeEngine } from "../src/engine.js";
 import { createSurfaceNeutralProviderRouter } from "../src/surfaceNeutralProviderRouter.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
@@ -17,7 +18,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocked-after-retry" | "missing-twice" | "report-first" | "report-first-empty" | "report-on-reconcile-empty" | "continue-on-reconcile-empty" | "refusal-on-reconcile" | "report-continue" | "continue-no-wake" | "continue-cancelled-wake" | "continue-mismatched-wake" | "continue-mismatched-binding" | "retry-throws" | "refusal" | "continue-then-invalid-session" | "continue-then-model-fallback" | "continue-then-internal-retry", surfaceIdentity = "telegram:interactive", transportFailure: boolean | "ambiguous" = false) {
+function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocked-after-retry" | "missing-twice" | "report-first" | "report-first-empty" | "report-on-reconcile-empty" | "continue-on-reconcile-empty" | "refusal-on-reconcile" | "report-continue" | "continue-no-wake" | "continue-cancelled-wake" | "continue-mismatched-wake" | "continue-mismatched-binding" | "retry-throws" | "refusal" | "continue-then-invalid-session" | "continue-then-model-fallback" | "continue-then-internal-retry", surfaceIdentity = "telegram:interactive", transportFailure: boolean | "ambiguous" | "transient" = false) {
   const dir = mkdtempSync(join(tmpdir(), "run-outcome-engine-")); dirs.push(dir);
   const path = join(dir, "bridge.sqlite");
   const db = openDb(path, { serviceId: "outcome-engine-test", runId: "process" });
@@ -40,7 +41,7 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
     calls += 1;
     if (mode === "retry-throws" && calls === 1) writeFileSync(join(request.outputDir, "original.txt"), "original artifact");
     if (mode === "retry-throws" && calls === 2) throw transportFailure
-      ? attachProviderFailureEvidence(new Error("Individual quota reached"), { promptSubmitted: transportFailure === "ambiguous" })
+      ? attachProviderFailureEvidence(new Error(transportFailure === "transient" ? "ECONNRESET" : "Individual quota reached"), { promptSubmitted: transportFailure === "ambiguous" })
       : new Error("provider quota exhausted after initial work");
     if (mode === "report-first-empty") {
       requestAgentBridgeOutcome(["complete", "--evidence", "verified"], options.contextEnv);
@@ -115,6 +116,26 @@ function fixture(mode: "complete-after-retry" | "continue-after-retry" | "blocke
 }
 
 describe("ordinary Run objective settlement", () => {
+  it("preserves earlier retained output when a later retention update fails", async () => {
+    const { db, engine, handle } = fixture("missing-twice");
+    let output = "";
+    try {
+      await engine.executePromptAsync(
+        "Report the completed work", null, "chat",
+        { publishArtifacts: false, onOutputArtifacts: async (dir: string) => {
+          output = dir;
+          writeFileSync(join(dir, "earlier.txt"), "retained evidence");
+          throw new Error("manifest update failed");
+        } },
+        () => {}, [], undefined, "run-one", null, "chat", handle,
+      );
+      expect(existsSync(join(output, "earlier.txt"))).toBe(true);
+    } finally {
+      if (output) rmSync(output, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
   it("does not grant a second reconciliation after provider recovery and preserves the answer", async () => {
     const { db, engine, handle, invocation } = fixture("missing-twice");
     try {
@@ -151,10 +172,10 @@ describe("ordinary Run objective settlement", () => {
   it.each([true, "ambiguous"] as const)("preserves a staged result and routes only proven unsubmitted reporting failures (%s)", async transportFailure => {
     const { db, engine, handle, invocation } = fixture("retry-throws", "acp:outward", transportFailure);
     const successor = vi.fn(async () => ({ text: "Inspected previous results", sessionId: "codex-session" }));
+    let output = "";
     const retainFiles = vi.fn(async (dir: string) => {
-      expect(existsSync(join(dir, "original.txt"))).toBe(true);
-      rmSync(dir, { recursive: true, force: true });
-      return { retained: 1, discarded: 0 };
+      output = dir;
+      return retainDeskArtifacts(dir, "chat", "run-one", 0);
     });
     const router = createSurfaceNeutralProviderRouter({
       db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude", "codex"],
@@ -171,7 +192,47 @@ describe("ordinary Run objective settlement", () => {
       expect(successor).toHaveBeenCalledTimes(transportFailure === true ? 1 : 0);
       if (transportFailure === true) expect(lookupProviderSession(db, { surfaceIdentity: "acp:outward", chatKey: "chat" }, "claude")).toBe("same-acp-session");
       expect(result.text).toContain("Original user-facing answer");
-    } finally { db.close(); }
+      const files = await listDeskArtifacts("chat");
+      expect(files).toHaveLength(1);
+      expect(await readDeskArtifact("chat", files[0]!.id)).toMatchObject({
+        status: "found", base64: Buffer.from("original artifact").toString("base64"),
+      });
+    } finally {
+      if (output) rmSync(output, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  it("keeps real artifacts through same-provider recovery after unsubmitted reporting failure", async () => {
+    const { db, engine, handle, invocation } = fixture("retry-throws", "acp:outward", "transient");
+    let output = "";
+    let original: Awaited<ReturnType<typeof listDeskArtifacts>> = [];
+    const router = createSurfaceNeutralProviderRouter({
+      db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude"],
+      engineForProvider: () => engine,
+    });
+    try {
+      await router.executeSurfaceNeutralTurn({
+        prompt: "Deliver generated output", sessionId: null, chatId: 0, chatKey: "chat",
+        runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect: vi.fn(),
+        onOutputArtifacts: async dir => {
+          output = dir;
+          const result = await retainDeskArtifacts(dir, "chat", "run-one", 0);
+          if (!original.length) original = await listDeskArtifacts("chat");
+          return result;
+        },
+        eventContext: { runId: "run-one", bot: "claude", chatId: "chat", serviceId: handle.serviceId, acquisitionId: handle.acquisitionId },
+      });
+      expect(invocation.mock.calls.length).toBeGreaterThan(2);
+      expect(original).toHaveLength(1);
+      expect(await listDeskArtifacts("chat")).toEqual(original);
+      expect(await readDeskArtifact("chat", original[0]!.id)).toMatchObject({
+        status: "found", base64: Buffer.from("original artifact").toString("base64"),
+      });
+    } finally {
+      if (output) rmSync(output, { recursive: true, force: true });
+      db.close();
+    }
   });
 
   it("performs one same-session reconciliation without losing the original answer", async () => {
