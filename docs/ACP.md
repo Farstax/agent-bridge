@@ -313,7 +313,10 @@ passes an already authorized `AcpPeer` (`request` plus `onUpdate`) and a fixed
 workspace `cwd`; tool callers cannot choose a path or session outside that
 workspace.
 
-- `create_workstream` only creates an empty Workstream. Creation is separate
+- `create_workstream` accepts an optional `title` (trimmed, 1–200 printable characters).
+  Invalid titles are rejected before creation; omitting it keeps the title unset.
+  The adapter carries it in `session/new` metadata as `agent-bridge/title`.
+  It only creates an empty Workstream. Creation is separate
   from submission so a lost response can never run work twice: a repeated create
   leaves at most one empty Workstream.
 - `send_message` targets an existing Workstream and requires a client

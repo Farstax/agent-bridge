@@ -284,7 +284,9 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     });
 
   tool("create_workstream", "Create an empty Workstream and return its workstreamId. Nothing runs until send_message. If the response is lost, creating again only leaves an empty Workstream.",
-    {}, async () => reply({ workstreamId: (await peer.request("session/new", { cwd, mcpServers: [] })).sessionId }));
+    { title: z.string().optional() }, async ({ title }) => reply({ workstreamId: (await peer.request("session/new", { cwd, mcpServers: [],
+      ...(title === undefined ? {} : { _meta: { "agent-bridge/title": title } }),
+    })).sessionId }));
 
   tool("send_message",
     [`Submit a message to an existing Workstream. ${COORDINATION_BRIEF}`, QUEUE_BRIEF, host].filter(Boolean).join(" "),

@@ -373,7 +373,8 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
   app = app.onRequest(acp.methods.agent.session.new, (ctx) => {
     assertConservativeSessionParams(ctx.params);
     const cwd = authorizeWorkspacePath(ctx.params.cwd, workspaceRoot);
-    return { sessionId: createOutwardWorkstream(sessions, cwd, options.maxWorkstreams) };
+    const title = titleParam({ title: ctx.params._meta?.["agent-bridge/title"] });
+    return { sessionId: createOutwardWorkstream(sessions, cwd, options.maxWorkstreams, title) };
   });
 
   if (supportsLoad) {

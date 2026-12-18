@@ -12,11 +12,11 @@ import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 
 export const MANAGED_WORKSTREAM_LIMIT = 100;
 
-export function createOutwardWorkstream(sessions: { create(session: NewOutwardAcpSession): unknown }, cwd: string, maxActive?: number): string {
+export function createOutwardWorkstream(sessions: { create(session: NewOutwardAcpSession): unknown }, cwd: string, maxActive?: number, title?: string): string {
   const sessionId = randomUUID();
   const conversationId = `acp:${randomUUID()}`;
   const executionCwd = ensureConversationDirectory(cwd, { surfaceIdentity: "acp:outward", chatKey: conversationId });
-  try { sessions.create({ sessionId, conversationId, cwd, executionCwd, maxActive }); }
+  try { sessions.create({ sessionId, conversationId, cwd, executionCwd, maxActive, title }); }
   catch (error) { deleteConversationDirectory(cwd, { surfaceIdentity: "acp:outward", chatKey: conversationId }, executionCwd); throw error; }
   return sessionId;
 }
