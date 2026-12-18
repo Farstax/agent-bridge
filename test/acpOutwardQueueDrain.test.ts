@@ -855,9 +855,10 @@ describe("outward ACP durable queue ownership", () => {
   });
 
   it.each([
-    { compactParent: false, observe: false },
-    { compactParent: true, observe: false },
-    { compactParent: false, observe: true },
+    { compactParent: false, observe: "none" },
+    { compactParent: true, observe: "none" },
+    { compactParent: false, observe: "throughout" },
+    { compactParent: false, observe: "disconnect" },
   ])("executes the Chief of Staff objective across same-surface Desk specialists (compact=$compactParent, MCP=$observe)", async ({ compactParent, observe }) => {
     const f = fixture(undefined, 2);
     const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages, collaborationTaskExecution, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
@@ -946,7 +947,7 @@ describe("outward ACP durable queue ownership", () => {
     const uri = "workstream:///" + f.session.sessionId;
     let observer: Awaited<ReturnType<typeof connectMcpObserver>> | undefined;
     try {
-      if (observe) observer = await connectMcpObserver(f.root);
+      if (observe !== "none") observer = await connectMcpObserver(f.root);
       const readHistory = async () => (await observer!.read(f.session.sessionId))?.messages as Array<{ id: string; question?: { state: string; replyReceiptId: number | null } }>;
       for (const [i, specialist] of specialists.entries()) {
         persistProviderSession(f.db, specialist, specialist.provider, "ordinary-specialist-" + i);
@@ -970,6 +971,11 @@ describe("outward ACP durable queue ownership", () => {
         expect(history.filter(message => message.question).map(message => [message.id, message.question?.state]).sort())
           .toEqual(questions.map(id => ["collaboration-question:" + id, "open"]).sort());
         beforeReply = observer.changes.length;
+        if (observe === "disconnect") {
+          // There are open questions and the origin has not resumed to answer them.
+          await observer.close();
+          observer = undefined;
+        }
       }
       const nestedTask = f.db.listEventReceipts("workstream-collaboration", ["completed"]).find(receipt => receipt.event_id === "specialist-2")!;
       const nestedScope = { surfaceIdentity: specialists[2].surfaceIdentity,
@@ -1001,9 +1007,21 @@ describe("outward ACP durable queue ownership", () => {
       expect(questions.every(id => f.db.getEventReceipt(id)?.status === "completed")).toBe(true);
       expect(questions).toHaveLength(3);
       expect(listCollaborationMessages(f.db, f.session)).toHaveLength(10);
+      if (observe === "disconnect") {
+        observer = await connectMcpObserver(f.root);
+        const lastRun = f.db.getLatestRunForConversation(origin)!;
+        expect(await observer.read(f.session.sessionId)).toMatchObject({
+          status: { state: "idle", lastRun: { runId: lastRun.run_id } },
+          messages: expect.arrayContaining([expect.objectContaining({ role: "assistant", text: "Consolidated outcome" })]),
+        });
+        await observer.client.subscribeResource({ uri });
+        expect(observer.changes).toEqual([]);
+      }
       if (observer) {
-        await waitFor(() => observer!.changes.length > beforeReply, 4_000);
-        expect(new Set(observer.changes)).toEqual(new Set([uri]));
+        if (observe === "throughout") {
+          await waitFor(() => observer!.changes.length > beforeReply, 4_000);
+          expect(new Set(observer.changes)).toEqual(new Set([uri]));
+        }
         const history = await readHistory();
         expect(history.filter(message => questions.slice(0, 2).some(id => message.id === "collaboration-question:" + id)))
           .toEqual(expect.arrayContaining(questions.slice(0, 2).map(id => expect.objectContaining({
