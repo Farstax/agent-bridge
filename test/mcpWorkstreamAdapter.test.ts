@@ -154,6 +154,19 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const settled = await a.call("get_workstream", { workstreamId: id, requestId: "evidence-first" });
     expect(settled.body.requestEvidence).toMatchObject({ requestId: "evidence-first", status: "done", runId: first.body.runId, objectiveDisposition: "unknown" });
     expect(settled.body.status.lastRun.runId).not.toBe(first.body.runId);
+    // Fixtures for an explicit provider disposition and an authoritative
+    // Stop receipt: a completed exchange must not override a cancelled input.
+    const retained = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      retained.raw.prepare("UPDATE bridge_runs SET outcome_status = 'complete' WHERE run_id = ?").run(first.body.runId);
+      const read = () => a.call("get_workstream", { workstreamId: id, requestId: "evidence-first" });
+      expect((await read()).body.requestEvidence.objectiveDisposition).toBe("complete");
+      const key = `outward-queue-receipt:acp-request:${id}:evidence-first`;
+      const receipt = retained.getSetting(key)!;
+      retained.setSetting(key, JSON.stringify({ ...JSON.parse(receipt), status: "cancelled" }));
+      expect((await read()).body.requestEvidence).toMatchObject({ status: "cancelled", objectiveDisposition: "unknown" });
+      retained.setSetting(key, receipt);
+    } finally { retained.close(); }
     expect((await a.call("get_workstream", { workstreamId: id, requestId: "missing" })).body.requestEvidence).toMatchObject({ status: "unavailable" });
     expect(executions()).toHaveLength(2);
   }, 60000);
