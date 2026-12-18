@@ -75,8 +75,13 @@ function resourceId(uri: string): string {
   throw new McpError(ErrorCode.InvalidParams, "Invalid Workstream resource URI");
 }
 
+interface ObservedWorkstream {
+  revision?: string;
+  ready?: Promise<void>;
+}
+
 interface WorkstreamSubscriber {
-  revisions: Map<string, string>;
+  revisions: Map<string, ObservedWorkstream>;
   sending?: boolean;
   assertCurrent: () => void;
   invalidate: (id: string) => Promise<void>;
@@ -125,7 +130,8 @@ export function createWorkstreamObservation(peer: {
       for (const subscriber of subscribers) {
         try { subscriber.assertCurrent(); } catch { drop(subscriber); }
       }
-      const ids = [...targets()];
+      const ids = [...new Set([...subscribers].flatMap(subscriber =>
+        [...subscriber.revisions].filter(([, entry]) => !entry.ready).map(([id]) => id)))];
       if (!ids.length) return;
       const revisions = await read(ids, () => {
         for (const subscriber of subscribers) {
@@ -137,14 +143,13 @@ export function createWorkstreamObservation(peer: {
         try {
           subscriber.assertCurrent();
           if (subscriber.sending) continue;
-          const changed: string[] = [];
-          for (const [id, previous] of subscriber.revisions) {
-            if (!ids.includes(id)) continue;
+          const changed: Array<[string, ObservedWorkstream]> = [];
+          for (const [id, entry] of subscriber.revisions) {
+            if (!ids.includes(id) || entry.ready) continue;
             const revision = revisions.get(id);
-            if (revision === previous) continue;
-            if (revision === undefined) subscriber.revisions.delete(id);
-            else subscriber.revisions.set(id, revision);
-            changed.push(id);
+            if (revision === entry.revision) continue;
+            entry.revision = revision;
+            changed.push([id, entry]);
           }
           if (changed.length) {
             // One bounded delivery at a time per connection. A slow SDK
@@ -152,9 +157,10 @@ export function createWorkstreamObservation(peer: {
             subscriber.sending = true;
             void (async () => {
               try {
-                for (const id of changed) {
-                  if (!subscribers.has(subscriber)) return;
+                for (const [id, entry] of changed) {
+                  if (subscriber.revisions.get(id) !== entry) continue;
                   subscriber.assertCurrent();
+                  if (entry.revision === undefined) subscriber.revisions.delete(id);
                   await subscriber.invalidate(id);
                 }
               } catch { drop(subscriber); }
@@ -176,19 +182,30 @@ export function createWorkstreamObservation(peer: {
   return {
     read,
     async subscribe(subscriber: WorkstreamSubscriber, id: string) {
-      if (subscriber.revisions.has(id)) return;
       subscriber.assertCurrent();
-      const revision = (await read([id], subscriber.assertCurrent)).get(id);
-      subscriber.assertCurrent();
-      if (revision === undefined) throw new McpError(ErrorCode.InvalidParams, "Unknown Workstream resource");
+      const existing = subscriber.revisions.get(id);
+      if (existing) return existing.ready;
       const ids = targets();
       if ((subscribers.size >= MAX_OBSERVED_WORKSTREAMS && !subscribers.has(subscriber))
             || (ids.size >= MAX_OBSERVED_WORKSTREAMS && !ids.has(id))) {
         throw new McpError(ErrorCode.InternalError, "Workstream subscription limit reached");
       }
-      subscriber.revisions.set(id, revision);
+      const entry: ObservedWorkstream = {};
+      subscriber.revisions.set(id, entry);
       subscribers.add(subscriber);
       schedule();
+      entry.ready = read([id], subscriber.assertCurrent).then(revisions => {
+        if (subscriber.revisions.get(id) !== entry) return;
+        entry.revision = revisions.get(id);
+        if (entry.revision === undefined) throw new McpError(ErrorCode.InvalidParams, "Unknown Workstream resource");
+      }).catch(error => {
+        if (subscriber.revisions.get(id) === entry) {
+          subscriber.revisions.delete(id);
+          if (!subscriber.revisions.size) remove(subscriber);
+          throw error;
+        }
+      }).finally(() => { entry.ready = undefined; });
+      return entry.ready;
     },
     unsubscribe(subscriber: WorkstreamSubscriber, id: string) {
       subscriber.revisions.delete(id);

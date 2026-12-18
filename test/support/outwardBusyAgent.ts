@@ -14,6 +14,7 @@ import { listQueuedDisplay } from "../../src/acpServer/queuedDisplay.js";
 import { AcpCommands } from "../../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE, outwardCommandConfig } from "../../src/acpServer/execution.js";
 import { executionLaneCoordinator } from "../../src/executionLaneCoordinator.js";
+import { attachProviderFailureEvidence } from "../../src/providers/failureEvidence.js";
 import { type as eventType } from "../../src/events/types.js";
 import { BridgeEngine, type PendingMessage, type ExecutionOutcome } from "../../src/engine.js";
 import { SAFE_SURFACE_CAPABILITIES, type MessagingPlatform } from "../../src/platform.js";
@@ -23,6 +24,7 @@ const [dbPath, workspaceRoot, controlDir] = process.argv.slice(2);
 const db = openDb(dbPath, { serviceId: OUTWARD_ACP_SURFACE, databaseRole: "interactive" });
 db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
 const rejectAugmentContainment = process.env.BRIDGE_TEST_AUGMENT_CONTAINMENT_FAILURE === "1";
+const testFallback = process.env.BRIDGE_TEST_FALLBACK === "1";
 const testExecutionCap = Number(process.env.BRIDGE_TEST_EXECUTION_CAP ?? 0);
 const sessions = new OutwardAcpSessionRepository(db.raw);
 
@@ -42,22 +44,27 @@ const queueCore = new BridgeEngine({
 
 executor = new BridgeOutwardAcpPromptExecutor({
   db,
-  providerChain: ["codex"] as const,
+  providerChain: testFallback ? ["codex", "claude"] : ["codex"],
   lookupSession: (id) => sessions.get(id),
   enableDeferredCapacity: process.env.BRIDGE_TEST_DEFERRED === "1",
   maxConcurrentExecutions: testExecutionCap,
   executionCapacityDb: testExecutionCap ? db : null,
   discardPendingMessages: (session, before, after) => queueCore.discardPendingMessages(session.conversationId, before, after),
-  createEngine: () => ({
+  createEngine: (_session, provider) => ({
     executeSurfaceNeutralTurn: async (input) => {
+      if (testFallback && provider === "codex") {
+        appendFileSync(join(controlDir, "fallback.log"), "codex refused before submission\n");
+        throw attachProviderFailureEvidence(new Error("Codex usage limit reached before prompt submission"), { promptSubmitted: false });
+      }
       const lane = JSON.stringify([OUTWARD_ACP_SURFACE, input.chatKey]);
       const attachments = input.attachments?.map((path) => readFileSync(path, "utf8")) ?? [];
       appendFileSync(join(controlDir, "executions.log"), `${JSON.stringify({ prompt: input.prompt, attachments, pid: process.pid, runId: input.runId, ordinaryWorkstreamId: input.ordinaryWorkstreamId })}\n`);
       input.collect(eventType.runStarted({
-        runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey,
+        runId: input.runId, bot: provider, chatId: String(input.chatId), chatKey: input.chatKey,
         command: "fake", cwd: workspaceRoot, model: null,
       }));
-      const submitted = rejectAugmentContainment ? input.prompt.split("\n\nNew follow-up:\n\n").at(-1)! : input.prompt;
+      const submitted = testFallback && input.prompt.includes("hold:fallback") ? "hold:fallback"
+        : rejectAugmentContainment ? input.prompt.split("\n\nNew follow-up:\n\n").at(-1)! : input.prompt;
       const name = submitted.startsWith("hold:") ? submitted.slice(5).split(/\s/)[0] : null;
       const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
       if (name === "steer") {
@@ -77,9 +84,13 @@ executor = new BridgeOutwardAcpPromptExecutor({
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
         if (rejectAugmentContainment && name) throw new Error("execution lane ownership lost");
+        if (testFallback && submitted === "fixture terminal failure") throw new Error("fixture terminal failure");
+        if (testFallback && submitted.includes("fixture ambiguous provider outcome")) {
+          throw attachProviderFailureEvidence(new Error("socket hang up after tool"), { promptSubmitted: true });
+        }
         const text = `done:${submitted}`;
         input.collect(eventType.runCompleted({
-          runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey,
+          runId: input.runId, bot: provider, chatId: String(input.chatId), chatKey: input.chatKey,
           text, sessionId: "fake",
           ...(submitted === "usage-fixture" ? { telemetry: { provider: "codex" as const, inputTokens: 12, outputTokens: 3 } } : {}),
         }));

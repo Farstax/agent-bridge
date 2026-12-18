@@ -1,3 +1,8 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "../src/mcp/workstreamMcp.js";
+import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 import { mkdtempSync, realpathSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -88,6 +93,33 @@ function coreQueueOwner(db: ReturnType<typeof openDb>, handler: (message: Pendin
     kind: "codex", surfaceIdentity: OUTWARD_ACP_SURFACE, botConfig: { command: "", modelPreference: [] },
     allowedUserIds: new Set(), executionMode: "safe", pollIntervalMs: 1000, hooks: { onQueuedMessage: handler, onQueueDisposition: project },
   }, db, NO_DELIVERY);
+}
+
+async function connectMcpObserver(root: string) {
+  const rpc = new StdioRpc(join(root, "bridge.sqlite"), root, root);
+  const client = new Client({ name: "workstream-observer", version: "1" });
+  const close = async () => { try { await client.close(); } finally { await rpc.close(); } };
+  try {
+    await rpc.initialize();
+    const peer: AcpPeer = {
+      async request(method, params) {
+        const reply = await rpc.request(method, params);
+        if (reply.error) throw new Error(reply.error.message);
+        return reply.result;
+      },
+      onUpdate: listener => { rpc.updateListeners.add(listener); return () => { rpc.updateListeners.delete(listener); }; },
+    };
+    const mcp = createWorkstreamMcpServer(peer, { cwd: root, observation: createWorkstreamObservation(peer, root) });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const changes: string[] = [];
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params.uri); });
+    await Promise.all([client.connect(clientSide), mcp.connect(serverSide)]);
+    const read = async (workstreamId: string) => (await client.callTool({ name: "get_workstream", arguments: { workstreamId } })).structuredContent;
+    return { client, close, changes, read };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 describe("outward ACP durable queue ownership", () => {
@@ -822,7 +854,11 @@ describe("outward ACP durable queue ownership", () => {
     } finally { vi.unstubAllEnvs(); await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it.each([false, true])("executes the Chief of Staff objective across same-surface Desk specialists (compact settled parent=%s)", async (compactParent) => {
+  it.each([
+    { compactParent: false, observe: false },
+    { compactParent: true, observe: false },
+    { compactParent: false, observe: true },
+  ])("executes the Chief of Staff objective across same-surface Desk specialists (compact=$compactParent, MCP=$observe)", async ({ compactParent, observe }) => {
     const f = fixture(undefined, 2);
     const { askWorkstream, replyWorkstream, delegateWorkstream, requestWorkstreamCollaboration, listCollaborationMessages, collaborationTaskExecution, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
@@ -907,7 +943,11 @@ describe("outward ACP durable queue ownership", () => {
           recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
       },
     });
+    const uri = "workstream:///" + f.session.sessionId;
+    let observer: Awaited<ReturnType<typeof connectMcpObserver>> | undefined;
     try {
+      if (observe) observer = await connectMcpObserver(f.root);
+      const readHistory = async () => (await observer!.read(f.session.sessionId))?.messages as Array<{ id: string; question?: { state: string; replyReceiptId: number | null } }>;
       for (const [i, specialist] of specialists.entries()) {
         persistProviderSession(f.db, specialist, specialist.provider, "ordinary-specialist-" + i);
       }
@@ -915,6 +955,7 @@ describe("outward ACP durable queue ownership", () => {
       f.db.setSetting("claude", "sonnet");
       f.db.setSetting("effort:claude", "low");
       await worker.execute(base(f.session, "Chief objective"));
+      await observer?.client.subscribeResource({ uri });
       expect(f.db.executionCapacityCount()).toBe(0);
       const specialistRuns = Promise.all(specialists.slice(0, 2).map(specialist => core.recoverPendingQueue(specialist.chatKey)));
       try { await vi.waitFor(() => expect(peakSpecialists).toBe(2), { timeout: 2000 }); }
@@ -922,6 +963,14 @@ describe("outward ACP durable queue ownership", () => {
       await core.recoverPendingQueue(specialists[2].chatKey);
       expect(questions).toHaveLength(2);
       expect(f.db.executionCapacityCount()).toBe(0);
+      let beforeReply = 0;
+      if (observer) {
+        await waitFor(() => observer!.changes.includes(uri), 4_000);
+        const history = await readHistory();
+        expect(history.filter(message => message.question).map(message => [message.id, message.question?.state]).sort())
+          .toEqual(questions.map(id => ["collaboration-question:" + id, "open"]).sort());
+        beforeReply = observer.changes.length;
+      }
       const nestedTask = f.db.listEventReceipts("workstream-collaboration", ["completed"]).find(receipt => receipt.event_id === "specialist-2")!;
       const nestedScope = { surfaceIdentity: specialists[2].surfaceIdentity,
         chatKey: collaborationTaskExecution(f.db, "workstream-collaboration:v1:" + nestedTask.id).sessionChatKey };
@@ -952,6 +1001,17 @@ describe("outward ACP durable queue ownership", () => {
       expect(questions.every(id => f.db.getEventReceipt(id)?.status === "completed")).toBe(true);
       expect(questions).toHaveLength(3);
       expect(listCollaborationMessages(f.db, f.session)).toHaveLength(10);
+      if (observer) {
+        await waitFor(() => observer!.changes.length > beforeReply, 4_000);
+        expect(new Set(observer.changes)).toEqual(new Set([uri]));
+        const history = await readHistory();
+        expect(history.filter(message => questions.slice(0, 2).some(id => message.id === "collaboration-question:" + id)))
+          .toEqual(expect.arrayContaining(questions.slice(0, 2).map(id => expect.objectContaining({
+            id: "collaboration-question:" + id, question: expect.objectContaining({ state: "answered", replyReceiptId: expect.any(Number) }),
+          }))));
+        expect(history.filter(message => message.id.startsWith("collaboration-report:")).map(message => message.id).sort())
+          .toEqual(listCollaborationMessages(f.db, f.session).filter(message => message.id.startsWith("collaboration-report:")).map(message => message.id).sort());
+      }
       expect(f.db.executionCapacityCount()).toBe(0);
       expect(f.db.raw.prepare("SELECT count(*) AS count FROM event_receipts WHERE source = 'workstream-collaboration' AND status IN ('received', 'run_created', 'dispatching')").get()).toEqual({ count: 0 });
       if (compactParent) {
@@ -960,8 +1020,15 @@ describe("outward ACP durable queue ownership", () => {
         expect(lookupProviderSession(f.db, nestedScope, "codex")).toBeNull();
         expect(lookupProviderSession(f.db, specialists[2], "codex")).toBe("ordinary-specialist-2");
       }
-    } finally { release(); vi.unstubAllEnvs(); await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
-  });
+    } finally {
+      release();
+      await observer?.close();
+      vi.unstubAllEnvs();
+      await worker.shutdown();
+      await f.executor.shutdown();
+      f.cleanup();
+    }
+  }, 20_000);
 
   it("does not change the destination's permanent provider preference when delegated work falls back", async () => {
     const f = fixture();
@@ -1370,7 +1437,11 @@ describe("outward ACP durable queue ownership", () => {
       }),
     });
     const history = () => f.db.getConvHistoryPage(destination.chatKey, 50, undefined, OUTWARD_ACP_SURFACE).turns;
+    let observer: Awaited<ReturnType<typeof connectMcpObserver>> | undefined;
     try {
+      observer = await connectMcpObserver(f.root);
+      const uri = "workstream:///" + f.session.sessionId;
+      await observer.client.subscribeResource({ uri });
       const receipt = delegateWorkstream(f.db, { runId: "orchestrator-run", provider: "codex", lane, sessionId: source.sessionId },
         { operationId: "review", targetSessionId: f.session.sessionId, prompt: "delegated review" });
       f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
@@ -1379,6 +1450,11 @@ describe("outward ACP durable queue ownership", () => {
       await core.recoverPendingQueue(destination.chatKey);
       const wait = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
       expect(wait).toMatchObject({ state: "pending", capacityWait: true });
+      await waitFor(() => observer!.changes.includes(uri), 4_000);
+      const deferred = await observer.read(f.session.sessionId);
+      expect(deferred).toMatchObject({ status: { state: "waiting" } });
+      expect(deferred?.messages).not.toContainEqual(expect.objectContaining({ role: "assistant" }));
+      const beforeResume = observer.changes.length;
       expect(runs).toHaveLength(1);
       const accepted = history().filter(turn => turn.role === "user");
       expect(accepted).toHaveLength(1);
@@ -1392,8 +1468,13 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
       expect(history().filter(turn => turn.role === "user")).toEqual(accepted);
       expect(history().filter(turn => turn.role === "assistant")).toMatchObject([{ text: "reviewed" }]);
-    } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
-  });
+      await waitFor(() => observer!.changes.length > beforeResume, 4_000);
+      expect(await observer.read(f.session.sessionId)).toMatchObject({
+        status: { state: "idle", lastRun: { runId: runs[1], outcome: "complete" } },
+        messages: expect.arrayContaining([expect.objectContaining({ role: "assistant", text: "reviewed" })]),
+      });
+    } finally { await observer?.close(); await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  }, 20_000);
 
   it("lets only the claimed capacity successor resume ahead of younger queued input", async () => {
     const f = fixture();
