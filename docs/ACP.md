@@ -327,12 +327,12 @@ workspace.
   the exact retained admission receipt, Run evidence and explicit continuation
   links. An absent receipt is unavailable: it is not proof of non-execution.
   An unknown objective disposition is not success, even if a Run completed.
-  `query` performs case-insensitive matching within that page; follow
+  `query` performs case-insensitive matching within that page (at most 200 matches, with `searchTruncated` indicating omitted display-only matches); follow
   `nextCursor` as `before` even if no messages matched.
 - `includeUsage: true` returns at most 100 recent retained Run telemetry
   entries and aggregates the reported values with coverage counts. Unknown
-  token/cost values are null, not zero; costs are reported provider charges
-  only, not subscription billing or estimated charges.
+  token/cost values are null, not zero; costs are provider-reported values,
+  not confirmed charges; billing/payment route is unknown, not inferred from tokens.
 - `context: {scope: "shared"|"workstream", filename: "README.md"}`
   reads an existing bounded text file within the authorized context directory;
   no arbitrary paths, symlinks or additional Run execution. Context content

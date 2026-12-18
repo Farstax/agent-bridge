@@ -39,6 +39,7 @@ import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueSchedul
 import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { fetchCodexCapacityResetAt } from "../codexUsage.js";
+import { sanitizeProviderFailureText } from "../providers/providerFailureDetail.js";
 import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
 import { getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
@@ -446,6 +447,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         ? final.outcome : "unknown";
       return { requestId, status: receipt.status ?? receipt.outcome ?? "unavailable",
         runId: receipt.runId ?? null, queueId: receipt.queueId ?? null, position: receipt.position ?? null,
+        reason: typeof receipt.reason === "string" ? sanitizeProviderFailureText(receipt.reason) : null,
         objectiveDisposition, runs, continuations, truncated };
     }).deferred();
   }
@@ -469,7 +471,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       });
       return [field, { reportedTotal: reported.length ? reported.reduce((sum, value) => sum + value, 0) : null, reportedRuns: reported.length }];
     }));
-    return { runs, aggregate, truncated: retained.length > 100, costBasis: "reported_provider_charge_only" };
+    return { runs, aggregate, truncated: retained.length > 100, costBasis: "provider_reported_cost_not_confirmed_charge", billingBasis: "unknown" };
   }
 
   private availableProviderSnapshot(): ReadonlySet<BotKind> | null {
