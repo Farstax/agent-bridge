@@ -575,6 +575,10 @@ export class BridgeDb {
     return this.runs.getLatestRunForConversation(identity);
   }
 
+  recentRunTelemetry(identity: ConversationIdentity, limit: number) {
+    return this.runs.recentRunTelemetry(identity, limit);
+  }
+
   listRunningRuns(surfaceIdentity?: string): RunningRun[] {
     return this.runs.listRunningRuns(surfaceIdentity);
   }

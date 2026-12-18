@@ -273,7 +273,14 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       })
       .onRequest(WORKSTREAM_METHODS.status, objectParams, (ctx) => {
         const session = getKnown(ctx.params);
-        return { workstream: workstreamView(session), status: control.status(session) };
+        const requestId = optionalString(ctx.params, "requestId", 128);
+        if (requestId !== undefined && !boundedRequestId(requestId)) {
+          throw acp.RequestError.invalidParams({ field: "requestId" }, "invalid request id");
+        }
+        const includeUsage = optionalBoolean(ctx.params, "includeUsage") ?? false;
+        return { workstream: workstreamView(session), status: control.status(session),
+          ...(requestId ? { requestEvidence: control.requestEvidence?.(session, requestId) ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
+          ...(includeUsage ? { usage: control.usage?.(session) ?? { status: "unavailable" } } : {}) };
       })
       .onRequest(WORKSTREAM_METHODS.selectProvider, objectParams, (ctx) => {
         const session = getKnown(ctx.params);

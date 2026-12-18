@@ -70,9 +70,9 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
   const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
     { instructions: [...brief, host].filter(Boolean).join("\n\n") });
   /** Fails closed for unknown, foreign-workspace or archived Workstreams. */
-  const known = async (id: string) => {
-    const found = await peer.request(WORKSTREAM_METHODS.status, { sessionId: id, cwd });
-    return found as { workstream: { sessionId: string; title: string | null; archived: boolean }; status: Record<string, any> };
+  const known = async (id: string, detail: Record<string, unknown> = {}) => {
+    const found = await peer.request(WORKSTREAM_METHODS.status, { sessionId: id, cwd, ...detail });
+    return found as { workstream: { sessionId: string; title: string | null; archived: boolean }; status: Record<string, any>; requestEvidence?: Record<string, unknown>; usage?: Record<string, unknown> };
   };
   const tool = (name: WorkstreamToolName, description: string, inputSchema: z.ZodRawShape, handler: (args: any) => Promise<CallToolResult>) =>
     offered.has(name) && server.registerTool(name, { description, inputSchema: z.strictObject(inputSchema) }, async (args: any) => {
@@ -131,18 +131,22 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       } finally { off(); clearTimeout(timer); }
     });
 
-  tool("get_workstream", "Get a Workstream's status and one page of its history. Pass nextCursor as before for older messages; raise maxChars to read longer messages.",
-    { workstreamId, before: z.number().int().min(1).optional(), maxChars: z.number().int().min(100).max(MAX_TEXT_LIMIT).optional() },
-    async ({ workstreamId: id, before, maxChars }) => {
+  tool("get_workstream", "Get a Workstream's status and one page of history. Pass requestId for exact retained admission and Run evidence; includeUsage for reported recent telemetry. Query matches text on the current page; continue with nextCursor as before even when a page has no matches. Raise maxChars to read longer messages. No external correlated reply authority is available.",
+    { workstreamId, before: z.number().int().min(1).optional(), maxChars: z.number().int().min(100).max(MAX_TEXT_LIMIT).optional(),
+      requestId: requestId.optional(), query: z.string().min(1).max(256).optional(), includeUsage: z.boolean().optional() },
+    async ({ workstreamId: id, before, maxChars, requestId, query, includeUsage }) => {
       const limit = maxChars ?? DEFAULT_TEXT_LIMIT;
-      const { workstream, status } = await known(id);
+      const { workstream, status, requestEvidence, usage } = await known(id, { ...(requestId ? { requestId } : {}), ...(includeUsage ? { includeUsage: true } : {}) });
       const page = await peer.request(WORKSTREAM_METHODS.historyPage, { sessionId: id, cwd, ...(before ? { beforeId: before } : {}) });
       return reply({
         workstreamId: id, title: workstream.title, archived: workstream.archived,
         status: { state: status.state, queued: status.queued, lastRun: status.lastRun,
           selectedProvider: status.selectedProvider, nextProvider: status.nextProvider, providers: status.providers,
           hasProviderPreference: status.hasProviderPreference },
-        messages: page.messages.map((m: any) => ({
+        capabilities: { tools: [...offered], externalReply: "unavailable", grant: readOnly ? "read-only" : "read-write" },
+        ...(requestId ? { requestEvidence: requestEvidence ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
+        ...(includeUsage ? { usage: usage ?? { status: "unavailable" } } : {}),
+        messages: page.messages.filter((m: any) => !query || String(m.text).toLowerCase().includes(query.toLowerCase())).map((m: any) => ({
           id: m.id, operationId: m.operationId, admitted: m.admitted, displayOnly: m.displayOnly,
           role: m.role, state: m.state, createdAt: m.createdAt, text: String(m.text).slice(0, limit), truncated: String(m.text).length > limit,
         })),

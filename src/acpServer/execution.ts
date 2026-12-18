@@ -159,6 +159,8 @@ export interface OutwardWorkstreamStatus {
 /** Bridge-owned Workstream controls offered beside standard ACP. */
 export interface OutwardWorkstreamControl {
   status(session: OutwardAcpSessionRecord): OutwardWorkstreamStatus;
+  requestEvidence?(session: OutwardAcpSessionRecord, requestId: string): Record<string, unknown>;
+  usage?(session: OutwardAcpSessionRecord): Record<string, unknown>;
   /** Read shared durable continuation state once when projecting a Workstream list. */
   statusMany?(sessions: readonly OutwardAcpSessionRecord[]): OutwardWorkstreamStatus[];
   updateWorkstream(sessions: Pick<OutwardAcpSessionRepository, "get" | "update">, session: OutwardAcpSessionRecord,
@@ -378,6 +380,83 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       availableProviders,
       queuedCounts.get(session.conversationId) ?? 0, historyRevisions[index],
     ));
+  }
+
+  /** Read the same request evidence as admission replay, without repairing,
+   * retiring, or replaying a request. A Run is not an objective disposition. */
+  requestEvidence(session: OutwardAcpSessionRecord, requestId: string): Record<string, unknown> {
+    const { db } = this.options;
+    const key = requestKey(session, requestId);
+    const evidence = db.queuedRequestEvidence(OUTWARD_ACP_SURFACE, session.conversationId, key,
+      queueReceiptKey(key), queueRunLinkKey(key));
+    if (!evidence) return { requestId, status: "unavailable", objectiveDisposition: "unknown" };
+    const receipt: Record<string, unknown> = evidence.kind === "receipt"
+      ? this.storedQueueReceipt(evidence.value, requestId)._meta?.["agent-bridge"] as Record<string, unknown>
+      : evidence.kind === "run" ? evidence : { status: "queued", queueId: evidence.id, position: evidence.position };
+    const runIds = new Set<string>();
+    if (typeof receipt.runId === "string") runIds.add(receipt.runId);
+    const candidates = listRunContinuations(db, OUTWARD_ACP_SURFACE).filter(item =>
+      item.chatKey === session.conversationId &&
+      (item.outward?.sessionId === session.sessionId || item.outwardSessionId === session.sessionId));
+    const linked = new Set<RunContinuation>();
+    // Capacity recovery may replace the receipt's Run link. Follow the
+    // persisted receipt and origin/successor links, never the latest Run.
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const item of candidates) {
+        if (linked.has(item)) continue;
+        if (item.outward?.receiptKey !== key && item.id !== receipt.continuationId &&
+          !runIds.has(item.originRunId) && !(item.successorRunId && runIds.has(item.successorRunId))) continue;
+        linked.add(item);
+        runIds.add(item.originRunId);
+        if (item.successorRunId) runIds.add(item.successorRunId);
+        changed = true;
+      }
+    }
+    const runs = [...runIds].slice(0, 50).flatMap(runId => {
+      const run = db.getRun(runId);
+      if (!run || run.surface_identity !== OUTWARD_ACP_SURFACE || run.chat_id !== session.conversationId) return [];
+      return [{ runId, provider: run.bot, status: run.status, outcome: run.outcome_status ?? null,
+        resultPreview: typeof run.final_text_preview === "string" ? run.final_text_preview.slice(0, 2000) : null }];
+    });
+    const continuations = [...linked].slice(0, 50).map(item => ({
+      id: item.id, originRunId: item.originRunId, successorRunId: item.successorRunId ?? null,
+      state: item.state, capacityWait: item.capacityWait === true, dueAt: item.dueAt, expiresAt: item.expiresAt,
+      requiresInspection: item.requiresInspection ?? null, reconciliationUsed: item.reconciliationUsed ?? null,
+    }));
+    const truncated = runIds.size > 50 || linked.size > 50;
+    const active = [...linked].some(item => item.state === "pending" || item.state === "claimed");
+    const origins = new Set(continuations.map(item => item.originRunId));
+    const leaves = runs.filter(run => !origins.has(run.runId));
+    const final = !truncated && !active && leaves.length === 1 && runs.length === runIds.size ? leaves[0] : null;
+    const objectiveDisposition = receipt.status !== "steered" && receipt.status !== "uncertain" &&
+      final?.status === "done" && (final.outcome === "complete" || final.outcome === "blocked")
+      ? final.outcome : "unknown";
+    return { requestId, status: receipt.status ?? receipt.outcome ?? "unavailable",
+      runId: receipt.runId ?? null, queueId: receipt.queueId ?? null, position: receipt.position ?? null,
+      objectiveDisposition, runs, continuations, truncated };
+  }
+
+  /** Bounded retained provider telemetry, not an account or billing estimate. */
+  usage(session: OutwardAcpSessionRecord): Record<string, unknown> {
+    const retained = this.options.db.recentRunTelemetry(this.identity(session), 101);
+    const fields = ["inputTokens", "cachedInputTokens", "cacheCreationInputTokens", "outputTokens", "reasoningTokens", "costUsd"] as const;
+    const runs = retained.slice(0, 100).map(row => {
+      const telemetry = row.telemetry;
+      return { runId: row.runId, provider: row.provider, status: row.status,
+        ...Object.fromEntries(fields.map(field => {
+          const value = telemetry?.[field];
+          return [field, typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null];
+        })) };
+    });
+    const aggregate = Object.fromEntries(fields.map(field => {
+      const reported = runs.flatMap(run => {
+        const value = (run as Record<string, unknown>)[field];
+        return typeof value === "number" ? [value] : [];
+      });
+      return [field, { reportedTotal: reported.length ? reported.reduce((sum, value) => sum + value, 0) : null, reportedRuns: reported.length }];
+    }));
+    return { runs, aggregate, truncated: retained.length > 100, costBasis: "reported_provider_charge_only" };
   }
 
   private availableProviderSnapshot(): ReadonlySet<BotKind> | null {
