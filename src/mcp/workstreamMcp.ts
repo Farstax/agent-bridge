@@ -64,7 +64,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
   const offered = new Set<string>(options.tools ?? ALL_WORKSTREAM_TOOLS);
   const readOnly = !offered.has("create_workstream") && !offered.has("send_message") && !offered.has("stop_workstream");
   const brief = readOnly
-    ? ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. This connection is read-only. Discover the available tools to inspect Workstream status and history."]
+    ? ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. This connection is read-only. Discover the available tools to inspect Workstream status, history, context, usage and retained artifacts."]
     : [COORDINATION_BRIEF, QUEUE_BRIEF];
   // The essential brief rides in send_message too: clients that ignore initialize instructions still read tool descriptions.
   const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
@@ -72,7 +72,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
   /** Fails closed for unknown, foreign-workspace or archived Workstreams. */
   const known = async (id: string, detail: Record<string, unknown> = {}) => {
     const found = await peer.request(WORKSTREAM_METHODS.status, { sessionId: id, cwd, ...detail });
-    return found as { workstream: { sessionId: string; title: string | null; archived: boolean }; status: Record<string, any>; requestEvidence?: Record<string, unknown>; usage?: Record<string, unknown> };
+    return found as { workstream: { sessionId: string; title: string | null; archived: boolean }; status: Record<string, any>; requestEvidence?: Record<string, unknown>; usage?: Record<string, unknown>; context?: Record<string, unknown> };
   };
   const tool = (name: WorkstreamToolName, description: string, inputSchema: z.ZodRawShape, handler: (args: any) => Promise<CallToolResult>) =>
     offered.has(name) && server.registerTool(name, { description, inputSchema: z.strictObject(inputSchema) }, async (args: any) => {
@@ -131,12 +131,13 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       } finally { off(); clearTimeout(timer); }
     });
 
-  tool("get_workstream", "Get a Workstream's status and one page of history. Pass requestId for exact retained admission and Run evidence; includeUsage for reported recent telemetry. Query matches text on the current page; continue with nextCursor as before even when a page has no matches. Raise maxChars to read longer messages. No external correlated reply authority is available.",
+  tool("get_workstream", "Get a Workstream's status and one page of history. Pass requestId for exact retained admission and Run evidence; includeUsage for reported recent telemetry. Query matches text on the current page; continue with nextCursor as before even when a page has no matches. Context reads a bounded named text file in shared or this Workstream's durable context, e.g. README.md. Raise maxChars to read longer messages. No external correlated reply authority is available.",
     { workstreamId, before: z.number().int().min(1).optional(), maxChars: z.number().int().min(100).max(MAX_TEXT_LIMIT).optional(),
-      requestId: requestId.optional(), query: z.string().min(1).max(256).optional(), includeUsage: z.boolean().optional() },
-    async ({ workstreamId: id, before, maxChars, requestId, query, includeUsage }) => {
+      requestId: requestId.optional(), query: z.string().min(1).max(256).optional(), includeUsage: z.boolean().optional(),
+      context: z.strictObject({ scope: z.enum(["shared", "workstream"]), filename: z.string().min(1).max(128) }).optional() },
+    async ({ workstreamId: id, before, maxChars, requestId, query, includeUsage, context }) => {
       const limit = maxChars ?? DEFAULT_TEXT_LIMIT;
-      const { workstream, status, requestEvidence, usage } = await known(id, { ...(requestId ? { requestId } : {}), ...(includeUsage ? { includeUsage: true } : {}) });
+      const { workstream, status, requestEvidence, usage, context: retainedContext } = await known(id, { ...(requestId ? { requestId } : {}), ...(includeUsage ? { includeUsage: true } : {}), ...(context ? { context } : {}) });
       const page = await peer.request(WORKSTREAM_METHODS.historyPage, { sessionId: id, cwd, ...(before ? { beforeId: before } : {}) });
       return reply({
         workstreamId: id, title: workstream.title, archived: workstream.archived,
@@ -146,8 +147,9 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
         capabilities: { tools: [...offered], externalReply: "unavailable", grant: readOnly ? "read-only" : "read-write" },
         ...(requestId ? { requestEvidence: requestEvidence ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
         ...(includeUsage ? { usage: usage ?? { status: "unavailable" } } : {}),
+        ...(context ? { context: retainedContext ?? { status: "unavailable" } } : {}),
         messages: page.messages.filter((m: any) => !query || String(m.text).toLowerCase().includes(query.toLowerCase())).map((m: any) => ({
-          id: m.id, operationId: m.operationId, admitted: m.admitted, displayOnly: m.displayOnly,
+          id: m.id, operationId: m.operationId, admitted: m.admitted, displayOnly: m.displayOnly, question: m.question,
           role: m.role, state: m.state, createdAt: m.createdAt, text: String(m.text).slice(0, limit), truncated: String(m.text).length > limit,
         })),
         nextCursor: page.nextCursor,

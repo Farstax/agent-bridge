@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
 import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
 import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
+import { requestRunContinuation } from "../src/runContinuation.js";
 import { createWorkstreamMcpServer, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
@@ -121,6 +122,16 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       const foreign = await connect({ cwd: join(root, "other") });
       expect((await foreign.call("list_artifacts", { workstreamId: id })).isError).toBe(true);
       expect((await a.call("read_artifact", { workstreamId: id, artifactId: "../report.txt" })).isError).toBe(true);
+      // The original manifest cannot authorize an oversized replacement.
+      truncateSync(join(dir, "report.txt"), 8 * 1024 * 1024 + 1);
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
+      writeFileSync(join(dir, "report.txt"), bytes);
+      const manifestPath = join(dir, ".desk-artifacts.json");
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      manifest.expiresAt = new Date(0).toISOString();
+      writeFileSync(manifestPath, JSON.stringify(manifest));
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
+      expect((await a.call("list_artifacts", { workstreamId: id })).body.artifacts).toEqual([]);
       expect(executions()).toHaveLength(1);
     } finally { await cleanOutputDir(dir); }
   }, 60000);
@@ -145,6 +156,51 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect(executions()).toHaveLength(2);
   }, 60000);
 
+  it("projects scoped continuation evidence without treating intermediate completion as objective success", async () => {
+    const a = await connect({ deferred: true });
+    const first = await send(a, "hold:continuation-evidence", "continuation-request");
+    const id = first.body.workstreamId;
+    const { result } = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: id, cwd: root });
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const wake = requestRunContinuation(db, { originRunId: first.body.runId, surfaceIdentity: "acp:outward",
+        chatKey: result.workstream.conversationId, provider: "codex", reason: "wait for evidence", afterSeconds: 120, outwardSessionId: id });
+      const read = await a.call("get_workstream", { workstreamId: id, requestId: "continuation-request" });
+      expect(read.body.requestEvidence).toMatchObject({ status: "running", objectiveDisposition: "unknown",
+        continuations: [{ id: wake.id, originRunId: first.body.runId, state: "pending", successorRunId: null }] });
+      expect(read.body.requestEvidence.continuations[0]).not.toHaveProperty("claimToken");
+      expect(db.queuedRequestEvidence("acp:outward", result.workstream.conversationId, `acp-request:${id}:continuation-request`,
+        `outward-queue-receipt:acp-request:${id}:continuation-request`, `outward-queue-run:acp-request:${id}:continuation-request`)).toMatchObject({ kind: "run", status: "running" });
+      expect(executions()).toHaveLength(1);
+    } finally { db.close(); release("continuation-evidence"); }
+  }, 60000);
+
+  it("reads only bounded existing shared and Workstream context, never a sibling or alias", async () => {
+    const a = await connect();
+    const id = (await a.call("create_workstream", {})).body.workstreamId;
+    const other = (await a.call("create_workstream", {})).body.workstreamId;
+    const context = join(root, ".agent-bridge", "context");
+    const shared = join(context, "shared");
+    const own = join(context, "workstreams", id);
+    const sibling = join(context, "workstreams", other);
+    for (const dir of [shared, own, sibling]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(shared, "README.md"), "shared note");
+    writeFileSync(join(own, "README.md"), "own note");
+    writeFileSync(join(sibling, "README.md"), "sibling-only");
+    symlinkSync(join(sibling, "README.md"), join(own, "alias.md"));
+    writeFileSync(join(own, "oversize.md"), "x".repeat(100_000));
+    const read = (scope: string, filename: string) => a.call("get_workstream", { workstreamId: id, context: { scope, filename } });
+    expect((await read("shared", "README.md")).body.context).toMatchObject({ status: "found", source: "shared/README.md", text: "shared note" });
+    expect((await read("workstream", "README.md")).body.context).toMatchObject({ status: "found", source: "workstream/README.md", text: "own note" });
+    for (const filename of ["../" + other + "/README.md", join(sibling, "README.md"), "alias.md", "oversize.md"]) {
+      const result = await read("workstream", filename);
+      expect(result.isError || result.body.context?.status === "unavailable").toBe(true);
+    }
+    const foreign = await connect({ cwd: join(root, "other") });
+    expect((await foreign.call("get_workstream", { workstreamId: id, context: { scope: "shared", filename: "README.md" } })).isError).toBe(true);
+    expect(executions()).toHaveLength(0);
+  }, 60000);
+
   it("searches the authorized history page without changing stable references or starting work", async () => {
     const a = await connect();
     const sent = await send(a, "needle-unique", "search-request");
@@ -165,6 +221,9 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const result = await a.call("get_workstream", { workstreamId: id, includeUsage: true });
     expect(result.body.capabilities).toMatchObject({ tools: expect.arrayContaining(["get_workstream", "read_artifact"]), externalReply: "unavailable" });
     expect(result.body.usage.runs).toEqual([expect.objectContaining({ runId: sent.body.runId, inputTokens: 12, outputTokens: 3, costUsd: null })]);
+    expect(result.body.usage.aggregate).toMatchObject({ inputTokens: { reportedTotal: 12, reportedRuns: 1 }, costUsd: { reportedTotal: null, reportedRuns: 0 } });
+    const other = (await a.call("create_workstream", {})).body.workstreamId;
+    expect((await a.call("get_workstream", { workstreamId: other, includeUsage: true })).body.usage.runs).toEqual([]);
     expect(executions()).toHaveLength(1);
   }, 60000);
 

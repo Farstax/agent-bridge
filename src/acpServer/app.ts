@@ -15,6 +15,7 @@ import { OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type Outwar
 import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import { listDeskArtifacts, readDeskArtifact } from "./artifacts.js";
+import { readWorkspaceContext } from "../workspaceContext.js";
 import { ACP_MESSAGE_SEPARATOR } from "../acp/logicalMessages.js";
 import type { CollaborationPromptOrigin } from "../repositories/conversationRepository.js";
 import {
@@ -278,7 +279,15 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           throw acp.RequestError.invalidParams({ field: "requestId" }, "invalid request id");
         }
         const includeUsage = optionalBoolean(ctx.params, "includeUsage") ?? false;
+        let context: ReturnType<typeof readWorkspaceContext> | undefined;
+        if (ctx.params.context !== undefined) {
+          const params = objectParams(ctx.params.context);
+          const scope = stringParam(params, "scope", 16);
+          if (scope !== "shared" && scope !== "workstream") throw acp.RequestError.invalidParams({ field: "scope" }, "unknown context scope");
+          context = readWorkspaceContext(session.cwd, session.sessionId, scope, stringParam(params, "filename", 128));
+        }
         return { workstream: workstreamView(session), status: control.status(session),
+          ...(context ? { context } : {}),
           ...(requestId ? { requestEvidence: control.requestEvidence?.(session, requestId) ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
           ...(includeUsage ? { usage: control.usage?.(session) ?? { status: "unavailable" } } : {}) };
       })
