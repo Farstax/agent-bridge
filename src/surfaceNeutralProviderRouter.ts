@@ -93,6 +93,12 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
       let priorEvidence: ProviderFailureEvidence | null = reconciliation.requiresInspection ? { promptSubmitted: true } : null;
       let retained: { result: StagedCliResult; provider: P; events: BridgeEvent[] } | undefined;
       const settleResult = (result: StagedCliResult, events: BridgeEvent[]) => {
+        if (result.stopReason !== "cancelled" && result.stopReason !== "refusal"
+          && (result.objectiveUnconfirmed || retained?.result.objectiveUnconfirmed)
+          && !hasAuthoritativeRunOutcome(options.db, input.runId, input.ordinaryWorkstreamId)) {
+          const note = "Objective completion is unconfirmed: the provider finished, but Agent Bridge could not verify or record the outcome. Inspect the answer and prior work before treating the objective as complete or retrying it.";
+          result = { ...result, text: `${result.text}\n\n${note}`.trim() };
+        }
         const completed = [...events].reverse().find((event): event is Extract<BridgeEvent, { type: "run.completed" }> => event.type === "run.completed");
         for (const event of events) {
           if (event.type === "run.completed" || (event.type === "run.cancelled" && result.stopReason !== "cancelled")) continue;

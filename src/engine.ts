@@ -148,6 +148,7 @@ export type { ProviderFallbackReason } from "./providers/recoveryVerdict.js";
 export type StagedCliResult = CliResult & {
   /** Provider that produced the retained native result, when a later recovery failed. */
   retainedProvider?: RouteableBotKind;
+  objectiveUnconfirmed?: boolean;
   nativeSessionMode?: "fresh" | "resume";
 };
 
@@ -2582,8 +2583,7 @@ export class BridgeEngine {
       let reportingFailure = false;
       let reportingInvoked = false;
       const outcomeUnconfirmed = () => {
-        const note = "Objective completion is unconfirmed: the provider finished, but Agent Bridge could not verify or record the outcome. Inspect the answer and prior work before treating the objective as complete or retrying it.";
-        stagedResult = { ...stagedResult, text: `${stagedResult.text}\n\n${note}`.trim() };
+        stagedResult.objectiveUnconfirmed = true;
       };
       // A structural ACP refusal is an actual provider safety boundary, not
       // a forgotten helper invocation. Never prompt a refusing provider a

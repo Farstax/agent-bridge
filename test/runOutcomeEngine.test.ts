@@ -203,8 +203,9 @@ describe("ordinary Run objective settlement", () => {
     }
   });
 
-  it("keeps a native generated image through same-provider recovery after unsubmitted reporting failure", async () => {
-    const { db, engine, handle, invocation } = fixture("retry-throws", "acp:outward", "transient");
+  it.each(["acp:outward", "telegram:interactive"])("keeps a native generated image and one final warning through recovery (%s)", async surfaceIdentity => {
+    const { db, engine, handle, invocation } = fixture("retry-throws", surfaceIdentity, "transient");
+    const collect = vi.fn();
     let output = "";
     let original: Awaited<ReturnType<typeof listDeskArtifacts>> = [];
     const nativeDir = mkdtempSync(join(tmpdir(), "native-generated-image-"));
@@ -223,13 +224,13 @@ describe("ordinary Run objective settlement", () => {
       return invoke(...args as Parameters<typeof invoke>);
     });
     const router = createSurfaceNeutralProviderRouter({
-      db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude"],
+      db, surfaceIdentity, initialProvider: "claude", providerChain: ["claude"],
       engineForProvider: () => engine,
     });
     try {
-      await router.executeSurfaceNeutralTurn({
+      const result = await router.executeSurfaceNeutralTurn({
         prompt: "Deliver generated output", sessionId: null, chatId: 0, chatKey: "chat",
-        runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect: vi.fn(),
+        runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect,
         onOutputArtifacts: async dir => {
           output = dir;
           const result = await retainDeskArtifacts(dir, "chat", "run-one", 0);
@@ -240,6 +241,10 @@ describe("ordinary Run objective settlement", () => {
       });
       expect(invocation.mock.calls.length).toBeGreaterThan(2);
       expect(generations).toBe(1);
+      const completed = collect.mock.calls.map(([event]) => event).filter(event => event.type === "run.completed");
+      expect(completed).toHaveLength(1);
+      expect(completed[0].text).toBe(result.text);
+      expect(result.text.match(/Objective completion is unconfirmed/g)).toHaveLength(1);
       expect(original).toHaveLength(2);
       const retainedAfterRecovery = await listDeskArtifacts("chat");
       expect(retainedAfterRecovery).toEqual(original);
