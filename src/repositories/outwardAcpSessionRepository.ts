@@ -13,6 +13,7 @@ export interface OutwardAcpSessionRecord {
 }
 
 export interface NewOutwardAcpSession {
+  title?: string;
   maxActive?: number;
   sessionId: string;
   conversationId: string;
@@ -51,9 +52,9 @@ export class OutwardAcpSessionRepository {
     this.db.transaction(() => {
       if (session.maxActive !== undefined && this.list(session.cwd).length >= session.maxActive) throw new Error("Workstream creation limit reached");
       this.db.prepare(`
-        INSERT INTO outward_acp_sessions (session_id, conversation_id, cwd, execution_cwd)
-        VALUES (?, ?, ?, ?)
-      `).run(session.sessionId, session.conversationId, session.cwd, session.executionCwd ?? null);
+        INSERT INTO outward_acp_sessions (session_id, conversation_id, cwd, execution_cwd, title)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(session.sessionId, session.conversationId, session.cwd, session.executionCwd ?? null, session.title ?? null);
     }).immediate();
 
     const created = this.get(session.sessionId);

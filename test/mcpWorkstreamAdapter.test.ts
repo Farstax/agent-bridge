@@ -234,6 +234,23 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect(executions()).toHaveLength(2);
   }, 60000);
 
+  it("creates a titled Workstream using the existing title contract", async () => {
+    const a = await connect();
+    const created = await a.call("create_workstream", { title: "  Image qualification  " });
+    expect(created.isError).not.toBe(true);
+    const before = (await a.call("list_workstreams", {})).body.workstreams;
+    for (const title of ["", "   ", "x".repeat(201), "bad\nname", 42]) {
+      expect((await a.call("create_workstream", { title })).isError).toBe(true);
+    }
+    expect((await a.call("list_workstreams", {})).body.workstreams).toEqual(before);
+    const untitled = await a.call("create_workstream", {});
+    expect(untitled.isError).not.toBe(true);
+    expect((await a.call("get_workstream", { workstreamId: untitled.body.workstreamId })).body.title).toBeNull();
+    const id = created.body.workstreamId;
+    expect((await a.call("get_workstream", { workstreamId: id })).body.title).toBe("Image qualification");
+    expect((await a.call("list_workstreams", {})).body.workstreams.find((w: any) => w.workstreamId === id).title).toBe("Image qualification");
+  }, 60000);
+
   it("observes fallback success and terminal cancellation without treating the rejected attempt as failure", async () => {
     const a = await connect({ fallback: true });
     const id = (await a.call("create_workstream", {})).body.workstreamId;
