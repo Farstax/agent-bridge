@@ -1,14 +1,15 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
 import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
 import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
 import { requestRunContinuation } from "../src/runContinuation.js";
-import { createWorkstreamMcpServer, type AcpPeer } from "../src/mcp/workstreamMcp.js";
+import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
 // #1362: a standard MCP client drives the real outward ACP boundary (a real stdio
@@ -37,14 +38,24 @@ function peerFor(rpc: StdioRpc): AcpPeer {
 }
 
 async function send(a: Awaited<ReturnType<typeof connect>>, message: string, requestId: string) {
-  const id = (await a.call("create_workstream", {})).body.workstreamId as string;
+  const created = await a.call("create_workstream", {});
+  expect(created.isError, JSON.stringify(created.raw) + a.rpc.stderr).toBe(false);
+  const id = created.body.workstreamId as string;
   return a.call("send_message", { workstreamId: id, message, requestId });
 }
 
-async function connect(extra: { cwd?: string; admissionTimeoutMs?: number; deferred?: boolean } = {}) {
-  const rpc = new StdioRpc(dbPath, root, control, { BRIDGE_TEST_FINISH_ACCEPTED: "1", ...(extra.deferred ? { BRIDGE_TEST_DEFERRED: "1" } : {}) });
+async function connect(extra: { cwd?: string; admissionTimeoutMs?: number; deferred?: boolean; fallback?: boolean; onObserve?: () => void } = {}) {
+  const rpc = new StdioRpc(dbPath, root, control, { BRIDGE_TEST_FINISH_ACCEPTED: "1", ...(extra.deferred ? { BRIDGE_TEST_DEFERRED: "1" } : {}), ...(extra.fallback ? { BRIDGE_TEST_FALLBACK: "1" } : {}) });
   await rpc.initialize();
-  const server = createWorkstreamMcpServer(peerFor(rpc), { cwd: extra.cwd ?? root, admissionTimeoutMs: extra.admissionTimeoutMs });
+  const peer = peerFor(rpc), cwd = extra.cwd ?? root;
+  const observation = createWorkstreamObservation({
+    async request(method, params) {
+      const response = await peer.request(method, params);
+      extra.onObserve?.();
+      return response;
+    },
+  }, cwd);
+  const server = createWorkstreamMcpServer(peer, { cwd, admissionTimeoutMs: extra.admissionTimeoutMs, observation });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1" });
   await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
@@ -66,6 +77,101 @@ beforeEach(() => {
 afterEach(async () => {
   await Promise.all(cleanup.splice(0).map((fn) => fn()));
   rmSync(root, { recursive: true, force: true });
+});
+
+it("unsubscribe fences pending registration and does not stop another resource", async () => {
+  let releaseRead!: () => void;
+  let started = false, startedReads = 0, revision = 0;
+  const wait = new Promise<void>(resolve => { releaseRead = resolve; });
+  const peer: AcpPeer = {
+    async request(_method, params) {
+      const ids = params.observeSessionIds as string[];
+      startedReads++;
+      if (ids.includes("pending")) { started = true; await wait; }
+      return { workstreams: ids.map(sessionId => ({ sessionId, artifactRevision: "retained", status: { historyRevision: revision } })) };
+    },
+    onUpdate: () => () => {},
+  };
+  const server = createWorkstreamMcpServer(peer, { cwd: root, observation: createWorkstreamObservation(peer, root) });
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "unsubscribe-test", version: "1" });
+  const changes: string[] = [];
+  client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params.uri); });
+  vi.useFakeTimers();
+  try {
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    const pending = client.subscribeResource({ uri: "workstream:///pending" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(started).toBe(true);
+    await client.unsubscribeResource({ uri: "workstream:///pending" });
+    releaseRead();
+    await pending;
+    await client.subscribeResource({ uri: "workstream:///kept" });
+    revision++;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(changes).toEqual(["workstream:///kept"]);
+    await client.close();
+    const afterClose = startedReads;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(startedReads).toBe(afterClose);
+  } finally { releaseRead(); await client.close(); vi.useRealTimers(); }
+});
+
+it("shares the observation batch without waiting for a slow notification receiver", async () => {
+  const batches: string[][] = [];
+  let revision = 0, slowDelivery = 0;
+  let releaseDelivery!: () => void;
+  const held = new Promise<void>(resolve => { releaseDelivery = resolve; });
+  const peer: AcpPeer = {
+    async request(_method, params) {
+      const ids = params.observeSessionIds as string[];
+      batches.push(ids);
+      return { workstreams: ids.map(sessionId => ({ sessionId, artifactRevision: "retained", status: { historyRevision: revision } })) };
+    },
+    onUpdate: () => () => {},
+  };
+  const observation = createWorkstreamObservation(peer, root);
+  async function subscriber(slow: boolean) {
+    const server = createWorkstreamMcpServer(peer, { cwd: root, observation });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const send = serverSide.send.bind(serverSide);
+    if (slow) serverSide.send = async message => {
+      if ("method" in message && message.method === "notifications/resources/updated") {
+        slowDelivery++;
+        await held;
+        return;
+      }
+      await send(message);
+    };
+    const client = new Client({ name: "batch-test", version: "1" });
+    const changes: string[] = [];
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params.uri); });
+    await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
+    cleanup.push(() => client.close());
+    return { client, changes };
+  }
+
+  vi.useFakeTimers();
+  try {
+    const slow = await subscriber(true), fast = await subscriber(false);
+    await slow.client.subscribeResource({ uri: "workstream:///first" });
+    await slow.client.subscribeResource({ uri: "workstream:///second" });
+    await fast.client.subscribeResource({ uri: "workstream:///second" });
+    revision++;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(batches.at(-1)).toEqual(["first", "second"]);
+    expect(slowDelivery).toBe(1);
+    expect(fast.changes).toEqual(["workstream:///second"]);
+    await slow.client.unsubscribeResource({ uri: "workstream:///second" });
+    await fast.client.unsubscribeResource({ uri: "workstream:///second" });
+    releaseDelivery();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(slowDelivery).toBe(1); // not even a previously snapshotted invalidation escapes
+    await slow.client.close();
+    const afterClose = batches.length;
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(batches).toHaveLength(afterClose);
+  } finally { releaseDelivery(); vi.useRealTimers(); }
 });
 
 describe("MCP adapter over the real outward ACP boundary", () => {
@@ -102,6 +208,114 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     ]);
   }, 60000);
 
+  it("notifies a standard subscriber when a different ACP process settles a Run", async () => {
+    const writer = await connect();
+    const sent = await send(writer, "hold:observed", "observed");
+    expect(sent.body, JSON.stringify(sent.raw) + writer.rpc.stderr).toMatchObject({ outcome: "accepted" });
+    const id = sent.body.workstreamId as string;
+    const observer = await connect();
+    const uri = `workstream:///${id}`;
+    const changes: string[] = [];
+    observer.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params.uri); });
+    await observer.client.subscribeResource({ uri });
+    mkdirSync(join(root, "other"));
+    const foreign = await connect({ cwd: join(root, "other") });
+    await expect(foreign.client.subscribeResource({ uri })).rejects.toThrow(/Unknown Workstream resource/);
+    release("observed");
+    await waitFor(() => changes.includes(uri));
+    const state = await observer.call("get_workstream", { workstreamId: id, requestId: "observed" });
+    expect(state.body.messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: "assistant", text: expect.stringContaining("done:hold:observed") })]));
+    await observer.client.close();
+    const missed = await writer.call("send_message", { workstreamId: id, message: "while disconnected", requestId: "missed" });
+    expect(missed.body.outcome).toBe("accepted");
+    const reconnected = await connect();
+    await waitFor(async () => (await reconnected.call("get_workstream", { workstreamId: id, requestId: "missed" }))
+      .body.messages.some((m: any) => m.text === "done:while disconnected"));
+    expect(executions()).toHaveLength(2);
+  }, 60000);
+
+  it("observes fallback success and terminal cancellation without treating the rejected attempt as failure", async () => {
+    const a = await connect({ fallback: true });
+    const id = (await a.call("create_workstream", {})).body.workstreamId;
+    const uri = `workstream:///${id}`;
+    let changes = 0;
+    a.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { if (event.params.uri === uri) changes++; });
+    await a.client.subscribeResource({ uri });
+    const read = (requestId: string) => a.call("get_workstream", { workstreamId: id, requestId });
+    try {
+      const sent = await a.call("send_message", { workstreamId: id, message: "hold:fallback", requestId: "fallback" });
+      expect(sent.body.outcome).toBe("accepted");
+      await waitFor(() => executions().length === 1 && changes > 0);
+      expect(readFileSync(join(control, "fallback.log"), "utf8")).toContain("codex refused before submission");
+      const inProgress = (await read("fallback")).body;
+      expect(inProgress, JSON.stringify(inProgress)).toMatchObject({ status: { state: "running" }, requestEvidence: { objectiveDisposition: "unknown" } });
+      const before = changes;
+      release("fallback");
+      await waitFor(() => changes > before);
+      const done = (await read("fallback")).body;
+      expect(done.status).toMatchObject({ state: "idle", lastRun: { provider: "claude", status: "done" } });
+      expect(done.messages).toEqual(expect.arrayContaining([expect.objectContaining({ text: "done:hold:fallback" })]));
+
+      await a.call("send_message", { workstreamId: id, message: "fixture terminal failure", requestId: "failed" });
+      await waitFor(async () => (await read("failed")).body.status.state === "failed");
+      const beforeStop = changes;
+      await a.call("send_message", { workstreamId: id, message: "hold:observe-stop", requestId: "observe-stop" });
+      await waitFor(() => executions().length > 2);
+      expect((await a.call("stop_workstream", { workstreamId: id })).body.stop).toMatch(/confirmed|pending/);
+      await waitFor(() => changes > beforeStop);
+      await waitFor(async () => (await read("observe-stop")).body.status.state === "cancelled");
+      expect((await read("observe-stop")).body.messages).not.toEqual(expect.arrayContaining([expect.objectContaining({ text: "done:hold:observe-stop" })]));
+
+      const beforeUncertain = changes;
+      await a.call("send_message", { workstreamId: id, message: "fixture ambiguous provider outcome", requestId: "uncertain-outcome" });
+      await waitFor(() => changes > beforeUncertain);
+      const uncertain = await waitFor(async () => {
+        const current = (await read("uncertain-outcome")).body;
+        return current.status.state === "failed" ? current : undefined;
+      });
+      expect(uncertain.requestEvidence).toMatchObject({ objectiveDisposition: "unknown" });
+      expect(uncertain.messages).not.toEqual(expect.arrayContaining([expect.objectContaining({ text: "done:fixture ambiguous provider outcome" })]));
+    } finally { release("fallback"); release("observe-stop"); }
+  }, 60000);
+
+  it("does not publish staged output or a rolled-back terminal settlement", async () => {
+    let samples = 0;
+    const a = await connect({ onObserve: () => { samples++; } });
+    const sent = await send(a, "hold:rollback", "rollback");
+    const id = sent.body.workstreamId;
+    const { result } = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: id, cwd: root });
+    const runId = result.status.lastRun.runId;
+    const dir = await prepareOutputDir(result.workstream.conversationId, "codex", runId);
+    const uri = `workstream:///${id}`;
+    const changes: string[] = [];
+    a.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params.uri); });
+    await a.client.subscribeResource({ uri });
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      db.raw.exec(`CREATE TRIGGER reject_test_settlement BEFORE UPDATE OF status ON bridge_runs
+        WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'fixture settlement rollback'); END`);
+      writeFileSync(join(dir, "candidate.txt"), "not available until settlement");
+      expect(await retainDeskArtifacts(dir, result.workstream.conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      const baseline = samples;
+      await waitFor(() => samples >= baseline + 2);
+      expect(changes).toEqual([]);
+      expect((await a.call("list_artifacts", { workstreamId: id })).body.artifacts).toEqual([]);
+      release("rollback");
+      await waitFor(() => changes.includes(uri));
+      const rolledBack = (await a.call("get_workstream", { workstreamId: id, requestId: "rollback" })).body;
+      expect(rolledBack).toMatchObject({ status: { state: "failed", lastRun: { status: "failed" } },
+        requestEvidence: { objectiveDisposition: "unknown" } });
+      expect(rolledBack.messages).not.toEqual(expect.arrayContaining([expect.objectContaining({ text: "done:hold:rollback" })]));
+      expect((await a.call("list_artifacts", { workstreamId: id })).body.artifacts).toEqual([]);
+      expect(executions()).toHaveLength(1);
+    } finally {
+      db.raw.exec("DROP TRIGGER IF EXISTS reject_test_settlement");
+      db.close();
+      release("rollback");
+      await cleanOutputDir(dir);
+    }
+  }, 60000);
+
   it("lists and reads only completed Workstream artifacts by opaque id through ACP", async () => {
     const a = await connect();
     const sent = await send(a, "artifact fixture", "artifact-request");
@@ -112,9 +326,15 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const conversationId = result.workstream.conversationId;
     const dir = await prepareOutputDir(conversationId, "codex", runId);
     const bytes = Buffer.from("exact artifact bytes\n");
+    const uri = `workstream:///${id}`;
+    const changes: object[] = [];
+    a.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params); });
+    await a.client.subscribeResource({ uri });
     try {
       writeFileSync(join(dir, "report.txt"), bytes);
       expect(await retainDeskArtifacts(dir, conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      await waitFor(() => changes.length === 1);
+      expect(changes).toEqual([{ uri }]);
       const listed = await a.call("list_artifacts", { workstreamId: id });
       expect(listed.body.artifacts).toEqual([expect.objectContaining({ id: expect.any(String), runId, name: "report.txt", size: bytes.length, mimeType: "text/plain", expiresAt: expect.any(String) })]);
       const artifactId = listed.body.artifacts[0].id;
@@ -133,6 +353,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       manifest.expiresAt = new Date(0).toISOString();
       writeFileSync(manifestPath, JSON.stringify(manifest));
       expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
+      await waitFor(() => changes.length === 2);
       expect((await a.call("list_artifacts", { workstreamId: id })).body.artifacts).toEqual([]);
       expect(executions()).toHaveLength(1);
     } finally { await cleanOutputDir(dir); }
@@ -198,6 +419,11 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const a = await connect();
     const origin = (await a.call("create_workstream", {})).body.workstreamId;
     const specialist = (await a.call("create_workstream", {})).body.workstreamId;
+    const uri = `workstream:///${origin}`;
+    const changes: object[] = [];
+    a.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params); });
+    await a.client.subscribeResource({ uri });
+    await a.client.subscribeResource({ uri: `workstream:///${specialist}` });
     const originSession = (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: origin, cwd: root })).result.workstream;
     const specialistSession = (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: specialist, cwd: root })).result.workstream;
     const db = openDb(dbPath, { databaseRole: "interactive" });
@@ -211,6 +437,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
           destination: { surfaceIdentity: "acp:outward", chatKey: originSession.conversationId, sessionId: origin } }),
       });
       expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+      await waitFor(() => changes.length === 1);
       const read = () => a.call("get_workstream", { workstreamId: origin });
       const first = await read();
       expect(first.body.messages).toEqual([expect.objectContaining({ id: "collaboration-question:" + receipt.id,
@@ -220,6 +447,8 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       db.finishEventReceipt(receipt.id, { status: "completed", result_reference: "456", preservePayload: true });
       expect((await read()).body.messages).toEqual([expect.objectContaining({ id: "collaboration-question:" + receipt.id,
         question: expect.objectContaining({ state: "answered", replyReceiptId: 456 }) })]);
+      await waitFor(() => changes.length === 2);
+      expect(changes).toEqual([{ uri }, { uri }]);
       expect(executions()).toHaveLength(0);
     } finally { db.close(); }
   }, 60000);

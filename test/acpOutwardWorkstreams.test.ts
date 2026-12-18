@@ -437,7 +437,7 @@ describe("outward ACP Workstreams (#1101)", () => {
     const app = agent(f, { workstreams: executor(f.db, []) });
     const init = await connectWithAcpInitialization(acp.client({ name: "desk" }), app, (peer) =>
       peer.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
-    expect(init.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1, historyPages: 1 } });
+    expect(init.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1, workstreamObservation: 1, historyPages: 1 } });
     const first = await call<{ messages: Array<{ id: string; text: string }>; nextCursor: number | null; turnCount: number }>(
       app, WORKSTREAM_METHODS.historyPage, { sessionId: "history-1", cwd: f.root },
     );
@@ -464,7 +464,7 @@ describe("outward ACP Workstreams (#1101)", () => {
     const wired = agent(f, { workstreams: executor(f.db, []) });
     const init = await connectWithAcpInitialization(acp.client({ name: "t" }), wired, (agent) =>
       agent.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
-    expect(init.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1 } });
+    expect(init.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1, workstreamObservation: 1 } });
     await expect(call(wired, WORKSTREAM_METHODS.listSchedules, { cwd: f.root })).rejects.toMatchObject({ code: -32601 });
 
     const plain = agent(f);

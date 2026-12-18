@@ -1,3 +1,6 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,3 +31,37 @@ it("serves the Workstream tools to a standard MCP client over stdio", async () =
     expect(missing.structuredContent).toMatchObject({ outcome: "rejected" });
   } finally { await client.close(); }
 }, 60000);
+
+it("ends the real stdio host cleanly on EOF with an active subscription", async () => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "mcp-stdio-eof-")));
+  const dbPath = join(root, "bridge.sqlite");
+  openDb(dbPath, { databaseRole: "interactive" }).close();
+  const child = spawn(process.execPath, ["--import", "tsx", "src/mcp/stdio.ts"], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: { PATH: process.env.PATH!, HOME: process.env.HOME!, NODE_ENV: "test",
+      BRIDGE_PROJECT_DIR: root, DB_PATH: dbPath, BRIDGE_ACP_WORKSPACE_ROOT: root },
+  });
+  const exited = once(child, "close");
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let id = 0;
+  async function request(method: string, params: object) {
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }) + "\n");
+    const response = JSON.parse((await lines.next()).value ?? "{}");
+    expect(response).toMatchObject({ id, result: expect.any(Object) });
+    return response.result;
+  }
+  try {
+    await request("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "eof-test", version: "1" } });
+    const result = await request("tools/call", { name: "create_workstream", arguments: {} });
+    await request("resources/subscribe", { uri: `workstream:///${result.structuredContent.workstreamId}` });
+    child.stdin.end();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise(resolve => { timeout = setTimeout(() => resolve(["EOF did not close the host"]), 5000); });
+      expect(await Promise.race([exited, deadline])).toEqual([0, null]);
+    } finally { clearTimeout(timeout); }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+}, 20_000);

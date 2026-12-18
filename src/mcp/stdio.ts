@@ -5,7 +5,7 @@ import { isAbsolute } from "node:path";
 import type { Server } from "node:http";
 import { createInterface } from "node:readline";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { createWorkstreamMcpServer, type AcpPeer } from "./workstreamMcp.js";
+import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "./workstreamMcp.js";
 import { createRemoteMcpHttpServer, readRemoteMcpPolicy } from "./http.js";
 
 /**
@@ -34,7 +34,7 @@ let nextId = 0;
 let server: ReturnType<typeof createWorkstreamMcpServer> | undefined;
 let httpServer: Server | undefined;
 const exited = new Promise<void>(resolve => child.once("close", () => resolve()));
-const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
+const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timeout?: NodeJS.Timeout }>();
 const listeners = new Set<(n: { sessionId: string; update: any }) => void>();
 const send = (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`);
 createInterface({ input: child.stdout }).on("line", (line) => {
@@ -45,6 +45,7 @@ createInterface({ input: child.stdout }).on("line", (line) => {
   else if (pending.has(message.id)) {
     const waiter = pending.get(message.id)!;
     pending.delete(message.id);
+    clearTimeout(waiter.timeout);
     if (message.error) waiter.reject(Object.assign(new Error(message.error.message), { code: message.error.code }));
     else waiter.resolve(message.result);
   }
@@ -52,7 +53,7 @@ createInterface({ input: child.stdout }).on("line", (line) => {
 const peerLost = () => {
   void server?.close();
   if (httpServer?.listening) { process.exitCode = 1; httpServer.close(); httpServer.closeAllConnections(); }
-  for (const waiter of pending.values()) waiter.reject(new Error("ACP process exited"));
+  for (const waiter of pending.values()) { clearTimeout(waiter.timeout); waiter.reject(new Error("ACP process exited")); }
   pending.clear();
 };
 child.on("exit", peerLost);
@@ -61,7 +62,13 @@ child.stdin.on("error", peerLost);
 const peer: AcpPeer = {
   request: (method, params) => new Promise((resolve, reject) => {
     const id = ++nextId;
-    pending.set(id, { resolve, reject });
+    // Observation does not own the execution lifetime. An unresponsive peer
+    // must not strand the one shared sampling loop or cancel accepted work.
+    const timeout = params.observeSessionIds === undefined ? undefined : setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("Outward ACP observation timed out"));
+    }, 5000);
+    pending.set(id, { resolve, reject, timeout });
     send({ jsonrpc: "2.0", id, method, params });
   }),
   onUpdate: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -72,7 +79,7 @@ try {
     const host = createRemoteMcpHttpServer(peer, cwd, policyPath);
     httpServer = host.server;
     const closed = new Promise<void>(resolve => host.server.once("close", resolve));
-    const stop = () => { host.server.close(); host.server.closeIdleConnections(); };
+    const stop = () => { host.closeSessions(); host.server.close(); host.server.closeIdleConnections(); };
     process.on("SIGTERM", stop);
     process.on("SIGINT", stop);
     try {
@@ -86,10 +93,19 @@ try {
       process.off("SIGINT", stop);
     }
   } else {
-    server = createWorkstreamMcpServer(peer, { cwd });
-    const closed = new Promise<void>((resolve) => { server!.server.onclose = resolve; });
-    await server.connect(new StdioServerTransport());
-    await closed;
+    server = createWorkstreamMcpServer(peer, {
+      cwd, observation: createWorkstreamObservation(peer, cwd),
+      assertCurrent: () => { if (process.stdout.writableNeedDrain) throw new Error("Slow MCP event receiver"); },
+    });
+    const onclose = server.server.onclose;
+    const closed = new Promise<void>((resolve) => { server!.server.onclose = () => { onclose?.(); resolve(); }; });
+    const stop = () => { void server?.close(); };
+    process.stdin.once("end", stop);
+    try {
+      await server.connect(new StdioServerTransport());
+      if (process.stdin.readableEnded) stop();
+      await closed;
+    } finally { process.stdin.off("end", stop); }
   }
 } finally {
   child.stdin.end();

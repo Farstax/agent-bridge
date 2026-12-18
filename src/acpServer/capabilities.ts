@@ -11,7 +11,7 @@ export function bridgeAgentCapabilities(
 ): AgentCapabilities {
   // Extension controls are advertised only when wired (#1101).
   const bridge = {
-    ...(options.workstreams ? { workstreams: 1 } : {}),
+    ...(options.workstreams ? { workstreams: 1, workstreamObservation: 1 } : {}),
     ...(options.schedules ? { schedules: 1 } : {}),
     ...(options.commands ? { commands: 1 } : {}),
     ...(options.deferredCapacity ? { deferredCapacity: 1 } : {}),

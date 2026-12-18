@@ -274,7 +274,7 @@ describe("outward ACP commands", () => {
     const { app } = setup();
     const initialized = await connectWithAcpInitialization(acp.client({ name: "generic" }), app, (agent) =>
       agent.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
-    expect(initialized.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1, commands: 1, busyMessages: 1 } });
+    expect(initialized.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1, workstreamObservation: 1, commands: 1, busyMessages: 1 } });
   });
 
   it("keeps recovery and provider-switch commands available when the selected provider is unavailable", async () => {
