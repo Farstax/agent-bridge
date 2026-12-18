@@ -149,14 +149,16 @@ export async function retainDeskArtifacts(
   }
 }
 
-async function manifests(conversationId: string): Promise<Array<{ dir: string; data: Manifest }>> {
+async function manifests(conversationIds: readonly string[]): Promise<Array<{ dir: string; data: Manifest }>> {
   const results: Array<{ dir: string; data: Manifest }> = [];
   let dirs;
   try { dirs = await readdir(ROOT, { withFileTypes: true }); }
   catch { return results; }
-  const marker = `-${conversationId}-`;
+  const markers = conversationIds.map(id => [id, `-${id}-`] as const);
   for (const entry of dirs) {
-    if (!entry.isDirectory() || !entry.name.includes(marker)) continue;
+    if (!entry.isDirectory()) continue;
+    const conversationId = markers.find(([, marker]) => entry.name.includes(marker))?.[0];
+    if (!conversationId) continue;
     const dir = join(ROOT, entry.name);
     const data = await readManifest(dir, conversationId);
     if (data && Date.parse(data.expiresAt) > Date.now()) results.push({ dir, data });
@@ -164,10 +166,20 @@ async function manifests(conversationId: string): Promise<Array<{ dir: string; d
   return results;
 }
 
+export async function listDeskArtifactsMany(conversationIds: readonly string[]): Promise<Map<string, DeskArtifact[]>> {
+  const result = new Map<string, DeskArtifact[]>();
+  if (conversationIds.length === 0) return result;
+  for (const { data } of await manifests(conversationIds)) {
+    const current = result.get(data.conversationId);
+    if (current) current.push(...data.artifacts);
+    else result.set(data.conversationId, [...data.artifacts]);
+  }
+  return result;
+}
+
 export async function listDeskArtifacts(conversationId: string): Promise<DeskArtifact[]> {
-  const retained = await manifests(conversationId);
-  return retained.flatMap(({ data }) => data.artifacts)
-    .sort((a, b) => a.turnIndex - b.turnIndex || a.name.localeCompare(b.name));
+  return (await listDeskArtifactsMany([conversationId])).get(conversationId)
+    ?.sort((a, b) => a.turnIndex - b.turnIndex || a.name.localeCompare(b.name)) ?? [];
 }
 
 /** Return only an opaque-ID-selected file owned by the server-resolved conversation. */
@@ -176,7 +188,7 @@ export async function readDeskArtifact(conversationId: string, id: string): Prom
   | { status: "not_found" | "expired" }
 > {
   if (!/^[0-9a-f-]{36}$/.test(id)) return { status: "not_found" };
-  const entries = await manifests(conversationId);
+  const entries = await manifests([conversationId]);
   for (const { dir, data } of entries) {
     const artifact = data.artifacts.find((entry) => entry.id === id && safeName(entry.name));
     if (!artifact) continue;

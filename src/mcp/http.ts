@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname, isAbsolute } from "node:path";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { z } from "zod";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createWorkstreamMcpServer, READ_WORKSTREAM_TOOLS, type AcpPeer } from "./workstreamMcp.js";
+import { createWorkstreamHttpSessions } from "./httpSessions.js";
+import { createWorkstreamMcpServer, createWorkstreamObservation, READ_WORKSTREAM_TOOLS, type AcpPeer } from "./workstreamMcp.js";
 
 const httpsUrl = z.string().url().refine(value => {
   const url = new URL(value);
@@ -44,9 +45,7 @@ function deny(res: ServerResponse, status: number) {
   res.end();
 }
 
-/** HTTP clients own no ACP process or durable session. Every POST gets a fresh
- * SDK server over the same local peer, with authority derived from current
- * verified identity and policy. Closing a socket never stops accepted work. */
+/** Remote clients own only an SDK transport, not ACP execution. */
 export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath: string, keySet?: JWTVerifyGetKey) {
   const initial = readRemoteMcpPolicy(policyPath);
   if (!initial.enabled) throw new Error("Remote MCP is disabled");
@@ -57,6 +56,8 @@ export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath
     if (!policy.enabled || trust(policy) !== trust(initial)) throw new Error("Remote MCP authority withdrawn");
     return policy.mode;
   };
+  const observation = createWorkstreamObservation(peer, cwd);
+  const sessions = createWorkstreamHttpSessions();
   const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     void handle(req, res).catch(() => deny(res, 500));
@@ -94,47 +95,39 @@ export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath
       if (Date.now() >= expires * 1000 || current() !== mode) throw new Error("Remote MCP authority withdrawn");
     };
     try { assertCurrent(); } catch { return deny(res, 403); }
-    if (req.method !== "POST") {
-      res.setHeader("Allow", "POST");
-      return deny(res, 405); // no persistent HTTP session or standalone SSE stream
+    if (!["POST", "GET", "DELETE"].includes(req.method ?? "")) {
+      res.setHeader("Allow", "POST, GET, DELETE");
+      return deny(res, 405);
     }
     if (Number(req.headers["content-length"]) > maxBody) {
       res.setHeader("Connection", "close");
       return deny(res, 413);
     }
-    const chunks: Buffer[] = [];
-    let length = 0;
-    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-      length += chunk.length;
-      if (length > maxBody) {
-        res.setHeader("Connection", "close");
-        req.resume();
-        return deny(res, 413);
-      }
-      chunks.push(chunk);
-    }
     let body: unknown;
-    try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return deny(res, 400); }
+    if (req.method === "POST") {
+      const chunks: Buffer[] = [];
+      let length = 0;
+      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+        length += chunk.length;
+        if (length > maxBody) {
+          res.setHeader("Connection", "close");
+          req.resume();
+          return deny(res, 413);
+        }
+        chunks.push(chunk);
+      }
+      try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return deny(res, 400); }
+    }
     try { assertCurrent(); } catch { return deny(res, 403); }
 
-    const serverForRequest = createWorkstreamMcpServer({
-      request: async (method, params) => {
-        // Recheck after any asynchronous status lookup, immediately before the
-        // real ACP operation (including admission and Stop). No session grant.
-        assertCurrent();
-        return peer.request(method, params);
-      },
-      onUpdate: listener => peer.onUpdate(listener),
-    }, { cwd, ...(mode === "read" ? { tools: READ_WORKSTREAM_TOOLS } : {}) });
-    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    res.once("close", () => { void serverForRequest.close().catch(() => {}); });
-    try {
-      await serverForRequest.connect(transport);
-      await transport.handleRequest(req, res, body);
-    } catch {
-      await serverForRequest.close().catch(() => {});
-      deny(res, 500);
-    }
+    await sessions.handle(req, res, body,
+      { binding: createHash("sha256").update(token).digest("hex"), assertCurrent },
+      (guard, streaming) => createWorkstreamMcpServer({
+        request: async (method, params) => { guard(); return peer.request(method, params); },
+        onUpdate: listener => peer.onUpdate(listener),
+      }, { cwd, assertCurrent: guard, ...(streaming ? { observation } : {}),
+        ...(mode === "read" ? { tools: READ_WORKSTREAM_TOOLS } : {}) }), true);
   }
-  return { server, port: initial.port };
+  server.once("close", () => sessions.close());
+  return { server, port: initial.port, closeSessions: sessions.close };
 }

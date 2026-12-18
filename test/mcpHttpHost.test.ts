@@ -6,6 +6,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createLocalJWKSet } from "jose";
@@ -94,16 +95,19 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     const valid = { "cf-access-jwt-assertion": good };
     expect((await raw(valid, "x".repeat(140_000))).status).toBe(413);
     setPolicy({ mode: "read-write" });
-    // Same client, freshly authorised operation; there is no cached session grant.
-    expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
-    const id = (await read.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId as string;
+    // A tool-only POST is still independently authorised without a session ID.
+    const stateless = await raw(valid, JSON.stringify({ jsonrpc: "2.0", id: 81, method: "tools/list" }));
+    expect((await stateless.json()).result.tools.map((t: { name: string }) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
+    const writer = await connect();
+    const id = (await writer.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId as string;
     const message = { workstreamId: id, message: "hold:remote", requestId: "remote-1" };
     revokeBeforeMutation = true;
-    expect((await read.callTool({ name: "send_message", arguments: message })).isError).toBe(true);
+    expect((await writer.callTool({ name: "send_message", arguments: message })).isError).toBe(true);
     expect(existsSync(join(root, "executions.log"))).toBe(false);
     setPolicy({ mode: "read-write" });
-    expect((await read.callTool({ name: "send_message", arguments: message })).structuredContent).toMatchObject({ outcome: "accepted", state: "running" });
-    await read.close();
+    const admitted = await connect();
+    expect((await admitted.callTool({ name: "send_message", arguments: message })).structuredContent).toMatchObject({ outcome: "accepted", state: "running" });
+    await admitted.close();
     const again = await connect();
     expect(again.getInstructions()).toContain("send_message");
     expect((await again.callTool({ name: "send_message", arguments: message })).structuredContent).toMatchObject({ outcome: "accepted" });
@@ -122,16 +126,17 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     expect((await raw(valid)).status).toBe(403);
     setPolicy({ mode: "read-write" });
     writeFileSync(join(root, "release-remote"), "");
+    const recovered = await connect();
     await waitFor(async () => {
-      const result = await again.callTool({ name: "get_workstream", arguments: { workstreamId: id } });
+      const result = await recovered.callTool({ name: "get_workstream", arguments: { workstreamId: id } });
       return (result.structuredContent?.status as {state?: string})?.state === "idle";
     });
-    const result = (await again.callTool({ name: "get_workstream", arguments: { workstreamId: id } })).structuredContent!;
+    const result = (await recovered.callTool({ name: "get_workstream", arguments: { workstreamId: id } })).structuredContent!;
     expect(result.messages).toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("done:hold:remote") })]));
-    expect((await again.callTool({ name: "get_workstream", arguments: { workstreamId: "foreign" } })).isError).toBe(true);
-    const stopId = (await again.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId;
-    await again.callTool({ name: "send_message", arguments: { workstreamId: stopId, message: "hold:stop", requestId: "stop-1" } });
-    expect((await again.callTool({ name: "stop_workstream", arguments: { workstreamId: stopId } })).structuredContent?.stop).toMatch(/^(confirmed|pending)$/);
+    expect((await recovered.callTool({ name: "get_workstream", arguments: { workstreamId: "foreign" } })).isError).toBe(true);
+    const stopId = (await recovered.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId;
+    await recovered.callTool({ name: "send_message", arguments: { workstreamId: stopId, message: "hold:stop", requestId: "stop-1" } });
+    expect((await recovered.callTool({ name: "stop_workstream", arguments: { workstreamId: stopId } })).structuredContent?.stop).toMatch(/^(confirmed|pending)$/);
     expect(readFileSync(join(root, "executions.log"), "utf8").split("\n").filter(line => line.includes("hold:remote"))).toHaveLength(1);
   } finally {
     writeFileSync(join(root, "release-remote"), "");
@@ -142,6 +147,69 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     rmSync(root, { recursive: true, force: true });
   }
 }, 60000);
+
+it("delivers scoped HTTP notifications and closes an idle revoked stream", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mcp-subscribe-")));
+  const path = join(root, "remote.json");
+  const setPolicy = (enabled: boolean) => writeFileSync(path, JSON.stringify({ ...policy, enabled, mode: "read-write" }), { mode: 0o600 });
+  setPolicy(true);
+  const rpc = new StdioRpc(join(root, "bridge.sqlite"), root, root, { BRIDGE_TEST_FINISH_ACCEPTED: "1" });
+  await rpc.initialize();
+  let samples = 0;
+  const peer: AcpPeer = {
+    async request(method, params) {
+      if (params.observeSessionIds) samples++;
+      const response = await rpc.request(method, params);
+      if (response.error) throw Object.assign(new Error(response.error.message), { code: response.error.code });
+      return response.result;
+    },
+    onUpdate(listener) { rpc.updateListeners.add(listener); return () => { rpc.updateListeners.delete(listener); }; },
+  };
+  const { server } = createRemoteMcpHttpServer(peer, root, path, keys);
+  let streamOpened = false, streamClosed = false;
+  server.on("request", (req, res) => {
+    if (req.method === "GET" && req.headers["mcp-session-id"] && !streamOpened) {
+      streamOpened = true;
+      res.once("close", () => { streamClosed = true; });
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address() as { port: number };
+  const url = new URL("http://127.0.0.1:" + address.port + "/mcp");
+  const client = new Client({ name: "notification-test", version: "1" });
+  const headers = { "cf-access-jwt-assertion": token() };
+  const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers }, reconnectionOptions: {
+    maxRetries: 0, initialReconnectionDelay: 100, maxReconnectionDelay: 100, reconnectionDelayGrowFactor: 1,
+  } });
+  try {
+    const changes: object[] = [];
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params); });
+    await client.connect(transport);
+    const id = (await client.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId;
+    const uri = `workstream:///${id}`;
+    const args = { workstreamId: id, message: "hold:http-notify", requestId: "http-notify" };
+    await client.callTool({ name: "send_message", arguments: args });
+    await expect(client.subscribeResource({ uri: "workstream:///foreign" })).rejects.toThrow();
+    await client.subscribeResource({ uri });
+    writeFileSync(join(root, "release-http-notify"), "");
+    await waitFor(() => changes.length);
+    expect(changes).toEqual([{ uri }]);
+    const n = samples;
+    await client.unsubscribeResource({ uri });
+    expect(streamOpened).toBe(true);
+    setPolicy(false);
+    await waitFor(() => streamClosed, 6000);
+    expect(samples).toBe(n);
+  } finally {
+    writeFileSync(join(root, "release-http-notify"), "");
+    await client.close();
+    await new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); });
+    await rpc.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 60000);
+
 
 it("starts the real standalone HTTP entrypoint only with enabled policy and closes its listener on shutdown", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "mcp-http-entrypoint-")));

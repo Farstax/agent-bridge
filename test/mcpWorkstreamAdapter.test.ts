@@ -2,13 +2,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
 import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
 import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
 import { requestRunContinuation } from "../src/runContinuation.js";
-import { createWorkstreamMcpServer, type AcpPeer } from "../src/mcp/workstreamMcp.js";
+import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
 // #1362: a standard MCP client drives the real outward ACP boundary (a real stdio
@@ -37,14 +38,17 @@ function peerFor(rpc: StdioRpc): AcpPeer {
 }
 
 async function send(a: Awaited<ReturnType<typeof connect>>, message: string, requestId: string) {
-  const id = (await a.call("create_workstream", {})).body.workstreamId as string;
+  const created = await a.call("create_workstream", {});
+  expect(created.isError, JSON.stringify(created.raw) + a.rpc.stderr).toBe(false);
+  const id = created.body.workstreamId as string;
   return a.call("send_message", { workstreamId: id, message, requestId });
 }
 
 async function connect(extra: { cwd?: string; admissionTimeoutMs?: number; deferred?: boolean } = {}) {
   const rpc = new StdioRpc(dbPath, root, control, { BRIDGE_TEST_FINISH_ACCEPTED: "1", ...(extra.deferred ? { BRIDGE_TEST_DEFERRED: "1" } : {}) });
   await rpc.initialize();
-  const server = createWorkstreamMcpServer(peerFor(rpc), { cwd: extra.cwd ?? root, admissionTimeoutMs: extra.admissionTimeoutMs });
+  const peer = peerFor(rpc), cwd = extra.cwd ?? root;
+  const server = createWorkstreamMcpServer(peer, { cwd, admissionTimeoutMs: extra.admissionTimeoutMs, observation: createWorkstreamObservation(peer, cwd) });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1" });
   await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
@@ -102,6 +106,31 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     ]);
   }, 60000);
 
+  it("notifies a standard subscriber when a different ACP process settles a Run", async () => {
+    const writer = await connect();
+    const sent = await send(writer, "hold:observed", "observed");
+    expect(sent.body, JSON.stringify(sent.raw) + writer.rpc.stderr).toMatchObject({ outcome: "accepted" });
+    const id = sent.body.workstreamId as string;
+    const observer = await connect();
+    const uri = `workstream:///${id}`;
+    const changes: string[] = [];
+    observer.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params.uri); });
+    await observer.client.subscribeResource({ uri });
+    const foreign = await connect({ cwd: join(root, "other") });
+    await expect(foreign.client.subscribeResource({ uri })).rejects.toThrow(/Unknown Workstream resource/);
+    release("observed");
+    await waitFor(() => changes.includes(uri));
+    const state = await observer.call("get_workstream", { workstreamId: id, requestId: "observed" });
+    expect(state.body.messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: "assistant", text: expect.stringContaining("done:hold:observed") })]));
+    await observer.client.close();
+    const missed = await writer.call("send_message", { workstreamId: id, message: "while disconnected", requestId: "missed" });
+    expect(missed.body.outcome).toBe("accepted");
+    const reconnected = await connect();
+    await waitFor(async () => (await reconnected.call("get_workstream", { workstreamId: id, requestId: "missed" }))
+      .body.messages.some((m: any) => m.text === "done:while disconnected"));
+    expect(executions()).toHaveLength(2);
+  }, 60000);
+
   it("lists and reads only completed Workstream artifacts by opaque id through ACP", async () => {
     const a = await connect();
     const sent = await send(a, "artifact fixture", "artifact-request");
@@ -112,9 +141,15 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const conversationId = result.workstream.conversationId;
     const dir = await prepareOutputDir(conversationId, "codex", runId);
     const bytes = Buffer.from("exact artifact bytes\n");
+    const uri = `workstream:///${id}`;
+    const changes: object[] = [];
+    a.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params); });
+    await a.client.subscribeResource({ uri });
     try {
       writeFileSync(join(dir, "report.txt"), bytes);
       expect(await retainDeskArtifacts(dir, conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      await waitFor(() => changes.length === 1);
+      expect(changes).toEqual([{ uri }]);
       const listed = await a.call("list_artifacts", { workstreamId: id });
       expect(listed.body.artifacts).toEqual([expect.objectContaining({ id: expect.any(String), runId, name: "report.txt", size: bytes.length, mimeType: "text/plain", expiresAt: expect.any(String) })]);
       const artifactId = listed.body.artifacts[0].id;
@@ -133,6 +168,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       manifest.expiresAt = new Date(0).toISOString();
       writeFileSync(manifestPath, JSON.stringify(manifest));
       expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
+      await waitFor(() => changes.length === 2);
       expect((await a.call("list_artifacts", { workstreamId: id })).body.artifacts).toEqual([]);
       expect(executions()).toHaveLength(1);
     } finally { await cleanOutputDir(dir); }
@@ -198,6 +234,11 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const a = await connect();
     const origin = (await a.call("create_workstream", {})).body.workstreamId;
     const specialist = (await a.call("create_workstream", {})).body.workstreamId;
+    const uri = `workstream:///${origin}`;
+    const changes: object[] = [];
+    a.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params); });
+    await a.client.subscribeResource({ uri });
+    await a.client.subscribeResource({ uri: `workstream:///${specialist}` });
     const originSession = (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: origin, cwd: root })).result.workstream;
     const specialistSession = (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: specialist, cwd: root })).result.workstream;
     const db = openDb(dbPath, { databaseRole: "interactive" });
@@ -211,6 +252,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
           destination: { surfaceIdentity: "acp:outward", chatKey: originSession.conversationId, sessionId: origin } }),
       });
       expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+      await waitFor(() => changes.length === 1);
       const read = () => a.call("get_workstream", { workstreamId: origin });
       const first = await read();
       expect(first.body.messages).toEqual([expect.objectContaining({ id: "collaboration-question:" + receipt.id,
@@ -220,6 +262,8 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       db.finishEventReceipt(receipt.id, { status: "completed", result_reference: "456", preservePayload: true });
       expect((await read()).body.messages).toEqual([expect.objectContaining({ id: "collaboration-question:" + receipt.id,
         question: expect.objectContaining({ state: "answered", replyReceiptId: 456 }) })]);
+      await waitFor(() => changes.length === 2);
+      expect(changes).toEqual([{ uri }, { uri }]);
       expect(executions()).toHaveLength(0);
     } finally { db.close(); }
   }, 60000);

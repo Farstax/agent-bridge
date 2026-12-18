@@ -5,7 +5,7 @@ import { isAbsolute } from "node:path";
 import type { Server } from "node:http";
 import { createInterface } from "node:readline";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { createWorkstreamMcpServer, type AcpPeer } from "./workstreamMcp.js";
+import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "./workstreamMcp.js";
 import { createRemoteMcpHttpServer, readRemoteMcpPolicy } from "./http.js";
 
 /**
@@ -72,7 +72,7 @@ try {
     const host = createRemoteMcpHttpServer(peer, cwd, policyPath);
     httpServer = host.server;
     const closed = new Promise<void>(resolve => host.server.once("close", resolve));
-    const stop = () => { host.server.close(); host.server.closeIdleConnections(); };
+    const stop = () => { host.closeSessions(); host.server.close(); host.server.closeIdleConnections(); };
     process.on("SIGTERM", stop);
     process.on("SIGINT", stop);
     try {
@@ -86,8 +86,9 @@ try {
       process.off("SIGINT", stop);
     }
   } else {
-    server = createWorkstreamMcpServer(peer, { cwd });
-    const closed = new Promise<void>((resolve) => { server!.server.onclose = resolve; });
+    server = createWorkstreamMcpServer(peer, { cwd, observation: createWorkstreamObservation(peer, cwd) });
+    const onclose = server.server.onclose;
+    const closed = new Promise<void>((resolve) => { server!.server.onclose = () => { onclose?.(); resolve(); }; });
     await server.connect(new StdioServerTransport());
     await closed;
   }

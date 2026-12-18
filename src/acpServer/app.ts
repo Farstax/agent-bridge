@@ -1,6 +1,6 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { AgentApp } from "@agentclientprotocol/sdk/unstable";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { rm, writeFile } from "node:fs/promises";
@@ -14,7 +14,7 @@ import type {
 import { OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type OutwardWorkstreamControl } from "./execution.js";
 import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
-import { listDeskArtifacts, readDeskArtifact } from "./artifacts.js";
+import { listDeskArtifacts, listDeskArtifactsMany, readDeskArtifact, type DeskArtifact } from "./artifacts.js";
 import { readWorkspaceContext } from "../workspaceContext.js";
 import type { CollaborationQuestionView } from "../workstreamCollaboration.js";
 import { ACP_MESSAGE_SEPARATOR } from "../acp/logicalMessages.js";
@@ -228,6 +228,9 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       }
       return session;
     };
+    const authorisedArtifacts = (session: OutwardAcpSessionRecord, artifacts: readonly DeskArtifact[]) =>
+      artifacts.filter(item => sessions.isCompletedRun?.(session.conversationId, item.runId));
+
     app = app
       .onRequest(WORKSTREAM_METHODS.historyPage, objectParams, (ctx) => {
         if (!sessions.historyPage) throw new acp.RequestError(-32601, "History pages not supported");
@@ -251,15 +254,25 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         if (beforeId === undefined) messages.push(...(sessions.queuedDisplay?.(session.sessionId) ?? []).map(message => ({ ...message, displayOnly: true as const })));
         return { messages, nextCursor: page.nextCursor, hasMore: page.nextCursor !== null, turnCount: page.turnCount };
       })
-      .onRequest(WORKSTREAM_METHODS.list, objectParams, (ctx) => {
+      .onRequest(WORKSTREAM_METHODS.list, objectParams, async (ctx) => {
         const cwd = authorizeWorkspacePath(stringParam(ctx.params, "cwd", 4096), workspaceRoot);
         const includeArchived = optionalBoolean(ctx.params, "includeArchived") ?? false;
-        const listed = sessions.list!(cwd, { includeArchived });
+        const observed = ctx.params.observeSessionIds;
+        if (observed !== undefined && (!Array.isArray(observed) || observed.length > 32
+            || observed.some(id => typeof id !== "string" || !id || id.length > 128))) {
+          throw acp.RequestError.invalidParams({ field: "observeSessionIds" }, "invalid observation batch");
+        }
+        const listed = sessions.list!(cwd, { includeArchived }).filter(session =>
+          observed === undefined || (observed as unknown[]).includes(session.sessionId));
         const statuses = control.statusMany?.(listed) ?? listed.map((session) => control.status(session));
+        const artifacts = observed === undefined ? undefined : await listDeskArtifactsMany(listed.map(session => session.conversationId));
         return {
           workstreams: listed.map((session, index) => ({
             ...workstreamView(session),
             status: statuses[index],
+            ...(artifacts ? { artifactRevision: createHash("sha256").update(JSON.stringify(
+              authorisedArtifacts(session, artifacts.get(session.conversationId) ?? []).map(item => item.id).sort(),
+            )).digest("hex") } : {}),
           })),
         };
       })
@@ -322,8 +335,8 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       .onRequest(WORKSTREAM_METHODS.listArtifacts, objectParams, async (ctx) => {
         const session = getKnown(ctx.params);
         const offset = sessions.historyPage ? 0 : (sessions.userTurnOffset?.(session.conversationId) ?? 0);
-        const artifacts = await listDeskArtifacts(session.conversationId);
-        return { artifacts: artifacts.filter((item) => sessions.isCompletedRun?.(session.conversationId, item.runId))
+        const artifacts = authorisedArtifacts(session, await listDeskArtifacts(session.conversationId));
+        return { artifacts: artifacts
           .map((item) => ({ ...item, turnIndex: item.turnIndex - offset })) };
       })
       .onRequest(WORKSTREAM_METHODS.readArtifact, objectParams, async (ctx) => {

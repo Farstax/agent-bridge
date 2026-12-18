@@ -1,5 +1,5 @@
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ErrorCode, McpError, SubscribeRequestSchema, UnsubscribeRequestSchema, type CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 /**
@@ -22,6 +22,9 @@ export interface WorkstreamMcpOptions {
   guidance?: string;
   /** Tools to offer; unlisted tools are not registered, so a crafted call for one fails. Default: all tools. */
   tools?: readonly WorkstreamToolName[];
+  /** Host-owned observation, for authenticated transports able to send notifications. */
+  observation?: ReturnType<typeof createWorkstreamObservation>;
+  assertCurrent?: () => void;
 }
 
 export const READ_WORKSTREAM_TOOLS = ["list_workstreams", "get_workstream", "list_artifacts", "read_artifact"] as const;
@@ -38,7 +41,7 @@ const WORKSTREAM_METHODS = {
   readArtifact: "_agent-bridge/artifacts/read",
 } as const;
 const COORDINATION_BRIEF = "Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. "
-  + "create_workstream (or list_workstreams to continue one), then send_message; it returns once the message is durably accepted, not when the work finishes, so poll get_workstream for status and the result. "
+  + "create_workstream (or list_workstreams to continue one), then send_message; it returns once the message is durably accepted, not when the work finishes. Clients without resource subscriptions can poll get_workstream for status and the result. "
   + "If a response is lost, repeat the identical call (same workstreamId and requestId): it replays and never runs twice. "
   + "The resident agent has its own tools and Skills and may keep durable context, routines and sensors and coordinate specialist Workstreams where its runtime grants it; ask it to inspect what it can actually do instead of assuming. Installs, connections and secrets may need the owner's approval, depending on the deployment.";
 const QUEUE_BRIEF = "If the Workstream is already running, the message is durably queued, or steers or interrupts the running work, according to that Workstream's busy-message setting; the result state says running, queued, steered or deferred. stop_workstream discards queued messages and cancels running work.";
@@ -58,6 +61,125 @@ function failure(error: unknown, extra: Record<string, unknown> = {}): CallToolR
   return reply({ ...extra, outcome: code === -32602 || code === -32601 ? "rejected" : "uncertain", message }, true);
 }
 
+const resourcePrefix = "workstream:///";
+const MAX_OBSERVED_WORKSTREAMS = 32;
+const workstreamUri = (id: string) => resourcePrefix + encodeURIComponent(id);
+
+function resourceId(uri: string): string {
+  try {
+    if (uri.startsWith(resourcePrefix)) {
+      const id = decodeURIComponent(uri.slice(resourcePrefix.length));
+      if (workstreamId.safeParse(id).success && workstreamUri(id) === uri) return id;
+    }
+  } catch { /* malformed URI */ }
+  throw new McpError(ErrorCode.InvalidParams, "Invalid Workstream resource URI");
+}
+
+interface WorkstreamSubscriber {
+  revisions: Map<string, string>;
+  assertCurrent: () => void;
+  invalidate: (id: string) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+/** One timer over the existing batched outward status projection per host/workspace.
+ * Revisions are change hints, never events or objective dispositions. */
+export function createWorkstreamObservation(peer: {
+  request(method: string, params: Record<string, unknown>, assertCurrent: () => void): Promise<any>;
+}, cwd: string) {
+  const subscribers = new Set<WorkstreamSubscriber>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let sampling = false;
+
+  async function read(ids: string[], assertCurrent: () => void): Promise<Map<string, string>> {
+    assertCurrent();
+    const { workstreams } = await peer.request(WORKSTREAM_METHODS.list, { cwd, observeSessionIds: ids }, assertCurrent);
+    assertCurrent();
+    const requested = new Set(ids);
+    return new Map(workstreams.filter((item: any) => requested.has(item.sessionId) && typeof item.artifactRevision === "string").map((item: any) => [
+      item.sessionId,
+      JSON.stringify([item.status.state, item.status.queued, item.status.historyRevision, item.status.lastRun, item.artifactRevision]),
+    ]));
+  }
+
+  function schedule() {
+    if (subscribers.size && !timer && !sampling) timer = setTimeout(() => { timer = undefined; void sample(); }, 1000);
+  }
+
+  function remove(subscriber: WorkstreamSubscriber) {
+    subscribers.delete(subscriber);
+    subscriber.revisions.clear();
+    if (!subscribers.size) { clearTimeout(timer); timer = undefined; }
+  }
+
+  const targets = () => new Set([...subscribers].flatMap(subscriber => [...subscriber.revisions.keys()]));
+  const drop = (subscriber: WorkstreamSubscriber) => {
+    remove(subscriber);
+    void subscriber.close().catch(() => {});
+  };
+
+  async function sample() {
+    sampling = true;
+    try {
+      for (const subscriber of subscribers) {
+        try { subscriber.assertCurrent(); } catch { drop(subscriber); }
+      }
+      const ids = [...targets()];
+      if (!ids.length) return;
+      const revisions = await read(ids, () => {
+        for (const subscriber of subscribers) {
+          try { subscriber.assertCurrent(); return; } catch { drop(subscriber); }
+        }
+        throw new Error("No current Workstream subscribers");
+      });
+      for (const subscriber of subscribers) {
+        try {
+          subscriber.assertCurrent();
+          for (const [id, previous] of subscriber.revisions) {
+            // Ignore a newly subscribed ID not present in this particular batch.
+            if (!ids.includes(id)) continue;
+            const revision = revisions.get(id);
+            if (revision === previous) continue;
+            subscriber.assertCurrent();
+            // An archived/deleted Workstream is no longer observable.
+            if (revision === undefined) subscriber.revisions.delete(id);
+            else subscriber.revisions.set(id, revision);
+            await subscriber.invalidate(id);
+          }
+          if (!subscriber.revisions.size) remove(subscriber);
+        } catch { drop(subscriber); }
+      }
+    } catch {
+      // No fabricated change on temporary ACP failure. Reconnect/readback still
+      // retrieves authoritative current state.
+    } finally { sampling = false; schedule(); }
+  }
+
+  return {
+    read,
+    async subscribe(subscriber: WorkstreamSubscriber, id: string) {
+      if (subscriber.revisions.has(id)) return;
+      subscriber.assertCurrent();
+      const revision = (await read([id], subscriber.assertCurrent)).get(id);
+      subscriber.assertCurrent();
+      if (revision === undefined) throw new McpError(ErrorCode.InvalidParams, "Unknown Workstream resource");
+      const ids = targets();
+      if ((subscribers.size >= MAX_OBSERVED_WORKSTREAMS && !subscribers.has(subscriber))
+            || (ids.size >= MAX_OBSERVED_WORKSTREAMS && !ids.has(id))) {
+        throw new McpError(ErrorCode.InternalError, "Workstream subscription limit reached");
+      }
+      subscriber.revisions.set(id, revision);
+      subscribers.add(subscriber);
+      schedule();
+    },
+    unsubscribe(subscriber: WorkstreamSubscriber, id: string) {
+      subscriber.revisions.delete(id);
+      if (!subscriber.revisions.size) remove(subscriber);
+    },
+    remove,
+  };
+}
+
 export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
   const { cwd } = options;
   const host = options.guidance?.trim();
@@ -68,7 +190,41 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     : [COORDINATION_BRIEF, QUEUE_BRIEF];
   // The essential brief rides in send_message too: clients that ignore initialize instructions still read tool descriptions.
   const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
-    { instructions: [...brief, host].filter(Boolean).join("\n\n") });
+    { instructions: [...brief, host, options.observation && offered.has("get_workstream")
+      ? "Subscribe to workstream:///{id} for change hints, then use get_workstream or list_artifacts. Reconnect by reading current state; notifications are not replayed." : null].filter(Boolean).join("\n\n") });
+  const observation = offered.has("get_workstream") ? options.observation : undefined;
+  if (observation) {
+    let closed = false;
+    const subscriber: WorkstreamSubscriber = {
+      revisions: new Map(),
+      assertCurrent() {
+        if (closed) throw new Error("Workstream subscription closed");
+        options.assertCurrent?.();
+      },
+      invalidate: id => server.server.sendResourceUpdated({ uri: workstreamUri(id) }),
+      close: () => server.close(),
+    };
+    server.server.onclose = () => { closed = true; observation.remove(subscriber); };
+    server.server.registerCapabilities({ resources: { subscribe: true } });
+    server.registerResource("workstream", new ResourceTemplate(resourcePrefix + "{id}", { list: undefined }),
+      { description: "Workstream change reference. Use get_workstream and list_artifacts for authoritative current evidence." },
+      async (uri) => {
+        const id = resourceId(uri.href);
+        subscriber.assertCurrent();
+        const revision = (await observation.read([id], subscriber.assertCurrent)).get(id);
+        subscriber.assertCurrent();
+        if (revision === undefined) throw new McpError(ErrorCode.InvalidParams, "Unknown Workstream resource");
+        return { contents: [{ uri: uri.href, mimeType: "application/json", text: JSON.stringify({ workstreamId: id }) }] };
+      });
+    server.server.setRequestHandler(SubscribeRequestSchema, async ({ params }) => {
+      await observation.subscribe(subscriber, resourceId(params.uri));
+      return {};
+    });
+    server.server.setRequestHandler(UnsubscribeRequestSchema, ({ params }) => {
+      observation.unsubscribe(subscriber, resourceId(params.uri));
+      return {};
+    });
+  }
   /** Fails closed for unknown, foreign-workspace or archived Workstreams. */
   const known = async (id: string, detail: Record<string, unknown> = {}) => {
     const found = await peer.request(WORKSTREAM_METHODS.status, { sessionId: id, cwd, ...detail });
