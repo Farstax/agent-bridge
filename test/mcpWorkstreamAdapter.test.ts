@@ -345,9 +345,9 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       expect((await foreign.call("list_artifacts", { workstreamId: id })).isError).toBe(true);
       expect((await a.call("read_artifact", { workstreamId: id, artifactId: "../report.txt" })).isError).toBe(true);
       // The original manifest cannot authorize an oversized replacement.
-      truncateSync(join(dir, "report.txt"), 8 * 1024 * 1024 + 1);
+      truncateSync(join(dir, `.artifact-${artifactId}`), 8 * 1024 * 1024 + 1);
       expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
-      writeFileSync(join(dir, "report.txt"), bytes);
+      writeFileSync(join(dir, `.artifact-${artifactId}`), bytes);
       const manifestPath = join(dir, ".desk-artifacts.json");
       const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
       manifest.expiresAt = new Date(0).toISOString();

@@ -341,6 +341,23 @@ workspace.
 - `list_artifacts` and `read_artifact` reuse Desk's Run-owned retained artifacts,
   opaque IDs, MIME and size metadata, expiry and bounded base64 bytes. They
   do not read arbitrary files.
+
+Generated files are delivered only after the provider stages them in the
+designated private Run output directory. The pinned Codex ACP adapter reports
+native image generation through PNG content and an exact `savedPath`/`uri`;
+that result alone is not a delivery receipt. The provider must copy its exact
+generated deliverable into the output directory. Bridge does not scan native
+provider directories or grant additional filesystem access. In Codex safe
+(read-only) mode, copying may be unavailable: report that limitation instead
+of claiming file delivery. A retained artifact proves availability, not
+authoritative objective completion. Recovery must inspect existing output
+before generating again.
+
+Same-Run preparation preserves retained output, IDs and original expiry.
+Newly retained bytes use opaque ID filenames, so a later write to the original
+display filename cannot overwrite them. Cancellation and expiry still own
+removal; a failed manifest update preserves previously published artifacts.
+
 - `stop_workstream` runs the existing Stop and reports `confirmed` or `pending`.
 
 `createWorkstreamMcpServer` offers all seven tools unless the host passes a `tools` allowlist; an unlisted tool is
