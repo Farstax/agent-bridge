@@ -1393,14 +1393,14 @@ export class BridgeDb {
     cli: string,
     provenance: ConversationTurnProvenance,
     originalPrompt?: string,
-  ): void {
-    this.runInTransaction(() => {
+  ): number[] {
+    return this.runInTransaction(() => {
       if (originalPrompt !== undefined) this.addConvTurn(handle.chatKey, "user", originalPrompt, cli, provenance);
       const accepted = this.raw.prepare("SELECT created_at AS createdAt FROM pending_messages WHERE id = ?");
-      for (const item of injected) {
+      return injected.map(item => {
         const row = accepted.get(item.id) as { createdAt: string } | undefined;
-        this.addConvTurn(handle.chatKey, "user", item.prompt, cli, provenance, row?.createdAt ?? item.createdAt);
-      }
+        return this.addConvTurn(handle.chatKey, "user", item.prompt, cli, provenance, row?.createdAt ?? item.createdAt);
+      });
     });
   }
 

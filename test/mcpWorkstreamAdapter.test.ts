@@ -80,6 +80,8 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const running = await a.call("get_workstream", { workstreamId: id });
     expect(running.body.status.state).toBe("running");
     expect(running.body.messages.map((m: any) => m.role)).toContain("user");
+    const display = (await a.rpc.request("_agent-bridge/workstreams/history_page", { sessionId: id, cwd: root })).result;
+    expect(display.messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: "user", text: "hold:one", collaborationOrigin: { kind: "mcp", title: null } })]));
 
     // A retried request never executes twice.
     const retry = await a.call("send_message", { workstreamId: id, message: "hold:one", requestId: "req-1" });

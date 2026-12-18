@@ -3,16 +3,16 @@ import type Database from "better-sqlite3";
 export const OUTWARD_USER_TURN_OPERATION_PREFIX = "outward-user-turn-operation:v1:";
 export const OUTWARD_USER_TURN_COLLABORATION_PREFIX = "outward-user-turn-collaboration:v1:";
 
-/** Presentation-only provenance of an independently accepted collaboration prompt. */
+/** Presentation-only provenance of an independently accepted agent prompt. */
 export interface CollaborationPromptOrigin {
-  kind: "delegated" | "resumption";
+  kind: "delegated" | "resumption" | "mcp";
   sessionId?: string;
   title: string | null;
 }
 
 export interface AcceptedCollaborationTurn {
   receiptId: number;
-  kind: CollaborationPromptOrigin["kind"];
+  kind: "delegated" | "resumption";
   sourceSessionId: string;
   sourceChatKey: string;
   destinationSessionId: string;
@@ -301,8 +301,10 @@ export class ConversationRepository {
   }
 
   private projectCollaborationOrigin(chatKey: string, saved: string): CollaborationPromptOrigin | undefined {
-    let evidence: AcceptedCollaborationTurn;
-    try { evidence = JSON.parse(saved) as AcceptedCollaborationTurn; } catch { return undefined; }
+    let evidence: AcceptedCollaborationTurn | { kind: "mcp"; title: string | null };
+    try { evidence = JSON.parse(saved) as typeof evidence; } catch { return undefined; }
+    if (evidence?.kind === "mcp") return typeof evidence.title === "string" || evidence.title === null
+      ? { kind: "mcp", title: evidence.title } : undefined;
     if (!evidence || !["delegated", "resumption"].includes(evidence.kind) ||
         !Number.isSafeInteger(evidence.receiptId) || evidence.receiptId < 1 ||
         ![evidence.sourceSessionId, evidence.sourceChatKey, evidence.destinationSessionId, evidence.workspace].every(v => typeof v === "string" && v.length > 0)) return undefined;

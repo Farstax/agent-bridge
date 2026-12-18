@@ -43,7 +43,7 @@ import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
 import { getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
-import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay } from "./queuedDisplay.js";
+import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedMcpOrigin, recordOutwardMcpTurn } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, continuationRequiresInspection, type RunContinuation } from "../runContinuation.js";
@@ -102,6 +102,8 @@ export interface OutwardAcpPromptExecutionInput {
   busyMessages?: boolean;
   /** Client idempotency token; a repeated submission never creates a second queue row or Run. */
   requestId?: string;
+  /** Display-only MCP client name supplied by its host; empty means unnamed MCP. */
+  mcpOrigin?: string;
 }
 
 /** A durably queued message claimed by the lane owner for execution. */
@@ -1115,6 +1117,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // Never infer it later from timestamps or replay a queued prompt.
           db.setSetting(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + runId, String(turnId));
           if (collaborationKey) recordOutwardCollaborationTurn(db, collaborationKey, turnId);
+          else recordOutwardMcpTurn(db, turnId, queued ? readQueuedMcpOrigin(db, queued.key) : input.mcpOrigin);
           // Persist the real client operation ID in the same transaction as
           // the user turn. This metadata is for Desk reconciliation only and
           // never changes provider context, transcript text or execution.
@@ -1694,7 +1697,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             throw new Error("ordinary continuation queue authority lost");
           }
           if (input.requestId && !input.ordinaryResume) {
-            rememberQueuedDisplay(db, session.sessionId, input.requestId, input.prompt, attachments.length);
+            rememberQueuedDisplay(db, session.sessionId, input.requestId, input.prompt, attachments.length, input.mcpOrigin);
           }
           if (input.ordinaryResume || (input.ordinaryContinuations && this.supportsOrdinaryContinuations)) {
             db.setSetting(ordinaryConsentKey(key), "1");
@@ -1749,7 +1752,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         const key = row.scheduledOccurrenceKey!;
         // Confirmed consumption is history evidence, even when Stop already
         // owns the receipt. Never overwrite that authoritative disposition.
-        if (verdict === "injected") db.recordInjectedTurns(record.lane, rows, record.provider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
+        if (verdict === "injected") {
+          const turnIds = db.recordInjectedTurns(record.lane, rows, record.provider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
+          rows.forEach((injected, index) => {
+            if (injected.scheduledOccurrenceKey) recordOutwardMcpTurn(db, turnIds[index]!, readQueuedMcpOrigin(db, injected.scheduledOccurrenceKey));
+          });
+        }
         if (verdict === "not_injected" || db.getSetting(queueReceiptKey(key))) return;
         if (verdict !== "injected" || !owned || stopRequested()) {
           this.writeQueueReceipt(key, { status: "uncertain", runId: expectedRunId,

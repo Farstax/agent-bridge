@@ -3,6 +3,7 @@ import { EventReceiptRepository } from "../repositories/eventReceiptRepository.j
 import type { BridgeDb } from "../db.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
 import { listCollaborationMessages } from "../workstreamCollaboration.js";
+import { OUTWARD_USER_TURN_COLLABORATION_PREFIX, type CollaborationPromptOrigin } from "../repositories/conversationRepository.js";
 
 // Display-only submitted prompts. These live in the guest's existing SQLite
 // settings table; they are never claimable queue work or provider context.
@@ -15,16 +16,36 @@ type DisplayRecord = {
   createdAt: string;
   state: "pending" | "cancelled" | "failed";
   attachments: number;
+  mcpOrigin?: string;
 };
 
+function mcpPromptOrigin(name: string): CollaborationPromptOrigin {
+  return { kind: "mcp", title: name || null };
+}
+
+/** Display evidence follows the existing queue snapshot, not a second admission record. */
+export function readQueuedMcpOrigin(db: BridgeDb, correlationKey: string): string | undefined {
+  const raw = db.getSetting(keyFor(correlationKey));
+  if (raw === null) return undefined;
+  try {
+    const name = (JSON.parse(raw) as DisplayRecord)?.mcpOrigin;
+    return typeof name === "string" ? name : undefined;
+  } catch { return undefined; }
+}
+
+/** Called within the existing accepted-turn or injected-turn transaction. */
+export function recordOutwardMcpTurn(db: BridgeDb, turnId: number, name: string | undefined): void {
+  if (name !== undefined) db.setSetting(OUTWARD_USER_TURN_COLLABORATION_PREFIX + turnId, JSON.stringify(mcpPromptOrigin(name)));
+}
+
 export function rememberQueuedDisplay(
-  db: BridgeDb, sessionId: string, requestId: string, text: string, attachments: number,
+  db: BridgeDb, sessionId: string, requestId: string, text: string, attachments: number, mcpOrigin?: string,
 ): void {
   const key = keyFor(`acp-request:${sessionId}:${requestId}`);
   // Called inside the same immediate transaction as queue admission.
   if (db.getSetting(key) !== null) return;
   db.setSetting(key, JSON.stringify({
-    text, createdAt: new Date().toISOString(), state: "pending", attachments,
+    text, createdAt: new Date().toISOString(), state: "pending", attachments, mcpOrigin,
   } satisfies DisplayRecord));
 }
 
@@ -57,6 +78,7 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
   createdAt: string;
   state: DisplayRecord["state"] | "complete";
   admitted?: true;
+  collaborationOrigin?: CollaborationPromptOrigin;
 }> {
   const prefix = sessionPrefix(sessionId);
   const rows = db.raw.prepare(
@@ -71,6 +93,7 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
       createdAt: record.createdAt,
       state: record.state,
       admitted: true as const,
+      ...(typeof record.mcpOrigin === "string" ? { collaborationOrigin: mcpPromptOrigin(record.mcpOrigin) } : {}),
     };
   });
   // Shared-role database fixtures and installations have no outward sessions.
