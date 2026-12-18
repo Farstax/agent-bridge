@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { contextSourcesSignpost, loadWorkspaceContext, prependWorkspaceContext } from "../src/workspaceContext.js";
+import { contextSourcesSignpost, loadWorkspaceContext, prependWorkspaceContext, readWorkspaceContext } from "../src/workspaceContext.js";
 
 describe("workspace context", () => {
   it("loads the platform-owned repository context without exposing unrelated environment values", () => {
@@ -199,6 +199,39 @@ describe("persistent workspace and Workstream context sources (#1264)", () => {
       expect(contextSourcesSignpost({ BRIDGE_PROJECT_DIR: root }, "../escape")).toBe("");
       expect(contextSourcesSignpost({ BRIDGE_PROJECT_DIR: "../relative" })).toBe("");
       expect(contextSourcesSignpost({})).toBe("");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("bounded context retrieval", () => {
+  it("reads only the selected context document and refuses scope escapes, aliases and oversized files", () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "context-proof-")));
+    const outside = mkdtempSync(join(tmpdir(), "context-proof-other-"));
+    const shared = join(root, ".agent-bridge/context/shared");
+    const own = join(root, ".agent-bridge/context/workstreams/own");
+    const sibling = join(root, ".agent-bridge/context/workstreams/other");
+    try {
+      for (const dir of [shared, own, sibling]) mkdirSync(dir, { recursive: true });
+      writeFileSync(join(shared, "README.md"), "shared notes");
+      writeFileSync(join(own, "README.md"), "private plans");
+      writeFileSync(join(sibling, "README.md"), "sibling plans");
+      writeFileSync(join(outside, "README.md"), "other workspace secrets");
+      symlinkSync(join(outside, "README.md"), join(shared, "alias.md"));
+      writeFileSync(join(shared, "huge.md"), "x".repeat(100_000));
+      expect(readWorkspaceContext(root, "own", "shared", "README.md"))
+        .toEqual({ status: "found", source: "shared/README.md", text: "shared notes" });
+      expect(readWorkspaceContext(root, "own", "workstream", "README.md"))
+        .toEqual({ status: "found", source: "workstream/README.md", text: "private plans" });
+      for (const filename of ["../workstreams/other/README.md", "/etc/passwd", "alias.md", "huge.md", "missing.md"]) {
+        expect(readWorkspaceContext(root, "own", "shared", filename)).toEqual({ status: "unavailable" });
+      }
+      expect(readWorkspaceContext(root, "../other", "workstream", "README.md")).toEqual({ status: "unavailable" });
+      rmSync(own, { recursive: true });
+      symlinkSync(sibling, own, "dir");
+      expect(readWorkspaceContext(root, "own", "workstream", "README.md")).toEqual({ status: "unavailable" });
     } finally {
       rmSync(root, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });

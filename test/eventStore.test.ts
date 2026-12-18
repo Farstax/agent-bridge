@@ -305,12 +305,22 @@ describe("EventStore", () => {
     expect(() => specialist.command("ask", "question-1", "Different question")).toThrow();
     expect(listQueuedDisplay(db, source.sessionId).map(message => message.text).join(" ")).toContain("Which deadline?");
     expect(listQueuedDisplay(db, source.sessionId)).toHaveLength(2);
+    const questions = () => listQueuedDisplay(db, source.sessionId).flatMap(message => message.question ? [message.question] : []);
+    expect(questions()).toEqual(expect.arrayContaining([
+      { questionId: first.receiptId, operationId: "question-1", taskId: task.receiptId, fromWorkstreamId: target.sessionId, state: "open", replyReceiptId: null },
+      { questionId: second.receiptId, operationId: "question-2", taskId: task.receiptId, fromWorkstreamId: target.sessionId, state: "open", replyReceiptId: null },
+    ]));
+    expect(listQueuedDisplay(db, unrelated.sessionId)).toEqual([]);
     expect(db.pendingMsgCount(surfaceIdentity, source.conversationId)).toBe(0);
     await specialist.finish(outcome);
     if (outcome !== "done") {
       if (outcome === "deferred") expect(db.getEventReceipt(task.receiptId)?.status).toBe("run_created");
       expect(db.getEventReceipt(first.receiptId)?.status).toBe("cancelled");
       expect(db.getEventReceipt(second.receiptId)?.status).toBe("cancelled");
+      expect(questions()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ questionId: first.receiptId, state: "cancelled", replyReceiptId: null }),
+        expect.objectContaining({ questionId: second.receiptId, state: "cancelled", replyReceiptId: null }),
+      ]));
       return;
     }
     expect(db.listRunningRuns(surfaceIdentity)).toEqual([]);
@@ -334,6 +344,10 @@ describe("EventStore", () => {
     expect(() => replying.command("reply", "another-reply", String(first.receiptId), "different")).toThrow();
     expect(db.getEventReceipt(first.receiptId)).toMatchObject({ status: "completed", result_reference: String(answer1.receiptId) });
     expect(db.getEventReceipt(second.receiptId)).toMatchObject({ status: "completed", result_reference: String(answer2.receiptId) });
+    expect(questions()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ questionId: first.receiptId, state: "answered", replyReceiptId: answer1.receiptId }),
+      expect.objectContaining({ questionId: second.receiptId, state: "answered", replyReceiptId: answer2.receiptId }),
+    ]));
     expect(db.pendingMsgCount(surfaceIdentity, target.conversationId)).toBe(2);
     await replying.finish();
     const lane = db.acquireLock(surfaceIdentity, target.conversationId)!;

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { EventReceiptRepository } from "../repositories/eventReceiptRepository.js";
 import type { BridgeDb } from "../db.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
-import { listCollaborationMessages } from "../workstreamCollaboration.js";
+import { listCollaborationMessages, type CollaborationQuestionView } from "../workstreamCollaboration.js";
 
 // Display-only submitted prompts. These live in the guest's existing SQLite
 // settings table; they are never claimable queue work or provider context.
@@ -57,6 +57,7 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
   createdAt: string;
   state: DisplayRecord["state"] | "complete";
   admitted?: true;
+  question?: CollaborationQuestionView;
 }> {
   const prefix = sessionPrefix(sessionId);
   const rows = db.raw.prepare(
