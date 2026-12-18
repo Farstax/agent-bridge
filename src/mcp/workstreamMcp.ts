@@ -116,7 +116,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
           // authority that lets the resident Run use its outcome and specialist-coordination helpers. A server without
           // the capability ignores them.
           _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": args.requestId,
-            "agent-bridge/defer-capacity": 1, "agent-bridge/ordinary-continuations": 1 },
+            "agent-bridge/defer-capacity": 1, "agent-bridge/ordinary-continuations": 1, "agent-bridge/mcp-origin": "" },
         });
         prompt.catch(() => undefined);
         const receipt = prompt.then((response) => ({ ...(response?._meta?.["agent-bridge"] ?? { state: response?.stopReason === "cancelled" ? "cancelled" : "completed" }) }));
@@ -139,17 +139,19 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       const limit = maxChars ?? DEFAULT_TEXT_LIMIT;
       const { workstream, status, requestEvidence, usage, context: retainedContext } = await known(id, { ...(requestId ? { requestId } : {}), ...(includeUsage ? { includeUsage: true } : {}), ...(context ? { context } : {}) });
       const page = await peer.request(WORKSTREAM_METHODS.historyPage, { sessionId: id, cwd, ...(before ? { beforeId: before } : {}) });
+      const matched = query ? page.messages.filter((m: any) => String(m.text).toLowerCase().includes(query.toLowerCase())) : page.messages;
       return reply({
         workstreamId: id, title: workstream.title, archived: workstream.archived,
-        status: { state: status.state, queued: status.queued, lastRun: status.lastRun,
+        status: { state: status.state, queued: status.queued, lastRun: status.lastRun, historyRevision: status.historyRevision,
           selectedProvider: status.selectedProvider, nextProvider: status.nextProvider, providers: status.providers,
           hasProviderPreference: status.hasProviderPreference },
         capabilities: { tools: [...offered], externalReply: "unavailable", grant: readOnly ? "read-only" : "read-write" },
         ...(requestId ? { requestEvidence: requestEvidence ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
         ...(includeUsage ? { usage: usage ?? { status: "unavailable" } } : {}),
         ...(context ? { context: retainedContext ?? { status: "unavailable" } } : {}),
-        messages: page.messages.filter((m: any) => !query || String(m.text).toLowerCase().includes(query.toLowerCase())).map((m: any) => ({
-          id: m.id, operationId: m.operationId, admitted: m.admitted, displayOnly: m.displayOnly, question: m.question,
+        ...(query ? { searchTruncated: matched.length > LIST_LIMIT } : {}),
+        messages: (query ? matched.slice(0, LIST_LIMIT) : matched).map((m: any) => ({
+          id: m.id, operationId: m.operationId, admitted: m.admitted, displayOnly: m.displayOnly, question: m.question, collaborationOrigin: m.collaborationOrigin,
           role: m.role, state: m.state, createdAt: m.createdAt, text: String(m.text).slice(0, limit), truncated: String(m.text).length > limit,
         })),
         nextCursor: page.nextCursor,

@@ -85,6 +85,8 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect(running.body.messages.map((m: any) => m.role)).toContain("user");
     expect(running.body.messages.find((m: any) => m.role === "user")).toMatchObject({ id: expect.any(String), operationId: expect.stringContaining("req-1") });
     expect(running.body.status).toMatchObject({ selectedProvider: "codex", providers: expect.arrayContaining([expect.objectContaining({ id: "codex", available: true })]) });
+    const display = (await a.rpc.request("_agent-bridge/workstreams/history_page", { sessionId: id, cwd: root })).result;
+    expect(display.messages).toEqual(expect.arrayContaining([expect.objectContaining({ role: "user", text: "hold:one", collaborationOrigin: { kind: "mcp", title: null } })]));
 
     // A retried request never executes twice.
     const retry = await a.call("send_message", { workstreamId: id, message: "hold:one", requestId: "req-1" });
@@ -173,6 +175,36 @@ describe("MCP adapter over the real outward ACP boundary", () => {
         `outward-queue-receipt:acp-request:${id}:continuation-request`, `outward-queue-run:acp-request:${id}:continuation-request`)).toMatchObject({ kind: "run", status: "running" });
       expect(executions()).toHaveLength(1);
     } finally { db.close(); release("continuation-evidence"); }
+  }, 60000);
+
+  it("projects correlated question state only to its authorized recipient through MCP", async () => {
+    const a = await connect();
+    const origin = (await a.call("create_workstream", {})).body.workstreamId;
+    const specialist = (await a.call("create_workstream", {})).body.workstreamId;
+    const originSession = (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: origin, cwd: root })).result.workstream;
+    const specialistSession = (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: specialist, cwd: root })).result.workstream;
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const now = new Date().toISOString();
+      const { receipt } = db.admitEventReceipt({
+        source: "workstream-collaboration", event_kind: "question", event_id: "readback-question",
+        idempotency_key: "readback-question-key", authority_scope: root, received_at: now, occurred_at: now,
+        payload_json: JSON.stringify({ version: 1, originRunId: "fixture", taskId: 123, prompt: "Which branch?",
+          source: { surfaceIdentity: "acp:outward", chatKey: specialistSession.conversationId, sessionId: specialist },
+          destination: { surfaceIdentity: "acp:outward", chatKey: originSession.conversationId, sessionId: origin } }),
+      });
+      expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+      const read = () => a.call("get_workstream", { workstreamId: origin });
+      const first = await read();
+      expect(first.body.messages).toEqual([expect.objectContaining({ id: "collaboration-question:" + receipt.id,
+        question: { questionId: receipt.id, operationId: "readback-question", taskId: 123, fromWorkstreamId: specialist, state: "open", replyReceiptId: null } })]);
+      expect(first.body.capabilities.externalReply).toBe("unavailable");
+      expect((await a.call("get_workstream", { workstreamId: specialist })).body.messages).toEqual([]);
+      db.finishEventReceipt(receipt.id, { status: "completed", result_reference: "456", preservePayload: true });
+      expect((await read()).body.messages).toEqual([expect.objectContaining({ id: "collaboration-question:" + receipt.id,
+        question: expect.objectContaining({ state: "answered", replyReceiptId: 456 }) })]);
+      expect(executions()).toHaveLength(0);
+    } finally { db.close(); }
   }, 60000);
 
   it("reads only bounded existing shared and Workstream context, never a sibling or alias", async () => {
