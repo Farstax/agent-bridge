@@ -116,6 +116,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const changes: string[] = [];
     observer.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params.uri); });
     await observer.client.subscribeResource({ uri });
+    mkdirSync(join(root, "other"));
     const foreign = await connect({ cwd: join(root, "other") });
     await expect(foreign.client.subscribeResource({ uri })).rejects.toThrow(/Unknown Workstream resource/);
     release("observed");

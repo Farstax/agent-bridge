@@ -77,6 +77,7 @@ function resourceId(uri: string): string {
 
 interface WorkstreamSubscriber {
   revisions: Map<string, string>;
+  sending?: boolean;
   assertCurrent: () => void;
   invalidate: (id: string) => Promise<void>;
   close: () => Promise<void>;
@@ -135,18 +136,35 @@ export function createWorkstreamObservation(peer: {
       for (const subscriber of subscribers) {
         try {
           subscriber.assertCurrent();
+          if (subscriber.sending) continue;
+          const changed: string[] = [];
           for (const [id, previous] of subscriber.revisions) {
-            // Ignore a newly subscribed ID not present in this particular batch.
             if (!ids.includes(id)) continue;
             const revision = revisions.get(id);
             if (revision === previous) continue;
-            subscriber.assertCurrent();
-            // An archived/deleted Workstream is no longer observable.
             if (revision === undefined) subscriber.revisions.delete(id);
             else subscriber.revisions.set(id, revision);
-            await subscriber.invalidate(id);
+            changed.push(id);
           }
-          if (!subscriber.revisions.size) remove(subscriber);
+          if (changed.length) {
+            // One bounded delivery at a time per connection. A slow SDK
+            // transport cannot delay observation or another subscriber.
+            subscriber.sending = true;
+            void (async () => {
+              try {
+                for (const id of changed) {
+                  if (!subscribers.has(subscriber)) return;
+                  subscriber.assertCurrent();
+                  await subscriber.invalidate(id);
+                }
+              } catch { drop(subscriber); }
+              finally {
+                subscriber.sending = false;
+                if (!subscriber.revisions.size) remove(subscriber);
+              }
+            })();
+          }
+
         } catch { drop(subscriber); }
       }
     } catch {

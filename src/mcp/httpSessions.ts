@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { isInitializeRequest, isJSONRPCRequest } from "@modelcontextprotocol/sdk/types.js";
 
 interface HttpAuthority {
   /** Opaque credential binding and workspace identity; never the raw token. */
@@ -32,6 +32,17 @@ export function createWorkstreamHttpSessions() {
   };
   const close = (session: HttpSession) => { void session.transport.close().catch(() => {}); };
   const deny = (res: ServerResponse, statusCode: number) => { res.statusCode = statusCode; res.end(); };
+  const toolOnly = (message: unknown) => isJSONRPCRequest(message) &&
+    ["tools/list", "tools/call", "ping"].includes(message.method);
+
+  async function stateless(req: IncomingMessage, res: ServerResponse, body: unknown, guard: () => void,
+    create: (assertCurrent: () => void, streaming: boolean) => McpServer) {
+    const server = create(guard, false);
+    const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
+    res.once("close", () => { void server.close().catch(() => {}); });
+    await server.connect(transport);
+    await transport.handleRequest(req, res, body);
+  }
 
   function check(session: HttpSession) {
     session.authority.assertCurrent();
@@ -41,6 +52,11 @@ export function createWorkstreamHttpSessions() {
   return {
     async handle(req: IncomingMessage, res: ServerResponse, body: unknown, authority: HttpAuthority,
       create: (assertCurrent: () => void, streaming: boolean) => McpServer, allowStreaming: boolean) {
+      // Tool requests have always been independently authenticated. Losing an
+      // optional SSE session (or rotating credentials) cannot break this path.
+      if (req.method === "POST" && (toolOnly(body) || (Array.isArray(body) && body.length > 0 && body.every(toolOnly)))) {
+        return stateless(req, res, body, authority.assertCurrent, create);
+      }
       const id = req.headers["mcp-session-id"];
       if (id !== undefined) {
         const session = typeof id === "string" && req.headersDistinct["mcp-session-id"]?.length === 1 && sessions.get(id);
@@ -62,15 +78,9 @@ export function createWorkstreamHttpSessions() {
         res.setHeader("Allow", "POST");
         return deny(res, 405);
       }
-      if (!allowStreaming || !isInitializeRequest(body)) {
-        const server = create(authority.assertCurrent, false);
-        const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
-        res.once("close", () => { void server.close().catch(() => {}); });
-        await server.connect(transport);
-        await transport.handleRequest(req, res, body);
-        return;
+      if (!allowStreaming || !isInitializeRequest(body) || sessions.size >= MAX_SESSIONS) {
+        return stateless(req, res, body, authority.assertCurrent, create);
       }
-      if (sessions.size >= MAX_SESSIONS) return deny(res, 503);
       const newId = randomUUID();
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => newId, enableJsonResponse: true });
       transport.onclose = () => forget(newId);

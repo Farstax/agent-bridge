@@ -201,6 +201,18 @@ it("delivers scoped HTTP notifications and closes an idle revoked stream", async
     setPolicy(false);
     await waitFor(() => streamClosed, 6000);
     expect(samples).toBe(n);
+    // Standard SDK clients may keep sending the former optional session ID.
+    // Existing tool access re-evaluates the current credential, not that ID.
+    setPolicy(true);
+    const rotated = { "cf-access-jwt-assertion": token({ iat: Math.floor(Date.now() / 1000) - 1 }),
+      "mcp-session-id": transport.sessionId!, accept: "application/json, text/event-stream", "content-type": "application/json" };
+    const request = (method: string) => fetch(url, {
+      method: "POST", headers: rotated,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 91, method, params: method === "resources/subscribe" ? { uri } : {} }),
+    });
+    expect((await request("tools/list")).status).toBe(200);
+    expect((await request("resources/subscribe")).status).toBe(404);
+
   } finally {
     writeFileSync(join(root, "release-http-notify"), "");
     await client.close();
