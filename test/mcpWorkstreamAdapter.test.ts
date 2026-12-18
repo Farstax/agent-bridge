@@ -165,6 +165,10 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       const receipt = retained.getSetting(key)!;
       retained.setSetting(key, JSON.stringify({ ...JSON.parse(receipt), status: "cancelled" }));
       expect((await read()).body.requestEvidence).toMatchObject({ status: "cancelled", objectiveDisposition: "unknown" });
+      for (const status of ["steered", "uncertain"]) {
+        retained.setSetting(key, JSON.stringify({ ...JSON.parse(receipt), status }));
+        expect((await read()).body.requestEvidence).toMatchObject({ status, objectiveDisposition: "unknown", runs: [], continuations: [] });
+      }
       retained.setSetting(key, receipt);
     } finally { retained.close(); }
     expect((await a.call("get_workstream", { workstreamId: id, requestId: "missing" })).body.requestEvidence).toMatchObject({ status: "unavailable" });

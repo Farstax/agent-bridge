@@ -397,6 +397,14 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const receipt: Record<string, unknown> = evidence.kind === "receipt"
         ? this.storedQueueReceipt(evidence.value, requestId)._meta?.["agent-bridge"] as Record<string, unknown>
         : evidence.kind === "run" ? evidence : { status: "queued", queueId: evidence.id, position: evidence.position };
+      // A steering receipt names the receiving Run, not a newly admitted
+      // objective. An uncertain acknowledgement cannot establish lineage.
+      if (receipt.status === "steered" || receipt.status === "uncertain") {
+        return { requestId, status: receipt.status, runId: receipt.runId ?? null,
+          runRelation: receipt.status === "steered" ? "steered_target" : "unknown",
+          objectiveDisposition: "unknown", runs: [], continuations: [],
+          reason: typeof receipt.reason === "string" ? sanitizeProviderFailureText(receipt.reason) : null };
+      }
       const runIds = new Set<string>();
       if (typeof receipt.runId === "string") runIds.add(receipt.runId);
       const candidates = listRunContinuations(db, OUTWARD_ACP_SURFACE).filter(item =>
