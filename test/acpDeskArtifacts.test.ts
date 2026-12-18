@@ -91,6 +91,12 @@ describe("outward ACP generated file handoff", () => {
       const [original] = await listDeskArtifacts(conversation);
       await writeFile(join(dir, "image.png"), "replacement");
       await retainDeskArtifacts(dir, conversation, runId, 1);
+      const retained = await listDeskArtifacts(conversation);
+      expect(retained).toHaveLength(2);
+      const replacement = retained.find(artifact => artifact.id !== original!.id)!;
+      expect(await readDeskArtifact(conversation, replacement.id)).toMatchObject({
+        status: "found", base64: Buffer.from("replacement").toString("base64"),
+      });
       expect(await readDeskArtifact(conversation, original!.id)).toMatchObject({
         status: "found", base64: Buffer.from("original image").toString("base64"),
       });

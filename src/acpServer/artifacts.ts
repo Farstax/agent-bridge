@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { lstat, open, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { cleanOutputDir, cleanupExpiredRetainedOutputDirs } from "../fileOutput.js";
 
@@ -102,8 +102,12 @@ export async function retainDeskArtifacts(
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (entry.name === MANIFEST || entry.name === RETENTION_MARKER
       || previous?.artifacts.some(artifact => artifactFile(artifact.id) === entry.name)) continue;
-    if (previous?.artifacts.some(artifact => artifact.name === entry.name)) {
-      // Older manifests still use the original filename.
+    const sameName = previous?.artifacts.find(artifact => artifact.name === entry.name);
+    if (sameName && !await lstat(join(outDir, artifactFile(sameName.id))).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    })) {
+      // Legacy manifests retain bytes under the original filename.
       continue;
     }
     const path = join(outDir, entry.name);

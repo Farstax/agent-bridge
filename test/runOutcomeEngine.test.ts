@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { retainDeskArtifacts, listDeskArtifacts, readDeskArtifact } from "../src/acpServer/artifacts.js";
@@ -203,10 +203,25 @@ describe("ordinary Run objective settlement", () => {
     }
   });
 
-  it("keeps real artifacts through same-provider recovery after unsubmitted reporting failure", async () => {
+  it("keeps a native generated image through same-provider recovery after unsubmitted reporting failure", async () => {
     const { db, engine, handle, invocation } = fixture("retry-throws", "acp:outward", "transient");
     let output = "";
     let original: Awaited<ReturnType<typeof listDeskArtifacts>> = [];
+    const nativeDir = mkdtempSync(join(tmpdir(), "native-generated-image-"));
+    dirs.push(nativeDir);
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j8XcAAAAASUVORK5CYII=", "base64");
+    const invoke = invocation.getMockImplementation()!;
+    let generations = 0;
+    invocation.mockImplementation(async (...args: any[]) => {
+      if (generations === 0) {
+        generations++;
+        const nativeResult = { rawOutput: { savedPath: join(nativeDir, "generated.png") },
+          content: [{ type: "image", mimeType: "image/png", data: png.toString("base64") }] };
+        writeFileSync(nativeResult.rawOutput.savedPath, png);
+        copyFileSync(nativeResult.rawOutput.savedPath, join(args[4].outputDir, "generated.png"));
+      }
+      return invoke(...args as Parameters<typeof invoke>);
+    });
     const router = createSurfaceNeutralProviderRouter({
       db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude"],
       engineForProvider: () => engine,
@@ -224,10 +239,18 @@ describe("ordinary Run objective settlement", () => {
         eventContext: { runId: "run-one", bot: "claude", chatId: "chat", serviceId: handle.serviceId, acquisitionId: handle.acquisitionId },
       });
       expect(invocation.mock.calls.length).toBeGreaterThan(2);
-      expect(original).toHaveLength(1);
-      expect(await listDeskArtifacts("chat")).toEqual(original);
-      expect(await readDeskArtifact("chat", original[0]!.id)).toMatchObject({
+      expect(generations).toBe(1);
+      expect(original).toHaveLength(2);
+      const retainedAfterRecovery = await listDeskArtifacts("chat");
+      expect(retainedAfterRecovery).toEqual(original);
+      const text = original.find(artifact => artifact.name === "original.txt")!;
+      expect(await readDeskArtifact("chat", text.id)).toMatchObject({
         status: "found", base64: Buffer.from("original artifact").toString("base64"),
+      });
+      const imageArtifact = retainedAfterRecovery.find(artifact => artifact.name === "generated.png");
+      expect(imageArtifact).toBeDefined();
+      expect(await readDeskArtifact("chat", imageArtifact!.id)).toMatchObject({
+        status: "found", base64: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j8XcAAAAASUVORK5CYII=", "base64").toString("base64"),
       });
     } finally {
       if (output) rmSync(output, { recursive: true, force: true });
