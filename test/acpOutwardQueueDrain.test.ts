@@ -721,6 +721,16 @@ describe("outward ACP durable queue ownership", () => {
         await f.db.settleLaneRun(targetLane, "specialist-run");
       }
       f.db.unlock(targetLane);
+      const failureEvents = new WorkstreamChangeLog(f.db.raw).poll(f.root, {
+        cursor: "0", workstreamId: target.sessionId, name: "workstream.run.failed",
+      }).events;
+      if (outcome === "failed") {
+        expect(failureEvents).toEqual([expect.objectContaining({ data: {
+          workstreamId: target.sessionId, runId: "specialist-run", state: "failed", historyRevision: expect.any(String), category: "unknown",
+        } })]);
+      } else expect(failureEvents).toEqual([]);
+      expect(JSON.stringify(failureEvents)).not.toContain("specialist stopped");
+
       expect(f.db.getEventReceipt(task.id)?.status).not.toBe("dispatching");
       const report = listCollaborationMessages(f.db, f.session)[0]!.text;
       admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);

@@ -265,7 +265,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       expect(before.body.events[0].data).toMatchObject({ from: "idle", to: "running" });
       await a.client.close();
       release("durable-feed");
-      const b = await connect({ events: true, fallback: true });
+      const b = await connect({ events: true });
       const current = await waitFor(async () => {
         const status = (await b.call("get_workstream", { workstreamId: id, requestId: "durable-feed" })).body;
         return status.status?.state === "idle" ? status : undefined;
@@ -278,17 +278,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       expect(JSON.stringify(events)).not.toMatch(/private-no-feed|hold:durable-feed/);
       expect(events[2].data).toMatchObject({ from: "running", to: "idle" });
       expect((await b.call("list_events", { cursor: before.body.cursor })).body.events).toEqual(events);
-      const failedBaseline = (await b.call("list_events", { cursor: null })).body.cursor;
-      await b.call("send_message", { workstreamId: id, message: "fixture terminal failure", requestId: "durable-failure" });
-      const failed = await waitFor(async () => {
-        const status = (await b.call("get_workstream", { workstreamId: id, requestId: "durable-failure" })).body;
-        return status.status?.state === "failed" ? status : undefined;
-      });
-      const failedEvents = (await b.call("list_events", { cursor: failedBaseline })).body.events;
-      expect(failedEvents.filter((event: any) => event.name === "workstream.run.failed")).toEqual([
-        expect.objectContaining({ data: expect.objectContaining({ runId: failed.status.lastRun.runId, state: "failed" }) }),
-      ]);
-      expect(JSON.stringify(failedEvents)).not.toContain("fixture terminal failure");
+
     } finally {
       release("durable-feed");
       await cleanOutputDir(dir);
