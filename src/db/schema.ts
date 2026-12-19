@@ -28,7 +28,7 @@ import { applyRecoveryCopyIsolationMigration } from "./recoveryCopyIsolationMigr
 import { applyConversationDirectoriesMigration } from "./conversationDirectoriesMigration.js";
 
 /** The schema version reached after the complete registered migration plan. */
-export const CURRENT_SCHEMA_VERSION = 29;
+export const CURRENT_SCHEMA_VERSION = 30;
 
 export interface Migration {
   version: number;
@@ -47,7 +47,7 @@ const MIGRATION_GROWTH: Readonly<Record<number, "none" | "copy">> = {
   1: "copy", 2: "copy", 3: "copy", 4: "copy", 5: "copy", 6: "none",
   7: "copy", 8: "copy", 9: "copy", 10: "copy", 11: "copy", 12: "copy",
   13: "copy", 14: "copy", 15: "copy", 16: "copy", 17: "copy", 18: "copy",
-  19: "none", 20: "copy", 21: "none", 22: "none", 23: "none", 24: "none", 25: "none", 26: "none", 27: "copy", 28: "none", 29: "copy",
+  19: "none", 20: "copy", 21: "none", 22: "none", 23: "none", 24: "none", 25: "none", 26: "none", 27: "copy", 28: "none", 29: "copy", 30: "none",
 };
 
 export function migrationGrowthClass(currentVersion: number): "none" | "copy" {
@@ -250,4 +250,17 @@ const DEFAULT_MIGRATIONS: readonly Migration[] = [
   { version: 27, name: "add-telegram-poll-receipts", up: applyTelegramReceiptsMigration },
   { version: 28, name: "correlate-pending-messages-to-runs", up: applyPendingMessageRunCorrelationMigration },
   { version: 29, name: "add-workstream-collaboration-receipts", up: applyWorkstreamCollaborationReceiptsMigration },
+  { version: 30, name: "add-workstream-change-log", up: (db, role) => {
+    if (role !== "interactive") return;
+    db.exec(`
+      CREATE TABLE workstream_change_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL,
+        workstream_id TEXT NOT NULL, event_id TEXT NOT NULL,
+        name TEXT NOT NULL, at_ms INTEGER NOT NULL, data_json TEXT NOT NULL
+      );
+      CREATE INDEX workstream_change_workspace_seq ON workstream_change_events(workspace, seq);
+      CREATE INDEX workstream_change_expiry ON workstream_change_events(at_ms);
+      INSERT INTO settings (key, value) VALUES ('workstream-event-epoch', lower(hex(randomblob(16))));
+    `);
+  } },
 ];

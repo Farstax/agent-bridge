@@ -74,9 +74,10 @@ const peer: AcpPeer = {
   onUpdate: (listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
 };
 try {
-  await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agent-bridge-mcp" } });
+  const initialized = await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "agent-bridge-mcp" } });
+  const workstreamEvents = initialized.agentCapabilities?._meta?.["agent-bridge"]?.workstreamEvents === 1;
   if (httpMode) {
-    const host = createRemoteMcpHttpServer(peer, cwd, policyPath);
+    const host = createRemoteMcpHttpServer(peer, cwd, policyPath, undefined, workstreamEvents);
     httpServer = host.server;
     const closed = new Promise<void>(resolve => host.server.once("close", resolve));
     const stop = () => { host.closeSessions(); host.server.close(); host.server.closeIdleConnections(); };
@@ -94,7 +95,7 @@ try {
     }
   } else {
     server = createWorkstreamMcpServer(peer, {
-      cwd, observation: createWorkstreamObservation(peer, cwd),
+      cwd, workstreamEvents, observation: createWorkstreamObservation(peer, cwd),
       assertCurrent: () => { if (process.stdout.writableNeedDrain) throw new Error("Slow MCP event receiver"); },
     });
     const onclose = server.server.onclose;

@@ -1,3 +1,6 @@
+import { outwardEventSession, recordWorkstreamStateChange, workstreamEventFacts } from "../workstreamChangeProjection.js";
+import { WorkstreamChangeLog } from "../repositories/workstreamChangeLog.js";
+import type { DeskArtifact } from "../acpServer/artifacts.js";
 import { captureCollaborationOriginSession } from "../workstreamCollaboration.js";
 import type { BridgeDb, ExecutionLaneHandle } from "../db.js";
 import { RunRepository } from "../repositories/runRepository.js";
@@ -43,6 +46,7 @@ interface AcceptedRunSettlement {
   projectTerminal?: (status: SettledStatus) => void;
   projectReceipt?: QueueProjection;
   projectDeferred?: (wait: RunContinuation | null) => void;
+  retainedArtifacts?: readonly Pick<DeskArtifact, "id" | "runId" | "mimeType" | "size">[];
 }
 
 type AcceptedRunResult =
@@ -213,44 +217,65 @@ export class EventStore {
         const run = db.getRun(runId);
         if (!run) return { kind: "retained" };
         if (run.surface_identity !== lane.surface || run.chat_id !== lane.chatKey) throw new Error("settlement Run authority lost");
-        const stopReason = input.stopped?.() ?? null;
-        const terminal = stopReason ? { status: "cancelled" as const, reason: stopReason } : input.terminal;
-        const ids = [...new Set(input.pendingIds)];
-        const owned = ids.filter((id) => db.ownsPendingClaim(lane, id));
-        // Only Stop may have retired this Run's accepted rows before it settled.
-        if (owned.length !== ids.length && terminal.status !== "cancelled") return { kind: "fenced" };
-        const capacity = terminal.status === "failed" ? terminal.capacity : undefined;
-        const defer = EventStore.mayDeferCapacity(db, runId, capacity);
-        if (run.status === "running") {
-          // A rolled-back settlement leaves staged events behind; they are not durable authority.
-          // Cancellation and failure reuse the admission store when it already holds the staged event.
-          const store = terminal.status === "done" ? terminal.store
-            : (terminal.store ?? new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId));
-          input.project?.(defer ? "deferred" : terminal.status, store);
-          store.finalizeRun(runId, terminal);
-          if (db.getRun(runId)?.status !== terminal.status) throw new Error("terminal Run settlement unavailable");
-        } else if (terminal.status === "done" && run.status !== "done") {
-          throw new Error("Run was already settled without this result");
-        }
-        if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
-        const status: SettledStatus = db.getRun(runId).status;
-        input.projectTerminal?.(status);
-        if (status === "done") captureCollaborationOriginSession(db, runId);
-        for (const key of input.correlationKeys) {
-          // Settle first: an absent projection must never skip the durable origin.
-          const disposition = settleQueueCorrelation(db, key, {
-            status, runId, ...(status === "failed" ? { reason: db.getRun(runId).error ?? undefined } : {}),
-          }, input.claimToken);
-          input.projectReceipt?.(key, disposition);
-        }
-        // Stop may already have retired the continuation before this Run settled.
-        // The exact linked Run still owns its collaboration receipt.
-        if (status === "cancelled") {
-          const receipt = db.getActiveWorkstreamCollaborationForRun(runId);
-          if (receipt) settleCollaborationTask(db, receipt, status, runId, db.getRun(runId).error ?? undefined);
-        }
-        if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
-        return { kind: "terminal", status };
+        const session = outwardEventSession(db, run.surface_identity, run.chat_id);
+        return recordWorkstreamStateChange(db, session, () => {
+          const stopReason = input.stopped?.() ?? null;
+          const terminal = stopReason ? { status: "cancelled" as const, reason: stopReason } : input.terminal;
+          const ids = [...new Set(input.pendingIds)];
+          const owned = ids.filter((id) => db.ownsPendingClaim(lane, id));
+          // Only Stop may have retired this Run's accepted rows before it settled.
+          if (owned.length !== ids.length && terminal.status !== "cancelled") return { kind: "fenced" };
+          const capacity = terminal.status === "failed" ? terminal.capacity : undefined;
+          const defer = EventStore.mayDeferCapacity(db, runId, capacity);
+          if (run.status === "running") {
+            // A rolled-back settlement leaves staged events behind; they are not durable authority.
+            // Cancellation and failure reuse the admission store when it already holds the staged event.
+            const store = terminal.status === "done" ? terminal.store
+              : (terminal.store ?? new EventStore(db, { surfaceIdentity: lane.surface, chatKey: lane.chatKey }, runId));
+            input.project?.(defer ? "deferred" : terminal.status, store);
+            store.finalizeRun(runId, terminal);
+            if (db.getRun(runId)?.status !== terminal.status) throw new Error("terminal Run settlement unavailable");
+          } else if (terminal.status === "done" && run.status !== "done") {
+            throw new Error("Run was already settled without this result");
+          }
+          if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
+          const status: SettledStatus = db.getRun(runId).status;
+          input.projectTerminal?.(status);
+          if (status === "done") captureCollaborationOriginSession(db, runId);
+          for (const key of input.correlationKeys) {
+            // Settle first: an absent projection must never skip the durable origin.
+            const disposition = settleQueueCorrelation(db, key, {
+              status, runId, ...(status === "failed" ? { reason: db.getRun(runId).error ?? undefined } : {}),
+            }, input.claimToken);
+            input.projectReceipt?.(key, disposition);
+          }
+          // Stop may already have retired the continuation before this Run settled.
+          // The exact linked Run still owns its collaboration receipt.
+          if (status === "cancelled") {
+            const receipt = db.getActiveWorkstreamCollaborationForRun(runId);
+            if (receipt) settleCollaborationTask(db, receipt, status, runId, db.getRun(runId).error ?? undefined);
+          }
+          if (!db.completePendingMsgs(lane, owned)) throw new Error("terminal settlement lost its queue claim");
+          if (session && run.status === "running" && status !== "cancelled") {
+            const data = { ...workstreamEventFacts(db, session, runId), runId };
+            const log = new WorkstreamChangeLog(db.raw);
+            if (status === "done") {
+              log.append(session.cwd, { name: "workstream.run.completed", data: {
+                ...data, outcome: db.getRun(runId).outcome_status ?? "unconfirmed",
+              } });
+              for (const artifact of input.retainedArtifacts ?? []) {
+                if (artifact.runId !== runId) continue;
+                log.append(session.cwd, { name: "workstream.artifact.created", data: {
+                  ...data, artifactId: artifact.id, mimeType: artifact.mimeType, size: artifact.size,
+                } });
+              }
+            } else {
+              const category = capacity?.exhausted ? "capacity" : capacity?.authRequired ? "provider" : "unknown";
+              log.append(session.cwd, { name: "workstream.run.failed", data: { ...data, category } });
+            }
+          }
+          return { kind: "terminal", status };
+        });
       });
       // Consume transient evidence only after the enclosing settlement commits.
       if (result.kind === "terminal" || result.kind === "deferred") clearRunTelemetry(runId);
@@ -265,7 +290,11 @@ export class EventStore {
    * may still record that the Run ended fenced; the terminal CAS keeps any
    * settlement that another owner already made. */
   static settleFencedRun(db: BridgeDb, runId: string): void {
-    if (db.getRun(runId)?.status === "running") new EventStore(db, undefined, runId).finalizeRun(runId, { status: "cancelled", reason: "fenced" });
+    const run = db.getRun(runId);
+    if (run?.status === "running") {
+      recordWorkstreamStateChange(db, outwardEventSession(db, run.surface_identity, run.chat_id),
+        () => new EventStore(db, undefined, runId).finalizeRun(runId, { status: "cancelled", reason: "fenced" }));
+    }
   }
 
   /**

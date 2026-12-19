@@ -13,6 +13,66 @@ export interface AcpPeer {
   onUpdate(listener: (notification: { sessionId: string; update: any }) => void): () => void;
 }
 
+export type WorkstreamPollParams = {
+  cwd: string; cursor: string | null; name?: string; workstreamId?: string; maxEvents?: number; maxAgeMs?: number;
+};
+/** One short-lived pacing lease per already-authorized grant (or standalone owner). */
+export function createWorkstreamPollFloor(maxOwners: number) {
+  type Lease = { readyAt: number; pending: boolean; backlog?: string; filter?: string };
+  const leases = new Map<string, Lease>();
+  return async (owner: string, params: WorkstreamPollParams, poll: () => Promise<unknown>) => {
+    const now = performance.now();
+    const prior = leases.get(owner);
+    const filter = JSON.stringify([params.name, params.workstreamId, params.maxAgeMs]);
+    const immediate = params.cursor !== null && prior?.backlog === params.cursor && prior.filter === filter;
+    if (prior?.pending || (prior && now < prior.readyAt && !immediate)) {
+      throw new WorkstreamPollBackpressure(prior.pending ? 1_000 : Math.max(1, Math.ceil(prior.readyAt - now)));
+    }
+    if (!prior && leases.size >= maxOwners) {
+      for (const [id, lease] of leases) {
+        if (!lease.pending && now >= lease.readyAt) leases.delete(id);
+      }
+      if (leases.size >= maxOwners) throw new WorkstreamPollBackpressure(1_000);
+    }
+    const lease: Lease = { pending: true, readyAt: now + 1_000 };
+    leases.set(owner, lease);
+    try {
+      const value = await poll();
+      if (value && typeof value === "object" && "hasMore" in value && value.hasMore === true
+          && "cursor" in value && typeof value.cursor === "string" && value.cursor !== params.cursor) {
+        lease.backlog = value.cursor;
+        lease.filter = filter;
+      }
+      return value;
+    } finally { lease.pending = false; }
+  };
+}
+
+class WorkstreamPollBackpressure extends Error {
+  constructor(readonly nextPollMs: number) { super("Workstream event poll rate limited"); }
+}
+
+const eventNames = [
+  "workstream.run.completed", "workstream.run.failed", "workstream.question.asked",
+  "workstream.artifact.created", "workstream.state.changed",
+] as const;
+const eventState = z.enum(["running", "waiting", "attention", "failed", "cancelled", "expired", "idle"]);
+const eventRef = { workstreamId: z.string(), runId: z.string().optional(), state: eventState, historyRevision: z.string() };
+const eventOccurrence = { eventId: z.string(), timestamp: z.string() };
+const eventShape = <T extends typeof eventNames[number]>(name: T, data: z.ZodRawShape) => z.strictObject({
+  ...eventOccurrence, name: z.literal(name), data: z.strictObject({ ...eventRef, ...data }),
+});
+const eventPollOutput = {
+  events: z.array(z.discriminatedUnion("name", [
+    eventShape("workstream.run.completed", { runId: z.string(), outcome: z.enum(["complete", "continue", "blocked", "unconfirmed"]) }),
+    eventShape("workstream.run.failed", { runId: z.string(), category: z.enum(["interrupted", "capacity", "provider", "unknown"]) }),
+    eventShape("workstream.question.asked", { messageId: z.string(), fromWorkstreamId: z.string() }),
+    eventShape("workstream.artifact.created", { artifactId: z.string(), mimeType: z.string(), size: z.number().int().nonnegative() }),
+    eventShape("workstream.state.changed", { from: eventState, to: eventState, queued: z.number().int().nonnegative() }),
+  ])),
+  cursor: z.string(), truncated: z.boolean(), hasMore: z.boolean(), nextPollMs: z.number().int().nonnegative(),
+};
+
 export interface WorkstreamMcpOptions {
   /** Workspace directory the host authorizes; callers can never choose another. */
   cwd: string;
@@ -25,15 +85,20 @@ export interface WorkstreamMcpOptions {
   /** Host-owned observation, for authenticated transports able to send notifications. */
   observation?: ReturnType<typeof createWorkstreamObservation>;
   assertCurrent?: () => void;
+  /** True only when the host negotiated the durable ACP feed. */
+  workstreamEvents?: boolean;
+  /** Remote host may bind grant incarnation and enforce its own authorized poll floor. */
+  pollWorkstreamEvents?: (params: WorkstreamPollParams) => Promise<unknown>;
 }
 
-export const READ_WORKSTREAM_TOOLS = ["list_workstreams", "get_workstream", "list_artifacts", "read_artifact"] as const;
+export const READ_WORKSTREAM_TOOLS = ["list_workstreams", "get_workstream", "list_artifacts", "read_artifact", "list_events"] as const;
 const ALL_WORKSTREAM_TOOLS = [...READ_WORKSTREAM_TOOLS, "create_workstream", "send_message", "stop_workstream"] as const;
 export type WorkstreamToolName = typeof ALL_WORKSTREAM_TOOLS[number];
 
 /** Outward ACP extension methods; the real-boundary tests pin them to the server. */
 const WORKSTREAM_METHODS = {
   list: "_agent-bridge/workstreams/list",
+  eventsPoll: "_agent-bridge/workstreams/events_poll",
   historyPage: "_agent-bridge/workstreams/history_page",
   status: "_agent-bridge/workstreams/status",
   runCommand: "_agent-bridge/commands/run",
@@ -219,13 +284,14 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
   const { cwd } = options;
   const host = options.guidance?.trim();
   const offered = new Set<string>(options.tools ?? ALL_WORKSTREAM_TOOLS);
+  if (!options.workstreamEvents) offered.delete("list_events");
   const readOnly = !offered.has("create_workstream") && !offered.has("send_message") && !offered.has("stop_workstream");
   const brief = readOnly
     ? ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. This connection is read-only. Discover the available tools to inspect Workstream status, history, context, usage and retained artifacts."]
     : [COORDINATION_BRIEF, QUEUE_BRIEF];
   // The essential brief rides in send_message too: clients that ignore initialize instructions still read tool descriptions.
   const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
-    { instructions: [...brief, host, options.observation && offered.has("get_workstream")
+    { instructions: [...brief, host, offered.has("list_events") ? "Use list_events to read durable change references, starting with a null cursor, then keep the returned cursor and respect nextPollMs. Use get_workstream or list_artifacts for authoritative details. This poll tool does not wake clients automatically." : null, options.observation && offered.has("get_workstream")
       ? "Subscribe to workstream:///{id} for change hints, then use get_workstream or list_artifacts. Reconnect by reading current state; notifications are not replayed." : null].filter(Boolean).join("\n\n") });
   const observation = offered.has("get_workstream") ? options.observation : undefined;
   if (observation) {
@@ -269,6 +335,34 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     offered.has(name) && server.registerTool(name, { description, inputSchema: z.strictObject(inputSchema) }, async (args: any) => {
       try { return await handler(args); } catch (error) { return failure(error); }
     });
+
+  if (offered.has("list_events")) server.registerTool("list_events", {
+    description: "Poll ordered durable Workstream change references. Use cursor null to start at the current head; reuse the returned opaque cursor. A truncated result indicates a gap; refresh current Workstream state. Replay can repeat stable event IDs. Follow nextPollMs unless hasMore is true. Result contains IDs and state, not messages or artifacts; read those through their existing tools.",
+    inputSchema: z.strictObject({
+      cursor: z.string().min(1).max(1024).nullable(), name: z.enum(eventNames).optional(),
+      workstreamId: workstreamId.optional(), maxEvents: z.number().int().min(1).max(100).optional(),
+      maxAgeMs: z.number().int().min(1).max(7 * 24 * 60 * 60 * 1000).optional(),
+    }),
+    outputSchema: z.strictObject(eventPollOutput),
+  }, async (input) => {
+    try {
+      options.assertCurrent?.();
+      const params = { ...input, cwd };
+      const value = options.pollWorkstreamEvents
+        ? await options.pollWorkstreamEvents(params)
+        : await peer.request(WORKSTREAM_METHODS.eventsPoll, params);
+      options.assertCurrent?.();
+      return reply(z.strictObject(eventPollOutput).parse(value));
+    } catch (error) {
+      const body = error instanceof WorkstreamPollBackpressure
+        ? { outcome: "rate_limited", nextPollMs: error.nextPollMs }
+        : (error as { code?: unknown })?.code === -32602
+          ? { outcome: "rejected", message: "Invalid Workstream event poll" }
+          : { outcome: "uncertain", message: "Workstream event poll unavailable" };
+      // The declared output schema owns successful pages, not tool errors.
+      return { isError: true, content: [{ type: "text", text: JSON.stringify(body) }] };
+    }
+  });
 
   tool("list_workstreams", "List this workspace's Agent Bridge Workstreams with their current state.",
     { includeArchived: z.boolean().optional() }, async ({ includeArchived }) => {

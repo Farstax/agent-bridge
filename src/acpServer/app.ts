@@ -15,6 +15,7 @@ import { OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type Outwar
 import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import { listDeskArtifacts, listDeskArtifactsMany, readDeskArtifact, type DeskArtifact } from "./artifacts.js";
+import { WORKSTREAM_EVENT_NAMES, type WorkstreamChangeLog, type WorkstreamEventPoll } from "../repositories/workstreamChangeLog.js";
 import { readWorkspaceContext } from "../workspaceContext.js";
 import type { CollaborationQuestionView } from "../workstreamCollaboration.js";
 import { ACP_MESSAGE_SEPARATOR } from "../acp/logicalMessages.js";
@@ -53,6 +54,7 @@ export interface OutwardAcpSessionStore {
 export interface OutwardAcpAgentOptions {
   /** Only advertise when the transport admits the encoded Desk envelope. */
   attachmentEnvelope?: boolean;
+  workstreamEvents?: WorkstreamChangeLog["poll"];
   sessions?: OutwardAcpSessionStore;
   promptExecutor?: OutwardAcpPromptExecutor;
   workstreams?: OutwardWorkstreamControl;
@@ -72,6 +74,7 @@ export interface OutwardAcpAgentOptions {
  */
 export const WORKSTREAM_METHODS = {
   list: "_agent-bridge/workstreams/list",
+  eventsPoll: "_agent-bridge/workstreams/events_poll",
   historyPage: "_agent-bridge/workstreams/history_page",
   update: "_agent-bridge/workstreams/update",
   status: "_agent-bridge/workstreams/status",
@@ -207,6 +210,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       loadSession: supportsLoad,
       attachmentEnvelope: options.attachmentEnvelope,
       workstreams: supportsWorkstreams,
+      workstreamEvents: supportsWorkstreams && Boolean(options.workstreamEvents),
       schedules: supportsSchedules,
       commands: supportsWorkstreams && Boolean(options.commands),
       deferredCapacity: supportsWorkstreams && options.promptExecutor?.supportsDeferredCapacity === true,
@@ -231,6 +235,31 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       }
       return session;
     };
+    if (options.workstreamEvents) {
+      const poll = options.workstreamEvents;
+      app = app.onRequest(WORKSTREAM_METHODS.eventsPoll, objectParams, ({ params }) => {
+        const cwd = authorizeWorkspacePath(stringParam(params, "cwd", 4096), workspaceRoot);
+        const cursor = params.cursor === null ? null : stringParam(params, "cursor", 1024);
+        const name = optionalString(params, "name", 64) as WorkstreamEventPoll["name"];
+        if (name !== undefined && !WORKSTREAM_EVENT_NAMES.includes(name)) {
+          throw acp.RequestError.invalidParams({ field: "name" }, "unknown Workstream event type");
+        }
+        const workstreamId = optionalString(params, "workstreamId", 128);
+        if (workstreamId && sessions.get!(workstreamId)?.cwd !== cwd) {
+          throw acp.RequestError.invalidParams({ field: "workstreamId" }, "unknown outward ACP Workstream");
+        }
+        const limit = (field: string, max: number): number | undefined => {
+          const n = params[field];
+          if (n === undefined) return undefined;
+          if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1 || n > max) {
+            throw acp.RequestError.invalidParams({ field }, "invalid event poll limit");
+          }
+          return n;
+        };
+        return poll(cwd, { cursor, name, workstreamId, maxEvents: limit("maxEvents", 100),
+          maxAgeMs: limit("maxAgeMs", 7 * 24 * 60 * 60 * 1000), incarnation: optionalString(params, "incarnation", 256) });
+      });
+    }
     const authorisedArtifacts = (session: OutwardAcpSessionRecord, artifacts: readonly DeskArtifact[]) =>
       artifacts.filter(item => sessions.isCompletedRun?.(session.conversationId, item.runId));
 

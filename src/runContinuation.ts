@@ -1,3 +1,4 @@
+import { outwardEventSession, recordWorkstreamStateChange } from "./workstreamChangeProjection.js";
 /**
  * PURPOSE: Durable, bounded continuation requests for ordinary interactive Runs.
  * A provider can yield while required external work is still pending and Agent Bridge
@@ -16,7 +17,16 @@ import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type Capacit
 
 export { RUN_CONTINUATION_PREFIX };
 export const OUTWARD_RUN_ACCEPTED_TURN_PREFIX = "outward-run-accepted-turn:v1:";
-const PREFIX = RUN_CONTINUATION_PREFIX;
+
+function writeContinuation(db: BridgeDb, continuation: RunContinuation, create = false): void {
+  const session = outwardEventSession(db, continuation.surfaceIdentity, continuation.chatKey);
+  const matches = session?.sessionId === (continuation.outward?.sessionId ?? continuation.outwardSessionId);
+  recordWorkstreamStateChange(db, matches ? session : null, () => {
+    const value = JSON.stringify(continuation);
+    if (create) db.raw.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(key(continuation.id), value);
+    else db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(value, key(continuation.id));
+  });
+}
 const DEFAULT_SCAN_MS = 5_000;
 const MIN_DELAY_SECONDS = 5;
 const MAX_DELAY_SECONDS = 30 * 60;
@@ -142,7 +152,7 @@ export function outwardSelectionRevision(db: BridgeDb, chatKey: string): number 
 }
 
 function key(id: string): string {
-  return `${PREFIX}${id}`;
+  return `${RUN_CONTINUATION_PREFIX}${id}`;
 }
 
 function bounded(value: string, label: string, max: number): string {
@@ -159,7 +169,7 @@ function bounded(value: string, label: string, max: number): string {
  * a continuation to its successor Run at admission, before the provider runs.
  */
 function runChainDepth(db: BridgeDb, runId: string): number {
-  const rows = db.raw.prepare("SELECT value FROM settings WHERE key LIKE ?").all(`${PREFIX}%`) as Array<{ value: string }>;
+  const rows = db.raw.prepare("SELECT value FROM settings WHERE key LIKE ?").all(`${RUN_CONTINUATION_PREFIX}%`) as Array<{ value: string }>;
   let depth = 0;
   for (const row of rows) {
     const record = parse(row.value);
@@ -360,7 +370,7 @@ export function requestRunContinuation(
     };
     const persisted = parse(JSON.stringify(continuation));
     if (!persisted) throw new Error("continuation delivery coordinates are invalid");
-    db.raw.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(key(id), JSON.stringify(persisted));
+    writeContinuation(db, persisted, true);
     return persisted;
   });
 }
@@ -407,7 +417,7 @@ export function claimCapacityWaitNotice(db: BridgeDb, id: string): boolean {
 
 export function listRunContinuations(db: BridgeDb, surfaceIdentity?: string): RunContinuation[] {
   const rows = db.raw.prepare("SELECT value FROM settings WHERE key LIKE ? ORDER BY key ASC")
-    .all(`${PREFIX}%`) as Array<{ value: string }>;
+    .all(`${RUN_CONTINUATION_PREFIX}%`) as Array<{ value: string }>;
   return rows
     .map((row) => parse(row.value))
     .filter((item): item is RunContinuation => !!item)
@@ -493,10 +503,10 @@ function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, n
   const failure = capacitySuccessorFailure(db, wait);
   const state = capacityCompletionProven(db, wait) ? "completed" : failure;
   if (!state) return;
-  db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
+  writeContinuation(db, {
     ...wait, state, completedAt: new Date(nowMs).toISOString(),
     ...(failure ? { error: `successor Run ${failure}; inspect before re-execution` } : {}),
-  }), key(wait.id));
+  });
   settleCollaborationWake(db, wait, state, failure ? `successor Run ${failure}; inspect before re-execution` : undefined);
 }
 
@@ -718,7 +728,7 @@ export function claimDueRunContinuation(
       if (current.capacityWait) return null;
       const expired = { ...current, state: "expired" as const };
       if (current.outwardSessionId) retireAcceptedObjectiveLink(db, current);
-      db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(expired), key(id));
+      writeContinuation(db, expired);
       settleCollaborationWake(db, expired, "expired");
       return null;
     }
@@ -730,7 +740,7 @@ export function claimDueRunContinuation(
         error,
       };
       if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
-      db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(cancelled), key(id));
+      writeContinuation(db, cancelled);
       settleCollaborationWake(db, cancelled, terminalState, error);
       return null;
     };
@@ -766,9 +776,8 @@ export function claimDueRunContinuation(
           const failure = capacitySuccessorFailure(db, current);
           const state = capacityCompletionProven(db, current) ? "completed" : failure;
           if (state) {
-            db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
-              .run(JSON.stringify({ ...current, state, completedAt: new Date(nowMs).toISOString(),
-                ...(failure ? { error: `successor Run ${failure}` } : {}) }), key(id));
+            writeContinuation(db, { ...current, state, completedAt: new Date(nowMs).toISOString(),
+                ...(failure ? { error: `successor Run ${failure}` } : {}) });
           }
           // No receipt and no terminal successor is an ambiguous outcome; never replay it.
           return null;
@@ -802,7 +811,7 @@ export function claimDueRunContinuation(
         claimToken,
         claimExpiresAt,
       };
-      db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(claimed), key(id));
+      writeContinuation(db, claimed);
       return claimed;
     }
 
@@ -935,7 +944,7 @@ export function claimDueRunContinuation(
         claimToken: options?.claimToken ?? randomUUID(),
         claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
       };
-      db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(claimed), key(id));
+      writeContinuation(db, claimed);
       return claimed;
     }
 
@@ -969,7 +978,7 @@ export function claimDueRunContinuation(
       claimToken: options?.claimToken ?? randomUUID(),
       claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
     };
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(claimed), key(id));
+    writeContinuation(db, claimed);
     return claimed;
   });
 }
@@ -991,7 +1000,7 @@ export function cancelPendingRunContinuation(
       error: reason.slice(0, 500),
     };
     if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(cancelled), key(id));
+    writeContinuation(db, cancelled);
     settleCollaborationWake(db, cancelled, "cancelled", reason);
     return true;
   });
@@ -1062,7 +1071,7 @@ export function settleRunContinuation(
       ...(outcome === "failed" && error ? { error: error.slice(0, 500) } : {}),
     };
     if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(settled), key(id));
+    writeContinuation(db, settled);
     settleCollaborationWake(db, settled, outcome, error);
   });
 }
@@ -1137,8 +1146,7 @@ export function linkRunContinuationRun(db: BridgeDb, id: string, runId: string, 
     }
     if (current.successorRunId === runId) return true;
     db.advanceWorkstreamCollaborationRun(current.originRunId, runId);
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
-      .run(JSON.stringify({ ...current, successorRunId: runId }), key(id));
+    writeContinuation(db, { ...current, successorRunId: runId });
     return true;
   });
 }
@@ -1162,8 +1170,7 @@ export function linkCapacityContinuationRun(db: BridgeDb, id: string, claimToken
         db.advanceWorkstreamCollaborationRun(receipt.run_id, runId);
       }
     }
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
-      .run(JSON.stringify({ ...current, successorRunId: runId }), key(id));
+    writeContinuation(db, { ...current, successorRunId: runId });
     return true;
   });
 }
@@ -1197,7 +1204,7 @@ export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string,
     // A live worker may hold its claim before atomic successor admission.
     if (continuation.claimToken && !continuation.successorRunId &&
         continuation.claimExpiresAt && Date.parse(continuation.claimExpiresAt) > nowMs) continue;
-    const correlationKey = `${PREFIX}${continuation.id}`;
+    const correlationKey = `${RUN_CONTINUATION_PREFIX}${continuation.id}`;
     if (db.hasPendingMessageForCorrelationKey(continuation.surfaceIdentity, correlationKey)) continue;
     if (continuation.successorRunId) {
       const run = db.getRun(continuation.successorRunId);
@@ -1220,15 +1227,15 @@ export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string,
         const current = row ? parse(row.value) : null;
         if (!current || current.state !== "claimed" || !current.claimToken ||
             current.claimToken !== continuation.claimToken || current.successorRunId ||
-            db.hasPendingMessageForCorrelationKey(current.surfaceIdentity, `${PREFIX}${current.id}`)) return;
+            db.hasPendingMessageForCorrelationKey(current.surfaceIdentity, `${RUN_CONTINUATION_PREFIX}${current.id}`)) return;
         if (Date.parse(current.expiresAt) <= nowMs) {
           settleRunContinuation(db, current.id, "expired", undefined, nowMs, current.claimToken);
           return;
         }
-        db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
+        writeContinuation(db, {
           ...current, state: "pending", claimedAt: undefined, claimRunId: undefined,
           claimToken: undefined, claimExpiresAt: undefined, queuedClaim: undefined,
-        }), key(current.id));
+        });
       });
       continue;
     }
@@ -1242,11 +1249,11 @@ export function reconcileRunContinuations(db: BridgeDb, surfaceIdentity: string,
 function persistContinuationRetry(db: BridgeDb, current: RunContinuation, nowMs: number, delaySeconds: number, clearSuccessor = false): void {
   const base = Math.max(nowMs, Date.parse(current.claimedAt ?? current.dueAt));
   const dueAt = new Date(Math.min(Date.parse(current.expiresAt), base + delaySeconds * 1_000)).toISOString();
-  db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
+  writeContinuation(db, {
     ...current, state: "pending", dueAt,
     ...(clearSuccessor ? { successorRunId: undefined } : {}),
     claimedAt: undefined, claimRunId: undefined, claimToken: undefined, claimExpiresAt: undefined, queuedClaim: undefined,
-  }), key(current.id));
+  });
 }
 
 export function requeueClaimedCapacityWait(
@@ -1288,10 +1295,10 @@ export function requeueClaimedOrdinaryWake(
     const dueAt = retryAfterSeconds === undefined ? current.dueAt
       : new Date(Math.min(Date.parse(current.expiresAt),
         Math.max(nowMs, Date.parse(current.claimedAt ?? current.dueAt)) + retryAfterSeconds * 1_000)).toISOString();
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify({
+    writeContinuation(db, {
       ...current, state: "pending", dueAt, claimedAt: undefined, claimRunId: undefined,
       claimToken: undefined, claimExpiresAt: undefined, queuedClaim: undefined,
-    }), key(current.id));
+    });
     return true;
   });
 }
@@ -1446,7 +1453,7 @@ export async function scanRunContinuations(
             claimExpiresAt,
             claimedAt: current.claimedAt ?? new Date(nowMs).toISOString(),
           };
-          db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(updated), key(candidate.id));
+          writeContinuation(db, updated);
           return updated;
         });
 
@@ -1621,7 +1628,7 @@ export function buildTelegramRunContinuationTurn(
     chatKey: continuation.chatKey,
     actorId: continuation.nativeActor?.actorId ?? actorId,
     messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
-    scheduledOccurrenceKey: `${PREFIX}${continuation.id}`,
+    scheduledOccurrenceKey: `${RUN_CONTINUATION_PREFIX}${continuation.id}`,
     ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
     text: isRollout
       ? buildPostRolloutVerificationTurnText(continuation.reason)
@@ -1647,7 +1654,7 @@ export function buildDiscordRunContinuationTurn(
     chatKey: continuation.chatKey,
     actorId: continuation.nativeActor?.actorId ?? actorId,
     messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
-    scheduledOccurrenceKey: `${PREFIX}${continuation.id}`,
+    scheduledOccurrenceKey: `${RUN_CONTINUATION_PREFIX}${continuation.id}`,
     ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
     text: isRollout
       ? buildPostRolloutVerificationTurnText(continuation.reason)

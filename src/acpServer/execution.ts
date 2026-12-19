@@ -1,3 +1,4 @@
+import { recordWorkstreamStateChange, workstreamRunState } from "../workstreamChangeProjection.js";
 /**
  * Architecture invariant (#1169): one Bridge Core execution policy for
  * Telegram, Discord, Slack, Desk/outward ACP, routines and continuations.
@@ -46,7 +47,7 @@ import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
 import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedMcpOrigin, recordOutwardMcpTurn } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
-import { discardDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
+import { discardDeskRunArtifacts, listDeskArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, continuationRequiresInspection, type RunContinuation } from "../runContinuation.js";
 
 
@@ -497,23 +498,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const providerIsAvailable = (provider: BotKind): boolean => availableProviders
       ? availableProviders.has(provider)
       : isProviderAvailable?.(provider) ?? true;
-    const latest = db.getLatestRunForConversation(this.identity(session));
-    const allWaits = [...continuations].sort((a, b) => a.requestedAt.localeCompare(b.requestedAt));
-    const lastWait = allWaits.at(-1);
-    const wait = allWaits.find((item) => item.state === "pending" || item.state === "claimed");
-    // A waiting deferred Run owns the Workstream even though its original
-    // capacity-rejected attempt has a terminal failed event.
-    const run = wait && latest?.status !== "running" ? db.getRun(wait.originRunId) : latest;
-    let state: OutwardWorkstreamState = "idle";
-    if (latest?.status === "running") state = "running";
-    else if (wait) state = "waiting";
-    else if (lastWait?.state === "cancelled" && latest?.run_id === lastWait.originRunId) state = "cancelled";
-    else if (lastWait?.state === "expired" && (latest?.run_id === lastWait.originRunId || latest?.run_id === lastWait.successorRunId)) state = "expired";
-    else if (lastWait?.state === "failed" && (latest?.run_id === lastWait.originRunId || latest?.run_id === lastWait.successorRunId)) state = "failed";
-    else if (run?.status === "failed") state = "failed";
-    else if (run?.status === "cancelled") state = "cancelled";
-    // Attention comes only from an explicit recorded provider disposition.
-    else if (run?.outcome_status === "blocked") state = "attention";
+    const { state, run, wait, lastWait } = workstreamRunState(db, session, continuations);
     const storedProvider = getStoredCliPreference(db, this.identity(session));
     const selectedProvider = this.selectedProvider(session);
     return {
@@ -1076,6 +1061,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       ? "collaboration authority revoked"
       : active?.cancelReason ? active.cancelReason
       : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user" : null;
+    let retainedArtifactEvidence: Awaited<ReturnType<typeof listDeskArtifacts>> = [];
     const settle = (
       terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"],
       project: NonNullable<Parameters<typeof EventStore.settleAcceptedRun>[1]["project"]>,
@@ -1085,6 +1071,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       correlationKeys,
       claimToken: input.ordinaryResume?.claimToken, terminal, stopped,
       project, projectDeferred,
+      retainedArtifacts: retainedArtifactEvidence,
       // A capacity wait keeps its original deferred receipt; a direct wake has none.
       projectReceipt: (key, disposition) => { if (key === idempotencyKey) this.projectQueueDisposition(key, disposition); },
     });
@@ -1092,7 +1079,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.session.conversationId };
       // Validate actual lane ownership inside the same transaction as Run
       // creation; a losing client must not insert an unfenced second Run.
-      const admittedStore = db.runWithLockFence(lane, () => {
+      const admittedStore = db.runWithLockFence(lane, () => recordWorkstreamStateChange(db, input.session, () => {
         if (this.closing) throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "outward ACP server is closing");
         // A Stop that discarded this claimed row won: no Run may be created for it.
         if (queued && !db.ownsPendingClaim(lane, queued.id)) throw new QueuedMessageStopped();
@@ -1229,7 +1216,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           if (queued) retireQueuedDisplay(db, queued.key);
         }
         return admittedStore;
-      });
+      }));
       if (!admittedStore) throw new OutwardCapacityRetry();
       eventStore = admittedStore;
 
@@ -1446,6 +1433,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       })), ...(result.requestedConfig ? { requestedConfig: result.requestedConfig } : {}), ...(result.effectiveConfig ? { effectiveConfig: result.effectiveConfig } : {}) });
       // Stop admission and settlement serialize in SQLite: Core re-reads Stop
       // evidence inside this transaction, including from another process.
+      if (!cancelled) retainedArtifactEvidence = (await listDeskArtifacts(input.session.conversationId))
+        .filter(artifact => artifact.runId === runId);
       const settled = settle(result.stopReason === "cancelled" ? { status: "cancelled", reason: "provider" } : { status: "done", store: eventStore }, (status, store) => {
         const stopReason = stopped();
         if (status === "cancelled") {
