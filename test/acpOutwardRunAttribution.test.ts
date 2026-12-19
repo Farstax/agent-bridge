@@ -70,6 +70,105 @@ describe("outward ACP Run provider attribution", () => {
     }
   });
 
+  it("preserves Claude quota and Antigravity authentication as distinct terminal causes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-quota-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const session = new OutwardAcpSessionRepository(db.raw).create({
+        sessionId: "outward-quota", conversationId: "acp:outward-quota", cwd: root,
+      });
+      const attempts: string[] = [];
+      const executor = new BridgeOutwardAcpPromptExecutor({
+        db, providerChain: ["claude", "antigravity"],
+        createEngine: (_session, provider) => ({
+          executeSurfaceNeutralTurn: async () => {
+            attempts.push(provider);
+            const error = new Error(provider === "claude"
+              ? "You've hit your 5-hour limit · resets 11pm (UTC)"
+              : "Authentication required");
+            throw attachProviderFailureEvidence(error, { promptSubmitted: provider === "claude" });
+          },
+        }),
+      });
+      await expect(executor.execute({ session, prompt: "Run task", signal: new AbortController().signal, onUpdate: () => {} }))
+        .rejects.toMatchObject({ code: -32001, data: { providerFailures: [
+          { provider: "claude", reason: "provider_quota", resetHint: "11pm (UTC)" },
+          { provider: "antigravity", reason: "provider_auth_required", promptSubmitted: false },
+        ] } });
+      expect(attempts).toEqual(["claude", "antigravity"]);
+      const saved = db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'assistant'").all();
+      expect(JSON.stringify(saved)).toMatch(/Claude.*quota.*11pm.*Antigravity.*authenticat.*did not receive.*Inspect prior.*Wait.*reconnect/i);
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not present a quota as terminal when recovery bookkeeping throws", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-quota-handoff-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const session = new OutwardAcpSessionRepository(db.raw).create({
+        sessionId: "outward-quota-handoff", conversationId: "acp:outward-quota-handoff", cwd: root,
+      });
+      let quotaFailed = false;
+      const executor = new BridgeOutwardAcpPromptExecutor({
+        db, providerChain: ["claude", "antigravity"],
+        isProviderAvailable: () => {
+          if (quotaFailed) throw new Error("Recovery handoff bookkeeping failed");
+          return true;
+        },
+        createEngine: () => ({
+          executeSurfaceNeutralTurn: async () => {
+            quotaFailed = true;
+            throw attachProviderFailureEvidence(new Error("You've hit your 5-hour limit · resets 11pm (UTC)"), { promptSubmitted: false });
+          },
+        }),
+      });
+      const result = executor.execute({ session, prompt: "Run task", signal: new AbortController().signal, onUpdate: () => {} });
+      await expect(result).rejects.toThrow(/Recovery handoff bookkeeping failed/);
+      await expect(result).rejects.not.toMatchObject({ data: { providerFailures: expect.anything() } });
+      const saved = db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'assistant'").all();
+      expect(JSON.stringify(saved)).toMatch(/Claude.*quota.*Recovery handoff bookkeeping failed/i);
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["usage limit", "provider_quota"],
+    ["Authentication required", "provider_auth_required"],
+    ["Overloaded", undefined],
+  ] as const)("reports only explicit actionable terminal evidence (%s)", async (reason, expected) => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-terminal-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const session = new OutwardAcpSessionRepository(db.raw).create({
+        sessionId: "outward-terminal", conversationId: "acp:outward-terminal", cwd: root,
+      });
+      const executor = new BridgeOutwardAcpPromptExecutor({
+        db, providerChain: ["claude"],
+        createEngine: () => ({
+          executeSurfaceNeutralTurn: async () => {
+            throw attachProviderFailureEvidence(new Error(reason), { promptSubmitted: false });
+          },
+        }),
+      });
+      const result = executor.execute({ session, prompt: "Run task", signal: new AbortController().signal, onUpdate: () => {} });
+      if (expected) {
+        await expect(result).rejects.toMatchObject({ data: { providerFailures: [
+          { provider: "claude", reason: expected, promptSubmitted: false },
+        ] } });
+      } else {
+        await expect(result).rejects.not.toMatchObject({ data: { providerFailures: expect.anything() } });
+      }
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("attributes a failed fallback Run to the provider whose attempt failed", async () => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-attribution-failure-"));
     const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });

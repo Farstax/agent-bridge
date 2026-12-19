@@ -9,7 +9,7 @@ import { decideProviderRecovery, isInvalidProviderSessionError, type ProviderRec
 import { buildAcpFailureDiagnosticEvent, hasAcpFailureDiagnostic } from "./providers/acpFailureDiagnostic.js";
 import { providerCapacityOpportunity } from "./providers/capacityRetryTiming.js";
 import { CLAUDE_OAUTH_REFRESH_RETRY_DELAY_MS, TRANSIENT_RETRY_DELAY_MS } from "./providers/acpTransientRetry.js";
-import { isClaudeOAuthRefreshContention } from "./providers/errorClassification.js";
+import { claudeHourlyQuotaResetHint, isClaudeOAuthRefreshContention, isConfirmedProviderQuota } from "./providers/errorClassification.js";
 import { toUserMessage } from "./cli.js";
 import { sanitizeProviderFailureText } from "./providers/providerFailureDetail.js";
 import { persistProviderSession } from "./providers/sessionRuntime.js";
@@ -247,6 +247,15 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           const settled = hasAuthoritativeRunOutcome(options.db, input.runId, input.ordinaryWorkstreamId);
           const recoverable = decision.recoverable && input.mayContinueRecovery?.() !== false;
           const currentEvidence = readProviderFailureEvidence(failure);
+          const quota = isConfirmedProviderQuota(decision.classification);
+          if (input.onProviderFailure && currentEvidence && (quota || decision.classification.kind === "auth_required")) {
+            const resetHint = quota && provider === "claude"
+              ? claudeHourlyQuotaResetHint(failure.cause instanceof Error ? failure.cause : failure) : undefined;
+            input.onProviderFailure(failure, {
+              provider, reason: quota ? "provider_quota" : "provider_auth_required",
+              promptSubmitted: currentEvidence.promptSubmitted, ...(resetHint ? { resetHint } : {}),
+            });
+          }
           const possiblyExecuted = currentEvidence?.promptSubmitted !== false;
           const priorMayHaveExecuted = priorEvidence !== null && priorEvidence.promptSubmitted !== false;
           const unresolved = (): RunOutcomeReconciliationError =>

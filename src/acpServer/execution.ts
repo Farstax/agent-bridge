@@ -20,7 +20,7 @@ import { messageAdmissionPolicy, refuseQueuedMessage, augmentQueuedMessages, typ
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb, type DiscardedPendingMessage } from "../db.js";
 import { admitCollaborationResumptions, authorisedOutwardCollaboration, collaborationTaskExecution, collaborationBindingIdentity, recordOutwardCollaborationTurn } from "../workstreamCollaboration.js";
 import type { ExecutionLaneHandle } from "../db.js";
-import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type PendingMessage, type SurfaceNeutralTurnInput } from "../engine.js";
+import { BridgeEngine, MAX_QUEUE_DEPTH, type ExecutionOutcome, type OutwardProviderFailure, type PendingMessage, type SurfaceNeutralTurnInput } from "../engine.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "../soul.js";
 import { EventStore } from "../events/store.js";
 import { type as eventType, type BridgeEvent, type RunCompletedEvent } from "../events/types.js";
@@ -1035,6 +1035,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let encounteredAuthRequired = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
+    const observedProviderFailures: OutwardProviderFailure[] = [];
+    const lastProviderFailure: { error?: Error; evidence?: OutwardProviderFailure } = {};
     let clearLivePreview: (() => void) | null = null;
     const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
     const laneKey = executionLane(input.session.conversationId);
@@ -1406,6 +1408,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           capacityRequiresInspection ||= recovery?.requiresInspection === true;
         },
         deferCapacity: (queued || input.deferCapacity || Boolean(input.capacityResume)) && this.supportsDeferredCapacity,
+        onProviderFailure: (error, failure) => {
+          lastProviderFailure.error = error;
+          lastProviderFailure.evidence = failure;
+          if (!observedProviderFailures.some(prior => prior.reason === failure.reason)) observedProviderFailures.push(failure);
+        },
         onProviderRecoveryDecision: (reason, exhausted, transition) => {
           if (reason !== null) resetAttemptPresentation();
           // A Bridge-authored, metadata-only transition; never provider text or transcript.
@@ -1535,15 +1542,32 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // The router owns actual provider attribution even if it never emitted
       // run.started before a quota rejection.
       activeProvider = (db.getRun(runId)?.bot as RouteableBotKind | undefined) ?? activeProvider;
-      const nextStep = exhaustedReason === "auth_required"
+      // Observation happens before recovery handoff/settlement. It is terminal
+      // evidence only if this very rejection caused the error that escaped.
+      const terminalProviderFailure = lastProviderFailure.error && (error === lastProviderFailure.error
+        || (error instanceof Error && error.name === "RunOutcomeReconciliationError" && error.cause === lastProviderFailure.error))
+        ? lastProviderFailure.evidence : undefined;
+      const providerFailures = terminalProviderFailure
+        ? [...observedProviderFailures.filter(failure => failure.reason !== terminalProviderFailure.reason), terminalProviderFailure]
+        : observedProviderFailures;
+      const nextStep = terminalProviderFailure && providerFailures.length === 2
+        ? "Wait for the provider limit to reset or reconnect the provider that needs authentication, then resume the remaining work."
+        : exhaustedReason === "auth_required"
         ? "Reconnect the affected provider subscription, then resume the remaining work."
         : exhaustedReason === "capacity"
           ? "Wait for provider capacity or make another authorised provider available, then resume."
           : "Check the configured providers and their connectivity, then resume the unfinished work.";
+      const providerExplanation = providerFailures.map(failure => {
+        const label = failure.provider === "claude" ? "Claude" : failure.provider === "antigravity" ? "Antigravity" : failure.provider;
+        return failure.reason === "provider_quota"
+          ? `${label} hit its usage quota${failure.resetHint ? ` (reported reset: ${failure.resetHint})` : ""}. `
+          : `${label} requires authentication${failure.promptSubmitted ? "" : " and did not receive the prompt"}. `;
+      }).join("");
       const explanation = "The agent could not finish this Run. "
         + (recoveryChainExhausted ? "Available authorised provider recovery attempts were exhausted. " : "")
-        + outwardFailureMessage(error)
-        + " Inspect prior tool actions, files and durable results before repeating anything. "
+        + providerExplanation
+        + (terminalProviderFailure ? "" : outwardFailureMessage(error) + " ")
+        + "Inspect prior tool actions, files and durable results before repeating anything. "
         + nextStep;
       const settleFailure = (permitWait: boolean, history = explanation) => settle({
         status: "failed", reason: outwardFailureMessage(error), capacity: permitWait ? capacity : undefined,
@@ -1600,14 +1624,17 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         );
       }
       if (error instanceof acp.RequestError) throw error;
+      // The list is present only for a typed terminal provider cause. Its
+      // final entry is that cause; earlier entries are explanatory context.
+      const providerFailureData = terminalProviderFailure ? { providerFailures } : {};
       // The provider chain ended on authentication: tell the client with ACP's standard, typed AUTH_REQUIRED.
       if ((exhaustedReason as string | null) === "auth_required") {
-        throw acp.RequestError.authRequired({ sessionId: input.session.sessionId, runId, reason: "provider_auth_required", provider: activeProvider });
+        throw acp.RequestError.authRequired({ sessionId: input.session.sessionId, runId, reason: "provider_auth_required", provider: activeProvider, ...providerFailureData });
       }
       throw new acp.RequestError(
         OUTWARD_ACP_EXECUTION_ERROR,
         `outward ACP prompt execution failed: ${outwardFailureMessage(error)}`,
-        { sessionId: input.session.sessionId, runId },
+        { sessionId: input.session.sessionId, runId, ...providerFailureData },
       );
     } finally {
       executionCapacity.release();
