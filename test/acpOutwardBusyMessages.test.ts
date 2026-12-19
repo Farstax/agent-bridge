@@ -304,7 +304,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     } finally { release("steer"); release("steering-rpc"); }
   }, 60000);
 
-  it("retains the accepted-at time when an augment message is steered into an active Run", async () => {
+  it("retains the accepted-at time and exact client identities for live injected messages (#1404)", async () => {
     const a = agent(); await a.initialize();
     const sid = await session(a);
     const mode = await a.request("_agent-bridge/commands/run", {
@@ -330,17 +330,28 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(received.result._meta["agent-bridge"].outcome).toBe("steered");
     const replay = await prompt(a, sid, "steered submission", { ...OPT_IN, "agent-bridge/request-id": "timestamp-steered-001" });
     expect(replay.result._meta["agent-bridge"]).toMatchObject({ outcome: "settled", status: "steered", runId: executions()[0].runId });
-    release("steer");
-    await first;
     const observed = openDb(dbPath, { databaseRole: "interactive" });
     try {
       const submitted = observed.raw.prepare("SELECT created_at AS time FROM conversation_turns WHERE role = 'user' AND text = ?")
         .get("steered submission") as { time: string } | undefined;
       expect(submitted?.time).toBe(submittedAt);
     } finally { observed.close(); }
-    const history = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
-    expect(history.find((m: any) => m.text === "steered submission")?.collaborationOrigin).toEqual({ kind: "mcp", title: "Muse" });
+    // Ignore this receipt; a different ACP connection reconciles solely
+    // from durable history. Identical text must not merge the two identities.
+    void prompt(a, sid, "steered submission", { ...OPT_IN, "agent-bridge/request-id": "timestamp-steered-002" });
+    const history = await waitFor(async () => {
+      const messages = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+      return messages.filter((item: any) => item.role === "user" && item.text === "steered submission" && item.state === "complete").length === 2
+        ? messages : undefined;
+    });
+    release("steer");
+    await first;
+    expect(history.filter((item: any) => item.role === "user" && item.text === "steered submission")).toEqual([
+      expect.objectContaining({ state: "complete", operationId: "timestamp-steered-001", collaborationOrigin: { kind: "mcp", title: "Muse" } }),
+      expect.objectContaining({ state: "complete", operationId: "timestamp-steered-002" }),
+    ]);
     expect(history.find((m: any) => m.text === "hold:steer")?.collaborationOrigin).toBeUndefined();
+    expect(executions().map((run) => run.prompt)).toEqual(["hold:steer"]);
   }, 60000);
 
   it("is idempotent for a repeated request id before and after settlement", async () => {
