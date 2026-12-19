@@ -595,7 +595,7 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
       // unattended ordinary continuations only with its supervised worker.
       expect((initialized.result?.agentCapabilities?._meta as
         Record<string, Record<string, unknown>> | undefined)?.["agent-bridge"]).toMatchObject({
-          deferredCapacity: 1, ordinaryContinuations: 1,
+          deferredCapacity: 1, ordinaryContinuations: 1, attachmentEnvelope: 1,
         });
       expect(existsSync(staleAttachments)).toBe(true);
       expect(existsSync(nestedStaleAttachments)).toBe(true);
