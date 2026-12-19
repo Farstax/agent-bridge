@@ -5,6 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { realpathSync } from "node:fs";
 import { openProductionDb } from "../db.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
+import { OUTWARD_ACP_MAX_FRAME_BYTES } from "./attachments.js";
 import { listQueuedDisplay } from "./queuedDisplay.js";
 import { createOutwardAcpAgent, type OutwardAcpSessionStore } from "./app.js";
 import { MANAGED_WORKSTREAM_LIMIT } from "./workstreamLifecycle.js";
@@ -93,6 +94,7 @@ try {
   const stream = acp.ndJsonStream(
     Writable.toWeb(process.stdout),
     Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
+    { maxMessageBytes: OUTWARD_ACP_MAX_FRAME_BYTES },
   );
   const commands = new AcpCommands({
     db,

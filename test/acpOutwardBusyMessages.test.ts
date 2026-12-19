@@ -691,14 +691,31 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(executions()[1]?.prompt).toContain("[Attached file: 01-claimed.txt]");
   }, 60000);
 
+  it("accepts a Desk-shaped attachment frame larger than the default SDK receive limit", async () => {
+    const client = agent(); await client.initialize();
+    const sid = await session(client);
+    const bytes = 16 * 1024 * 1024;
+    const blob = Buffer.alloc(bytes, 97).toString("base64");
+    const blocks = ["one", "two"].map(name => ({
+      type: "resource", resource: { uri: `file:///${name}.pdf`, mimeType: "application/pdf", blob },
+    }));
+    const receipt = await prompt(client, sid, "with large documents", {}, blocks);
+    expect(receipt.error).toBeUndefined();
+    expect(receipt.result.stopReason).toBe("end_turn");
+    const runs = executions();
+    expect(runs).toHaveLength(1);
+    expect(runs[0].attachments.map(body => body.length)).toEqual([bytes, bytes]);
+  }, 60000);
+
   it("retains queued attachments across the submitting connection and releases them after execution", async () => {
     const a = agent(); await a.initialize();
     const sid = await session(a);
     const first = prompt(a, sid, "hold:one");
     await waitFor(() => executions().length === 1);
     const b = agent(); await b.initialize();
-    const file = { type: "resource", resource: { uri: "file:///note.txt", mimeType: "text/plain", text: "queued attachment body" } };
-    const receipt = await prompt(b, sid, "with file", OPT_IN, [file]);
+    const bodies = Array.from({ length: 16 }, (_, i) => `queued attachment ${i}`);
+    const files = bodies.map((text, i) => ({ type: "resource", resource: { uri: `file:///note${i}.txt`, mimeType: "text/plain", text } }));
+    const receipt = await prompt(b, sid, "with files", OPT_IN, files);
     expect(receipt.result._meta["agent-bridge"].outcome).toBe("queued");
     await b.close(); // the submitting connection ends before execution
     const retained = readdirSync(root).filter((name) => name.startsWith(".agent-bridge-queued-attachments-"));
@@ -710,7 +727,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
 
     release("one"); await first;
     await waitFor(() => executions().length === 2);
-    expect(executions()[1].attachments).toEqual(["queued attachment body"]);
+    expect(executions()[1].attachments).toEqual(bodies);
     await waitFor(() => !existsSync(retainedPath));
   }, 60000);
 

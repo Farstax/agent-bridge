@@ -35,25 +35,46 @@ describe("outward ACP attachment staging", () => {
     expect(paths.every((path) => !existsSync(path))).toBe(true);
   });
 
+  it("stages the full Desk file count and decoded byte envelope", async () => {
+    const cwd = workspace();
+    const large = 16 * 1024 * 1024;
+    const blocks: ContentBlock[] = [
+      { type: "image", mimeType: "image/png", data: Buffer.alloc(large, 7).toString("base64"), uri: "file:///photo.png" },
+      { type: "resource", resource: { uri: "file:///report.pdf", mimeType: "application/pdf", blob: Buffer.alloc(large - 14, 42).toString("base64") } },
+      ...Array.from({ length: 14 }, (_, i) => ({ type: "resource" as const, resource: { uri: `file:///note${i}.txt`, mimeType: "text/plain", text: "x" } })),
+    ];
+    await stageOutwardAcpAttachments(cwd, blocks, async (paths) => {
+      expect(paths).toHaveLength(16);
+      expect(paths.map(path => lstatSync(path).size)).toEqual([large, large - 14, ...Array(14).fill(1)]);
+    });
+    await expect(stageOutwardAcpAttachments(cwd, [...blocks.slice(0, 15), {
+      type: "resource", resource: { uri: "file:///extra.txt", mimeType: "text/plain", text: "xx" },
+    }], async () => undefined)).rejects.toThrow(/total/);
+  });
+
   it("rejects unsupported content, oversized payloads and too many files before provider execution", async () => {
     const cwd = workspace();
     const unsupported = [{ type: "resource", resource: { uri: "file:///x.exe", mimeType: "application/octet-stream", text: "x" } }] as ContentBlock[];
     await expect(stageOutwardAcpAttachments(cwd, unsupported, async () => undefined)).rejects.toThrow(/unsupported/);
-    const oversized = [{ type: "resource", resource: { uri: "file:///x.txt", mimeType: "text/plain", text: "x".repeat(8 * 1024 * 1024 + 1) } }] as ContentBlock[];
+    for (const data of ["Y Q==", "YQ", "YR=="]) {
+      await expect(stageOutwardAcpAttachments(cwd, [{ type: "image", mimeType: "image/png", data }],
+        async () => undefined)).rejects.toThrow(/invalid base64/);
+    }
+    const oversized = [{ type: "resource", resource: { uri: "file:///x.txt", mimeType: "text/plain", text: "x".repeat(16 * 1024 * 1024 + 1) } }] as ContentBlock[];
     await expect(stageOutwardAcpAttachments(cwd, oversized, async () => undefined)).rejects.toThrow(/size limit/);
-    const many = Array.from({ length: 9 }, (_, i) => ({
+    const many = Array.from({ length: 17 }, (_, i) => ({
       type: "resource", resource: { uri: `file:///f${i}.txt`, mimeType: "text/plain", text: "x" },
     })) as ContentBlock[];
     await expect(stageOutwardAcpAttachments(cwd, many, async () => undefined)).rejects.toThrow(/file limit/);
 
     let decoded = false;
     const deferredBase64 = {
-      length: Math.ceil(8 * 1024 * 1024 / 3) * 4,
+      length: Math.ceil(16 * 1024 * 1024 / 3) * 4,
       toString() { decoded = true; return Buffer.from("x").toString("base64"); },
     };
     const aggregateOverflow = [
-      { type: "resource", resource: { uri: "file:///a.txt", mimeType: "text/plain", text: "a".repeat(8 * 1024 * 1024) } },
-      { type: "resource", resource: { uri: "file:///b.txt", mimeType: "text/plain", text: "b".repeat(8 * 1024 * 1024) } },
+      { type: "resource", resource: { uri: "file:///a.txt", mimeType: "text/plain", text: "a".repeat(16 * 1024 * 1024) } },
+      { type: "resource", resource: { uri: "file:///b.txt", mimeType: "text/plain", text: "b".repeat(16 * 1024 * 1024) } },
       { type: "image", mimeType: "image/png", data: deferredBase64 },
     ] as unknown as ContentBlock[];
     await expect(stageOutwardAcpAttachments(cwd, aggregateOverflow, async () => undefined)).rejects.toThrow(/size limit/);
