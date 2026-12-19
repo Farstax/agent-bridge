@@ -45,7 +45,8 @@ import { getStoredCliPreference, setUserCliPreference, type CliKind } from "../i
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
 import { recordWorkstreamStateChange, workstreamRunState, type WorkstreamState } from "../workstreamChangeProjection.js";
-import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedMcpOrigin, recordOutwardMcpTurn } from "./queuedDisplay.js";
+import { queuedHistoryRevisions } from "../repositories/workstreamHistoryRevision.js";
+import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedMcpOrigin, recordOutwardMcpTurn } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, listDeskArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, continuationRequiresInspection, type RunContinuation } from "../runContinuation.js";

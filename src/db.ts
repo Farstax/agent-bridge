@@ -18,8 +18,8 @@ import { ExecutionCapacityRepository, type ExecutionCapacityClaim } from "./repo
 export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 /** Occurrence key marking a /btw side question held for execution capacity. */
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
-/** Durable correlation key prefix for ordinary continuation queue rows. */
-export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
+import { RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
+export { RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
 /** Collaboration operations have independent task authority, even in augment mode. */
 export const WORKSTREAM_COLLABORATION_PREFIX = "workstream-collaboration:v1:";
 export const MAX_QUEUE_DEPTH = 5;

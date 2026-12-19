@@ -1,9 +1,9 @@
 import type { BridgeDb } from "./db.js";
 import { OUTWARD_ACP_SURFACE } from "./acpServer/recovery.js";
-import { queuedHistoryRevisions } from "./acpServer/queuedDisplay.js";
+import { queuedHistoryRevisions } from "./repositories/workstreamHistoryRevision.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "./repositories/outwardAcpSessionRepository.js";
 import { WorkstreamChangeLog, type WorkstreamEvent } from "./repositories/workstreamChangeLog.js";
-import { listRunContinuations, type RunContinuation } from "./runContinuation.js";
+import { listRunContinuations, type RunContinuation } from "./repositories/runContinuationRecord.js";
 
 export type WorkstreamState = WorkstreamEvent["data"]["state"];
 
