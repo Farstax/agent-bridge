@@ -251,11 +251,11 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
           if (input.onProviderFailure && currentEvidence && (quota || decision.classification.kind === "auth_required")) {
             const resetHint = quota && provider === "claude"
               ? claudeHourlyQuotaResetHint(failure.cause instanceof Error ? failure.cause : failure) : undefined;
-            input.onProviderFailure({
+            input.onProviderFailure(failure, {
               provider, reason: quota ? "provider_quota" : "provider_auth_required",
               promptSubmitted: currentEvidence.promptSubmitted, ...(resetHint ? { resetHint } : {}),
             });
-          } else input.onProviderFailure?.(null);
+          }
           const possiblyExecuted = currentEvidence?.promptSubmitted !== false;
           const priorMayHaveExecuted = priorEvidence !== null && priorEvidence.promptSubmitted !== false;
           const unresolved = (): RunOutcomeReconciliationError =>

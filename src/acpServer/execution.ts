@@ -1035,8 +1035,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     let encounteredAuthRequired = false;
     let recoveryChainExhausted = false;
     let exhaustedReason: string | null = null;
-    const providerFailures: OutwardProviderFailure[] = [];
-    let terminalProviderFailure: OutwardProviderFailure | null = null;
+    const observedProviderFailures: OutwardProviderFailure[] = [];
+    const lastProviderFailure: { error?: Error; evidence?: OutwardProviderFailure } = {};
     let clearLivePreview: (() => void) | null = null;
     const coordinator = executionLaneCoordinator(db, OUTWARD_ACP_SURFACE);
     const laneKey = executionLane(input.session.conversationId);
@@ -1408,9 +1408,10 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           capacityRequiresInspection ||= recovery?.requiresInspection === true;
         },
         deferCapacity: (queued || input.deferCapacity || Boolean(input.capacityResume)) && this.supportsDeferredCapacity,
-        onProviderFailure: (failure) => {
-          terminalProviderFailure = failure;
-          if (failure && !providerFailures.some(prior => prior.reason === failure.reason)) providerFailures.push(failure);
+        onProviderFailure: (error, failure) => {
+          lastProviderFailure.error = error;
+          lastProviderFailure.evidence = failure;
+          if (!observedProviderFailures.some(prior => prior.reason === failure.reason)) observedProviderFailures.push(failure);
         },
         onProviderRecoveryDecision: (reason, exhausted, transition) => {
           if (reason !== null) resetAttemptPresentation();
@@ -1541,8 +1542,15 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // The router owns actual provider attribution even if it never emitted
       // run.started before a quota rejection.
       activeProvider = (db.getRun(runId)?.bot as RouteableBotKind | undefined) ?? activeProvider;
-      const knownFailures = providerFailures.map(failure => failure.reason);
-      const nextStep = knownFailures.includes("provider_quota") && knownFailures.includes("provider_auth_required")
+      // Observation happens before recovery handoff/settlement. It is terminal
+      // evidence only if this very rejection caused the error that escaped.
+      const terminalProviderFailure = lastProviderFailure.error && (error === lastProviderFailure.error
+        || (error instanceof Error && error.name === "RunOutcomeReconciliationError" && error.cause === lastProviderFailure.error))
+        ? lastProviderFailure.evidence : undefined;
+      const providerFailures = terminalProviderFailure
+        ? [...observedProviderFailures.filter(failure => failure.reason !== terminalProviderFailure.reason), terminalProviderFailure]
+        : observedProviderFailures;
+      const nextStep = terminalProviderFailure && providerFailures.length === 2
         ? "Wait for the provider limit to reset or reconnect the affected fallback provider, then resume the remaining work."
         : exhaustedReason === "auth_required"
         ? "Reconnect the affected provider subscription, then resume the remaining work."
@@ -1618,9 +1626,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (error instanceof acp.RequestError) throw error;
       // The list is present only for a typed terminal provider cause. Its
       // final entry is that cause; earlier entries are explanatory context.
-      const providerFailureData = terminalProviderFailure ? {
-        providerFailures: [...providerFailures.filter(failure => failure.reason !== terminalProviderFailure?.reason), terminalProviderFailure],
-      } : {};
+      const providerFailureData = terminalProviderFailure ? { providerFailures } : {};
       // The provider chain ended on authentication: tell the client with ACP's standard, typed AUTH_REQUIRED.
       if ((exhaustedReason as string | null) === "auth_required") {
         throw acp.RequestError.authRequired({ sessionId: input.session.sessionId, runId, reason: "provider_auth_required", provider: activeProvider, ...providerFailureData });

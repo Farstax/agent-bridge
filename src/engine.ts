@@ -244,7 +244,7 @@ export interface SurfaceNeutralTurnInput {
   onProviderCapacity?: (opportunity: CapacityRetryOpportunity, options?: { requiresInspection: boolean }) => void;
   /** Whether this owner can persist and later resume a capacity wait. */
   deferCapacity?: boolean;
-  onProviderFailure?: (failure: OutwardProviderFailure | null) => void;
+  onProviderFailure?: (error: Error, failure: OutwardProviderFailure) => void;
   onProviderRecoveryDecision?: (reason: ProviderFallbackReason | null, exhausted: boolean, transition?: { fromProvider: RouteableBotKind; toProvider: RouteableBotKind }) => void | Promise<void>;
   /** Presentation must retire an abandoned preview before the next attempt. */
   beforeProviderRecovery?: () => Promise<void>;
