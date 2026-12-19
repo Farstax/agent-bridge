@@ -6,9 +6,11 @@ import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 
-const MAX_FILES = 8;
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_FILES = 16;
+const MAX_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+// A full Desk envelope expands to roughly 43 MiB in base64; allow bounded JSON/metadata overhead.
+export const OUTWARD_ACP_MAX_FRAME_BYTES = 48 * 1024 * 1024;
 const STALE_ATTACHMENT_AGE_MS = 24 * 60 * 60 * 1000;
 const STAGING_PREFIX = ".agent-bridge-attachments-";
 const OWNER_MARKER = ".agent-bridge-staging-owner";
@@ -105,9 +107,8 @@ function safeName(uri: string | undefined, mimeType: string, index: number): str
 function decodeBase64(value: string, maxBytes = MAX_FILE_BYTES): Buffer {
   if (value.length > Math.ceil(MAX_FILE_BYTES / 3) * 4) throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_FILE_BYTES} bytes per file`);
   if (value.length > Math.ceil(maxBytes / 3) * 4) throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_TOTAL_BYTES} bytes total`);
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
-    throw new OutwardAttachmentValidationError("attachment has invalid base64 data");
-  }
+  // A canonical round trip rejects ignored characters, missing padding and non-zero pad bits
+  // without running a repeated-group regexp over a multi-megabyte string.
   const bytes = Buffer.from(value, "base64");
   if (bytes.toString("base64") !== value) throw new OutwardAttachmentValidationError("attachment has invalid base64 data");
   if (bytes.byteLength > maxBytes) throw new OutwardAttachmentValidationError(`attachment size limit is ${MAX_TOTAL_BYTES} bytes total`);

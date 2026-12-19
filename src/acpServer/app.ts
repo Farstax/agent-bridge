@@ -51,6 +51,8 @@ export interface OutwardAcpSessionStore {
 }
 
 export interface OutwardAcpAgentOptions {
+  /** Only advertise when the transport admits the encoded Desk envelope. */
+  attachmentEnvelope?: boolean;
   sessions?: OutwardAcpSessionStore;
   promptExecutor?: OutwardAcpPromptExecutor;
   workstreams?: OutwardWorkstreamControl;
@@ -203,6 +205,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
     protocolVersion: bridgeAgentProtocolVersion(),
     agentCapabilities: bridgeAgentCapabilities({
       loadSession: supportsLoad,
+      attachmentEnvelope: options.attachmentEnvelope,
       workstreams: supportsWorkstreams,
       schedules: supportsSchedules,
       commands: supportsWorkstreams && Boolean(options.commands),

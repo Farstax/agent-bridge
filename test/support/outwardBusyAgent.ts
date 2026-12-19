@@ -3,6 +3,7 @@
 //   argv: <dbPath> <workspaceRoot> <controlDir>
 // A prompt "hold:<name>" blocks until <controlDir>/release-<name> exists or the
 // lane is aborted; every started execution is appended to <controlDir>/executions.log.
+import { OUTWARD_ACP_MAX_FRAME_BYTES } from "../../src/acpServer/attachments.js";
 import { Readable, Writable } from "node:stream";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -115,7 +116,7 @@ if (testExecutionCap) {
 }
 
 const commands = new AcpCommands({ db, config: outwardCommandConfig(dbPath, { INTERACTIVE_CLI_CHAIN: "codex" } as NodeJS.ProcessEnv), control: executor });
-const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>);
+const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>, { maxMessageBytes: OUTWARD_ACP_MAX_FRAME_BYTES });
 const connection = createOutwardAcpAgent({
   sessions: {
     create: (s) => sessions.create(s), get: (id) => sessions.get(id), list: (cwd, o) => sessions.list(cwd, o),

@@ -5,6 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { realpathSync } from "node:fs";
 import { openProductionDb } from "../db.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
+import { OUTWARD_ACP_MAX_FRAME_BYTES } from "./attachments.js";
 import { listQueuedDisplay } from "./queuedDisplay.js";
 import { createOutwardAcpAgent, type OutwardAcpSessionStore } from "./app.js";
 import { MANAGED_WORKSTREAM_LIMIT } from "./workstreamLifecycle.js";
@@ -93,6 +94,7 @@ try {
   const stream = acp.ndJsonStream(
     Writable.toWeb(process.stdout),
     Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>,
+    { maxMessageBytes: OUTWARD_ACP_MAX_FRAME_BYTES },
   );
   const commands = new AcpCommands({
     db,
@@ -105,7 +107,7 @@ try {
       chatKey: session.conversationId, db, executionMode: resolveExecutionMode(provider, process.env), cwd: session.executionCwd ?? session.cwd,
     }),
   });
-  const connection = createOutwardAcpAgent({ sessions, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
+  const connection = createOutwardAcpAgent({ attachmentEnvelope: true, sessions, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
   await connection.closed;
 } finally {
   try {
