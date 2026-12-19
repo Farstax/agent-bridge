@@ -211,6 +211,13 @@ export interface InteractiveProviderRouting {
   fetchCodexCapacityResetAt?: () => Promise<string | null>;
 }
 
+export interface OutwardProviderFailure {
+  provider: RouteableBotKind;
+  reason: "provider_quota" | "provider_auth_required";
+  promptSubmitted: boolean;
+  resetHint?: string;
+}
+
 export interface SurfaceNeutralTurnInput {
   prompt: string;
   attachments?: string[];
@@ -237,6 +244,7 @@ export interface SurfaceNeutralTurnInput {
   onProviderCapacity?: (opportunity: CapacityRetryOpportunity, options?: { requiresInspection: boolean }) => void;
   /** Whether this owner can persist and later resume a capacity wait. */
   deferCapacity?: boolean;
+  onProviderFailure?: (failure: OutwardProviderFailure | null) => void;
   onProviderRecoveryDecision?: (reason: ProviderFallbackReason | null, exhausted: boolean, transition?: { fromProvider: RouteableBotKind; toProvider: RouteableBotKind }) => void | Promise<void>;
   /** Presentation must retire an abandoned preview before the next attempt. */
   beforeProviderRecovery?: () => Promise<void>;

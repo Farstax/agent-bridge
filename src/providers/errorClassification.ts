@@ -17,9 +17,22 @@ const SHARED_CAPACITY_PATTERNS: readonly RegExp[] = [
   /api_error_status"?:\s*429/i,
 ];
 
+// Keep reset evidence as the bounded literal supplied by Claude. A clock time
+// without a calendar date is not an authoritative deadline or retry schedule.
+const CLAUDE_HOURLY_QUOTA = /\bhit your \d{1,2}-hour limit\b/i;
+export function claudeHourlyQuotaResetHint(error: Error): string | undefined {
+  const data = acpErrorData(error);
+  for (const text of [error.message, data?.message, data?.details, data?.additionalDetails]) {
+    if (typeof text !== "string") continue;
+    const reset = text.match(/\bhit your \d{1,2}-hour limit\s*·\s*resets\s+((?:1[0-2]|[1-9])(?::[0-5]\d)?[ap]m \(UTC\))/i);
+    if (reset) return reset[1];
+  }
+  return undefined;
+}
+
 const CAPACITY_PATTERNS: Partial<Readonly<Record<ProviderId, readonly RegExp[]>>> = {
   codex: [/rateLimitExceeded/, /\bresets\b/i],
-  claude: [/overloaded_error/i, /\bOverloaded\b/],
+  claude: [CLAUDE_HOURLY_QUOTA, /overloaded_error/i, /\bOverloaded\b/],
   agy: [/\bresets\b/i],
   grok: [/\b402\b.*Payment Required/i, /usage balance exhausted/i],
   cursor: [/Upgrade your plan to continue/i],
@@ -241,6 +254,17 @@ export function classifyAnyProviderError(error: Error | string): ProviderErrorCl
     if (classification.kind !== "unknown") return classification;
   }
   return { kind: "unknown", reason: "no provider error pattern matched" };
+}
+
+/** Distinguish user quota from model/host overload without changing fallback. */
+export function isConfirmedProviderQuota(classification: ProviderErrorClassification): boolean {
+  if (classification.kind !== "capacity_exhausted") return false;
+  return classification.accountWide === true || classification.reason === CLAUDE_HOURLY_QUOTA.source
+    || classification.reason === "acp:codexErrorInfo:usageLimitExceeded"
+    || classification.reason === "acp:opencodeErrorName:provider.quota"
+    || classification.reason === "acp:opencodeErrorName:provider.free-limit"
+    || classification.reason === "acp:opencodeErrorName:provider.chatgpt-limit"
+    || /^(?:quota |usage limit|usage balance exhausted|session limit|hit your )/.test(classification.reason);
 }
 
 export function isFallbackEligibleProviderError(classification: ProviderErrorClassification): boolean {
