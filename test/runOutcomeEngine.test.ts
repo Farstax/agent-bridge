@@ -411,7 +411,12 @@ describe("ordinary Run objective settlement", () => {
     const { db, engine, handle, invocation } = fixture("continue-after-retry");
     const result = await engine.executePromptAsync("Ship both PRs", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle);
     expect(invocation).toHaveBeenCalledTimes(2);
-    expect(invocation.mock.calls[1][4].prompt).toContain("Before claiming complete, verify EVERY action");
+    const firstPrompt = invocation.mock.calls[0][4].prompt.split("[Agent Bridge outcome]")[1]?.split("\n[Agent Bridge")[0];
+    const retryPrompt = invocation.mock.calls[1][4].prompt.split("[Agent Bridge missing outcome reconciliation]")[1];
+    expect.soft(firstPrompt).toMatch(/continue only for (?:a )?bounded external or timed wait/i);
+    expect.soft(firstPrompt).toMatch(/never .+checkpoint between local reads, edits, builds or tests/i);
+    expect(retryPrompt).toContain("Before claiming complete, verify EVERY action");
+    expect.soft(retryPrompt).toMatch(/continue only for (?:a )?bounded external or timed wait/i);
     expect(db.getRun("run-one").outcome_status).toBe("continue");
     expect(listRunContinuations(db)).toEqual([expect.objectContaining({
       originRunId: "run-one", state: "pending", reason: "CI pending, finish merge",
