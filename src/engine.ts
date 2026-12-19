@@ -84,7 +84,7 @@ import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecut
 import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
 import { linkScheduledOccurrenceRun, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
-import { SCRATCHPAD_GUIDANCE, prependAugmentContinuation, prependHandoffModel, prependProviderFallbackContinuation } from "./promptWrapping.js";
+import { CONTINUATION_WAIT_GUIDANCE, SCRATCHPAD_GUIDANCE, prependAugmentContinuation, prependHandoffModel, prependProviderFallbackContinuation } from "./promptWrapping.js";
 import {
   executionLaneCoordinator,
   confirmCancellation,
@@ -2067,21 +2067,20 @@ export class BridgeEngine {
     // the outcome command is advertised to eligible interactive Runs.
     const continuationPrompt = canContinue && !canOutcome ? [
       "[Agent Bridge continuation]",
-      "If required bounded work is still pending and keeping this Run open is impractical, request a same-session continuation instead of promising to check later:",
+      CONTINUATION_WAIT_GUIDANCE,
       '"$AGENT_BRIDGE_WAIT_COMMAND" --after-seconds 60 --reason "<what to re-check>"',
-      "Do not use continuation for user input/approval or unbounded monitoring.",
       "",
     ].join("\n") : "";
     const outcomePrompt = canOutcome ? [
       "[Agent Bridge outcome]",
       "Before ending this Run, you MUST call \"$AGENT_BRIDGE_OUTCOME_COMMAND\" exactly once with a final disposition of the original user intent:",
       "Before claiming complete, compare EVERY requested action in the original user intent with what was actually done and verified (including tests, review, merge, release or deployment if requested).",
-      "Do not count plans, attempts, unverified claims, or ACP end_turn as completed work. If anything authorised remains, finish it, request bounded continue, or report a genuine blocker.",
+      "Do not count plans, attempts, unverified claims, or ACP end_turn as completed work.",
+      CONTINUATION_WAIT_GUIDANCE,
       "  complete --evidence \"<verified outcome>\"  (all authorised work finished)",
-      "  continue --after-seconds 60 --reason \"<remaining work and next action>\"  (work remains; bounded continuation is necessary)",
-      "  continue --at \"<RFC 3339 time with Z or offset, up to 7 days ahead>\" --reason \"<what to re-check>\"  (unfinished work of this task must wake once later; not a new routine or recurring task)",
+      "  continue --after-seconds 60 --reason \"<wait and next action>\"  (short wait)",
+      "  continue --at \"<RFC 3339 time with Z or offset, up to 7 days ahead>\" --reason \"<what to re-check>\"  (one later wake for this same task, not a new routine)",
       "  blocked --reason \"<specific genuine blocker>\"  (user action/authority or an unresolvable obstacle is required)",
-      "Prefer finishing work and bounded waits within this Run. Failed CI or a pending bounded operation is not itself a terminal blocker.",
       "A normal final response and ACP end_turn do not count as an objective outcome.",
       "",
     ].join("\n") : "";
@@ -2597,9 +2596,9 @@ export class BridgeEngine {
           "The previous provider turn ended without a required objective disposition.",
           "Do not repeat earlier work or side effects. Reconcile the ORIGINAL user intent against evidence already gathered.",
           "Report the outcome now using \"$AGENT_BRIDGE_OUTCOME_COMMAND\" with exactly one of:",
-          "complete --evidence \"<verified result>\"; continue --after-seconds 60|--at \"<timestamp>\" --reason \"<remaining work>\"; blocked --reason \"<genuine blocker>\".",
+          "complete --evidence \"<verified result>\"; continue --after-seconds 60|--at \"<timestamp>\" --reason \"<wait and next action>\"; blocked --reason \"<genuine blocker>\".",
           "This is the only reconciliation attempt. Before claiming complete, verify EVERY action in the ORIGINAL user request against actual evidence; plans, attempts, and unverified results are not completion.",
-          "Do not claim completion while work remains; use continue for bounded unfinished work or blocked for a genuine obstacle.",
+          "Do not claim completion while work remains. Use continue only for a bounded external or timed wait; report a genuine obstacle as blocked.",
           "After calling the helper, provide a complete, accurate user-facing final answer reflecting the actual current outcome, including any correction to your previous answer.",
         ].join("\n");
         const followup = await this._buildPromptForCli(
