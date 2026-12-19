@@ -35,6 +35,17 @@ Maintain **model action → current code/transaction guard → real implementati
 | `OutputDelivery`: `Start`, `Stop`, `Finish`, `Settle` | `src/fileOutput.ts` `uploadOutputFiles` `canPublish` checks and retention marker functions. | `test/fileOutput.test.ts`, `test/fileOutputRetentionInvariant.test.ts` | Transport send already in-flight, crash before deletion/marker, TTL and filesystem failures |
 | `SlackReadiness`: socket/flush/restart/age | `src/slackStatus.ts` `SlackStatusWriter.transition/stop` and `isSlackStatusCurrent` identity/generation/time check. | `test/slackConfigStatus.test.ts` | Connected observation is not a live socket, cross-process status ordering and network connectivity |
 
+## Durable Workstream change projection (#1453)
+
+The event log is written in the same SQLite transaction as the existing Run
+admission/settlement, continuation state and question receipt; it neither
+authorizes nor executes them. The outward state classifier is shared with
+current-status readback. Artifact metadata is published only after the exact
+Run settles successfully; the existing artifact owner still decides whether
+bytes are currently readable. No modeled authority, lease, ownership or
+transition guard changes. The event replay, rollback and cursor-gap checks
+live in the executable log and MCP suites, not the lifecycle models.
+
 ## Host execution admission (#1169)
 
 `src/executionCapacity.ts::withExecutionCapacity` owns the atomic host-slot acquire/heartbeat/release. ACP reserves the exact slot before persisting the Run, queue link, occurrence and transcript; BridgeEngine reuses that claim across attempts. Host slots are released with their exact claim owner, independent of detached descendants. An expired claim held by a live owner is not evicted. `test/executionCapacity.test.ts` covers failed SQLite deletes for a Run and a `/btw` side execution.

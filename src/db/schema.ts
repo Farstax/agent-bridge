@@ -254,11 +254,11 @@ const DEFAULT_MIGRATIONS: readonly Migration[] = [
     if (role !== "interactive") return;
     db.exec(`
       CREATE TABLE workstream_change_events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL,
+        workspace TEXT NOT NULL, seq INTEGER NOT NULL,
         workstream_id TEXT NOT NULL, event_id TEXT NOT NULL,
-        name TEXT NOT NULL, at_ms INTEGER NOT NULL, data_json TEXT NOT NULL
-      );
-      CREATE INDEX workstream_change_workspace_seq ON workstream_change_events(workspace, seq);
+        name TEXT NOT NULL, at_ms INTEGER NOT NULL, data_json TEXT NOT NULL,
+        PRIMARY KEY (workspace, seq)
+      ) WITHOUT ROWID;
       CREATE INDEX workstream_change_expiry ON workstream_change_events(at_ms);
       INSERT INTO settings (key, value) VALUES ('workstream-event-epoch', lower(hex(randomblob(16))));
     `);

@@ -1,4 +1,3 @@
-import { recordWorkstreamStateChange, workstreamRunState } from "../workstreamChangeProjection.js";
 /**
  * Architecture invariant (#1169): one Bridge Core execution policy for
  * Telegram, Discord, Slack, Desk/outward ACP, routines and continuations.
@@ -45,6 +44,7 @@ import { getCachedAvailableCliKinds } from "../interactiveCliAuth.js";
 import { getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
+import { recordWorkstreamStateChange, workstreamRunState, type WorkstreamState } from "../workstreamChangeProjection.js";
 import { queuedHistoryRevisions, rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedMcpOrigin, recordOutwardMcpTurn } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { discardDeskRunArtifacts, listDeskArtifacts, retainDeskArtifacts } from "./artifacts.js";
@@ -131,7 +131,7 @@ export interface OutwardAcpPromptExecutor {
 }
 
 /** Truthful Workstream state, derived only from durable Run records (#1101). */
-export type OutwardWorkstreamState = "running" | "waiting" | "attention" | "failed" | "cancelled" | "expired" | "idle";
+export type OutwardWorkstreamState = WorkstreamState;
 
 export interface OutwardWorkstreamStatus {
   state: OutwardWorkstreamState;
@@ -498,7 +498,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const providerIsAvailable = (provider: BotKind): boolean => availableProviders
       ? availableProviders.has(provider)
       : isProviderAvailable?.(provider) ?? true;
-    const { state, run, wait, lastWait } = workstreamRunState(db, session, continuations);
+    const { state, run } = workstreamRunState(db, session, continuations);
     const storedProvider = getStoredCliPreference(db, this.identity(session));
     const selectedProvider = this.selectedProvider(session);
     return {

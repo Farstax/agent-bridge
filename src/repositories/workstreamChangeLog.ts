@@ -48,8 +48,12 @@ export class WorkstreamChangeLog {
       }
     })();
     this.db.prepare(`INSERT INTO workstream_change_events
-      (workspace, workstream_id, event_id, name, at_ms, data_json) VALUES (?, ?, ?, ?, ?, ?)`)
-      .run(workspace, workstreamId, randomUUID(), event.name, now, JSON.stringify(data));
+      (workspace, seq, workstream_id, event_id, name, at_ms, data_json)
+      SELECT ?, 1 + MAX(
+        COALESCE((SELECT MAX(seq) FROM workstream_change_events WHERE workspace = ?), 0),
+        COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?), 0)
+      ), ?, ?, ?, ?, ?`)
+      .run(workspace, workspace, prunedKey(workspace), workstreamId, randomUUID(), event.name, now, JSON.stringify(data));
   }
 
   private saved(key: string): string | undefined {
@@ -89,8 +93,7 @@ export class WorkstreamChangeLog {
       const rows = this.db.prepare(`SELECT seq, event_id, name, at_ms, data_json FROM workstream_change_events
         WHERE workspace = ? AND seq > ?${where} ORDER BY seq LIMIT ?`)
         .all(workspace, boundary.seq, ...params, limit + 1) as Row[];
-      const cutoff = now - Math.min(WORKSTREAM_EVENT_RETENTION_MS, input.maxAgeMs ?? WORKSTREAM_EVENT_RETENTION_MS);
-      if (rows.some(row => row.at_ms < cutoff)) return atHead(true);
+      if (input.maxAgeMs !== undefined && rows.some(row => row.at_ms < now - input.maxAgeMs!)) return atHead(true);
       const hasMore = rows.length > limit;
       const page = rows.slice(0, limit);
       const tail = page.at(-1);
@@ -106,11 +109,21 @@ export class WorkstreamChangeLog {
   prune(now = Date.now()): void {
     const cutoff = now - WORKSTREAM_EVENT_RETENTION_MS;
     this.db.transaction(() => {
-      this.db.prepare(`INSERT INTO settings(key, value)
-        SELECT 'workstream-event-pruned:' || workspace, CAST(MAX(seq) AS TEXT)
-         FROM workstream_change_events WHERE at_ms < ? GROUP BY workspace
-        ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(settings.value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)`).run(cutoff);
-      this.db.prepare("DELETE FROM workstream_change_events WHERE at_ms < ?").run(cutoff);
+      // Only advance the floor through an expired prefix: a time correction
+      // may put an older timestamp after an event still within retention.
+      this.db.prepare(`WITH first_retained AS (
+          SELECT workspace, MIN(seq) AS seq FROM workstream_change_events WHERE at_ms >= ? GROUP BY workspace
+        )
+        INSERT INTO settings(key, value)
+        SELECT 'workstream-event-pruned:' || events.workspace, CAST(MAX(events.seq) AS TEXT)
+         FROM workstream_change_events events LEFT JOIN first_retained retained ON retained.workspace = events.workspace
+         WHERE events.at_ms < ? AND (retained.seq IS NULL OR events.seq < retained.seq)
+         GROUP BY events.workspace
+        ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(settings.value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT)`).run(cutoff, cutoff);
+      this.db.prepare(`DELETE FROM workstream_change_events AS event
+        WHERE event.at_ms < ? AND event.seq <= COALESCE((
+          SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'workstream-event-pruned:' || event.workspace
+        ), 0)`).run(cutoff);
     }).immediate();
   }
 }

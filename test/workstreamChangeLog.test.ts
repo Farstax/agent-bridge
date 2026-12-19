@@ -49,3 +49,55 @@ it("retains events for seven full days, and reports a gap after pruning", () => 
     expect(log.poll("/a", { cursor: result.cursor }, start + 7 * day + 1)).toMatchObject({ events: [], truncated: false });
   } finally { db.close(); }
 });
+
+it("does not reuse event IDs after branch restore or accept a previous hosting incarnation", () => {
+  const db = openDb(":memory:", { databaseRole: "interactive" });
+  try {
+    const log = new WorkstreamChangeLog(db.raw);
+    const oldHost = log.poll("/a", { cursor: null, incarnation: "old-host" }, start);
+    log.append("/a", sample("one"), start);
+    const sameHost = log.poll("/a", { cursor: oldHost.cursor, incarnation: "old-host" }, start);
+    expect(sameHost.events).toHaveLength(1);
+    expect(log.poll("/a", { cursor: sameHost.cursor, incarnation: "new-host" }, start)).toMatchObject({ events: [], truncated: true });
+
+    const beforeFork = log.poll("/a", { cursor: null }, start);
+    log.append("/a", sample("abandoned"), start + 1);
+    const abandoned = log.poll("/a", { cursor: beforeFork.cursor }, start + 1);
+    db.raw.exec("DELETE FROM workstream_change_events WHERE seq = 2");
+    log.append("/a", sample("replacement"), start + 1);
+    expect(log.poll("/a", { cursor: abandoned.cursor }, start + 1)).toMatchObject({ events: [], truncated: true });
+    const after = log.poll("/a", { cursor: beforeFork.cursor }, start + 1);
+    expect(after.events[0].eventId).not.toBe(abandoned.events[0].eventId);
+  } finally { db.close(); }
+});
+
+it("keeps log writes atomic with the source owner and starts existing Workspaces without fabricated history", () => {
+  const db = openDb(":memory:", { databaseRole: "interactive" });
+  try {
+    // Existing migrated Workstreams and Runs are not backfilled.
+    db.raw.prepare("INSERT INTO outward_acp_sessions(session_id, conversation_id, cwd) VALUES ('workstream-a','conversation-a','/a')").run();
+    db.insertRun("historical-run", { surfaceIdentity: "acp:outward", chatKey: "conversation-a" }, "codex");
+    expect(new WorkstreamChangeLog(db.raw).poll("/a", { cursor: "0" }, start).events).toEqual([]);
+    expect(() => db.runInTransaction(() => {
+      db.updateRunCompleted("historical-run", "private output", "provider-session");
+      new WorkstreamChangeLog(db.raw).append("/a", sample("historical-run"), start);
+      throw new Error("rollback");
+    })).toThrow("rollback");
+    expect(db.getRun("historical-run").status).toBe("running");
+    expect(new WorkstreamChangeLog(db.raw).poll("/a", { cursor: "0" }, start).events).toEqual([]);
+  } finally { db.close(); }
+});
+
+it("never prunes a replay past an in-retention entry when wall time moves backwards", () => {
+  const db = openDb(":memory:", { databaseRole: "interactive" });
+  try {
+    const log = new WorkstreamChangeLog(db.raw);
+    const cursor = log.poll("/a", { cursor: null }, start).cursor;
+    log.append("/a", sample("retained-first"), start + day);
+    log.append("/a", sample("older-timestamp-next"), start);
+    log.prune(start + 7 * day + 1);
+    const page = log.poll("/a", { cursor }, start + 7 * day + 1);
+    expect(page.truncated).toBe(false);
+    expect(page.events.map(event => event.data.runId)).toEqual(["retained-first", "older-timestamp-next"]);
+  } finally { db.close(); }
+});

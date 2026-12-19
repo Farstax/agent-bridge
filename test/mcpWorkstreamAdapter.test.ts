@@ -6,6 +6,7 @@ import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/typ
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
+import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
 import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
 import { requestRunContinuation } from "../src/runContinuation.js";
@@ -245,8 +246,13 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const a = await connect({ events: true });
     const first = await a.call("list_events", { cursor: null });
     expect(first.isError).toBe(false);
-    const accepted = await send(a, "hold:durable-feed", "durable-feed");
-    const id = accepted.body.workstreamId;
+    // The fixture supplies the durable Workstream up front; repository
+    // materialization is not a prerequisite for polling or Run settlement.
+    const id = "durable-feed-workstream";
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try { new OutwardAcpSessionRepository(db.raw).create({ sessionId: id, conversationId: id, cwd: root }); }
+    finally { db.close(); }
+    expect((await a.call("send_message", { workstreamId: id, message: "hold:durable-feed", requestId: "durable-feed" })).isError).toBe(false);
     const { result } = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: id, cwd: root });
     const { runId } = result.status.lastRun;
     const conversationId = result.workstream.conversationId;
@@ -259,7 +265,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       expect(before.body.events[0].data).toMatchObject({ from: "idle", to: "running" });
       await a.client.close();
       release("durable-feed");
-      const b = await connect({ events: true });
+      const b = await connect({ events: true, fallback: true });
       const current = await waitFor(async () => {
         const status = (await b.call("get_workstream", { workstreamId: id, requestId: "durable-feed" })).body;
         return status.status?.state === "idle" ? status : undefined;
@@ -272,6 +278,17 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       expect(JSON.stringify(events)).not.toMatch(/private-no-feed|hold:durable-feed/);
       expect(events[2].data).toMatchObject({ from: "running", to: "idle" });
       expect((await b.call("list_events", { cursor: before.body.cursor })).body.events).toEqual(events);
+      const failedBaseline = (await b.call("list_events", { cursor: null })).body.cursor;
+      await b.call("send_message", { workstreamId: id, message: "fixture terminal failure", requestId: "durable-failure" });
+      const failed = await waitFor(async () => {
+        const status = (await b.call("get_workstream", { workstreamId: id, requestId: "durable-failure" })).body;
+        return status.status?.state === "failed" ? status : undefined;
+      });
+      const failedEvents = (await b.call("list_events", { cursor: failedBaseline })).body.events;
+      expect(failedEvents.filter((event: any) => event.name === "workstream.run.failed")).toEqual([
+        expect.objectContaining({ data: expect.objectContaining({ runId: failed.status.lastRun.runId, state: "failed" }) }),
+      ]);
+      expect(JSON.stringify(failedEvents)).not.toContain("fixture terminal failure");
     } finally {
       release("durable-feed");
       await cleanOutputDir(dir);

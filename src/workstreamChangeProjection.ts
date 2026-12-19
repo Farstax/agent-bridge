@@ -22,7 +22,7 @@ export function workstreamRunState(db: BridgeDb, session: OutwardAcpSessionRecor
   else if (run?.status === "failed") state = "failed";
   else if (run?.status === "cancelled") state = "cancelled";
   else if (run?.outcome_status === "blocked") state = "attention";
-  return { state, run: run as typeof latest, wait, lastWait };
+  return { state, run: run as typeof latest };
 }
 
 export function outwardEventSession(db: BridgeDb, surface: string | undefined | null, conversationId: string) {
@@ -32,15 +32,15 @@ export function outwardEventSession(db: BridgeDb, surface: string | undefined | 
   return session ? new OutwardAcpSessionRepository(db.raw).get(session) : null;
 }
 
-function stateFor(db: BridgeDb, session: OutwardAcpSessionRecord): WorkstreamState {
+function currentWorkstreamState(db: BridgeDb, session: OutwardAcpSessionRecord) {
   return workstreamRunState(db, session, listRunContinuations(db, OUTWARD_ACP_SURFACE)
-    .filter((item) => item.chatKey === session.conversationId && (item.outward?.sessionId ?? item.outwardSessionId) === session.sessionId)).state;
+    .filter((item) => item.chatKey === session.conversationId && (item.outward?.sessionId ?? item.outwardSessionId) === session.sessionId));
 }
 
 export function workstreamEventFacts(db: BridgeDb, session: OutwardAcpSessionRecord, runId?: string) {
   return {
     workstreamId: session.sessionId, ...(runId === undefined ? {} : { runId }),
-    state: stateFor(db, session), historyRevision: queuedHistoryRevisions(db, [session])[0],
+    state: currentWorkstreamState(db, session).state, historyRevision: queuedHistoryRevisions(db, [session])[0],
   };
 }
 
@@ -59,11 +59,10 @@ export function recordWorkstreamStateChange<T>(
   active.add(id);
   try {
     return db.runInTransaction(() => {
-      const from = stateFor(db, session);
+      const { state: from } = currentWorkstreamState(db, session);
       const result = operation();
-      const to = stateFor(db, session);
+      const { state: to, run } = currentWorkstreamState(db, session);
       if (to !== from) {
-        const { run } = workstreamRunState(db, session, []);
         new WorkstreamChangeLog(db.raw).append(session.cwd, {
           name: "workstream.state.changed", data: {
             workstreamId: id, ...(run ? { runId: run.run_id } : {}), state: to, from, to,
