@@ -1551,7 +1551,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         ? [...observedProviderFailures.filter(failure => failure.reason !== terminalProviderFailure.reason), terminalProviderFailure]
         : observedProviderFailures;
       const nextStep = terminalProviderFailure && providerFailures.length === 2
-        ? "Wait for the provider limit to reset or reconnect the affected fallback provider, then resume the remaining work."
+        ? "Wait for the provider limit to reset or reconnect the provider that needs authentication, then resume the remaining work."
         : exhaustedReason === "auth_required"
         ? "Reconnect the affected provider subscription, then resume the remaining work."
         : exhaustedReason === "capacity"
