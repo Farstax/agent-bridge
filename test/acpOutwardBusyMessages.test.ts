@@ -338,7 +338,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     } finally { observed.close(); }
     // Ignore this receipt; a different ACP connection reconciles solely
     // from durable history. Identical text must not merge the two identities.
-    void prompt(a, sid, "steered submission", { ...OPT_IN, "agent-bridge/request-id": "timestamp-steered-002" });
+    const ignoredReceipt = prompt(a, sid, "steered submission", { ...OPT_IN, "agent-bridge/request-id": "timestamp-steered-002" }).catch(() => undefined);
     const history = await waitFor(async () => {
       const messages = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
       return messages.filter((item: any) => item.role === "user" && item.text === "steered submission" && item.state === "complete").length === 2
@@ -346,6 +346,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     });
     release("steer");
     await first;
+    await ignoredReceipt;
     expect(history.filter((item: any) => item.role === "user" && item.text === "steered submission")).toEqual([
       expect.objectContaining({ state: "complete", operationId: "timestamp-steered-001", collaborationOrigin: { kind: "mcp", title: "Muse" } }),
       expect.objectContaining({ state: "complete", operationId: "timestamp-steered-002" }),
