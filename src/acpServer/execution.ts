@@ -1223,13 +1223,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // Persist the real client operation ID in the same transaction as
           // the user turn. This metadata is for Desk reconciliation only and
           // never changes provider context, transcript text or execution.
-          const requestPrefix = requestKey(input.session, "");
-          const operationId = queued
-            ? queued.key.startsWith(requestPrefix) ? queued.key.slice(requestPrefix.length) : undefined
-            : input.requestId;
-          if (operationId && /^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) {
-            db.setSetting(OUTWARD_USER_TURN_OPERATION_PREFIX + turnId, operationId);
-          }
+          const acceptedKey = queued?.key ?? (input.requestId ? requestKey(input.session, input.requestId) : undefined);
+          if (acceptedKey) recordOutwardUserOperation(db, input.session, turnId, acceptedKey);
           // The normal transcript replaces the display-only queue record atomically.
           if (queued) retireQueuedDisplay(db, queued.key);
         }
@@ -1882,7 +1877,12 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         if (verdict === "injected") {
           const turnIds = db.recordInjectedTurns(record.lane, rows, record.provider, { surfaceIdentity: OUTWARD_ACP_SURFACE });
           rows.forEach((injected, index) => {
-            if (injected.scheduledOccurrenceKey) recordOutwardMcpTurn(db, turnIds[index]!, readQueuedMcpOrigin(db, injected.scheduledOccurrenceKey));
+            const acceptedKey = injected.scheduledOccurrenceKey;
+            if (acceptedKey) {
+              const turnId = turnIds[index]!;
+              recordOutwardMcpTurn(db, turnId, readQueuedMcpOrigin(db, acceptedKey));
+              recordOutwardUserOperation(db, session, turnId, acceptedKey);
+            }
           });
         }
         if (verdict === "not_injected" || db.getSetting(queueReceiptKey(key))) return;
@@ -2117,6 +2117,14 @@ function clearSetting(db: BridgeDb, key: string): void {
 
 function requestKey(session: OutwardAcpSessionRecord, requestId: string): string {
   return `acp-request:${session.sessionId}:${requestId}`;
+}
+
+/** Preserve only a validated client ID from this session's accepted request. */
+function recordOutwardUserOperation(db: BridgeDb, session: OutwardAcpSessionRecord, turnId: number, key: string): void {
+  const prefix = requestKey(session, "");
+  if (!key.startsWith(prefix)) return;
+  const operationId = key.slice(prefix.length);
+  if (/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) db.setSetting(OUTWARD_USER_TURN_OPERATION_PREFIX + turnId, operationId);
 }
 
 function queueRunLinkKey(key: string): string { return `outward-queue-run:${key}`; }
