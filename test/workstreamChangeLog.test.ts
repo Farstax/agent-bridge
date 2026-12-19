@@ -101,3 +101,20 @@ it("never prunes a replay past an in-retention entry when wall time moves backwa
     expect(page.events.map(event => event.data.runId)).toEqual(["retained-first", "older-timestamp-next"]);
   } finally { db.close(); }
 });
+
+it("signals an explicit max-age gap without dropping newer eligible entries", () => {
+  const db = openDb(":memory:", { databaseRole: "interactive" });
+  try {
+    const log = new WorkstreamChangeLog(db.raw);
+    log.append("/a", sample("older"), start);
+    log.append("/a", sample("newer"), start + 1_000);
+    log.append("/a", sample("newest"), start + 1_001);
+    const time = start + 1_002;
+    const first = log.poll("/a", { cursor: "0", maxAgeMs: 50, maxEvents: 1 }, time);
+    expect(first.events.map(event => event.data.runId)).toEqual(["newer"]);
+    expect(first).toMatchObject({ truncated: true, hasMore: true, nextPollMs: 0 });
+    const next = log.poll("/a", { cursor: first.cursor, maxAgeMs: 50, maxEvents: 1 }, time);
+    expect(next.events.map(event => event.data.runId)).toEqual(["newest"]);
+    expect(next).toMatchObject({ truncated: false, hasMore: false, nextPollMs: 1_000 });
+  } finally { db.close(); }
+});

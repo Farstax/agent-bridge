@@ -90,18 +90,23 @@ export class WorkstreamChangeLog {
       const limit = input.maxEvents ?? 100;
       const where = (input.name ? " AND name = ?" : "") + (input.workstreamId ? " AND workstream_id = ?" : "");
       const params = [...(input.name ? [input.name] : []), ...(input.workstreamId ? [input.workstreamId] : [])];
+      const cutoff = input.maxAgeMs === undefined ? undefined : now - input.maxAgeMs;
       const rows = this.db.prepare(`SELECT seq, event_id, name, at_ms, data_json FROM workstream_change_events
-        WHERE workspace = ? AND seq > ?${where} ORDER BY seq LIMIT ?`)
-        .all(workspace, boundary.seq, ...params, limit + 1) as Row[];
-      if (input.maxAgeMs !== undefined && rows.some(row => row.at_ms < now - input.maxAgeMs!)) return atHead(true);
+        WHERE workspace = ? AND seq > ?${where}${cutoff === undefined ? "" : " AND at_ms >= ?"}
+        ORDER BY seq LIMIT ?`)
+        .all(workspace, boundary.seq, ...params, ...(cutoff === undefined ? [] : [cutoff]), limit + 1) as Row[];
       const hasMore = rows.length > limit;
       const page = rows.slice(0, limit);
       const tail = page.at(-1);
+      const watermark = hasMore && tail ? tail.seq : latest;
+      const truncated = cutoff !== undefined && Boolean(this.db.prepare(`SELECT 1 FROM workstream_change_events
+        WHERE workspace = ? AND seq > ? AND seq <= ?${where} AND at_ms < ? LIMIT 1`)
+        .get(workspace, boundary.seq, watermark, ...params, cutoff));
       return {
         events: page.map(row => ({ eventId: row.event_id, name: row.name,
           timestamp: new Date(row.at_ms).toISOString(), data: JSON.parse(row.data_json) })),
         cursor: hasMore && tail ? encode(tail.seq, tail.event_id) : atHead(false).cursor,
-        truncated: false, hasMore, nextPollMs: hasMore ? 0 : page.length ? 1_000 : 5_000,
+        truncated, hasMore, nextPollMs: hasMore ? 0 : page.length ? 1_000 : 5_000,
       };
     })();
   }

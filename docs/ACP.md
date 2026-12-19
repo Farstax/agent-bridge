@@ -398,7 +398,9 @@ wake service.
    Otherwise honor `nextPollMs`. Normal polls are paced per authorization;
    a fresh backlog cursor permits an immediate drain.
 4. `truncated: true` means a gap or invalid cursor, not that nothing happened.
-   Re-read authorized current state and resume from the returned fresh cursor.
+   Re-read authorized current state and resume from the returned cursor.
+   If you request a narrower `maxAgeMs`, the poll can return younger entries
+   and flag older matching entries it skipped at the same time.
 
 The five v1 event types cover completed/failed Runs, accepted collaboration
 questions, published artifacts from successful Runs and effective Workstream
