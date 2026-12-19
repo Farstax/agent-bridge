@@ -107,7 +107,7 @@ try {
       chatKey: session.conversationId, db, executionMode: resolveExecutionMode(provider, process.env), cwd: session.executionCwd ?? session.cwd,
     }),
   });
-  const connection = createOutwardAcpAgent({ sessions, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
+  const connection = createOutwardAcpAgent({ attachmentEnvelope: true, sessions, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
   await connection.closed;
 } finally {
   try {
