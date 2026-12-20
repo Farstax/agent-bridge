@@ -493,7 +493,7 @@ describe("outward ACP commands", () => {
     expect(db.updateRunCompleted("waiting-on-other-provider", "waiting", "claude-session")).toBe(true);
     persistProviderSession(db, identity, "claude", "claude-session", "waiting-on-other-provider");
 
-    expect((await list()).commands.find(entry => entry.name === "rotate")).toMatchObject({ requiresConfirmation: true });
+    expect((await list()).commands.find(entry => entry.name === "rotate")).toMatchObject({ requiresConfirmation: true, supportsExpectedProvider: true });
     await expect(run({ command: "rotate" })).rejects.toMatchObject({ code: -32602 });
     expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
     await expect(run({ command: "rotate", confirm: true })).resolves.toMatchObject({
@@ -512,6 +512,18 @@ describe("outward ACP commands", () => {
     expect(nativeSessionIds).toEqual([null, null]);
   });
 
+  it("does not stop or rotate a different provider than the caller confirmed", async () => {
+    const { run, db, exec } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    db.insertRun("new-provider-run", identity, "codex");
+    const stop = vi.spyOn(exec, "cancelActive").mockResolvedValue("confirmed");
+    persistProviderSession(db, identity, "codex", "keep-this-session");
+    const result = await run({ command: "rotate", confirm: true, argument: "provider:claude" }).catch(error => error);
+    expect(stop).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ code: -32602 });
+    expect(lookupProviderSession(db, identity, "codex")).toBe("keep-this-session");
+  });
+
   it("waits for the running execution to stop before clearing its binding", async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -522,7 +534,7 @@ describe("outward ACP commands", () => {
       agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "stop this Run" }] }));
     try {
       await vi.waitFor(() => expect(prompts).toHaveLength(1));
-      const rotate = run({ command: "rotate", confirm: true });
+      const rotate = run({ command: "rotate", confirm: true, argument: "provider:codex" });
       try {
         await new Promise((resolve) => setTimeout(resolve, 20));
         expect(lookupProviderSession(db, identity, "codex")).toBe("previous-session");
