@@ -751,8 +751,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return "pending";
   }
 
-  async cancelActive(session: OutwardAcpSessionRecord): Promise<OutwardStopResult> {
-    return this.cancelRun(session);
+  async cancelActive(session: OutwardAcpSessionRecord, expectedRunId?: string): Promise<OutwardStopResult> {
+    return this.cancelRun(session, "user", expectedRunId);
   }
 
   /** Release the durable Stop fence only on Core settlement proof. */

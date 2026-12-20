@@ -473,6 +473,27 @@ describe("outward ACP commands", () => {
     } finally { release(); }
   });
 
+  it.each(["archived", "successor"])("does not rotate after the observed Run stops and the Workstream changes: %s", async change => {
+    const { run, repo, exec, db } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    db.insertRun("rotate-observed", identity, "codex");
+    persistProviderSession(db, identity, "codex", "old-session");
+    vi.spyOn(exec, "cancelActive").mockImplementationOnce(async (_session, expectedRunId) => {
+      expect(expectedRunId).toBe("rotate-observed");
+      expect(db.updateRunCompleted("rotate-observed", "settled", "old-session")).toBe(true);
+      if (change === "archived") repo.update("s1", { archived: true });
+      else {
+        db.insertRun("rotate-successor", identity, "codex");
+        expect(db.updateRunCompleted("rotate-successor", "settled", "new-session")).toBe(true);
+        persistProviderSession(db, identity, "codex", "new-session", "rotate-successor");
+      }
+      return "confirmed";
+    });
+    await expect(run({ command: "rotate", confirm: true })).rejects.toMatchObject({ code: change === "archived" ? -32602 : -32002 });
+    expect(lookupProviderSession(db, identity, "codex")).toBe(change === "archived" ? "old-session" : "new-session");
+    expect(getHandoffReason(db, identity.surfaceIdentity, identity.chatKey, "codex")).toBeNull();
+  });
+
   it("refuses rotation without invalidating an ordinary continuation tied to the current native session", async () => {
     const { run, db, app } = setup();
     const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
