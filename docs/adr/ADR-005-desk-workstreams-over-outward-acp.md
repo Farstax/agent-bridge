@@ -196,6 +196,18 @@ Stop is unconfirmed. The
 `session/cancel` notification has no reply, so a client that needs the result
 uses `/stop`.
 
+**Rotate** is separate from Reset and Stop. The explicit `rotate` command
+(and the write-scoped MCP `rotate_workstream` tool) requires confirmation.
+It contains only the active Run through the existing cancellation path, then
+clears the selected provider's ordinary session binding under the Workstream
+mutation fence. The next Run on that provider uses the existing fresh history
+and working-notes seed. Rotation neither wipes notes nor discards accepted
+queued work and does not modify collaboration task bindings. It refuses before
+cancelling an active Run if a live continuation depends on the binding being
+cleared or a capacity wait owns the lane; leaving the continuation row alone
+would not preserve its authority. Under the fence it checks again before
+changing the binding.
+
 **Attachments** accepted into the queue are copied into the existing private,
 bounded, owner-marked retention before acceptance is acknowledged, survive the
 submitting connection, and are released only after the row settles. A queued

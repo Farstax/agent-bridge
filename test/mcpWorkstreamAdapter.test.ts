@@ -178,7 +178,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
   it("lists the original and artifact tools and accepts work durably before the provider finishes", async () => {
     const a = await connect();
     expect((await a.client.listTools()).tools.map((t) => t.name).sort())
-      .toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
+      .toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "rotate_workstream", "send_message", "stop_workstream"]);
 
     const sent = await send(a, "hold:one", "req-1");
     expect(sent.isError).toBe(false);
@@ -653,7 +653,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const instructions = client.getInstructions() ?? "";
     for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "owner's approval", "queued", "HOST-GUIDANCE-MARKER"]) expect(instructions).toContain(phrase);
     const tools = (await client.listTools()).tools;
-    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
+    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "rotate_workstream", "send_message", "stop_workstream"]);
     const send = tools.find((t) => t.name === "send_message")!.description ?? "";
     for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "queued", "HOST-GUIDANCE-MARKER"]) expect(send).toContain(phrase);
     // Generic by default: no product guidance and no hosting concepts.
@@ -720,7 +720,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     await Promise.all([server.connect(s), client.connect(c)]);
     cleanup.push(() => client.close());
     expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["get_workstream", "list_workstreams"]);
-    for (const [name, args] of [["create_workstream", {}], ["send_message", { workstreamId: "w", message: "x", requestId: "r" }], ["stop_workstream", { workstreamId: "w" }]] as const) {
+    for (const [name, args] of [["create_workstream", {}], ["send_message", { workstreamId: "w", message: "x", requestId: "r" }], ["stop_workstream", { workstreamId: "w" }], ["rotate_workstream", { workstreamId: "w", confirm: true }]] as const) {
       const result = await client.callTool({ name, arguments: args }).catch((error) => ({ isError: true, error }));
       expect(result.isError).toBe(true);
     }

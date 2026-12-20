@@ -7,12 +7,12 @@ import { connectWithAcpInitialization } from "./support/initializedAcpClient.js"
 import { openDb, type BridgeDb } from "../src/db.js";
 import { getHandoffReason } from "../src/handoffState.js";
 import { readScratch, writeScratch } from "../src/scratchpad.js";
-import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
+import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { effortSettingKey, resolveEffort } from "../src/effort.js";
 import { readModelPreference } from "../src/bridge.js";
 import { clearAcpSessionConfigSnapshot, replaceAcpSessionConfigSnapshot } from "../src/acp/sessionConfig.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
-import { listRunContinuations, requestRunContinuation } from "../src/runContinuation.js";
+import { listRunContinuations, ordinaryWakeBindingAuthorised, requestRunContinuation } from "../src/runContinuation.js";
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
 import { AcpCommands, type AcpCommandOptions } from "../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
@@ -54,6 +54,7 @@ function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>
     update: (id, c) => repo.update(id, c),
   };
   const prompts: string[] = [];
+  const nativeSessionIds: Array<string | null | undefined> = [];
   const attachmentPaths: string[][] = [];
   const attachmentContents: string[][] = [];
   const attachmentRunIds: Array<string | undefined> = [];
@@ -71,6 +72,7 @@ function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>
     createEngine: (_s, provider) => ({
       executeSurfaceNeutralTurn: async (input) => {
         prompts.push(input.prompt);
+        nativeSessionIds.push(input.sessionId);
         attachmentPaths.push(input.attachments ?? []);
         attachmentContents.push((input.attachments ?? []).map((path) => readFileSync(path, "utf8")));
         attachmentRunIds.push(input.runId);
@@ -88,7 +90,7 @@ function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>
   const list = () => connectWithAcpInitialization(acp.client({ name: "generic" }), app, (agent) =>
     agent.request<{ commands: Array<{ name: string; available: boolean; reason?: string; route: string }> }>(
       WORKSTREAM_METHODS.commands, { sessionId: "s1", cwd: root }));
-  return { root, db, repo, exec, app, run, list, prompts, btwCalls, attachmentPaths, attachmentContents, attachmentRunIds };
+  return { root, db, repo, exec, app, run, list, prompts, nativeSessionIds, btwCalls, attachmentPaths, attachmentContents, attachmentRunIds };
 }
 
 describe("outward ACP commands", () => {
@@ -406,7 +408,7 @@ describe("outward ACP commands", () => {
   }
 
   it("rotates only the native session and retains conversation and working notes", async () => {
-    const { run, app, db, list } = setup();
+    const { run, app, db, list, nativeSessionIds } = setup();
     const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
     const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
     db.insertRun("seed-notes", identity, "codex");
@@ -421,6 +423,14 @@ describe("outward ACP commands", () => {
     const history = db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity);
     expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
 
+    db.insertRun("waiting-on-other-provider", identity, "claude");
+    const other = requestRunContinuation(db, {
+      originRunId: "waiting-on-other-provider", ...identity, provider: "claude",
+      afterSeconds: 60, reason: "Continue separately", outwardSessionId: "s1",
+    });
+    expect(db.updateRunCompleted("waiting-on-other-provider", "waiting", "claude-session")).toBe(true);
+    persistProviderSession(db, identity, "claude", "claude-session", "waiting-on-other-provider");
+
     expect((await list()).commands.find(entry => entry.name === "rotate")).toMatchObject({ requiresConfirmation: true });
     await expect(run({ command: "rotate" })).rejects.toMatchObject({ code: -32602 });
     expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
@@ -432,6 +442,35 @@ describe("outward ACP commands", () => {
     expect(getHandoffReason(db, identity.surfaceIdentity, identity.chatKey, "codex")).toBe("manual_rotate");
     expect(readScratch(db.raw, identity)).toEqual(scratch);
     expect(db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity)).toEqual(history);
+    expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find(wake => wake.id === other.id)?.state).toBe("pending");
+    expect(ordinaryWakeBindingAuthorised(db, other, "claude-session", lookupProviderSession(db, identity, "claude"))).toBe(true);
+
+    await connectWithAcpInitialization(acp.client({ name: "after-rotate" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "after rotate" }] }));
+    expect(nativeSessionIds).toEqual([null, null]);
+  });
+
+  it("waits for the running execution to stop before clearing its binding", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { run, app, db, prompts } = setup({ gate });
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    persistProviderSession(db, identity, "codex", "previous-session");
+    const running = connectWithAcpInitialization(acp.client({ name: "active-rotate" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "stop this Run" }] }));
+    try {
+      await vi.waitFor(() => expect(prompts).toHaveLength(1));
+      const rotate = run({ command: "rotate", confirm: true });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(lookupProviderSession(db, identity, "codex")).toBe("previous-session");
+      } finally {
+        release();
+      }
+      expect((await running).stopReason).toBe("cancelled");
+      await expect(rotate).resolves.toMatchObject({ command: "rotate", session: { state: "fresh_on_next_run" } });
+      expect(lookupProviderSession(db, identity, "codex")).toBeNull();
+    } finally { release(); }
   });
 
   it("refuses rotation without invalidating an ordinary continuation tied to the current native session", async () => {

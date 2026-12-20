@@ -15,6 +15,7 @@ import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionR
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { OUTWARD_ACP_SURFACE, type OutwardStopResult, type OutwardWorkstreamControl } from "./execution.js";
 import { clearQueuedDisplay } from "./queuedDisplay.js";
+import { assertOutwardSessionRotatable, rotateOutwardProviderSession } from "./workstreamLifecycle.js";
 
 /**
  * Optional ACP commands use existing Bridge owners. Commands with a standard
@@ -67,10 +68,14 @@ export interface AcpCommandResult {
   effectiveValue?: string;
   /** `/stop` only: `pending` means Stop was requested but the Run is not yet confirmed ended. */
   stop?: OutwardStopResult;
+  /** Rotate only: no native session is created until the next authorised Run. */
+  session?: { state: "fresh_on_next_run"; provider: BotKind };
+  kept?: readonly ["history", "working_notes", "collaboration_context", "pending_work"];
 }
 
 export interface AcpCommandControl extends OutwardWorkstreamControl {
   cancel(session: OutwardAcpSessionRecord): Promise<OutwardStopResult>;
+  cancelActive(session: OutwardAcpSessionRecord): Promise<OutwardStopResult>;
   /** Run `operation` holding the Workstream lane; throws busy when a Run holds it. */
   withIdleLane<T>(session: OutwardAcpSessionRecord, operation: () => T): T;
   btw?(session: OutwardAcpSessionRecord, provider: BotKind, prompt: string): Promise<string>;
@@ -106,6 +111,7 @@ const DEFINITIONS: readonly Definition[] = [
     route: "run",
     requiresConfirmation: true,
   },
+  { name: "rotate", description: "Start fresh on the next Run; keep history, working notes and pending work", route: "run", requiresConfirmation: true },
   { name: "models", description: "Switch model", route: "run", selectable: true },
   { name: "effort", description: "Switch reasoning effort", route: "run", selectable: true },
   {
@@ -244,6 +250,31 @@ export class AcpCommands {
           return reset;
         });
         return { command: name, text: result && "text" in result ? result.text : "Session reset." };
+      }
+      case "rotate": {
+        if (request.confirm !== true) {
+          throw acp.RequestError.invalidParams({ field: "confirm" }, "/rotate stops any active Run and keeps history and working notes; resend with confirm: true");
+        }
+        if (session.archived) throw acp.RequestError.invalidParams({ field: "sessionId" }, "archived Workstream cannot be rotated");
+        const target = provider;
+        assertOutwardSessionRotatable(db, session, target);
+        // Unlike Reset/Stop, only contain the active Run. The owner did not
+        // authorise discarding the Workstream's accepted queue or other wakes.
+        if (await control.cancelActive(session) !== "confirmed") {
+          throw new acp.RequestError(-32002, "/rotate cannot proceed until the running execution confirms Stop", { sessionId: session.sessionId });
+        }
+        return control.withIdleLane<AcpCommandResult>(session, () => {
+          if (this.provider(session) !== target) {
+            throw new acp.RequestError(-32002, "Workstream provider changed before Rotate; inspect its status and confirm again", { sessionId: session.sessionId });
+          }
+          rotateOutwardProviderSession(db, session, target);
+          return {
+            command: name,
+            text: "The next Run on this provider starts a fresh session with the Workstream’s history and working notes. Collaboration context and other pending work were kept.",
+            session: { state: "fresh_on_next_run", provider: target },
+            kept: ["history", "working_notes", "collaboration_context", "pending_work"],
+          };
+        });
       }
       case "cli":
       case "switch": {

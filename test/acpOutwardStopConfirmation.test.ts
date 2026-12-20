@@ -140,6 +140,7 @@ describe("outward ACP Stop confirmation", () => {
       expect(stop.text).toContain("not yet confirmed");
       expect(stop.text).not.toMatch(/was cancelled|confirmed\. No/);
       await expect(commands.run(f.session, { command: "reset", confirm: true })).rejects.toMatchObject({ code: -32002 });
+      await expect(commands.run(f.session, { command: "rotate", confirm: true })).rejects.toMatchObject({ code: -32002 });
       f.release();
       await first;
       const after = await commands.run(f.session, { command: "stop" });
