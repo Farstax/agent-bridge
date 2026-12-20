@@ -83,10 +83,18 @@ afterEach(async () => {
 
 
 it("projects numbers-only retained occupancy for the currently bound Workstream session", async () => {
-  const a = await connect({ fallback: true });
-  const create = async () => (await a.call("create_workstream", {})).body.workstreamId as string;
+  const a = await connect();
+  const create = async () => {
+    const result = await a.call("create_workstream", {});
+    expect(result.isError, JSON.stringify(result.raw) + a.rpc.stderr).toBe(false);
+    return result.body.workstreamId as string;
+  };
   const id = await create(), sibling = await create();
-  const status = async (sessionId = id) => (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId, cwd: root })).result;
+  const status = async (sessionId = id) => {
+    const response = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId, cwd: root });
+    expect(response.error, JSON.stringify(response) + a.rpc.stderr).toBeUndefined();
+    return response.result;
+  };
   const read = async (workstreamId = id) => (await a.call("get_workstream", { workstreamId })).body.status.context;
   const conversation = (await status()).workstream.conversationId as string;
   const siblingConversation = (await status(sibling)).workstream.conversationId as string;
