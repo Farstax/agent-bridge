@@ -813,7 +813,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     try {
       const rows = retained.raw.prepare("SELECT data_json FROM workstream_change_events WHERE name = 'workstream.session.rotated'")
         .pluck().all() as string[];
-      expect(rows.map(row => JSON.parse(row))).toEqual([{ workstreamId: id, initiator: "mcp", provider: "codex", context: null }]);
+      expect(rows.map(row => JSON.parse(row))).toEqual([{ workstreamId: id, initiator: "mcp", initiatorEvidence: "adapter_report", provider: "codex", context: null }]);
     } finally { retained.close(); }
   }, 60000);
 

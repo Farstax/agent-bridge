@@ -474,7 +474,7 @@ describe("outward ACP commands", () => {
     await run({ command, confirm: true, _meta: { "agent-bridge/rotate-origin": "desk_acp" } });
     await expect(read()).resolves.toMatchObject({ status: { context: null } });
     expect(rotateAudits(db)).toEqual(command === "rotate" ? [{
-      workstreamId: "s1", initiator: "desk_acp", provider: "codex", context: { used: 123_000, size: 250_000, observedAt },
+      workstreamId: "s1", initiator: "desk_acp", initiatorEvidence: "adapter_report", provider: "codex", context: { used: 123_000, size: 250_000, observedAt },
     }] : []);
   });
 
@@ -483,7 +483,7 @@ describe("outward ACP commands", () => {
     const log = new WorkstreamChangeLog(db.raw);
     const before = log.poll(root, { cursor: null });
     await run({ command: "rotate", confirm: true });
-    expect(rotateAudits(db)).toEqual([{ workstreamId: "s1", initiator: "acp", provider: "codex", context: null }]);
+    expect(rotateAudits(db)).toEqual([{ workstreamId: "s1", initiator: "acp", initiatorEvidence: "transport", provider: "codex", context: null }]);
     expect(log.poll(root, { cursor: before.cursor })).toEqual(before);
   });
 

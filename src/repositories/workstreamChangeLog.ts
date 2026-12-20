@@ -59,6 +59,7 @@ export class WorkstreamChangeLog {
     // separate namespace shares retention without affecting public cursors.
     this.appendRow(`audit:${workspace}`, workstreamId, "workstream.session.rotated", {
       workstreamId, initiator, provider,
+      initiatorEvidence: initiator === "acp" ? "transport" : "adapter_report",
       context: context && { used: context.used, size: context.size, observedAt: context.observedAt },
     }, Date.now());
   }
