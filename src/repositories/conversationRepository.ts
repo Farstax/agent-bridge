@@ -383,6 +383,9 @@ export class ConversationRepository {
       if (text.length <= available) {
         lines.push(label + text + "\n");
         remaining -= label.length + text.length + 1;
+      } else if (i < latestUser && candidates[i].role === "user") {
+        // Do not cut an older user instruction mid-thought at the total cap.
+        break;
       } else if (available > CONTEXT_TRUNCATED_MARKER.length) {
         const prefix = contextPrefix(text, available - CONTEXT_TRUNCATED_MARKER.length);
         const line = label + prefix + CONTEXT_TRUNCATED_MARKER + "\n";

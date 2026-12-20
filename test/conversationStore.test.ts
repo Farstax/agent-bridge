@@ -145,6 +145,20 @@ describe("buildConvContext", () => {
     expect(seed).not.toContain("outward secret marker");
   });
 
+  it("omits an older instruction rather than cutting it at the whole-seed boundary", () => {
+    const older = "older decision begins " + "a".repeat(350) + " older decision ends";
+    db.addConvTurn("chat:1", "user", older);
+    db.addConvTurn("chat:1", "user", "current objective");
+    db.addConvTurn("chat:1", "assistant", "a recent result " + "r".repeat(150));
+
+    const seed = db.buildConvContext("chat:1", 500);
+    expect(seed.length).toBeLessThanOrEqual(500);
+    expect(seed).toContain("User: current objective");
+    expect(seed).toContain("Assistant: a recent result");
+    expect(seed).not.toContain("older decision begins");
+    expect(db.getRecentConvTurns("chat:1", 3)[0].text).toBe(older);
+  });
+
   it("keeps the newest candidate window when history exceeds the default turn limit", () => {
     for (let i = 0; i < 250; i++) db.addConvTurn("chat:1", "user", `turn-${i}`);
     const context = db.buildConvContext("chat:1", 50_000);
