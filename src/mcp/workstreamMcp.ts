@@ -74,6 +74,7 @@ const eventPollOutput = {
 };
 
 export interface WorkstreamMcpOptions {
+  releaseIdentity?: { version: string; tag: string; commit: string } | null;
   /** Workspace directory the host authorizes; callers can never choose another. */
   cwd: string;
   /** Bound on waiting for durable admission before reporting `uncertain`. */
@@ -292,7 +293,7 @@ function contextOccupancy(value: unknown) {
 }
 
 export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
-  const { cwd } = options;
+  const { cwd, releaseIdentity } = options;
   const host = options.guidance?.trim();
   const offered = new Set<string>(options.tools ?? ALL_WORKSTREAM_TOOLS);
   if (!options.workstreamEvents) offered.delete("list_events");
@@ -301,8 +302,11 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     ? ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. This connection is read-only. Discover the available tools to inspect Workstream status, history, context, usage and retained artifacts."]
     : [COORDINATION_BRIEF, QUEUE_BRIEF];
   // The essential brief rides in send_message too: clients that ignore initialize instructions still read tool descriptions.
-  const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
-    { instructions: [...brief, host, offered.has("list_events") ? "Use list_events to read durable change references, using cursor null for future changes or cursor \"0\" to replay retained changes. Keep the returned cursor and respect nextPollMs. Use get_workstream or list_artifacts for authoritative details. This poll tool does not wake clients automatically." : null, options.observation && offered.has("get_workstream")
+  const server = new McpServer({ name: "agent-bridge", version: releaseIdentity?.version ?? "unknown" },
+    { capabilities: { experimental: { "agent-bridge/release-identity": releaseIdentity
+      ? { status: "available", tag: releaseIdentity.tag, commit: releaseIdentity.commit }
+      : { status: "unavailable" } } },
+      instructions: [...brief, host, offered.has("list_events") ? "Use list_events to read durable change references, using cursor null for future changes or cursor \"0\" to replay retained changes. Keep the returned cursor and respect nextPollMs. Use get_workstream or list_artifacts for authoritative details. This poll tool does not wake clients automatically." : null, options.observation && offered.has("get_workstream")
       ? "Subscribe to workstream:///{id} for change hints, then use get_workstream or list_artifacts. Reconnect by reading current state; notifications are not replayed." : null].filter(Boolean).join("\n\n") });
   const observation = offered.has("get_workstream") ? options.observation : undefined;
   if (observation) {

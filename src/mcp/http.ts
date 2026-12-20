@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { dirname, isAbsolute } from "node:path";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { z } from "zod";
+import { readInstalledReleaseIdentity } from "../releaseIdentity.js";
 import { createWorkstreamHttpSessions } from "./httpSessions.js";
 import { createWorkstreamMcpServer, createWorkstreamObservation, createWorkstreamPollFloor, READ_WORKSTREAM_TOOLS, type AcpPeer } from "./workstreamMcp.js";
 
@@ -57,6 +58,7 @@ export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath
     if (!policy.enabled || trust(policy) !== trust(initial)) throw new Error("Remote MCP authority withdrawn");
     return policy.mode;
   };
+  const releaseIdentity = readInstalledReleaseIdentity();
   const observation = createWorkstreamObservation(peer, cwd);
   const sessions = createWorkstreamHttpSessions();
   const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, (req, res) => {
@@ -126,7 +128,7 @@ export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath
       (guard, streaming) => createWorkstreamMcpServer({
         request: async (method, params) => { guard(); return peer.request(method, params); },
         onUpdate: listener => peer.onUpdate(listener),
-      }, { cwd, workstreamEvents, assertCurrent: guard,
+      }, { cwd, releaseIdentity, workstreamEvents, assertCurrent: guard,
         ...(workstreamEvents ? { pollWorkstreamEvents: params => eventPoll("owner", params, async () => {
           guard();
           const result = await peer.request("_agent-bridge/workstreams/events_poll", params);

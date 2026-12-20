@@ -5,6 +5,7 @@ import { isAbsolute } from "node:path";
 import type { Server } from "node:http";
 import { createInterface } from "node:readline";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { readInstalledReleaseIdentity } from "../releaseIdentity.js";
 import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "./workstreamMcp.js";
 import { createRemoteMcpHttpServer, readRemoteMcpPolicy } from "./http.js";
 
@@ -95,7 +96,7 @@ try {
     }
   } else {
     server = createWorkstreamMcpServer(peer, {
-      cwd, workstreamEvents, observation: createWorkstreamObservation(peer, cwd),
+      cwd, releaseIdentity: readInstalledReleaseIdentity(), workstreamEvents, observation: createWorkstreamObservation(peer, cwd),
       assertCurrent: () => { if (process.stdout.writableNeedDrain) throw new Error("Slow MCP event receiver"); },
     });
     const onclose = server.server.onclose;
