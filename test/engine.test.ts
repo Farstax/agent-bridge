@@ -207,11 +207,14 @@ describe("BridgeEngine", () => {
       expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
         .toEqual([true, false, false, true, true, true]);
       for (const prompt of prompts.slice(1, 3)) {
-        const reminder = prompt.split("[Agent Bridge execution reminder]")[1]?.split("original user request")[0] ?? "";
+        const marker = "[Agent Bridge execution reminder]";
+        expect(prompt).toContain(marker);
+        const reminder = prompt.slice(prompt.indexOf(marker)).split("\n\n")[0]!;
         expect(reminder.length).toBeGreaterThan(100);
         expect(reminder.length).toBeLessThan(700);
         expect(reminder).toContain("AGENT_BRIDGE_OUTCOME_COMMAND");
         expect(reminder).toContain("bounded external or timed wait");
+        expect(reminder).toContain('complete --evidence "..." | continue --after-seconds N --reason "..." | blocked --reason "..."');
         expect(reminder).toContain("verified");
       }
     });

@@ -114,7 +114,7 @@ const DEFINITIONS: readonly Definition[] = [
     route: "run",
     requiresConfirmation: true,
   },
-  { name: "rotate", description: "Start fresh on the next Run; keep history, working notes and pending work", route: "run", requiresConfirmation: true, supportsExpectedProvider: true },
+  { name: "rotate", description: "Start fresh on the next Run for the selected provider only; other providers keep their own sessions. Keeps history, working notes and pending work.", route: "run", requiresConfirmation: true, supportsExpectedProvider: true },
   { name: "models", description: "Switch model", route: "run", selectable: true },
   { name: "effort", description: "Switch reasoning effort", route: "run", selectable: true },
   {
@@ -284,7 +284,7 @@ export class AcpCommands {
           rotateOutwardProviderSession(db, current, target);
           return {
             command: name,
-            text: "The next Run on this provider starts a fresh session with the Workstream’s history and working notes. Collaboration context and other pending work were kept.",
+            text: "Only the selected provider’s session was rotated. Its next Run starts fresh with Workstream history and working notes. Other providers keep their own sessions. Collaboration context and other pending work were kept.",
             session: { state: "fresh_on_next_run", provider: target },
             kept: ["history", "working_notes", "collaboration_context", "pending_work"],
           };

@@ -66,6 +66,7 @@ const EXECUTION_CONTRACT_REMINDER = [
   "[Agent Bridge execution reminder]",
   "A question asks for an answer, not permission. Complete the authorised objective and verify the result; never repeat uncertain effects or claim unverified work.",
   "When AGENT_BRIDGE_OUTCOME_COMMAND is available, call it once before final-answer text. Use continue only for a bounded external or timed wait, never for local checkpoints or unanswered questions.",
+  'complete --evidence "..." | continue --after-seconds N --reason "..." | blocked --reason "..."',
   "Delegate only authorised work. Future routines require explicit confirmation. Read working notes when they can clarify unfinished work.",
 ].join("\n");
 

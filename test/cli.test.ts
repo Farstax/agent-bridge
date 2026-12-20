@@ -370,6 +370,10 @@ describe("buildCliInvocation — attachment injection", () => {
     const fresh = buildCliInvocation({ ...pilot, sessionId: null, includeExecutionContract: true });
     expect(fresh.prompt).toContain("Agent Bridge execution contract:");
     expect(fresh.prompt).not.toContain("[Agent Bridge execution reminder]");
+    const resumed = buildCliInvocation({ ...pilot, sessionId: "native-session", includeExecutionContract: true });
+    expect(resumed.prompt).toContain("[Agent Bridge execution reminder]");
+    expect(resumed.prompt).toContain('complete --evidence "..." | continue --after-seconds N --reason "..." | blocked --reason "..."');
+    expect(resumed.prompt).not.toContain("Agent Bridge execution contract:");
     const untrustedMode = buildCliInvocation({
       ...pilot, sessionId: "native-session", includeExecutionContract: true, toolMode: "none",
     });
