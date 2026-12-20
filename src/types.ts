@@ -191,7 +191,12 @@ export interface RunTelemetry {
   model?: string | null;
   inputTokens?: number;
   cachedInputTokens?: number;
-  cacheCreationInputTokens?: number;
+  cacheCreationInputTokens?: number | null;
+  /** Native ACP provider observations; null when the boundary wasn't observed. */
+  contextStartTokens?: number | null;
+  contextEndTokens?: number | null;
+  contextWindowTokens?: number | null;
+  contextObservedAtMs?: number | null;
   outputTokens?: number;
   reasoningTokens?: number;
   costUsd?: number;

@@ -2684,6 +2684,13 @@ export class BridgeEngine {
           const recovered = recordedOutcomeWithoutAnswer(error, stagedResult.text);
           if (recovered) reconciled = { stdout: "", parsed: recovered };
           else {
+            const evidence = readProviderFailureEvidence(error);
+            const submittedSession = error instanceof MissingAcpAnswerError ? error.sessionId
+              : evidence?.promptSubmitted ? evidence.sessionId : undefined;
+            if (submittedSession && submittedSession === stagedResult.sessionId) {
+              // The same-session prompt ran, but its final measurements are unknown.
+              stagedResult.telemetry = combineSequentialTurnTelemetry(stagedResult.telemetry, undefined);
+            }
             outcomeUnconfirmed();
             const failure = error instanceof Error ? error : new Error(String(error));
             const alternative = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
@@ -2723,6 +2730,12 @@ export class BridgeEngine {
           return stagedResult;
         }
         const reported = readRunOutcome(this.db, runId!);
+        const sameSession = stagedResult.sessionId !== null && stagedResult.sessionId === reconciledResult.sessionId;
+        // Accounting records an observed turn, not a claim of objective completion.
+        // A different native session contributes only if it becomes the retained binding.
+        if (sameSession || reported) {
+          stagedResult.telemetry = combineSequentialTurnTelemetry(stagedResult.telemetry, reconciledResult.telemetry, sameSession);
+        }
         if (!reported) outcomeUnconfirmed();
         else {
           // Keep artifacts from the first invocation, but use the reconciled
@@ -2733,7 +2746,6 @@ export class BridgeEngine {
             text: scrubOutputDir(reconciledResult.text, outDir),
             sessionId: reconciledResult.sessionId ?? stagedResult.sessionId,
             stopReason: reconciledResult.stopReason ?? stagedResult.stopReason,
-            telemetry: combineSequentialTurnTelemetry(stagedResult.telemetry, reconciledResult.telemetry),
           };
         }
         }

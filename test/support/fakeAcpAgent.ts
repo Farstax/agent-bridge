@@ -19,6 +19,10 @@ export interface FakeAcpAgentOptions {
   initializeError?: Error;
   /** Emit only the session/update usage_update notification; omit PromptResponse.usage. */
   usageUpdateOnly?: boolean;
+  contextOnResume?: { used: number; size: number };
+  contextOnLoad?: { used: number; size: number };
+  childContextDuringPrompt?: { used: number; size: number };
+  cachedWriteTokens?: number;
   onInitialize?: (capabilities: acp.ClientCapabilities) => void;
   notices?: ReadonlyArray<{ severity: "info" | "warning" | "error"; title: string; description?: string }>;
   /** Negotiated agentCapabilities.promptCapabilities. Omitted fields default to unsupported. */
@@ -115,6 +119,10 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
     })
     .onRequest(acp.methods.agent.session.load, async (ctx) => {
       const session = get(ctx.params.sessionId);
+      if (options.contextOnLoad) await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: ctx.params.sessionId,
+        update: { sessionUpdate: "usage_update", ...options.contextOnLoad },
+      });
       for (const item of session.history) {
         await ctx.client.notify(acp.methods.client.session.update, {
           sessionId: ctx.params.sessionId,
@@ -146,8 +154,12 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
     }))
     .onRequest(acp.methods.agent.session.resume, async (ctx) => {
       // ACP v1: session/resume never replays previous messages, unlike
-      // session/load. get() proves the session exists; nothing is emitted.
+      // session/load. Optional occupancy reports current context, not history.
       get(ctx.params.sessionId);
+      if (options.contextOnResume) await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: ctx.params.sessionId,
+        update: { sessionUpdate: "usage_update", ...options.contextOnResume },
+      });
       return {
         modes: {
           currentModeId: "default",
@@ -312,6 +324,10 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         sessionId: ctx.params.sessionId,
         update: { sessionUpdate: "usage_update", used: 12, size: 100_000 },
       });
+      if (options.childContextDuringPrompt) await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: "fixture-child-session",
+        update: { sessionUpdate: "usage_update", ...options.childContextDuringPrompt },
+      });
       if (text.includes("PHASED")) {
         await ctx.client.notify(acp.methods.client.session.update, {
           sessionId: ctx.params.sessionId,
@@ -386,7 +402,8 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         ? { stopReason: "end_turn" }
         : {
           stopReason: "end_turn",
-          usage: { totalTokens: 12, inputTokens: 4, outputTokens: 8, thoughtTokens: 1 },
+          usage: { totalTokens: 12, inputTokens: 4, outputTokens: 8, thoughtTokens: 1,
+            ...(options.cachedWriteTokens === undefined ? {} : { cachedWriteTokens: options.cachedWriteTokens }) },
         };
     })
     .onNotification(acp.methods.agent.session.cancel, (ctx) => {

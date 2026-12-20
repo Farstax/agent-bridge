@@ -207,7 +207,12 @@ export interface AcpTurnResult {
   readonly staleSessionConfig: readonly AcpStaleSessionConfigValue[];
   /** Actual turn/prompt token consumption, only when the agent supplies PromptResponse.usage. */
   readonly usage?: Usage;
+  /** Last current-session occupancy received before requesting the prompt. */
+  readonly contextUsageAtStart?: AcpContextUsage;
+  /** Latest valid current-session occupancy observed during setup or the prompt. */
   readonly contextUsage?: AcpContextUsage;
+  /** Receipt time of the final *post-submission* context update, when observed. */
+  readonly contextObservedAtMs?: number;
   readonly initialize: InitializeResponse;
 }
 
@@ -482,17 +487,21 @@ function usageFrom(response: PromptResponse): Usage | undefined {
   return response.usage ?? undefined;
 }
 
+type TimestampedAcpUpdate = AcpObservedUpdate & { readonly contextObservedAtMs?: number };
+
 /** ACP v1 usage_update.used/size describe context-window occupancy, not per-turn consumption. */
 function contextUsageFrom(
-  updates: readonly AcpObservedUpdate[],
+  updates: readonly TimestampedAcpUpdate[],
   sessionId: string,
-): AcpContextUsage | undefined {
-  for (let i = updates.length - 1; i >= 0; i -= 1) {
+  startIndex = 0,
+): { usage: AcpContextUsage; observedAtMs: number } | undefined {
+  for (let i = updates.length - 1; i >= startIndex; i -= 1) {
     const observed = updates[i];
-    if (observed.notification.sessionId !== sessionId) continue;
+    if (observed.notification.sessionId !== sessionId || observed.contextObservedAtMs === undefined) continue;
     const update = observed.notification.update;
-    if (update.sessionUpdate === "usage_update") {
-      return { used: update.used, size: update.size };
+    if (update.sessionUpdate === "usage_update" && Number.isSafeInteger(update.used) && update.used >= 0
+      && Number.isSafeInteger(update.size) && update.size > 0) {
+      return { usage: { used: update.used, size: update.size }, observedAtMs: observed.contextObservedAtMs };
     }
   }
   return undefined;
@@ -515,7 +524,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
 
   const gate = new AcpReplayGate();
   const trace = createAcpEventTrace(input.runId);
-  const updates: AcpObservedUpdate[] = [];
+  const updates: TimestampedAcpUpdate[] = [];
   const events: AcpRetainedEvent[] = [];
   const liveMessages = createLogicalPreviewTextStream();
   let latestConfigOptions: readonly AcpSessionConfigOptionSnapshot[] = [];
@@ -577,7 +586,10 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
           });
           return;
         }
-        updates.push(observed);
+        // session/load replays history; a receipt of old usage is not current occupancy.
+        updates.push(observed.channel === "live" && observed.notification.update.sessionUpdate === "usage_update"
+          ? { ...observed, contextObservedAtMs: Date.now() }
+          : observed);
         const isRootLive = observed.channel === "live"
           && Boolean(currentAcpSessionId)
           && observed.notification.sessionId === currentAcpSessionId;
@@ -712,7 +724,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
         updates,
         configOptions: latestConfigOptions,
         staleSessionConfig: applied.stale,
-        contextUsage: contextUsageFrom(updates, acpSessionId),
+        contextUsage: contextUsageFrom(updates, acpSessionId)?.usage,
         initialize,
       };
     }
@@ -747,7 +759,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
         updates,
         configOptions: latestConfigOptions,
         staleSessionConfig: applied.stale,
-        contextUsage: contextUsageFrom(updates, acpSessionId),
+        contextUsage: contextUsageFrom(updates, acpSessionId)?.usage,
         initialize,
       };
     }
@@ -764,6 +776,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       input.onSteerReady((prompt) => steerAcpSession(agent, sessionIdForSteering, prompt));
     }
 
+    const contextUsageAtStart = contextUsageFrom(updates, acpSessionId)?.usage;
+    const promptStartIndex = updates.length;
     // Evidence for recovery owners: from here the provider may have started the task.
     promptSubmitted = true;
     input.onPromptSubmitted?.(acpSessionId);
@@ -797,6 +811,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       const inBandFailure = inBandFailureDiagnostic(input.providerId, liveText, messages.at(-1)?.text ?? "");
       if (inBandFailure !== null) throw inBandFailure;
     }
+    const contextAtEnd = contextUsageFrom(updates, acpSessionId, promptStartIndex);
     return {
       conversationId: input.conversationId,
       runId: input.runId,
@@ -809,7 +824,9 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       configOptions: latestConfigOptions,
       staleSessionConfig: applied.stale,
       usage: usageFrom(promptResponse),
-      contextUsage: contextUsageFrom(updates, acpSessionId),
+      contextUsageAtStart,
+      contextUsage: contextAtEnd?.usage ?? contextUsageAtStart,
+      contextObservedAtMs: contextAtEnd?.observedAtMs,
       initialize,
     };
   };
