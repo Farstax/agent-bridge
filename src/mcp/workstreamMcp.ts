@@ -475,10 +475,12 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       return reply({ workstreamId: id, stop });
     });
 
-  tool("rotate_workstream", "Rotate this Workstream’s provider session on the next Run. Stops active execution but keeps history, working notes, collaboration context and other pending work. Requires explicit confirmation. If the response is lost, inspect state before issuing another command.",
+  tool("rotate_workstream", "Rotate only the selected provider’s session for its next Run; other providers keep their own sessions. Stops active execution but keeps history, working notes, collaboration context and other pending work. Requires explicit confirmation. If the response is lost, inspect state before issuing another command.",
     { workstreamId, confirm: z.literal(true) }, async ({ workstreamId: id, confirm }) => {
       await known(id);
-      const { session, kept, text } = await peer.request(WORKSTREAM_METHODS.runCommand, { sessionId: id, cwd, command: "rotate", confirm });
+      const { session, kept, text } = await peer.request(WORKSTREAM_METHODS.runCommand, {
+        sessionId: id, cwd, command: "rotate", confirm, _meta: { "agent-bridge/rotate-origin": "mcp" },
+      });
       return reply({ workstreamId: id, session, kept, text });
     });
 

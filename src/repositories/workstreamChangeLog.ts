@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
+import type { RunContextOccupancy } from "./runRepository.js";
+import type { BotKind } from "../types.js";
+
+export type RotateInitiator = "acp" | "desk_acp" | "mcp";
 
 export const WORKSTREAM_EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const WORKSTREAM_EVENT_NAMES = [
@@ -47,13 +51,27 @@ export class WorkstreamChangeLog {
         case "workstream.state.changed": return { ...common, from: event.data.from, to: event.data.to, queued: event.data.queued };
       }
     })();
+    this.appendRow(workspace, workstreamId, event.name, data, now);
+  }
+
+  recordRotation(workspace: string, workstreamId: string, initiator: RotateInitiator, provider: BotKind, context: RunContextOccupancy | null): void {
+    // Public ACP polling uses a canonical absolute workspace path. This
+    // separate namespace shares retention without affecting public cursors.
+    this.appendRow(`audit:${workspace}`, workstreamId, "workstream.session.rotated", {
+      workstreamId, initiator, provider,
+      initiatorEvidence: initiator === "acp" ? "transport" : "adapter_report",
+      context: context && { used: context.used, size: context.size, observedAt: context.observedAt },
+    }, Date.now());
+  }
+
+  private appendRow(workspace: string, workstreamId: string, name: EventName | "workstream.session.rotated", data: object | undefined, now: number): void {
     this.db.prepare(`INSERT INTO workstream_change_events
       (workspace, seq, workstream_id, event_id, name, at_ms, data_json)
       SELECT ?, 1 + MAX(
         COALESCE((SELECT MAX(seq) FROM workstream_change_events WHERE workspace = ?), 0),
         COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?), 0)
       ), ?, ?, ?, ?, ?`)
-      .run(workspace, workspace, prunedKey(workspace), workstreamId, randomUUID(), event.name, now, JSON.stringify(data));
+      .run(workspace, workspace, prunedKey(workspace), workstreamId, randomUUID(), name, now, JSON.stringify(data));
   }
 
   private saved(key: string): string | undefined {

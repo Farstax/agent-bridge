@@ -332,31 +332,59 @@ export class ConversationRepository {
 
   buildConvContext(
     chatKey: string,
-    maxChars = DEFAULT_CONTEXT_MAX_CHARS,
+    maxChars?: number,
     surfaceIdentity?: string,
   ): string {
+    const header = "[Context from previous conversation]\n";
+    const footer = "[End context — continue naturally]\n\n";
     const limit = recentTurnCandidateLimit();
+    if (process.env.BRIDGE_CONTEXT_LEGACY === "1") {
+      // Restore the pre-#1460 soft target: admit the whole turn that crosses it,
+      // counting rendered turn text but not line breaks or framing.
+      const turns = this.getRecentConvTurns(chatKey, limit, undefined, surfaceIdentity);
+      if (turns.length === 0) return "";
+      const budget = maxChars ?? 50_000;
+      const lines: string[] = [];
+      let length = 0;
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const turn = turns[i];
+        const line = `${turn.role === "user" ? "User" : "Assistant"}: ${turn.text}`;
+        lines.push(line);
+        length += line.length;
+        if (length >= budget) break;
+      }
+      return header + lines.reverse().join("\n") + "\n" + footer;
+    }
+    maxChars ??= DEFAULT_CONTEXT_MAX_CHARS;
     const candidates = this.getRecentConvTurns(chatKey, limit + 1, undefined, surfaceIdentity);
     if (candidates.length === 0) return "";
     let omitted = candidates.length > limit;
-    if (omitted) candidates.shift();
+    if (omitted) {
+      candidates.shift();
+      // A run of assistant-only replies can push the current objective
+      // outside the bounded scan. Recover just that one scoped user turn.
+      if (!candidates.some(turn => turn.role === "user")) {
+        const surface = surfaceIdentity?.trim();
+        const scope = surface ? "chat_key = ? AND (surface_identity = ? OR surface_identity IS NULL)" : "chat_key = ?";
+        const params = surface ? [chatKey, surface] : [chatKey];
+        const user = this.db.prepare(`SELECT id, role, text, cli, created_at FROM conversation_turns
+          WHERE ${scope} AND role = 'user' ORDER BY id DESC LIMIT 1`).get(...params) as ConvTurnRow | undefined;
+        if (user) candidates.unshift(user);
+      }
+    }
 
-    const header = "[Context from previous conversation]\n";
-    const footer = "[End context — continue naturally]\n\n";
-    const recovery = '[Some retained history is omitted. If available, use "$AGENT_BRIDGE_CONTEXT_COMMAND" --search "<terms>".]\n';
+    const recovery = '[truncated] Some retained history is omitted. If available, use "$AGENT_BRIDGE_CONTEXT_COMMAND" --search "<terms>".\n';
     let latestUser = -1;
     let assistantCount = 0;
     let bodyLength = 0;
     const projected = candidates.map((turn, index) => {
-      // The newest assistant turns are identified by role, not distance from the end.
       if (turn.role === "user") latestUser = index;
-      const label = turn.role === "user" ? "User: " : "Assistant: ";
-      return { label, text: turn.text };
+      return { label: turn.role === "user" ? "User: " : "Assistant: ", text: turn.text };
     });
     for (let i = projected.length - 1; i >= 0; i--) {
       const turn = projected[i];
       const isUser = candidates[i].role === "user";
-      const cap = isUser ? CONTEXT_USER_MAX_CHARS
+      const cap = isUser ? i === latestUser ? Number.POSITIVE_INFINITY : CONTEXT_USER_MAX_CHARS
         : ++assistantCount <= CONTEXT_FULL_ASSISTANT_TURNS ? Number.POSITIVE_INFINITY
         : CONTEXT_OLDER_ASSISTANT_MAX_CHARS;
       if (turn.text.length > cap) {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDb, type BridgeDb } from "../src/db.js";
 
 let db: BridgeDb;
@@ -9,6 +9,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.BRIDGE_CONTEXT_RECENT_TURN_LIMIT;
+  vi.unstubAllEnvs();
   db.close();
 });
 
@@ -107,16 +108,102 @@ describe("buildConvContext", () => {
     expect(db.getRecentConvTurns("chat:1", 4)[0].text).toBe(oldReport);
   });
 
-  it("caps an oversized user turn and does not cut a Unicode surrogate pair", () => {
-    const user = "u".repeat(2_999) + "😀" + " user tail";
-    db.addConvTurn("chat:1", "user", user);
-    const seed = db.buildConvContext("chat:1");
+  it("preserves seed invariants across generated histories and budgets", () => {
+    const user = (text: string) => ({ role: "user" as const, text });
+    const assistant = (text: string) => ({ role: "assistant" as const, text });
+    let state = 0x1455;
+    const next = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0);
+    const token = (id: number) => `<turn-${id}>`;
+    const framing = "[Context from previous conversation]\n".length + "[End context — continue naturally]\n\n".length;
+    const histories = [
+      [],
+      [user("a".repeat(4_000) + " objective ends")],
+      [user("😀".repeat(12_000) + " oversized objective ends")],
+      [assistant("😀".repeat(16_000))],
+      [user("preserve exact objective"), assistant("😀".repeat(16_000))],
+      [user("a".repeat(20_000 - framing - "User: \n".length - token(0).length))],
+      [assistant("a".repeat(599 - token(0).length) + "😀 tail"), assistant("two"), assistant("three")],
+      [user("survives the candidate window"), ...Array.from({ length: 205 }, () => assistant("small report"))],
+      [user("a".repeat(1_900)), assistant("😀".repeat(16_000))],
+      ...Array.from({ length: 24 }, () =>
+        Array.from({ length: 1 + next() % 12 }, () => {
+          const role = (next() >>> 16) % 3 === 0 ? user : assistant;
+          const size = [2, 598, 599, 600, 1_999, 2_999, 3_001, 27_000][(next() >>> 16) % 8];
+          return role("a" + "😀".repeat(Math.floor(size / 2)) + " tail");
+        })),
+    ];
+    for (const [scenario, history] of histories.entries()) {
+      const key = `generated:${scenario}`;
+      const turns = history.map(({ role, text }, index) => ({ role, text: token(index) + text }));
+      for (const turn of turns) db.addConvTurn(key, turn.role, turn.text);
+      for (const maxChars of [2_000, 2_001, 20_000]) {
+        const seed = maxChars === 20_000 ? db.buildConvContext(key) : db.buildConvContext(key, maxChars);
+        const check = `history ${scenario}, budget ${maxChars}`;
+        expect(seed.length, check).toBeLessThanOrEqual(maxChars);
+        expect(seed, check).not.toMatch(/[\uD800-\uDFFF]/u);
+        const ids = [...seed.matchAll(/<turn-(\d+)>/g)].map(match => Number(match[1]));
+        expect(ids, check).toEqual([...new Set(ids)].sort((a, b) => a - b));
+        const latest = turns.findLastIndex(turn => turn.role === "user");
+        if (latest >= 0) {
+          expect(ids, check).toContain(latest);
+          const lines = seed.split("\n");
+          const line = lines.find(text => text.startsWith(`User: ${token(latest)}`));
+          // The complete seed budget includes its framing and the required
+          // recovery note. No room is reserved for another turn ahead of this one.
+          const noteLength = lines[1]?.startsWith("[truncated]") ? lines[1].length + 1 : 0;
+          const available = maxChars - framing - noteLength - "User: \n".length;
+          const latestText = turns[latest].text;
+          if (latestText.length <= available) {
+            expect(line, check).toBe(`User: ${latestText}`);
+          } else {
+            expect(line, check).toMatch(/ … \[truncated\]$/);
+            const prefix = line!.slice("User: ".length, -" … [truncated]".length);
+            expect(latestText.startsWith(prefix), check).toBe(true);
+            expect(available - line!.slice("User: ".length).length, check).toBeLessThanOrEqual(1);
+          }
+        }
+        if (turns.some(({ role, text }) => !seed.includes(`${role === "user" ? "User" : "Assistant"}: ${text}\n`))) {
+          expect(seed, check).toContain('--search "<terms>"');
+          expect(seed, check).toContain("[truncated]");
+        }
+        if (turns.length === 0) expect(seed, check).toBe("");
+        if (scenario === 5 && maxChars === 20_000) {
+          expect(seed.length, check).toBe(maxChars);
+          expect(seed, check).not.toContain("[truncated]");
+        }
+      }
+    }
+  });
 
-    expect(seed).toContain("User: " + "u".repeat(2_999));
-    expect(seed).not.toContain("\ud83d");
-    expect(seed).not.toContain("user tail");
-    expect(seed).toContain("--search");
-    expect(db.getRecentConvTurns("chat:1", 1)[0].text).toBe(user);
+  it("recovers the newest scoped user turn even when assistant replies fill the candidate window", () => {
+    process.env.BRIDGE_CONTEXT_RECENT_TURN_LIMIT = "2";
+    const own = { surfaceIdentity: "telegram:interactive" };
+    db.addConvTurn("chat:1", "user", "own objective", "codex", own);
+    db.addConvTurn("chat:1", "user", "foreign objective", "codex", { surfaceIdentity: "discord:interactive" });
+    for (const text of ["one", "two", "three"]) db.addConvTurn("chat:1", "assistant", text, "codex", own);
+
+    const seed = db.buildConvContext("chat:1", 2_000, own.surfaceIdentity);
+    expect(seed).toContain("User: own objective");
+    expect(seed).not.toContain("foreign objective");
+    expect(seed).toContain('[truncated] Some retained history is omitted');
+  });
+
+  it("restores the pre-#1460 soft target and whole-turn seed only in legacy mode", () => {
+    const user = "objective😀".repeat(600);
+    const report = "r".repeat(46_000);
+    db.addConvTurn("chat:1", "assistant", "older than the soft target");
+    db.addConvTurn("chat:1", "user", user);
+    db.addConvTurn("chat:1", "assistant", report);
+
+    const oldSeed = `[Context from previous conversation]\nUser: ${user}\nAssistant: ${report}\n[End context — continue naturally]\n\n`;
+    vi.stubEnv("BRIDGE_CONTEXT_LEGACY", undefined);
+    expect(db.buildConvContext("chat:1").length).toBeLessThanOrEqual(20_000);
+    vi.stubEnv("BRIDGE_CONTEXT_LEGACY", "1");
+    expect(db.buildConvContext("chat:1")).toBe(oldSeed);
+    expect(db.buildConvContext("chat:1", 2_000)).toBe(
+      `[Context from previous conversation]\nAssistant: ${report}\n[End context — continue naturally]\n\n`,
+    );
+    expect(db.buildConvContext("empty")).toBe("");
   });
 
   it("hard-bounds the default seed including framing, even with a huge recent answer", () => {

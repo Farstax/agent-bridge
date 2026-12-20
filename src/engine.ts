@@ -81,7 +81,6 @@ import type { RunningRun } from "./repositories/runRepository.js";
 import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BTW_PENDING_OCCURRENCE_KEY, requiresIndependentQueueRun, ExecutionLockLostError, type BridgeDb, type DiscardedPendingMessage, type ExecutionLaneHandle } from "./db.js";
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity, type RunExecutionCapacity } from "./executionCapacity.js";
-import { DEFAULT_CONTEXT_MAX_CHARS } from "./db.js";
 import { linkScheduledOccurrenceRun, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 import { resolveTimeoutsForKind } from "./timeouts.js";
 import { CONTINUATION_WAIT_GUIDANCE, SCRATCHPAD_GUIDANCE, prependAugmentContinuation, prependHandoffModel, prependProviderFallbackContinuation } from "./promptWrapping.js";
@@ -274,7 +273,7 @@ export { MAX_QUEUE_DEPTH } from "./db.js";
 const STOP_CONFIRMATION_MS = 6_000;
 const EXECUTION_CAPACITY_NOTICE = "All agents are currently busy. I've queued your request and will start automatically when capacity is available.";
 
-const ENGINE_CONTEXT_MAX_CHARS = parseInt(process.env.BRIDGE_CONTEXT_MAX_CHARS ?? "") || DEFAULT_CONTEXT_MAX_CHARS;
+const ENGINE_CONTEXT_MAX_CHARS = parseInt(process.env.BRIDGE_CONTEXT_MAX_CHARS ?? "") || undefined;
 const MANAGED_BOT_KINDS = new Set<string>(["codex", "antigravity", "claude", "grok", "cursor", "opencode"]);
 function isManagedBotKind(kind: string): kind is BotKind {
   return MANAGED_BOT_KINDS.has(kind);

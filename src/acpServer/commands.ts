@@ -6,6 +6,7 @@ import { applyModelSelection } from "../bridge.js";
 import { handleCommand, normalizeCommand } from "../commands.js";
 import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, resolveLaneBusyMessageMode, setLaneBusyMessageMode } from "../busyMessageMode.js";
 import type { BridgeDb } from "../db.js";
+import { WorkstreamChangeLog, type RotateInitiator } from "../repositories/workstreamChangeLog.js";
 import type { SensorRegistry } from "../sensors/registry.js";
 import type { SensorReport } from "../sensors/types.js";
 import { formatSensorReports } from "../sensors/telegram.js";
@@ -114,7 +115,7 @@ const DEFINITIONS: readonly Definition[] = [
     route: "run",
     requiresConfirmation: true,
   },
-  { name: "rotate", description: "Start fresh on the next Run; keep history, working notes and pending work", route: "run", requiresConfirmation: true, supportsExpectedProvider: true },
+  { name: "rotate", description: "Start fresh on the next Run for the selected provider only; other providers keep their own sessions. Keeps history, working notes and pending work.", route: "run", requiresConfirmation: true, supportsExpectedProvider: true },
   { name: "models", description: "Switch model", route: "run", selectable: true },
   { name: "effort", description: "Switch reasoning effort", route: "run", selectable: true },
   {
@@ -198,7 +199,7 @@ export class AcpCommands {
 
   async run(
     session: OutwardAcpSessionRecord,
-    request: { command: string; argument?: string; select?: string; confirm?: boolean },
+    request: { command: string; argument?: string; select?: string; confirm?: boolean; rotateInitiator?: RotateInitiator },
   ): Promise<AcpCommandResult> {
     const name = request.command.replace(/^\//, "").toLowerCase();
     const entry = this.catalogue(session).find((candidate) => candidate.name === name);
@@ -277,14 +278,18 @@ export class AcpCommands {
           if (!current || current.archivedAt || current.conversationId !== session.conversationId || current.cwd !== session.cwd) {
             throw acp.RequestError.invalidParams({ field: "sessionId" }, "Workstream is unavailable for rotation");
           }
-          if (this.provider(current) !== target || outwardSelectionRevision(db, identity.chatKey) !== selectionRevision ||
+          const status = control.status(current);
+          if (status.selectedProvider !== target || outwardSelectionRevision(db, identity.chatKey) !== selectionRevision ||
               db.getLatestRunForConversation(identity)?.run_id !== expectedRun?.run_id) {
             throw new acp.RequestError(-32002, "Workstream Run or provider changed before Rotate; inspect its status and confirm again", { sessionId: session.sessionId });
           }
-          rotateOutwardProviderSession(db, current, target);
+          db.runInTransaction(() => {
+            rotateOutwardProviderSession(db, current, target);
+            new WorkstreamChangeLog(db.raw).recordRotation(current.cwd, current.sessionId, request.rotateInitiator ?? "acp", target, status.context);
+          });
           return {
             command: name,
-            text: "The next Run on this provider starts a fresh session with the Workstream’s history and working notes. Collaboration context and other pending work were kept.",
+            text: "Only the selected provider’s session was rotated. Its next Run starts fresh with Workstream history and working notes. Other providers keep their own sessions. Collaboration context and other pending work were kept.",
             session: { state: "fresh_on_next_run", provider: target },
             kept: ["history", "working_notes", "collaboration_context", "pending_work"],
           };

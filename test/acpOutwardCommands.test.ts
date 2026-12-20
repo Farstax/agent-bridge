@@ -11,6 +11,7 @@ import { lookupProviderSession, persistProviderSession } from "../src/providers/
 import { effortSettingKey, resolveEffort } from "../src/effort.js";
 import { readModelPreference } from "../src/bridge.js";
 import { clearAcpSessionConfigSnapshot, replaceAcpSessionConfigSnapshot } from "../src/acp/sessionConfig.js";
+import { WorkstreamChangeLog } from "../src/repositories/workstreamChangeLog.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { listRunContinuations, ordinaryWakeBindingAuthorised, requestRunContinuation } from "../src/runContinuation.js";
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
@@ -39,6 +40,11 @@ const config = {
     opencode: { command: "opencode", modelPreference: [], token: "" },
   },
 } as unknown as BridgeConfig;
+
+function rotateAudits(db: ReturnType<typeof openDb>) {
+  return (db.raw.prepare("SELECT data_json FROM workstream_change_events WHERE name = 'workstream.session.rotated'")
+    .pluck().all() as string[]).map(row => JSON.parse(row));
+}
 
 function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>; available?: BotKind[]; prepareConfig?: AcpCommandOptions["prepareConfig"] } = {}) {
   const root = mkdtempSync(join(tmpdir(), "agent-bridge-acp-commands-"));
@@ -465,8 +471,20 @@ describe("outward ACP commands", () => {
       agent.request(WORKSTREAM_METHODS.status, { sessionId: "s1", cwd: root }));
 
     await expect(read()).resolves.toMatchObject({ status: { context: { used: 123_000, size: 250_000, observedAt } } });
-    await run({ command, confirm: true });
+    await run({ command, confirm: true, _meta: { "agent-bridge/rotate-origin": "desk_acp" } });
     await expect(read()).resolves.toMatchObject({ status: { context: null } });
+    expect(rotateAudits(db)).toEqual(command === "rotate" ? [{
+      workstreamId: "s1", initiator: "desk_acp", initiatorEvidence: "adapter_report", provider: "codex", context: { used: 123_000, size: 250_000, observedAt },
+    }] : []);
+  });
+
+  it("audits a generic ACP rotation without a Run and leaves the public cursor unchanged", async () => {
+    const { db, root, run } = setup();
+    const log = new WorkstreamChangeLog(db.raw);
+    const before = log.poll(root, { cursor: null });
+    await run({ command: "rotate", confirm: true });
+    expect(rotateAudits(db)).toEqual([{ workstreamId: "s1", initiator: "acp", initiatorEvidence: "transport", provider: "codex", context: null }]);
+    expect(log.poll(root, { cursor: before.cursor })).toEqual(before);
   });
 
   it("rotates only the native session and retains conversation and working notes", async () => {
@@ -495,6 +513,7 @@ describe("outward ACP commands", () => {
 
     expect((await list()).commands.find(entry => entry.name === "rotate")).toMatchObject({ requiresConfirmation: true, supportsExpectedProvider: true });
     await expect(run({ command: "rotate" })).rejects.toMatchObject({ code: -32602 });
+    expect(rotateAudits(db)).toEqual([]);
     expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
     await expect(run({ command: "rotate", confirm: true })).resolves.toMatchObject({
       command: "rotate", session: { state: "fresh_on_next_run", provider: "codex" },
@@ -522,6 +541,7 @@ describe("outward ACP commands", () => {
     expect(stop).not.toHaveBeenCalled();
     expect(result).toMatchObject({ code: -32602 });
     expect(lookupProviderSession(db, identity, "codex")).toBe("keep-this-session");
+    expect(rotateAudits(db)).toEqual([]);
   });
 
   it("waits for the running execution to stop before clearing its binding", async () => {
@@ -566,6 +586,7 @@ describe("outward ACP commands", () => {
     await expect(run({ command: "rotate", confirm: true })).rejects.toMatchObject({ code: change === "archived" ? -32602 : -32002 });
     expect(lookupProviderSession(db, identity, "codex")).toBe(change === "archived" ? "old-session" : "new-session");
     expect(getHandoffReason(db, identity.surfaceIdentity, identity.chatKey, "codex")).toBeNull();
+    expect(rotateAudits(db)).toEqual([]);
   });
 
   it("refuses rotation without invalidating an ordinary continuation tied to the current native session", async () => {

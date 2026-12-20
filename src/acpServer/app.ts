@@ -392,7 +392,11 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
               throw new acp.RequestError(-32002, "deferred Workstream is waiting; cancel it before modifying");
             }
           }
+          // The adapter reports its channel; ACP metadata does not authenticate the caller's identity.
+          const meta = ctx.params._meta as Record<string, unknown> | undefined;
+          const origin = meta?.["agent-bridge/rotate-origin"];
           return commands.run(session, {
+            rotateInitiator: origin === "mcp" || origin === "desk_acp" ? origin : "acp",
             command: stringParam(ctx.params, "command", 64),
             argument: optionalString(ctx.params, "argument", 16_384),
             select: optionalString(ctx.params, "select", 256),
