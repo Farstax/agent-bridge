@@ -8,6 +8,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
 import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
 import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
+import { OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
+import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { requestRunContinuation } from "../src/runContinuation.js";
 import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
@@ -77,6 +79,55 @@ beforeEach(() => {
 afterEach(async () => {
   await Promise.all(cleanup.splice(0).map((fn) => fn()));
   rmSync(root, { recursive: true, force: true });
+});
+
+
+it("projects numbers-only retained occupancy for the currently bound Workstream session", async () => {
+  const a = await connect({ fallback: true });
+  const create = async () => (await a.call("create_workstream", {})).body.workstreamId as string;
+  const id = await create(), sibling = await create();
+  const status = async (sessionId = id) => (await a.rpc.request("_agent-bridge/workstreams/status", { sessionId, cwd: root })).result;
+  const read = async (workstreamId = id) => (await a.call("get_workstream", { workstreamId })).body.status.context;
+  const conversation = (await status()).workstream.conversationId as string;
+  const siblingConversation = (await status(sibling)).workstream.conversationId as string;
+  const scope = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: conversation };
+  const db = openDb(dbPath, { databaseRole: "interactive" });
+  const record = (id: string, sessionId: string, used: number | null, observedAt: number, options: {
+    chatKey?: string; surfaceIdentity?: string; provider?: "codex" | "claude"; eventSessionId?: string;
+  } = {}) => {
+    const provider = options.provider ?? "codex";
+    db.insertRun(id, { surfaceIdentity: options.surfaceIdentity ?? scope.surfaceIdentity, chatKey: options.chatKey ?? scope.chatKey }, provider);
+    expect(db.updateRunCompleted(id, "", sessionId)).toBe(true);
+    db.insertEvent(id, 1, "run.completed", new Date(observedAt).toISOString(), { sessionId: options.eventSessionId ?? sessionId, telemetry: {
+      contextEndTokens: used, contextWindowTokens: used === null ? null : 250_000, contextObservedAtMs: used === null ? null : observedAt,
+      unrelated: "not an occupancy field",
+    } });
+  };
+  try {
+    expect(await read()).toBeNull();
+    const now = 1_797_744_000_000;
+    record("first", "native-current", 145_000, now);
+    record("compacted", "native-current", 60_000, now + 1);
+    record("unobserved", "native-current", null, now + 2);
+    record("retired", "native-retired", 149_000, now + 3);
+    record("other-provider", "native-current", 151_000, now + 4, { provider: "claude" });
+    record("other-workstream", "native-current", 152_000, now + 5, { chatKey: siblingConversation });
+    record("other-surface", "native-current", 153_000, now + 6, { surfaceIdentity: "telegram" });
+    record("wrong-event-binding", "native-current", 154_000, now + 7, { eventSessionId: "native-retired" });
+    expect(await read()).toBeNull();
+    persistProviderSession(db, scope, "codex", "native-current", "unobserved");
+    const expected = { used: 60_000, size: 250_000, observedAt: now + 1 };
+    expect(await read()).toEqual(expected);
+    expect(await read(sibling)).toBeNull();
+    expect((await status()).status.context).toEqual(expected);
+    const list = (await a.call("list_workstreams", {})).body.workstreams;
+    expect(list.find((row: { workstreamId: string }) => row.workstreamId === id)?.context).toEqual(expected);
+    expect(list.find((row: { workstreamId: string }) => row.workstreamId === sibling)?.context).toBeNull();
+
+    const reset = await a.rpc.request("_agent-bridge/commands/run", { sessionId: id, cwd: root, command: "reset", confirm: true });
+    expect(reset.error).toBeUndefined();
+    expect(await read()).toBeNull();
+  } finally { db.close(); }
 });
 
 it("unsubscribe fences pending registration and does not stop another resource", async () => {
