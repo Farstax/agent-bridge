@@ -799,9 +799,13 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const id = body.workstreamId as string;
     await a.call("send_message", { workstreamId: id, message: "before rotate", requestId: "rotate-origin" });
     await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
-    const refused = await a.call("rotate_workstream", { workstreamId: id, confirm: false });
+    const refused = await a.call("rotate_workstream", { workstreamId: id, confirm: false, provider: "codex" });
     expect(refused.isError).toBe(true);
-    const rotated = await a.call("rotate_workstream", { workstreamId: id, confirm: true });
+    const missingProvider = await a.call("rotate_workstream", { workstreamId: id, confirm: true });
+    expect(missingProvider.isError).toBe(true);
+    const staleProvider = await a.call("rotate_workstream", { workstreamId: id, confirm: true, provider: "claude" });
+    expect(staleProvider.isError).toBe(true);
+    const rotated = await a.call("rotate_workstream", { workstreamId: id, confirm: true, provider: "codex" });
     expect(rotated.isError).toBe(false);
     expect(rotated.body).toMatchObject({
       workstreamId: id, session: { state: "fresh_on_next_run", provider: "codex" },
