@@ -28,7 +28,7 @@ export interface WorkstreamMcpOptions {
 }
 
 export const READ_WORKSTREAM_TOOLS = ["list_workstreams", "get_workstream", "list_artifacts", "read_artifact"] as const;
-const ALL_WORKSTREAM_TOOLS = [...READ_WORKSTREAM_TOOLS, "create_workstream", "send_message", "stop_workstream"] as const;
+const ALL_WORKSTREAM_TOOLS = [...READ_WORKSTREAM_TOOLS, "create_workstream", "send_message", "stop_workstream", "rotate_workstream"] as const;
 export type WorkstreamToolName = typeof ALL_WORKSTREAM_TOOLS[number];
 
 /** Outward ACP extension methods; the real-boundary tests pin them to the server. */
@@ -215,11 +215,22 @@ export function createWorkstreamObservation(peer: {
   };
 }
 
+const contextOccupancySchema = z.object({
+  used: z.number().int().nonnegative(),
+  size: z.number().int().positive(),
+  observedAt: z.number().int().positive(),
+});
+
+function contextOccupancy(value: unknown) {
+  const result = contextOccupancySchema.safeParse(value);
+  return result.success ? result.data : null;
+}
+
 export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
   const { cwd } = options;
   const host = options.guidance?.trim();
   const offered = new Set<string>(options.tools ?? ALL_WORKSTREAM_TOOLS);
-  const readOnly = !offered.has("create_workstream") && !offered.has("send_message") && !offered.has("stop_workstream");
+  const readOnly = !ALL_WORKSTREAM_TOOLS.some(name => !(READ_WORKSTREAM_TOOLS as readonly string[]).includes(name) && offered.has(name));
   const brief = readOnly
     ? ["Workstreams are conversations with a resident agent that does durable, asynchronous work in its own workspace. This connection is read-only. Discover the available tools to inspect Workstream status, history, context, usage and retained artifacts."]
     : [COORDINATION_BRIEF, QUEUE_BRIEF];
@@ -276,7 +287,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       return reply({
         workstreams: workstreams.slice(0, LIST_LIMIT).map((w: any) => ({
           workstreamId: w.sessionId, title: w.title, archived: w.archived, createdAt: w.createdAt,
-          state: w.status.state, queued: w.status.queued,
+          state: w.status.state, queued: w.status.queued, context: contextOccupancy(w.status.context),
           selectedProvider: w.status.selectedProvider, nextProvider: w.status.nextProvider, providers: w.status.providers,
         })),
         truncated: workstreams.length > LIST_LIMIT,
@@ -337,7 +348,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
         workstreamId: id, title: workstream.title, archived: workstream.archived,
         status: { state: status.state, queued: status.queued, lastRun: status.lastRun, historyRevision: status.historyRevision,
           selectedProvider: status.selectedProvider, nextProvider: status.nextProvider, providers: status.providers,
-          hasProviderPreference: status.hasProviderPreference },
+          hasProviderPreference: status.hasProviderPreference, context: contextOccupancy(status.context) },
         capabilities: { tools: [...offered], externalReply: "unavailable", grant: readOnly ? "read-only" : "read-write" },
         ...(requestId ? { requestEvidence: requestEvidence ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
         ...(includeUsage ? { usage: usage ?? { status: "unavailable" } } : {}),
@@ -368,6 +379,13 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       await known(id);
       const { stop } = await peer.request(WORKSTREAM_METHODS.runCommand, { sessionId: id, cwd, command: "stop" });
       return reply({ workstreamId: id, stop });
+    });
+
+  tool("rotate_workstream", "Rotate this Workstream’s provider session on the next Run. Stops active execution but keeps history, working notes, collaboration context and other pending work. Requires explicit confirmation. If the response is lost, inspect state before issuing another command.",
+    { workstreamId, confirm: z.literal(true) }, async ({ workstreamId: id, confirm }) => {
+      await known(id);
+      const { session, kept, text } = await peer.request(WORKSTREAM_METHODS.runCommand, { sessionId: id, cwd, command: "rotate", confirm });
+      return reply({ workstreamId: id, session, kept, text });
     });
 
   return server;

@@ -7,7 +7,9 @@ import type { BotKind } from "../types.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import { hasPendingCapacityWait, listRunContinuations, outwardSelectionRevision, outwardSelectionRevisionKey } from "../runContinuation.js";
 import { listScheduledRoutines, outwardRoutineOwnerKey } from "../scheduledRoutines.js";
-import { cancelCollaborationResumptions, retireCollaborationContext } from "../workstreamCollaboration.js";
+import { prepareProviderHandoff } from "../providerFallback.js";
+import { lookupProviderSession } from "../providers/sessionRuntime.js";
+import { cancelCollaborationResumptions, collaborationBindingIdentity, retireCollaborationContext } from "../workstreamCollaboration.js";
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 
 export const MANAGED_WORKSTREAM_LIMIT = 100;
@@ -38,6 +40,29 @@ export function withIdleOutwardWorkstreamLane<T>(db: BridgeDb, session: OutwardA
   } finally {
     db.unlock(lane);
   }
+}
+
+/** Refuse before containment (and again under the mutation fence) if rotation
+ * would strand pending work. An ordinary wake is authorised against its
+ * native binding; leaving its settings row alone is not preservation. Task
+ * conversations have separate bindings that ordinary rotation never clears. */
+export function assertOutwardSessionRotatable(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): void {
+  const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+  const bound = lookupProviderSession(db, identity, provider);
+  const blocked = listRunContinuations(db, OUTWARD_ACP_SURFACE).some(wake =>
+    wake.chatKey === identity.chatKey && (wake.state === "pending" || wake.state === "claimed") &&
+    (wake.capacityWait === true || (bound !== null && wake.provider === provider &&
+      collaborationBindingIdentity(db, identity, wake.originRunId).chatKey === identity.chatKey)));
+  if (blocked) {
+    throw new acp.RequestError(-32002, "Rotate cannot proceed while a continuation depends on this session. Let it finish before rotating.",
+      { sessionId: session.sessionId, blocker: "pending_continuation" });
+  }
+}
+
+export function rotateOutwardProviderSession(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): void {
+  assertOutwardSessionRotatable(db, session, provider);
+  const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+  prepareProviderHandoff(db, identity, provider, "manual_rotate");
 }
 
 /** Durable provider selection without invoking or projecting provider execution. */

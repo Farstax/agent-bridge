@@ -11,10 +11,12 @@ import type { SensorReport } from "../sensors/types.js";
 import { formatSensorReports } from "../sensors/telegram.js";
 import { supportsReadOnlyBtw } from "../providers/registry.js";
 import { formatOpenRouterModelEntries, isOpenRouterModelMode } from "../providers/openrouterModels.js";
-import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
+import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { OUTWARD_ACP_SURFACE, type OutwardStopResult, type OutwardWorkstreamControl } from "./execution.js";
+import { outwardSelectionRevision } from "../runContinuation.js";
 import { clearQueuedDisplay } from "./queuedDisplay.js";
+import { assertOutwardSessionRotatable, rotateOutwardProviderSession } from "./workstreamLifecycle.js";
 
 /**
  * Optional ACP commands use existing Bridge owners. Commands with a standard
@@ -67,10 +69,14 @@ export interface AcpCommandResult {
   effectiveValue?: string;
   /** `/stop` only: `pending` means Stop was requested but the Run is not yet confirmed ended. */
   stop?: OutwardStopResult;
+  /** Rotate only: no native session is created until the next authorised Run. */
+  session?: { state: "fresh_on_next_run"; provider: BotKind };
+  kept?: readonly ["history", "working_notes", "collaboration_context", "pending_work"];
 }
 
 export interface AcpCommandControl extends OutwardWorkstreamControl {
   cancel(session: OutwardAcpSessionRecord): Promise<OutwardStopResult>;
+  cancelActive(session: OutwardAcpSessionRecord, expectedRunId?: string): Promise<OutwardStopResult>;
   /** Run `operation` holding the Workstream lane; throws busy when a Run holds it. */
   withIdleLane<T>(session: OutwardAcpSessionRecord, operation: () => T): T;
   btw?(session: OutwardAcpSessionRecord, provider: BotKind, prompt: string): Promise<string>;
@@ -106,6 +112,7 @@ const DEFINITIONS: readonly Definition[] = [
     route: "run",
     requiresConfirmation: true,
   },
+  { name: "rotate", description: "Start fresh on the next Run; keep history, working notes and pending work", route: "run", requiresConfirmation: true },
   { name: "models", description: "Switch model", route: "run", selectable: true },
   { name: "effort", description: "Switch reasoning effort", route: "run", selectable: true },
   {
@@ -244,6 +251,39 @@ export class AcpCommands {
           return reset;
         });
         return { command: name, text: result && "text" in result ? result.text : "Session reset." };
+      }
+      case "rotate": {
+        if (request.confirm !== true) {
+          throw acp.RequestError.invalidParams({ field: "confirm" }, "/rotate stops any active Run and keeps history and working notes; resend with confirm: true");
+        }
+        if (session.archivedAt) throw acp.RequestError.invalidParams({ field: "sessionId" }, "archived Workstream cannot be rotated");
+        const target = provider;
+        const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+        const expectedRun = db.getLatestRunForConversation(identity);
+        const selectionRevision = outwardSelectionRevision(db, identity.chatKey);
+        assertOutwardSessionRotatable(db, session, target);
+        // Unlike Reset/Stop, only contain the active Run. The owner did not
+        // authorise discarding the Workstream's accepted queue or other wakes.
+        if (expectedRun?.status === "running" && await control.cancelActive(session, expectedRun.run_id) !== "confirmed") {
+          throw new acp.RequestError(-32002, "/rotate cannot proceed until the running execution confirms Stop", { sessionId: session.sessionId });
+        }
+        return control.withIdleLane<AcpCommandResult>(session, () => {
+          const current = new OutwardAcpSessionRepository(db.raw).get(session.sessionId);
+          if (!current || current.archivedAt || current.conversationId !== session.conversationId || current.cwd !== session.cwd) {
+            throw acp.RequestError.invalidParams({ field: "sessionId" }, "Workstream is unavailable for rotation");
+          }
+          if (this.provider(current) !== target || outwardSelectionRevision(db, identity.chatKey) !== selectionRevision ||
+              db.getLatestRunForConversation(identity)?.run_id !== expectedRun?.run_id) {
+            throw new acp.RequestError(-32002, "Workstream Run or provider changed before Rotate; inspect its status and confirm again", { sessionId: session.sessionId });
+          }
+          rotateOutwardProviderSession(db, current, target);
+          return {
+            command: name,
+            text: "The next Run on this provider starts a fresh session with the Workstream’s history and working notes. Collaboration context and other pending work were kept.",
+            session: { state: "fresh_on_next_run", provider: target },
+            kept: ["history", "working_notes", "collaboration_context", "pending_work"],
+          };
+        });
       }
       case "cli":
       case "switch": {

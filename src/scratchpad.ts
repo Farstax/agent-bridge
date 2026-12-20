@@ -210,7 +210,6 @@ export function renderFreshScratch(scratch: ConversationScratch): string {
 /** Fixed pointer for every Run; carries the helper syntax and no note content. */
 export const SCRATCH_SIGNPOST = [
   "[Agent Bridge scratchpad]",
-  "Working notes for this conversation, shared across providers. They are advisory and may have changed; verify external state.",
   '"$AGENT_BRIDGE_SCRATCH_COMMAND" read',
   '"$AGENT_BRIDGE_SCRATCH_COMMAND" write --if-revision <n> < notes.md   (replaces all notes; <n> is the revision that read printed)',
   '"$AGENT_BRIDGE_SCRATCH_COMMAND" clear --if-revision <n>',

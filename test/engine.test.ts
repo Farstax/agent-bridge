@@ -134,6 +134,157 @@ describe("BridgeEngine", () => {
     } as any, db, makeMockClient(), {})).toThrow("BridgeEngine surfaceIdentity is required");
   });
 
+  describe("pilot execution contract at the provider boundary", () => {
+    async function exercisePilot(turns: Array<{
+      session?: string; resultSession?: string; workstream?: string; used?: number; ambiguousRunBefore?: boolean;
+    }>): Promise<string[]> {
+      const captured: string[] = [];
+      let observation = turns[0];
+      const runProviderInvocation = vi.fn(async (_bot, _invocation, _cwd, _options, request) => {
+        captured.push(request.prompt);
+        return {
+          text: "done",
+          sessionId: observation.resultSession ?? observation.session ?? "native-pilot",
+          telemetry: { provider: "grok" as const, contextEndTokens: observation.used },
+        };
+      });
+      const buildEngine = () => new BridgeEngine({
+        surfaceIdentity: "acp:outward", kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        allowedUserIds: new Set(["42"]), executionMode: "safe", pollIntervalMs: 1000,
+        workingDir: process.cwd(),
+      }, db, makeMockClient(), { runProviderInvocation });
+      const { EventStore } = await import("../src/events/store.js");
+      vi.stubEnv("AGENT_BRIDGE_EXECUTION_CONTRACT_PILOT_WORKSTREAM", "pilot");
+      try {
+        for (const [index, turn] of turns.entries()) {
+          observation = turn;
+          const ordinaryWorkstreamId = turn.workstream ?? "pilot";
+          const chatKey = "conversation-" + ordinaryWorkstreamId;
+          const lane = db.acquireLock("acp:outward", chatKey)!;
+          try {
+            const runId = "fixture-run-" + index;
+            if (turn.ambiguousRunBefore) {
+              db.insertRun(runId + "-unknown", { surfaceIdentity: "acp:outward", chatKey }, "grok");
+              db.updateRunFailed(runId + "-unknown", "provider did not confirm its native session");
+            }
+            const eventContext = { runId, bot: "grok" as const, chatId: ordinaryWorkstreamId, chatKey };
+            const events = new EventStore(db, { surfaceIdentity: "acp:outward", chatKey });
+            events.admitRun(runId, chatKey, "grok", { handle: lane, ids: [] });
+            // Production constructs a new Engine for every outward provider attempt.
+            await buildEngine().executeSurfaceNeutralTurn({
+              prompt: "original user request",
+              sessionId: turn.session ?? null,
+              chatId: ordinaryWorkstreamId,
+              chatKey,
+              ordinaryWorkstreamId,
+              laneHandle: lane,
+              runId,
+              eventContext,
+              collect: event => event.type === "run.completed" ? events.queueCompleted(event) : events.collect(event),
+            });
+            events.finalize();
+            await db.settleLaneRun(lane, runId);
+          } finally {
+            db.unlock(lane);
+          }
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      return captured;
+    }
+
+    it("keeps full posture for a new session and repeats it at 40k observed growth only for the selected Workstream", async () => {
+      const warm = { session: "native-pilot" };
+      const prompts = await exercisePilot([
+        { used: 1000 },
+        { ...warm, used: 40999 },
+        { ...warm, used: 41000 },
+        { ...warm, used: 42000 },
+        { ...warm, workstream: "outside-pilot", used: 42000 },
+        { used: 100, resultSession: "rotated-native" },
+      ]);
+      expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+        .toEqual([true, false, false, true, true, true]);
+      for (const prompt of prompts.slice(1, 3)) {
+        const reminder = prompt.split("[Agent Bridge execution reminder]")[1]?.split("original user request")[0] ?? "";
+        expect(reminder.length).toBeGreaterThan(100);
+        expect(reminder.length).toBeLessThan(700);
+        expect(reminder).toContain("AGENT_BRIDGE_OUTCOME_COMMAND");
+        expect(reminder).toContain("bounded external or timed wait");
+        expect(reminder).toContain("verified");
+      }
+    });
+
+    it("sends a full seed after an intervening terminal Run with uncertain session evidence", async () => {
+      const prompts = await exercisePilot([
+        { used: 1000 },
+        { session: "native-pilot", used: 1200, ambiguousRunBefore: true },
+        { session: "native-pilot", used: 1300 },
+      ]);
+      expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+        .toEqual([true, true, false]);
+    });
+
+    it("repeats the full posture after 25 Runs even when the provider omits occupancy", async () => {
+      const prompts = await exercisePilot([
+        {}, ...Array.from({ length: 25 }, () => ({ session: "native-pilot" })),
+      ]);
+      expect(prompts.flatMap((prompt, index) => prompt.includes("Agent Bridge execution contract:") ? [index] : []))
+        .toEqual([0, 25]);
+    });
+  });
+
+  it("feeds the retained objective and scratchpad into the first real Engine prompt after rotation", async () => {
+    const { OutwardAcpSessionRepository } = await import("../src/repositories/outwardAcpSessionRepository.js");
+    const { rotateOutwardProviderSession, withIdleOutwardWorkstreamLane } = await import("../src/acpServer/workstreamLifecycle.js");
+    const { lookupProviderSession, persistProviderSession } = await import("../src/providers/sessionRuntime.js");
+    const { readScratch, writeScratch } = await import("../src/scratchpad.js");
+    db.close();
+    rmSync(dbPath);
+    db = openDb(dbPath, { databaseRole: "interactive" });
+    const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:rotate-seed" };
+    const session = new OutwardAcpSessionRepository(db.raw).create({
+      sessionId: "rotate-seed", conversationId: identity.chatKey, cwd: process.cwd(),
+    });
+    const before = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    db.insertRun("previous-run", identity, "grok");
+    const scratch = writeScratch(db.raw, identity, {
+      runId: "previous-run", serviceId: before.serviceId, laneRunId: before.runId,
+      acquisitionId: before.acquisitionId, provider: "grok",
+    }, 0, "Keep the approved decision and the pending follow-up.");
+    db.updateRunCompleted("previous-run", "recorded", "previous-native");
+    persistProviderSession(db, identity, "grok", "previous-native", "previous-run");
+    db.addConvTurn(identity.chatKey, "user", "Preserve the current objective.", "grok", {
+      surfaceIdentity: identity.surfaceIdentity,
+    });
+    db.unlock(before);
+
+    withIdleOutwardWorkstreamLane(db, session, () => rotateOutwardProviderSession(db, session, "grok"));
+    const runProviderInvocation = vi.fn(async (_bot, _invocation, _cwd, _options, _request) => ({
+      text: "ready", sessionId: "new-native",
+    }));
+    const engine = new BridgeEngine({
+      surfaceIdentity: identity.surfaceIdentity, kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+      allowedUserIds: new Set(["42"]), executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+      fullConfig: makeFullConfig(dbPath),
+    }, db, makeMockClient(), { runProviderInvocation });
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    try {
+      await engine.executeSurfaceNeutralTurn({
+        prompt: "Continue.", sessionId: lookupProviderSession(db, identity, "grok"), chatId: session.sessionId,
+        chatKey: identity.chatKey, laneHandle: lane, runId: "after-rotate",
+      });
+      expect(runProviderInvocation).toHaveBeenCalledOnce();
+      const request = runProviderInvocation.mock.calls[0][4];
+      expect(request.sessionId).toBeNull();
+      expect(request.prompt).toContain("Preserve the current objective.");
+      expect(request.prompt).toContain("Keep the approved decision and the pending follow-up.");
+      expect(request.prompt).toContain("Agent Bridge execution contract:");
+      expect(readScratch(db.raw, identity)).toEqual(scratch);
+    } finally { db.unlock(lane); }
+  });
+
   describe("claimed message durable terminal settlement", () => {
     it("passes an owned-lane fenced settlement result through without retrying or replaying the provider", async () => {
       const { BridgeEngine } = await import("../src/engine.js");

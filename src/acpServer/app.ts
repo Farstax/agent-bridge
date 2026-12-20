@@ -358,8 +358,8 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         .onRequest(WORKSTREAM_METHODS.runCommand, objectParams, async (ctx) => {
           const session = getKnown(ctx.params);
           if (control.status(session).state === "waiting") {
-            const command = stringParam(ctx.params, "command", 64);
-            if (!["help", "status", "sensors", "stop", "reset"].includes(command)) {
+            const command = stringParam(ctx.params, "command", 64).replace(/^\//, "").toLowerCase();
+            if (!["help", "status", "sensors", "stop", "reset", "rotate"].includes(command)) {
               throw new acp.RequestError(-32002, "deferred Workstream is waiting; cancel it before modifying");
             }
           }
