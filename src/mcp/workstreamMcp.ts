@@ -276,7 +276,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       return reply({
         workstreams: workstreams.slice(0, LIST_LIMIT).map((w: any) => ({
           workstreamId: w.sessionId, title: w.title, archived: w.archived, createdAt: w.createdAt,
-          state: w.status.state, queued: w.status.queued,
+          state: w.status.state, queued: w.status.queued, context: w.status.context ?? null,
           selectedProvider: w.status.selectedProvider, nextProvider: w.status.nextProvider, providers: w.status.providers,
         })),
         truncated: workstreams.length > LIST_LIMIT,
@@ -337,7 +337,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
         workstreamId: id, title: workstream.title, archived: workstream.archived,
         status: { state: status.state, queued: status.queued, lastRun: status.lastRun, historyRevision: status.historyRevision,
           selectedProvider: status.selectedProvider, nextProvider: status.nextProvider, providers: status.providers,
-          hasProviderPreference: status.hasProviderPreference },
+          hasProviderPreference: status.hasProviderPreference, context: status.context ?? null },
         capabilities: { tools: [...offered], externalReply: "unavailable", grant: readOnly ? "read-only" : "read-write" },
         ...(requestId ? { requestEvidence: requestEvidence ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
         ...(includeUsage ? { usage: usage ?? { status: "unavailable" } } : {}),

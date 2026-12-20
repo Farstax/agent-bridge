@@ -11,6 +11,13 @@ export interface LatestConversationRun {
   error: string | null;
 }
 
+/** Last observed native provider context window, with a Unix-ms timestamp. */
+export interface RunContextOccupancy {
+  used: number;
+  size: number;
+  observedAt: number;
+}
+
 export interface RunningRun {
   run_id: string;
   surface_identity?: string | null;
@@ -139,6 +146,35 @@ export class RunRepository {
       const telemetry = telemetryJson ? JSON.parse(telemetryJson) : null;
       return { ...row, telemetry: telemetry && typeof telemetry === "object" && !Array.isArray(telemetry) ? telemetry : null };
     });
+  }
+
+  /** Find the newest reported occupancy of this exact, already-authorised native session. */
+  latestRunContext(identity: ConversationIdentity, provider: string, sessionId: string): RunContextOccupancy | null {
+    const runs = this.db.prepare(`SELECT run_id FROM bridge_runs
+      WHERE surface_identity = ? AND chat_id = ? AND bot = ? AND status = 'done' AND session_id = ?
+      ORDER BY started_at DESC, rowid DESC`);
+    // Events use the primary key "${runId}:${seq}". Restrict each lookup to
+    // that key range instead of scanning the workspace's retained trace rows.
+    const observation = this.db.prepare(`SELECT
+      json_extract(payload_json, '$.telemetry.contextEndTokens') AS used,
+      json_extract(payload_json, '$.telemetry.contextWindowTokens') AS size,
+      json_extract(payload_json, '$.telemetry.contextObservedAtMs') AS observedAt
+      FROM bridge_events
+      WHERE id >= ? AND id < ? AND run_id = ? AND type = 'run.completed'
+        AND CASE WHEN json_valid(payload_json) THEN
+          json_extract(payload_json, '$.sessionId') = ?
+          AND json_type(payload_json, '$.telemetry.contextEndTokens') = 'integer'
+          AND json_type(payload_json, '$.telemetry.contextWindowTokens') = 'integer'
+          AND json_type(payload_json, '$.telemetry.contextObservedAtMs') = 'integer'
+          AND used BETWEEN 0 AND 9007199254740991
+          AND size BETWEEN 1 AND 9007199254740991
+          AND observedAt BETWEEN 1 AND 9007199254740991 END
+      ORDER BY seq DESC LIMIT 1`);
+    for (const { run_id: id } of runs.iterate(identity.surfaceIdentity, identity.chatKey, provider, sessionId) as Iterable<{ run_id: string }>) {
+      const sample = observation.get(id + ":", id + ";", id, sessionId) as RunContextOccupancy | undefined;
+      if (sample) return sample;
+    }
+    return null;
   }
 
   listRunningRuns(surfaceIdentity?: string): RunningRun[] {

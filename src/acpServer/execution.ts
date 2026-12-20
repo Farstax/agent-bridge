@@ -1,3 +1,4 @@
+import type { RunContextOccupancy } from "../repositories/runRepository.js";
 /**
  * Architecture invariant (#1169): one Bridge Core execution policy for
  * Telegram, Discord, Slack, Desk/outward ACP, routines and continuations.
@@ -146,6 +147,8 @@ export interface OutwardWorkstreamStatus {
   nextProvider: BotKind | null;
   /** Configured chain members, with current routeability. */
   providers: Array<{ id: BotKind; available: boolean }>;
+  /** Last retained occupancy of the selected provider's current native session. */
+  context: RunContextOccupancy | null;
   lastRun: {
     runId: string;
     provider: string;
@@ -516,9 +519,21 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     else if (run?.outcome_status === "blocked") state = "attention";
     const storedProvider = getStoredCliPreference(db, this.identity(session));
     const selectedProvider = this.selectedProvider(session);
+    const identity = this.identity(session);
+    const context = db.raw.transaction(() => {
+      let nativeSession: string | null;
+      try {
+        nativeSession = lookupProviderSession(db, identity, selectedProvider);
+      } catch {
+        // The selected runtime may not be available to identify its binding.
+        return null;
+      }
+      return nativeSession ? db.latestRunContext(identity, selectedProvider, nativeSession) : null;
+    })();
     return {
       state,
       historyRevision,
+      context,
       queued,
       selectedProvider,
       hasProviderPreference: storedProvider !== null,
