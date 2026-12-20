@@ -24,6 +24,7 @@ import {
   bridgeAgentCapabilities,
   BRIDGE_ACP_AGENT_INFO,
   bridgeAgentProtocolVersion,
+  type OutwardReleaseIdentity,
 } from "./capabilities.js";
 
 export interface OutwardAcpHistoryTurn {
@@ -52,6 +53,7 @@ export interface OutwardAcpSessionStore {
 }
 
 export interface OutwardAcpAgentOptions {
+  releaseIdentity?: OutwardReleaseIdentity;
   /** Only advertise when the transport admits the encoded Desk envelope. */
   attachmentEnvelope?: boolean;
   workstreamEvents?: WorkstreamChangeLog["poll"];
@@ -208,6 +210,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
     protocolVersion: bridgeAgentProtocolVersion(),
     agentCapabilities: bridgeAgentCapabilities({
       loadSession: supportsLoad,
+      releaseIdentity: options.releaseIdentity,
       attachmentEnvelope: options.attachmentEnvelope,
       workstreams: supportsWorkstreams,
       workstreamEvents: supportsWorkstreams && Boolean(options.workstreamEvents),

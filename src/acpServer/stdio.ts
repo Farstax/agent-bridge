@@ -3,6 +3,9 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { Readable, Writable } from "node:stream";
 import { realpathSync } from "node:fs";
+import { basename, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { readInstalledReleaseIdentity } from "../releaseIdentity.js";
 import { openProductionDb } from "../db.js";
 import { WorkstreamChangeLog } from "../repositories/workstreamChangeLog.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
@@ -32,6 +35,22 @@ console.info = (...args: unknown[]) => console.error(...args);
 // Independent Workstreams share one Git worktree lock. Report a held worktree as
 // busy after a short bound instead of waiting silently behind another Run.
 process.env.BRIDGE_WORKSPACE_LOCK_WAIT_SECONDS ??= "5";
+
+// Node normally exposes the loaded module's real path. Never follow an install
+// symlink ourselves: with symlink preservation it could now point elsewhere.
+const entryPath = fileURLToPath(import.meta.url);
+const releaseRoot = dirname(dirname(dirname(entryPath)));
+let releaseIdentity: ReturnType<typeof readInstalledReleaseIdentity> = null;
+try {
+  if (realpathSync(entryPath) === entryPath) {
+    const identity = readInstalledReleaseIdentity(releaseRoot);
+    // The native installer uses immutable commit-named trees. A stable path
+    // such as the managed guest install can be replaced during a rollout.
+    if (identity && basename(releaseRoot) === identity.commit) releaseIdentity = identity;
+  }
+} catch {
+  // A removed or unresolvable release tree cannot provide a trustworthy stamp.
+}
 
 const bridgeProjectDir = process.env.BRIDGE_PROJECT_DIR || process.cwd();
 const workspaceRoot = realpathSync(process.env.BRIDGE_ACP_WORKSPACE_ROOT || bridgeProjectDir);
@@ -109,7 +128,7 @@ try {
     }),
   });
   const events = new WorkstreamChangeLog(db.raw);
-  const connection = createOutwardAcpAgent({ workstreamEvents: events.poll.bind(events), attachmentEnvelope: true, sessions, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
+  const connection = createOutwardAcpAgent({ releaseIdentity, workstreamEvents: events.poll.bind(events), attachmentEnvelope: true, sessions, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
   await connection.closed;
 } finally {
   try {
