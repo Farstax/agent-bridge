@@ -19,7 +19,17 @@ export interface AcceptedCollaborationTurn {
   workspace: string;
 }
 
-export const DEFAULT_CONTEXT_MAX_CHARS = 50_000;
+export const DEFAULT_CONTEXT_MAX_CHARS = 20_000;
+const CONTEXT_USER_MAX_CHARS = 3_000;
+const CONTEXT_OLDER_ASSISTANT_MAX_CHARS = 600;
+const CONTEXT_FULL_ASSISTANT_TURNS = 2;
+const CONTEXT_TRUNCATED_MARKER = " … [truncated]";
+
+function contextPrefix(text: string, maxChars: number): string {
+  // The prompt budget counts UTF-16 units, but never emit half a code point.
+  const last = text.charCodeAt(maxChars - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? maxChars - 1 : maxChars);
+}
 export const DEFAULT_CONTEXT_RECENT_TURN_LIMIT = 200;
 
 // Issue #350: bounds for scoped chronological search over conversation_turns.
@@ -325,25 +335,71 @@ export class ConversationRepository {
     maxChars = DEFAULT_CONTEXT_MAX_CHARS,
     surfaceIdentity?: string,
   ): string {
-    const candidates = this.getRecentConvTurns(chatKey, recentTurnCandidateLimit(), undefined, surfaceIdentity);
+    const limit = recentTurnCandidateLimit();
+    const candidates = this.getRecentConvTurns(chatKey, limit + 1, undefined, surfaceIdentity);
     if (candidates.length === 0) return "";
+    let omitted = candidates.length > limit;
+    if (omitted) candidates.shift();
 
-    let projectedChars = 0;
-    const selected: Array<{ role: string; text: string }> = [];
-    for (let i = candidates.length - 1; i >= 0; i--) {
-      const t = candidates[i];
-      const line = `${t.role === "user" ? "User" : "Assistant"}: ${t.text}`;
-      selected.unshift({ role: t.role, text: t.text });
-      projectedChars += line.length;
-      if (projectedChars >= maxChars) break;
+    const header = "[Context from previous conversation]\n";
+    const footer = "[End context — continue naturally]\n\n";
+    const recovery = '[Some retained history is omitted. If available, use "$AGENT_BRIDGE_CONTEXT_COMMAND" --search "<terms>".]\n';
+    let latestUser = -1;
+    let assistantCount = 0;
+    let bodyLength = 0;
+    const projected = candidates.map((turn, index) => {
+      // The newest assistant turns are identified by role, not distance from the end.
+      if (turn.role === "user") latestUser = index;
+      const label = turn.role === "user" ? "User: " : "Assistant: ";
+      return { label, text: turn.text };
+    });
+    for (let i = projected.length - 1; i >= 0; i--) {
+      const turn = projected[i];
+      const isUser = candidates[i].role === "user";
+      const cap = isUser ? CONTEXT_USER_MAX_CHARS
+        : ++assistantCount <= CONTEXT_FULL_ASSISTANT_TURNS ? Number.POSITIVE_INFINITY
+        : CONTEXT_OLDER_ASSISTANT_MAX_CHARS;
+      if (turn.text.length > cap) {
+        turn.text = contextPrefix(turn.text, cap) + CONTEXT_TRUNCATED_MARKER;
+        omitted = true;
+      }
+      bodyLength += turn.label.length + turn.text.length + 1;
     }
+    omitted ||= header.length + bodyLength + footer.length > maxChars;
+    let remaining = maxChars - header.length - footer.length;
+    const note = omitted && remaining > recovery.length + CONTEXT_TRUNCATED_MARKER.length + 12 ? recovery : "";
+    remaining -= note.length;
+    const lines: string[] = [];
 
-    const lines = ["[Context from previous conversation]"];
-    for (const t of selected) {
-      lines.push(`${t.role === "user" ? "User" : "Assistant"}: ${t.text}`);
+    for (let i = projected.length - 1; i >= 0 && remaining > 0; i--) {
+      const { label, text } = projected[i];
+      // A huge report must not crowd out the latest user objective. Reserve the
+      // user turn before allocating the shared budget to newer assistant text.
+      const user = i > latestUser && latestUser >= 0 ? projected[latestUser] : null;
+      const userLength = user ? user.label.length + user.text.length + 1 : 0;
+      const reserved = Math.min(userLength, remaining);
+      const available = remaining - reserved - label.length - 1;
+
+      if (text.length <= available) {
+        lines.push(label + text + "\n");
+        remaining -= label.length + text.length + 1;
+      } else if (available > CONTEXT_TRUNCATED_MARKER.length) {
+        const prefix = contextPrefix(text, available - CONTEXT_TRUNCATED_MARKER.length);
+        const line = label + prefix + CONTEXT_TRUNCATED_MARKER + "\n";
+        lines.push(line);
+        remaining -= line.length;
+      } else if (!reserved) {
+        break;
+      }
+
+      if (text.length > available) {
+        if (!reserved) break;
+        // When not even a meaningful preview of an intermediate report fits,
+        // preserve the latest user turn; the omission note covers the gap.
+        i = latestUser + 1;
+      }
     }
-    lines.push("[End context — continue naturally]");
-    return lines.join("\n") + "\n\n";
+    return lines.length ? header + note + lines.reverse().join("") + footer : "";
   }
 
   // Historical summaries are retained only for non-destructive schema/data
