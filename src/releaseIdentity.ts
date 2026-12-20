@@ -28,10 +28,11 @@ export function releaseManifestCommit(root: string): string | null {
 export function readInstalledReleaseIdentity(root = installRoot) {
   const manifest = readManifest(root);
   const commit = manifestCommit(manifest?.commit);
-  const tag = manifest?.release?.tag;
-  const version = manifest?.release?.compatibility_version;
-  if (!commit || typeof tag !== "string" || !/^release-\d{4}\.\d{2}\.\d{2}-[1-9]\d{0,15}$/.test(tag) ||
-      typeof version !== "string" || !/^\d{4}\.\d{1,2}\.\d{1,2}-[1-9]\d{0,15}$/.test(version)) return null;
+  const tag = typeof manifest?.release?.tag === "string" ? manifest.release.tag : "";
+  const tagParts = /^release-(\d{4})\.(\d{2})\.(\d{2})-([1-9]\d{0,15})$/.exec(tag);
+  if (!commit || !tagParts) return null;
+  const version = `${Number(tagParts[1])}.${Number(tagParts[2])}.${Number(tagParts[3])}-${tagParts[4]}`;
+  if (manifest?.release?.compatibility_version !== version) return null;
   try {
     const metadata = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: unknown } | null;
     return metadata?.version === version ? { tag, commit, version } : null;

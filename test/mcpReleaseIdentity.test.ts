@@ -51,10 +51,16 @@ it("advertises the installed tag and exact commit during standard MCP initialize
   });
 });
 
-it.each(["absent", "untagged", "disagrees"] as const)("rejects %s installed identity without reading the workspace", async mode => {
+it.each(["absent", "untagged", "disagrees", "tag disagrees"] as const)("rejects %s installed identity without reading the workspace", async mode => {
   stamp(workspace);
   if (mode === "untagged") writeFileSync(join(install, "manifest.json"), JSON.stringify({ schema_version: 1, commit }));
   if (mode === "disagrees") stamp(install, "0.1.0");
+  if (mode === "tag disagrees") {
+    stamp(install, "2026.12.20-3");
+    writeFileSync(join(install, "manifest.json"), JSON.stringify({
+      schema_version: 1, commit, release: { tag, compatibility_version: "2026.12.20-3" },
+    }));
+  }
   expect(await initialize()).toEqual({
     serverInfo: { name: "agent-bridge", version: "unknown" },
     release: { status: "unavailable" },
