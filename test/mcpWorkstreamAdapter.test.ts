@@ -95,7 +95,11 @@ it("projects numbers-only retained occupancy for the currently bound Workstream 
     expect(response.error, JSON.stringify(response) + a.rpc.stderr).toBeUndefined();
     return response.result;
   };
-  const read = async (workstreamId = id) => (await a.call("get_workstream", { workstreamId })).body.status.context;
+  const read = async (workstreamId = id) => {
+    const result = await a.call("get_workstream", { workstreamId });
+    expect(result.isError, JSON.stringify(result.raw) + a.rpc.stderr).toBe(false);
+    return result.body.status.context;
+  };
   const conversation = (await status()).workstream.conversationId as string;
   const siblingConversation = (await status(sibling)).workstream.conversationId as string;
   const scope = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: conversation };
