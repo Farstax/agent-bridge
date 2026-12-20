@@ -1,15 +1,12 @@
-import { createHash } from "node:crypto";
-import { EventReceiptRepository } from "../repositories/eventReceiptRepository.js";
 import type { BridgeDb } from "../db.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
 import { listCollaborationMessages, type CollaborationQuestionView } from "../workstreamCollaboration.js";
 import { OUTWARD_USER_TURN_COLLABORATION_PREFIX, type CollaborationPromptOrigin } from "../repositories/conversationRepository.js";
 
-// Display-only submitted prompts. These live in the guest's existing SQLite
-// settings table; they are never claimable queue work or provider context.
-const PREFIX = "outward-queued-display:";
+import { QUEUED_DISPLAY_PREFIX as PREFIX, queuedDisplaySessionPrefix as sessionPrefix } from "../repositories/workstreamHistoryRevision.js";
+
+// Display-only submitted prompts live in settings and are never claimable queue work.
 const keyFor = (correlationKey: string) => `${PREFIX}${correlationKey}`;
-const sessionPrefix = (sessionId: string) => `${PREFIX}acp-request:${sessionId}:`;
 
 type DisplayRecord = {
   text: string;
@@ -102,15 +99,4 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
     ? new OutwardAcpSessionRepository(db.raw).get(sessionId) : null;
   return [...queued, ...(session ? listCollaborationMessages(db, session) : [])]
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-}
-
-/** Status polls need only immutable display row identities and mutable states.
- * Do not load report bodies, reconstruct evidence or fetch each settled Run. */
-export function queuedHistoryRevisions(db: BridgeDb, sessions: readonly { sessionId: string; conversationId: string; cwd: string }[]): string[] {
-  const receipts = new EventReceiptRepository(db.raw).collaborationMessageRevisions(sessions);
-  const queued = db.raw.prepare("SELECT key, json_extract(value, '$.state') AS state FROM settings WHERE key >= ? AND key < ? ORDER BY key");
-  return sessions.map((session, index) => {
-    const prefix = sessionPrefix(session.sessionId);
-    return createHash("sha256").update(JSON.stringify([queued.all(prefix, `${prefix}\uffff`), receipts[index]])).digest("hex");
-  });
 }

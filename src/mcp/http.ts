@@ -5,7 +5,7 @@ import { dirname, isAbsolute } from "node:path";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { z } from "zod";
 import { createWorkstreamHttpSessions } from "./httpSessions.js";
-import { createWorkstreamMcpServer, createWorkstreamObservation, READ_WORKSTREAM_TOOLS, type AcpPeer } from "./workstreamMcp.js";
+import { createWorkstreamMcpServer, createWorkstreamObservation, createWorkstreamPollFloor, READ_WORKSTREAM_TOOLS, type AcpPeer } from "./workstreamMcp.js";
 
 const httpsUrl = z.string().url().refine(value => {
   const url = new URL(value);
@@ -46,8 +46,9 @@ function deny(res: ServerResponse, status: number) {
 }
 
 /** Remote clients own only an SDK transport, not ACP execution. */
-export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath: string, keySet?: JWTVerifyGetKey) {
+export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath: string, keySet?: JWTVerifyGetKey, workstreamEvents = false) {
   const initial = readRemoteMcpPolicy(policyPath);
+  const eventPoll = createWorkstreamPollFloor(1);
   if (!initial.enabled) throw new Error("Remote MCP is disabled");
   const verifyKey = keySet ?? createRemoteJWKSet(new URL(initial.jwksUrl));
   const trust = (policy: typeof initial) => JSON.stringify({ ...policy, enabled: true, mode: "read" });
@@ -125,7 +126,13 @@ export function createRemoteMcpHttpServer(peer: AcpPeer, cwd: string, policyPath
       (guard, streaming) => createWorkstreamMcpServer({
         request: async (method, params) => { guard(); return peer.request(method, params); },
         onUpdate: listener => peer.onUpdate(listener),
-      }, { cwd, assertCurrent: guard, ...(streaming ? { observation } : {}),
+      }, { cwd, workstreamEvents, assertCurrent: guard,
+        ...(workstreamEvents ? { pollWorkstreamEvents: params => eventPoll("owner", params, async () => {
+          guard();
+          const result = await peer.request("_agent-bridge/workstreams/events_poll", params);
+          guard();
+          return result;
+        }) } : {}), ...(streaming ? { observation } : {}),
         ...(mode === "read" ? { tools: READ_WORKSTREAM_TOOLS } : {}) }), true);
   }
   server.once("close", () => sessions.close());

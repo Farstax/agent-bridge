@@ -379,6 +379,54 @@ spawns one local `acp:serve` process. Closing the MCP connection is a disconnect
 the ACP process finishes already accepted Runs and exits. Integrators embed
 `createWorkstreamMcpServer` behind their own transport and authorization.
 
+### Durable event polling
+
+When the host advertises `list_events`, a read-authorized client can poll
+durable Workstream changes without a held connection. Existing tools and
+`resources/subscribe` hints are unchanged. The MCP protocol remains
+2025-11-25; this is a tool, not the standard Events extension or an agent
+wake service.
+
+1. Poll with `cursor: null` to start from now. `"0"` requests the beginning
+   of the log and signals truncation if earlier entries have been removed.
+   Keep the same optional event name and Workstream filters for a cursor.
+2. Process `events` in order; persist the returned opaque cursor and
+   deduplicate retries by `eventId`. Walking successive cursors does not
+   duplicate entries. A retry from an older cursor can redeliver an entry
+   with the same ID. There is no transport or processing exactly-once promise.
+3. If `hasMore` is true, continue immediately with the newly returned cursor.
+   Otherwise honor `nextPollMs`. Normal polls are paced per authorization;
+   a fresh backlog cursor permits an immediate drain.
+4. `truncated: true` means a gap or invalid cursor, not that nothing happened.
+   Re-read authorized current state and resume from the returned cursor.
+   If you request a narrower `maxAgeMs`, the poll can return younger entries
+   and flag older matching entries it skipped at the same time.
+
+The five v1 event types cover completed/failed Runs, accepted collaboration
+questions, published artifacts from successful Runs and effective Workstream
+state changes. There is no durable outward approval owner for this feed, so
+`workstream.approval.requested` is not advertised. Events are only references
+and closed state/metadata; read actual content and authority via the existing
+tools. A completed Run without a recorded outcome is `unconfirmed`. An artifact
+event can outlive the artifact's own retention and does not authorize access.
+
+Existing Workspaces start the log at migration, with no retrospective backfill:
+initial state is read through the existing tools. Events are retained at least
+seven days and pruned by existing ACP maintenance, without an early count cap.
+A new database or an authenticated hosting incarnation change invalidates old
+cursors. Standalone operators restoring a byte-identical snapshot must rotate
+the event-log epoch before serving writes if no external incarnation is
+available; a database alone cannot identify every rewind to its own history.
+A lost or unrecognized anchor signals truncation rather than guessing.
+
+An external Muse check should use an already authorized read-only test
+Workspace, start a cursor, complete one known harmless Run, verify the event
+and read back its stored outcome. Disconnect, let another test Run finish
+and resume from the saved cursor. Simulate failure before persisting the
+advance and confirm the same event ID is redelivered and handled with the
+consumer's deduplication. A successful poll is not proof that an idle
+Muse instance wakes; observe that independently.
+
 ## Outward ACP launch and maintenance
 
 Launch `npm run acp:serve` with a trusted process environment. `BRIDGE_PROJECT_DIR`

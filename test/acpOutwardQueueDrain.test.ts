@@ -1,3 +1,4 @@
+import { WorkstreamChangeLog } from "../src/repositories/workstreamChangeLog.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -630,6 +631,16 @@ describe("outward ACP durable queue ownership", () => {
       await worker.execute(base(source, "Intervening user turn"));
       expect(invocations[1]).toMatchObject({ chatKey: origin.chatKey, provider: "claude", model: "sonnet", effort: "high", sessionId: "orchestrator-native" });
       await core.recoverPendingQueue(f.session.conversationId);
+      const questionEvents = new WorkstreamChangeLog(f.db.raw).poll(f.root, {
+        cursor: "0", name: "workstream.question.asked", workstreamId: source.sessionId,
+      }).events;
+      expect(questionEvents).toHaveLength(2);
+      for (const event of questionEvents) {
+        expect(event).toMatchObject({ name: "workstream.question.asked", data: {
+          workstreamId: source.sessionId, fromWorkstreamId: f.session.sessionId, messageId: expect.stringMatching(/^collaboration-question:/),
+        } });
+        expect(JSON.stringify(event)).not.toMatch(/Which criterion|Which scope/);
+      }
       let queuedOrdinary = 0;
       if (resumeOn === "both") {
         const { MAX_QUEUE_DEPTH } = await import("../src/db.js");
@@ -710,6 +721,16 @@ describe("outward ACP durable queue ownership", () => {
         await f.db.settleLaneRun(targetLane, "specialist-run");
       }
       f.db.unlock(targetLane);
+      const failureEvents = new WorkstreamChangeLog(f.db.raw).poll(f.root, {
+        cursor: "0", workstreamId: target.sessionId, name: "workstream.run.failed",
+      }).events;
+      if (outcome === "failed") {
+        expect(failureEvents).toEqual([expect.objectContaining({ data: {
+          workstreamId: target.sessionId, runId: "specialist-run", state: "failed", historyRevision: expect.any(String), category: "unknown",
+        } })]);
+      } else expect(failureEvents).toEqual([]);
+      expect(JSON.stringify(failureEvents)).not.toContain("specialist stopped");
+
       expect(f.db.getEventReceipt(task.id)?.status).not.toBe("dispatching");
       const report = listCollaborationMessages(f.db, f.session)[0]!.text;
       admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);

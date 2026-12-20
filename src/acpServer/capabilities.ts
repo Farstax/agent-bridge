@@ -7,12 +7,13 @@ import { PROTOCOL_VERSION, type AgentCapabilities, type Implementation } from "@
  * promising a capability the current wiring cannot satisfy.
  */
 export function bridgeAgentCapabilities(
-  options: { loadSession: boolean; attachmentEnvelope?: boolean; workstreams?: boolean; commands?: boolean; deferredCapacity?: boolean; ordinaryContinuations?: boolean; busyMessages?: boolean; historyPages?: boolean; artifacts?: boolean; schedules?: boolean },
+  options: { loadSession: boolean; attachmentEnvelope?: boolean; workstreams?: boolean; workstreamEvents?: boolean; commands?: boolean; deferredCapacity?: boolean; ordinaryContinuations?: boolean; busyMessages?: boolean; historyPages?: boolean; artifacts?: boolean; schedules?: boolean },
 ): AgentCapabilities {
   // Extension controls are advertised only when wired (#1101).
   const bridge = {
     ...(options.attachmentEnvelope ? { attachmentEnvelope: 1 } : {}),
     ...(options.workstreams ? { workstreams: 1, workstreamObservation: 1 } : {}),
+    ...(options.workstreamEvents ? { workstreamEvents: 1 } : {}),
     ...(options.schedules ? { schedules: 1 } : {}),
     ...(options.commands ? { commands: 1 } : {}),
     ...(options.deferredCapacity ? { deferredCapacity: 1 } : {}),

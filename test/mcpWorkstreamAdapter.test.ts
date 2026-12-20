@@ -6,12 +6,13 @@ import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/typ
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
+import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
 import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
 import { OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { requestRunContinuation } from "../src/runContinuation.js";
-import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "../src/mcp/workstreamMcp.js";
+import { createWorkstreamMcpServer, createWorkstreamObservation, createWorkstreamPollFloor, READ_WORKSTREAM_TOOLS, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
 // #1362: a standard MCP client drives the real outward ACP boundary (a real stdio
@@ -46,7 +47,7 @@ async function send(a: Awaited<ReturnType<typeof connect>>, message: string, req
   return a.call("send_message", { workstreamId: id, message, requestId });
 }
 
-async function connect(extra: { cwd?: string; admissionTimeoutMs?: number; deferred?: boolean; fallback?: boolean; onObserve?: () => void } = {}) {
+async function connect(extra: { events?: boolean; cwd?: string; admissionTimeoutMs?: number; deferred?: boolean; fallback?: boolean; onObserve?: () => void } = {}) {
   const rpc = new StdioRpc(dbPath, root, control, { BRIDGE_TEST_FINISH_ACCEPTED: "1", ...(extra.deferred ? { BRIDGE_TEST_DEFERRED: "1" } : {}), ...(extra.fallback ? { BRIDGE_TEST_FALLBACK: "1" } : {}) });
   await rpc.initialize();
   const peer = peerFor(rpc), cwd = extra.cwd ?? root;
@@ -57,7 +58,7 @@ async function connect(extra: { cwd?: string; admissionTimeoutMs?: number; defer
       return response;
     },
   }, cwd);
-  const server = createWorkstreamMcpServer(peer, { cwd, admissionTimeoutMs: extra.admissionTimeoutMs, observation });
+  const server = createWorkstreamMcpServer(peer, { cwd, admissionTimeoutMs: extra.admissionTimeoutMs, observation, workstreamEvents: extra.events });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1" });
   await Promise.all([server.connect(serverSide), client.connect(clientSide)]);
@@ -81,6 +82,38 @@ afterEach(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
+it("pace-limits a read-only grant across connections without delaying its issued backlog cursor", async () => {
+  const poll = createWorkstreamPollFloor(2);
+  const route = vi.fn(async () => ({ events: [], cursor: "next", truncated: false, hasMore: true, nextPollMs: 0 }));
+  let authorised = true;
+  const assertCurrent = () => { if (!authorised) throw new Error("revoked"); };
+  const peer: AcpPeer = { request: async () => { throw new Error("wrong route"); }, onUpdate: () => () => {} };
+  const connectRead = async (owner: string) => {
+    const server = createWorkstreamMcpServer(peer, { cwd: root, workstreamEvents: true,
+      tools: READ_WORKSTREAM_TOOLS, assertCurrent, pollWorkstreamEvents: params => poll(owner, params, route) });
+    const [c, s] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "event-read", version: "1" });
+    await Promise.all([server.connect(s), client.connect(c)]);
+    cleanup.push(() => client.close());
+    return client;
+  };
+  const a = await connectRead("one");
+  const b = await connectRead("one");
+  const other = await connectRead("two");
+  expect((await b.listTools()).tools.map(t => t.name)).toContain("list_events");
+  expect((await b.listTools()).tools.map(t => t.name)).not.toContain("send_message");
+  const call = (client: Client, cursor: string | null, extra = {}) => client.callTool({ name: "list_events", arguments: { cursor, ...extra } });
+  const body = (result: Awaited<ReturnType<typeof call>>) => result.structuredContent ?? JSON.parse((result.content as Array<{ text: string }>)[0].text);
+  expect(body(await call(a, null))).toMatchObject({ cursor: "next", hasMore: true });
+  expect(body(await call(b, "next", { name: "workstream.run.failed" }))).toMatchObject({ outcome: "rate_limited", nextPollMs: expect.any(Number) });
+  expect(body(await call(b, null))).toMatchObject({ outcome: "rate_limited" });
+  expect(body(await call(other, null))).toMatchObject({ cursor: "next" });
+  expect(body(await call(b, "next"))).toMatchObject({ cursor: "next" });
+  expect(body(await call(a, "next"))).toMatchObject({ outcome: "rate_limited" });
+  authorised = false;
+  expect((await call(b, null)).isError).toBe(true);
+  expect(route).toHaveBeenCalledTimes(3);
+});
 
 it("projects numbers-only retained occupancy for the currently bound Workstream session", async () => {
   const a = await connect();
@@ -298,6 +331,49 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     expect((await a.call("list_workstreams", {})).body.workstreams).toEqual([
       expect.objectContaining({ workstreamId: id, state: "idle", archived: false }),
     ]);
+  }, 60000);
+
+  it("replays committed Run and artifact references across MCP connections, never publishing staged content", async () => {
+    const a = await connect({ events: true });
+    const first = await a.call("list_events", { cursor: null });
+    expect(first.isError).toBe(false);
+    // The fixture supplies the durable Workstream up front; repository
+    // materialization is not a prerequisite for polling or Run settlement.
+    const id = "durable-feed-workstream";
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try { new OutwardAcpSessionRepository(db.raw).create({ sessionId: id, conversationId: id, cwd: root }); }
+    finally { db.close(); }
+    expect((await a.call("send_message", { workstreamId: id, message: "hold:durable-feed", requestId: "durable-feed" })).isError).toBe(false);
+    const { result } = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: id, cwd: root });
+    const { runId } = result.status.lastRun;
+    const conversationId = result.workstream.conversationId;
+    const dir = await prepareOutputDir(conversationId, "codex", runId);
+    try {
+      writeFileSync(join(dir, "private-no-feed-filename.txt"), "private-no-feed-bytes");
+      expect(await retainDeskArtifacts(dir, conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      const before = await a.call("list_events", { cursor: first.body.cursor });
+      expect(before.body.events.map((e: any) => e.name)).toEqual(["workstream.state.changed"]);
+      expect(before.body.events[0].data).toMatchObject({ from: "idle", to: "running" });
+      await a.client.close();
+      release("durable-feed");
+      const b = await connect({ events: true });
+      const current = await waitFor(async () => {
+        const status = (await b.call("get_workstream", { workstreamId: id, requestId: "durable-feed" })).body;
+        return status.status?.state === "idle" ? status : undefined;
+      });
+      const events = (await b.call("list_events", { cursor: before.body.cursor })).body.events;
+      expect(events.map((e: any) => e.name)).toEqual(["workstream.run.completed", "workstream.artifact.created", "workstream.state.changed"]);
+      expect(events[0].data).toMatchObject({ workstreamId: id, runId, outcome: "unconfirmed", state: current.status.state });
+      const artifacts = (await b.call("list_artifacts", { workstreamId: id })).body.artifacts;
+      expect(events[1].data).toMatchObject({ workstreamId: id, runId, artifactId: artifacts[0].id, size: 21, mimeType: "text/plain" });
+      expect(JSON.stringify(events)).not.toMatch(/private-no-feed|hold:durable-feed/);
+      expect(events[2].data).toMatchObject({ from: "running", to: "idle" });
+      expect((await b.call("list_events", { cursor: before.body.cursor })).body.events).toEqual(events);
+
+    } finally {
+      release("durable-feed");
+      await cleanOutputDir(dir);
+    }
   }, 60000);
 
   it("notifies a standard subscriber when a different ACP process settles a Run", async () => {

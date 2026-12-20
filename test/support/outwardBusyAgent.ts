@@ -8,6 +8,7 @@ import { Readable, Writable } from "node:stream";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as acp from "@agentclientprotocol/sdk";
+import { WorkstreamChangeLog } from "../../src/repositories/workstreamChangeLog.js";
 import { openDb } from "../../src/db.js";
 import { OutwardAcpSessionRepository } from "../../src/repositories/outwardAcpSessionRepository.js";
 import { createOutwardAcpAgent } from "../../src/acpServer/app.js";
@@ -117,7 +118,9 @@ if (testExecutionCap) {
 
 const commands = new AcpCommands({ db, config: outwardCommandConfig(dbPath, { INTERACTIVE_CLI_CHAIN: "codex" } as NodeJS.ProcessEnv), control: executor });
 const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>, { maxMessageBytes: OUTWARD_ACP_MAX_FRAME_BYTES });
+const changeLog = new WorkstreamChangeLog(db.raw);
 const connection = createOutwardAcpAgent({
+  workstreamEvents: changeLog.poll.bind(changeLog),
   sessions: {
     create: (s) => sessions.create(s), get: (id) => sessions.get(id), list: (cwd, o) => sessions.list(cwd, o),
     update: (id, c) => sessions.update(id, c),

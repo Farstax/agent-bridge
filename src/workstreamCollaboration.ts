@@ -1,3 +1,5 @@
+import { outwardEventSession, workstreamEventFacts } from "./workstreamChangeProjection.js";
+import { WorkstreamChangeLog } from "./repositories/workstreamChangeLog.js";
 import Database from "better-sqlite3";
 import { realpathSync, statSync } from "node:fs";
 import type { InteractiveTurnInput } from "./interactiveIngress.js";
@@ -262,6 +264,15 @@ function acceptOperation(db: BridgeDb, kind: OperationKind, workspace: string, o
       prompt: payload.prompt, ...delivery(target, payload.destination),
       scheduledOccurrenceKey: WORKSTREAM_COLLABORATION_PREFIX + receipt.id,
     });
+  }
+  if (kind === "question") {
+    const destination = outwardEventSession(db, payload.destination.surfaceIdentity, payload.destination.chatKey);
+    if (destination?.sessionId === payload.destination.sessionId && destination.cwd === workspace) {
+      new WorkstreamChangeLog(db.raw).append(workspace, { name: "workstream.question.asked", data: {
+        ...workstreamEventFacts(db, destination, payload.originRunId),
+        messageId: "collaboration-question:" + receipt.id, fromWorkstreamId: payload.source.sessionId,
+      } });
+    }
   }
   if (question) {
     db.finishEventReceipt(question.id, { status: "completed", result_reference: String(receipt.id), preservePayload: true });

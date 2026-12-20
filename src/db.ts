@@ -7,6 +7,8 @@ import { deleteQueuedAttachments } from "./fileDownload.js";
  * LOGIC: Executes DDL schema checks, implements migrations for new columns, and exposes parameterized CRUD operations on the SQLite backend.
  */
 
+import { outwardEventSession, recordWorkstreamStateChange, workstreamEventFacts } from "./workstreamChangeProjection.js";
+import { WorkstreamChangeLog } from "./repositories/workstreamChangeLog.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
@@ -16,8 +18,8 @@ import { ExecutionCapacityRepository, type ExecutionCapacityClaim } from "./repo
 export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 /** Occurrence key marking a /btw side question held for execution capacity. */
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
-/** Durable correlation key prefix for ordinary continuation queue rows. */
-export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
+import { RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
+export { RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
 /** Collaboration operations have independent task authority, even in augment mode. */
 export const WORKSTREAM_COLLABORATION_PREFIX = "workstream-collaboration:v1:";
 export const MAX_QUEUE_DEPTH = 5;
@@ -440,12 +442,18 @@ export class BridgeDb {
 
   private _settleInterruptedRun(run: RunningRun, expectedStatus: "running" | "done" = "running", errorMessage = "Process interrupted by bridge restart"): void {
     const now = new Date().toISOString();
-    if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
-      reason: "interrupted_owner", errorMessage,
-      reconciledAt: now, processState: "absent", lockState: "absent",
-    }, expectedStatus)) throw new ReconciliationLostRace();
-    this.cancelCollaborationQuestions("originRunId", run.run_id);
-    this._auditRecovery("run", run.run_id, { status: expectedStatus, processState: "absent", containmentState: "proven" }, { status: "failed" });
+    const session = outwardEventSession(this, run.surface_identity, run.chat_id);
+    recordWorkstreamStateChange(this, session, () => {
+      if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
+        reason: "interrupted_owner", errorMessage,
+        reconciledAt: now, processState: "absent", lockState: "absent",
+      }, expectedStatus)) throw new ReconciliationLostRace();
+      this.cancelCollaborationQuestions("originRunId", run.run_id);
+      this._auditRecovery("run", run.run_id, { status: expectedStatus, processState: "absent", containmentState: "proven" }, { status: "failed" });
+      if (session) new WorkstreamChangeLog(this.raw).append(session.cwd, {
+        name: "workstream.run.failed", data: { ...workstreamEventFacts(this, session), runId: run.run_id, category: "interrupted" },
+      });
+    });
   }
 
   private _auditRecovery(kind: "lock" | "run", subjectId: string, before: unknown, after: unknown): void {

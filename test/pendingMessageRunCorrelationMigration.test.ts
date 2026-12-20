@@ -9,6 +9,23 @@ import { BridgeEngine } from "../src/engine.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import { encodeScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
 
+/** The fixture starts with current enqueue APIs, then removes the additions
+ * that postdate the v27 queue under test. Do not leave an already-created
+ * v30 feed (or its identity) in an image presented as an old database. */
+function emulateV27Queue(path: string): void {
+  const db = new Database(path);
+  try {
+    db.exec(`
+      DROP TABLE workstream_change_events;
+      DELETE FROM settings WHERE key = 'workstream-event-epoch';
+      ALTER TABLE pending_messages DROP COLUMN admitted_run_id;
+      ALTER TABLE pending_messages DROP COLUMN steered_run_id;
+      ALTER TABLE execution_locks DROP COLUMN admitted_run_id;
+      PRAGMA user_version = 27;
+    `);
+  } finally { db.close(); }
+}
+
 it("carries pre-upgrade admission and steering evidence onto the queue row (schema v28)", () => {
   const dir = mkdtempSync(join(tmpdir(), "run-correlation-migrate-"));
   const path = join(dir, "interactive.sqlite");
@@ -24,9 +41,7 @@ it("carries pre-upgrade admission and steering evidence onto the queue row (sche
     before.setSetting("outward-queue-receipt:acp-request:s:steering", JSON.stringify({ status: "steering" }));
     before.setSetting("run-continuation:v1:w", JSON.stringify({ successorRunId: "run-2" }));
     before.close();
-    const old = new Database(path);
-    old.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; ALTER TABLE execution_locks DROP COLUMN admitted_run_id; PRAGMA user_version = 27");
-    old.close();
+    emulateV27Queue(path);
 
     const migrated = openDb(path, { databaseRole: "interactive" });
     expect(migrated.raw.pragma("user_version", { simple: true })).toBe(CURRENT_SCHEMA_VERSION);
@@ -84,10 +99,7 @@ it("protects legacy v27 claimed messaging work from replay across controlled rol
     });
     setup.close();
 
-    // Downgrade schema to exact v27 state (no admitted_run_id or steered_run_id columns).
-    const v27 = new Database(path);
-    v27.exec("ALTER TABLE pending_messages DROP COLUMN admitted_run_id; ALTER TABLE pending_messages DROP COLUMN steered_run_id; ALTER TABLE execution_locks DROP COLUMN admitted_run_id; PRAGMA user_version = 27");
-    v27.close();
+    emulateV27Queue(path);
 
     // Simulate v27 having already executed the active task's side effect before rollout containment.
     const sideEffects: Record<string, number> = {
