@@ -263,6 +263,41 @@ describe("ordinary Run objective settlement", () => {
     }
   });
 
+  it.each([
+    { mode: "missing-twice", nextSession: "same-acp-session", outcome: null, start: 8, end: 20, window: 100_000, observedAt: 200, writes: 5 },
+    { mode: "complete-after-retry", nextSession: "new-acp-session", outcome: "complete", start: null, end: 20, window: 200_000, observedAt: 200, writes: 5 },
+    { mode: "missing-twice", nextSession: "new-acp-session", outcome: null, start: 8, end: 12, window: 100_000, observedAt: 100, writes: 3 },
+    { mode: "missing-twice", nextSession: "same-acp-session", outcome: null, start: 8, end: null, window: 100_000, observedAt: null, writes: null, throws: true },
+  ] as const)("keeps timing and occupancy attached to the retained native session ($mode / $nextSession)", async scenario => {
+    const { db, engine, handle, invocation } = fixture(scenario.mode);
+    const invoke = invocation.getMockImplementation()!;
+    invocation.mockImplementation(async (...args) => {
+      const result = await invoke(...args);
+      const first = invocation.mock.calls.length === 1;
+      if (!first && "throws" in scenario) {
+        throw attachProviderFailureEvidence(new Error("ECONNRESET after submitted prompt"), {
+          promptSubmitted: true, sessionId: scenario.nextSession,
+        });
+      }
+      return {
+        ...result, sessionId: first ? "same-acp-session" : scenario.nextSession,
+        telemetry: { ...result.telemetry, contextStartTokens: first ? 8 : 12, contextEndTokens: first ? 12 : 20,
+          contextWindowTokens: first || scenario.nextSession === "same-acp-session" ? 100_000 : 200_000,
+          contextObservedAtMs: first ? 100 : 200, cacheCreationInputTokens: first ? 3 : 2 },
+      };
+    });
+    try {
+      const result = await engine.executePromptAsync("Fix and verify", null, "chat", {}, () => {}, [],
+        undefined, "run-one", null, "chat", handle);
+      expect(invocation).toHaveBeenCalledTimes(2);
+      expect(db.getRun("run-one").outcome_status).toBe(scenario.outcome);
+      expect(result.sessionId).toBe(scenario.outcome ? scenario.nextSession : "same-acp-session");
+      expect(result.telemetry).toMatchObject({ contextStartTokens: scenario.start, contextEndTokens: scenario.end,
+        contextWindowTokens: scenario.window, contextObservedAtMs: scenario.observedAt, cacheCreationInputTokens: scenario.writes });
+      if (!scenario.outcome) expect(result.text).toMatch(/completion is unconfirmed/i);
+    } finally { db.close(); }
+  });
+
   it("performs one same-session reconciliation without losing the original answer", async () => {
     const { db, engine, handle, invocation } = fixture("complete-after-retry");
     const result = await engine.executePromptAsync(

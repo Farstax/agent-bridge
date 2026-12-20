@@ -109,15 +109,16 @@ export function captureParsedProviderOutput(provider: RouteableBotKind, stdout: 
 export function combineSequentialTurnTelemetry(
   first: RunTelemetry | undefined,
   second: RunTelemetry | undefined,
+  sameSession = true,
 ): RunTelemetry | undefined {
   const latest = second ?? first;
   if (!latest) return undefined;
   const combined: RunTelemetry = {
     ...first,
     ...latest,
-    contextStartTokens: first?.contextStartTokens ?? null,
+    contextStartTokens: sameSession ? first?.contextStartTokens ?? null : null,
     contextEndTokens: second?.contextEndTokens ?? null,
-    contextWindowTokens: second?.contextWindowTokens ?? first?.contextWindowTokens ?? null,
+    contextWindowTokens: second?.contextWindowTokens ?? (sameSession ? first?.contextWindowTokens ?? null : null),
     contextObservedAtMs: second?.contextObservedAtMs ?? null,
     cacheCreationInputTokens: first?.cacheCreationInputTokens != null && second?.cacheCreationInputTokens != null
       ? first.cacheCreationInputTokens + second.cacheCreationInputTokens : null,

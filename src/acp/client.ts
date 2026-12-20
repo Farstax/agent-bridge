@@ -586,7 +586,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
           });
           return;
         }
-        updates.push(observed.notification.update.sessionUpdate === "usage_update"
+        // session/load replays history; a receipt of old usage is not current occupancy.
+        updates.push(observed.channel === "live" && observed.notification.update.sessionUpdate === "usage_update"
           ? { ...observed, contextObservedAtMs: Date.now() }
           : observed);
         const isRootLive = observed.channel === "live"

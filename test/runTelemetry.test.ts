@@ -183,6 +183,23 @@ describe("normalized provider run telemetry", () => {
     });
   });
 
+  it("excludes same-session load history and child updates from current Run occupancy", async () => {
+    const peer = createFakeAcpAgent({
+      loadSession: true, contextOnLoad: { used: 81, size: 500_000 },
+      childContextDuringPrompt: { used: 91, size: 600_000 },
+    });
+    const base = { peer, cwd: process.cwd(), conversationId: "load-usage", prompt: "hello", executionMode: "trusted" as const };
+    const initial = await runAcpTurn({ ...base, runId: "fresh-for-load", existingAcpSessionId: null });
+    const turn = await runAcpTurn({ ...base, runId: "load", existingAcpSessionId: initial.acpSessionId });
+    const observations = turn.updates.filter(item => item.notification.update.sessionUpdate === "usage_update");
+    expect(observations.map(item => [item.channel, item.notification.sessionId])).toEqual([
+      ["replay", initial.acpSessionId], ["live", initial.acpSessionId], ["live", "fixture-child-session"],
+    ]);
+    const telemetry = finalizeRunTelemetry(undefined, "claude", acpTurnResultToCliResult("claude", turn).telemetry);
+    expect(telemetry).toMatchObject({ contextStartTokens: null, contextEndTokens: 12, contextWindowTokens: 100_000,
+      contextObservedAtMs: expect.any(Number) });
+  });
+
   it("keeps the start/end of a sequential Run and refuses to invent a missing cache write total", () => {
     const telemetry = combineSequentialTurnTelemetry(
       { provider: "claude", contextStartTokens: 8, contextEndTokens: 12, contextWindowTokens: 100_000, contextObservedAtMs: 100, cacheCreationInputTokens: 3 },
