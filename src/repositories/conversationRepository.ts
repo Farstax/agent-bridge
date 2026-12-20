@@ -332,10 +332,30 @@ export class ConversationRepository {
 
   buildConvContext(
     chatKey: string,
-    maxChars = DEFAULT_CONTEXT_MAX_CHARS,
+    maxChars?: number,
     surfaceIdentity?: string,
   ): string {
+    const header = "[Context from previous conversation]\n";
+    const footer = "[End context — continue naturally]\n\n";
     const limit = recentTurnCandidateLimit();
+    if (process.env.BRIDGE_CONTEXT_LEGACY === "1") {
+      // Restore the pre-#1460 soft target: admit the whole turn that crosses it,
+      // counting rendered turn text but not line breaks or framing.
+      const turns = this.getRecentConvTurns(chatKey, limit, undefined, surfaceIdentity);
+      if (turns.length === 0) return "";
+      const budget = maxChars ?? 50_000;
+      const lines: string[] = [];
+      let length = 0;
+      for (let i = turns.length - 1; i >= 0; i--) {
+        const turn = turns[i];
+        const line = `${turn.role === "user" ? "User" : "Assistant"}: ${turn.text}`;
+        lines.push(line);
+        length += line.length;
+        if (length >= budget) break;
+      }
+      return header + lines.reverse().join("\n") + "\n" + footer;
+    }
+    maxChars ??= DEFAULT_CONTEXT_MAX_CHARS;
     const candidates = this.getRecentConvTurns(chatKey, limit + 1, undefined, surfaceIdentity);
     if (candidates.length === 0) return "";
     let omitted = candidates.length > limit;
@@ -353,8 +373,6 @@ export class ConversationRepository {
       }
     }
 
-    const header = "[Context from previous conversation]\n";
-    const footer = "[End context — continue naturally]\n\n";
     const recovery = '[truncated] Some retained history is omitted. If available, use "$AGENT_BRIDGE_CONTEXT_COMMAND" --search "<terms>".\n';
     let latestUser = -1;
     let assistantCount = 0;

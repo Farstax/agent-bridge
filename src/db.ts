@@ -51,7 +51,7 @@ export interface ControlledRolloutReconciliationOptions {
 }
 
 
-import { ConversationRepository, DEFAULT_CONTEXT_MAX_CHARS, type AuthorizedConversationSearchScope, type ConversationTurnProvenance } from "./repositories/conversationRepository.js";
+import { ConversationRepository, type AuthorizedConversationSearchScope, type ConversationTurnProvenance } from "./repositories/conversationRepository.js";
 export { DEFAULT_CONTEXT_MAX_CHARS, DEFAULT_CONTEXT_RECENT_TURN_LIMIT } from "./repositories/conversationRepository.js";
 import { applyMigrations, CURRENT_SCHEMA_VERSION, MigrationRequiredError, UnsupportedSchemaVersionError } from "./db/schema.js";
 import { assertDatabaseForeignKeyIntegrity } from "./db/roleAssignmentsMigration.js";
@@ -987,7 +987,7 @@ export class BridgeDb {
     return this.conversations.getConvHistoryPage(chatKey, limit, beforeId, surfaceIdentity);
   }
 
-  buildConvContext(chatKey: string, maxChars = DEFAULT_CONTEXT_MAX_CHARS, surfaceIdentity?: string): string {
+  buildConvContext(chatKey: string, maxChars?: number, surfaceIdentity?: string): string {
     return this.conversations.buildConvContext(chatKey, maxChars, surfaceIdentity);
   }
 

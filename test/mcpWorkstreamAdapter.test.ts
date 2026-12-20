@@ -809,6 +809,12 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     });
     expect((await a.call("get_workstream", { workstreamId: id })).body.messages)
       .toEqual(expect.arrayContaining([expect.objectContaining({ text: "before rotate" })]));
+    const retained = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const rows = retained.raw.prepare("SELECT data_json FROM workstream_change_events WHERE name = 'workstream.session.rotated'")
+        .pluck().all() as string[];
+      expect(rows.map(row => JSON.parse(row))).toEqual([{ workstreamId: id, initiator: "mcp", provider: "codex", context: null }]);
+    } finally { retained.close(); }
   }, 60000);
 
   it("delivers the coordination brief through initialize instructions and, for clients that ignore them, send_message (#1367)", async () => {

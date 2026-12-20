@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDb, type BridgeDb } from "../src/db.js";
 
 let db: BridgeDb;
@@ -9,6 +9,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.BRIDGE_CONTEXT_RECENT_TURN_LIMIT;
+  vi.unstubAllEnvs();
   db.close();
 });
 
@@ -185,6 +186,24 @@ describe("buildConvContext", () => {
     expect(seed).toContain("User: own objective");
     expect(seed).not.toContain("foreign objective");
     expect(seed).toContain('[truncated] Some retained history is omitted');
+  });
+
+  it("restores the pre-#1460 soft target and whole-turn seed only in legacy mode", () => {
+    const user = "objective😀".repeat(600);
+    const report = "r".repeat(46_000);
+    db.addConvTurn("chat:1", "assistant", "older than the soft target");
+    db.addConvTurn("chat:1", "user", user);
+    db.addConvTurn("chat:1", "assistant", report);
+
+    const oldSeed = `[Context from previous conversation]\nUser: ${user}\nAssistant: ${report}\n[End context — continue naturally]\n\n`;
+    vi.stubEnv("BRIDGE_CONTEXT_LEGACY", undefined);
+    expect(db.buildConvContext("chat:1").length).toBeLessThanOrEqual(20_000);
+    vi.stubEnv("BRIDGE_CONTEXT_LEGACY", "1");
+    expect(db.buildConvContext("chat:1")).toBe(oldSeed);
+    expect(db.buildConvContext("chat:1", 2_000)).toBe(
+      `[Context from previous conversation]\nAssistant: ${report}\n[End context — continue naturally]\n\n`,
+    );
+    expect(db.buildConvContext("empty")).toBe("");
   });
 
   it("hard-bounds the default seed including framing, even with a huge recent answer", () => {
