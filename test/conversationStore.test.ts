@@ -123,6 +123,7 @@ describe("buildConvContext", () => {
       [user("a".repeat(20_000 - framing - "User: \n".length - token(0).length))],
       [assistant("a".repeat(599 - token(0).length) + "😀 tail"), assistant("two"), assistant("three")],
       [user("survives the candidate window"), ...Array.from({ length: 205 }, () => assistant("small report"))],
+      [user("a".repeat(1_900)), assistant("😀".repeat(16_000))],
       ...Array.from({ length: 24 }, () =>
         Array.from({ length: 1 + next() % 12 }, () => {
           const role = (next() >>> 16) % 3 === 0 ? user : assistant;
@@ -144,12 +145,20 @@ describe("buildConvContext", () => {
         const latest = turns.findLastIndex(turn => turn.role === "user");
         if (latest >= 0) {
           expect(ids, check).toContain(latest);
-          // These fixtures either leave room for the full objective plus the
-          // framing/recovery instruction, or exceed even the raw budget.
-          if (turns[latest].text.length <= maxChars - framing - 150 || scenario === 5 && maxChars === 20_000) {
-            expect(seed, check).toContain(`User: ${turns[latest].text}\n`);
-          } else if (turns[latest].text.length > maxChars) {
-            expect(seed.split("\n").find(line => line.startsWith(`User: ${token(latest)}`)), check).toMatch(/ … \[truncated\]$/);
+          const lines = seed.split("\n");
+          const line = lines.find(text => text.startsWith(`User: ${token(latest)}`));
+          // The complete seed budget includes its framing and the required
+          // recovery note. No room is reserved for another turn ahead of this one.
+          const noteLength = lines[1]?.startsWith("[truncated]") ? lines[1].length + 1 : 0;
+          const available = maxChars - framing - noteLength - "User: \n".length;
+          const latestText = turns[latest].text;
+          if (latestText.length <= available) {
+            expect(line, check).toBe(`User: ${latestText}`);
+          } else {
+            expect(line, check).toMatch(/ … \[truncated\]$/);
+            const prefix = line!.slice("User: ".length, -" … [truncated]".length);
+            expect(latestText.startsWith(prefix), check).toBe(true);
+            expect(available - line!.slice("User: ".length).length, check).toBeLessThanOrEqual(1);
           }
         }
         if (turns.some(({ role, text }) => !seed.includes(`${role === "user" ? "User" : "Assistant"}: ${text}\n`))) {
