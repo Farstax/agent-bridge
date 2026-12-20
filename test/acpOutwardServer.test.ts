@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
@@ -134,8 +134,8 @@ function providerPermissionDecisions(path: string): Array<{ runId: string; provi
   return readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 }
 
-function startOutwardAcpProcess(dbPath: string, extraEnv: NodeJS.ProcessEnv = {}): RunningOutwardAcp {
-  const child = spawn(process.execPath, ["--import", "tsx", "src/acpServer/stdio.ts"], {
+function startOutwardAcpProcess(dbPath: string, extraEnv: NodeJS.ProcessEnv = {}, entry = "src/acpServer/stdio.ts"): RunningOutwardAcp {
+  const child = spawn(process.execPath, ["--import", "tsx", entry], {
     cwd: process.cwd(),
     env: {
       ...outwardProcessEnv(),
@@ -366,6 +366,52 @@ async function waitForRunningRun(dbPath: string, conversationId: string, timeout
 }
 
 describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
+  it.each(["consistent", "mismatch", "missing", "replaceable"] as const)("reports installed release identity with a %s stamp", async (stamp) => {
+    const root = mkdtempSync(join(tmpdir(), "outward-release-"));
+    const current = join(root, "current");
+    const version = "2026.12.20-1";
+    const tag = "release-2026.12.20-1";
+    const commit = "a".repeat(40);
+    const release = join(root, stamp === "replaceable" ? "replaceable" : commit);
+    let server: RunningOutwardAcp | undefined;
+    try {
+      mkdirSync(release);
+      cpSync("src", join(release, "src"), { recursive: true });
+      symlinkSync(join(process.cwd(), "node_modules"), join(release, "node_modules"));
+      writeFileSync(join(release, "package.json"), JSON.stringify({ type: "module", version: stamp === "mismatch" ? "2026.12.20-2" : version }));
+      if (stamp !== "missing") {
+        writeFileSync(join(release, "manifest.json"), JSON.stringify({
+          commit, release: { tag, compatibility_version: version },
+        }));
+      }
+      symlinkSync(release, current);
+      const dbPath = join(root, "bridge.sqlite");
+      openDb(dbPath, { databaseRole: "interactive" }).close();
+      server = startOutwardAcpProcess(dbPath, providerEnv(join(root, "provider.json")), join(current, "src/acpServer/stdio.ts"));
+      const handshake = await initialize(server, 1);
+      const expected = stamp === "consistent" ? { version, tag, commit } : { status: "unavailable" };
+      expect(handshake.result?.agentCapabilities?._meta).toMatchObject({ "agent-bridge": { releaseIdentity: expected } });
+      expect(handshake.result).toMatchObject({ protocolVersion: acp.PROTOCOL_VERSION, agentCapabilities: { loadSession: true } });
+      if (stamp === "consistent") {
+        const nextCommit = "b".repeat(40);
+        const next = join(root, nextCommit);
+        mkdirSync(next);
+        writeFileSync(join(next, "package.json"), JSON.stringify({ version }));
+        writeFileSync(join(next, "manifest.json"), JSON.stringify({
+          commit: nextCommit, release: { tag, compatibility_version: version },
+        }));
+        rmSync(current);
+        symlinkSync(next, current);
+        const reinitialized = await initialize(server, 2);
+        expect(reinitialized.result?.agentCapabilities?._meta).toMatchObject({ "agent-bridge": { releaseIdentity: expected } });
+        expect((await newSession(server, 3, root)).result?.sessionId).toEqual(expect.any(String));
+      }
+    } finally {
+      if (server) await stopProcess(server);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 90_000);
+
   it("preserves authenticated specialist collaboration and safe permissions through the resident worker without a Desk client", async () => {
     const root = mkdtempSync(join(tmpdir(), "outward-resident-collaboration-"));
     const dbPath = join(root, "bridge.sqlite");

@@ -443,6 +443,16 @@ Bridge installation with `DB_PATH=/var/lib/bridge/interactive.sqlite` and
 `BRIDGE_ACP_WORKSPACE_ROOT=/srv/projects/team-a`, then use a `cwd` within that
 workspace in standard `session/new` and `session/load` requests.
 
+The stdio runtime advertises its installed artifact in the optional initialize
+field `agentCapabilities._meta["agent-bridge"].releaseIdentity`. Its value is
+`{ version, tag, commit }` (all strings) or `{ "status": "unavailable" }`
+when the loaded release path or its stamp cannot be verified. Older runtimes
+may omit the field. The runtime reads the stamp at startup from the canonical
+commit-named release tree containing its loaded entry point. Switching the
+active install symlink does not change the identity of a live process. Managed
+guests launched from the replaceable `/opt/agent-bridge-ux` directory report
+unavailable.
+
 The existing daily cleanup service requires a configured `BRIDGE_DB_PATH` (or
 `DB_PATH`), the active release pointer, the ACP maintenance entry point and
 an existing workspace root. It expires stale resume pointers and examines

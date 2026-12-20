@@ -1,4 +1,7 @@
 import { PROTOCOL_VERSION, type AgentCapabilities, type Implementation } from "@agentclientprotocol/sdk/unstable";
+import type { readInstalledReleaseIdentity } from "../releaseIdentity.js";
+
+export type OutwardReleaseIdentity = ReturnType<typeof readInstalledReleaseIdentity>;
 
 /**
  * Capabilities Agent Bridge truthfully guarantees as an outward ACP agent.
@@ -7,10 +10,13 @@ import { PROTOCOL_VERSION, type AgentCapabilities, type Implementation } from "@
  * promising a capability the current wiring cannot satisfy.
  */
 export function bridgeAgentCapabilities(
-  options: { loadSession: boolean; attachmentEnvelope?: boolean; workstreams?: boolean; workstreamEvents?: boolean; commands?: boolean; deferredCapacity?: boolean; ordinaryContinuations?: boolean; busyMessages?: boolean; historyPages?: boolean; artifacts?: boolean; schedules?: boolean },
+  options: { loadSession: boolean; attachmentEnvelope?: boolean; workstreams?: boolean; workstreamEvents?: boolean; commands?: boolean; deferredCapacity?: boolean; ordinaryContinuations?: boolean; busyMessages?: boolean; historyPages?: boolean; artifacts?: boolean; schedules?: boolean; releaseIdentity?: OutwardReleaseIdentity },
 ): AgentCapabilities {
   // Extension controls are advertised only when wired (#1101).
   const bridge = {
+    ...(options.releaseIdentity === undefined ? {} : {
+      releaseIdentity: options.releaseIdentity ?? { status: "unavailable" },
+    }),
     ...(options.attachmentEnvelope ? { attachmentEnvelope: 1 } : {}),
     ...(options.workstreams ? { workstreams: 1, workstreamObservation: 1 } : {}),
     ...(options.workstreamEvents ? { workstreamEvents: 1 } : {}),
