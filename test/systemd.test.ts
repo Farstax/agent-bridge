@@ -48,6 +48,11 @@ describe("systemd templates", () => {
     }
   });
 
+  it("does not stop the shared outward capacity worker on a child OOM kill", () => {
+    const service = readFileSync(new URL("../systemd/agent-bridge-outward-capacity.service", import.meta.url), "utf8");
+    expect(service).toMatch(/^OOMPolicy=continue$/m);
+  });
+
   it("keeps workspace locking off for canonical interactive services", () => {
     for (const name of ["interactive", "discord-interactive"]) {
       const content = readFileSync(new URL(`../systemd/agent-bridge-${name}.service`, import.meta.url), "utf8");

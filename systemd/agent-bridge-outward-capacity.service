@@ -13,6 +13,7 @@ ExecStart=/usr/bin/env bash -lc 'set -Eeuo pipefail; export PATH="$(dirname "${N
 Restart=always
 RestartSec=5
 KillMode=control-group
+OOMPolicy=continue
 NoNewPrivileges=true
 
 [Install]
