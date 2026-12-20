@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
 import { openDb, type BridgeDb } from "../src/db.js";
+import { getHandoffReason } from "../src/handoffState.js";
+import { readScratch, writeScratch } from "../src/scratchpad.js";
 import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
 import { effortSettingKey, resolveEffort } from "../src/effort.js";
 import { readModelPreference } from "../src/bridge.js";
@@ -402,6 +404,53 @@ describe("outward ACP commands", () => {
       expect(exec.status(repo.get("s1")!).state).not.toBe("waiting");
     });
   }
+
+  it("rotates only the native session and retains conversation and working notes", async () => {
+    const { run, app, db, list } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    db.insertRun("seed-notes", identity, "codex");
+    const scratch = writeScratch(db.raw, identity, {
+      runId: "seed-notes", serviceId: lane.serviceId, laneRunId: lane.runId,
+      acquisitionId: lane.acquisitionId, provider: "codex",
+    }, 0, "Keep the open decisions");
+    expect(db.updateRunCompleted("seed-notes", "seeded", null)).toBe(true);
+    db.unlock(lane);
+    await connectWithAcpInitialization(acp.client({ name: "rotation" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "before rotate" }] }));
+    const history = db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity);
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
+
+    expect((await list()).commands.find(entry => entry.name === "rotate")).toMatchObject({ requiresConfirmation: true });
+    await expect(run({ command: "rotate" })).rejects.toMatchObject({ code: -32602 });
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
+    await expect(run({ command: "rotate", confirm: true })).resolves.toMatchObject({
+      command: "rotate", session: { state: "fresh_on_next_run", provider: "codex" },
+      kept: ["history", "working_notes", "collaboration_context", "pending_work"],
+    });
+    expect(lookupProviderSession(db, identity, "codex")).toBeNull();
+    expect(getHandoffReason(db, identity.surfaceIdentity, identity.chatKey, "codex")).toBe("manual_rotate");
+    expect(readScratch(db.raw, identity)).toEqual(scratch);
+    expect(db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity)).toEqual(history);
+  });
+
+  it("refuses rotation without invalidating an ordinary continuation tied to the current native session", async () => {
+    const { run, db, app } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    await connectWithAcpInitialization(acp.client({ name: "rotation" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "retain this work" }] }));
+    db.insertRun("next-ordinary-origin", identity, "codex");
+    const wake = requestRunContinuation(db, {
+      originRunId: "next-ordinary-origin", ...identity, provider: "codex",
+      afterSeconds: 60, reason: "Continue in place", outwardSessionId: "s1",
+    });
+    expect(db.updateRunCompleted("next-ordinary-origin", "waiting", "codex-session")).toBe(true);
+    await expect(run({ command: "rotate", confirm: true })).rejects.toMatchObject({
+      code: -32002, data: expect.objectContaining({ blocker: "pending_continuation" }),
+    });
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
+    expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find(candidate => candidate.id === wake.id)?.state).toBe("pending");
+  });
 
   it("requires confirmation for /reset and restarts the provider session without deleting persisted history", async () => {
     const { run, app, db, root } = setup();

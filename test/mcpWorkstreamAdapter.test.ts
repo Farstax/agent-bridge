@@ -625,6 +625,24 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     release("desk");
   }, 60000);
 
+  it("rotates through the real ACP command only with confirmation and returns what was kept", async () => {
+    const a = await connect();
+    const { body } = await a.call("create_workstream", {});
+    const id = body.workstreamId as string;
+    await a.call("send_message", { workstreamId: id, message: "before rotate", requestId: "rotate-origin" });
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const refused = await a.call("rotate_workstream", { workstreamId: id, confirm: false });
+    expect(refused.isError).toBe(true);
+    const rotated = await a.call("rotate_workstream", { workstreamId: id, confirm: true });
+    expect(rotated.isError).toBe(false);
+    expect(rotated.body).toMatchObject({
+      workstreamId: id, session: { state: "fresh_on_next_run", provider: "codex" },
+      kept: ["history", "working_notes", "collaboration_context", "pending_work"],
+    });
+    expect((await a.call("get_workstream", { workstreamId: id })).body.messages)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ text: "before rotate" })]));
+  }, 60000);
+
   it("delivers the coordination brief through initialize instructions and, for clients that ignore them, send_message (#1367)", async () => {
     const peer: AcpPeer = { request: async () => ({}), onUpdate: () => () => undefined };
     const server = createWorkstreamMcpServer(peer, { cwd: root, guidance: "HOST-GUIDANCE-MARKER: ask for business setup." });
