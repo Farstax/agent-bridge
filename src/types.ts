@@ -197,6 +197,8 @@ export interface RunTelemetry {
   contextEndTokens?: number | null;
   contextWindowTokens?: number | null;
   contextObservedAtMs?: number | null;
+  /** Observed execution-contract posture for a qualified pilot Run. */
+  executionContract?: "full" | "reminder";
   outputTokens?: number;
   reasoningTokens?: number;
   costUsd?: number;

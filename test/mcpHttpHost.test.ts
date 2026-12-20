@@ -67,10 +67,10 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
   try {
     const read = await connect();
     expect(read.getInstructions()).toMatch(/read.only/i);
-    expect(read.getInstructions()).not.toMatch(/create_workstream|send_message|stop_workstream/);
+    expect(read.getInstructions()).not.toMatch(/create_workstream|send_message|stop_workstream|rotate_workstream/);
     expect((await read.listTools()).tools.map(t => t.name).sort()).toEqual(["get_workstream", "list_artifacts", "list_workstreams", "read_artifact"]);
     expect((await read.callTool({ name: "list_workstreams", arguments: {} })).structuredContent).toMatchObject({ workstreams: [] });
-    for (const name of ["create_workstream", "send_message", "stop_workstream"]) {
+    for (const name of ["create_workstream", "send_message", "stop_workstream", "rotate_workstream"]) {
       const denied = await read.callTool({ name, arguments: {} }).catch(() => ({ isError: true }));
       expect(denied.isError).toBe(true);
     }
@@ -97,7 +97,7 @@ it("authenticates each HTTP operation, restricts tools and preserves real ACP du
     setPolicy({ mode: "read-write" });
     // A tool-only POST is still independently authorised without a session ID.
     const stateless = await raw(valid, JSON.stringify({ jsonrpc: "2.0", id: 81, method: "tools/list" }));
-    expect((await stateless.json()).result.tools.map((t: { name: string }) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
+    expect((await stateless.json()).result.tools.map((t: { name: string }) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "rotate_workstream", "send_message", "stop_workstream"]);
     const writer = await connect();
     const id = (await writer.callTool({ name: "create_workstream", arguments: {} })).structuredContent!.workstreamId as string;
     const message = { workstreamId: id, message: "hold:remote", requestId: "remote-1" };

@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
 import { openDb, type BridgeDb } from "../src/db.js";
-import { lookupProviderSession } from "../src/providers/sessionRuntime.js";
+import { getHandoffReason } from "../src/handoffState.js";
+import { readScratch, writeScratch } from "../src/scratchpad.js";
+import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { effortSettingKey, resolveEffort } from "../src/effort.js";
 import { readModelPreference } from "../src/bridge.js";
 import { clearAcpSessionConfigSnapshot, replaceAcpSessionConfigSnapshot } from "../src/acp/sessionConfig.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
-import { listRunContinuations, requestRunContinuation } from "../src/runContinuation.js";
+import { listRunContinuations, ordinaryWakeBindingAuthorised, requestRunContinuation } from "../src/runContinuation.js";
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
 import { AcpCommands, type AcpCommandOptions } from "../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
@@ -52,6 +54,7 @@ function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>
     update: (id, c) => repo.update(id, c),
   };
   const prompts: string[] = [];
+  const nativeSessionIds: Array<string | null | undefined> = [];
   const attachmentPaths: string[][] = [];
   const attachmentContents: string[][] = [];
   const attachmentRunIds: Array<string | undefined> = [];
@@ -69,6 +72,7 @@ function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>
     createEngine: (_s, provider) => ({
       executeSurfaceNeutralTurn: async (input) => {
         prompts.push(input.prompt);
+        nativeSessionIds.push(input.sessionId);
         attachmentPaths.push(input.attachments ?? []);
         attachmentContents.push((input.attachments ?? []).map((path) => readFileSync(path, "utf8")));
         attachmentRunIds.push(input.runId);
@@ -86,7 +90,7 @@ function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>
   const list = () => connectWithAcpInitialization(acp.client({ name: "generic" }), app, (agent) =>
     agent.request<{ commands: Array<{ name: string; available: boolean; reason?: string; route: string }> }>(
       WORKSTREAM_METHODS.commands, { sessionId: "s1", cwd: root }));
-  return { root, db, repo, exec, app, run, list, prompts, btwCalls, attachmentPaths, attachmentContents, attachmentRunIds };
+  return { root, db, repo, exec, app, run, list, prompts, nativeSessionIds, btwCalls, attachmentPaths, attachmentContents, attachmentRunIds };
 }
 
 describe("outward ACP commands", () => {
@@ -402,6 +406,173 @@ describe("outward ACP commands", () => {
       expect(exec.status(repo.get("s1")!).state).not.toBe("waiting");
     });
   }
+
+  it("prefers retained live occupancy of the bound root over old totals, replay and child sessions", async () => {
+    const { root, app, db } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    const native = "native-current";
+    const old = "completed-context";
+    const running = "resumed-context";
+    const firstAt = 1_800_000_000_000;
+    db.insertRun(old, identity, "codex");
+    db.insertEvent(old, 1, "run.completed", new Date(firstAt).toISOString(), {
+      sessionId: native,
+      telemetry: { contextEndTokens: 40_000, contextWindowTokens: 250_000, contextObservedAtMs: firstAt },
+    });
+    expect(db.updateRunCompleted(old, "done", native)).toBe(true);
+    persistProviderSession(db, identity, "codex", native, old);
+    db.insertRun(running, identity, "codex");
+    function observe(seq: number, used: number, rootSession: string, notificationSession: string,
+      channel = "live", bot = "codex") {
+      db.insertEvent(running, seq, "acp.event", new Date(firstAt + seq).toISOString(), {
+        bot, event: {
+          kind: "session_update", channel, acpSessionId: rootSession,
+          notification: { sessionId: notificationSession, update: { sessionUpdate: "usage_update", used, size: 250_000 } },
+        },
+      });
+    }
+    observe(1, 72_000, native, native);
+    observe(2, 81_000, native, native, "replay");
+    observe(3, 82_000, native, "child-session");
+    observe(4, 83_000, "other-native", native);
+    observe(5, 84_000, native, native, "live", "claude");
+    observe(7, -1, native, native);
+    const read = () => connectWithAcpInitialization(acp.client({ name: "live-occupancy" }), app, (agent) =>
+      agent.request(WORKSTREAM_METHODS.status, { sessionId: "s1", cwd: root }));
+    const expected = { status: { context: { used: 72_000, size: 250_000, observedAt: firstAt + 1 } } };
+    await expect(read()).resolves.toMatchObject(expected);
+    // A later fallback retags the Run, but not already retained provider evidence.
+    const { RunRepository } = await import("../src/repositories/runRepository.js");
+    expect(new RunRepository(db.raw).updateRunningRunBot(running, "claude")).toBe(true);
+    expect(db.updateRunFailed(running, "provider closed")).toBe(true);
+    await expect(read()).resolves.toMatchObject(expected);
+  });
+
+  it.each(["rotate", "reset"])("clears shown occupancy when %s clears the bound session", async command => {
+    const { root, run, app, db } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    const runId = "observed-context";
+    const sessionId = "native-with-observation";
+    const observedAt = 1_800_000_000_000;
+    db.insertRun(runId, identity, "codex");
+    db.insertEvent(runId, 1, "run.completed", new Date(observedAt).toISOString(), {
+      sessionId,
+      telemetry: { contextEndTokens: 123_000, contextWindowTokens: 250_000, contextObservedAtMs: observedAt },
+    });
+    expect(db.updateRunCompleted(runId, "retained", sessionId)).toBe(true);
+    persistProviderSession(db, identity, "codex", sessionId, runId);
+    const read = () => connectWithAcpInitialization(acp.client({ name: "occupancy-after-reset" }), app, (agent) =>
+      agent.request(WORKSTREAM_METHODS.status, { sessionId: "s1", cwd: root }));
+
+    await expect(read()).resolves.toMatchObject({ status: { context: { used: 123_000, size: 250_000, observedAt } } });
+    await run({ command, confirm: true });
+    await expect(read()).resolves.toMatchObject({ status: { context: null } });
+  });
+
+  it("rotates only the native session and retains conversation and working notes", async () => {
+    const { run, app, db, list, nativeSessionIds } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    db.insertRun("seed-notes", identity, "codex");
+    const scratch = writeScratch(db.raw, identity, {
+      runId: "seed-notes", serviceId: lane.serviceId, laneRunId: lane.runId,
+      acquisitionId: lane.acquisitionId, provider: "codex",
+    }, 0, "Keep the open decisions");
+    expect(db.updateRunCompleted("seed-notes", "seeded", null)).toBe(true);
+    db.unlock(lane);
+    await connectWithAcpInitialization(acp.client({ name: "rotation" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "before rotate" }] }));
+    const history = db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity);
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
+
+    db.insertRun("waiting-on-other-provider", identity, "claude");
+    const other = requestRunContinuation(db, {
+      originRunId: "waiting-on-other-provider", ...identity, provider: "claude",
+      afterSeconds: 60, reason: "Continue separately", outwardSessionId: "s1",
+    });
+    expect(db.updateRunCompleted("waiting-on-other-provider", "waiting", "claude-session")).toBe(true);
+    persistProviderSession(db, identity, "claude", "claude-session", "waiting-on-other-provider");
+
+    expect((await list()).commands.find(entry => entry.name === "rotate")).toMatchObject({ requiresConfirmation: true });
+    await expect(run({ command: "rotate" })).rejects.toMatchObject({ code: -32602 });
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
+    await expect(run({ command: "rotate", confirm: true })).resolves.toMatchObject({
+      command: "rotate", session: { state: "fresh_on_next_run", provider: "codex" },
+      kept: ["history", "working_notes", "collaboration_context", "pending_work"],
+    });
+    expect(lookupProviderSession(db, identity, "codex")).toBeNull();
+    expect(getHandoffReason(db, identity.surfaceIdentity, identity.chatKey, "codex")).toBe("manual_rotate");
+    expect(readScratch(db.raw, identity)).toEqual(scratch);
+    expect(db.getConvHistoryPage(identity.chatKey, 50, undefined, identity.surfaceIdentity)).toEqual(history);
+    expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find(wake => wake.id === other.id)?.state).toBe("pending");
+    expect(ordinaryWakeBindingAuthorised(db, other, "claude-session", lookupProviderSession(db, identity, "claude"))).toBe(true);
+
+    await connectWithAcpInitialization(acp.client({ name: "after-rotate" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "after rotate" }] }));
+    expect(nativeSessionIds).toEqual([null, null]);
+  });
+
+  it("waits for the running execution to stop before clearing its binding", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const { run, app, db, prompts } = setup({ gate });
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    persistProviderSession(db, identity, "codex", "previous-session");
+    const running = connectWithAcpInitialization(acp.client({ name: "active-rotate" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "stop this Run" }] }));
+    try {
+      await vi.waitFor(() => expect(prompts).toHaveLength(1));
+      const rotate = run({ command: "rotate", confirm: true });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(lookupProviderSession(db, identity, "codex")).toBe("previous-session");
+      } finally {
+        release();
+      }
+      expect((await running).stopReason).toBe("cancelled");
+      await expect(rotate).resolves.toMatchObject({ command: "rotate", session: { state: "fresh_on_next_run" } });
+      expect(lookupProviderSession(db, identity, "codex")).toBeNull();
+    } finally { release(); }
+  });
+
+  it.each(["archived", "successor"])("does not rotate after the observed Run stops and the Workstream changes: %s", async change => {
+    const { run, repo, exec, db } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    db.insertRun("rotate-observed", identity, "codex");
+    persistProviderSession(db, identity, "codex", "old-session");
+    vi.spyOn(exec, "cancelActive").mockImplementationOnce(async (_session, expectedRunId) => {
+      expect(expectedRunId).toBe("rotate-observed");
+      expect(db.updateRunCompleted("rotate-observed", "settled", "old-session")).toBe(true);
+      if (change === "archived") repo.update("s1", { archived: true });
+      else {
+        db.insertRun("rotate-successor", identity, "codex");
+        expect(db.updateRunCompleted("rotate-successor", "settled", "new-session")).toBe(true);
+        persistProviderSession(db, identity, "codex", "new-session", "rotate-successor");
+      }
+      return "confirmed";
+    });
+    await expect(run({ command: "rotate", confirm: true })).rejects.toMatchObject({ code: change === "archived" ? -32602 : -32002 });
+    expect(lookupProviderSession(db, identity, "codex")).toBe(change === "archived" ? "old-session" : "new-session");
+    expect(getHandoffReason(db, identity.surfaceIdentity, identity.chatKey, "codex")).toBeNull();
+  });
+
+  it("refuses rotation without invalidating an ordinary continuation tied to the current native session", async () => {
+    const { run, db, app } = setup();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    await connectWithAcpInitialization(acp.client({ name: "rotation" }), app, (agent) =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "retain this work" }] }));
+    db.insertRun("next-ordinary-origin", identity, "codex");
+    const wake = requestRunContinuation(db, {
+      originRunId: "next-ordinary-origin", ...identity, provider: "codex",
+      afterSeconds: 60, reason: "Continue in place", outwardSessionId: "s1",
+    });
+    expect(db.updateRunCompleted("next-ordinary-origin", "waiting", "codex-session")).toBe(true);
+    await expect(run({ command: "rotate", confirm: true })).rejects.toMatchObject({
+      code: -32002, data: expect.objectContaining({ blocker: "pending_continuation" }),
+    });
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-session");
+    expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find(candidate => candidate.id === wake.id)?.state).toBe("pending");
+  });
 
   it("requires confirmation for /reset and restarts the provider session without deleting persisted history", async () => {
     const { run, app, db, root } = setup();

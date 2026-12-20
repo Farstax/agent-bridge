@@ -16,12 +16,12 @@ export function wrapPromptContext(
   prompt: string,
   soulContext: string | null = null,
   includeResponseContract = true,
-  includeExecutionContract = includeResponseContract,
+  includeExecutionContract: boolean | "compact" = includeResponseContract,
 ): string {
   const soulContract = renderSoulContract(soulContext);
   return [
     ...(soulContract ? [soulContract, ""] : []),
-    ...(includeExecutionContract ? [SESSION_EXECUTION_CONTRACT, ""] : []),
+    ...(includeExecutionContract ? [includeExecutionContract === "compact" ? EXECUTION_CONTRACT_REMINDER : SESSION_EXECUTION_CONTRACT, ""] : []),
     wrapResponseStyle(prompt, soulContext, includeResponseContract),
   ].join("\n");
 }
@@ -60,6 +60,14 @@ export function prependHandoffModel(prompt: string, model: string | null): strin
 export const SCRATCHPAD_GUIDANCE = 'Working scratchpad (when AGENT_BRIDGE_SCRATCH_COMMAND is available): read it when resuming substantial unfinished work, recovering after interruption or handoff, or when notes could clarify the next action. Update it when meaningful progress changes next steps, important constraints or blockers emerge, or work will be left unfinished; clear or revise obsolete notes when complete. Keep notes concise, actionable and evidence-linked. Never store secrets or reasoning transcripts. Do not duplicate conversation history, touch it on simple questions, or update after every turn. Verify current reality before acting.';
 
 export const CONTINUATION_WAIT_GUIDANCE = "Finish local work and short waits in this Run. Use continue only for a bounded external or timed wait (such as CI, provisioning or a future time gate) when no local progress is possible and keeping the Run open is impractical. Never use a continuation as a checkpoint between local reads, edits, builds or tests, or for user input/approval or unbounded monitoring.";
+
+/** The full contract already exists in this exact pilot native session. */
+const EXECUTION_CONTRACT_REMINDER = [
+  "[Agent Bridge execution reminder]",
+  "A question asks for an answer, not permission. Complete the authorised objective and verify the result; never repeat uncertain effects or claim unverified work.",
+  "When AGENT_BRIDGE_OUTCOME_COMMAND is available, call it once before final-answer text. Use continue only for a bounded external or timed wait, never for local checkpoints or unanswered questions.",
+  "Delegate only authorised work. Future routines require explicit confirmation. Read working notes when they can clarify unfinished work.",
+].join("\n");
 
 const SESSION_EXECUTION_CONTRACT = [
   "Agent Bridge execution contract:",
