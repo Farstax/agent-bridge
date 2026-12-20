@@ -4,7 +4,7 @@ import { basename, extname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import type { ContentBlock, Usage } from "@agentclientprotocol/sdk/unstable";
+import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 import { nodeStdioStream, runAcpTurn } from "../acp/index.js";
 import { createLogicalPreviewTextStream } from "../acp/logicalMessages.js";
 import type { AcpRetainedEvent, AcpSessionConfigRequest, AcpTurnInput, AcpTurnResult } from "../acp/client.js";
@@ -486,14 +486,22 @@ export function redactAcpFailure(error: unknown, env: NodeJS.ProcessEnv): unknow
   return redactAcpFailureValue(error, env, new WeakSet<object>());
 }
 
-function telemetryFromUsage(providerId: string, usage: Usage | undefined): RunTelemetry | undefined {
-  if (!usage) return undefined;
+function telemetryFromAcpTurn(providerId: string, result: AcpTurnResult): RunTelemetry | undefined {
+  const { usage, contextUsageAtStart: start, contextUsage, contextObservedAtMs } = result;
+  const end = contextObservedAtMs === undefined ? undefined : contextUsage;
+  const window = end?.size ?? start?.size;
+  if (!usage && window === undefined) return undefined;
+  const cacheWrites = usage?.cachedWriteTokens;
   return {
     provider: providerBotKind(providerId),
-    inputTokens: usage.inputTokens,
-    outputTokens: usage.outputTokens,
-    ...(usage.thoughtTokens != null ? { reasoningTokens: usage.thoughtTokens } : {}),
-    ...(usage.cachedReadTokens != null ? { cachedInputTokens: usage.cachedReadTokens } : {}),
+    ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
+    ...(usage?.thoughtTokens != null ? { reasoningTokens: usage.thoughtTokens } : {}),
+    ...(usage?.cachedReadTokens != null ? { cachedInputTokens: usage.cachedReadTokens } : {}),
+    ...(cacheWrites != null && Number.isSafeInteger(cacheWrites) && cacheWrites >= 0
+      ? { cacheCreationInputTokens: cacheWrites } : {}),
+    ...(start ? { contextStartTokens: start.used } : {}),
+    ...(end ? { contextEndTokens: end.used, contextObservedAtMs } : {}),
+    ...(window !== undefined ? { contextWindowTokens: window } : {}),
   };
 }
 
@@ -518,7 +526,7 @@ export function acpTurnResultToCliResult(
   if (!text && result.stopReason !== "cancelled") {
     throw new MissingAcpAnswerError(providerId, selected.missingDescription, result.acpSessionId, result.stopReason);
   }
-  const telemetry = telemetryFromUsage(providerId, result.usage);
+  const telemetry = telemetryFromAcpTurn(providerId, result);
   return {
     text,
     sessionId: result.acpSessionId,

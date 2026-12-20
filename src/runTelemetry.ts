@@ -110,17 +110,26 @@ export function combineSequentialTurnTelemetry(
   first: RunTelemetry | undefined,
   second: RunTelemetry | undefined,
 ): RunTelemetry | undefined {
-  if (!first) return second;
-  if (!second) return first;
-  const combined: RunTelemetry = { ...first, ...second };
+  const latest = second ?? first;
+  if (!latest) return undefined;
+  const combined: RunTelemetry = {
+    ...first,
+    ...latest,
+    contextStartTokens: first?.contextStartTokens ?? null,
+    contextEndTokens: second?.contextEndTokens ?? null,
+    contextWindowTokens: second?.contextWindowTokens ?? first?.contextWindowTokens ?? null,
+    contextObservedAtMs: second?.contextObservedAtMs ?? null,
+    cacheCreationInputTokens: first?.cacheCreationInputTokens != null && second?.cacheCreationInputTokens != null
+      ? first.cacheCreationInputTokens + second.cacheCreationInputTokens : null,
+  };
   const summedFields = [
-    "inputTokens", "cachedInputTokens", "cacheCreationInputTokens",
+    "inputTokens", "cachedInputTokens",
     "outputTokens", "reasoningTokens", "costUsd", "providerDurationMs",
     "providerApiDurationMs", "turns",
   ] as const;
   for (const field of summedFields) {
-    const a = first[field];
-    const b = second[field];
+    const a = first?.[field];
+    const b = second?.[field];
     if (a !== undefined || b !== undefined) {
       combined[field] = (a ?? 0) + (b ?? 0);
     }
@@ -153,6 +162,11 @@ export function finalizeRunTelemetry(runId: string | undefined, provider: Routea
   const result: RunTelemetry = {
     ...(parsedTelemetry ?? { provider: finalProvider }),
     provider: finalProvider,
+    contextStartTokens: parsedTelemetry?.contextStartTokens ?? null,
+    contextEndTokens: parsedTelemetry?.contextEndTokens ?? null,
+    contextWindowTokens: parsedTelemetry?.contextWindowTokens ?? null,
+    contextObservedAtMs: parsedTelemetry?.contextObservedAtMs ?? null,
+    cacheCreationInputTokens: parsedTelemetry?.cacheCreationInputTokens ?? null,
     ...(finalModel ? { model: finalModel } : {}),
     ...(state ? { durationMs: Math.max(0, nowMs - state.startedAtMs) } : {}),
     ...(retryCount > 0 ? { retryCount } : {}),
