@@ -302,7 +302,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     : [COORDINATION_BRIEF, QUEUE_BRIEF];
   // The essential brief rides in send_message too: clients that ignore initialize instructions still read tool descriptions.
   const server = new McpServer({ name: "agent-bridge", version: "1.0.0" },
-    { instructions: [...brief, host, offered.has("list_events") ? "Use list_events to read durable change references, starting with a null cursor, then keep the returned cursor and respect nextPollMs. Use get_workstream or list_artifacts for authoritative details. This poll tool does not wake clients automatically." : null, options.observation && offered.has("get_workstream")
+    { instructions: [...brief, host, offered.has("list_events") ? "Use list_events to read durable change references, using cursor null for future changes or cursor \"0\" to replay retained changes. Keep the returned cursor and respect nextPollMs. Use get_workstream or list_artifacts for authoritative details. This poll tool does not wake clients automatically." : null, options.observation && offered.has("get_workstream")
       ? "Subscribe to workstream:///{id} for change hints, then use get_workstream or list_artifacts. Reconnect by reading current state; notifications are not replayed." : null].filter(Boolean).join("\n\n") });
   const observation = offered.has("get_workstream") ? options.observation : undefined;
   if (observation) {
@@ -348,7 +348,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
     });
 
   if (offered.has("list_events")) server.registerTool("list_events", {
-    description: "Poll ordered durable Workstream change references. Use cursor null to start at the current head; reuse the returned opaque cursor. A truncated result indicates a gap; refresh current Workstream state. Replay can repeat stable event IDs. Follow nextPollMs unless hasMore is true. Result contains IDs and state, not messages or artifacts; read those through their existing tools.",
+    description: "Poll ordered durable Workstream change references. Use cursor null to start at the current head with an empty page, or cursor \"0\" to replay retained changes. Reuse the returned opaque cursor with the same filters. A truncated result indicates a gap; refresh current Workstream state. Replay can repeat stable event IDs. Follow nextPollMs unless hasMore is true. Result contains IDs and state, not messages or artifacts; read those through their existing tools.",
     inputSchema: z.strictObject({
       cursor: z.string().min(1).max(1024).nullable(), name: z.enum(eventNames).optional(),
       workstreamId: workstreamId.optional(), maxEvents: z.number().int().min(1).max(100).optional(),
@@ -475,11 +475,13 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       return reply({ workstreamId: id, stop });
     });
 
-  tool("rotate_workstream", "Rotate only the selected provider’s session for its next Run; other providers keep their own sessions. Stops active execution but keeps history, working notes, collaboration context and other pending work. Requires explicit confirmation. If the response is lost, inspect state before issuing another command.",
-    { workstreamId, confirm: z.literal(true) }, async ({ workstreamId: id, confirm }) => {
+  tool("rotate_workstream", "Rotate only the selected provider’s session for its next Run; other providers keep their own sessions. Stops active execution but keeps history, working notes, collaboration context and other pending work. Requires confirm: true. Optional but recommended: pass provider as status.selectedProvider from get_workstream to refuse a changed selection before stopping a Run. If omitted, Rotate uses the provider selected when the command starts. If the response is lost, inspect state before issuing another command.",
+    { workstreamId, confirm: z.literal(true), provider: z.string().min(1).max(64).optional() }, async ({ workstreamId: id, confirm, provider }) => {
       await known(id);
       const { session, kept, text } = await peer.request(WORKSTREAM_METHODS.runCommand, {
-        sessionId: id, cwd, command: "rotate", confirm, _meta: { "agent-bridge/rotate-origin": "mcp" },
+        sessionId: id, cwd, command: "rotate", confirm,
+        ...(provider !== undefined ? { argument: `provider:${provider}` } : {}),
+        _meta: { "agent-bridge/rotate-origin": "mcp" },
       });
       return reply({ workstreamId: id, session, kept, text });
     });

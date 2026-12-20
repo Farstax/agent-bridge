@@ -198,6 +198,10 @@ uses `/stop`.
 
 **Rotate** is separate from Reset and Stop. The explicit `rotate` command
 (and the write-scoped MCP `rotate_workstream` tool) requires confirmation.
+MCP callers pass `confirm: true`. The optional `provider` is recommended:
+pass the `status.selectedProvider` confirmed from `get_workstream` so a changed
+selection is refused before any Run is cancelled. When omitted, Rotate uses
+the provider selected when the command starts, as before.
 It contains only the active Run through the existing cancellation path, then
 clears the selected provider's ordinary session binding under the Workstream
 mutation fence. The next Run on that provider uses the existing fresh history

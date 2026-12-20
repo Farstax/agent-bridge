@@ -793,15 +793,16 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     release("desk");
   }, 60000);
 
-  it("rotates through the real ACP command only with confirmation and returns what was kept", async () => {
+  it.each([
+    ["legacy confirmation", {}],
+    ["matching provider", { provider: "codex" }],
+  ])("rotates through the real ACP command with %s and returns what was kept", async (_label, provider) => {
     const a = await connect();
     const { body } = await a.call("create_workstream", {});
     const id = body.workstreamId as string;
     await a.call("send_message", { workstreamId: id, message: "before rotate", requestId: "rotate-origin" });
     await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
-    const refused = await a.call("rotate_workstream", { workstreamId: id, confirm: false });
-    expect(refused.isError).toBe(true);
-    const rotated = await a.call("rotate_workstream", { workstreamId: id, confirm: true });
+    const rotated = await a.call("rotate_workstream", { workstreamId: id, confirm: true, ...provider });
     expect(rotated.isError).toBe(false);
     expect(rotated.body).toMatchObject({
       workstreamId: id, session: { state: "fresh_on_next_run", provider: "codex" },
@@ -815,6 +816,29 @@ describe("MCP adapter over the real outward ACP boundary", () => {
         .pluck().all() as string[];
       expect(rows.map(row => JSON.parse(row))).toEqual([{ workstreamId: id, initiator: "mcp", initiatorEvidence: "adapter_report", provider: "codex", context: null }]);
     } finally { retained.close(); }
+  }, 60000);
+
+  it("refuses unconfirmed or stale-provider Rotate without cancelling the active Run", async () => {
+    const a = await connect();
+    const sent = await send(a, "hold:rotate-fence", "rotate-fence");
+    expect(sent.isError).toBe(false);
+    const { workstreamId, runId } = sent.body;
+    await waitFor(() => executions().length === 1);
+    const running = { state: "running", selectedProvider: "codex", lastRun: { runId, status: "running" } };
+    try {
+      expect((await a.call("get_workstream", { workstreamId })).body.status).toMatchObject(running);
+      const unconfirmed = await a.call("rotate_workstream", { workstreamId, confirm: false, provider: "codex" });
+      expect(unconfirmed.isError).toBe(true);
+      expect((await a.call("get_workstream", { workstreamId })).body.status).toMatchObject(running);
+
+      const stale = await a.call("rotate_workstream", { workstreamId, confirm: true, provider: "claude" });
+      expect((await a.call("get_workstream", { workstreamId })).body.status).toMatchObject(running);
+      expect(stale.isError).toBe(true);
+      expect(JSON.stringify(stale.raw)).toContain("selected provider changed before Rotate");
+    } finally { release("rotate-fence"); }
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId })).body.status.state === "idle");
+    expect((await a.call("get_workstream", { workstreamId })).body.status.lastRun)
+      .toMatchObject({ runId, status: "done" });
   }, 60000);
 
   it("delivers the coordination brief through initialize instructions and, for clients that ignore them, send_message (#1367)", async () => {
