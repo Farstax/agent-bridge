@@ -7,8 +7,8 @@ import type { BotKind } from "../types.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
 import { hasPendingCapacityWait, listRunContinuations, outwardSelectionRevision, outwardSelectionRevisionKey } from "../runContinuation.js";
 import { listScheduledRoutines, outwardRoutineOwnerKey } from "../scheduledRoutines.js";
-import { markHandoffRequired } from "../handoffState.js";
-import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
+import { prepareProviderHandoff } from "../providerFallback.js";
+import { lookupProviderSession } from "../providers/sessionRuntime.js";
 import { cancelCollaborationResumptions, collaborationBindingIdentity, retireCollaborationContext } from "../workstreamCollaboration.js";
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 
@@ -62,8 +62,7 @@ export function assertOutwardSessionRotatable(db: BridgeDb, session: OutwardAcpS
 export function rotateOutwardProviderSession(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): void {
   assertOutwardSessionRotatable(db, session, provider);
   const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
-  persistProviderSession(db, identity, provider, null);
-  markHandoffRequired(db, identity.surfaceIdentity, identity.chatKey, provider, "manual_rotate");
+  prepareProviderHandoff(db, identity, provider, "manual_rotate");
 }
 
 /** Durable provider selection without invoking or projecting provider execution. */
