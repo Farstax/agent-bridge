@@ -84,40 +84,65 @@ describe("buildConvContext", () => {
     expect(context).not.toContain("LEGACY GENERATED SUMMARY MUST NOT BE USED");
   });
 
-  it("includes a newest turn larger than the context target and stops before older turns", () => {
-    db.addConvTurn("chat:1", "user", "older turn must stay out");
-    const newest = "x".repeat(400);
+  it("keeps user decisions and the two newest assistant turns, clipping older reports only in the seed", () => {
+    const oldReport = "report head " + "a".repeat(800) + " report-body-needle";
+    const recent = "b".repeat(800) + " first recent ending";
+    const newest = "c".repeat(800) + " last recent ending";
+    const decision = "User decision, including punctuation: " + "d".repeat(1_000);
+    db.addConvTurn("chat:1", "assistant", oldReport);
+    db.addConvTurn("chat:1", "user", decision);
+    db.addConvTurn("chat:1", "assistant", recent);
     db.addConvTurn("chat:1", "assistant", newest);
 
-    const context = db.buildConvContext("chat:1", 100);
-    expect(context).toContain(newest);
-    expect(context).not.toContain("older turn must stay out");
+    const seed = db.buildConvContext("chat:1");
+    expect(seed).toContain("Assistant: " + oldReport.slice(0, 600));
+    expect(seed).not.toContain("report-body-needle");
+    expect(seed).toContain("User: " + decision);
+    expect(seed).toContain("Assistant: " + recent);
+    expect(seed).toContain("Assistant: " + newest);
+    expect(seed).toContain("--search");
+    expect(seed.indexOf("report head")).toBeLessThan(seed.indexOf(decision));
+    expect(seed.indexOf(decision)).toBeLessThan(seed.indexOf(recent));
+    expect(db.searchConvTurns("chat:1", "report-body-needle", 1).some(row => row.text.includes("report-body-needle"))).toBe(true);
+    expect(db.getRecentConvTurns("chat:1", 4)[0].text).toBe(oldReport);
   });
 
-  it("includes the complete turn that crosses the context target and then stops", () => {
-    db.addConvTurn("chat:1", "user", "oldest turn must stay out");
-    const crossing = "x".repeat(400);
-    db.addConvTurn("chat:1", "assistant", crossing);
-    db.addConvTurn("chat:1", "user", "newest short turn");
+  it("caps an oversized user turn and does not cut a Unicode surrogate pair", () => {
+    const user = "u".repeat(2_999) + "😀" + " user tail";
+    db.addConvTurn("chat:1", "user", user);
+    const seed = db.buildConvContext("chat:1");
 
-    const context = db.buildConvContext("chat:1", 100);
-    expect(context).toContain("newest short turn");
-    expect(context).toContain(crossing);
-    expect(context).not.toContain("oldest turn must stay out");
+    expect(seed).toContain("User: " + "u".repeat(2_999));
+    expect(seed).not.toContain("\ud83d");
+    expect(seed).not.toContain("user tail");
+    expect(seed).toContain("--search");
+    expect(db.getRecentConvTurns("chat:1", 1)[0].text).toBe(user);
   });
 
-  it("uses a 50k default context target", () => {
-    const oldest = `oldest-${"o".repeat(11_000)}`;
-    const middle = `middle-${"m".repeat(20_000)}`;
-    const newest = `newest-${"n".repeat(20_000)}`;
-    db.addConvTurn("chat:1", "user", oldest);
-    db.addConvTurn("chat:1", "assistant", middle);
-    db.addConvTurn("chat:1", "user", newest);
+  it("hard-bounds the default seed including framing, even with a huge recent answer", () => {
+    db.addConvTurn("chat:1", "user", "Earlier decision");
+    db.addConvTurn("chat:1", "user", "Use the latest objective verbatim.");
+    db.addConvTurn("chat:1", "assistant", "Recent report begins. " + "r".repeat(25_000) + " newest report tail");
+    const seed = db.buildConvContext("chat:1");
 
-    const context = db.buildConvContext("chat:1");
-    expect(context).toContain(oldest);
-    expect(context).toContain(middle);
-    expect(context).toContain(newest);
+    expect(seed.length).toBeLessThanOrEqual(20_000);
+    expect(seed).toContain("User: Use the latest objective verbatim.");
+    expect(seed).toContain("Assistant: Recent report begins.");
+    expect(seed).not.toContain("newest report tail");
+    expect(seed).toContain("--search");
+    expect(seed).toMatch(/\[End context — continue naturally\]\n\n$/);
+  });
+
+  it("uses the smaller caller budget and does not leak another surface's turns", () => {
+    db.addConvTurn("chat:1", "assistant", "outward secret marker", "codex", { surfaceIdentity: "acp:outward" });
+    db.addConvTurn("chat:1", "user", "native objective", "codex", { surfaceIdentity: "telegram:interactive" });
+    db.addConvTurn("chat:1", "assistant", "native report " + "a".repeat(2_000), "codex", { surfaceIdentity: "telegram:interactive" });
+    const seed = db.buildConvContext("chat:1", 500, "telegram:interactive");
+
+    expect(seed.length).toBeLessThanOrEqual(500);
+    expect(seed).toContain("User: native objective");
+    expect(seed).toContain("Assistant: native report");
+    expect(seed).not.toContain("outward secret marker");
   });
 
   it("keeps the newest candidate window when history exceeds the default turn limit", () => {
