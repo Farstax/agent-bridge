@@ -85,7 +85,7 @@ describe("buildConvContext", () => {
   });
 
   it("keeps user decisions and the two newest assistant turns, clipping older reports only in the seed", () => {
-    const oldReport = "report head " + "a".repeat(800) + " report-body-needle";
+    const oldReport = "report head " + "a".repeat(800) + " reportbodyneedle";
     const recent = "b".repeat(800) + " first recent ending";
     const newest = "c".repeat(800) + " last recent ending";
     const decision = "User decision, including punctuation: " + "d".repeat(1_000);
@@ -96,14 +96,14 @@ describe("buildConvContext", () => {
 
     const seed = db.buildConvContext("chat:1");
     expect(seed).toContain("Assistant: " + oldReport.slice(0, 600));
-    expect(seed).not.toContain("report-body-needle");
+    expect(seed).not.toContain("reportbodyneedle");
     expect(seed).toContain("User: " + decision);
     expect(seed).toContain("Assistant: " + recent);
     expect(seed).toContain("Assistant: " + newest);
     expect(seed).toContain("--search");
     expect(seed.indexOf("report head")).toBeLessThan(seed.indexOf(decision));
     expect(seed.indexOf(decision)).toBeLessThan(seed.indexOf(recent));
-    expect(db.searchConvTurns("chat:1", "report-body-needle", 1).some(row => row.text.includes("report-body-needle"))).toBe(true);
+    expect(db.searchConvTurns("chat:1", "reportbodyneedle", 1).some(row => row.text.includes("reportbodyneedle"))).toBe(true);
     expect(db.getRecentConvTurns("chat:1", 4)[0].text).toBe(oldReport);
   });
 
