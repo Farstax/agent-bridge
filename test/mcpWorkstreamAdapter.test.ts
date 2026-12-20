@@ -142,6 +142,35 @@ it("projects numbers-only retained occupancy for the currently bound Workstream 
   } finally { db.close(); }
 });
 
+it("keeps only validated occupancy numbers at the MCP adapter boundary", async () => {
+  const workstream = { sessionId: "fixture", title: null, archived: false };
+  let context: unknown;
+  const peer: AcpPeer = {
+    async request(method) {
+      const status = { state: "idle", queued: 0, context };
+      if (method.endsWith("/list")) return { workstreams: [{ ...workstream, status }] };
+      if (method.endsWith("/status")) return { workstream, status };
+      return { messages: [] };
+    },
+    onUpdate: () => () => {},
+  };
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "occupancy-boundary", version: "1" });
+  const server = createWorkstreamMcpServer(peer, { cwd: root });
+  await Promise.all([client.connect(clientSide), server.connect(serverSide)]);
+  cleanup.push(() => client.close());
+  const sample = { used: 0, size: 100_000, observedAt: 1_797_744_000_000 };
+  for (const [value, expected] of [[{ ...sample, sessionId: "private", text: "private" }, sample], [{ ...sample, used: "0" }, null], [undefined, null]]) {
+    context = value;
+    const get = await client.callTool({ name: "get_workstream", arguments: { workstreamId: workstream.sessionId } });
+    const list = await client.callTool({ name: "list_workstreams", arguments: {} });
+    expect(get.isError).not.toBe(true);
+    expect(list.isError).not.toBe(true);
+    expect((get.structuredContent as { status: { context: unknown } }).status.context).toEqual(expected);
+    expect((list.structuredContent as { workstreams: Array<{ context: unknown }> }).workstreams[0].context).toEqual(expected);
+  }
+});
+
 it("unsubscribe fences pending registration and does not stop another resource", async () => {
   let releaseRead!: () => void;
   let started = false, startedReads = 0, revision = 0;

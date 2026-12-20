@@ -215,6 +215,17 @@ export function createWorkstreamObservation(peer: {
   };
 }
 
+const contextOccupancySchema = z.object({
+  used: z.number().int().nonnegative(),
+  size: z.number().int().positive(),
+  observedAt: z.number().int().positive(),
+});
+
+function contextOccupancy(value: unknown) {
+  const result = contextOccupancySchema.safeParse(value);
+  return result.success ? result.data : null;
+}
+
 export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpOptions): McpServer {
   const { cwd } = options;
   const host = options.guidance?.trim();
@@ -276,7 +287,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
       return reply({
         workstreams: workstreams.slice(0, LIST_LIMIT).map((w: any) => ({
           workstreamId: w.sessionId, title: w.title, archived: w.archived, createdAt: w.createdAt,
-          state: w.status.state, queued: w.status.queued, context: w.status.context ?? null,
+          state: w.status.state, queued: w.status.queued, context: contextOccupancy(w.status.context),
           selectedProvider: w.status.selectedProvider, nextProvider: w.status.nextProvider, providers: w.status.providers,
         })),
         truncated: workstreams.length > LIST_LIMIT,
@@ -337,7 +348,7 @@ export function createWorkstreamMcpServer(peer: AcpPeer, options: WorkstreamMcpO
         workstreamId: id, title: workstream.title, archived: workstream.archived,
         status: { state: status.state, queued: status.queued, lastRun: status.lastRun, historyRevision: status.historyRevision,
           selectedProvider: status.selectedProvider, nextProvider: status.nextProvider, providers: status.providers,
-          hasProviderPreference: status.hasProviderPreference, context: status.context ?? null },
+          hasProviderPreference: status.hasProviderPreference, context: contextOccupancy(status.context) },
         capabilities: { tools: [...offered], externalReply: "unavailable", grant: readOnly ? "read-only" : "read-write" },
         ...(requestId ? { requestEvidence: requestEvidence ?? { requestId, status: "unavailable", objectiveDisposition: "unknown" } } : {}),
         ...(includeUsage ? { usage: usage ?? { status: "unavailable" } } : {}),
