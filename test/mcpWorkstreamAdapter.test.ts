@@ -47,20 +47,10 @@ async function send(a: Awaited<ReturnType<typeof connect>>, message: string, req
   return a.call("send_message", { workstreamId: id, message, requestId });
 }
 
-async function connect(extra: { events?: boolean; cwd?: string; admissionTimeoutMs?: number; deferred?: boolean; fallback?: boolean; onObserve?: () => void; omitRotateFence?: boolean } = {}) {
+async function connect(extra: { events?: boolean; cwd?: string; admissionTimeoutMs?: number; deferred?: boolean; fallback?: boolean; onObserve?: () => void } = {}) {
   const rpc = new StdioRpc(dbPath, root, control, { BRIDGE_TEST_FINISH_ACCEPTED: "1", ...(extra.deferred ? { BRIDGE_TEST_DEFERRED: "1" } : {}), ...(extra.fallback ? { BRIDGE_TEST_FALLBACK: "1" } : {}) });
   await rpc.initialize();
   const peer = peerFor(rpc), cwd = extra.cwd ?? root;
-  if (extra.omitRotateFence) {
-    const request = peer.request.bind(peer);
-    peer.request = (method, params) => {
-      if (params?.command === "rotate") {
-        const { argument: _argument, ...withoutFence } = params;
-        return request(method, withoutFence);
-      }
-      return request(method, params);
-    };
-  }
   const observation = createWorkstreamObservation({
     async request(method, params) {
       const response = await peer.request(method, params);
@@ -829,7 +819,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
   }, 60000);
 
   it("refuses unconfirmed or stale-provider Rotate without cancelling the active Run", async () => {
-    const a = await connect({ omitRotateFence: true });
+    const a = await connect();
     const sent = await send(a, "hold:rotate-fence", "rotate-fence");
     expect(sent.isError).toBe(false);
     const { workstreamId, runId } = sent.body;
