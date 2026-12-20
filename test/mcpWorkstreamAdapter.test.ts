@@ -9,6 +9,8 @@ import { openDb } from "../src/db.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
 import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
+import { OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
+import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { requestRunContinuation } from "../src/runContinuation.js";
 import { createWorkstreamMcpServer, createWorkstreamObservation, createWorkstreamPollFloor, READ_WORKSTREAM_TOOLS, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
@@ -113,6 +115,95 @@ it("pace-limits a read-only grant across connections without delaying its issued
   expect(route).toHaveBeenCalledTimes(3);
 });
 
+it("projects numbers-only retained occupancy for the currently bound Workstream session", async () => {
+  const a = await connect();
+  const create = async () => {
+    const result = await a.call("create_workstream", {});
+    expect(result.isError, JSON.stringify(result.raw) + a.rpc.stderr).toBe(false);
+    return result.body.workstreamId as string;
+  };
+  const id = await create(), sibling = await create();
+  const status = async (sessionId = id) => {
+    const response = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId, cwd: root });
+    expect(response.error, JSON.stringify(response) + a.rpc.stderr).toBeUndefined();
+    return response.result;
+  };
+  const read = async (workstreamId = id) => {
+    const result = await a.call("get_workstream", { workstreamId });
+    expect(result.isError, JSON.stringify(result.raw) + a.rpc.stderr).toBe(false);
+    return result.body.status.context;
+  };
+  const conversation = (await status()).workstream.conversationId as string;
+  const siblingConversation = (await status(sibling)).workstream.conversationId as string;
+  const scope = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: conversation };
+  const db = openDb(dbPath, { databaseRole: "interactive" });
+  const record = (id: string, sessionId: string, used: number | null, observedAt: number, options: {
+    chatKey?: string; surfaceIdentity?: string; provider?: "codex" | "claude"; eventSessionId?: string;
+  } = {}) => {
+    const provider = options.provider ?? "codex";
+    db.insertRun(id, { surfaceIdentity: options.surfaceIdentity ?? scope.surfaceIdentity, chatKey: options.chatKey ?? scope.chatKey }, provider);
+    expect(db.updateRunCompleted(id, "", sessionId)).toBe(true);
+    db.insertEvent(id, 1, "run.completed", new Date(observedAt).toISOString(), { sessionId: options.eventSessionId ?? sessionId, telemetry: {
+      contextEndTokens: used, contextWindowTokens: used === null ? null : 250_000, contextObservedAtMs: used === null ? null : observedAt,
+      unrelated: "not an occupancy field",
+    } });
+  };
+  try {
+    expect(await read()).toBeNull();
+    const now = 1_797_744_000_000;
+    record("first", "native-current", 145_000, now);
+    record("compacted", "native-current", 60_000, now + 1);
+    record("unobserved", "native-current", null, now + 2);
+    record("retired", "native-retired", 149_000, now + 3);
+    record("other-provider", "native-current", 151_000, now + 4, { provider: "claude" });
+    record("other-workstream", "native-current", 152_000, now + 5, { chatKey: siblingConversation });
+    record("other-surface", "native-current", 153_000, now + 6, { surfaceIdentity: "telegram" });
+    record("wrong-event-binding", "native-current", 154_000, now + 7, { eventSessionId: "native-retired" });
+    expect(await read()).toBeNull();
+    persistProviderSession(db, scope, "codex", "native-current", "unobserved");
+    const expected = { used: 60_000, size: 250_000, observedAt: now + 1 };
+    expect(await read()).toEqual(expected);
+    expect(await read(sibling)).toBeNull();
+    expect((await status()).status.context).toEqual(expected);
+    const list = (await a.call("list_workstreams", {})).body.workstreams;
+    expect(list.find((row: { workstreamId: string }) => row.workstreamId === id)?.context).toEqual(expected);
+    expect(list.find((row: { workstreamId: string }) => row.workstreamId === sibling)?.context).toBeNull();
+
+    const reset = await a.rpc.request("_agent-bridge/commands/run", { sessionId: id, cwd: root, command: "reset", confirm: true });
+    expect(reset.error).toBeUndefined();
+    expect(await read()).toBeNull();
+  } finally { db.close(); }
+});
+
+it("keeps only validated occupancy numbers at the MCP adapter boundary", async () => {
+  const workstream = { sessionId: "fixture", title: null, archived: false };
+  let context: unknown;
+  const peer: AcpPeer = {
+    async request(method) {
+      const status = { state: "idle", queued: 0, context };
+      if (method.endsWith("/list")) return { workstreams: [{ ...workstream, status }] };
+      if (method.endsWith("/status")) return { workstream, status };
+      return { messages: [] };
+    },
+    onUpdate: () => () => {},
+  };
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "occupancy-boundary", version: "1" });
+  const server = createWorkstreamMcpServer(peer, { cwd: root });
+  await Promise.all([client.connect(clientSide), server.connect(serverSide)]);
+  cleanup.push(() => client.close());
+  const sample = { used: 0, size: 100_000, observedAt: 1_797_744_000_000 };
+  for (const [value, expected] of [[{ ...sample, sessionId: "private", text: "private" }, sample], [{ ...sample, used: "0" }, null], [undefined, null]]) {
+    context = value;
+    const get = await client.callTool({ name: "get_workstream", arguments: { workstreamId: workstream.sessionId } });
+    const list = await client.callTool({ name: "list_workstreams", arguments: {} });
+    expect(get.isError).not.toBe(true);
+    expect(list.isError).not.toBe(true);
+    expect((get.structuredContent as { status: { context: unknown } }).status.context).toEqual(expected);
+    expect((list.structuredContent as { workstreams: Array<{ context: unknown }> }).workstreams[0].context).toEqual(expected);
+  }
+});
+
 it("unsubscribe fences pending registration and does not stop another resource", async () => {
   let releaseRead!: () => void;
   let started = false, startedReads = 0, revision = 0;
@@ -212,7 +303,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
   it("lists the original and artifact tools and accepts work durably before the provider finishes", async () => {
     const a = await connect();
     expect((await a.client.listTools()).tools.map((t) => t.name).sort())
-      .toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
+      .toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "rotate_workstream", "send_message", "stop_workstream"]);
 
     const sent = await send(a, "hold:one", "req-1");
     expect(sent.isError).toBe(false);
@@ -702,6 +793,24 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     release("desk");
   }, 60000);
 
+  it("rotates through the real ACP command only with confirmation and returns what was kept", async () => {
+    const a = await connect();
+    const { body } = await a.call("create_workstream", {});
+    const id = body.workstreamId as string;
+    await a.call("send_message", { workstreamId: id, message: "before rotate", requestId: "rotate-origin" });
+    await waitFor(async () => (await a.call("get_workstream", { workstreamId: id })).body.status.state === "idle");
+    const refused = await a.call("rotate_workstream", { workstreamId: id, confirm: false });
+    expect(refused.isError).toBe(true);
+    const rotated = await a.call("rotate_workstream", { workstreamId: id, confirm: true });
+    expect(rotated.isError).toBe(false);
+    expect(rotated.body).toMatchObject({
+      workstreamId: id, session: { state: "fresh_on_next_run", provider: "codex" },
+      kept: ["history", "working_notes", "collaboration_context", "pending_work"],
+    });
+    expect((await a.call("get_workstream", { workstreamId: id })).body.messages)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ text: "before rotate" })]));
+  }, 60000);
+
   it("delivers the coordination brief through initialize instructions and, for clients that ignore them, send_message (#1367)", async () => {
     const peer: AcpPeer = { request: async () => ({}), onUpdate: () => () => undefined };
     const server = createWorkstreamMcpServer(peer, { cwd: root, guidance: "HOST-GUIDANCE-MARKER: ask for business setup." });
@@ -712,7 +821,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const instructions = client.getInstructions() ?? "";
     for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "owner's approval", "queued", "HOST-GUIDANCE-MARKER"]) expect(instructions).toContain(phrase);
     const tools = (await client.listTools()).tools;
-    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
+    expect(tools.map((t) => t.name).sort()).toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_workstreams", "read_artifact", "rotate_workstream", "send_message", "stop_workstream"]);
     const send = tools.find((t) => t.name === "send_message")!.description ?? "";
     for (const phrase of ["durably accepted", "poll get_workstream", "repeat the identical call", "inspect what it can actually do", "queued", "HOST-GUIDANCE-MARKER"]) expect(send).toContain(phrase);
     // Generic by default: no product guidance and no hosting concepts.
@@ -779,7 +888,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     await Promise.all([server.connect(s), client.connect(c)]);
     cleanup.push(() => client.close());
     expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual(["get_workstream", "list_workstreams"]);
-    for (const [name, args] of [["create_workstream", {}], ["send_message", { workstreamId: "w", message: "x", requestId: "r" }], ["stop_workstream", { workstreamId: "w" }]] as const) {
+    for (const [name, args] of [["create_workstream", {}], ["send_message", { workstreamId: "w", message: "x", requestId: "r" }], ["stop_workstream", { workstreamId: "w" }], ["rotate_workstream", { workstreamId: "w", confirm: true }]] as const) {
       const result = await client.callTool({ name, arguments: args }).catch((error) => ({ isError: true, error }));
       expect(result.isError).toBe(true);
     }

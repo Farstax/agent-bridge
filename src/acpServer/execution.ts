@@ -1,3 +1,4 @@
+import type { RunContextOccupancy } from "../repositories/runRepository.js";
 /**
  * Architecture invariant (#1169): one Bridge Core execution policy for
  * Telegram, Discord, Slack, Desk/outward ACP, routines and continuations.
@@ -148,6 +149,8 @@ export interface OutwardWorkstreamStatus {
   nextProvider: BotKind | null;
   /** Configured chain members, with current routeability. */
   providers: Array<{ id: BotKind; available: boolean }>;
+  /** Last retained occupancy of the selected provider's current native session. */
+  context: RunContextOccupancy | null;
   lastRun: {
     runId: string;
     provider: string;
@@ -500,11 +503,26 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       ? availableProviders.has(provider)
       : isProviderAvailable?.(provider) ?? true;
     const { state, run } = workstreamRunState(db, session, continuations);
-    const storedProvider = getStoredCliPreference(db, this.identity(session));
-    const selectedProvider = this.selectedProvider(session);
+    const identity = this.identity(session);
+    const { storedProvider, selectedProvider, context } = db.raw.transaction(() => {
+      const storedProvider = getStoredCliPreference(db, identity);
+      const selectedProvider = this.selectedProvider(session);
+      let nativeSession: string | null = null;
+      try {
+        nativeSession = lookupProviderSession(db, identity, selectedProvider);
+      } catch {
+        // An unavailable selected runtime cannot identify its binding.
+      }
+      return {
+        storedProvider,
+        selectedProvider,
+        context: nativeSession ? db.latestRunContext(identity, selectedProvider, nativeSession) : null,
+      };
+    })();
     return {
       state,
       historyRevision,
+      context,
       queued,
       selectedProvider,
       hasProviderPreference: storedProvider !== null,
@@ -737,8 +755,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return "pending";
   }
 
-  async cancelActive(session: OutwardAcpSessionRecord): Promise<OutwardStopResult> {
-    return this.cancelRun(session);
+  async cancelActive(session: OutwardAcpSessionRecord, expectedRunId?: string): Promise<OutwardStopResult> {
+    return this.cancelRun(session, "user", expectedRunId);
   }
 
   /** Release the durable Stop fence only on Core settlement proof. */

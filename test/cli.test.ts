@@ -364,6 +364,22 @@ describe("buildCliInvocation — attachment injection", () => {
     expect(invocation.prompt).toContain("hello");
   });
 
+  it("cannot use a pilot reminder to bypass the fresh-session seed or caller opt-in", () => {
+    const pilot = { ...base, bot: "antigravity", command: "agy", includeResponseContract: false,
+      compactExecutionContract: true };
+    const fresh = buildCliInvocation({ ...pilot, sessionId: null, includeExecutionContract: true });
+    expect(fresh.prompt).toContain("Agent Bridge execution contract:");
+    expect(fresh.prompt).not.toContain("[Agent Bridge execution reminder]");
+    const untrustedMode = buildCliInvocation({
+      ...pilot, sessionId: "native-session", includeExecutionContract: true, toolMode: "none",
+    });
+    const infrastructure = buildCliInvocation({ ...pilot, sessionId: "native-session" });
+    for (const invocation of [untrustedMode, infrastructure]) {
+      expect(invocation.prompt).not.toContain("Agent Bridge execution contract:");
+      expect(invocation.prompt).not.toContain("[Agent Bridge execution reminder]");
+    }
+  });
+
   it("includes exactly one delegation contract regardless of response style", () => {
     const fresh = buildCliInvocation({
       ...base,

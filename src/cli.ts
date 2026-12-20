@@ -100,14 +100,17 @@ export function scrubOutputDir(text: string, outDir: string | null | undefined):
  * delegation posture, so they leave it false. `toolMode: "none"` remains a
  * separate, mechanical prohibition on tool use and always forces it off too.
  */
-function seedFreshExecutionContract(
+function seedExecutionContract(
   prompt: string,
   sessionId: string | null,
   includeResponseContract: boolean,
   toolMode: "default" | "none",
   includeExecutionContract: boolean,
+  compactExecutionContract: boolean,
 ): string {
-  if (toolMode !== "none" && includeExecutionContract) return wrapPromptContext(prompt, null, false, true);
+  if (toolMode !== "none" && includeExecutionContract) {
+    return wrapPromptContext(prompt, null, false, sessionId && compactExecutionContract ? "compact" : true);
+  }
   if (includeResponseContract) return prompt;
   if (!sessionId) return prompt;
   return prompt.startsWith("/") ? `User request:\n${prompt}` : prompt;
@@ -131,6 +134,7 @@ export function buildCliInvocation({
   homeDir = homedir(),
   toolMode = "default",
   includeExecutionContract = false,
+  compactExecutionContract = false,
 }: {
   bot: string;
   prompt: string;
@@ -149,12 +153,13 @@ export function buildCliInvocation({
   toolMode?: "default" | "none";
   /** Explicit opt-in for the operator delegation/execution contract (issue #903). Ordinary interactive main-lane turns set this true; internal/infrastructure callers must not. */
   includeExecutionContract?: boolean;
+  compactExecutionContract?: boolean;
 }): ProviderInvocation {
   if (toolMode === "none" && !supportsToolFreeMode(bot)) {
     throw new Error(`Tool-free mode is not supported for ${bot}`);
   }
 
-  const providerPrompt = seedFreshExecutionContract(prompt, sessionId, includeResponseContract, toolMode, includeExecutionContract);
+  const providerPrompt = seedExecutionContract(prompt, sessionId, includeResponseContract, toolMode, includeExecutionContract, compactExecutionContract);
   const providerId = providerIdForBotName(bot);
   if (providerId && resolveProviderRuntime(providerId).transport === "acp-stdio") {
     return buildAcpProviderInvocation(providerId, {

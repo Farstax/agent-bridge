@@ -26,7 +26,7 @@ it("serves the Workstream tools to a standard MCP client over stdio", async () =
   }));
   try {
     expect((await client.listTools()).tools.map((tool) => tool.name).sort())
-      .toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_events", "list_workstreams", "read_artifact", "send_message", "stop_workstream"]);
+      .toEqual(["create_workstream", "get_workstream", "list_artifacts", "list_events", "list_workstreams", "read_artifact", "rotate_workstream", "send_message", "stop_workstream"]);
     expect((await client.callTool({ name: "list_workstreams", arguments: {} })).structuredContent).toEqual({ workstreams: [], truncated: false });
     const listed = (await client.listTools()).tools.find(tool => tool.name === "list_events");
     expect(listed?.outputSchema?.properties).toHaveProperty("events");

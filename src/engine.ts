@@ -304,6 +304,32 @@ function isActiveReleaseDirectory(path: string, release = process.env.BRIDGE_CUR
     || (existsSync(path) && existsSync(release) && realpathSync(path) === realpathSync(release))));
 }
 
+const EXECUTION_CONTRACT_GROWTH = 40_000;
+const EXECUTION_CONTRACT_RUN_BACKSTOP = 25;
+
+function canUseExecutionReminder(history: Iterable<Record<string, unknown> | null>): boolean {
+  let elapsedRuns = 0;
+  let latest: number | null = null;
+  let newer: number | null = null;
+  for (const telemetry of history) {
+    if (++elapsedRuns >= EXECUTION_CONTRACT_RUN_BACKSTOP) return false;
+    if (telemetry?.executionContract !== "full" && telemetry?.executionContract !== "reminder") return false;
+    const value = telemetry.contextEndTokens;
+    const used = typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+    // Refresh after a drop rather than assume a compacted session still carries
+    // every instruction. Missing observations use the regular Run backstop.
+    if (used !== null) {
+      if (newer !== null && newer < used) return false;
+      latest ??= used;
+      newer = used;
+    }
+    if (telemetry.executionContract === "full") {
+      return latest === null || (used !== null && latest - used < EXECUTION_CONTRACT_GROWTH);
+    }
+  }
+  return false;
+}
+
 export class BridgeEngine {
   readonly kind: string;
   readonly client: MessagingPlatform;
@@ -2084,7 +2110,6 @@ export class BridgeEngine {
       "Before ending this Run, you MUST call \"$AGENT_BRIDGE_OUTCOME_COMMAND\" exactly once with a final disposition of the original user intent:",
       "Before claiming complete, compare EVERY requested action in the original user intent with what was actually done and verified (including tests, review, merge, release or deployment if requested).",
       "Do not count plans, attempts, unverified claims, or ACP end_turn as completed work.",
-      CONTINUATION_WAIT_GUIDANCE,
       "  complete --evidence \"<verified outcome>\"  (all authorised work finished)",
       "  continue --after-seconds 60 --reason \"<wait and next action>\"  (short wait)",
       "  continue --at \"<RFC 3339 time with Z or offset, up to 7 days ahead>\" --reason \"<what to re-check>\"  (one later wake for this same task, not a new routine)",
@@ -2142,7 +2167,7 @@ export class BridgeEngine {
     };
   }
 
-  private async _buildPromptForCli(chatKey: string, prompt: string, nativeSessionMode: "fresh" | "resume", model: string | null, runId: string | null, executionKind: RouteableBotKind, chatId?: number | string, threadId?: number | string, laneHandle?: ExecutionLaneHandle, outcomeEligible = false, ordinaryWorkstreamId?: string, contextWorkstreamId?: string, selection?: SurfaceNeutralTurnInput["taskSelection"]): Promise<{ prompt: string; contextEnv?: Record<string, string>; soulContext: string | null; includeResponseContract: boolean }> {
+  private async _buildPromptForCli(chatKey: string, prompt: string, nativeSessionMode: "fresh" | "resume", model: string | null, runId: string | null, executionKind: RouteableBotKind, chatId?: number | string, threadId?: number | string, laneHandle?: ExecutionLaneHandle, outcomeEligible = false, ordinaryWorkstreamId?: string, contextWorkstreamId?: string, selection?: SurfaceNeutralTurnInput["taskSelection"], compactExecutionContract = false): Promise<{ prompt: string; contextEnv?: Record<string, string>; soulContext: string | null; includeResponseContract: boolean }> {
     const contextMode = selection?.context === "fresh" && nativeSessionMode === "fresh" ? "fresh_without_history" : this._contextMode(chatKey, nativeSessionMode);
     const includeFreshContext = contextMode !== "resume";
     const contextPrompt = this._buildRecentContextPrompt(chatKey, prompt, contextMode);
@@ -2172,6 +2197,11 @@ export class BridgeEngine {
     const promptWithSources = sourceSignpost ? `${sourceSignpost}\n\n${handoffPrompt}` : handoffPrompt;
     const soulContext = includeFreshContext ? this.opts.soulContext ?? null : null;
     if (!access) return { prompt: promptWithSources, soulContext, includeResponseContract: includeFreshContext };
+    if (compactExecutionContract) {
+      // Helpers retain exactly the same Run-scoped authority; omit only
+      // their repeated prose on the pilot's already-seeded native session.
+      return { prompt: promptWithSources, contextEnv: access.env, soulContext, includeResponseContract: false };
+    }
     // #972: the helper signpost on every Run, plus the full notes once per fresh
     // native session. Autonomous Runs get no execution contract, so their fresh
     // session carries the scratchpad guidance here.
@@ -2181,6 +2211,8 @@ export class BridgeEngine {
       : null;
     const scratchPrompt = !canScratch ? "" : [
       SCRATCH_SIGNPOST,
+      !includeFreshContext && this.kind === "autonomous"
+        ? "Working notes are advisory and may have changed; verify external state.\n" : "",
       includeFreshContext && this.kind === "autonomous" ? `${SCRATCHPAD_GUIDANCE}\n` : "",
       scratch ? renderFreshScratch(scratch) : "",
     ].join("");
@@ -2427,8 +2459,16 @@ export class BridgeEngine {
       attachments,
       outputDir: null,
     }).nativeSessionMode;
+    // The outward adapter can create a fresh Engine for each attempt. Only
+    // already-settled Runs for this exact native binding prove a full seed.
+    const pilotWorkstream = this.kind !== "autonomous" && !isVerificationOnly && !selection?.sessionChatKey
+      && ordinaryWorkstreamId && ordinaryWorkstreamId === process.env.AGENT_BRIDGE_EXECUTION_CONTRACT_PILOT_WORKSTREAM;
+    const compactExecutionContract = Boolean(pilotWorkstream && sessionId && canUseExecutionReminder(
+      this.db.contiguousSessionRunTelemetry({ surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey },
+        executionKind, sessionId),
+    ));
     // Read-only verification turns get no scratch helper: its write and clear are mutations.
-    const promptForCli = await this._buildPromptForCli(chatKey, prompt, nativeSessionMode, model, runId, executionKind, chatId, threadId, isVerificationOnly ? undefined : laneHandle, authorisedOutcome && !isVerificationOnly && this.kind !== "autonomous" && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath), ordinaryWorkstreamId, contextWorkstreamId, selection);
+    const promptForCli = await this._buildPromptForCli(chatKey, prompt, nativeSessionMode, model, runId, executionKind, chatId, threadId, isVerificationOnly ? undefined : laneHandle, authorisedOutcome && !isVerificationOnly && this.kind !== "autonomous" && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath), ordinaryWorkstreamId, contextWorkstreamId, selection, compactExecutionContract);
     const invocation = buildCliInvocation({
       bot: executionKind,
       command: this.opts.botConfig.command,
@@ -2449,6 +2489,7 @@ export class BridgeEngine {
       // receive operator delegation posture. Post-rollout verification turns
       // are strictly read-only and must never receive mutation instructions.
       includeExecutionContract: !isVerificationOnly && this.kind !== "autonomous",
+      compactExecutionContract,
     });
     const executionLane = this._executionLane(chatKey);
     // An outcome is a durable provider claim, not a reason to execute the
@@ -2684,6 +2725,13 @@ export class BridgeEngine {
           const recovered = recordedOutcomeWithoutAnswer(error, stagedResult.text);
           if (recovered) reconciled = { stdout: "", parsed: recovered };
           else {
+            const evidence = readProviderFailureEvidence(error);
+            const submittedSession = error instanceof MissingAcpAnswerError ? error.sessionId
+              : evidence?.promptSubmitted ? evidence.sessionId : undefined;
+            if (submittedSession && submittedSession === stagedResult.sessionId) {
+              // The same-session prompt ran, but its final measurements are unknown.
+              stagedResult.telemetry = combineSequentialTurnTelemetry(stagedResult.telemetry, undefined);
+            }
             outcomeUnconfirmed();
             const failure = error instanceof Error ? error : new Error(String(error));
             const alternative = getNextFallbackModel(model, this.opts.botConfig.modelPreference);
@@ -2723,6 +2771,12 @@ export class BridgeEngine {
           return stagedResult;
         }
         const reported = readRunOutcome(this.db, runId!);
+        const sameSession = stagedResult.sessionId !== null && stagedResult.sessionId === reconciledResult.sessionId;
+        // Accounting records an observed turn, not a claim of objective completion.
+        // A different native session contributes only if it becomes the retained binding.
+        if (sameSession || reported) {
+          stagedResult.telemetry = combineSequentialTurnTelemetry(stagedResult.telemetry, reconciledResult.telemetry, sameSession);
+        }
         if (!reported) outcomeUnconfirmed();
         else {
           // Keep artifacts from the first invocation, but use the reconciled
@@ -2733,7 +2787,6 @@ export class BridgeEngine {
             text: scrubOutputDir(reconciledResult.text, outDir),
             sessionId: reconciledResult.sessionId ?? stagedResult.sessionId,
             stopReason: reconciledResult.stopReason ?? stagedResult.stopReason,
-            telemetry: combineSequentialTurnTelemetry(stagedResult.telemetry, reconciledResult.telemetry),
           };
         }
         }
@@ -2779,6 +2832,16 @@ export class BridgeEngine {
         await uploadOutputFiles(outDir, chatId, this.client, fileSendOptions, canPublish).catch((err) =>
           console.error(`[${this.kind}] output file upload failed`, err)
         );
+      }
+      if (pilotWorkstream && stagedResult.sessionId && (!sessionId || stagedResult.sessionId === sessionId)
+          && stagedResult.stopReason !== "refusal" && !stagedResult.objectiveUnconfirmed) {
+        stagedResult.telemetry = {
+          ...stagedResult.telemetry,
+          provider: stagedResult.telemetry?.provider ?? executionKind,
+          // A reconciliation attempt is not proof that its prompt reached
+          // this native session. Record only the primary prompt posture.
+          executionContract: compactExecutionContract ? "reminder" : "full",
+        };
       }
       if (collect && runId && eventContext) {
         collect({

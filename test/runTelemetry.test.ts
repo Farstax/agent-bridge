@@ -2,6 +2,8 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
+import { runAcpTurn } from "../src/acp/index.js";
+import { createFakeAcpAgent } from "./support/fakeAcpAgent.js";
 import { parseCliResult } from "../src/cli.js";
 import { openDb } from "../src/db.js";
 import { EventStore } from "../src/events/store.js";
@@ -9,6 +11,7 @@ import { type as eventType } from "../src/events/types.js";
 import { acpTurnResultToCliResult } from "../src/providers/acpRuntime.js";
 import {
   captureParsedProviderOutput,
+  combineSequentialTurnTelemetry,
   consumePendingRunFallback,
   finalizeRunTelemetry,
   notePendingRunFallback,
@@ -28,6 +31,7 @@ describe("normalized provider run telemetry", () => {
         inputTokens: 100,
         outputTokens: 25,
         cachedReadTokens: 45,
+        cachedWriteTokens: 0,
         thoughtTokens: 10,
       },
     });
@@ -41,6 +45,7 @@ describe("normalized provider run telemetry", () => {
         inputTokens: 100,
         outputTokens: 25,
         cachedInputTokens: 45,
+        cacheCreationInputTokens: 0,
         reasoningTokens: 10,
       },
     });
@@ -126,6 +131,82 @@ describe("normalized provider run telemetry", () => {
       inputTokens: 1,
       durationMs: 100,
     });
+  });
+
+  it("persists actual pre-prompt and post-prompt context, observation time and cache writes on run.completed", async () => {
+    const peer = createFakeAcpAgent({ resume: true, contextOnResume: { used: 8, size: 100_000 }, cachedWriteTokens: 3 });
+    const base = { peer, cwd: process.cwd(), conversationId: "conv-usage", prompt: "hello", executionMode: "trusted" as const };
+    const initial = await runAcpTurn({ ...base, runId: "fresh-run", existingAcpSessionId: null });
+    const runId = "durable-acp-telemetry-run";
+    const before = Date.now();
+    const turn = await runAcpTurn({ ...base, runId, existingAcpSessionId: initial.acpSessionId });
+    const after = Date.now();
+    const parsed = acpTurnResultToCliResult("codex", turn);
+
+    const dbPath = join(tmpdir(), `run-telemetry-acp-${Date.now()}-${Math.random()}.sqlite`);
+    const db = openDb(dbPath);
+    try {
+      const store = new EventStore(db);
+      const identity = { runId, bot: "codex" as const, chatId: "100", chatKey: "100" };
+      store.collect(eventType.runStarted({ ...identity, command: "codex-acp", cwd: "/repo", model: null }));
+      store.queueCompleted(eventType.runCompleted({ ...identity, text: parsed.text, sessionId: parsed.sessionId, telemetry: parsed.telemetry }));
+      store.finalize();
+      const payload = JSON.parse(db.getEventsForRun(runId)[1].payload_json);
+      expect(payload.telemetry).toMatchObject({
+        contextStartTokens: 8,
+        contextEndTokens: 12,
+        contextWindowTokens: 100_000,
+        cacheCreationInputTokens: 3,
+      });
+      expect(payload.telemetry.contextObservedAtMs).toBeGreaterThanOrEqual(before);
+      expect(payload.telemetry.contextObservedAtMs).toBeLessThanOrEqual(after);
+      expect(db.getRun(runId)?.session_id).toBe(turn.acpSessionId);
+    } finally {
+      db.close();
+      try { rmSync(dbPath); } catch {}
+    }
+  });
+
+  it("doesn't infer start occupancy or cache writes from a post-prompt context update", async () => {
+    const turn = await runAcpTurn({
+      peer: createFakeAcpAgent({ usageUpdateOnly: true }),
+      cwd: process.cwd(), conversationId: "post-only", runId: "post-only-run",
+      existingAcpSessionId: null, prompt: "hello", executionMode: "trusted",
+    });
+    const parsed = acpTurnResultToCliResult("claude", turn);
+    const telemetry = finalizeRunTelemetry(undefined, "claude", parsed.telemetry);
+    expect(telemetry).toMatchObject({ contextStartTokens: null, contextEndTokens: 12, contextWindowTokens: 100_000,
+      cacheCreationInputTokens: null, contextObservedAtMs: expect.any(Number) });
+    expect(telemetry).not.toHaveProperty("inputTokens");
+    expect(finalizeRunTelemetry(undefined, "claude")).toMatchObject({
+      contextStartTokens: null, contextEndTokens: null, contextWindowTokens: null, contextObservedAtMs: null, cacheCreationInputTokens: null,
+    });
+  });
+
+  it("excludes same-session load history and child updates from current Run occupancy", async () => {
+    const peer = createFakeAcpAgent({
+      loadSession: true, contextOnLoad: { used: 81, size: 500_000 },
+      childContextDuringPrompt: { used: 91, size: 600_000 },
+    });
+    const base = { peer, cwd: process.cwd(), conversationId: "load-usage", prompt: "hello", executionMode: "trusted" as const };
+    const initial = await runAcpTurn({ ...base, runId: "fresh-for-load", existingAcpSessionId: null });
+    const turn = await runAcpTurn({ ...base, runId: "load", existingAcpSessionId: initial.acpSessionId });
+    const observations = turn.updates.filter(item => item.notification.update.sessionUpdate === "usage_update");
+    expect(observations.map(item => [item.channel, item.notification.sessionId])).toEqual([
+      ["replay", initial.acpSessionId], ["live", initial.acpSessionId], ["live", "fixture-child-session"],
+    ]);
+    const telemetry = finalizeRunTelemetry(undefined, "claude", acpTurnResultToCliResult("claude", turn).telemetry);
+    expect(telemetry).toMatchObject({ contextStartTokens: null, contextEndTokens: 12, contextWindowTokens: 100_000,
+      contextObservedAtMs: expect.any(Number) });
+  });
+
+  it("keeps the start/end of a sequential Run and refuses to invent a missing cache write total", () => {
+    const telemetry = combineSequentialTurnTelemetry(
+      { provider: "claude", contextStartTokens: 8, contextEndTokens: 12, contextWindowTokens: 100_000, contextObservedAtMs: 100, cacheCreationInputTokens: 3 },
+      { provider: "claude", contextStartTokens: 12, contextEndTokens: 20, contextWindowTokens: 100_000, contextObservedAtMs: 200 },
+    );
+    expect(telemetry).toMatchObject({ contextStartTokens: 8, contextEndTokens: 20, contextWindowTokens: 100_000,
+      contextObservedAtMs: 200, cacheCreationInputTokens: null });
   });
 
   it("persists ACP usage telemetry on the durable run.completed event", () => {
@@ -259,6 +340,11 @@ describe("normalized provider run telemetry", () => {
       provider: "codex",
       model: "actual-codex",
       outputTokens: 4,
+      contextStartTokens: null,
+      contextEndTokens: null,
+      contextWindowTokens: null,
+      contextObservedAtMs: null,
+      cacheCreationInputTokens: null,
       durationMs: 300,
       retryCount: 1,
       fallback: {

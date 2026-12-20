@@ -263,6 +263,41 @@ describe("ordinary Run objective settlement", () => {
     }
   });
 
+  it.each([
+    { mode: "missing-twice", nextSession: "same-acp-session", outcome: null, start: 8, end: 20, window: 100_000, observedAt: 200, writes: 5 },
+    { mode: "complete-after-retry", nextSession: "new-acp-session", outcome: "complete", start: null, end: 20, window: 200_000, observedAt: 200, writes: 5 },
+    { mode: "missing-twice", nextSession: "new-acp-session", outcome: null, start: 8, end: 12, window: 100_000, observedAt: 100, writes: 3 },
+    { mode: "missing-twice", nextSession: "same-acp-session", outcome: null, start: 8, end: null, window: 100_000, observedAt: null, writes: null, throws: true },
+  ] as const)("keeps timing and occupancy attached to the retained native session ($mode / $nextSession)", async scenario => {
+    const { db, engine, handle, invocation } = fixture(scenario.mode);
+    const invoke = invocation.getMockImplementation()!;
+    invocation.mockImplementation(async (...args) => {
+      const result = await invoke(...args);
+      const first = invocation.mock.calls.length === 1;
+      if (!first && "throws" in scenario) {
+        throw attachProviderFailureEvidence(new Error("ECONNRESET after submitted prompt"), {
+          promptSubmitted: true, sessionId: scenario.nextSession,
+        });
+      }
+      return {
+        ...result, sessionId: first ? "same-acp-session" : scenario.nextSession,
+        telemetry: { ...result.telemetry, contextStartTokens: first ? 8 : 12, contextEndTokens: first ? 12 : 20,
+          contextWindowTokens: first || scenario.nextSession === "same-acp-session" ? 100_000 : 200_000,
+          contextObservedAtMs: first ? 100 : 200, cacheCreationInputTokens: first ? 3 : 2 },
+      };
+    });
+    try {
+      const result = await engine.executePromptAsync("Fix and verify", null, "chat", {}, () => {}, [],
+        undefined, "run-one", null, "chat", handle);
+      expect(invocation).toHaveBeenCalledTimes(2);
+      expect(db.getRun("run-one").outcome_status).toBe(scenario.outcome);
+      expect(result.sessionId).toBe(scenario.outcome ? scenario.nextSession : "same-acp-session");
+      expect(result.telemetry).toMatchObject({ contextStartTokens: scenario.start, contextEndTokens: scenario.end,
+        contextWindowTokens: scenario.window, contextObservedAtMs: scenario.observedAt, cacheCreationInputTokens: scenario.writes });
+      if (!scenario.outcome) expect(result.text).toMatch(/completion is unconfirmed/i);
+    } finally { db.close(); }
+  });
+
   it("performs one same-session reconciliation without losing the original answer", async () => {
     const { db, engine, handle, invocation } = fixture("complete-after-retry");
     const result = await engine.executePromptAsync(
@@ -411,10 +446,10 @@ describe("ordinary Run objective settlement", () => {
     const { db, engine, handle, invocation } = fixture("continue-after-retry");
     const result = await engine.executePromptAsync("Ship both PRs", null, "chat", {}, () => {}, [], undefined, "run-one", null, "chat", handle);
     expect(invocation).toHaveBeenCalledTimes(2);
-    const firstPrompt = invocation.mock.calls[0][4].prompt.split("[Agent Bridge outcome]")[1]?.split("\n[Agent Bridge")[0];
+    const firstPrompt = invocation.mock.calls[0][4].prompt;
     const retryPrompt = invocation.mock.calls[1][4].prompt.split("[Agent Bridge missing outcome reconciliation]")[1];
-    expect.soft(firstPrompt).toMatch(/continue only for (?:a )?bounded external or timed wait/i);
-    expect.soft(firstPrompt).toMatch(/never .+checkpoint between local reads, edits, builds or tests/i);
+    expect.soft(firstPrompt.match(/continue only for (?:a )?bounded external or timed wait/gi)).toHaveLength(1);
+    expect.soft(firstPrompt.match(/never .+checkpoint between local reads, edits, builds or tests/gi)).toHaveLength(1);
     expect(retryPrompt).toContain("Before claiming complete, verify EVERY action");
     expect.soft(retryPrompt).toMatch(/continue only for (?:a )?bounded external or timed wait/i);
     expect(db.getRun("run-one").outcome_status).toBe("continue");
