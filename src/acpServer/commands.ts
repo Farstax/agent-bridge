@@ -41,6 +41,8 @@ export interface AcpCommandEntry {
   argument?: string;
   /** Requires explicit `confirm: true` for the state change. */
   requiresConfirmation?: boolean;
+  /** Rotate accepts an expected provider argument and checks it before side effects. */
+  supportsExpectedProvider?: boolean;
   /** `run` returns `options`; pass one `token` back as `select`. */
   selectable?: boolean;
 }
@@ -112,7 +114,7 @@ const DEFINITIONS: readonly Definition[] = [
     route: "run",
     requiresConfirmation: true,
   },
-  { name: "rotate", description: "Start fresh on the next Run; keep history, working notes and pending work", route: "run", requiresConfirmation: true },
+  { name: "rotate", description: "Start fresh on the next Run; keep history, working notes and pending work", route: "run", requiresConfirmation: true, supportsExpectedProvider: true },
   { name: "models", description: "Switch model", route: "run", selectable: true },
   { name: "effort", description: "Switch reasoning effort", route: "run", selectable: true },
   {
@@ -258,6 +260,9 @@ export class AcpCommands {
         }
         if (session.archivedAt) throw acp.RequestError.invalidParams({ field: "sessionId" }, "archived Workstream cannot be rotated");
         const target = provider;
+        if (request.argument !== undefined && request.argument !== `provider:${target}`) {
+          throw acp.RequestError.invalidParams({ field: "argument" }, "The selected provider changed before Rotate; inspect its status and confirm again");
+        }
         const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
         const expectedRun = db.getLatestRunForConversation(identity);
         const selectionRevision = outwardSelectionRevision(db, identity.chatKey);
