@@ -136,12 +136,18 @@ describe("BridgeEngine", () => {
 
   describe("pilot execution contract at the provider boundary", () => {
     async function exercisePilot(turns: Array<{
-      session?: string; resultSession?: string; workstream?: string; used?: number; ambiguousRunBefore?: boolean;
+      session?: string; resultSession?: string; workstream?: string; used?: number;
+      ambiguousRunBefore?: boolean; unobservedCompletionBefore?: boolean; rejectResume?: boolean;
     }>): Promise<string[]> {
       const captured: string[] = [];
       let observation = turns[0];
+      let rejectResume = false;
       const runProviderInvocation = vi.fn(async (_bot, _invocation, _cwd, _options, request) => {
         captured.push(request.prompt);
+        if (rejectResume) {
+          rejectResume = false;
+          throw attachProviderFailureEvidence(new Error("CLI exited with code 1: No conversation found with session ID: native-pilot"), { promptSubmitted: false });
+        }
         return {
           text: "done",
           sessionId: observation.resultSession ?? observation.session ?? "native-pilot",
@@ -158,6 +164,7 @@ describe("BridgeEngine", () => {
       try {
         for (const [index, turn] of turns.entries()) {
           observation = turn;
+          rejectResume = turn.rejectResume === true;
           const ordinaryWorkstreamId = turn.workstream ?? "pilot";
           const chatKey = "conversation-" + ordinaryWorkstreamId;
           const lane = db.acquireLock("acp:outward", chatKey)!;
@@ -166,6 +173,10 @@ describe("BridgeEngine", () => {
             if (turn.ambiguousRunBefore) {
               db.insertRun(runId + "-unknown", { surfaceIdentity: "acp:outward", chatKey }, "grok");
               db.updateRunFailed(runId + "-unknown", "provider did not confirm its native session");
+            }
+            if (turn.unobservedCompletionBefore) {
+              db.insertRun(runId + "-done", { surfaceIdentity: "acp:outward", chatKey }, "grok");
+              db.updateRunCompleted(runId + "-done", "provider finished", turn.session!);
             }
             const eventContext = { runId, bot: "grok" as const, chatId: ordinaryWorkstreamId, chatKey };
             const events = new EventStore(db, { surfaceIdentity: "acp:outward", chatKey });
@@ -227,6 +238,32 @@ describe("BridgeEngine", () => {
       ]);
       expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
         .toEqual([true, true, false]);
+    });
+
+    it("refreshes after a done Run without completion telemetry on the same session", async () => {
+      const prompts = await exercisePilot([
+        {},
+        { session: "native-pilot", unobservedCompletionBefore: true },
+        { session: "native-pilot" },
+      ]);
+      expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+        .toEqual([true, true, false]);
+      expect(prompts[2]).toContain("[Agent Bridge execution reminder]");
+    });
+
+    it("re-seeds once after a rejected compact resume and resumes reminders on the replacement session", async () => {
+      const prompts = await exercisePilot([
+        {},
+        { session: "native-pilot", rejectResume: true, resultSession: "native-replacement" },
+        { session: "native-replacement" },
+      ]);
+      expect(prompts).toHaveLength(4);
+      expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+        .toEqual([true, false, true, false]);
+      for (const prompt of [prompts[1], prompts[3]]) {
+        expect(prompt).toContain("[Agent Bridge execution reminder]");
+      }
+      expect(prompts[2].match(/Agent Bridge execution contract:/g)).toHaveLength(1);
     });
 
     it("repeats the full posture after 25 Runs even when the provider omits occupancy", async () => {
