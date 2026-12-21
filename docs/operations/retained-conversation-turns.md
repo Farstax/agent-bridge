@@ -50,17 +50,49 @@ The removal of legacy compaction/project-memory execution in #544 does not perfo
 Search stays conversation-scoped by default. When the runtime has exactly one authenticated owner, it exposes an explicit `--scope owner` search. Owner scope is derived by the runtime from the authenticated surface allowlist, not accepted from prompt text, and matches only turns written with that durable owner key. Results retain their canonical surface, conversation key, timestamp, and adjacent exact turns. Legacy pre-migration rows remain available to conversation scope but are never widened into owner scope. Project scope is intentionally not implemented until Agent Bridge has a concrete project identity.
 
 
-## Shorter execution-contract pilot
+## Compact execution reminder
 
-The full execution contract still applies outside the pilot. An operator can opt one
-outward Workstream into the pilot by setting
-`AGENT_BRIDGE_EXECUTION_CONTRACT_PILOT_WORKSTREAM` to its exact Workstream ID in the
-Bridge service environment. Clearing the setting restores the ordinary full prompt.
-Collect the baseline first; installing this code does not enable a pilot.
+Eligible ordinary interactive Runs use the compact reminder by default across
+providers. A fresh, changed or uncertain native session always gets the full
+contract. Autonomous, verification-only and delegated Runs keep their existing
+prompt posture. Compact mode requires retained terminal evidence for the exact
+session. It refreshes the full contract after 25 Runs, at 40,000 tokens of observed
+context growth, or after a context drop. Unknown context occupancy still has the
+25-Run backstop. No mode changes tool authority or rotates sessions.
 
-The pilot sends a full contract on a fresh session or when retained Run evidence
-does not prove a previous full contract for the exact native session. It sends a
-short reminder until the recorded context grows by at least 40,000 tokens since
-the last full contract, with a full refresh after at most 25 Runs even when the
-provider does not report context. Neither mode changes tool authority or rotates
-sessions automatically.
+To disable it, set `AGENT_BRIDGE_EXECUTION_CONTRACT_COMPACT=off` in the Bridge
+service environment and reload it through the normal service lifecycle. `0` and
+`false` also disable; any other set value fails safe and logs one warning without
+echoing the value. The process reads it per Run, but changing an environment file
+does not change an already-running process. Unset it to restore compact mode.
+
+For rollout monitoring, use the existing retained terminal events. Compare the
+percentage of successful provider turns that reached the end without calling
+their advertised outcome helper **before** any reconciliation. Omit refusals,
+cancelled/failed provider turns and events with no observation. This measures
+initial reporting, not verified objective completion. On the Bridge database,
+open SQLite read-only and run:
+
+```sql
+SELECT COALESCE(json_extract(e.payload_json, '$.telemetry.provider'), r.bot) AS provider,
+       json_extract(e.payload_json, '$.telemetry.executionContract') AS contract,
+       COUNT(*) AS observed,
+       SUM(json_extract(e.payload_json, '$.telemetry.outcomeMissingAtPrimaryEnd')) AS missing,
+       ROUND(100.0 * SUM(json_extract(e.payload_json, '$.telemetry.outcomeMissingAtPrimaryEnd')) / COUNT(*), 2) AS missing_pct
+FROM bridge_events AS e JOIN bridge_runs AS r ON r.run_id = e.run_id
+WHERE e.type = 'run.completed' AND r.status = 'done'
+  AND e.timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 day')
+  AND json_valid(e.payload_json)
+  AND json_type(e.payload_json, '$.telemetry.outcomeMissingAtPrimaryEnd') IN ('true', 'false')
+GROUP BY provider, contract;
+```
+
+Capture a full-contract baseline with the switch off, then compare per provider.
+Disable compact mode and investigate if its one-day missing rate exceeds twice
+the provider's full baseline by at least five percentage points, with at least
+30 observed Runs in each sample. With a smaller sample, report counts and keep
+watching; no observation is not a zero missing rate. This is a rollback decision,
+not an automated rollout.
+
+The former pilot setting is ignored. Remove it from the disposable qualification
+workspace through its normal service configuration after deploying this release.
