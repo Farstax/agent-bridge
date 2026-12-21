@@ -354,9 +354,11 @@ export async function cleanupStaleOutwardAcpAttachments(
    * reclaimed only when this complete set is supplied; without it they are kept.
    */
   referencedQueuedDirs: ReadonlySet<string> | null = null,
+  /** An early pass accelerates only positively owned, non-retained staging. */
+  pressureStaging?: { device: number; deadline: number },
 ): Promise<number> {
   const root = await realpath(workspaceRoot);
-  const cutoff = now - STALE_ATTACHMENT_AGE_MS;
+  const cutoff = now - STALE_ATTACHMENT_AGE_MS * (pressureStaging ? 3 : 1);
   let removed = 0;
   for (const candidate of new Set([root, ...additionalWorkspaces])) {
     let workspace: string;
@@ -366,8 +368,13 @@ export async function cleanupStaleOutwardAcpAttachments(
     }
     const workspaceRelative = relative(root, workspace);
     if (workspaceRelative === ".." || workspaceRelative.startsWith(`..${sep}`) || isAbsolute(workspaceRelative)) continue;
-    if (!(await stat(workspace)).isDirectory()) continue;
+    const workspaceInfo = await stat(workspace);
+    if (!workspaceInfo.isDirectory() || (pressureStaging && workspaceInfo.dev !== pressureStaging.device)) continue;
     for (const entry of await readdir(workspace)) {
+      if (pressureStaging) {
+        if (Date.now() >= pressureStaging.deadline) return removed;
+        if (!entry.startsWith(STAGING_PREFIX) || entry.startsWith(RETAINED_WAIT_PREFIX)) continue;
+      }
       if (entry.startsWith(RETAINED_QUEUE_PREFIX)) {
         // Valid queued work has no expiry. Only an old, owner-verified snapshot
         // with no durable queue reference is a crash orphan; anything else
@@ -460,6 +467,13 @@ export async function cleanupStaleOutwardAcpAttachments(
         throw error;
       }
       if (!/^[a-zA-Z0-9_-]{1,128}\n$/.test(runText) || getRunOwnedProcessState(runText.trim()) !== "absent") continue;
+      if (pressureStaging) {
+        if (info.dev !== pressureStaging.device) continue;
+        const children = await readdir(path);
+        if (children.length > MAX_FILES + 3) continue;
+        const files = await Promise.all(children.map(name => lstat(join(path, name))));
+        if (files.some(file => !file.isFile() || file.dev !== info.dev || file.mtimeMs > cutoff)) continue;
+      }
       await rm(path, { recursive: true, force: true });
       removed += 1;
     }

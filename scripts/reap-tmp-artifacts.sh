@@ -13,10 +13,22 @@ MAX_AGE_MIN=$(( MAX_AGE_HOURS * 60 ))
 DRY_RUN=0
 FAILURES=0
 MANAGED_MODE=0
+SCHEDULED=0
+PRESSURE=0
+DAILY=1
 MANAGED_DEPENDENCIES_PLANNED=0
 if [[ "${1:-}" == "--conversation-checkout" ]]; then
   MANAGED_MODE=1
   shift
+fi
+if [[ "${1:-}" == "--scheduled" ]]; then
+  SCHEDULED=1
+  shift
+elif (( MANAGED_MODE )) && [[ "${1:-}" == "--pressure-pass" ]]; then
+  PRESSURE=1
+  shift
+  MAX_AGE_HOURS=72
+  MAX_AGE_MIN=$(( MAX_AGE_HOURS * 60 ))
 fi
 [[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
 
@@ -68,16 +80,25 @@ prune_acp_telemetry() {
 
 # ACP session expiry and attachment cleanup share this existing timer.  Only
 # the explicitly configured database and workspace root are eligible.
+maintenance_skip() {
+  if (( PRESSURE )); then log "early pass skipped ($1)"; fi
+  return 0
+}
+
 run_acp_maintenance() {
   local database="${DB_PATH:-${BRIDGE_DB_PATH:-}}" release node_bin error
-  [[ "$database" == /* && -f "$database" && ! -L "$database" ]] || return 0
+  [[ "$database" == /* && -f "$database" && ! -L "$database" ]] || { maintenance_skip "configured database unavailable"; return 0; }
   release="${BRIDGE_CURRENT_RELEASE_DIR:-}"
-  [[ -L "$release" ]] || return 0
-  release="$(realpath -e "$release")" || return 1
+  [[ -L "$release" ]] || { maintenance_skip "active release unavailable"; return 0; }
+  release="$(realpath -e "$release")" || { maintenance_skip "active release unresolved"; return 1; }
   node_bin="${NODE_BIN:-node}"
-  command -v "$node_bin" >/dev/null 2>&1 || return 0
-  [[ -f "$release/node_modules/tsx/dist/cli.mjs" && -f "$release/src/acpServer/maintenance.ts" ]] || return 0
+  command -v "$node_bin" >/dev/null 2>&1 || { maintenance_skip "Node unavailable"; return 0; }
+  [[ -f "$release/node_modules/tsx/dist/cli.mjs" && -f "$release/src/acpServer/maintenance.ts" ]] || { maintenance_skip "active maintenance tooling unavailable"; return 0; }
   local -a args=()
+  if (( PRESSURE )); then
+    args+=(--pressure-pass)
+    (( DAILY )) && args+=(--daily-maintenance)
+  fi
   (( DRY_RUN )) && args+=(--dry-run)
   if error="$("$node_bin" "$release/node_modules/tsx/dist/cli.mjs" "$release/src/acpServer/maintenance.ts" "${args[@]}" 2>&1)"; then
     [[ -z "$error" ]] || printf '%s\n' "$error"
@@ -362,26 +383,16 @@ sweep_by_age() {
   done < <(find "${find_args[@]}" -print0 2>/dev/null)
 }
 
-# /tmp/agent-bridge-* mixes throwaway test/mkdtemp fixtures with real git
-# worktree clones (PR rebase/verification checkouts). Only the former are
-# safe to age-sweep; anything containing a .git is routed to
-# reap_worktree_repo below instead, which applies the merged+clean check.
-sweep_agent_bridge_scratch() {
-  local dir="$1"
-  [[ -d "$dir" ]] || return 0
-  local entry
-  for entry in "$dir"/agent-bridge-*; do
-    [[ -e "$entry" ]] || continue
-    if [[ -d "$entry" && -e "$entry/.git" ]]; then
-      continue
-    fi
-    local mtime now age
-    mtime=$(stat -c %Y "$entry" 2>/dev/null || echo 0)
-    now=$(date +%s)
-    age=$(( (now - mtime) / 60 ))
-    if (( age > MAX_AGE_MIN )); then
-      has_ownership_signal "$entry" && continue
-      remove_entry "$entry" "age > ${MAX_AGE_HOURS}h"
+# A generic Bridge-looking name is not an ownership record. Old scratch
+# may contain nested checkouts, recovery data, or shared dependencies.
+report_unverified_scratch() {
+  local entry mtime now
+  now="$(date +%s)"
+  for entry in "$1"/agent-bridge-*; do
+    [[ -d "$entry" && ! -L "$entry" ]] || continue
+    mtime="$(stat -c %Y -- "$entry" 2>/dev/null)" || continue
+    if (( now - mtime > MAX_AGE_MIN * 60 )); then
+      log "preserving (unverified scratch ownership): $entry"
     fi
   done
 }
@@ -459,7 +470,10 @@ reap_worktree_repo() {
               && { (( ! MANAGED_MODE )) || managed_worktree_removable "$wt" "$repo"; } \
               && git -C "$repo" worktree remove "$wt" 2>/dev/null; then
               log "removed worktree (merged+clean): $wt [$branch]"
-              if (( MANAGED_MODE )); then
+              if (( PRESSURE )); then
+                # An early pass never removes a local branch reference.
+                log "preserving local branch (early pass): $branch"
+              elif (( MANAGED_MODE )); then
                 # The exact integrated tip is known. CAS protects a ref
                 # advanced after verification, and normal Git registration
                 # must show no other worktree still using the branch.
@@ -476,6 +490,8 @@ reap_worktree_repo() {
             else
               log "preserving (safe worktree removal refused): $wt"
             fi
+          elif (( PRESSURE )); then
+            log "preserving (dirty or unverified worktree): $wt"
           fi
         fi
         wt=""
@@ -496,7 +512,18 @@ reap_managed_checkout() {
   local origin ref="${REAP_MANAGED_PROVEN_TIP:-}" primary source_root worktrees first tip
   [[ -n "$root" && -n "$checkout" && -n "$source" && "$ref" =~ ^[0-9a-f]{40}$ ]] || return 0
   [[ "$root/" == */.agent-bridge-conversations/* && "$(realpath -e -- "$root" 2>/dev/null)" == "$root" ]] || return 0
-  managed_tree_safe "$checkout" "$root" || return 0
+  managed_tree_safe "$checkout" "$root" || { log "preserving (unsafe checkout tree): $checkout"; return 0; }
+  if (( PRESSURE )); then
+    if [[ "$(stat -c %d -- "$checkout" 2>/dev/null)" != "${REAP_PRESSURE_DEVICE:-}" ]]; then
+      log "preserving (checkout is not on the pressured filesystem): $checkout"
+      return 0
+    fi
+    local recent
+    if ! recent="$(timeout 5s find "$checkout" -xdev -mmin "-$MAX_AGE_MIN" -print -quit 2>/dev/null)" || [[ -n "$recent" ]]; then
+      log "preserving (checkout modified within 72h or age unverified): $checkout"
+      return 0
+    fi
+  fi
   [[ "$(git -C "$checkout" rev-parse --show-toplevel 2>/dev/null)" == "$checkout" ]] || return 0
   if has_ownership_signal "$root" || checkout_has_active_process "$root"; then
     log "preserving (active conversation): $root"
@@ -540,48 +567,85 @@ fi
 # Concurrent writers may change the counters; report observed free-space change,
 # not a claim that every extra free byte came from this janitor.
 REPORT_ROOT="${REAP_REPORT_ROOT:-${TMP_ROOT}}"
+(( SCHEDULED )) && REPORT_ROOT="${REAP_REPORT_ROOT:-/}"
 [[ -d "$REPORT_ROOT" && ! -L "$REPORT_ROOT" ]] || REPORT_ROOT="/"
 read_capacity() {
-  df -P -B1 -- "$REPORT_ROOT" 2>/dev/null | awk 'NR == 2 { print $4 }'
+  df -P -B1 -- "$REPORT_ROOT" 2>/dev/null | awk 'NR == 2 { print $4, $2 }'
 }
 read_inodes() {
   df -P -i -- "$REPORT_ROOT" 2>/dev/null | awk 'NR == 2 { print $4 }'
 }
-capacity_before="$(read_capacity)"
+read -r capacity_before capacity_total < <(read_capacity)
+daily_record=""
+if (( SCHEDULED )); then
+  # One systemd unit serializes scheduled invocations. On normal space the
+  # persistent stamp keeps the 30-minute checks from becoming full sweeps.
+  state="${STATE_DIRECTORY:-}"
+  if [[ "$state" != /* || -L "$state" || ! -d "$state" || ! -O "$state" ]]; then
+    log "scheduled cleanup refused: missing owned state directory" >&2
+    exit 2
+  fi
+  daily_record="$state/daily"
+  daily_period="$(date -d '210 minutes ago' +%F)" || exit 2
+  if [[ "$capacity_before" =~ ^[0-9]{1,18}$ && "$capacity_total" =~ ^[0-9]{1,18}$ ]] && (( capacity_total > 0 )); then
+    limit=$(( (capacity_total / 100) * 15 + (capacity_total % 100 * 15 + 99) / 100 ))
+    (( limit < 3 * 1024 ** 3 )) && limit=$(( 3 * 1024 ** 3 ))
+    if (( capacity_before < limit )); then
+      PRESSURE=1
+      export REAP_PRESSURE_DEVICE
+      REAP_PRESSURE_DEVICE="$(stat -c %d -- "$REPORT_ROOT")" || exit 2
+      log "trigger=low_disk root=$REPORT_ROOT free_bytes_before=$capacity_before threshold_bytes=$limit"
+    fi
+  else
+    log "early pass skipped (unverified disk capacity): $REPORT_ROOT"
+  fi
+  if [[ -f "$daily_record" && ! -L "$daily_record" && "$(< "$daily_record")" == "$daily_period" ]]; then
+    DAILY=0
+  fi
+  if (( ! PRESSURE && ! DAILY )); then exit 0; fi
+fi
 inodes_before="$(read_inodes)"
 
-sweep_by_age "${TMP_ROOT}/bridge-out"
-sweep_by_age "${TMP_ROOT}" "bridge-uploads-*"
-sweep_by_age "${TMP_ROOT}" "antigravity-*.log"
-sweep_by_age "${TMP_ROOT}" "agent-bridge-advisor-*.sock"
-sweep_by_age "${TMP_ROOT}/agent-bridge-voice" "voice-*"
-sweep_agent_bridge_scratch "${TMP_ROOT}"
+if (( DAILY )); then
+  sweep_by_age "${TMP_ROOT}/bridge-out"
+  sweep_by_age "${TMP_ROOT}" "bridge-uploads-*"
+  sweep_by_age "${TMP_ROOT}" "antigravity-*.log"
+  sweep_by_age "${TMP_ROOT}" "agent-bridge-advisor-*.sock"
+  sweep_by_age "${TMP_ROOT}/agent-bridge-voice" "voice-*"
+  report_unverified_scratch "${TMP_ROOT}"
 
-prune_acp_telemetry
-run_acp_maintenance
+  prune_acp_telemetry
 
-# Named producer caches, never a blanket ~/.cache or ~/.npm sweep.
-cache_home="${HOME:-}"
-if [[ "$cache_home" == /* && -d "$cache_home" && ! -L "$cache_home" ]]; then
-  sweep_owned_build_cache "$cache_home/.npm/_cacache" "$cache_home/.npm" "tmp"
-  sweep_owned_build_cache "$cache_home/.cache/ms-playwright" "$cache_home/.cache" \
-    "chromium-[0-9]*" "chromium_headless_shell-[0-9]*" "firefox-[0-9]*" "webkit-[0-9]*"
+  # Named producer caches, never a blanket ~/.cache or ~/.npm sweep.
+  cache_home="${HOME:-}"
+  if [[ "$cache_home" == /* && -d "$cache_home" && ! -L "$cache_home" ]]; then
+    sweep_owned_build_cache "$cache_home/.npm/_cacache" "$cache_home/.npm" "tmp"
+    sweep_owned_build_cache "$cache_home/.cache/ms-playwright" "$cache_home/.cache" \
+      "chromium-[0-9]*" "chromium_headless_shell-[0-9]*" "firefox-[0-9]*" "webkit-[0-9]*"
+  fi
+
 fi
 
-IFS=',' read -r -a REPOS <<< "${REAP_WORKTREE_REPOS:-${HOME:-}/agent-bridge}"
-for repo in "${REPOS[@]}"; do
-  [[ -n "$repo" ]] && reap_worktree_repo "$repo"
-done
+# Expire authoritative non-checkout staging first. In an early pass only
+# the DB-backed checkout inventory can exclude Run admission and prove
+# current integration. Never accelerate the legacy/direct checkout sweeps.
+run_acp_maintenance
+if (( ! PRESSURE )); then
+  IFS=',' read -r -a REPOS <<< "${REAP_WORKTREE_REPOS:-${HOME:-}/agent-bridge}"
+  for repo in "${REPOS[@]}"; do
+    [[ -n "$repo" ]] && reap_worktree_repo "$repo"
+  done
 
-# Optional exact detached-checkout inventory, for standalone detached clones
-# that are not linked Git worktrees. All candidates receive the same checks.
-IFS=',' read -r -a DETACHED_CHECKOUTS <<< "${REAP_DETACHED_CHECKOUTS:-}"
-for checkout in "${DETACHED_CHECKOUTS[@]}"; do
-  [[ -n "$checkout" ]] && reap_checkout_dependencies "$checkout"
-done
+  # Optional exact detached-checkout inventory, for standalone detached clones
+  # that are not linked Git worktrees. All candidates receive the same checks.
+  IFS=',' read -r -a DETACHED_CHECKOUTS <<< "${REAP_DETACHED_CHECKOUTS:-}"
+  for checkout in "${DETACHED_CHECKOUTS[@]}"; do
+    [[ -n "$checkout" ]] && reap_checkout_dependencies "$checkout"
+  done
 
+fi
 
-capacity_after="$(read_capacity)"
+read -r capacity_after _ < <(read_capacity)
 inodes_after="$(read_inodes)"
 if [[ "$capacity_before" =~ ^[0-9]+$ && "$capacity_after" =~ ^[0-9]+$ && "$inodes_after" =~ ^[0-9]+$ ]]; then
   gain=$(( capacity_after > capacity_before ? capacity_after - capacity_before : 0 ))
@@ -597,6 +661,13 @@ else
   log "disk_headroom=unknown root=$REPORT_ROOT"
 fi
 
+if (( SCHEDULED && DAILY && ! DRY_RUN && FAILURES == 0 )); then
+  daily_tmp="$(mktemp "$state/.daily.XXXXXX")" || exit 1
+  if ! printf '%s\n' "$daily_period" > "$daily_tmp" || ! mv -fT -- "$daily_tmp" "$daily_record"; then
+    rm -f -- "$daily_tmp"
+    exit 1
+  fi
+fi
 if (( FAILURES > 0 )); then
   log "cleanup incomplete: ${FAILURES} eligible artifact(s) could not be removed" >&2
   exit 1

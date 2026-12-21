@@ -46,6 +46,31 @@ function initGitRepo(dir: string) {
 }
 
 describe("reap-tmp-artifacts.sh", () => {
+  function scheduledFixture(root: string, total: number, available: number) {
+    const bin = join(root, "bin");
+    const state = join(root, "janitor-state");
+    mkdirSync(bin);
+    mkdirSync(state);
+    writeFileSync(join(state, "daily"), execFileSync("date", ["-d", "210 minutes ago", "+%F"]));
+    writeFileSync(join(bin, "df"), `#!/bin/sh
+printf '%s\n' 'Filesystem 1-blocks Used Available Capacity Mounted on' 'fixture ${total} 0 ${available} 0% /'
+`);
+    chmodSync(join(bin, "df"), 0o755);
+    return { STATE_DIRECTORY: state, REAP_REPORT_ROOT: root, REAP_TMP_ROOT: root,
+      REAP_WORKTREE_REPOS: ",", PATH: bin + ":" + process.env.PATH };
+  }
+
+  it.each([
+    [40, 5, true], [40, 6, false], [12, 2, true], [12, 3, false],
+  ])("starts extra cleanup only below the stricter threshold (%s GiB, %s GiB free)", (total, free, pressure) => {
+    const root = makeRoot();
+    const env = scheduledFixture(root, total * 2 ** 30, free * 2 ** 30);
+    const result = run(env, ["--scheduled"]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.includes("trigger=low_disk")).toBe(pressure);
+    expect(result.stdout.includes("disk_headroom")).toBe(pressure);
+  });
+
   function telemetryFixture(nodeStub: string) {
     const root = makeRoot();
     const release = join(root, "release");
@@ -65,6 +90,23 @@ describe("reap-tmp-artifacts.sh", () => {
       env: { REAP_TMP_ROOT: join(root, "tmp"), REAP_WORKTREE_REPOS: ",", BRIDGE_DB_PATH: database, BRIDGE_CURRENT_RELEASE_DIR: current, NODE_BIN: nodeBin },
     };
   }
+
+  it("still runs scheduled retention once when the disk stays low", () => {
+    const { root, env } = telemetryFixture("exit 0");
+    mkdirSync(join(root, "release", "src", "acpServer"), { recursive: true });
+    writeFileSync(join(root, "release", "src", "acpServer", "maintenance.ts"), "");
+    const scheduled = scheduledFixture(root, 40 * 2 ** 30, 5 * 2 ** 30);
+    rmSync(join(scheduled.STATE_DIRECTORY, "daily"));
+    for (let i = 0; i < 2; i += 1) {
+      const result = run({ ...env, ...scheduled }, ["--scheduled"]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("trigger=low_disk");
+    }
+    const calls = readFileSync(join(root, "calls"), "utf8");
+    expect(calls.match(/rollout-db\.ts prune/g)).toHaveLength(1);
+    expect(calls.match(/maintenance\.ts --pressure-pass/g)).toHaveLength(2);
+    expect(calls.match(/--daily-maintenance/g)).toHaveLength(1);
+  });
 
   it("uses the stock interactive DB_PATH for ACP maintenance", () => {
     const { root, env } = telemetryFixture("exit 0");
@@ -190,20 +232,21 @@ describe("reap-tmp-artifacts.sh", () => {
     expect(existsSync(staleSocket)).toBe(false);
   });
 
-  it("age-sweeps plain agent-bridge-* scratch dirs but never touches ones containing a .git", () => {
+  it("preserves stale unclassified scratch and nested checkouts despite a Bridge-like name", () => {
     const tmpRoot = makeRoot();
     const staleScratch = join(tmpRoot, "agent-bridge-test-fixture-1");
     const gitClone = join(tmpRoot, "agent-bridge-pr-rebase-1");
     mkdirSync(staleScratch, { recursive: true });
     mkdirSync(gitClone, { recursive: true });
-    mkdirSync(join(gitClone, ".git"), { recursive: true });
+    mkdirSync(join(gitClone, "nested", ".git"), { recursive: true });
     ageEntry(staleScratch, 48);
     ageEntry(gitClone, 48);
 
     const result = run({ REAP_TMP_ROOT: tmpRoot, REAP_MAX_AGE_HOURS: "24" });
 
     expect(result.status).toBe(0);
-    expect(existsSync(staleScratch)).toBe(false);
+    expect(existsSync(staleScratch)).toBe(true);
+    expect(result.stdout).toContain("preserving (unverified scratch ownership): " + staleScratch);
     expect(existsSync(gitClone)).toBe(true);
   });
 
@@ -333,7 +376,7 @@ exec "$REAP_TEST_REAL_GIT" "$@"
 
   it("uses a bounded non-interactive admin fallback when ordinary removal is denied", () => {
     const tmpRoot = makeRoot();
-    const staleScratch = join(tmpRoot, "agent-bridge-root-owned-rollout");
+    const staleScratch = join(tmpRoot, "bridge-out", "claude-root-owned");
     const fakeBin = join(tmpRoot, "bin");
     mkdirSync(staleScratch, { recursive: true });
     mkdirSync(fakeBin, { recursive: true });
@@ -360,7 +403,7 @@ exec "$REAP_TEST_REAL_GIT" "$@"
 
   it("fails cleanup when ordinary and administrative removal both fail", () => {
     const tmpRoot = makeRoot();
-    const staleScratch = join(tmpRoot, "agent-bridge-unremovable-rollout");
+    const staleScratch = join(tmpRoot, "bridge-out", "claude-unremovable");
     const fakeBin = join(tmpRoot, "bin");
     mkdirSync(staleScratch, { recursive: true });
     mkdirSync(fakeBin, { recursive: true });
@@ -652,6 +695,54 @@ exec "$REAP_TEST_REAL_GIT" "$@"
       };
       return { root, database, env: { ...env, BRIDGE_PROJECT_DIR: source }, identity, directory, source, origin, addDependencies, addWorktree };
     }
+
+    it("reclaims only old, integrated and idle checkouts during an early pass", async () => {
+      const { root, database, env, source, addWorktree } = managedFixture();
+      const merged = addWorktree("pressure-merged");
+      const dirty = addWorktree("pressure-dirty");
+      const unpushed = addWorktree("pressure-unpushed");
+      // A running process fences its entire conversation, not only its checkout.
+      const db = openDb(database, { databaseRole: "interactive" });
+      const addOtherWorktree = (name: string) => {
+        const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:" + name };
+        const directory = ensureConversationDirectory(source, identity);
+        new OutwardAcpSessionRepository(db.raw).create({
+          sessionId: name, conversationId: identity.chatKey, cwd: source, executionCwd: directory,
+        });
+        const checkout = join(directory, name);
+        execFileSync("git", ["-C", source, "worktree", "add", "-q", "-b", name, checkout]);
+        return { checkout, identity };
+      };
+      const { checkout: busy } = addOtherWorktree("pressure-busy");
+      const { checkout: recent, identity: recentIdentity } = addOtherWorktree("pressure-recent-run");
+      db.insertRun("recent-read-only-run", recentIdentity, "codex");
+      db.raw.prepare("UPDATE bridge_runs SET status = 'done', ended_at = ? WHERE run_id = ?")
+        .run(new Date().toISOString(), "recent-read-only-run");
+      db.close();
+      const young = addWorktree("pressure-young");
+      const referenced = addWorktree("pressure-referenced");
+      symlinkSync(join(referenced, "README.md"), join(source, "linked-file"));
+      writeFileSync(join(dirty, "private.txt"), "only copy");
+      execFileSync("git", ["-C", unpushed, "commit", "-q", "--allow-empty", "-m", "local only"]);
+      for (const checkout of [merged, dirty, unpushed, busy, referenced, recent]) {
+        for (const name of execFileSync("ls", ["-A", checkout], { encoding: "utf8" }).trim().split("\n")) ageEntry(join(checkout, name), 96);
+        ageEntry(checkout, 96);
+      }
+      const child = spawn("sleep", ["20"], { cwd: busy, stdio: "ignore" });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          child.once("spawn", () => resolve());
+          child.once("error", reject);
+        });
+        const result = run({ ...env, ...scheduledFixture(root, 40 * 2 ** 30, 5 * 2 ** 30) }, ["--scheduled"]);
+        expect(result.status, result.stderr).toBe(0);
+        expect(existsSync(merged), result.stdout).toBe(false);
+        for (const checkout of [dirty, unpushed, busy, young, referenced, recent]) expect(existsSync(checkout), result.stdout).toBe(true);
+        expect(execFileSync("git", ["-C", source, "branch", "--list", "pressure-merged"], { encoding: "utf8" })).toContain("pressure-merged");
+      } finally {
+        child.kill();
+      }
+    });
 
     it("discovers and removes a merged linked worktree and branch, reclaims standalone dependencies, preserves unrelated data", () => {
       const { root, env, directory, source, origin, addDependencies, addWorktree } = managedFixture();

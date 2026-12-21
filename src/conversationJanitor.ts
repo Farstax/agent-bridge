@@ -4,7 +4,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BridgeDb } from "./db.js";
 import { conversationDirectoryPath, conversationDirectorySettingKey } from "./conversationDirectory.js";
@@ -227,7 +227,7 @@ function proveIntegration(source: string, checkout: string, releaseCommit: strin
 /** Protect incoming dependency links from every discovered checkout, not
  * just the candidate's own conversation. Include unowned sibling directories
  * for observation only, and registered worktrees of known repositories. */
-function sharedDependencyTarget(directories: OwnedDirectory[], candidate: string): boolean {
+function sharedDependencyTarget(directories: OwnedDirectory[], candidate: string, pressurePass = false): boolean {
   try {
     const checkouts = new Set<string>();
     for (const partition of new Set(directories.map(d => dirname(d.root)))) {
@@ -260,8 +260,34 @@ function sharedDependencyTarget(directories: OwnedDirectory[], candidate: string
       }
       if (checkouts.size > 512) return true;
     }
+    const deadline = Date.now() + 5000;
+    const insideCandidate = (path: string) => path === candidate || path.startsWith(candidate + sep);
     for (const checkout of checkouts) {
       if (checkout === candidate) continue;
+      if (pressurePass) {
+        if (Date.now() >= deadline) return true;
+        // An early pass may remove a linked checkout, not just its dependency
+        // cache. Observe other registered worktrees' symlinks and Git config.
+        const config = gitRead(checkout, ["config", "--null", "--list"]);
+        if (config === undefined) return true;
+        for (const item of config.split("\0")) {
+          const value = item.slice(item.indexOf("\n") + 1);
+          if (value.includes(candidate) || (/^\.\.?\//.test(value) && insideCandidate(resolve(checkout, value)))) return true;
+        }
+        const links = spawnSync("find", [checkout, "-xdev", "-name", ".git", "-prune", "-o", "-type", "l", "-print0"], {
+          encoding: "utf8", timeout: Math.max(1, deadline - Date.now()), maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"],
+        });
+        if (links.status !== 0) return true;
+        for (const link of links.stdout.split("\0")) {
+          if (!link) continue;
+          if (Date.now() >= deadline) return true;
+          const target = readlinkSync(link);
+          const path = isAbsolute(target) ? target : resolve(dirname(link), target);
+          if (insideCandidate(path)) return true;
+          const resolved = spawnSync("realpath", ["-m", "--", path], { encoding: "utf8", timeout: Math.max(1, deadline - Date.now()) });
+          if (resolved.status !== 0 || insideCandidate(resolved.stdout.trimEnd())) return true;
+        }
+      }
       let path = join(checkout, "node_modules");
       const seen = new Set<string>();
       for (;;) {
@@ -286,17 +312,25 @@ function sharedDependencyTarget(directories: OwnedDirectory[], candidate: string
   } catch { return true; }
 }
 
-export function reapManagedConversationArtifacts(db: BridgeDb, workspaceRoot: string, dryRun: boolean): void {
+export function reapManagedConversationArtifacts(db: BridgeDb, workspaceRoot: string, dryRun: boolean, pressurePass = false): void {
   const directories = ownedDirectories(db, workspaceRoot);
   if (!directories.length) return;
   const releaseCommit = installedReleaseCommit();
   const script = fileURLToPath(new URL("../scripts/reap-tmp-artifacts.sh", import.meta.url));
+  const deadline = pressurePass ? Date.now() + 60_000 : Infinity;
+  const budgetAvailable = () => {
+    if (Date.now() < deadline) return true;
+    console.log("[reap-tmp-artifacts] early pass deferred remaining checkout inspection (time budget)");
+    return false;
+  };
   for (const directory of directories) {
-    if (!db.runInTransaction(() => canReapConversationArtifacts(db.raw, directory.key))) {
+    if (!budgetAvailable()) return;
+    if (!db.runInTransaction(() => canReapConversationArtifacts(db.raw, directory.key, pressurePass))) {
       console.log("[reap-tmp-artifacts] managed conversation cleanup deferred (execution or pending work): " + directory.root);
       continue;
     }
     for (const checkout of discoverCheckouts(directory.root)) {
+      if (!budgetAvailable()) return;
       // Network evidence is read outside the write transaction. Pin the exact
       // tip/origin and verify them again before any filesystem mutation.
       const proof = proveIntegration(directory.source, checkout, releaseCommit);
@@ -312,12 +346,12 @@ export function reapManagedConversationArtifacts(db: BridgeDb, workspaceRoot: st
       const admitted = db.runInTransaction(() => {
         if (!directory.stillOwned() || !safeDirectory(directory.root)
           || !checkout.startsWith(directory.root + sep) || !safeDirectory(checkout, lstatSync(directory.root).dev)
-          || !canReapConversationArtifacts(db.raw, directory.key)) return false;
-        if (sharedDependencyTarget(ownedDirectories(db, workspaceRoot, true), checkout)) {
+          || !canReapConversationArtifacts(db.raw, directory.key, pressurePass)) return false;
+        if (sharedDependencyTarget(ownedDirectories(db, workspaceRoot, true), checkout, pressurePass)) {
           console.log("[reap-tmp-artifacts] preserving (shared dependency target or unverified link inventory): " + checkout);
           return true;
         }
-        const result = spawnSync("bash", [script, "--conversation-checkout", ...(dryRun ? ["--dry-run"] : [])], {
+        const result = spawnSync("bash", [script, "--conversation-checkout", ...(pressurePass ? ["--pressure-pass"] : []), ...(dryRun ? ["--dry-run"] : [])], {
           env: {
             ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1",
             REAP_MANAGED_ROOT: directory.root,
