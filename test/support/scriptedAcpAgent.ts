@@ -25,7 +25,7 @@ const index = processIndex();
 const app = acp.agent({ name: "scripted-acp-agent" })
   .onRequest(acp.methods.agent.initialize, async () => ({
     protocolVersion: acp.PROTOCOL_VERSION,
-    agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.14.1" },
+    agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
     agentCapabilities: quotaMode && mode !== "quota-unsupported" ? { quota: {} } : {},
   }))
   .onRequest(acp.methods.agent.session.new, async () => {

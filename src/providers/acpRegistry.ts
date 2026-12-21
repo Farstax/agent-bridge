@@ -53,7 +53,7 @@ const RELEASE_LOCKED_ACP_REGISTRY_ENTRIES: Readonly<Partial<Record<ProviderId, A
   codex: {
     id: "codex-acp",
     name: "Codex",
-    version: "2.14.1",
+    version: "2.16.1",
     description: "ACP adapter for OpenAI's coding assistant",
     repository: "https://github.com/agentclientprotocol/codex-acp",
     authors: ["OpenAI", "JetBrains s.r.o", "Zed Industries"],
@@ -61,7 +61,7 @@ const RELEASE_LOCKED_ACP_REGISTRY_ENTRIES: Readonly<Partial<Record<ProviderId, A
     license_url: "https://github.com/agentclientprotocol/codex-acp/blob/main/LICENSE",
     distribution: {
       npx: {
-        package: "@agentclientprotocol/codex-acp@2.14.1",
+        package: "@agentclientprotocol/codex-acp@2.16.1",
       },
     },
   },
