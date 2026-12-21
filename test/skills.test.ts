@@ -67,6 +67,7 @@ describe("shared skills catalog", () => {
     expect(names).toContain("requirements-to-acceptance");
     expect(names).toContain("red-green-refactor-tdd");
     expect(names).toContain("release-readiness-review");
+    expect(names).toContain("workstream-delegation");
     expect(names).toContain("delivery-directives");
     expect(names).not.toContain(retiredRiskStrategyAlias);
   });

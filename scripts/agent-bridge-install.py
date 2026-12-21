@@ -55,6 +55,7 @@ DEFAULT_AGENT_BRIDGE_SKILLS = (
     "scheduled-routines",
     "sensors",
     "engineering-retro",
+    "workstream-delegation",
 )
 
 # unit, defaults file, enabling token(s), persistent database directory
@@ -298,12 +299,12 @@ def install_shared_skills(
     ]
     for skill in skills:
         subprocess.run([
-            *command_prefix, "install", skill, "--force", "--link-mode", link_mode,
-        ], check=True, capture_output=True, text=True)
+            *command_prefix, "install", skill, "--force", "--keep-user-owned", "--link-mode", link_mode,
+        ], check=True, stdout=subprocess.PIPE, text=True)
     for skill in skills:
         subprocess.run([
-            *command_prefix, "verify", skill,
-        ], check=True, capture_output=True, text=True)
+            *command_prefix, "verify", skill, "--keep-user-owned",
+        ], check=True, stdout=subprocess.PIPE, text=True)
     # Retired bundled skill: the ownership-aware uninstall refuses user-owned or
     # unregistered entries, which are intentionally left untouched.
     subprocess.run([*command_prefix, "uninstall", "advisor"], check=False, capture_output=True, text=True)

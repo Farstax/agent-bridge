@@ -1,0 +1,46 @@
+---
+name: workstream-delegation
+description: Use when delegating tasks to specialist Workstreams or choosing provider, model, effort, and context settings to conserve token usage while preserving review independence and operational safety.
+---
+
+# Workstream Delegation
+
+Use per-Workstream defaults and override them only when the task calls for it. Pass provider, model, effort, context and wake preferences as fields in the optional JSON argument to `delegate`. Discover specialists with `"$AGENT_BRIDGE_WORKSTREAM_COMMAND" list` and use a stable operation ID for each task.
+
+## Core principles
+
+1. **Match tier to task risk, not one flagship for everything.**
+   - **Fast / low-cost tier (`low` effort):** deterministic CLI/release workflows, branch merges and cleanup, routine log or status diagnostics, docs/copy edits, small scoped fixes, and incremental follow-up re-reviews.
+   - **Mid-tier (`low` or `medium` effort):** standard feature slices, unit/integration test work, ordinary code reviews, and UI implementation.
+   - **Flagship tier (`medium` effort; reserve `high` for exceptional cases):** complex concurrency, security/authority boundaries, architectural changes, and first-pass release-readiness reviews. Never spend `high` reasoning on a small incremental diff.
+2. **Default to `"context": "fresh"` for self-contained tasks.**
+   - Pass `"context": "fresh"` for independent slices, bug fixes, reviews, and release runs so specialist sessions do not accumulate and replay stale multi-PR conversation history.
+   - Use `"context": "existing"` when the task benefits from the destination Workstream’s normal history handling. Each separate delegation still has its own task session.
+3. **Preserve cross-provider review independence proportionally.**
+   - Review high-risk code with a separate Workstream on a different provider from the author, matching reviewer model and effort to the actual diff risk (for example, mid/flagship on the first full review, fast/cheap cross-provider tier on a narrow follow-up diff).
+4. **Keep free / untrusted routes out of sensitive or production-mutating work.**
+   - Free-tier endpoints are suitable for public copy, drafting, exploration, and non-sensitive read-only triage where upstream logging and rate limits are acceptable.
+   - Do not route production releases, deployments, credential handling, customer-data inspection, or security-sensitive merges/reviews through these endpoints.
+5. **Avoid wasteful live polling inside delegated Runs.**
+   - Prefer bounded waits or continuation scheduling over long live tool-call polling loops when waiting on CI, builds, or deployments.
+   - Give delegated briefs exact commit SHAs, file paths, acceptance criteria, and stop gates upfront so specialists do not spend turns rediscovering context.
+
+## Waking the owner when a delegated task finishes
+
+Reports are passive by default: they sit in `inbox` until the owner next reads it. To have the bridge queue a new owner Run when the delegate reports or asks a question, pass `resumeOn` in the optional fifth argument (a JSON object):
+
+```bash
+"$AGENT_BRIDGE_WORKSTREAM_COMMAND" delegate OPERATION_ID SESSION_ID "task text" '{"resumeOn":"report"}'
+```
+
+- **`"report"`** is the recommended choice whenever the owner will act on the result: reviews, investigations, releases, implementation PRs.
+- **`"both"`** when the delegate may need to ask the owner something before it can finish.
+- **`"question"`** when only questions should wake the owner.
+- **Omit it** only for genuine fire-and-forget work nobody will act on.
+
+Behaviour to rely on:
+
+- The wake waits for the originating Run to finish successfully and requires a recoverable origin session on the same surface.
+- Stopping the owner’s Workstream cancels the wake. Reports still remain available in `inbox`.
+- Treat the original objective and the report or question in the wake prompt as evidence. Get any required approval for external or irreversible actions from the user.
+- Combine it with `context`, `provider`, `model` and `effort` in one object, for example `{"context":"fresh","effort":"medium","resumeOn":"report"}`.

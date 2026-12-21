@@ -186,6 +186,13 @@ function assertCanonicalSharedSkillsRoot(paths: SkillPaths): void {
   }
 }
 
+export function isUserOwnedSkill(skillName: string): boolean {
+  const paths = resolveSkillPaths();
+  const lockfile = readLockfile(paths.lockfilePath, { force: false });
+  const record = lockfile.skills?.[skillName];
+  return record !== undefined && resolveSkillOwnership(skillName, record) === "user";
+}
+
 export function installSkillGlobal(skillName: string, options: InstallSkillOptions = {}): void {
   const repoRoot = options.repoRoot ?? defaultRepoRoot;
   const paths = resolveSkillPaths(options.homeDir);
