@@ -197,8 +197,12 @@ export interface RunTelemetry {
   contextEndTokens?: number | null;
   contextWindowTokens?: number | null;
   contextObservedAtMs?: number | null;
-  /** Observed execution-contract posture for a qualified pilot Run. */
+  /** Contract sent on the primary turn of a settled ordinary Run. */
   executionContract?: "full" | "reminder";
+  /** Explicitly disqualify evidence from changed, missing or uncertain session bindings. */
+  executionContractReusable?: false;
+  /** Observed before reconciliation; absent when no outcome command was advertised. */
+  outcomeMissingAtPrimaryEnd?: boolean;
   outputTokens?: number;
   reasoningTokens?: number;
   costUsd?: number;

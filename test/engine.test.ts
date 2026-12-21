@@ -6,7 +6,7 @@ import { rmSync, mkdtempSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
-import type { BridgeConfig, TelegramMessage } from "../src/types.js";
+import type { BridgeConfig, RouteableBotKind, TelegramMessage } from "../src/types.js";
 import { type as eventType } from "../src/events/types.js";
 import { markHandoffRequired, isHandoffRequired } from "../src/handoffState.js";
 import { requestAgentBridgeOutcome } from "../src/runOutcome.js";
@@ -134,11 +134,12 @@ describe("BridgeEngine", () => {
     } as any, db, makeMockClient(), {})).toThrow("BridgeEngine surfaceIdentity is required");
   });
 
-  describe("pilot execution contract at the provider boundary", () => {
-    async function exercisePilot(turns: Array<{
+  describe("execution contract at the provider boundary", () => {
+    async function exerciseContract(turns: Array<{
       session?: string; resultSession?: string; workstream?: string; used?: number;
       ambiguousRunBefore?: boolean; unobservedCompletionBefore?: boolean; rejectResume?: boolean;
-    }>, withHelpers = false): Promise<string[]> {
+      compactSetting?: string; delegated?: boolean; omitOutcome?: boolean;
+    }>, withHelpers = false, provider: RouteableBotKind = "grok"): Promise<string[]> {
       const captured: string[] = [];
       let observation = turns[0];
       let rejectResume = false;
@@ -148,23 +149,24 @@ describe("BridgeEngine", () => {
           rejectResume = false;
           throw attachProviderFailureEvidence(new Error("CLI exited with code 1: No conversation found with session ID: native-pilot"), { promptSubmitted: false });
         }
-        if (withHelpers) requestAgentBridgeOutcome(["complete", "--evidence", "verified"], options.contextEnv);
+        if (withHelpers && !observation.omitOutcome) requestAgentBridgeOutcome(["complete", "--evidence", "verified"], options.contextEnv);
         return {
           text: "done",
           sessionId: observation.resultSession ?? observation.session ?? "native-pilot",
-          telemetry: { provider: "grok" as const, contextEndTokens: observation.used },
+          telemetry: { provider, contextEndTokens: observation.used },
         };
       });
       const buildEngine = () => new BridgeEngine({
-        surfaceIdentity: "acp:outward", kind: "grok", botConfig: { command: "grok", modelPreference: [] },
+        surfaceIdentity: "acp:outward", kind: provider, botConfig: { command: provider, modelPreference: [] },
         allowedUserIds: new Set(["42"]), executionMode: "safe", pollIntervalMs: 1000,
         workingDir: process.cwd(),
         ...(withHelpers ? { fullConfig: makeFullConfig(dbPath), outwardRoutineWorkstreamId: "pilot" } : {}),
       }, db, makeMockClient(), { runProviderInvocation });
       const { EventStore } = await import("../src/events/store.js");
-      vi.stubEnv("AGENT_BRIDGE_EXECUTION_CONTRACT_PILOT_WORKSTREAM", "pilot");
+      if (provider === "custom-acp") vi.stubEnv("CUSTOM_ACP_COMMAND", "/bin/true");
       try {
         for (const [index, turn] of turns.entries()) {
+          vi.stubEnv("AGENT_BRIDGE_EXECUTION_CONTRACT_COMPACT", turn.compactSetting);
           observation = turn;
           rejectResume = turn.rejectResume === true;
           const ordinaryWorkstreamId = turn.workstream ?? "pilot";
@@ -173,16 +175,16 @@ describe("BridgeEngine", () => {
           try {
             const runId = "fixture-run-" + index;
             if (turn.ambiguousRunBefore) {
-              db.insertRun(runId + "-unknown", { surfaceIdentity: "acp:outward", chatKey }, "grok");
+              db.insertRun(runId + "-unknown", { surfaceIdentity: "acp:outward", chatKey }, provider);
               db.updateRunFailed(runId + "-unknown", "provider did not confirm its native session");
             }
             if (turn.unobservedCompletionBefore) {
-              db.insertRun(runId + "-done", { surfaceIdentity: "acp:outward", chatKey }, "grok");
+              db.insertRun(runId + "-done", { surfaceIdentity: "acp:outward", chatKey }, provider);
               db.updateRunCompleted(runId + "-done", "provider finished", turn.session!);
             }
-            const eventContext = { runId, bot: "grok" as const, chatId: ordinaryWorkstreamId, chatKey };
+            const eventContext = { runId, bot: provider, chatId: ordinaryWorkstreamId, chatKey };
             const events = new EventStore(db, { surfaceIdentity: "acp:outward", chatKey });
-            events.admitRun(runId, chatKey, "grok", { handle: lane, ids: [] });
+            events.admitRun(runId, chatKey, provider, { handle: lane, ids: [] });
             // Production constructs a new Engine for every outward provider attempt.
             await buildEngine().executeSurfaceNeutralTurn({
               prompt: "original user request",
@@ -190,6 +192,7 @@ describe("BridgeEngine", () => {
               chatId: ordinaryWorkstreamId,
               chatKey,
               ordinaryWorkstreamId,
+              ...(turn.delegated ? { taskSelection: { provider, context: "existing", sessionChatKey: chatKey } } : {}),
               laneHandle: lane,
               runId,
               eventContext,
@@ -207,9 +210,9 @@ describe("BridgeEngine", () => {
       return captured;
     }
 
-    it("keeps full posture for a new session and repeats it at 40k observed growth only for the selected Workstream", async () => {
+    it("keeps full posture for a new session and repeats it at 40k observed growth on the exact native session", async () => {
       const warm = { session: "native-pilot" };
-      const prompts = await exercisePilot([
+      const prompts = await exerciseContract([
         { used: 1000 },
         { ...warm, used: 40999 },
         { ...warm, used: 41000 },
@@ -235,8 +238,75 @@ describe("BridgeEngine", () => {
       }
     });
 
+    it.each(["codex", "claude", "antigravity", "grok", "cursor", "opencode", "custom-acp"] as const)(
+      "applies fresh, resumed and delegated rules with no allowlist for %s", async provider => {
+        const warm = { session: "native-pilot", workstream: "another-workstream" };
+        const prompts = await exerciseContract([
+          { workstream: warm.workstream },
+          warm,
+          { ...warm, delegated: true },
+        ], false, provider);
+        expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+          .toEqual([true, false, true]);
+        expect(prompts[1]).toContain("[Agent Bridge execution reminder]");
+        const rows = db.recentRunTelemetry({ surfaceIdentity: "acp:outward", chatKey: "conversation-another-workstream" }, 3);
+        expect(rows.map(row => [row.provider, row.telemetry?.executionContract]))
+          .toEqual([[provider, undefined], [provider, "reminder"], [provider, "full"]]);
+      },
+    );
+
+    it("records the primary missing outcome without using that Run as cadence evidence", async () => {
+      vi.stubEnv("AGENT_BRIDGE_MISSING_OUTCOME_RETRIES", "0");
+      const prompts = await exerciseContract([
+        {},
+        { session: "native-pilot", omitOutcome: true },
+        { session: "native-pilot" },
+      ], true);
+      expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+        .toEqual([true, false, true]);
+      const rows = db.recentRunTelemetry({ surfaceIdentity: "acp:outward", chatKey: "conversation-pilot" }, 3);
+      expect(rows.find(row => row.runId === "fixture-run-1")?.telemetry).toMatchObject({
+        executionContract: "reminder", executionContractReusable: false, outcomeMissingAtPrimaryEnd: true,
+      });
+      expect(rows.find(row => row.runId === "fixture-run-2")?.telemetry).toMatchObject({
+        executionContract: "full", outcomeMissingAtPrimaryEnd: false,
+      });
+    });
+
+    it("refreshes on context shrinkage", async () => {
+      const prompts = await exerciseContract([
+        { used: 5000 },
+        { session: "native-pilot", used: 4000 },
+        { session: "native-pilot", used: 4100 },
+      ]);
+      expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+        .toEqual([true, false, true]);
+    });
+
+    it("restores the full contract on the next Run for explicit off and malformed settings", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const warm = { session: "native-pilot" };
+        const prompts = await exerciseContract([
+          {},
+          warm,
+          { ...warm, compactSetting: "off" },
+          { ...warm, compactSetting: "0" },
+          { ...warm, compactSetting: "false" },
+          { ...warm, compactSetting: "fixture-invalid-value" },
+          { ...warm, compactSetting: "fixture-invalid-value" },
+          warm,
+        ]);
+        expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+          .toEqual([true, false, true, true, true, true, true, false]);
+        const warnings = warn.mock.calls.filter(([message]) => String(message).includes("AGENT_BRIDGE_EXECUTION_CONTRACT_COMPACT"));
+        expect(warnings).toHaveLength(1);
+        expect(warnings.flat().join(" ")).not.toContain("fixture-invalid-value");
+      } finally { warn.mockRestore(); }
+    });
+
     it("keeps pointers to scoped helpers in compact prompts without repeating the full instructions", async () => {
-      const [fresh, compact] = await exercisePilot([{}, { session: "native-pilot" }], true);
+      const [fresh, compact] = await exerciseContract([{}, { session: "native-pilot" }], true);
       expect(fresh).toContain("[Agent Bridge outcome]");
       expect(compact).toContain("[Agent Bridge Workstreams]");
       expect(compact).toContain("[Agent Bridge scheduled routines]");
@@ -248,7 +318,7 @@ describe("BridgeEngine", () => {
     });
 
     it("sends a full seed after an intervening terminal Run with uncertain session evidence", async () => {
-      const prompts = await exercisePilot([
+      const prompts = await exerciseContract([
         { used: 1000 },
         { session: "native-pilot", used: 1200, ambiguousRunBefore: true },
         { session: "native-pilot", used: 1300 },
@@ -258,7 +328,7 @@ describe("BridgeEngine", () => {
     });
 
     it("refreshes after a done Run without completion telemetry on the same session", async () => {
-      const prompts = await exercisePilot([
+      const prompts = await exerciseContract([
         {},
         { session: "native-pilot", unobservedCompletionBefore: true },
         { session: "native-pilot" },
@@ -269,7 +339,7 @@ describe("BridgeEngine", () => {
     });
 
     it("re-seeds once after a rejected compact resume and resumes reminders on the replacement session", async () => {
-      const prompts = await exercisePilot([
+      const prompts = await exerciseContract([
         {},
         { session: "native-pilot", rejectResume: true, resultSession: "native-replacement" },
         { session: "native-replacement" },
@@ -284,7 +354,7 @@ describe("BridgeEngine", () => {
     });
 
     it("repeats the full posture after 25 Runs even when the provider omits occupancy", async () => {
-      const prompts = await exercisePilot([
+      const prompts = await exerciseContract([
         {}, ...Array.from({ length: 25 }, () => ({ session: "native-pilot" })),
       ]);
       expect(prompts.flatMap((prompt, index) => prompt.includes("Agent Bridge execution contract:") ? [index] : []))
@@ -592,12 +662,9 @@ describe("BridgeEngine", () => {
       expect(capturedPrompts[1]).not.toContain("Response contract:");
       expect(capturedPrompts[1]).not.toContain(MARKER);
       expect(capturedPrompts[1]).toContain("continuation request");
-      // Issue #903: resumed post-handoff turn has no repeated Soul/history
-      // but must still carry exactly one delegation/execution contract.
-      expect(capturedPrompts[1]).toContain("Agent Bridge execution contract:");
-      expect(
-        capturedPrompts[1].split("Agent Bridge execution contract:").length - 1,
-      ).toBe(1);
+      // Resumed turns retain the execution posture without repeating full context.
+      expect(capturedPrompts[1]).not.toContain("Agent Bridge execution contract:");
+      expect(capturedPrompts[1].match(/\[Agent Bridge execution reminder\]/g)).toHaveLength(1);
     });
 
     it("handoff_once suppresses context on a second same-provider turn once a native session exists", async () => {
@@ -2154,20 +2221,25 @@ describe("BridgeEngine", () => {
         expect(capturedContextEnv?.AGENT_BRIDGE_OUTCOME_COMMAND).toContain("bin/agent-bridge-outcome");
         expect(capturedContextEnv?.AGENT_BRIDGE_WAIT_SCRIPT).toBeUndefined();
       }
+      const [fresh, resumed] = capturedPrompts;
+      expect(fresh.match(/\[Agent Bridge outcome\]/g)).toHaveLength(1);
+      expect(fresh.match(/Agent Bridge execution contract:/g)).toHaveLength(1);
+      expect(resumed.match(/\[Agent Bridge execution reminder\]/g)).toHaveLength(1);
+      expect(resumed).not.toContain("[Agent Bridge outcome]");
+      expect(fresh).toContain("$AGENT_BRIDGE_OUTCOME_COMMAND");
+      for (const obligation of ["MUST call the outcome command", "Working scratchpad (when AGENT_BRIDGE_SCRATCH_COMMAND"]) {
+        expect(fresh.split(obligation)).toHaveLength(2);
+      }
+      expect(fresh.indexOf("MUST call the outcome command")).toBeLessThan(fresh.indexOf("external audience"));
+      expect(fresh.indexOf("external audience")).toBeLessThan(fresh.indexOf("Summarize outcomes"));
       for (const capturedPrompt of capturedPrompts) {
-        expect(capturedPrompt).toContain("[Agent Bridge outcome]");
-        expect(capturedPrompt).toContain("$AGENT_BRIDGE_OUTCOME_COMMAND");
-        expect(capturedPrompt).toContain("continue --at");
+        expect(capturedPrompt).toContain("AGENT_BRIDGE_OUTCOME_COMMAND");
         expect(capturedPrompt).toContain("continue --after-seconds N");
-        for (const obligation of ["MUST call the outcome command", "Use continue only for a bounded external or timed wait", "ACP end_turn is not objective completion", "Working scratchpad (when AGENT_BRIDGE_SCRATCH_COMMAND", "continue --at"]) {
+        for (const obligation of ["Use continue only for a bounded external or timed wait", "ACP end_turn is not objective completion", "continue --at"]) {
           expect(capturedPrompt.split(obligation)).toHaveLength(2);
         }
-        expect(capturedPrompt.indexOf("MUST call the outcome command")).toBeLessThan(capturedPrompt.indexOf("external audience"));
-        expect(capturedPrompt.indexOf("external audience")).toBeLessThan(capturedPrompt.indexOf("Summarize outcomes"));
         expect(capturedPrompt).not.toContain("AGENT_BRIDGE_WAIT_SCRIPT");
         expect(capturedPrompt).not.toContain("node_modules/.bin/tsx");
-        expect((capturedPrompt.match(/\[Agent Bridge outcome\]/g) ?? [])).toHaveLength(1);
-        expect((capturedPrompt.match(/Agent Bridge execution contract:/g) ?? [])).toHaveLength(1);
       }
       expect(capturedPrompts[0]).not.toContain("[Agent Bridge context]");
       expect(capturedPrompts[1]).not.toContain("[Agent Bridge context]");

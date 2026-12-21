@@ -305,6 +305,17 @@ function isActiveReleaseDirectory(path: string, release = process.env.BRIDGE_CUR
 
 const EXECUTION_CONTRACT_GROWTH = 40_000;
 const EXECUTION_CONTRACT_RUN_BACKSTOP = 25;
+let warnedInvalidCompactSetting = false;
+
+function compactExecutionContractEnabled(): boolean {
+  const setting = process.env.AGENT_BRIDGE_EXECUTION_CONTRACT_COMPACT;
+  if (setting === undefined) return true;
+  if (setting !== "off" && setting !== "0" && setting !== "false" && !warnedInvalidCompactSetting) {
+    warnedInvalidCompactSetting = true;
+    console.warn("[bridge] Invalid AGENT_BRIDGE_EXECUTION_CONTRACT_COMPACT; using the full execution contract");
+  }
+  return false;
+}
 
 function canUseExecutionReminder(history: Iterable<Record<string, unknown> | null>): boolean {
   let elapsedRuns = 0;
@@ -312,7 +323,8 @@ function canUseExecutionReminder(history: Iterable<Record<string, unknown> | nul
   let newer: number | null = null;
   for (const telemetry of history) {
     if (++elapsedRuns >= EXECUTION_CONTRACT_RUN_BACKSTOP) return false;
-    if (telemetry?.executionContract !== "full" && telemetry?.executionContract !== "reminder") return false;
+    if (telemetry?.executionContractReusable === false
+      || (telemetry?.executionContract !== "full" && telemetry?.executionContract !== "reminder")) return false;
     const value = telemetry.contextEndTokens;
     const used = typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
     // Refresh after a drop rather than assume a compacted session still carries
@@ -2456,9 +2468,10 @@ export class BridgeEngine {
     }).nativeSessionMode;
     // The outward adapter can create a fresh Engine for each attempt. Only
     // already-settled Runs for this exact native binding prove a full seed.
-    const pilotWorkstream = this.kind !== "autonomous" && !isVerificationOnly && !selection?.sessionChatKey
-      && ordinaryWorkstreamId && ordinaryWorkstreamId === process.env.AGENT_BRIDGE_EXECUTION_CONTRACT_PILOT_WORKSTREAM;
-    const compactExecutionContract = Boolean(pilotWorkstream && sessionId && canUseExecutionReminder(
+    const trackExecutionContract = runId !== null && authorisedOutcome
+      && this.kind !== "autonomous" && !isVerificationOnly && !selection?.sessionChatKey;
+    const compactExecutionContract = Boolean(trackExecutionContract && nativeSessionMode === "resume" && sessionId
+      && compactExecutionContractEnabled() && canUseExecutionReminder(
       this.db.contiguousSessionRunTelemetry({ surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey },
         executionKind, sessionId),
     ));
@@ -2623,6 +2636,8 @@ export class BridgeEngine {
       // entire execute/deliver path would lose files and the original answer.
       const eligibleOutcome = runId !== null && !isVerificationOnly && this.kind !== "autonomous"
         && authorisedOutcome && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath);
+      const primaryOutcome = eligibleOutcome ? readRunOutcome(this.db, runId!) : null;
+      const outcomeMissingAtPrimaryEnd = promptForCli.contextEnv?.AGENT_BRIDGE_OUTCOME_COMMAND ? !primaryOutcome : undefined;
       let reportingFailure = false;
       let reportingInvoked = false;
       const outcomeUnconfirmed = () => {
@@ -2631,7 +2646,7 @@ export class BridgeEngine {
       // A structural ACP refusal is an actual provider safety boundary, not
       // a forgotten helper invocation. Never prompt a refusing provider a
       // second time simply to obtain a shell-command disposition.
-      if (eligibleOutcome && stagedResult.stopReason !== "refusal" && !readRunOutcome(this.db, runId!)) {
+      if (eligibleOutcome && stagedResult.stopReason !== "refusal" && !primaryOutcome) {
         if (!stagedResult.sessionId) {
           outcomeUnconfirmed();
         } else {
@@ -2825,14 +2840,17 @@ export class BridgeEngine {
           console.error(`[${this.kind}] output file upload failed`, err)
         );
       }
-      if (pilotWorkstream && stagedResult.sessionId && (!sessionId || stagedResult.sessionId === sessionId)
-          && stagedResult.stopReason !== "refusal" && !stagedResult.objectiveUnconfirmed) {
+      if (trackExecutionContract && stagedResult.stopReason !== "refusal") {
+        const reusable = stagedResult.sessionId && (!sessionId || stagedResult.sessionId === sessionId)
+          && !stagedResult.objectiveUnconfirmed;
         stagedResult.telemetry = {
           ...stagedResult.telemetry,
           provider: stagedResult.telemetry?.provider ?? executionKind,
           // A reconciliation attempt is not proof that its prompt reached
           // this native session. Record only the primary prompt posture.
           executionContract: compactExecutionContract ? "reminder" : "full",
+          ...(!reusable ? { executionContractReusable: false } : {}),
+          ...(outcomeMissingAtPrimaryEnd !== undefined ? { outcomeMissingAtPrimaryEnd } : {}),
         };
       }
       if (collect && runId && eventContext) {

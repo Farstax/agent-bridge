@@ -61,7 +61,7 @@ export const SCRATCHPAD_GUIDANCE = 'Working scratchpad (when AGENT_BRIDGE_SCRATC
 
 export const OUTCOME_FORMS = 'complete --evidence "..." | continue --after-seconds N --reason "..." | continue --at "..." --reason "..." | blocked --reason "..."';
 
-/** The full contract already exists in this exact pilot native session. */
+/** The full contract already exists in this exact native session. */
 const EXECUTION_CONTRACT_REMINDER = [
   "[Agent Bridge execution reminder]",
   "A question asks for an answer, not permission. Finish and verify the authorised objective; never repeat uncertain effects or claim unverified work.",
