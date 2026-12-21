@@ -91,6 +91,23 @@ printf '%s\n' 'Filesystem 1-blocks Used Available Capacity Mounted on' 'fixture 
     };
   }
 
+  it("still runs scheduled retention once when the disk stays low", () => {
+    const { root, env } = telemetryFixture("exit 0");
+    mkdirSync(join(root, "release", "src", "acpServer"), { recursive: true });
+    writeFileSync(join(root, "release", "src", "acpServer", "maintenance.ts"), "");
+    const scheduled = scheduledFixture(root, 40 * 2 ** 30, 5 * 2 ** 30);
+    rmSync(join(scheduled.STATE_DIRECTORY, "daily"));
+    for (let i = 0; i < 2; i += 1) {
+      const result = run({ ...env, ...scheduled }, ["--scheduled"]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("trigger=low_disk");
+    }
+    const calls = readFileSync(join(root, "calls"), "utf8");
+    expect(calls.match(/rollout-db\.ts prune/g)).toHaveLength(1);
+    expect(calls.match(/maintenance\.ts --pressure-pass/g)).toHaveLength(2);
+    expect(calls.match(/--daily-maintenance/g)).toHaveLength(1);
+  });
+
   it("uses the stock interactive DB_PATH for ACP maintenance", () => {
     const { root, env } = telemetryFixture("exit 0");
     mkdirSync(join(root, "release", "src", "acpServer"), { recursive: true });
@@ -685,21 +702,29 @@ exec "$REAP_TEST_REAL_GIT" "$@"
       const dirty = addWorktree("pressure-dirty");
       const unpushed = addWorktree("pressure-unpushed");
       // A running process fences its entire conversation, not only its checkout.
-      const busyIdentity = { surfaceIdentity: "acp:outward", chatKey: "acp:pressure-busy" };
-      const busyDirectory = ensureConversationDirectory(source, busyIdentity);
       const db = openDb(database, { databaseRole: "interactive" });
-      new OutwardAcpSessionRepository(db.raw).create({
-        sessionId: "pressure-busy-session", conversationId: busyIdentity.chatKey, cwd: source, executionCwd: busyDirectory,
-      });
+      const addOtherWorktree = (name: string) => {
+        const identity = { surfaceIdentity: "acp:outward", chatKey: "acp:" + name };
+        const directory = ensureConversationDirectory(source, identity);
+        new OutwardAcpSessionRepository(db.raw).create({
+          sessionId: name, conversationId: identity.chatKey, cwd: source, executionCwd: directory,
+        });
+        const checkout = join(directory, name);
+        execFileSync("git", ["-C", source, "worktree", "add", "-q", "-b", name, checkout]);
+        return { checkout, identity };
+      };
+      const { checkout: busy } = addOtherWorktree("pressure-busy");
+      const { checkout: recent, identity: recentIdentity } = addOtherWorktree("pressure-recent-run");
+      db.insertRun("recent-read-only-run", recentIdentity, "codex");
+      db.raw.prepare("UPDATE bridge_runs SET status = 'done', ended_at = ? WHERE run_id = ?")
+        .run(new Date().toISOString(), "recent-read-only-run");
       db.close();
-      const busy = join(busyDirectory, "pressure-busy");
-      execFileSync("git", ["-C", source, "worktree", "add", "-q", "-b", "pressure-busy", busy]);
       const young = addWorktree("pressure-young");
       const referenced = addWorktree("pressure-referenced");
       symlinkSync(join(referenced, "README.md"), join(source, "linked-file"));
       writeFileSync(join(dirty, "private.txt"), "only copy");
       execFileSync("git", ["-C", unpushed, "commit", "-q", "--allow-empty", "-m", "local only"]);
-      for (const checkout of [merged, dirty, unpushed, busy, referenced]) {
+      for (const checkout of [merged, dirty, unpushed, busy, referenced, recent]) {
         for (const name of execFileSync("ls", ["-A", checkout], { encoding: "utf8" }).trim().split("\n")) ageEntry(join(checkout, name), 96);
         ageEntry(checkout, 96);
       }
@@ -712,7 +737,7 @@ exec "$REAP_TEST_REAL_GIT" "$@"
         const result = run({ ...env, ...scheduledFixture(root, 40 * 2 ** 30, 5 * 2 ** 30) }, ["--scheduled"]);
         expect(result.status, result.stderr).toBe(0);
         expect(existsSync(merged), result.stdout).toBe(false);
-        for (const checkout of [dirty, unpushed, busy, young, referenced]) expect(existsSync(checkout), result.stdout).toBe(true);
+        for (const checkout of [dirty, unpushed, busy, young, referenced, recent]) expect(existsSync(checkout), result.stdout).toBe(true);
         expect(execFileSync("git", ["-C", source, "branch", "--list", "pressure-merged"], { encoding: "utf8" })).toContain("pressure-merged");
       } finally {
         child.kill();

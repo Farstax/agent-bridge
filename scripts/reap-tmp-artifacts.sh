@@ -15,6 +15,7 @@ FAILURES=0
 MANAGED_MODE=0
 SCHEDULED=0
 PRESSURE=0
+DAILY=1
 MANAGED_DEPENDENCIES_PLANNED=0
 if [[ "${1:-}" == "--conversation-checkout" ]]; then
   MANAGED_MODE=1
@@ -94,7 +95,10 @@ run_acp_maintenance() {
   command -v "$node_bin" >/dev/null 2>&1 || { maintenance_skip "Node unavailable"; return 0; }
   [[ -f "$release/node_modules/tsx/dist/cli.mjs" && -f "$release/src/acpServer/maintenance.ts" ]] || { maintenance_skip "active maintenance tooling unavailable"; return 0; }
   local -a args=()
-  (( PRESSURE )) && args+=(--pressure-pass)
+  if (( PRESSURE )); then
+    args+=(--pressure-pass)
+    (( DAILY )) && args+=(--daily-maintenance)
+  fi
   (( DRY_RUN )) && args+=(--dry-run)
   if error="$("$node_bin" "$release/node_modules/tsx/dist/cli.mjs" "$release/src/acpServer/maintenance.ts" "${args[@]}" 2>&1)"; then
     [[ -z "$error" ]] || printf '%s\n' "$error"
@@ -595,18 +599,14 @@ if (( SCHEDULED )); then
   else
     log "early pass skipped (unverified disk capacity): $REPORT_ROOT"
   fi
-  if (( ! PRESSURE )) && [[ -f "$daily_record" && ! -L "$daily_record" && "$(< "$daily_record")" == "$daily_period" ]]; then
-    exit 0
+  if [[ -f "$daily_record" && ! -L "$daily_record" && "$(< "$daily_record")" == "$daily_period" ]]; then
+    DAILY=0
   fi
+  if (( ! PRESSURE && ! DAILY )); then exit 0; fi
 fi
 inodes_before="$(read_inodes)"
 
-if (( PRESSURE )); then
-  # Only the database-backed inventory can prove current integration and
-  # exclude Run admission. Never accelerate the legacy/direct sweeps.
-  report_unverified_scratch "$TMP_ROOT"
-  run_acp_maintenance
-else
+if (( DAILY )); then
   sweep_by_age "${TMP_ROOT}/bridge-out"
   sweep_by_age "${TMP_ROOT}" "bridge-uploads-*"
   sweep_by_age "${TMP_ROOT}" "antigravity-*.log"
@@ -615,7 +615,6 @@ else
   report_unverified_scratch "${TMP_ROOT}"
 
   prune_acp_telemetry
-  run_acp_maintenance
 
   # Named producer caches, never a blanket ~/.cache or ~/.npm sweep.
   cache_home="${HOME:-}"
@@ -625,6 +624,13 @@ else
       "chromium-[0-9]*" "chromium_headless_shell-[0-9]*" "firefox-[0-9]*" "webkit-[0-9]*"
   fi
 
+fi
+
+# Expire authoritative non-checkout staging first. In an early pass only
+# the DB-backed checkout inventory can exclude Run admission and prove
+# current integration. Never accelerate the legacy/direct checkout sweeps.
+run_acp_maintenance
+if (( ! PRESSURE )); then
   IFS=',' read -r -a REPOS <<< "${REAP_WORKTREE_REPOS:-${HOME:-}/agent-bridge}"
   for repo in "${REPOS[@]}"; do
     [[ -n "$repo" ]] && reap_worktree_repo "$repo"
@@ -655,7 +661,7 @@ else
   log "disk_headroom=unknown root=$REPORT_ROOT"
 fi
 
-if (( SCHEDULED && ! PRESSURE && ! DRY_RUN && FAILURES == 0 )); then
+if (( SCHEDULED && DAILY && ! DRY_RUN && FAILURES == 0 )); then
   daily_tmp="$(mktemp "$state/.daily.XXXXXX")" || exit 1
   if ! printf '%s\n' "$daily_period" > "$daily_tmp" || ! mv -fT -- "$daily_tmp" "$daily_record"; then
     rm -f -- "$daily_tmp"

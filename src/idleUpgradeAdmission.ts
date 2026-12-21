@@ -245,7 +245,7 @@ function idleState(db: Database.Database, options: IdleUpgradeAdmissionOptions =
  * scoped to the directory's persisted identity. An unrelated idle/active
  * Workstream must not prevent reclaiming this one.
  */
-export function canReapConversationArtifacts(db: Database.Database, directoryKey: string): boolean {
+export function canReapConversationArtifacts(db: Database.Database, directoryKey: string, protectRecentRuns = false): boolean {
   if (!db.inTransaction || storedFence(db).exists) return false;
   // Reservations and receipts can precede a durable lane identity. Preserve
   // all candidates during these short, ambiguous ingress transitions.
@@ -272,8 +272,9 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
   const lanes = db.prepare(`
     SELECT surface AS surfaceIdentity, chat_key AS chatKey FROM execution_locks
     UNION SELECT surface_identity, chat_id FROM bridge_runs WHERE status = 'running'
+      OR (? AND COALESCE(julianday(COALESCE(ended_at, started_at)), julianday('now')) >= julianday('now', '-3 days'))
     UNION SELECT surface, chat_key FROM pending_messages
-  `).all() as Array<{ surfaceIdentity: string | null; chatKey: string | null }>;
+  `).all(protectRecentRuns ? 1 : 0) as Array<{ surfaceIdentity: string | null; chatKey: string | null }>;
   for (const lane of lanes) {
     if (!lane.surfaceIdentity || !lane.chatKey) return false;
     if (conversationDirectorySettingKey({ surfaceIdentity: lane.surfaceIdentity, chatKey: lane.chatKey }) === directoryKey) return false;

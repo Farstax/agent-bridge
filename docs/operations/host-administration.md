@@ -81,10 +81,11 @@ spread. With normal headroom it runs ordinary daily maintenance once in the
 period beginning at 03:30 local time. Below 15% available or 3 GiB (whichever is
 greater) it instead attempts a bounded early pass through the existing
 database-backed conversation janitor. Early passes require the candidate to be
-on the pressured filesystem and at least 72 hours idle, verify downstream
-integration and current activity, and retain local branch references. Ordinary
-maintenance resumes when headroom recovers. The journal reports capacity before
-and after; unclassified scratch is reported and never auto-deleted by name.
+on the pressured filesystem and at least 72 hours idle, verify upstream
+integration and activity, and retain local branch references. Daily retention
+still runs once per period when disk headroom stays low. The journal reports
+capacity before and after; unclassified scratch is reported and never
+auto-deleted by name.
 
 ## Temporary and persistent processes
 

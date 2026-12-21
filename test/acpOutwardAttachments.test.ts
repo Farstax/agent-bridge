@@ -81,6 +81,34 @@ describe("outward ACP attachment staging", () => {
     expect(decoded).toBe(false);
   });
 
+  it("reclaims only old, released staging on the pressured filesystem", async () => {
+    const cwd = workspace();
+    const now = Date.now();
+    const deadPid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid;
+    const fixture = (type: string, age: number, pid = deadPid) => {
+      const path = join(cwd, ".agent-bridge-attachments-" + type);
+      mkdirSync(path, { mode: 0o700 });
+      writeFileSync(join(path, ".agent-bridge-staging-owner"), "agent-bridge-outward-attachment-v1\n", { mode: 0o600 });
+      writeFileSync(join(path, ".agent-bridge-staging-pid"), `${pid}\n`, { mode: 0o600 });
+      writeFileSync(join(path, ".agent-bridge-staging-run"), `janitor-pressure-${type}\n`, { mode: 0o600 });
+      const time = new Date(now - age * 3600_000);
+      for (const marker of ["owner", "pid", "run"]) utimesSync(join(path, ".agent-bridge-staging-" + marker), time, time);
+      utimesSync(path, time, time);
+      return path;
+    };
+    const eligible = fixture("dead", 96);
+    const young = fixture("young", 48);
+    const active = fixture("active", 96, process.pid);
+    const retained = fixture("wait-tmp-retained", 240);
+    const recentlyWritten = fixture("recently-written", 96);
+    utimesSync(join(recentlyWritten, ".agent-bridge-staging-owner"), new Date(now), new Date(now));
+    const pressure = { device: lstatSync(cwd).dev, deadline: now + 5000 };
+    expect(await cleanupStaleOutwardAcpAttachments(cwd, [], now, null, { ...pressure, device: -1 })).toBe(0);
+    expect(await cleanupStaleOutwardAcpAttachments(cwd, [], now, null, pressure)).toBe(1);
+    expect(existsSync(eligible)).toBe(false);
+    for (const path of [young, active, retained, recentlyWritten]) expect(existsSync(path)).toBe(true);
+  });
+
   it("preserves old staging directories while their owning process is active", async () => {
     const cwd = workspace();
     await stageOutwardAcpAttachments(cwd, [

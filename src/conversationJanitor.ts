@@ -325,7 +325,7 @@ export function reapManagedConversationArtifacts(db: BridgeDb, workspaceRoot: st
   };
   for (const directory of directories) {
     if (!budgetAvailable()) return;
-    if (!db.runInTransaction(() => canReapConversationArtifacts(db.raw, directory.key))) {
+    if (!db.runInTransaction(() => canReapConversationArtifacts(db.raw, directory.key, pressurePass))) {
       console.log("[reap-tmp-artifacts] managed conversation cleanup deferred (execution or pending work): " + directory.root);
       continue;
     }
@@ -346,7 +346,7 @@ export function reapManagedConversationArtifacts(db: BridgeDb, workspaceRoot: st
       const admitted = db.runInTransaction(() => {
         if (!directory.stillOwned() || !safeDirectory(directory.root)
           || !checkout.startsWith(directory.root + sep) || !safeDirectory(checkout, lstatSync(directory.root).dev)
-          || !canReapConversationArtifacts(db.raw, directory.key)) return false;
+          || !canReapConversationArtifacts(db.raw, directory.key, pressurePass)) return false;
         if (sharedDependencyTarget(ownedDirectories(db, workspaceRoot, true), checkout, pressurePass)) {
           console.log("[reap-tmp-artifacts] preserving (shared dependency target or unverified link inventory): " + checkout);
           return true;
