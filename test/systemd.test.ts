@@ -105,10 +105,10 @@ describe("systemd templates", () => {
     expect(service).not.toContain("BRIDGE_REPO_DIR/scripts");
   });
 
-  it("tmp-cleanup timer runs daily and catches up after downtime", () => {
+  it("tmp-cleanup timer checks disk twice an hour and catches up after downtime", () => {
     const timer = readFileSync(new URL("../systemd/agent-bridge-tmp-cleanup.timer", import.meta.url), "utf8");
 
-    expect(timer).toContain("OnCalendar=");
+    expect(timer).toContain("OnCalendar=*-*-* *:00,30:00");
     expect(timer).toContain("Persistent=true");
     expect(timer).toContain("WantedBy=timers.target");
   });

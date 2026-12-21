@@ -1,9 +1,9 @@
 [Unit]
-Description=Daily agent-bridge temporary artifact cleanup
+Description=Agent-bridge daily cleanup and low-disk checks
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
-RandomizedDelaySec=600
+OnCalendar=*-*-* *:00,30:00
+RandomizedDelaySec=120
 Persistent=true
 
 [Install]

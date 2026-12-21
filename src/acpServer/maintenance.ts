@@ -9,6 +9,7 @@ import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 
 const dbPath = process.env.DB_PATH || process.env.BRIDGE_DB_PATH;
 const dryRun = process.argv.includes("--dry-run");
+const pressurePass = process.argv.includes("--pressure-pass");
 const configuredRoot = process.env.BRIDGE_ACP_WORKSPACE_ROOT || process.env.BRIDGE_PROJECT_DIR || process.env.BRIDGE_CURRENT_RELEASE_DIR;
 if (!dbPath || !configuredRoot) throw new Error("ACP maintenance requires a configured database and trusted workspace root");
 const workspaceRoot = realpathSync(configuredRoot);
@@ -20,7 +21,7 @@ const db = openProductionDb(dbPath, {
   databaseRole: "interactive",
 });
 try {
-  if (!dryRun) {
+  if (!dryRun && !pressurePass) {
     db.pruneExpiredSessions();
     new WorkstreamChangeLog(db.raw).prune();
     // Earlier releases cleared these coordination keys by writing NULL, leaving one
@@ -49,7 +50,7 @@ try {
       }
     }
   }
-  reapManagedConversationArtifacts(db, workspaceRoot, dryRun);
+  reapManagedConversationArtifacts(db, workspaceRoot, dryRun, pressurePass);
 } finally {
   db.close();
 }
