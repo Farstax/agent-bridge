@@ -138,16 +138,17 @@ describe("BridgeEngine", () => {
     async function exercisePilot(turns: Array<{
       session?: string; resultSession?: string; workstream?: string; used?: number;
       ambiguousRunBefore?: boolean; unobservedCompletionBefore?: boolean; rejectResume?: boolean;
-    }>): Promise<string[]> {
+    }>, withHelpers = false): Promise<string[]> {
       const captured: string[] = [];
       let observation = turns[0];
       let rejectResume = false;
-      const runProviderInvocation = vi.fn(async (_bot, _invocation, _cwd, _options, request) => {
+      const runProviderInvocation = vi.fn(async (_bot, _invocation, _cwd, options, request) => {
         captured.push(request.prompt);
         if (rejectResume) {
           rejectResume = false;
           throw attachProviderFailureEvidence(new Error("CLI exited with code 1: No conversation found with session ID: native-pilot"), { promptSubmitted: false });
         }
+        if (withHelpers) requestAgentBridgeOutcome(["complete", "--evidence", "verified"], options.contextEnv);
         return {
           text: "done",
           sessionId: observation.resultSession ?? observation.session ?? "native-pilot",
@@ -158,6 +159,7 @@ describe("BridgeEngine", () => {
         surfaceIdentity: "acp:outward", kind: "grok", botConfig: { command: "grok", modelPreference: [] },
         allowedUserIds: new Set(["42"]), executionMode: "safe", pollIntervalMs: 1000,
         workingDir: process.cwd(),
+        ...(withHelpers ? { fullConfig: makeFullConfig(dbPath), outwardRoutineWorkstreamId: "pilot" } : {}),
       }, db, makeMockClient(), { runProviderInvocation });
       const { EventStore } = await import("../src/events/store.js");
       vi.stubEnv("AGENT_BRIDGE_EXECUTION_CONTRACT_PILOT_WORKSTREAM", "pilot");
@@ -225,9 +227,24 @@ describe("BridgeEngine", () => {
         expect(reminder.length).toBeLessThan(700);
         expect(reminder).toContain("AGENT_BRIDGE_OUTCOME_COMMAND");
         expect(reminder).toContain("bounded external or timed wait");
-        expect(reminder).toContain('complete --evidence "..." | continue --after-seconds N --reason "..." | blocked --reason "..."');
+        for (const form of ['complete --evidence "..."', 'continue --after-seconds N --reason "..."', 'continue --at "..." --reason "..."', 'blocked --reason "..."']) {
+          expect(reminder).toContain(form);
+        }
+        expect(reminder).toContain("ACP end_turn is not objective completion");
         expect(reminder).toContain("verified");
       }
+    });
+
+    it("keeps pointers to scoped helpers in compact prompts without repeating the full instructions", async () => {
+      const [fresh, compact] = await exercisePilot([{}, { session: "native-pilot" }], true);
+      expect(fresh).toContain("[Agent Bridge outcome]");
+      expect(compact).toContain("[Agent Bridge Workstreams]");
+      expect(compact).toContain("[Agent Bridge scheduled routines]");
+      expect(compact).toContain('"$AGENT_BRIDGE_SCRATCH_COMMAND" read');
+      expect(compact.match(/ACP end_turn is not objective completion/g)).toHaveLength(1);
+      expect(compact.match(/continue --at/g)).toHaveLength(1);
+      expect(compact).not.toContain('delegate OPERATION_ID SESSION_ID');
+      expect(compact).not.toContain('write --if-revision');
     });
 
     it("sends a full seed after an intervening terminal Run with uncertain session evidence", async () => {
@@ -2141,7 +2158,12 @@ describe("BridgeEngine", () => {
         expect(capturedPrompt).toContain("[Agent Bridge outcome]");
         expect(capturedPrompt).toContain("$AGENT_BRIDGE_OUTCOME_COMMAND");
         expect(capturedPrompt).toContain("continue --at");
-        expect(capturedPrompt).toContain("--after-seconds 60");
+        expect(capturedPrompt).toContain("continue --after-seconds N");
+        for (const obligation of ["MUST call the outcome command", "Use continue only for a bounded external or timed wait", "ACP end_turn is not objective completion", "Working scratchpad (when AGENT_BRIDGE_SCRATCH_COMMAND", "continue --at"]) {
+          expect(capturedPrompt.split(obligation)).toHaveLength(2);
+        }
+        expect(capturedPrompt.indexOf("MUST call the outcome command")).toBeLessThan(capturedPrompt.indexOf("external audience"));
+        expect(capturedPrompt.indexOf("external audience")).toBeLessThan(capturedPrompt.indexOf("Summarize outcomes"));
         expect(capturedPrompt).not.toContain("AGENT_BRIDGE_WAIT_SCRIPT");
         expect(capturedPrompt).not.toContain("node_modules/.bin/tsx");
         expect((capturedPrompt.match(/\[Agent Bridge outcome\]/g) ?? [])).toHaveLength(1);

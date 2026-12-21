@@ -372,7 +372,8 @@ describe("buildCliInvocation — attachment injection", () => {
     expect(fresh.prompt).not.toContain("[Agent Bridge execution reminder]");
     const resumed = buildCliInvocation({ ...pilot, sessionId: "native-session", includeExecutionContract: true });
     expect(resumed.prompt).toContain("[Agent Bridge execution reminder]");
-    expect(resumed.prompt).toContain('complete --evidence "..." | continue --after-seconds N --reason "..." | blocked --reason "..."');
+    expect(resumed.prompt).toContain('continue --at "..." --reason "..."');
+    expect(resumed.prompt).toContain("ACP end_turn is not objective completion");
     expect(resumed.prompt).not.toContain("Agent Bridge execution contract:");
     const untrustedMode = buildCliInvocation({
       ...pilot, sessionId: "native-session", includeExecutionContract: true, toolMode: "none",
