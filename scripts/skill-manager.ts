@@ -2,6 +2,7 @@
 
 import {
   installSkillGlobal,
+  isUserOwnedSkill,
   listLocalCatalog,
   projectManagedSkillToCursor,
   reconcileBundledSkills,
@@ -28,11 +29,11 @@ function usage(): never {
     "Usage:",
     "  npx tsx scripts/skill-manager.ts list",
     "  npx tsx scripts/skill-manager.ts inventory",
-    "  npx tsx scripts/skill-manager.ts install <skill-name> [--force] [--link-mode symlink|copy] [--project-cursor]",
+    "  npx tsx scripts/skill-manager.ts install <skill-name> [--force] [--keep-user-owned] [--link-mode symlink|copy] [--project-cursor]",
     "  npx tsx scripts/skill-manager.ts install <skill-name> --catalogue <source> [--link-mode symlink|copy]",
     "  npx tsx scripts/skill-manager.ts project-user <skill-name> [--project-cursor]",
     "  npx tsx scripts/skill-manager.ts project-cursor <skill-name> [--link-mode symlink|copy]",
-    "  npx tsx scripts/skill-manager.ts verify [<skill-name>] [--fix]",
+    "  npx tsx scripts/skill-manager.ts verify [<skill-name>] [--fix] [--keep-user-owned]",
     "  npx tsx scripts/skill-manager.ts uninstall-user <skill-name>",
     "  npx tsx scripts/skill-manager.ts uninstall <skill-name>",
     "  npx tsx scripts/skill-manager.ts reconcile-bundled",
@@ -120,6 +121,12 @@ async function main(): Promise<void> {
   }
   if (command === "inventory") {
     console.log(JSON.stringify(listInstalledSkillInventory(), null, 2));
+    return;
+  }
+  if ((command === "install" || command === "verify") && maybeSkillName &&
+      hasFlag(rest, "--keep-user-owned") && !optionValue(rest, "--catalogue") &&
+      isUserOwnedSkill(maybeSkillName)) {
+    console.warn(`Skipping bundled ${command} for user-owned skill: ${maybeSkillName}`);
     return;
   }
   if (command === "install") {

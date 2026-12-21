@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { projectUserSkillGlobal } from "../src/userSkills.js";
 
 const installer = resolve(process.cwd(), "scripts/agent-bridge-install.py");
 const skillManager = resolve(process.cwd(), "scripts/skill-manager.ts");
@@ -451,6 +452,7 @@ print(json.dumps({"calls": calls}))
       "scheduled-routines",
       "sensors",
       "engineering-retro",
+      "workstream-delegation",
     ];
     expect(result.calls).toHaveLength(defaults.length * 2 + 1);
     expect(result.calls.at(-1)).toEqual(expect.arrayContaining(["uninstall", "advisor"]));
@@ -462,10 +464,10 @@ print(json.dumps({"calls": calls}))
         "HOME=/home/agentbridge", "SHARED_MEMORY_HOME=/home/agentbridge",
         "/usr/bin/node", expect.stringMatching(/\/release\/node_modules\/tsx\/dist\/cli\.mjs$/),
         expect.stringMatching(/\/release\/scripts\/skill-manager\.ts$/),
-        "install", skill, "--force", "--link-mode", "symlink",
+        "install", skill, "--force", "--keep-user-owned", "--link-mode", "symlink",
       ]));
       expect(verify).toEqual(expect.arrayContaining([
-        "verify", skill,
+        "verify", skill, "--keep-user-owned",
       ]));
     }
   });
@@ -511,7 +513,7 @@ print(json.dumps({"commands": len(commands)}))
       for (const skill of defaults) {
         const shared = join(home, ".agents/skills", skill);
         expect(existsSync(join(shared, "SKILL.md"))).toBe(true);
-        expect(lockfile.skills[skill]).toMatchObject({ linkMode: "symlink" });
+        expect(lockfile.skills[skill]).toMatchObject({ linkMode: "symlink", ownership: "bundled" });
         for (const native of [".codex/skills", ".gemini/antigravity-cli/skills", ".claude/skills"]) {
           const projection = join(home, native, skill);
           expect(lstatSync(projection).isSymbolicLink()).toBe(true);
@@ -524,6 +526,34 @@ print(json.dumps({"commands": len(commands)}))
       rmSync(home, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("keeps an edited user-owned skill when installers encounter a bundled name", () => {
+    const home = mkdtempSync(join(tmpdir(), "agent-bridge-skill-collision-"));
+    try {
+      const name = "workstream-delegation";
+      const shared = join(home, ".agents/skills", name);
+      const skillFile = join(shared, "SKILL.md");
+      const lockfile = join(home, ".agents/.skill-lock.json");
+      mkdirSync(shared, { recursive: true });
+      const original = `---\nname: ${name}\ndescription: Local instructions\n---\n`;
+      writeFileSync(skillFile, original);
+      projectUserSkillGlobal(name, { homeDir: home, repoRoot: join(home, "previous-release") });
+      const registered = readFileSync(lockfile, "utf8");
+      const edited = original + "\nLocal edits.\n";
+      writeFileSync(skillFile, edited);
+
+      runSkillManager(home, "install", name, "--force", "--keep-user-owned");
+      runSkillManager(home, "verify", name, "--keep-user-owned");
+      const reconciliation = JSON.parse(runSkillManager(home, "reconcile-bundled"));
+      expect(reconciliation.userOwned).toContain(name);
+      expect(readFileSync(skillFile, "utf8")).toBe(edited);
+      expect(readFileSync(lockfile, "utf8")).toBe(registered);
+      const projection = join(home, ".codex/skills", name);
+      expect(resolve(dirname(projection), readlinkSync(projection))).toBe(shared);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 
   it("propagates a shared-skill manager failure so exact-release installation fails", () => {
     const result = probe(`
