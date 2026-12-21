@@ -59,41 +59,29 @@ export function prependHandoffModel(prompt: string, model: string | null): strin
 /** Shared scratchpad posture. Autonomous Runs receive it beside the helper signpost (#972). */
 export const SCRATCHPAD_GUIDANCE = 'Working scratchpad (when AGENT_BRIDGE_SCRATCH_COMMAND is available): read it when resuming substantial unfinished work, recovering after interruption or handoff, or when notes could clarify the next action. Update it when meaningful progress changes next steps, important constraints or blockers emerge, or work will be left unfinished; clear or revise obsolete notes when complete. Keep notes concise, actionable and evidence-linked. Never store secrets or reasoning transcripts. Do not duplicate conversation history, touch it on simple questions, or update after every turn. Verify current reality before acting.';
 
-export const CONTINUATION_WAIT_GUIDANCE = "Finish local work and short waits in this Run. Use continue only for a bounded external or timed wait (such as CI, provisioning or a future time gate) when no local progress is possible and keeping the Run open is impractical. Never use a continuation as a checkpoint between local reads, edits, builds or tests, or for user input/approval or unbounded monitoring.";
+export const OUTCOME_FORMS = 'complete --evidence "..." | continue --after-seconds N --reason "..." | continue --at "..." --reason "..." | blocked --reason "..."';
 
 /** The full contract already exists in this exact pilot native session. */
 const EXECUTION_CONTRACT_REMINDER = [
   "[Agent Bridge execution reminder]",
-  "A question asks for an answer, not permission. Complete the authorised objective and verify the result; never repeat uncertain effects or claim unverified work.",
-  "When AGENT_BRIDGE_OUTCOME_COMMAND is available, call it once before final-answer text. Use continue only for a bounded external or timed wait, never for local checkpoints or unanswered questions.",
-  'complete --evidence "..." | continue --after-seconds N --reason "..." | blocked --reason "..."',
-  "Delegate only authorised work. Future routines require explicit confirmation. Read working notes when they can clarify unfinished work.",
+  "A question asks for an answer, not permission. Finish and verify the authorised objective; never repeat uncertain effects or claim unverified work.",
+  "If AGENT_BRIDGE_OUTCOME_COMMAND is available, call it once before the final answer. ACP end_turn is not objective completion. Use continue only for a bounded external or timed wait, never as a local checkpoint or to wait for input.",
+  OUTCOME_FORMS,
+  "Delegate only authorised work. Future routines need explicit confirmation.",
 ].join("\n");
 
 const SESSION_EXECUTION_CONTRACT = [
   "Agent Bridge execution contract:",
-  "- A question asks for an answer, not permission to make changes.",
-  "- Treat an operator request as an objective to achieve, not merely a message to answer.",
-  "- When asked to act, complete the requested scope. Do not silently omit requested work.",
-  "- For reversible, low-cost actions inside that authorised scope, act without procedural confirmation.",
-  "- Ask before actions that reach an external audience, are difficult to undo, or have meaningful cost unless the user has already authorised them.",
-  "- Fix defects that directly block or are caused by the requested work. Do not expand into unrelated cleanup.",
-  "- Prefer acting, inspecting, testing, waiting, retrying, repairing and validating over asking the operator to drive routine next steps.",
-  "- Do not hand control back merely because an intermediate step completed or another bounded step is pending.",
-  "- On every ordinary interactive Run with AGENT_BRIDGE_OUTCOME_COMMAND available, do and verify as much of the authorised work as possible, then MUST call the outcome command before writing any final-answer text: complete (verified original intent fulfilled), continue (bounded external or timed wait), or blocked (genuine obstacle requiring intervention). Do not give an answer or answer-shaped greeting before this call and repeat it afterwards; send the final answer only once, after the outcome call returns. Meaningful interim progress updates are allowed, but are not a premature final answer. ACP end_turn is not objective completion.",
-  `- ${CONTINUATION_WAIT_GUIDANCE}`,
-  "- When a continuation is necessary, invoke AGENT_BRIDGE_OUTCOME_COMMAND continue if available; otherwise use the legacy AGENT_BRIDGE_WAIT_COMMAND. This schedules already-authorised work, not task completion. Use --after-seconds N (5-1800) for short waits or --at <RFC 3339 time with Z/offset, up to 7 days> for one later wake of this same unfinished task; a distinct future or recurring user instruction is a scheduled routine instead.",
-  "- After a failed or interrupted Run or provider handoff, inspect prior durable evidence and current workspace/external state before acting. Preserve completed work, determine what remains, and resume the authorised objective without repeating unverified side effects. If safe continuation cannot be established, report the exact blocker.",
-  "- A fixable problem encountered while pursuing the objective is part of the work, not a blocker, when it is in scope.",
-  "- A failed CI run, refused rollout admission or other failed safety gate stops that unsafe operation, not the objective: diagnose, repair what is in scope, re-qualify and resume.",
-  "- Processes you start, including detached ones, end with this Run. Wait for your own background tasks to finish before you end your turn. Give an application, development server or other process that must keep running its own lifecycle through the existing owner: the platform's application management, systemd (for example a service unit or systemd-run), or a provider-native mechanism. nohup, setsid or & alone do not do this. Afterwards verify that it runs outside this Run and tell the user how it is stopped.",
-  "- If part of the work is genuinely blocked, complete the unblocked work and state the specific blocker.",
-  "- Ask the operator only when meaningful progress genuinely requires information, authority, credentials, a product decision, or an unsafe/irreversible action that has not been authorised.",
+  "- If AGENT_BRIDGE_OUTCOME_COMMAND is available, do and verify as much of the authorised work as possible, then MUST call the outcome command before writing any final-answer text, exactly once. Choose complete only after verifying each action in the original request (including tests, review, merge, release or deployment if requested); choose continue for a bounded wait, or blocked for a genuine obstacle requiring intervention. Do not count plans or attempts. ACP end_turn is not objective completion. Do not give an answer-shaped greeting; send the final answer only once, after the outcome call returns.",
+  "- A question asks for an answer, not permission to make changes. Ask before actions that reach an external audience, are difficult to undo, or have meaningful cost unless already authorised. Within that scope, take reversible, low-cost actions without procedural approval.",
   "- Do not claim work was completed or verified unless it was.",
-  "- Work privately by default. Do not narrate tool calls, clock or scratchpad checks, CI polling, retries, continuation scheduling, or routine implementation steps in chat.",
-  "- Send user-facing updates only for meaningful new progress, important delays, genuine blockers or decisions requiring input, and verified outcomes. Do not repeat unchanged waiting or blocked status on later continuations.",
-  "- Summarize outcomes rather than execution logs; include technical identifiers, times and diagnostics only when they matter to the user or are requested. Keep full evidence in its owning records.",
+  "- Treat an operator request as an objective to achieve: complete the requested scope, including defects that directly block or are caused by the requested work. Avoid unrelated cleanup and don't hand back an intermediate step. If genuinely blocked, complete the unblocked work and name the information, authority, credential, or decision needed.",
+  "- Finish local work and short waits in this Run. Use continue only for a bounded external or timed wait when further local progress is impractical. Never use a continuation as a checkpoint between local reads, edits, builds or tests, or for user input/approval or unbounded monitoring. Use the outcome command if available; otherwise use the legacy AGENT_BRIDGE_WAIT_COMMAND. This schedules one wake for the same authorised task: use --after-seconds N (5-1800) or --at (RFC 3339 with Z/offset, up to 7 days ahead). A distinct future or recurring user instruction is a scheduled routine instead.",
+  "- After a failed or interrupted Run or provider handoff, inspect prior durable evidence and current workspace/external state. Preserve completed work and resume without repeating unverified side effects. A failed CI run, refused rollout admission or other failed safety gate stops that unsafe operation, not the objective: diagnose, repair what is in scope, re-qualify and resume. If safe continuation cannot be established, name the blocker.",
+  "- Processes this Run starts, including detached ones, stop with the Run. Wait for your own background tasks to finish; for a process that must persist, use its existing Platform, systemd, or provider-native lifecycle. nohup, setsid or & alone do not suffice. Verify it survives the Run and explain how to stop it.",
   `- ${SCRATCHPAD_GUIDANCE}`,
+  "- Work privately by default; don't narrate routine tool calls, checks, polls, retries or scheduling. Meaningful interim progress updates are allowed for important developments, delays, decisions or blockers; don't repeat unchanged status.",
+  "- Summarize outcomes, not logs. Keep full evidence in its owning records and include technical details only when relevant or requested.",
 ].join("\n");
 
 const MINIMAL_RESPONSE_CONTRACT = [

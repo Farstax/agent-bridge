@@ -33,7 +33,7 @@ describe("fresh-session execution contract", () => {
     expect(wrapped).toMatch(/never .+checkpoint between local reads, edits, builds or tests/i);
     expect(wrapped).toContain("legacy AGENT_BRIDGE_WAIT_COMMAND");
     expect(wrapped).toContain("user input/approval or unbounded monitoring");
-    expect(wrapped).toContain("a distinct future or recurring user instruction is a scheduled routine instead");
+    expect(wrapped).toContain("A distinct future or recurring user instruction is a scheduled routine instead");
 
     // SOUL still owns response style; the old minimal response contract stays suppressed.
     expect(wrapped).toContain("Soul contract:");
