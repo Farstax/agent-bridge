@@ -98,7 +98,7 @@ const RELEASE_LOCKED_ACP_REGISTRY_ENTRIES: Readonly<Partial<Record<ProviderId, A
   agy: {
     id: "antigravity-acp",
     name: "Google Antigravity",
-    version: "1.5.30",
+    version: "1.6.1",
     description: "Official Google Antigravity CLI ACP",
     website: "https://antigravity.google/docs/cli/acp",
     authors: ["Google LLC"],
@@ -107,9 +107,9 @@ const RELEASE_LOCKED_ACP_REGISTRY_ENTRIES: Readonly<Partial<Record<ProviderId, A
     distribution: {
       binary: {
         "linux-x86_64": {
-          archive: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_linux_x64.tar.gz",
+          archive: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_x64.tar.gz",
           // Qualification-time pin from the exact versioned vendor URL; Google did not publish this digest.
-          sha256: "716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060",
+          sha256: "773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b",
           cmd: "./agy",
           args: ["acp"],
         },

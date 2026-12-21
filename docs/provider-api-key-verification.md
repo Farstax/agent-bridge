@@ -35,8 +35,8 @@ There is no native CLI fallback.
 ## Pinned adapter discovery
 
 Read-only discovery used isolated temporary homes and no prompts or real keys.
-Antigravity 1.5.30 (archive SHA256
-716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060)
+Antigravity 1.6.1 (archive SHA256
+773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b)
 advertises oauth-personal, gemini-api-key and agent-platform. It accepts a dummy
 key in authenticate without validating that key. This does not prove genuine
 key-only inference; verification remains unsupported pending that proof.
