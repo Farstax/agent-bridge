@@ -308,6 +308,9 @@ describe("BridgeEngine", () => {
     it("keeps pointers to scoped helpers in compact prompts without repeating the full instructions", async () => {
       const [fresh, compact] = await exerciseContract([{}, { session: "native-pilot" }], true);
       expect(fresh).toContain("[Agent Bridge outcome]");
+      const workstreams = fresh.match(/\[Agent Bridge Workstreams\][^\n]*/)?.[0];
+      expect(workstreams).toContain('{"resumeOn":"report"}');
+      expect(workstreams).toContain('{"resumeOn":"both"}');
       expect(compact).toContain("[Agent Bridge Workstreams]");
       expect(compact).toContain("[Agent Bridge scheduled routines]");
       expect(compact).toContain('"$AGENT_BRIDGE_SCRATCH_COMMAND" read');
