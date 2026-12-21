@@ -103,8 +103,22 @@ cross-surface routing, separate collaboration grants or synthetic native
 conversations. Independent tasks can select provider/model/effort and existing
 or fresh session context without overwriting destination preferences; fresh
 context retains durable specialist knowledge and workspace instructions.
-Questions and reports are passive by default; explicit correlated resumption
-uses ordinary admission. The reason for the same-surface restriction is that
+Questions and reports are passive if `resumeOn` is omitted. When the
+originating Workstream will act on the result, opt into a report wake:
+
+```sh
+"$AGENT_BRIDGE_WORKSTREAM_COMMAND" delegate OPERATION_ID SESSION_ID "Review the change" '{"resumeOn":"report"}'
+```
+
+Use `"both"` if the delegate might need to ask a question, or `"question"`
+for questions only. The optional fifth argument is one JSON object; include
+any task-scoped `provider`, `model`, `effort`, or `context` options there too.
+Omit `resumeOn` for fire-and-forget work and use `inbox` to read passive
+messages. A report can contain a failure or an uncertain outcome. A wake
+resumes the originating objective with evidence, not additional authority;
+it uses ordinary admission, does not interrupt active work, and honours Stop.
+
+The reason for the same-surface restriction is that
 cross-surface collaboration provides no required user benefit and would add
 authority and delivery machinery. The current acceptance contract and
 remaining installed evidence are tracked in [#1350](https://github.com/Farstax/agent-bridge/issues/1350) and [#1357](https://github.com/Farstax/agent-bridge/issues/1357).
