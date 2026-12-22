@@ -14,7 +14,11 @@ import { configuredOutwardProviderChain, interactiveChainKinds } from "./provide
 import { getStoredCliPreference } from "./interactiveBot.js";
 import type { BotKind } from "./types.js";
 import type { RunCompletedEvent } from "./events/types.js";
-import type { ConversationIdentity } from "./conversationIdentity.js";
+import {
+  nativeConversationId as nativeId, nativeConversationObservationKey as nativeEvidenceKey,
+  type ConversationIdentity,
+} from "./conversationIdentity.js";
+import { TelegramChatDestinations } from "./telegramChatDestinations.js";
 import { createOutwardWorkstream, updateOutwardWorkstream, cleanupArchivedWorkstream, selectOutwardWorkstreamProvider, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
 import { lookupProviderSession, persistProviderSession, clearWorkstreamTaskSessions } from "./providers/sessionRuntime.js";
 import { deleteConversationDirectory } from "./conversationDirectory.js";
@@ -81,12 +85,16 @@ interface NativeEvidence {
 }
 type CollaborationConversation = OutwardAcpSessionRecord & { native?: NativeEvidence & { surfaceIdentity: string } };
 
-const nativeId = (surface: string, chatKey: string) => "native:" + JSON.stringify([surface, chatKey]);
-const nativeEvidenceKey = (id: string) => "collaboration-conversation:" + id;
 const nativeRunKey = (id: string) => "collaboration-run:" + id;
 const nativeSurface = /^(telegram:interactive|discord:interactive|slack:[^:]+:[^:]+)$/;
 
-function nativeChatKey(surface: string, delivery: Pick<NativeEvidence, "chatId" | "chatType" | "threadId">): string {
+function nativeChatKey(db: BridgeDb, surface: string, delivery: Pick<NativeEvidence, "chatId" | "chatType" | "threadId">): string {
+  if (surface === "telegram:interactive" && delivery.chatType === "supergroup" && !delivery.threadId) {
+    const id = Number(delivery.chatId);
+    if (id < 0 && Number.isSafeInteger(id) && String(id) === delivery.chatId) {
+      return new TelegramChatDestinations(db, surface).canonical(id);
+    }
+  }
   return delivery.threadId && !(surface.startsWith("slack:") && delivery.chatType === "private")
     ? delivery.chatId + ":" + delivery.threadId : delivery.chatId;
 }
@@ -104,7 +112,7 @@ function nativeConversations(db: BridgeDb, id: string): CollaborationConversatio
     if (!nativeSurface.test(surfaceIdentity) || typeof chatKey !== "string" || !chatKey || nativeId(surfaceIdentity, chatKey) !== id) return [];
     const { previous = [], ...latest } = JSON.parse(db.getSetting(nativeEvidenceKey(id)) ?? "null") as NativeEvidence & { previous?: NativeEvidence[] };
     return [latest, ...previous].filter(e => typeof e.actorId === "string" && typeof e.chatId === "string" &&
-      typeof e.chatType === "string" && nativeChatKey(surfaceIdentity, e) === chatKey &&
+      typeof e.chatType === "string" && nativeChatKey(db, surfaceIdentity, e) === chatKey &&
       canonicalWorkspace(e.workspace) && currentNativeActorAllowed(surfaceIdentity, e.actorId))
       .map(e => ({ sessionId: id, conversationId: chatKey, cwd: e.workspace, createdAt: "", native: { ...e, surfaceIdentity } }));
   } catch { return []; }
@@ -116,7 +124,7 @@ export function observeNativeCollaboration(db: BridgeDb, turn: InteractiveTurnIn
   try { workspace = realpathSync(workspace); } catch { return; }
   const evidence: NativeEvidence = { workspace, actorId: turn.actorId, chatId: String(turn.delivery.chatId),
     chatType: turn.delivery.chatType, ...(turn.threadId ? { threadId: turn.threadId } : {}) };
-  if (!canonicalWorkspace(workspace) || nativeChatKey(turn.surfaceIdentity, evidence) !== turn.chatKey) return;
+  if (!canonicalWorkspace(workspace) || nativeChatKey(db, turn.surfaceIdentity, evidence) !== turn.chatKey) return;
   const id = nativeId(turn.surfaceIdentity, turn.chatKey);
   db.runInTransaction(() => {
     // Keep the latest observation in the existing shape for rollback. Other
@@ -153,7 +161,7 @@ export function bindNativeCollaborationRun(db: BridgeDb, surface: string, chatKe
   if (!native || (expectedWorkspace !== undefined && native.workspace !== expectedWorkspace)) return;
   try { if (native.workspace !== realpathSync(workspace)) return; } catch { return; }
   const coordinates = { chatId: String(chatId), chatType, ...(threadId == null ? {} : { threadId: String(threadId) }) };
-  if (native.chatId === coordinates.chatId && native.chatType === chatType && nativeChatKey(surface, coordinates) === chatKey)
+  if (native.chatId === coordinates.chatId && native.chatType === chatType && nativeChatKey(db, surface, coordinates) === chatKey)
     db.setSetting(nativeRunKey(id), JSON.stringify({ runId, actorId: native.actorId, workspace: native.workspace, delivery: coordinates }));
 }
 

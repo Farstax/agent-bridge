@@ -6,6 +6,7 @@
 
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb } from "./db.js";
 import { collaborationTaskExecution } from "./workstreamCollaboration.js";
+import type { TelegramChatDestinations } from "./telegramChatDestinations.js";
 import type { TelegramUpdate } from "./types.js";
 import { buildTelegramCommands } from "./commands.js";
 import { ProviderFallbackChain, prepareProviderHandoff } from "./providerFallback.js";
@@ -213,6 +214,18 @@ export function isAuthorizedInteractiveUpdate(
   const userId = update.message?.from?.id ?? update.callback_query?.from?.id;
   if (userId == null) return false;
   return allowedUserIds.has(String(userId));
+}
+
+/** undefined is an unauthorised actor; null is authorised without a chat. */
+export function resolveAuthorizedTelegramChatKey(
+  update: TelegramUpdate,
+  allowedUserIds: ReadonlySet<string>,
+  destinations: Pick<TelegramChatDestinations, "canonical">,
+): string | null | undefined {
+  if (!isAuthorizedInteractiveUpdate(update, allowedUserIds)) return undefined;
+  const message = update.message ?? update.callback_query?.message;
+  return message?.chat.type === "supergroup" && message.message_thread_id == null
+    ? destinations.canonical(message.chat.id) : resolveUpdateChatKey(update);
 }
 
 export function describeInteractiveUpdateForLog(update: TelegramUpdate): InteractiveUpdateLogSummary {

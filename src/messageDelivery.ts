@@ -1,3 +1,4 @@
+import { isTelegramMigrationRejection } from "./telegram.js";
 import { toTelegramEntitiesText } from "./render.js";
 import { toUserMessage, CliTimeoutError } from "./cli.js";
 import { surfaceCapabilities, type MessagingPlatform } from "./platform.js";
@@ -118,7 +119,7 @@ export async function sendTelegramMessage({
         // Only a definite HTTP rejection (unsupported/invalid rich message) may
         // fall through to card-style delivery; an ambiguous failure could have
         // been applied remotely and a second send would duplicate the answer.
-        if (!isDefiniteDeliveryRejection(error)) throw error;
+        if (!isDefiniteDeliveryRejection(error) || isTelegramMigrationRejection(error)) throw error;
       }
     }
   }
@@ -310,6 +311,7 @@ export async function sendMessageWithProgress({
     && capabilities.previewStreaming && capabilities.editMessages && capabilities.deleteMessages
     && typeof client.deleteMessage === "function";
   let answerPreviewMessageId: number | null = null;
+  let answerPreviewChatId = chatId;
   let answerPreviewText = "";
   let answerPreviewDirty = false;
   let answerPreviewPending = false;
@@ -319,6 +321,7 @@ export async function sendMessageWithProgress({
   const answerPreviewUpdates: Promise<unknown>[] = [];
 
   let progressMsgId: number | string | null = null;
+  let progressChatId = chatId;
   let progressPublishPending = false;
   let progressTimer: NodeJS.Timeout | null = null;
   let pendingProgressText: string | null = null;
@@ -352,11 +355,12 @@ export async function sendMessageWithProgress({
         const messageId = sent?.result?.message_id ?? sent?.id;
         if (typeof messageId !== "number" && typeof messageId !== "string") return;
         progressMsgId = messageId;
+        progressChatId = sent?.result?.chat?.id ?? chatId;
       } else {
         await client.editMessageText({
-          chat_id: chatId,
-          message_id: progressMsgId,
           ...body,
+          chat_id: progressChatId,
+          message_id: progressMsgId,
           text,
         });
       }
@@ -429,7 +433,7 @@ export async function sendMessageWithProgress({
     const messageId = progressMsgId;
     if (typeof client.deleteMessage === "function" && capabilities.deleteMessages) {
       try {
-        await client.deleteMessage({ chat_id: chatId, message_id: messageId });
+        await client.deleteMessage({ chat_id: progressChatId, message_id: messageId });
         if (progressMsgId === messageId) progressMsgId = null;
         return;
       } catch {
@@ -438,7 +442,7 @@ export async function sendMessageWithProgress({
     }
     if (!capabilities.editMessages) return;
     try {
-      await client.editMessageText({ chat_id: chatId, message_id: messageId, ...body, text: "Stopped." });
+      await client.editMessageText({ ...body, chat_id: progressChatId, message_id: messageId, text: "Stopped." });
       lastSentPreviewText = "Stopped.";
     } catch {
       /* transient cleanup failure must not fail the Run */
@@ -472,9 +476,11 @@ export async function sendMessageWithProgress({
         const messageId = sent?.result?.message_id;
         if (typeof messageId !== "number") throw new Error("Telegram preview message ID missing");
         answerPreviewMessageId = messageId;
+        answerPreviewChatId = sent?.result?.chat?.id ?? chatId;
       } else {
         await client.editMessageText({
           ...previewBody,
+          chat_id: answerPreviewChatId,
           message_id: answerPreviewMessageId,
         });
       }
@@ -542,7 +548,7 @@ export async function sendMessageWithProgress({
     if (answerPreviewMessageId == null || typeof client.deleteMessage !== "function") return;
     const messageId = answerPreviewMessageId;
     try {
-      await client.deleteMessage({ chat_id: chatId, message_id: messageId });
+      await client.deleteMessage({ chat_id: answerPreviewChatId, message_id: messageId });
     } catch (error) {
       if (strict) throw new PreviewCleanupError(error);
       console.warn(`[${kind}] failed to remove a late abandoned answer preview`, error);
@@ -642,8 +648,8 @@ export async function sendMessageWithProgress({
       && routeNativeLayout(text, { documentEnabled: documentFallbackEnabled() }).kind === "plain") {
       try {
         await client.editMessageText({
-          chat_id: chatId,
           ...body,
+          chat_id: answerPreviewChatId,
           message_id: answerPreviewMessageId,
           ...renderAnswerPreview(text),
         });
@@ -675,7 +681,7 @@ export async function sendMessageWithProgress({
     }
     if (progressMsgId != null && typeof client.deleteMessage === "function" && capabilities.deleteMessages) {
       try {
-        await client.deleteMessage({ chat_id: chatId, message_id: progressMsgId });
+        await client.deleteMessage({ chat_id: progressChatId, message_id: progressMsgId });
         progressMsgId = null;
       } catch {
         /* stale transient cleanup is best-effort before normal final delivery */
