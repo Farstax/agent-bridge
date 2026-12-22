@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { helperErrorMessage } from "../src/db/helperError.js";
 import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
 import {
@@ -71,7 +72,7 @@ if (process.argv[1] && /agent-bridge-scratch\.ts$/.test(process.argv[1])) {
   try {
     process.stdout.write(runAgentBridgeScratch(process.argv.slice(2)) + "\n");
   } catch (error) {
-    process.stderr.write(`agent-bridge-scratch: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.stderr.write(`agent-bridge-scratch: ${helperErrorMessage(error)}\n`);
     process.exit(1);
   }
 }
