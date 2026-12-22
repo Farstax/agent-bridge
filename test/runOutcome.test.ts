@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -51,6 +52,56 @@ describe("Run-scoped provider outcomes", () => {
     expect(readRunOutcome(reopened, "run-1")).toEqual({ status: "complete", detail: "verified tests" });
     reopened.close();
   });
+
+  it("waits for a short competing writer and records a single outcome and matching wake", async () => {
+    const { db, env, path } = setup();
+    // Use another process to release the WAL write lock while the real helper
+    // is synchronously waiting in better-sqlite3.
+    const writer = spawn(process.execPath, ["-e", `
+      const Database = require("better-sqlite3");
+      const db = new Database(process.argv[1], { fileMustExist: true });
+      db.exec("BEGIN IMMEDIATE");
+      process.stdout.write("locked");
+      setTimeout(() => { db.exec("COMMIT"); db.close(); }, 2000);
+    `, path], { cwd: process.cwd(), stdio: ["ignore", "pipe", "inherit"] });
+    const finished = once(writer, "exit");
+    try {
+      const [locked] = await once(writer.stdout!, "data");
+      expect(String(locked)).toBe("locked");
+      const args = ["continue", "--after-seconds", "60", "--reason", "waiting for result"];
+      expect(requestAgentBridgeOutcome(args, env)).toMatch(/Continuation scheduled/);
+      expect(await finished).toEqual([0, null]);
+      expect(readRunOutcome(db, "run-1")).toEqual({ status: "continue", detail: "waiting for result" });
+      const wakes = listRunContinuations(db);
+      expect(wakes).toHaveLength(1);
+      expect(requestAgentBridgeOutcome(args, env)).toMatch(/already scheduled/);
+      expect(listRunContinuations(db)).toEqual(wakes);
+    } finally {
+      if (writer.exitCode === null && writer.signalCode === null) writer.kill();
+      await finished;
+      db.close();
+    }
+  }, 15_000);
+
+  it("fails a persistently busy outcome helper with retry guidance and no partial disposition", () => {
+    const { db, env } = setup();
+    const args = ["continue", "--after-seconds", "60", "--reason", "waiting for result"];
+    db.raw.exec("BEGIN IMMEDIATE");
+    try {
+      const result = spawnSync(process.execPath, ["--import", "tsx", "scripts/agent-bridge-outcome.ts", ...args], {
+        cwd: process.cwd(), env: { ...process.env, ...env }, encoding: "utf8", timeout: 15_000,
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toMatch(/SQLITE_BUSY.*retry the helper/i);
+      expect(readRunOutcome(db, "run-1")).toBeNull();
+      expect(listRunContinuations(db)).toEqual([]);
+    } finally {
+      db.raw.exec("ROLLBACK");
+      db.close();
+    }
+  }, 20_000);
 
   it("persists an unfinished disposition and schedules an existing bounded wake atomically", () => {
     const { db, env } = setup();

@@ -205,14 +205,15 @@ function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): Colla
 }
 
 export function discoverWorkstreams(db: BridgeDb, authority: CollaborationRunAuthority): Array<{ sessionId: string; title: string | null }> {
-  return db.runInTransaction(() => {
+  // Authority and discovery share one read snapshot, not the writer slot.
+  return db.raw.transaction(() => {
     const source = activeSource(db, authority);
     const candidates = source.native
       ? [...new Map(nativeConversationsOnSurface(db, source.native.surfaceIdentity).filter(s => s.cwd === source.cwd).map(s => [s.sessionId, s])).values()]
       : new OutwardAcpSessionRepository(db.raw).list(source.cwd);
     return candidates.filter(session => session.sessionId !== source.sessionId)
       .map(session => ({ sessionId: session.sessionId, title: session.title ?? null }));
-  });
+  })();
 }
 
 function operationPayload(authority: CollaborationRunAuthority, source: CollaborationConversation,
@@ -875,7 +876,8 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
     const [command, operationId, targetSessionId, prompt] = args;
     if (command === "list" && args.length === 1) return JSON.stringify(discoverWorkstreams(db, authority));
     if (command === "inbox" && args.length === 1) {
-      return JSON.stringify(db.runInTransaction(() => listCollaborationMessages(db, activeSource(db, authority))));
+      // The read-only authority check and report projection share one snapshot.
+      return JSON.stringify(db.raw.transaction(() => listCollaborationMessages(db, activeSource(db, authority)))());
     }
     if ((command === "create" && (args.length === 3 || args.length === 4)) ||
         (command === "configure" && (args.length === 4 || args.length === 5)) ||

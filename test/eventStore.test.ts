@@ -73,6 +73,63 @@ describe("EventStore", () => {
     clearRunTelemetry(runId);
   });
 
+  it.each(["list", "inbox"])("reads the authorised Workstream %s while another WAL connection holds a writer lock", async (command) => {
+    db.close();
+    rmSync(dbPath, { force: true });
+    db = openDb(dbPath, { databaseRole: "interactive" });
+    const { EventStore } = await import("../src/events/store.js");
+    const { type } = await import("../src/events/types.js");
+    const { OutwardAcpSessionRepository } = await import("../src/repositories/outwardAcpSessionRepository.js");
+    const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+    const { recordRunOutcome } = await import("../src/runOutcome.js");
+    const { realpathSync } = await import("node:fs");
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const cwd = realpathSync(tmpdir());
+    const source = sessions.create({ sessionId: "origin", conversationId: "acp:origin", cwd });
+    const target = sessions.create({ sessionId: "specialist", conversationId: "acp:specialist", cwd });
+    const origin = { surfaceIdentity: "acp:outward", chatKey: source.conversationId };
+    const destination = { surfaceIdentity: "acp:outward", chatKey: target.conversationId };
+    const originLane = db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(db, origin).admitRun("origin-run", origin.chatKey, "codex", { handle: originLane, ids: [] });
+    const env = {
+      AGENT_BRIDGE_CONTEXT_DB: dbPath, AGENT_BRIDGE_RUN_ID: "origin-run", AGENT_BRIDGE_PROVIDER: "codex",
+      AGENT_BRIDGE_OUTWARD_SESSION_ID: source.sessionId, AGENT_BRIDGE_SURFACE_IDENTITY: originLane.surface,
+      AGENT_BRIDGE_CHAT_KEY: originLane.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: originLane.serviceId,
+      AGENT_BRIDGE_LOCK_RUN_ID: originLane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: originLane.acquisitionId,
+    };
+    const task = JSON.parse(requestWorkstreamCollaboration(["delegate", "review", target.sessionId, "review changes"], env));
+    const lane = db.acquireLock(destination.surfaceIdentity, destination.chatKey)!;
+    const row = db.claimNextPendingMsg(lane)!;
+    const store = new EventStore(db, destination);
+    store.admitRun("review-run", destination.chatKey, "codex", { handle: lane, ids: [row.id] });
+    recordRunOutcome(db, { runId: "review-run", ...destination, provider: "codex", status: "complete", detail: "verified", lock: lane });
+    store.queueCompleted(type.runCompleted({ runId: "review-run", bot: "codex", chatId: target.sessionId,
+      chatKey: destination.chatKey, text: "review result marker", sessionId: "specialist-native" }));
+    expect(EventStore.settleAcceptedRun(db, { lane, runId: "review-run", pendingIds: [row.id],
+      correlationKeys: [row.scheduledOccurrenceKey!], terminal: { status: "done", store } })).toMatchObject({ kind: "terminal" });
+
+    // This fixture connection owns the only writer slot throughout the helper call.
+    // Its uncommitted revocation must not change the reader's committed snapshot.
+    expect(db.raw.pragma("journal_mode", { simple: true })).toBe("wal");
+    db.raw.exec("BEGIN IMMEDIATE");
+    try {
+      db.setSetting("outward-stop-fence:" + origin.chatKey, "stopping");
+      const result = JSON.parse(requestWorkstreamCollaboration([command], env));
+      if (command === "list") {
+        expect(result).toEqual([{ sessionId: target.sessionId, title: null }]);
+      } else {
+        expect(result).toEqual([expect.objectContaining({ id: "collaboration-report:" + task.receiptId,
+          text: expect.stringContaining("review result marker") })]);
+      }
+      expect(() => requestWorkstreamCollaboration([command], { ...env, AGENT_BRIDGE_LOCK_ACQUISITION_ID: "forged" }))
+        .toThrow(/active authorised/);
+      db.raw.exec("COMMIT");
+    } finally {
+      if (db.raw.inTransaction) db.raw.exec("ROLLBACK");
+    }
+    expect(() => requestWorkstreamCollaboration([command], env)).toThrow(/active authorised/);
+  }, 15_000);
+
   it.each(["failed", "continued", "cancelled-wake", "cancelled-successor", "capacity", "capacity-expired"])("correlates a delegated Workstream through %s settlement", async (outcome) => {
     db.close();
     rmSync(dbPath, { force: true });
@@ -229,7 +286,32 @@ describe("EventStore", () => {
       }
       recordRunOutcome(db, { runId: "successor", ...identity, provider: "codex", status: "complete", detail: "check finished", lock: successorLane });
       successor.queueCompleted(type.runCompleted({ runId: "successor", bot: "codex", chatId: target.sessionId, chatKey: identity.chatKey, text: "final result", sessionId: "specialist-native" }));
-      expect(EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [], correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken, terminal: { status: "done", store: successor } })).toEqual({ kind: "terminal", status: "done" });
+      const writer = openDb(dbPath, { databaseRole: "interactive" });
+      const initialTimeout = Number(db.raw.pragma("busy_timeout", { simple: true }));
+      let settlementRetries = 0;
+      try {
+        // Shorten the fixture's wait only, forcing actual SQLITE_BUSY before
+        // releasing the competing writer. The production retry owns settlement,
+        // not a second provider invocation or an intermediate report.
+        db.raw.pragma("busy_timeout = 0");
+        writer.raw.exec("BEGIN IMMEDIATE");
+        await EventStore.settleAcceptedRunToTerminal(db, successorLane, "successor",
+          () => EventStore.settleAcceptedRun(db, { lane: successorLane, runId: "successor", pendingIds: [],
+            correlationKeys: ["run-continuation:v1:" + claim.id], claimToken: claim.claimToken,
+            terminal: { status: "done", store: successor } }),
+          (_attempt, error) => {
+            expect(error).toMatchObject({ code: "SQLITE_BUSY" });
+            expect(db.getRun("successor")?.status).toBe("running");
+            expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "run_created", run_id: "successor" });
+            expect(listQueuedDisplay(db, source.sessionId)).toEqual([]);
+            settlementRetries++;
+            writer.raw.exec("COMMIT");
+          });
+        expect(settlementRetries).toBe(1);
+      } finally {
+        writer.close();
+        db.raw.pragma("busy_timeout = " + initialTimeout);
+      }
       expect(db.getEventReceipt(receipt.id)).toMatchObject({ status: "completed", result_reference: "successor", payload_json: JSON.stringify({ ...JSON.parse(payload), configurationRunId: "successor" }) });
       assertReport("complete", "successor", "final result");
       return;
