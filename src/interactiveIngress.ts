@@ -32,6 +32,8 @@ export interface InteractiveTurnInput {
   chatKey: string;
   actorId: string;
   messageId: string;
+  /** A migrated Telegram address can reuse message IDs in one stable lane. */
+  messageIdScope?: string;
   text: string;
   /** Optional parent scope such as a Discord guild; never used as authority. */
   conversationScopeId?: string;
@@ -101,6 +103,8 @@ export function adaptTelegramMessage(message: TelegramMessage, surfaceIdentity: 
     chatKey,
     actorId: String(message.from.id),
     messageId: String(message.message_id),
+    ...(message.chat.type === "supergroup" && message.message_thread_id == null &&
+      chatKey !== String(message.chat.id) ? { messageIdScope: String(message.chat.id) } : {}),
     text: String(message.text ?? message.caption ?? "").trim(),
     ...(message.message_thread_id === undefined ? {} : { threadId: String(message.message_thread_id) }),
     delivery: { chatId: message.chat.id, chatType: message.chat.type ?? "private" },

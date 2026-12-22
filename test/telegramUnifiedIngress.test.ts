@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
+import { TelegramChatDestinations } from "../src/telegramChatDestinations.js";
 import { BridgeEngine } from "../src/engine.js";
-import { dispatchUnifiedTelegramUpdate, handleUnavailableCliUpdate, isAuthorizedInteractiveUpdate } from "../src/interactiveBot.js";
+import { dispatchUnifiedTelegramUpdate, handleUnavailableCliUpdate, isAuthorizedInteractiveUpdate, resolveAuthorizedTelegramChatKey } from "../src/interactiveBot.js";
 import { targetTelegramAbortUpdate } from "../src/telegramCommandTarget.js";
 import { busyMessageModeSettingKey } from "../src/busyMessageMode.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
@@ -214,6 +215,35 @@ describe("unified Telegram callback ingress", () => {
     expect(messageDispatch.mock.calls[0][0].surfaceIdentity).toBe("telegram:antigravity");
     expect(telegram.answerCallbackQuery).not.toHaveBeenCalled();
     db.close();
+  });
+
+  it("does not drop a migrated-chat update that reuses an old message ID in the same lane", async () => {
+    const db = openDb(":memory:");
+    try {
+      const surface = "telegram:interactive";
+      const oldId = -111;
+      const newId = -100222;
+      const telegram = client();
+      const engine = codexEngine(db, telegram, vi.fn());
+      const addresses = new TelegramChatDestinations(db, surface);
+      const stop = async (updateId: number, id: number, type: string) => {
+        const update = {
+          update_id: updateId,
+          message: { message_id: 4, chat: { id, type }, from: { id: 42, first_name: "Owner" }, text: "/stop" },
+        };
+        const key = resolveAuthorizedTelegramChatKey(update, new Set(["42"]), addresses);
+        expect(key).toBe(String(oldId));
+        await dispatchUnifiedTelegramUpdate(update, key!, surface, engine, (turn) => engine.handleInteractiveTurn(turn));
+      };
+
+      await stop(1, oldId, "group");
+      expect(addresses.record(oldId, newId)).toBe(true);
+      await stop(2, newId, "supergroup");
+      await stop(2, newId, "supergroup");
+      expect(telegram.sendMessage.mock.calls.map(([body]: [{ chat_id: number }]) => body.chat_id)).toEqual([oldId, newId]);
+    } finally {
+      db.close();
+    }
   });
 
   it("routes bot-qualified stop and cancel for the current Telegram bot through the canonical cancellation path", async () => {

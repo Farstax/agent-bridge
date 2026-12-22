@@ -3,9 +3,10 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { openDb } from "../src/db.js";
-import { dispatchUnifiedTelegramUpdate } from "../src/interactiveBot.js";
+import { dispatchUnifiedTelegramUpdate, resolveAuthorizedTelegramChatKey } from "../src/interactiveBot.js";
 import { TelegramChatDestinations } from "../src/telegramChatDestinations.js";
 import { admitInteractivePolledUpdate } from "../src/telegramPollAdmission.js";
+import { bindNativeCollaborationRun, nativeCollaborationRunEvidence, observeNativeCollaboration } from "../src/workstreamCollaboration.js";
 import { sendMessageWithProgress, sendTelegramMessage } from "../src/messageDelivery.js";
 import { TelegramClient } from "../src/telegram.js";
 
@@ -115,15 +116,30 @@ describe("TelegramClient", () => {
         message: { chat: { id: newId, type: "supergroup" }, from: { id: 42, first_name: "Owner" }, message_id: 3, text: "follow-up" },
       };
       const authorized = new Set(["42"]);
-      const key = restored.inboundChatKey(incoming, authorized);
-      const dispatch = vi.fn(async () => "committed" as const);
+      const key = resolveAuthorizedTelegramChatKey(incoming, authorized, restored);
+      const dispatch = vi.fn(async (_turn: Parameters<typeof observeNativeCollaboration>[1]) => "committed" as const);
       await dispatchUnifiedTelegramUpdate(incoming, key!, surface, { client: restartedClient, kind: "codex", handleUpdate: vi.fn() }, dispatch);
       expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
         chatKey: String(oldId), delivery: { chatId: newId, chatType: "supergroup" }, actorId: "42",
       }));
-      expect(restored.inboundChatKey(incoming, new Set(["7"]))).toBeUndefined();
-      expect(restored.inboundChatKey({ ...incoming, message: { ...incoming.message, message_thread_id: 25 } }, authorized)).toBe(`${newId}:25`);
-      expect(new TelegramChatDestinations(db, "telegram:other").inboundChatKey(incoming, authorized)).toBe(String(newId));
+      expect(resolveAuthorizedTelegramChatKey(incoming, new Set(["7"]), restored)).toBeUndefined();
+      expect(resolveAuthorizedTelegramChatKey({ ...incoming, message: { ...incoming.message, message_thread_id: 25 } }, authorized, restored)).toBe(`${newId}:25`);
+      expect(resolveAuthorizedTelegramChatKey(incoming, authorized, new TelegramChatDestinations(db, "telegram:other"))).toBe(String(newId));
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "42");
+      vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", undefined);
+      vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", undefined);
+      vi.stubEnv("AGENT_BRIDGE_INSTALLATION_ID", undefined);
+      try {
+        const workspace = process.cwd();
+        observeNativeCollaboration(db, dispatch.mock.calls[0][0], workspace);
+        bindNativeCollaborationRun(db, surface, String(oldId), "run-one", workspace, "42", newId, "supergroup");
+        expect(nativeCollaborationRunEvidence(db, surface, String(oldId), "run-one"))
+          .toMatchObject({ chatId: String(newId), actorId: "42" });
+        bindNativeCollaborationRun(db, surface, String(oldId), "wrong-destination", workspace, "42", -100999, "supergroup");
+        expect(nativeCollaborationRunEvidence(db, surface, String(oldId), "wrong-destination")).toBeUndefined();
+      } finally {
+        vi.unstubAllEnvs();
+      }
       expect(restored.record(newId, -100333)).toBe(false);
     } finally {
       db.close();
@@ -131,7 +147,7 @@ describe("TelegramClient", () => {
     }
   });
 
-  it.each(["history", "admitted-update"] as const)("refuses to merge a migrated chat into a destination with existing %s", async (fixture) => {
+  it.each(["history", "admitted-update", "queued-message", "active-run"] as const)("refuses to merge a migrated chat into a destination with existing %s", async (fixture) => {
     const db = openDb(":memory:");
     const surface = "telegram:interactive";
     const oldId = -111;
@@ -140,6 +156,11 @@ describe("TelegramClient", () => {
       const addresses = new TelegramChatDestinations(db, surface);
       if (fixture === "history") {
         db.addConvTurn(String(newId), "user", "distinct history", "codex", { surfaceIdentity: surface });
+      } else if (fixture === "queued-message") {
+        db.enqueueMsg(surface, String(newId), { prompt: "already queued", chatId: newId, chatType: "supergroup", userId: 42 });
+      } else if (fixture === "active-run") {
+        db.insertRun("distinct-run", { surfaceIdentity: surface, chatKey: String(newId) }, "codex");
+        db.acquireLock(surface, String(newId));
       } else {
         admitInteractivePolledUpdate(db, "codex", {
           update_id: 19,

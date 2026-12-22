@@ -1,8 +1,8 @@
 import type { BridgeDb } from "./db.js";
-import { isAuthorizedInteractiveUpdate, resolveUpdateChatKey } from "./interactiveBot.js";
+import { nativeConversationId, nativeConversationObservationKey } from "./conversationIdentity.js";
+import { conversationDirectorySettingKey } from "./conversationDirectory.js";
 import { listRunContinuations } from "./repositories/runContinuationRecord.js";
 import { listScheduledRoutines } from "./scheduledRoutines.js";
-import type { TelegramUpdate } from "./types.js";
 
 /**
  * A Telegram address may change; the Bridge conversation, Run and queue keys
@@ -22,14 +22,10 @@ export class TelegramChatDestinations {
       this.db.getSetting(this.key("from", current)) === String(chatId) ? current : chatId;
   }
 
-  /** undefined denotes an unauthorized actor; null is authorized without a chat. */
-  inboundChatKey(update: TelegramUpdate, allowedUserIds: ReadonlySet<string>): string | null | undefined {
-    if (!isAuthorizedInteractiveUpdate(update, allowedUserIds)) return undefined;
-    const message = update.message ?? update.callback_query?.message;
-    const direct = resolveUpdateChatKey(update);
-    if (message?.chat.type !== "supergroup" || message.message_thread_id != null) return direct;
-    const oldId = Number(this.db.getSetting(this.key("from", message.chat.id)));
-    return oldId < 0 && Number.isSafeInteger(oldId) && this.resolve(oldId) === message.chat.id ? String(oldId) : direct;
+  /** Chat-scoped identity for a flat supergroup, not a Telegram thread. */
+  canonical(chatId: number): string {
+    const oldId = Number(this.db.getSetting(this.key("from", chatId)));
+    return oldId < 0 && Number.isSafeInteger(oldId) && this.resolve(oldId) === chatId ? String(oldId) : String(chatId);
   }
 
   record(oldId: number, newId: number): boolean {
@@ -41,6 +37,9 @@ export class TelegramChatDestinations {
       if ([oldId, newId].some((id) => this.db.getSetting(this.key("from", id)) !== null ||
           this.db.getSetting(this.key("to", id)) !== null)) return false;
       const key = String(newId);
+      const identity = { surfaceIdentity: this.surface, chatKey: key };
+      if (this.db.getSetting(conversationDirectorySettingKey(identity)) !== null ||
+          this.db.getSetting(nativeConversationObservationKey(nativeConversationId(this.surface, key))) !== null) return false;
       // Never link a destination already owned by another conversation, even
       // if its only evidence is queued, awaiting dispatch, or retained history.
       const status = this.db.getConvStatus(key, this.surface);

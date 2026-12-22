@@ -28,6 +28,7 @@ import {
   buildGlobalInteractiveCommandRegistrations,
   buildChatInteractiveCommandRegistrations,
   resolveMessageThreadId,
+  resolveAuthorizedTelegramChatKey,
   isAuthorizedInteractiveUpdate,
   describeInteractiveUpdateForLog,
   isGroupInteractiveUpdate,
@@ -521,7 +522,7 @@ async function processAdmittedInteractiveUpdate(
           console.log("[interactive] update.received", JSON.stringify(describeInteractiveUpdateForLog(typedUpdate)));
         }
 
-        const chatKey = chatDestinations.inboundChatKey(typedUpdate, allowedUserIds);
+        const chatKey = resolveAuthorizedTelegramChatKey(typedUpdate, allowedUserIds, chatDestinations);
         if (chatKey === undefined) {
           if (isGroupUpdate) {
             console.warn("[interactive] update.ignored", JSON.stringify({
