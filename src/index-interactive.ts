@@ -9,6 +9,7 @@ import { getBridgeProjectDir } from "./bridge.js";
 import { loadInteractiveEnvFile, nativeActorIds } from "./interactiveEnv.js";
 import { openProductionDb } from "./db.js";
 import { TelegramClient } from "./telegram.js";
+import { TelegramChatDestinations } from "./telegramChatDestinations.js";
 import { BridgeEngine } from "./engine.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "./soul.js";
 import { sendTelegramMessage } from "./messageDelivery.js";
@@ -26,7 +27,6 @@ import {
   handleCliSwitchCallback,
   buildGlobalInteractiveCommandRegistrations,
   buildChatInteractiveCommandRegistrations,
-  resolveUpdateChatKey,
   resolveMessageThreadId,
   isAuthorizedInteractiveUpdate,
   describeInteractiveUpdateForLog,
@@ -124,10 +124,12 @@ const executionCapacityDb = openExecutionCapacityCoordinator(executionCapacity, 
   requireInstallationIdentity: process.env.NODE_ENV === "production" && Boolean(process.env.AGENT_BRIDGE_INSTALLATION_ID?.trim()),
   databaseRole: "interactive",
 });
+const chatDestinations = new TelegramChatDestinations(db, surfaceIdentity);
 const client = new TelegramClient(
   token,
   fetch,
   resolveTimeoutsForKind("codex").fetchTimeoutMs,
+  chatDestinations,
 );
 const autonomyDb = autonomyDbPath ? openProductionDb(autonomyDbPath, {
   serviceId: "telegram:interactive-autonomy",
@@ -519,16 +521,8 @@ async function processAdmittedInteractiveUpdate(
           console.log("[interactive] update.received", JSON.stringify(describeInteractiveUpdateForLog(typedUpdate)));
         }
 
-        const groupChatId = isGroupUpdate
-          ? (typedUpdate.message?.chat?.id ?? typedUpdate.callback_query?.message?.chat?.id ?? null)
-          : null;
-        if (groupChatId != null && !registeredGroupChats.has(groupChatId)) {
-          registeredGroupChats.add(groupChatId);
-          const { pref: groupPref } = resolveCredentialCheckedPreference(String(groupChatId));
-          registerGroupChatCommands(groupPref ?? defaultPref, groupChatId);
-        }
-
-        if (!isAuthorizedInteractiveUpdate(typedUpdate, allowedUserIds)) {
+        const chatKey = chatDestinations.inboundChatKey(typedUpdate, allowedUserIds);
+        if (chatKey === undefined) {
           if (isGroupUpdate) {
             console.warn("[interactive] update.ignored", JSON.stringify({
               ...describeInteractiveUpdateForLog(typedUpdate),
@@ -536,6 +530,15 @@ async function processAdmittedInteractiveUpdate(
             }));
           }
           return;
+        }
+
+        const groupChatId = isGroupUpdate
+          ? (typedUpdate.message?.chat?.id ?? typedUpdate.callback_query?.message?.chat?.id ?? null)
+          : null;
+        if (groupChatId != null && !registeredGroupChats.has(groupChatId)) {
+          registeredGroupChats.add(groupChatId);
+          const { pref: groupPref } = resolveCredentialCheckedPreference(chatKey?.split(":")[0] ?? String(groupChatId));
+          registerGroupChatCommands(groupPref ?? defaultPref, groupChatId);
         }
 
         const targetedUpdate = targetTelegramAbortUpdate(typedUpdate, botUsername);
@@ -546,7 +549,7 @@ async function processAdmittedInteractiveUpdate(
         if (message) {
           const rawText = (message.text || "").trim();
           const chatId = message.chat.id;
-          const chatKey = resolveUpdateChatKey(typedUpdate) ?? String(chatId);
+          const commandChatKey = chatKey ?? String(chatId);
 
           const autonomyCommand = parseAutonomyTelegramCommand(rawText, botUsername);
           if (autonomyCommand) {
@@ -563,7 +566,7 @@ async function processAdmittedInteractiveUpdate(
               await sendTelegramMessage({ client, kind: "interactive", chatId, body: { text: autonomyController.statusText(), message_thread_id: message.message_thread_id } });
               return;
             }
-            const { pref } = resolveCredentialCheckedPreference(chatKey);
+            const { pref } = resolveCredentialCheckedPreference(commandChatKey);
             if (!pref) {
               await sendTelegramMessage({ client, kind: "interactive", chatId, body: { text: "No authenticated CLI is available to start autonomy.", message_thread_id: message.message_thread_id } });
               return;
@@ -605,7 +608,7 @@ async function processAdmittedInteractiveUpdate(
           if (await handleInteractiveCliCommand({
             rawText,
             botUsername,
-            chatKey,
+            chatKey: commandChatKey,
             chatId,
             threadId: message.message_thread_id,
             resolvePreference: resolveCredentialCheckedPreference,
@@ -660,7 +663,6 @@ async function processAdmittedInteractiveUpdate(
 
             const chatId = cbq.message?.chat?.id;
             const messageId = cbq.message?.message_id;
-            const chatKey = resolveUpdateChatKey(typedUpdate);
             if (chatKey) {
               switchManualCli(db, { surfaceIdentity: surfaceIdentity, chatKey }, newCli, fallbackChain);
             }
@@ -683,7 +685,6 @@ async function processAdmittedInteractiveUpdate(
           }
         }
 
-        const chatKey = resolveUpdateChatKey(typedUpdate);
         if (chatKey) {
           const chatId = typedUpdate.message?.chat?.id ?? typedUpdate.callback_query?.message?.chat?.id;
           const threadId = resolveMessageThreadId(typedUpdate);

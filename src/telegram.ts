@@ -27,10 +27,41 @@ export interface TelegramResponse<T> {
   ok: boolean;
   result: T;
   description?: string;
+  error_code?: number;
   parameters?: {
     retry_after?: number;
+    migrate_to_chat_id?: number;
   };
   retry_after?: number;
+}
+
+interface TelegramChatDestinations {
+  resolve(chatId: number): number;
+  record(oldId: number, newId: number): boolean;
+}
+
+function telegramDeliveryError(response: Response, data: any, method?: string) {
+  const detail = data?.description ? `: ${data.description}` : "";
+  return Object.assign(new Error(`Telegram${method ? ` ${method}` : ""} HTTP ${response.status}${detail}`), {
+    status: response.status,
+    data,
+    retryAfter: data?.parameters?.retry_after ?? data?.retry_after ?? null,
+  });
+}
+
+function negativeChatId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value < 0;
+}
+
+function migrationTarget(error: unknown): number | null {
+  const rejected = error as { status?: number; data?: TelegramResponse<unknown> } | null;
+  const next = rejected?.data?.parameters?.migrate_to_chat_id;
+  return rejected?.status === 400 && rejected.data?.ok === false && rejected.data.error_code === 400 &&
+    negativeChatId(next) ? next : null;
+}
+
+export function isTelegramMigrationRejection(error: unknown): boolean {
+  return migrationTarget(error) !== null;
 }
 
 export interface TelegramPollingSignalSource {
@@ -76,7 +107,12 @@ export class TelegramClient implements MessagingPlatform {
   baseUrl: string;
   private readonly fetchTimeoutMs: number;
 
-  constructor(token: string, fetchImpl = fetch, fetchTimeoutMs = 45_000) {
+  constructor(
+    token: string,
+    fetchImpl = fetch,
+    fetchTimeoutMs = 45_000,
+    private readonly chatDestinations?: TelegramChatDestinations,
+  ) {
     this.token = token;
     this.fetch = fetchImpl;
     this.baseUrl = `https://api.telegram.org/bot${token}`;
@@ -122,11 +158,7 @@ export class TelegramClient implements MessagingPlatform {
     }
 
     if (!response.ok) {
-      const detail = data?.description ? `: ${data.description}` : "";
-      const error = new Error(`Telegram HTTP ${response.status}${detail}`) as any;
-      error.status = response.status;
-      error.data = data;
-      error.retryAfter = data?.parameters?.retry_after ?? data?.retry_after ?? null;
+      const error = telegramDeliveryError(response, data);
 
       if (error.status === 429 && error.retryAfter && retryCount < 2) {
         console.warn(`[telegram] rate limited, retrying after ${error.retryAfter}s (attempt ${retryCount + 1})`);
@@ -196,13 +228,29 @@ export class TelegramClient implements MessagingPlatform {
     }
   }
 
+  private async deliverToChat<T>(address: number | string, send: (target: number | string) => Promise<T>): Promise<T> {
+    const numericId = typeof address === "string" && /^-\d+$/.test(address) ? Number(address) : address;
+    if (!this.chatDestinations || !negativeChatId(numericId)) return send(address);
+    const current = this.chatDestinations.resolve(numericId);
+    try {
+      return await send(current === numericId ? address : current);
+    } catch (error) {
+      const next = migrationTarget(error);
+      if (next === null || next === current || current !== numericId ||
+          !this.chatDestinations.record(current, next)) throw error;
+      // This particular send was definitely rejected. Do not rerun the
+      // enclosing answer, redirect a second time, or retry an uncertain send.
+      return send(next);
+    }
+  }
+
   async sendMessage(body: any): Promise<TelegramResponse<TelegramMessage>> {
-    return this.call("sendMessage", body);
+    return this.deliverToChat(body.chat_id, (chat_id) => this.call("sendMessage", { ...body, chat_id }));
   }
 
   // Bot API 10.1: payload shape is { chat_id, rich_message: { html: "..." } }
   async sendRichMessage(body: { chat_id: number | string; rich_message: { html: string }; [key: string]: any }): Promise<TelegramResponse<TelegramMessage>> {
-    return this.call("sendRichMessage", body);
+    return this.deliverToChat(body.chat_id, (chat_id) => this.call("sendRichMessage", { ...body, chat_id }));
   }
 
   async answerCallbackQuery(body: any): Promise<TelegramResponse<boolean>> {
@@ -218,7 +266,7 @@ export class TelegramClient implements MessagingPlatform {
   }
 
   async sendChatAction(body: any): Promise<TelegramResponse<boolean>> {
-    return this.call("sendChatAction", body);
+    return this.deliverToChat(body.chat_id, (chat_id) => this.call("sendChatAction", { ...body, chat_id }));
   }
 
   async setMyCommands(body: any): Promise<TelegramResponse<boolean>> {
@@ -275,6 +323,13 @@ export class TelegramClient implements MessagingPlatform {
     if (caption) fd.set("caption", caption);
     if (options?.message_thread_id != null) fd.set("message_thread_id", String(options.message_thread_id));
 
+    await this.deliverToChat(chatId, (target) => {
+      fd.set("chat_id", String(target));
+      return this.sendMultipart(endpoint, fd);
+    });
+  }
+
+  private async sendMultipart(endpoint: string, fd: FormData): Promise<TelegramResponse<TelegramMessage>> {
     const url = `${this.baseUrl}/${endpoint}`;
     const ac = new AbortController();
     const fetchTimer = setTimeout(() => ac.abort(), this.fetchTimeoutMs);
@@ -292,12 +347,12 @@ export class TelegramClient implements MessagingPlatform {
       clearTimeout(fetchTimer);
     }
     if (!response.ok || data?.ok === false) {
-      const detail = data?.description ? `: ${data.description}` : "";
-      throw new Error(`Telegram ${endpoint} HTTP ${response.status}${detail}`);
+      throw telegramDeliveryError(response, data, endpoint);
     }
     if (data?.ok !== true) {
       throw new Error(`Telegram ${endpoint} response missing ok:true`);
     }
+    return data;
   }
 
   async sendDocument(chatId: number | string, filePath: string, caption?: string, options?: FileSendOptions): Promise<void> {
@@ -321,31 +376,10 @@ export class TelegramClient implements MessagingPlatform {
     const fileBytes = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
     fd.set("document", new File([fileBytes], filename, { type: mimeType }));
 
-    const url = `${this.baseUrl}/sendDocument`;
-    const ac = new AbortController();
-    const fetchTimer = setTimeout(() => ac.abort(), this.fetchTimeoutMs);
-    let response: Response;
-    let data: any = null;
-    try {
-      response = await this.fetch(url, { method: "POST", body: fd, signal: ac.signal } as any);
-      try {
-        data = await response.json();
-      } catch (err) {
-        if (ac.signal.aborted) throw err;
-        data = null;
-      }
-    } finally {
-      clearTimeout(fetchTimer);
-    }
-
-    if (!response.ok || data?.ok === false) {
-      const detail = data?.description ? `: ${data.description}` : "";
-      throw new Error(`Telegram sendDocument HTTP ${response.status}${detail}`);
-    }
-    if (data?.ok !== true) {
-      throw new Error("Telegram sendDocument response missing ok:true");
-    }
-    return data;
+    return this.deliverToChat(body.chat_id, (target) => {
+      fd.set("chat_id", String(target));
+      return this.sendMultipart("sendDocument", fd);
+    });
   }
 
   async sendPhoto(chatId: number | string, filePath: string, caption?: string, options?: FileSendOptions): Promise<void> {

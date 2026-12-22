@@ -576,7 +576,7 @@ export class BridgeEngine {
   async handleInteractiveTurn(turn: InteractiveTurnInput, routing?: InteractiveProviderRouting): Promise<ExecutionOutcome> {
     if (turn.surfaceIdentity !== this.surfaceIdentity) throw new Error(`interactive turn surface mismatch: ${turn.surfaceIdentity}`);
     if (!this.opts.allowedUserIds.has(turn.actorId)) return "failed";
-    if (!this._admitOnce(`${turn.surfaceIdentity}:${turn.chatKey}:${turn.messageId}`)) return "committed";
+    if (!this._admitOnce(`${turn.surfaceIdentity}:${turn.chatKey}:${turn.delivery.chatId}:${turn.messageId}`)) return "committed";
     const rawText = turn.text.trim().toLowerCase();
     if (rawText === "/stop" || rawText === "/cancel") {
       const stopping = this._cancelLane(turn.chatKey, "stop");
