@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { openDb } from "../src/db.js";
 import { buildCliInvocation, runProviderInvocation } from "../src/cli.js";
 import { acpTurnResultToCliResult, runAcpProviderTurn } from "../src/providers/acpRuntime.js";
@@ -859,6 +859,10 @@ describe("Codex ACP supervised stdio turn", () => {
     const systemLog = join(root, "system.jsonl");
     const turnLog = join(root, "turns.jsonl");
     const doc = join(root, "attachment.txt");
+    const image = join(root, "photo.PNG");
+    const imageData = Buffer.from([1, 2, 3]);
+    const blocksLog = join(root, "blocks.jsonl");
+    writeFileSync(image, imageData);
     writeFileSync(doc, "opaque attachment body");
     const previous = process.env.CODEX_ACP_COMMAND;
     const previousArgs = process.env.CODEX_ACP_ARGS;
@@ -869,20 +873,22 @@ describe("Codex ACP supervised stdio turn", () => {
         FAKE_ACP_SYSTEM_PROMPT_LOG: systemLog,
         FAKE_ACP_RESUME: resume ? "1" : "0",
         FAKE_ACP_EXECUTION_LOG: turnLog,
+        FAKE_ACP_BLOCKS_LOG: blocksLog,
+        FAKE_ACP_IMAGE_CAPABILITY: "1",
         FAKE_ACP_STORE: join(root, "sessions.json"),
       };
       const turn = async (sessionId: string | null, ordinary: boolean, rewrite = false) => {
         const invocation = buildCliInvocation({
           bot: "codex", prompt: "current objective; opaque managed workspace/history/scratch content", sessionId,
           command: "codex", model: null, includeExecutionContract: ordinary, includeResponseContract: true,
-          soulContext: "opaque user SOUL", attachments: [doc], outputDir: root,
+          soulContext: "opaque user SOUL", attachments: [doc, image], outputDir: root,
         });
         return runProviderInvocation("codex", invocation, process.cwd(), {
           timeoutMs: 5_000, idleTimeoutMs: 5_000, bot: "codex", chatId: `acp-system-${sessionId ?? Date.now()}`,
           contextEnv,
         }, {
           prompt: rewrite ? invocation.prompt! + "\nCaller-rewritten current turn." : invocation.prompt!, sessionId, command: invocation.command, model: null, executionMode: "safe",
-          outputFormat: "json", soulContext: "opaque user SOUL", attachments: [doc], outputDir: root,
+          outputFormat: "json", soulContext: "opaque user SOUL", attachments: [doc, image], outputDir: root,
           effort: null, toolMode: "default",
         });
       };
@@ -905,6 +911,14 @@ describe("Codex ACP supervised stdio turn", () => {
       const stable = requests[0].content[0].text;
       const turnTexts = readFileSync(turnLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
       expect(turnTexts).toHaveLength(5);
+      const blockTurns = readFileSync(blocksLog, "utf8").trim().split("\n").map(line => JSON.parse(line) as Array<{ type: string }>);
+      expect(blockTurns).toHaveLength(turnTexts.length);
+      for (const blocks of blockTurns) {
+        expect(blocks.filter(block => block.type !== "text")).toEqual([
+          { type: "resource_link", name: "attachment.txt", uri: pathToFileURL(doc).href, mimeType: "text/plain" },
+          { type: "image", data: imageData.toString("base64"), mimeType: "image/png", uri: pathToFileURL(image).href },
+        ]);
+      }
       const [ordinary, excluded, rewrittenResumeText, rewrittenFreshText, excludedFreshText] = turnTexts;
       expect(stable).toContain("Do not claim work was completed or verified unless it was");
       expect(stable).not.toMatch(/opaque |attachment.txt|AGENT_BRIDGE_OUTCOME_COMMAND|Treat an operator request as an objective/);
@@ -914,7 +928,8 @@ describe("Codex ACP supervised stdio turn", () => {
       for (const text of [ordinary, excluded, rewrittenResumeText, rewrittenFreshText, excludedFreshText]) {
         expect(text).toContain("opaque user SOUL");
         expect(text).toContain("opaque managed workspace/history/scratch content");
-        expect(text).toContain(doc);
+        expect(text).toContain(`[Attached file saved at: ${doc}]`);
+        expect(text).not.toContain(`[Attached file saved at: ${image}]`);
         expect(text).toContain(root);
       }
       for (const text of [excluded, excludedFreshText]) {

@@ -661,6 +661,9 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       await agent.request(acp.methods.agent.authenticate, { methodId: input.authenticateMethodId });
     }
 
+    // ACP's session capability covers new/load/resume, not only creation.
+    // Resend the same append value; omitted/null may reset it to defaults.
+    // If setup rejects the advertised mode, do not retry without it.
     const advertised = initialize.agentCapabilities?.sessionCapabilities?.systemPrompt;
     const native = input.systemInstructions && advertised != null && typeof advertised === "object" && !Array.isArray(advertised)
       ? input.systemInstructions : undefined;
@@ -758,6 +761,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     }
 
     // Stop/lost authority takes precedence even when it arrives during the read.
+    // Setup alone is not a submitted native-only turn: leave nativePromptUsed
+    // absent. Cancelled Runs cannot seed the completed-history cadence witness.
     if (input.signal?.aborted || input.abortRequested?.()) {
       remember({ kind: "stop", channel: "live", stopReason: "cancelled" });
       return {

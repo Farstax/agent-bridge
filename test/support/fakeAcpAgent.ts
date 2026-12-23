@@ -193,6 +193,7 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
       session.history.push({ role: "user", text });
 
       if (process.env.FAKE_ACP_EXECUTION_LOG) appendFileSync(process.env.FAKE_ACP_EXECUTION_LOG, `${JSON.stringify(text)}\n`);
+      if (process.env.FAKE_ACP_BLOCKS_LOG) appendFileSync(process.env.FAKE_ACP_BLOCKS_LOG, JSON.stringify(ctx.params.prompt) + "\n");
       if (text.includes("DETACHED_CONTAINMENT_FIXTURE")) {
         const pidFile = process.env.FAKE_ACP_DETACHED_PID;
         if (!pidFile) throw new Error("FAKE_ACP_DETACHED_PID is required");
@@ -455,6 +456,7 @@ export function startFakeAcpStdioServer(): void {
     resume: process.env.FAKE_ACP_RESUME === "1",
     close: true,
     permissionOn: process.env.FAKE_ACP_PERMISSION_ON,
+    ...(process.env.FAKE_ACP_IMAGE_CAPABILITY === "1" ? { promptCapabilities: { image: true } } : {}),
     ...(process.env.FAKE_ACP_SYSTEM_PROMPT_LOG ? {
       systemPrompt: {},
       onSessionSystemPrompt: (value: acp.SystemPrompt | null | undefined) => appendFileSync(process.env.FAKE_ACP_SYSTEM_PROMPT_LOG!, JSON.stringify(value ?? null) + "\n"),
