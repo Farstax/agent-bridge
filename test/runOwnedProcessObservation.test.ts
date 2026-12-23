@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 
-const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, foreignPid: 0, foreignReads: 0, reads: 0, vanished: false, remaining: 0, hideOnScan: 0, scanCount: 0, procScans: 0, tableUnavailable: false, omitOnce: 0, environmentPid: 0, environmentError: "" }));
+const fault = vi.hoisted(() => ({ statPid: 0, unstablePid: 0, foreignPid: 0, foreignReads: 0, reads: 0, vanished: false, remaining: 0, hideOnScan: 0, scanCount: 0, procScans: 0, tableUnavailable: false, omitOnce: 0, environmentPid: 0, environmentError: "", retireAfterMarkerRead: 0 }));
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
@@ -37,7 +37,20 @@ vi.mock("node:fs", async (original) => {
         fields[19] = String(Number(fields[19]) + (++fault.reads % 2));
         return value.slice(0, end) + fields.join(" ");
       }
-      return (fs.readFileSync as any)(path, ...args);
+      const result = (fs.readFileSync as any)(path, ...args);
+      if (fault.retireAfterMarkerRead && path === `/proc/${fault.retireAfterMarkerRead}/environ`) {
+        // Allow the real parent to reap this process after its marker was read,
+        // before the observer rechecks its identity. No fabricated stat values.
+        const pid = fault.retireAfterMarkerRead;
+        fault.retireAfterMarkerRead = 0;
+        process.kill(pid, "SIGKILL");
+        const deadline = Date.now() + 2_000;
+        while (fs.existsSync(`/proc/${pid}/stat`) && Date.now() < deadline) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+        }
+        if (fs.existsSync(`/proc/${pid}/stat`)) throw Error("test fixture did not reap child");
+      }
+      return result;
     },
   };
 });
@@ -298,6 +311,32 @@ describe("incomplete process observation", () => {
     } finally { fault.remaining = 0; }
   });
 
+  it("contains an auth-probe owner that exits after its marker is read", async () => {
+    const runId = `reaped-marker-${process.pid}`;
+    const parent = spawn(process.execPath, ["-e",
+      'const child = require("node:child_process").spawn(process.execPath, ["-e", "console.log(1);setTimeout(()=>{},10000)"], { env: { AGENT_BRIDGE_RUN_ID: process.argv[1] }, stdio: ["ignore","pipe","ignore"] });child.stdout.once("data",()=>console.log(child.pid));', runId],
+      { env: {}, stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      const pid = Number(await new Promise<string>((resolve, reject) => {
+        parent.stdout.once("data", (data) => resolve(String(data).trim()));
+        parent.once("error", reject);
+        parent.once("exit", () => reject(Error("fixture exited before child was ready")));
+      }));
+      expect(getRunOwnedProcessState(runId)).toBe("live");
+      fault.retireAfterMarkerRead = pid;
+      expect(await killRunOwnedDescendants(runId, 100)).toBe("absent");
+      expect(fault.retireAfterMarkerRead).toBe(0);
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    } finally {
+      fault.retireAfterMarkerRead = 0;
+      if (parent.exitCode === null && parent.signalCode === null) {
+        // Parent normally reaps the marked child itself; wait for that, with the
+        // fixture's own bounded child lifetime even after an assertion fails.
+        await new Promise<void>((resolve) => parent.once("exit", () => resolve()));
+      }
+    }
+  }, 15_000);
+
   it("does not signal a PID whose process identity changes during attribution", async () => {
     const runId = `unstable-${process.pid}`;
     const child = spawn(process.execPath, ["-e", "console.log('ready');setInterval(()=>{},1000)"], {
@@ -306,7 +345,13 @@ describe("incomplete process observation", () => {
     try {
       await new Promise<void>((resolve) => child.stdout.once("data", () => resolve()));
       fault.unstablePid = child.pid!; fault.reads = 0;
-      expect(getRunOwnedProcessState(runId)).toBe("ambiguous");
+      const kill = vi.spyOn(process, "kill");
+      try {
+        expect(await killRunOwnedDescendants(runId, 100)).toBe("ambiguous");
+        expect(kill.mock.calls.filter(([pid]) => pid === child.pid).every(([, signal]) => signal === 0)).toBe(true);
+        expect(child.exitCode).toBeNull();
+        expect(child.signalCode).toBeNull();
+      } finally { kill.mockRestore(); }
     } finally { fault.unstablePid = 0; child.kill("SIGKILL"); await new Promise<void>((resolve) => child.once("exit", () => resolve())); }
   });
 

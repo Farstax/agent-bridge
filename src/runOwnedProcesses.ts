@@ -137,7 +137,13 @@ function listOwnedProcesses(owners: Owners, excludePid = process.pid, known = ne
       }
       if (environmentMatch) known.set(pid, startTicks);
       if (readProcessStartTicks(pid) !== startTicks) {
-        if (environmentMatch || (established && !isProcessInstanceAbsent(pid, startTicks))) return null;
+        if (environmentMatch) {
+          // The marker could belong to a reused PID. Only confirmed PID
+          // absence permits the existing bounded rescan, not a changed or
+          // unreadable identity alone.
+          try { process.kill(pid, 0); return null; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return null; }
+        } else if (established && !isProcessInstanceAbsent(pid, startTicks)) return null;
         known.delete(pid);
         vanished = true;
         continue;
