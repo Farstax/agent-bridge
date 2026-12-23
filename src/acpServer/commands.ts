@@ -1,6 +1,6 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { buildAcpTelegramConfigCallbackData, resolveAcpTelegramConfigCallback } from "../acp/telegramConfigCallback.js";
-import { getAcpSessionConfigOption } from "../acp/sessionConfig.js";
+import { getAcpSessionConfigOption, readObservedAcpSessionConfigSnapshot, type AcpSessionConfigOptionSnapshot, type AcpSessionConfigValueOption } from "../acp/sessionConfig.js";
 import { applyEffortSelection, storeEffortPreference } from "../effort.js";
 import { applyModelSelection } from "../bridge.js";
 import { handleCommand, normalizeCommand } from "../commands.js";
@@ -70,6 +70,8 @@ export interface AcpCommandResult {
   options?: AcpCommandOption[];
   /** Effective model/effort from the existing ACP settings snapshot, when known. */
   effectiveValue?: string;
+  /** Explicit provider-targeted cache-only choice read; model is the advertised configured choice, not a native Run result. */
+  choiceContext?: { provider: BotKind; model: string | null; status: "observed" | "unavailable"; observedAt: number | null };
   /** `/stop` only: `pending` means Stop was requested but the Run is not yet confirmed ended. */
   stop?: OutwardStopResult;
   /** Rotate only: no native session is created until the next authorised Run. */
@@ -199,9 +201,16 @@ export class AcpCommands {
 
   async run(
     session: OutwardAcpSessionRecord,
-    request: { command: string; argument?: string; select?: string; confirm?: boolean; rotateInitiator?: RotateInitiator },
+    request: { command: string; provider?: string; argument?: string; select?: string; confirm?: boolean; rotateInitiator?: RotateInitiator },
   ): Promise<AcpCommandResult> {
     const name = request.command.replace(/^\//, "").toLowerCase();
+    if (request.provider !== undefined) {
+      if ((name !== "models" && name !== "effort") || request.argument !== undefined
+        || request.select !== undefined || request.confirm !== undefined) {
+        throw acp.RequestError.invalidParams({ field: "provider" }, "provider target is only supported for argument-free model or effort reads");
+      }
+      return this.readProviderChoice(session, name, request.provider);
+    }
     const entry = this.catalogue(session).find((candidate) => candidate.name === name);
     if (!entry) throw acp.RequestError.invalidParams({ field: "command" }, UNKNOWN_COMMAND_ERROR);
     if (!entry.available) {
@@ -385,6 +394,60 @@ export class AcpCommands {
     }));
   }
 
+  /** Explicit targets are cache-only. They cannot start a native session, mutate a preference or acquire a Run lane. */
+  private readProviderChoice(session: OutwardAcpSessionRecord, name: "models" | "effort", target: string): AcpCommandResult {
+    const { db, control } = this.options;
+    const provider = control.status(session).providers.find(candidate => candidate.id === target && candidate.available)?.id;
+    if (!provider) throw acp.RequestError.invalidParams({ field: "provider" }, "provider is not available in this Workstream");
+    const unavailable = (model: string | null = null): AcpCommandResult => ({
+      command: name, text: "No recent provider observation for this choice.", options: [],
+      choiceContext: { provider, model, status: "unavailable", observedAt: null },
+    });
+    const snapshot = readObservedAcpSessionConfigSnapshot(db, provider);
+    const modelOption = snapshot?.options.find(option => option.type === "select" && option.category === "model");
+    if (!snapshot || !modelOption?.options?.length) return unavailable();
+    // Let the existing scoped preference/keyboard owner determine the selected
+    // advertised model. Its opaque token is not a provider session identity.
+    const models = this.settingView(session, "models", provider, modelOption);
+    if (!models.options.length) return unavailable();
+    const selected = models.options.find(option => option.selected)?.token;
+    const model = modelOption.options.find(candidate =>
+      buildAcpTelegramConfigCallbackData(provider, "model", candidate.value) === selected)?.value ?? null;
+    const context = { provider, model, status: "observed" as const, observedAt: snapshot.savedAt };
+    if (name === "models") return { ...models, choiceContext: context };
+    const effort = snapshot.options.find(option => option.type === "select" && option.category === "thought_level");
+    // A provider catalogue can be shared, but an effort list is not evidence
+    // for another model or a native default whose opaque model is unknown.
+    if (!model || snapshot.effortModel !== model || !effort?.options?.length) return unavailable(model);
+    return { ...this.settingView(session, name, provider, effort), choiceContext: context };
+  }
+
+  /** Project options through the existing model/effort display and token owner. */
+  private settingView(
+    session: OutwardAcpSessionRecord,
+    name: "models" | "effort",
+    provider: RouteableBotKind,
+    observedOption?: AcpSessionConfigOptionSnapshot,
+  ): AcpCommandResult & { options: AcpCommandOption[] } {
+    const { db, config } = this.options;
+    const result = handleCommand(provider, `/${name}`, { db, chatId: session.conversationId, config, surfaceIdentity: OUTWARD_ACP_SURFACE, observedOption });
+    if (!result || result.kind !== "keyboard_message") throw new Error(`/${name} returned no options`);
+    let options = keyboardOptions(result.reply_markup);
+    if (name === "models" && isOpenRouterModelMode(provider)) {
+      // The key authorizes OpenRouter, not another native account or an unspecified default.
+      // Preserve the opaque selection token and use the actual advertised ID for cost/group metadata.
+      options = formatOpenRouterModelOptions(options, observedOption?.options);
+    }
+    const selected = options.find((option) => option.selected);
+    if (name !== "models" || provider !== "opencode") {
+      options.push({ label: "Use workspace default", selected: false, token: "workspace-default" });
+    }
+    return {
+      command: name, text: result.text, options,
+      ...(selected ? { effectiveValue: selected.displayName ?? selected.label } : {}),
+    };
+  }
+
   /**
    * Model/effort use the existing per-provider settings owners. A selection
    * must be one of the options currently offered; ACP values resolve against
@@ -396,25 +459,7 @@ export class AcpCommands {
     provider: RouteableBotKind,
     select: string | undefined,
   ): AcpCommandResult {
-    const { db, config } = this.options;
-    const view = () => {
-      const result = handleCommand(provider, `/${name}`, { db, chatId: session.conversationId, config, surfaceIdentity: OUTWARD_ACP_SURFACE });
-      if (!result || result.kind !== "keyboard_message") throw new Error(`/${name} returned no options`);
-      let options = keyboardOptions(result.reply_markup);
-      if (name === "models" && isOpenRouterModelMode(provider)) {
-        // The key authorizes OpenRouter, not another native account or an unspecified default.
-        // Preserve the opaque selection token and use the actual advertised ID for cost/group metadata.
-        options = formatOpenRouterModelOptions(options);
-      }
-      const selected = options.find((option) => option.selected);
-      if (name !== "models" || provider !== "opencode") {
-        options.push({ label: "Use workspace default", selected: false, token: "workspace-default" });
-      }
-      return {
-        command: name, text: result.text, options,
-        ...(selected ? { effectiveValue: selected.displayName ?? selected.label } : {}),
-      };
-    };
+    const view = () => this.settingView(session, name, provider);
     if (select === undefined) return view();
     // Validate and mutate under the existing Run lane; never change settings
     // midway through an active prompt or while the offered options change.
@@ -422,7 +467,7 @@ export class AcpCommands {
       if (!view().options.some((option) => option.token === select)) {
         throw acp.RequestError.invalidParams({ field: "select" }, "option is no longer offered; list the command again");
       }
-      applySettingSelection(db, provider, name, select, session.conversationId);
+      applySettingSelection(this.options.db, provider, name, select, session.conversationId);
       return view();
     });
   }
@@ -459,10 +504,12 @@ function applySettingSelection(db: BridgeDb, provider: RouteableBotKind, name: "
   throw acp.RequestError.invalidParams({ field: "select" }, "option does not match the command");
 }
 
-export function formatOpenRouterModelOptions(options: readonly AcpCommandOption[]): AcpCommandOption[] {
+export function formatOpenRouterModelOptions(
+  options: readonly AcpCommandOption[],
+  rawOptions: readonly AcpSessionConfigValueOption[] = getAcpSessionConfigOption("opencode", "model")?.options ?? [],
+): AcpCommandOption[] {
   const byToken = new Map<string, AcpCommandOption>();
   for (const option of options) byToken.set(option.token, option);
-  const rawOptions = getAcpSessionConfigOption("opencode", "model")?.options ?? [];
   const tokenCounts = new Map<string, number>();
   for (const candidate of rawOptions) {
     const token = buildAcpTelegramConfigCallbackData("opencode", "model", candidate.value);

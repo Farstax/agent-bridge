@@ -103,6 +103,8 @@ export const TELEGRAM_MODELS_PAGE_SIZE = 10;
 export interface ModelMenuOptions {
   readonly page?: number;
   readonly filter?: string;
+  /** Explicit observed catalogue for read-only outward projection. */
+  readonly observedOption?: AcpSessionConfigOptionSnapshot;
 }
 
 interface AcpModelDisplayEntry {
@@ -191,7 +193,7 @@ export function buildModelKeyboard(
   menuOptions?: ModelMenuOptions,
 ): any {
   if (isAcpConfigKind(kind)) {
-    const option = getAcpSessionConfigOption(kind, "model");
+    const option = menuOptions?.observedOption ?? getAcpSessionConfigOption(kind, "model");
     const { allowProviderDefault, entries: allEntries } = resolveAcpModelDisplayEntries(kind, option);
     const currentIsAdvertised = Boolean(
       currentModel
@@ -267,19 +269,20 @@ export function buildModelKeyboard(
 
 export function buildModelsText(
   kind: string,
-  { db, config, identity, page, filter }: {
+  { db, config, identity, page, filter, observedOption }: {
     db: BridgeDb;
     config: BridgeConfig;
     identity?: ConversationIdentity;
     page?: number;
     filter?: string;
+    observedOption?: AcpSessionConfigOptionSnapshot;
   },
 ): string {
   const bot = (kind in config.bots ? config.bots[kind as BotKind] : undefined) ?? { command: "", modelPreference: [], token: "" };
   const workstream = identity?.surfaceIdentity === "acp:outward";
   const preference = readModelPreference(db, kind, identity);
   if (isAcpConfigKind(kind)) {
-    const option = getAcpSessionConfigOption(kind, "model");
+    const option = observedOption ?? getAcpSessionConfigOption(kind, "model");
     const saved = preference.value ?? (workstream && kind !== "opencode" && !preference.providerDefault ? bot.modelPreference[0] : null);
     const providerDefaultSelected = preference.providerDefault;
     if (!option) {

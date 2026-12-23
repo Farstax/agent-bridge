@@ -25,7 +25,7 @@ ACP v1 equivalent use the ACP extension-method namespace and are advertised in
 | `_agent-bridge/schedules/list` | `cwd` | `continuations[]`, `routines[]` |
 | `_agent-bridge/schedules/manage` | `sessionId`, `cwd`, `kind`, `id`, `action` | `accepted: true` |
 | `_agent-bridge/commands/list` | `sessionId`, `cwd` | provider-aware `commands[]` with route, availability and reason |
-| `_agent-bridge/commands/run` | `sessionId`, `cwd`, `command`, optional `argument`, `select`, `confirm` | command result and selectable options |
+| `_agent-bridge/commands/run` | `sessionId`, `cwd`, `command`, optional `argument`, `select`, `confirm`, `provider` (negotiated read only) | command result and selectable options |
 
 Create is standard `session/new` followed by an optional `update` for the
 title. Every per-Workstream call must present the session's `cwd`, as
@@ -50,6 +50,39 @@ explicitly leaves that field provider-controlled. Task-specific choices take
 precedence without changing persisted preferences. OpenCode model choices remain
 explicit conversation-scoped spending authority and never inherit a workspace
 model.
+
+### Provider-targeted choice reads
+
+When `agentCapabilities._meta["agent-bridge"].providerChoiceReads = 1`, clients may
+send `provider` on argument-, selection- and confirmation-free `/models` or
+`/effort` requests to the existing `commands/run` method. Do not send the
+parameter to older agents, which may ignore it and answer for the selected
+provider. Omitting it retains the existing interactive discovery/selection
+path. The requested provider must be available in the authorised Workstream.
+There is no provider switch, native setup, Run admission, preference change,
+binding write, or cache hydration on the explicit read path.
+
+These reads project existing provider catalogue observations through the
+same model/effort option presentation and token owner. The freshest consistent
+in-process or persisted observation is accepted within the existing 15-minute
+refresh window. Cold, stale, missing or conflicting evidence returns
+`options: []` and `choiceContext.status: "unavailable"`, not speculative native
+startup. All ordinary command selections still validate against their actual
+selected provider.
+
+`choiceContext = { provider, model, status, observedAt }`. For `status:
+"observed"`, `observedAt` is the observation's epoch milliseconds; `model` is
+the opaque advertised model that the Workstream's configured preferences
+currently select, or null when unknown/provider-controlled. This does not
+claim the model used by a future Run. An effort read is observed only if the
+same complete provider configuration observation contained the matching
+model and selectable effort values. Otherwise the result is unavailable
+(`observedAt: null`, no options). Persisted provider catalogues retain an
+optional model association for the effort list, not a session selection;
+per-session current values are still stripped. Older snapshots lacking the
+association can warm models but cannot prove model-specific effort.
+Clients must use the returned provider and model context when caching,
+and fall back to normal interactive discovery on user intent if unavailable.
 
 Embedded ACP `image` and `resource` payloads are staged for one Run in a
 private, randomly named directory under the validated Workstream `cwd`. Supported files

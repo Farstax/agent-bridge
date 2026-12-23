@@ -21,7 +21,7 @@ export function bridgeAgentCapabilities(
     ...(options.workstreams ? { workstreams: 1, workstreamObservation: 1 } : {}),
     ...(options.workstreamEvents ? { workstreamEvents: 1 } : {}),
     ...(options.schedules ? { schedules: 1 } : {}),
-    ...(options.commands ? { commands: 1 } : {}),
+    ...(options.commands ? { commands: 1, providerChoiceReads: 1 } : {}),
     ...(options.deferredCapacity ? { deferredCapacity: 1 } : {}),
     ...(options.ordinaryContinuations ? { ordinaryContinuations: 1 } : {}),
     ...(options.busyMessages ? { busyMessages: 1 } : {}),

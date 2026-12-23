@@ -10,6 +10,7 @@ import {
   hasAcpProviderDefaultIntent,
   readConfigPreference,
   storeConfigPreference,
+  type AcpSessionConfigOptionSnapshot,
 } from "./acp/sessionConfig.js";
 import { buildAcpTelegramConfigCallbackData } from "./acp/telegramConfigCallback.js";
 import type { BridgeDb } from "./db.js";
@@ -141,9 +142,10 @@ export function buildEffortKeyboard(
   currentEffort: EffortLevel | null,
   providerDefaultSelected = isAcpEffortKind(kind) && hasAcpProviderDefaultIntent(kind, "thought_level"),
   workstream = false,
+  observedOption?: AcpSessionConfigOptionSnapshot,
 ) {
   if (isAcpEffortKind(kind)) {
-    const option = getAcpSessionConfigOption(kind, "thought_level");
+    const option = observedOption ?? getAcpSessionConfigOption(kind, "thought_level");
     const candidates = option?.options ?? [];
     const providerCurrent = !workstream && typeof option?.currentValue === "string"
       ? option.currentValue
@@ -182,9 +184,10 @@ export function buildEffortText(
   currentEffort: EffortLevel | null,
   providerDefaultSelected = isAcpEffortKind(kind) && hasAcpProviderDefaultIntent(kind, "thought_level"),
   workstream = false,
+  observedOption?: AcpSessionConfigOptionSnapshot,
 ): string {
   if (isAcpEffortKind(kind)) {
-    const option = getAcpSessionConfigOption(kind, "thought_level");
+    const option = observedOption ?? getAcpSessionConfigOption(kind, "thought_level");
     if (!option) {
       return [
         `Effort for ${kind}: provider-controlled`,
