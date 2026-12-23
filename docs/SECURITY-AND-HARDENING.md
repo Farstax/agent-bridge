@@ -29,6 +29,8 @@ Use repository-specific GitHub permissions where your workflow permits. Prefer f
 
 Provider-native CLIs manage their own authentication and remote calls. Agent Bridge cannot promise that source code, prompts or tool context remain on the self-hosted machine after a connected provider is used. Read each provider's retention/training settings.
 
+When an ACP provider advertises standard append-mode system instructions, Bridge sends its stable session guidance through that channel, retaining the provider's built-in instructions. Current Run authority, outcome/continuation posture, user-controlled SOUL and workspace content, history, attachments, and helper paths stay in the ordinary turn. Unsupported providers retain the existing text fallback. Resumed sessions may defer changed native instructions until compaction, so Bridge retains the full/compact per-turn fallback rather than assuming delivery from a successful setup response. This is instruction-provenance hardening, not protection against every prompt-injection attempt; actual provider permission and Bridge Run ownership remain the enforcement boundary.
+
 ## 4. Protect tokens and retained state
 
 - Keep source `.env.*` files private (setup creates mode-0600 configuration) and outside commits; do not paste secrets into chat or diagnostics.

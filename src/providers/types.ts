@@ -46,6 +46,8 @@ export type ChainCliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor
 // implied by which runtime module is called.
 export interface ProviderInvocationRequest {
   prompt: string;
+  /** Same current turn with only stable Bridge guidance separated for native ACP. */
+  nativePrompt?: string;
   sessionId: string | null;
   command: string;
   model: string | null;
@@ -89,6 +91,7 @@ export interface ProviderInvocation {
    * unseeded prompt text.
    */
   prompt?: string;
+  nativePrompt?: string;
 }
 
 // Issue #135 Phase 3C — Antigravity is the only provider using logFile/

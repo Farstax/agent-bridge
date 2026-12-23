@@ -108,9 +108,10 @@ function seedExecutionContract(
   toolMode: "default" | "none",
   includeExecutionContract: boolean,
   compactExecutionContract: boolean,
+  nativeInstructions = false,
 ): string {
   if (toolMode !== "none" && includeExecutionContract) {
-    return wrapPromptContext(prompt, null, false, sessionId && compactExecutionContract ? "compact" : true);
+    return wrapPromptContext(prompt, null, false, sessionId && compactExecutionContract ? "compact" : true, nativeInstructions);
   }
   if (includeResponseContract) return prompt;
   if (!sessionId) return prompt;
@@ -163,7 +164,7 @@ export function buildCliInvocation({
   const providerPrompt = seedExecutionContract(prompt, sessionId, includeResponseContract, toolMode, includeExecutionContract, compactExecutionContract);
   const providerId = providerIdForBotName(bot);
   if (providerId && resolveProviderRuntime(providerId).transport === "acp-stdio") {
-    return buildAcpProviderInvocation(providerId, {
+    const invocation = buildAcpProviderInvocation(providerId, {
       prompt: providerPrompt,
       sessionId,
       command,
@@ -177,6 +178,9 @@ export function buildCliInvocation({
       effort,
       toolMode,
     });
+    // Keep the original prompt for unsupported/retained sessions and existing
+    // callers. The alternative is composed from the same inputs, not parsed.
+    return { ...invocation, nativePrompt: seedExecutionContract(prompt, sessionId, includeResponseContract, toolMode, includeExecutionContract, compactExecutionContract, true) };
   }
   return { command, args: appendEffortArgs(command, [], effort), nativeSessionMode: "fresh" };
 }
@@ -198,7 +202,12 @@ export async function runProviderInvocation(
   if (invocation.transport === "acp-stdio") {
     const providerId = providerIdForBotName(bot);
     if (!providerId) throw new Error(`Unknown ACP provider: ${bot}`);
-    return runAcpProviderTurn(providerId, request, cwd, {
+    return runAcpProviderTurn(providerId, {
+      ...request,
+      // A caller-supplied different prompt is never replaced by an earlier
+      // candidate; retain that text as supplied.
+      nativePrompt: request.prompt === invocation.prompt ? invocation.nativePrompt : undefined,
+    }, cwd, {
       ...options,
       bot: options.bot ?? (bot as RouteableBotKind),
     }, identities);

@@ -11,7 +11,7 @@ import type { AcpRetainedEvent, AcpSessionConfigRequest, AcpTurnInput, AcpTurnRe
 import { replaceAcpSessionConfigSnapshot } from "../acp/sessionConfig.js";
 import { isAbortRequested, runSupervisedStdioSession } from "../cliSupervisor.js";
 import { cleanOutputDir } from "../fileOutput.js";
-import { appendAttachmentAnnotations, appendOutputDirInstruction, wrapPromptContext } from "../promptWrapping.js";
+import { appendAttachmentAnnotations, appendOutputDirInstruction, stableBridgeInstructions, wrapPromptContext } from "../promptWrapping.js";
 import { mimeTypeFromExtension } from "../fileDownload.js";
 import type { RunActivity } from "../runActivity.js";
 import type { BotKind, CliOptions, CliResult, RouteableBotKind, RunTelemetry } from "../types.js";
@@ -390,9 +390,19 @@ function providerBotKind(providerId: string): RouteableBotKind {
   return (providerId === "agy" ? "antigravity" : providerId) as RouteableBotKind;
 }
 
+function promptText(request: ProviderInvocationRequest, documents: string[], nativeInstructions = false): string {
+  return appendOutputDirInstruction(
+    appendAttachmentAnnotations(
+      wrapPromptContext(nativeInstructions ? request.nativePrompt! : request.prompt, request.soulContext, request.includeResponseContract, false, nativeInstructions),
+      documents,
+    ),
+    request.outputDir, nativeInstructions,
+  );
+}
+
 export function promptBlocks(request: ProviderInvocationRequest): ContentBlock[] {
   // The delegation/execution contract is seeded upstream in
-  // src/cli.ts::seedFreshExecutionContract() so it is present on ordinary
+  // src/cli.ts::seedExecutionContract() so it is present on ordinary
   // tool-enabled turns regardless of fresh/resume; do not add it again here.
   // Only real images become image blocks. Every other file is handed over as a
   // resource link plus an explicit readable path, so a tool-using agent opens
@@ -408,14 +418,7 @@ export function promptBlocks(request: ProviderInvocationRequest): ContentBlock[]
     return { path, image };
   });
   const documents = files.filter((file) => !file.image).map((file) => file.path);
-  const wrapped = appendOutputDirInstruction(
-    appendAttachmentAnnotations(
-      wrapPromptContext(request.prompt, request.soulContext, request.includeResponseContract, false),
-      documents,
-    ),
-    request.outputDir,
-  );
-  const blocks: ContentBlock[] = [{ type: "text", text: wrapped }];
+  const blocks: ContentBlock[] = [{ type: "text", text: promptText(request, documents) }];
   for (const { path, image } of files) {
     if (image) {
       blocks.push({ type: "image", data: readFileSync(path).toString("base64"), mimeType: image, uri: pathToFileURL(path).href });
@@ -490,10 +493,14 @@ function telemetryFromAcpTurn(providerId: string, result: AcpTurnResult): RunTel
   const { usage, contextUsageAtStart: start, contextUsage, contextObservedAtMs } = result;
   const end = contextObservedAtMs === undefined ? undefined : contextUsage;
   const window = end?.size ?? start?.size;
-  if (!usage && window === undefined) return undefined;
+  if (!usage && window === undefined && !result.nativePromptUsed) return undefined;
   const cacheWrites = usage?.cachedWriteTokens;
   return {
     provider: providerBotKind(providerId),
+    // Native-only fresh text is not a full seed in retained user history.
+    // Reuse the existing cadence witness refusal, since changed native
+    // instructions can be delayed after a restart/resume.
+    ...(result.nativePromptUsed ? { executionContractReusable: false as const } : {}),
     ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
     ...(usage?.thoughtTokens != null ? { reasoningTokens: usage.thoughtTokens } : {}),
     ...(usage?.cachedReadTokens != null ? { cachedInputTokens: usage.cachedReadTokens } : {}),
@@ -575,6 +582,10 @@ export async function runResolvedAcpProviderTurn(
   const providerId = runtime.providerId;
   // Attachment reads and prompt construction are Bridge-local, not provider failures.
   const blocks = promptBlocks(request);
+  const systemInstructions = request.nativePrompt === undefined ? undefined : {
+    text: stableBridgeInstructions(),
+    freshPrompt: [{ type: "text" as const, text: promptText(request, request.attachments.filter(path => !IMAGE_MIME[extname(path).toLowerCase()]), true) }, ...blocks.slice(1)],
+  };
   if (policy.providerId !== providerId) {
     throw new Error(`ACP runtime/policy mismatch: ${providerId} != ${policy.providerId}`);
   }
@@ -651,6 +662,7 @@ export async function runResolvedAcpProviderTurn(
         runId: identities.runId,
         existingAcpSessionId: request.sessionId,
         prompt: blocks,
+        systemInstructions,
         executionMode: request.executionMode,
         sessionMeta: sessionSettings?.meta,
         sessionModeId: sessionSettings?.modeId,
