@@ -14,6 +14,8 @@
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { CliOptions } from "./types.js";
 import { type as evtType } from "./events/types.js";
 import type { BridgeEvent } from "./events/types.js";
@@ -100,13 +102,55 @@ const CHILD_TERMINATION = Symbol("supervised-child-termination");
 type ChildTermination = { promise: Promise<void>; escalateAt: number };
 type IdentifiedChild = ChildProcess & { [CHILD_START_TICKS]?: string | null; [CHILD_TERMINATION]?: ChildTermination };
 
+interface OomCounter {
+  group: string;
+  dev: bigint;
+  ino: bigint;
+  count: bigint;
+}
+
+/** A shared cgroup count is evidence of an OOM kill, not of its victim.
+ * Read the same kernel file incarnation before spawn and on unexpected SIGKILL.
+ * Missing cgroup v2 support, permissions or malformed evidence stay unknown. */
+function observeOomCounter(): OomCounter | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const group = readFileSync("/proc/self/cgroup", "utf8").split("\n").find(line => line.startsWith("0::"))?.slice(3);
+    if (!group?.startsWith("/") || group.split("/").includes("..")) return null;
+    const fd = openSync(join("/sys/fs/cgroup", group, "memory.events"), "r");
+    try {
+      const { dev, ino } = fstatSync(fd, { bigint: true });
+      const count = readFileSync(fd, "utf8").match(/^oom_kill ([0-9]+)$/m)?.[1];
+      return count === undefined ? null : { group, dev, ino, count: BigInt(count) };
+    } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+function annotatePossibleOom(error: Error, baseline: OomCounter | null, signal: NodeJS.Signals | null): Error {
+  if (!baseline || signal !== "SIGKILL") return error;
+  const current = observeOomCounter();
+  if (current?.group !== baseline.group || current.dev !== baseline.dev || current.ino !== baseline.ino) return error;
+  const delta = current.count - baseline.count;
+  // Preserve the original provider error and recovery classification.
+  if (delta > 0n && delta <= BigInt(Number.MAX_SAFE_INTEGER)) {
+    try { Object.assign(error, { oomKillDelta: Number(delta) }); } catch { /* diagnostic must not replace the original error */ }
+  }
+  return error;
+}
+
+export function possibleOomKill(error: unknown): { delta: number; message: string } | null {
+  const delta = (error as { oomKillDelta?: unknown } | null)?.oomKillDelta;
+  return typeof delta === "number" && Number.isSafeInteger(delta) && delta > 0
+    ? { delta, message: `Possible out-of-memory kill (SIGKILL; shared cgroup oom_kill increased by ${delta}; victim unconfirmed)` } : null;
+}
+
 /** One owner-marker and child-identity boundary for both CLI transports. */
 function spawnOwnedChild(
   invocation: { command: string; args: string[] },
   cwd: string,
   options: Pick<CliOptions, "bot" | "eventContext">,
   redactionEnv: NodeJS.ProcessEnv,
-): { child: ChildProcessWithoutNullStreams; processRunId: string | null } {
+): { child: ChildProcessWithoutNullStreams; processRunId: string | null; oomBaseline: OomCounter | null } {
   const childEnv = filterProviderCredentialEnv(options.bot, redactionEnv);
   if (options.bot === "opencode" && isProviderApiKeyConfigured("opencode", redactionEnv) && !childEnv.OPENROUTER_API_KEY) {
     throw new Error("OpenRouter authentication required");
@@ -115,9 +159,10 @@ function spawnOwnedChild(
   if (processRunId) childEnv[RUN_MARKER_ENV] = processRunId;
   if (options.eventContext?.serviceId) childEnv[SERVICE_MARKER_ENV] = options.eventContext.serviceId;
   if (options.eventContext?.acquisitionId) childEnv[ACQUISITION_MARKER_ENV] = options.eventContext.acquisitionId;
+  const oomBaseline = observeOomCounter();
   const child = spawn(invocation.command, invocation.args, { cwd, shell: false, detached: true, env: childEnv });
   (child as IdentifiedChild)[CHILD_START_TICKS] = readProcessStartTicks(child.pid);
-  return { child, processRunId };
+  return { child, processRunId, oomBaseline };
 }
 
 export function killChildTree(child: ChildProcess, graceMs: number = defaultKillGraceMs(), runId?: string | null): Promise<void> {
@@ -512,7 +557,7 @@ export async function runSupervisedProcess(
       bypassWorkspaceLock: options.bypassWorkspaceLock,
     });
     console.log(formatSpawnLog(command, args, cwd, options.chatId, options.stdin, redactionEnv));
-    const { child, processRunId } = spawnOwnedChild(spawnInvocation, cwd, options, redactionEnv);
+    const { child, processRunId, oomBaseline } = spawnOwnedChild(spawnInvocation, cwd, options, redactionEnv);
     if (options.stdin) child.stdin?.write(options.stdin);
     child.stdin?.end();
     if (options.chatId != null) registerProcess(options.chatId, child, processRunId);
@@ -638,8 +683,10 @@ export async function runSupervisedProcess(
         const combined = [safeStderr.trim(), safeStdout.slice(-2000).trim()].filter(Boolean).join("\n");
         const diagnostic = combined || "(no diagnostic output)";
         const message = `CLI killed by signal ${signal}: ${diagnostic}`;
-        if (evtCtx) emit(evtType.runFailed({ ...evtCtx, error: combined ? `CLI killed by signal ${signal}` : message, category: "cli" }));
-        doReject(attachExitDiagnostics(new Error(message)));
+        const error = annotatePossibleOom(new Error(message), oomBaseline, signal);
+        const oom = possibleOomKill(error);
+        if (evtCtx) emit(evtType.runFailed({ ...evtCtx, error: oom?.message ?? (combined ? `CLI killed by signal ${signal}` : message), category: oom ? "possible_oom" : "cli" }));
+        doReject(attachExitDiagnostics(error));
       } else if (code !== 0 && code !== null) {
         const combined = [safeStderr.trim(), safeStdout.slice(-2000).trim()].filter(Boolean).join("\n");
         const diagnostic = combined || "(no diagnostic output)";
@@ -743,7 +790,7 @@ export async function runSupervisedStdioSession<T>(
     waitSeconds: resolveWorkspaceLockWaitSeconds(),
   });
   console.log(formatSpawnLog(command, args, cwd, options.chatId, undefined, redactionEnv));
-  const { child, processRunId } = spawnOwnedChild(spawnInvocation, cwd, options, redactionEnv);
+  const { child, processRunId, oomBaseline } = spawnOwnedChild(spawnInvocation, cwd, options, redactionEnv);
   if (!child.stdin || !child.stdout || !child.stderr) {
     child.kill();
     throw new Error("ACP child is missing stdio pipes");
@@ -842,12 +889,17 @@ export async function runSupervisedStdioSession<T>(
     return result;
   } catch (error) {
     // The session can reject on stream close before the exit status is delivered.
-    if (!pendingError && lockWaitSeconds !== null && !protocolStarted) {
+    const checkLockExit = lockWaitSeconds !== null && !protocolStarted;
+    const checkOomExit = oomBaseline && !abortedChildren.has(child) && child.stdout.readableEnded &&
+      child.exitCode === null && child.signalCode === null;
+    if (!pendingError && !spawnError && (checkLockExit || checkOomExit)) {
       await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 500).unref())]);
-      if (lockWasBusy(child.exitCode)) pendingError = new WorkspaceLockBusyError();
+      if (checkLockExit && lockWasBusy(child.exitCode)) pendingError = new WorkspaceLockBusyError();
     }
     if (pendingError) throw pendingError;
     if (spawnError) throw spawnError;
+    // Observe before our finally cleanup can send a SIGKILL of its own.
+    if (error instanceof Error && !abortedChildren.has(child)) annotatePossibleOom(error, oomBaseline, child.signalCode);
     throw error;
   } finally {
     settled = true;

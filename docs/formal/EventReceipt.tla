@@ -29,6 +29,12 @@ Yield == /\ kind = "task" /\ status = "run_created" /\ ~yielded
 Advance == /\ kind = "task" /\ status = "run_created" /\ yielded /\ links < 2
            /\ links' = links + 1 /\ yielded' = FALSE
            /\ UNCHANGED <<kind, status, dispatches, ambiguousEver, replyReceipt, origin, resume, resumeClaims>>
+\* A positively correlated child report completes the exact yielded parent.
+\* Advance and finish are atomic; the unadmitted ordinary wake is retired
+\* in the same transaction (its claim state is abstracted here).
+CompleteFromReport == /\ kind = "task" /\ status = "run_created" /\ yielded /\ links < 2
+                      /\ links' = links + 1 /\ yielded' = FALSE /\ status' = "completed"
+                      /\ UNCHANGED <<kind, dispatches, ambiguousEver, replyReceipt, origin, resume, resumeClaims>>
 Finish(s) == /\ kind # "question" /\ status \in {"dispatching", "run_created"} /\ s \in Terminal
              /\ (kind # "task" \/ s # "completed" \/ (links > 0 /\ ~yielded))
              /\ status' = s /\ ambiguousEver' = (ambiguousEver \/ (s = "ambiguous"))
@@ -60,7 +66,7 @@ RefuseResume == /\ resume \in {"received", "queued"}
                 /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, replyReceipt, origin, resumeClaims>>
 ExecuteResume == /\ resume = "queued" /\ origin = "done" /\ ResumeEligible /\ resume' = "terminal"
                  /\ UNCHANGED <<kind, status, links, dispatches, ambiguousEver, yielded, replyReceipt, origin, resumeClaims>>
-Next == Receive \/ Duplicate \/ Claim \/ Link \/ Yield \/ Advance \/ Reply \/ AdmitReply \/ SettleReply \/ CancelQuestion
+Next == Receive \/ Duplicate \/ Claim \/ Link \/ Yield \/ Advance \/ CompleteFromReport \/ Reply \/ AdmitReply \/ SettleReply \/ CancelQuestion
         \/ RequestResume \/ SettleOrigin \/ RevokeOrigin \/ AdmitResume \/ RefuseResume \/ ExecuteResume
         \/ (\E s \in Terminal: Finish(s))
 Spec == Init /\ [][Next]_vars

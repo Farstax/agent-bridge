@@ -1,3 +1,4 @@
+import { possibleOomKill } from "../cliSupervisor.js";
 import type { CliOptions } from "../types.js";
 import { type as bridgeEventType, type BotKind, type RunDiagnosticEvent } from "../events/types.js";
 import {
@@ -37,6 +38,8 @@ export function buildAcpFailureDiagnosticEvent(
   const normalized = normalizeError(error);
   if (error && typeof error === "object") diagnosedAcpFailures.add(error as object);
   const classification = classifyProviderError(providerId, normalized);
+  const oom = possibleOomKill(normalized);
+  const detail = boundedProviderFailureDiagnostic(normalized, env, "Unknown ACP provider failure");
   const attempt = attemptState.attempt ?? 1;
   const retryEligible = attemptState.retryEligible
     ?? isRetryEligibleProviderError(providerId, normalized, attempt);
@@ -53,7 +56,8 @@ export function buildAcpFailureDiagnosticEvent(
     successorStarted: attemptState.successorStarted ?? false,
     retryEligible,
     errorName: normalized.name,
-    message: boundedProviderFailureDiagnostic(normalized, env, "Unknown ACP provider failure"),
+    message: oom ? (oom.message + "; " + detail).slice(0, 1200) : detail,
+    ...(oom ? { hostOom: { kind: "possible_oom", oomKillDelta: oom.delta } } : {}),
     classification: classification.kind,
     fallbackEligible: isFallbackEligibleProviderError(classification),
     ...(attemptState.promptSubmitted === undefined ? {} : { promptSubmitted: attemptState.promptSubmitted }),

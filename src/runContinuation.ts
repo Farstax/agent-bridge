@@ -13,7 +13,7 @@ import { EVENT_RECEIPT_CORRELATION_PREFIX, type InteractiveTurnInput } from "./i
 import { settleQueueCorrelation, type QueueDisposition } from "./queueDisposition.js";
 import type { RouteableBotKind } from "./types.js";
 import { lookupProviderSession, lookupProviderSessionRunId } from "./providers/sessionRuntime.js";
-import { requestCollaborationResumption, collaborationBindingIdentity, cancelCollaborationResumptions, nativeCollaborationRunEvidence } from "./workstreamCollaboration.js";
+import { requestCollaborationResumption, parentTaskForReportWake, collaborationBindingIdentity, cancelCollaborationResumptions, nativeCollaborationRunEvidence } from "./workstreamCollaboration.js";
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
@@ -440,6 +440,10 @@ export function settleCollaborationTask(
     status = "failed";
     reason = "ordinary continuation unavailable";
   }
+  // A child report wakes the same retained task scope. Only explicit objective
+  // completion may supersede its still-unadmitted ordinary continuation.
+  const parent = status === "done" && run?.status === "done" && run.outcome_status === "complete" && receipt.run_id === runId
+    ? parentTaskForReportWake(db, receipt) : null;
   db.finishEventReceipt(receipt.id, {
     status: status === "done" ? "completed" : status === "cancelled" ? "cancelled" : status === "uncertain" ? "ambiguous" : "failed",
     preservePayload: true,
@@ -453,6 +457,23 @@ export function settleCollaborationTask(
     }
     requestCollaborationResumption(db, settled);
   }
+  if (parent?.status !== "run_created" || !parent.run_id || !runId || !db.raw.inTransaction ||
+      settled?.status !== "completed" || settled.run_id !== runId || settled.result_reference !== runId) return;
+  if (db.getActiveWorkstreamCollaborationForRun(parent.run_id)?.id !== parent.id) return;
+  const prior = db.getRun(parent.run_id);
+  const wake = parse(db.getSetting(key(parent.run_id)) ?? "");
+  if (prior?.status !== "done" || prior.outcome_status !== "continue" ||
+      !wake || wake.capacityWait || wake.originRunId !== parent.run_id || wake.successorRunId ||
+      (wake.state !== "pending" && wake.state !== "claimed") ||
+      wake.surfaceIdentity !== run.surface_identity || wake.chatKey !== run.chat_id ||
+      prior.surface_identity !== run.surface_identity || prior.chat_id !== run.chat_id ||
+      wake.provider !== prior.bot || wake.reason !== prior.outcome_detail) return;
+  // Move the same receipt before cancelling its previous wake so cancellation
+  // cannot settle the logical task. The Run and both receipts share the existing
+  // settlement transaction; no second provider exchange is required.
+  db.advanceWorkstreamCollaborationRun(parent.run_id, runId, true);
+  cancelPendingRunContinuation(db, wake.id, "completed by correlated report");
+  settleCollaborationTask(db, db.getEventReceipt(parent.id)!, "done", runId);
 }
 
 function settleCollaborationWake(db: BridgeDb, wake: RunContinuation, outcome: "completed" | "failed" | "expired" | "cancelled", error?: string): void {
