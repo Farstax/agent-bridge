@@ -209,7 +209,7 @@ export async function runProviderInvocation(
       ...request,
       // A caller-supplied different prompt is never replaced by an earlier
       // candidate; retain that text as supplied.
-      nativePrompt: request.prompt === invocation.prompt ? invocation.nativePrompt ?? request.prompt : undefined,
+      nativePrompt: request.prompt === invocation.prompt ? invocation.nativePrompt : undefined,
     }, cwd, {
       ...options,
       bot: options.bot ?? (bot as RouteableBotKind),

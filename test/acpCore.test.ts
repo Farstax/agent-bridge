@@ -54,6 +54,22 @@ describe("ACP core client", () => {
     expect(next.nativePromptUsed).not.toBe(true);
   });
 
+  it("does not claim a native-only prompt was used when cancelled before submission", async () => {
+    let cancelled = false;
+    const submitted = vi.fn();
+    const result = await runAcpTurn({
+      peer: createFakeAcpAgent({ systemPrompt: {}, onSessionSystemPrompt: () => { cancelled = true; } }),
+      cwd: process.cwd(), conversationId: "conv-bridge-native", runId: "run-native",
+      existingAcpSessionId: null, executionMode: "safe", prompt: "full fallback",
+      systemInstructions: { text: "stable Bridge instructions", freshPrompt: "current objective" },
+      abortRequested: () => cancelled,
+      onPromptSubmitted: submitted,
+    });
+    expect(result.stopReason).toBe("cancelled");
+    expect(submitted).not.toHaveBeenCalled();
+    expect(result.nativePromptUsed).toBeUndefined();
+  });
+
   it.each([undefined, null])("keeps user-channel instructions when the advertised capability is %s", async (systemPrompt) => {
     const received: unknown[] = [];
     const result = await runAcpTurn({
