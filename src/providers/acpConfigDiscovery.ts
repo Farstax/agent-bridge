@@ -6,6 +6,7 @@ import type { BotKind, CliOptions, RouteableBotKind } from "../types.js";
 import { getAcpProviderPolicy, providerIdForBotName } from "./registry.js";
 import { resolveProviderRuntime } from "./acpRuntime.js";
 import type { ProviderInvocationRequest } from "./types.js";
+import { stableBridgeInstructions } from "../promptWrapping.js";
 
 const CONFIG_DISCOVERY_TIMEOUT_MS = 15_000;
 // Cold opencode ACP startup + 300+ OpenRouter model catalogue load takes ~12–17s on small hosts.
@@ -56,6 +57,7 @@ export async function discoverAcpProviderConfig(input: AcpProviderConfigDiscover
       conversationId: input.conversationId,
       runId,
       existingAcpSessionId: input.existingAcpSessionId,
+      systemInstructions: { text: stableBridgeInstructions() },
       executionMode: input.executionMode,
       sessionMeta: sessionSettings?.meta,
       sessionModeId: sessionSettings?.modeId,

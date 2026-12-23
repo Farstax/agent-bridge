@@ -129,8 +129,8 @@ export interface AcpTurnInput {
   readonly runId: string;
   readonly existingAcpSessionId: string | null;
   readonly prompt: string | ContentBlock | ContentBlock[];
-  /** Stable append instructions and equivalent fresh-only turn content. */
-  readonly systemInstructions?: { readonly text: string; readonly freshPrompt: string | ContentBlock | ContentBlock[] };
+  /** Stable append instructions, optionally with equivalent fresh-only turn content. */
+  readonly systemInstructions?: { readonly text: string; readonly freshPrompt?: string | ContentBlock | ContentBlock[] };
   readonly executionMode: "safe" | "trusted";
   /** Provider-owned session metadata forwarded on new/load/resume. */
   readonly sessionMeta?: Readonly<Record<string, unknown>>;
@@ -739,8 +739,9 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
 
     // A changed prompt on load/resume can take effect only after native
     // compaction. A successful setup is not proof that it is effective yet.
-    const nativePromptUsed = native !== undefined && sessionMode === "fresh";
-    const blocks = promptBlocks(nativePromptUsed ? native.freshPrompt : input.prompt);
+    const freshPrompt = sessionMode === "fresh" ? native?.freshPrompt : undefined;
+    const nativePromptUsed = freshPrompt !== undefined;
+    const blocks = promptBlocks(freshPrompt ?? input.prompt);
     assertPromptCapabilities(blocks, initialize);
 
     let quotaFailure: string | null = null;

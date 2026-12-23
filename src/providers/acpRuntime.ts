@@ -400,7 +400,7 @@ function promptText(request: ProviderInvocationRequest, documents: string[], nat
   );
 }
 
-export function promptBlocks(request: ProviderInvocationRequest): ContentBlock[] {
+function buildPromptVariants(request: ProviderInvocationRequest): { prompt: ContentBlock[]; freshPrompt?: ContentBlock[] } {
   // The delegation/execution contract is seeded upstream in
   // src/cli.ts::seedExecutionContract() so it is present on ordinary
   // tool-enabled turns regardless of fresh/resume; do not add it again here.
@@ -418,15 +418,19 @@ export function promptBlocks(request: ProviderInvocationRequest): ContentBlock[]
     return { path, image };
   });
   const documents = files.filter((file) => !file.image).map((file) => file.path);
-  const blocks: ContentBlock[] = [{ type: "text", text: promptText(request, documents) }];
-  for (const { path, image } of files) {
-    if (image) {
-      blocks.push({ type: "image", data: readFileSync(path).toString("base64"), mimeType: image, uri: pathToFileURL(path).href });
-    } else {
-      blocks.push({ type: "resource_link", name: basename(path), uri: pathToFileURL(path).href, mimeType: mimeTypeFromExtension(path) });
-    }
-  }
-  return blocks;
+  const attachmentBlocks: ContentBlock[] = files.map(({ path, image }) => image
+    ? { type: "image", data: readFileSync(path).toString("base64"), mimeType: image, uri: pathToFileURL(path).href }
+    : { type: "resource_link", name: basename(path), uri: pathToFileURL(path).href, mimeType: mimeTypeFromExtension(path) });
+  return {
+    prompt: [{ type: "text", text: promptText(request, documents) }, ...attachmentBlocks],
+    ...(!request.sessionId && request.nativePrompt !== undefined
+      ? { freshPrompt: [{ type: "text", text: promptText(request, documents, true) }, ...attachmentBlocks] }
+      : {}),
+  };
+}
+
+export function promptBlocks(request: ProviderInvocationRequest): ContentBlock[] {
+  return buildPromptVariants(request).prompt;
 }
 
 function redactAcpEventCredentials(event: AcpRetainedEvent, env: NodeJS.ProcessEnv): unknown {
@@ -581,11 +585,8 @@ export async function runResolvedAcpProviderTurn(
 ): Promise<CliResult> {
   const providerId = runtime.providerId;
   // Attachment reads and prompt construction are Bridge-local, not provider failures.
-  const blocks = promptBlocks(request);
-  const systemInstructions = request.nativePrompt === undefined ? undefined : {
-    text: stableBridgeInstructions(),
-    freshPrompt: [{ type: "text" as const, text: promptText(request, request.attachments.filter(path => !IMAGE_MIME[extname(path).toLowerCase()]), true) }, ...blocks.slice(1)],
-  };
+  const { prompt: blocks, freshPrompt } = buildPromptVariants(request);
+  const systemInstructions = { text: stableBridgeInstructions(), freshPrompt };
   if (policy.providerId !== providerId) {
     throw new Error(`ACP runtime/policy mismatch: ${providerId} != ${policy.providerId}`);
   }

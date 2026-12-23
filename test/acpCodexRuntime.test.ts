@@ -17,6 +17,7 @@ import {
   persistEngineProviderSession,
 } from "../src/engine.js";
 import { verifyProviderApiKey } from "../src/providers/apiKeyAuth.js";
+import { discoverAcpProviderConfig } from "../src/providers/acpConfigDiscovery.js";
 import { readProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 
 const fakeAgent = fileURLToPath(new URL("./support/fakeAcpAgent.ts", import.meta.url));
@@ -853,7 +854,7 @@ describe("Codex ACP supervised stdio turn", () => {
     }
   }, 15_000);
 
-  it("keeps stable native instructions separate from current authority and opaque context across actual ACP turns", async () => {
+  it.each([false, true])("keeps stable native instructions separate from current authority and opaque context across actual ACP turns (resume=%s)", async (resume) => {
     const root = mkdtempSync(join(tmpdir(), "acp-system-prompt-"));
     const systemLog = join(root, "system.jsonl");
     const turnLog = join(root, "turns.jsonl");
@@ -866,10 +867,11 @@ describe("Codex ACP supervised stdio turn", () => {
     try {
       const contextEnv = {
         FAKE_ACP_SYSTEM_PROMPT_LOG: systemLog,
+        FAKE_ACP_RESUME: resume ? "1" : "0",
         FAKE_ACP_EXECUTION_LOG: turnLog,
         FAKE_ACP_STORE: join(root, "sessions.json"),
       };
-      const turn = async (sessionId: string | null, ordinary: boolean) => {
+      const turn = async (sessionId: string | null, ordinary: boolean, rewrite = false) => {
         const invocation = buildCliInvocation({
           bot: "codex", prompt: "current objective; opaque managed workspace/history/scratch content", sessionId,
           command: "codex", model: null, includeExecutionContract: ordinary, includeResponseContract: true,
@@ -879,7 +881,7 @@ describe("Codex ACP supervised stdio turn", () => {
           timeoutMs: 5_000, idleTimeoutMs: 5_000, bot: "codex", chatId: `acp-system-${sessionId ?? Date.now()}`,
           contextEnv,
         }, {
-          prompt: invocation.prompt!, sessionId, command: invocation.command, model: null, executionMode: "safe",
+          prompt: rewrite ? invocation.prompt! + "\nCaller-rewritten current turn." : invocation.prompt!, sessionId, command: invocation.command, model: null, executionMode: "safe",
           outputFormat: "json", soulContext: "opaque user SOUL", attachments: [doc], outputDir: root,
           effort: null, toolMode: "default",
         });
@@ -887,28 +889,50 @@ describe("Codex ACP supervised stdio turn", () => {
       const first = await turn(null, true);
       const resumed = await turn(first.sessionId, false);
       expect(resumed.sessionId).toBe(first.sessionId);
+      const rewritten = await turn(first.sessionId, true, true);
+      expect(rewritten.sessionId).toBe(first.sessionId);
+      const rewrittenFresh = await turn(null, true, true);
+      const excludedFresh = await turn(null, false);
+      const setup = await discoverAcpProviderConfig({
+        bot: "codex", cwd: process.cwd(), conversationId: "conv-native-config",
+        existingAcpSessionId: first.sessionId, executionMode: "safe", env: contextEnv,
+      });
+      expect(setup.sessionId).toBe(first.sessionId);
       const requests = readFileSync(systemLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
-      expect(requests).toHaveLength(2);
-      expect(requests[1]).toEqual(requests[0]);
+      expect(requests).toHaveLength(6);
+      expect(requests.slice(1)).toEqual(Array(5).fill(requests[0]));
       expect(requests[0]).toMatchObject({ mode: "append", content: [{ type: "text" }] });
       const stable = requests[0].content[0].text;
-      const [ordinary, excluded] = readFileSync(turnLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      const turnTexts = readFileSync(turnLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      expect(turnTexts).toHaveLength(5);
+      const [ordinary, excluded, rewrittenResumeText, rewrittenFreshText, excludedFreshText] = turnTexts;
       expect(stable).toContain("Do not claim work was completed or verified unless it was");
       expect(stable).not.toMatch(/opaque |attachment.txt|AGENT_BRIDGE_OUTCOME_COMMAND|Treat an operator request as an objective/);
       expect(ordinary).toContain("Agent Bridge execution contract:");
       expect(ordinary).toContain("AGENT_BRIDGE_OUTCOME_COMMAND");
       expect(ordinary).not.toContain("Do not claim work was completed or verified unless it was");
-      for (const text of [ordinary, excluded]) {
+      for (const text of [ordinary, excluded, rewrittenResumeText, rewrittenFreshText, excludedFreshText]) {
         expect(text).toContain("opaque user SOUL");
         expect(text).toContain("opaque managed workspace/history/scratch content");
         expect(text).toContain(doc);
         expect(text).toContain(root);
       }
-      expect(excluded).not.toMatch(/Agent Bridge execution contract:|AGENT_BRIDGE_OUTCOME_COMMAND|Treat an operator request as an objective/);
+      for (const text of [excluded, excludedFreshText]) {
+        expect(text).not.toMatch(/Agent Bridge execution contract:|AGENT_BRIDGE_OUTCOME_COMMAND|Treat an operator request as an objective/);
+        expect(text).toContain("Response contract:");
+      }
+      for (const text of [rewrittenResumeText, rewrittenFreshText]) {
+        expect(text).toContain("Caller-rewritten current turn.");
+        expect(text).toContain("Agent Bridge execution contract:");
+        expect(text).toContain("Do not claim work was completed or verified unless it was");
+      }
       // Do not let compact cadence infer a full user-history seed from a
       // native-only fresh prompt; the next ordinary resume can refresh.
       expect(first.telemetry?.executionContractReusable).toBe(false);
       expect(resumed.telemetry?.executionContractReusable).toBeUndefined();
+      expect(rewritten.telemetry?.executionContractReusable).toBeUndefined();
+      expect(rewrittenFresh.telemetry?.executionContractReusable).toBeUndefined();
+      expect(excludedFresh.telemetry?.executionContractReusable).toBeUndefined();
     } finally {
       if (previous === undefined) delete process.env.CODEX_ACP_COMMAND; else process.env.CODEX_ACP_COMMAND = previous;
       if (previousArgs === undefined) delete process.env.CODEX_ACP_ARGS; else process.env.CODEX_ACP_ARGS = previousArgs;
