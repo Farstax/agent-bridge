@@ -123,3 +123,20 @@ Telegram albums correlate several per-update ingress receipts to one queue row u
 `EventStore.settleAcceptedRun` commits the Run compare-and-swap, the consumed queue rows, the durable origin (event receipt, routine occurrence or wake) and the transport projection in one lane-fenced transaction. A crash therefore leaves either running work, which `recoverLane` settles, or one final disposition. A failed transaction rolls back completely; `EventStore.settleAcceptedRunToTerminal` owns retry for that same admitted Run, re-reading durable status and exact lane ownership on every attempt and never replaying provider execution. `test/engine.test.ts`, `test/acpOutwardQueueDrain.test.ts`, and `test/eventStore.test.ts` cover messaging and ACP settlement, transient-write recovery, and fencing. The models do not prove external delivery, provider evidence, attachment cleanup or implementation refinement.
 
 Every durable transition takes the SQLite write lock at its start. A deferred read-then-write transaction failed at once with `SQLITE_BUSY_SNAPSHOT` under concurrent surface processes and could lose the final lane unlock; `test/executionCapacityProcesses.test.ts` runs four real surface processes against one database and one host cap.
+
+
+### Correlated child report completion of a yielded delegated objective
+
+The EventReceipt `CompleteFromReport` action abstracts atomic Advance + Finish:
+`parentTaskForReportWake` resolves the retained child task's exact numeric upstream
+task scope, workspace and endpoints; `settleCollaborationTask` requires the
+admitted report wake's explicit complete outcome and the parent's current
+unadmitted ordinary continuation. It moves the existing parent Run link, retires
+that exact wake using the existing cancellation transition, then settles the
+parent with the actual report Run. The child receipt and upstream report are
+committed by the same lane-fenced terminal transaction. The ordinary model's
+existing Stop/cancel transition remains unchanged. `test/acpOutwardQueueDrain.test.ts`
+exercises pending, claimed and queued old wakes, a parent whose receipt advanced to a
+successor, and unrelated, blocked or unconfirmed report runs. The bounded
+EventReceipt model abstracts exact task scope, provider disposition and the
+continuation claim; executable tests cover that cross-owner correspondence.

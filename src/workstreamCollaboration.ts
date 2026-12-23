@@ -306,6 +306,37 @@ function sameEndpoint(a: Endpoint, b: Endpoint): boolean {
   return a.surfaceIdentity === b.surfaceIdentity && a.chatKey === b.chatKey && a.sessionId === b.sessionId && a.actorId === b.actorId;
 }
 
+/** The retained scope identifies an upstream task, not merely the same
+ * Workstream or provider session. Ordinary origins have string Run IDs. */
+function originatingTask(db: BridgeDb, child: TaskPayload, workspace: string): EventReceipt | null {
+  const scope = child.originScope;
+  if (!scope?.startsWith("workstream-task:")) return null;
+  const decoded: unknown = JSON.parse(scope.slice("workstream-task:".length));
+  if (!Array.isArray(decoded)) return null;
+  const [chatKey, id] = decoded;
+  if (chatKey !== child.source.chatKey || !Number.isSafeInteger(id) || scope !== taskScope(chatKey, id)) return null;
+  const parent = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + id);
+  if (!parent || parent.event_kind !== "task" || parent.authority_scope !== workspace || parent.payload_json === "{}") return null;
+  const payload = JSON.parse(parent.payload_json) as TaskPayload;
+  return sameEndpoint(payload.destination, child.source) ? parent : null;
+}
+
+/** Only an admitted report wake can finish its exact yielded upstream task.
+ * The continuation owner checks whether that task still has an unadmitted wake. */
+export function parentTaskForReportWake(db: BridgeDb, receipt: EventReceipt): EventReceipt | null {
+  if (receipt.event_kind !== "resume" || receipt.status !== "run_created") return null;
+  const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+  const child = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.taskId);
+  const event = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId);
+  if (!child || child.event_kind !== "task" || child.authority_scope !== receipt.authority_scope ||
+      child.payload_json === "{}" || !event || !["task", "reply"].includes(event.event_kind) ||
+      event.authority_scope !== receipt.authority_scope ||
+      (event.id !== child.id && JSON.parse(event.payload_json).taskId !== child.id)) return null;
+  const root = JSON.parse(child.payload_json) as TaskPayload;
+  if (!sameEndpoint(root.source, payload.destination) || !sameEndpoint(root.destination, payload.source)) return null;
+  return originatingTask(db, root, receipt.authority_scope);
+}
+
 /** Accept once in the same transaction as the durable queue row. */
 export function delegateWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, input: {
   operationId: string; targetSessionId: string; prompt: string; execution?: TaskExecutionSelection; resumeOn?: TaskPayload["resumeOn"];
@@ -341,12 +372,9 @@ export function askWorkstream(db: BridgeDb, authority: CollaborationRunAuthority
     if (active.event_kind === "resume") {
       // A nested resume already carries the originating task's binding scope.
       // An ordinary originating Run has a string ID, not an upstream task.
-      const scope = retainedTask(db, taskId, source.cwd).payload.originScope;
-      const [chatKey, id] = JSON.parse(scope?.slice("workstream-task:".length) ?? "[]");
-      if (chatKey !== source.conversationId || !Number.isSafeInteger(id) || scope !== taskScope(chatKey, id)) {
-        throw new Error("questions require an active delegated task");
-      }
-      taskId = id;
+      const parent = originatingTask(db, retainedTask(db, taskId, source.cwd).payload, source.cwd);
+      if (!parent) throw new Error("questions require an active delegated task");
+      taskId = parent.id;
     }
     const task = taskReceipt(db, taskId, source.cwd);
     const target = authorisedTarget(db, source, task.payload.source.sessionId, task.payload.source.actorId);
