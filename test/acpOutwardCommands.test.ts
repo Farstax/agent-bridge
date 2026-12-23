@@ -9,13 +9,13 @@ import { getHandoffReason } from "../src/handoffState.js";
 import { readScratch, writeScratch } from "../src/scratchpad.js";
 import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { effortSettingKey, resolveEffort } from "../src/effort.js";
-import { readModelPreference } from "../src/bridge.js";
-import { clearAcpSessionConfigSnapshot, replaceAcpSessionConfigSnapshot } from "../src/acp/sessionConfig.js";
+import { applyModelSelection, readModelPreference } from "../src/bridge.js";
+import { ACP_CONFIG_SNAPSHOT_REFRESH_MS, clearAcpSessionConfigSnapshot, getAcpSessionConfigSnapshot, persistAcpSessionConfigSnapshot, readPersistedAcpSessionConfigSnapshot, replaceAcpSessionConfigSnapshot } from "../src/acp/sessionConfig.js";
 import { WorkstreamChangeLog } from "../src/repositories/workstreamChangeLog.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { listRunContinuations, ordinaryWakeBindingAuthorised, requestRunContinuation } from "../src/runContinuation.js";
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
-import { AcpCommands, type AcpCommandOptions } from "../src/acpServer/commands.js";
+import { AcpCommands, type AcpCommandOptions, type AcpCommandResult } from "../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import { setUserCliPreference } from "../src/interactiveBot.js";
 import type { BotKind, BridgeConfig } from "../src/types.js";
@@ -100,6 +100,198 @@ function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>
 }
 
 describe("outward ACP commands", () => {
+  const providerChoices = (model: string, alternative: string, effort: string) => [
+    { id: "model", type: "select", category: "model", currentValue: model,
+      options: [{ value: model, name: model }, { value: alternative, name: alternative }] },
+    { id: "effort", type: "select", category: "thought_level", currentValue: effort,
+      options: [{ value: effort, name: effort }] },
+  ];
+  type TargetedRead = AcpCommandResult & { choiceContext?: {
+    provider: string; model: string | null; status: "observed" | "unavailable"; observedAt: number | null;
+  } };
+
+  it("reads another provider's observed choices without changing selection, settings, bindings, history or Run state", async () => {
+    const prepareConfig = vi.fn(async () => {});
+    const { db, repo, exec, run, prompts } = setup({ prepareConfig });
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    const observedAt = Date.now();
+    clearAcpSessionConfigSnapshot("codex"); clearAcpSessionConfigSnapshot("claude");
+    onTestFinished(() => { clearAcpSessionConfigSnapshot("codex"); clearAcpSessionConfigSnapshot("claude"); });
+    replaceAcpSessionConfigSnapshot("codex", providerChoices("codex-fast", "codex-deep", "low"), [], observedAt);
+    replaceAcpSessionConfigSnapshot("claude", providerChoices("claude-fast", "claude-deep", "high"), [], observedAt);
+    db.setSetting("claude", "claude-fast");
+    db.setSetting(effortSettingKey("claude"), "high");
+    persistProviderSession(db, identity, "codex", "codex-native");
+    persistProviderSession(db, identity, "claude", "claude-native");
+    db.addConvTurn("acp:c1", "user", "retained question", "codex", { surfaceIdentity: OUTWARD_ACP_SURFACE });
+    const before = db.raw.prepare("SELECT total_changes() AS count").get();
+    const status = exec.status(repo.get("s1")!);
+    const models = await run<TargetedRead>({ command: "/models", provider: "claude" });
+    expect(models.choiceContext).toEqual({ provider: "claude", model: "claude-fast", observedAt, status: "observed" });
+    expect(models.options?.map(o => o.label)).toEqual(["claude-fast", "claude-deep", "Use provider default", "Use workspace default"]);
+    expect(models.options?.find(o => o.selected)?.label).toBe("claude-fast");
+    const effort = await run<TargetedRead>({ command: "effort", provider: "claude" });
+    expect(effort.choiceContext).toEqual(models.choiceContext);
+    expect(effort.options?.map(o => o.label)).toEqual(["high", "Use provider default", "Use workspace default"]);
+    expect(effort.options?.find(o => o.selected)?.label).toBe("high");
+    expect((await run<TargetedRead>({ command: "models", provider: "claude" })).choiceContext).toEqual(models.choiceContext);
+    expect(prepareConfig).not.toHaveBeenCalled();
+    expect(prompts).toEqual([]);
+    expect(exec.status(repo.get("s1")!)).toEqual(status);
+    expect(status.selectedProvider).toBe("codex");
+    expect(db.raw.prepare("SELECT total_changes() AS count").get()).toEqual(before);
+    expect(lookupProviderSession(db, identity, "codex")).toBe("codex-native");
+    expect(lookupProviderSession(db, identity, "claude")).toBe("claude-native");
+    expect(db.getRecentConvTurns("acp:c1", 10, undefined, OUTWARD_ACP_SURFACE).map(t => t.text)).toEqual(["retained question"]);
+    // The legacy omitted-provider command still discovers the selected provider.
+    expect((await run<TargetedRead>({ command: "models" })).choiceContext).toBeUndefined();
+    expect(prepareConfig).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "s1" }), "codex", "models");
+  });
+
+  it("reads persisted model and exact effort provenance without hydrating global or guessing a default", async () => {
+    const prepareConfig = vi.fn(async () => { throw new Error("targeted read must not start discovery"); });
+    const { db, run } = setup({ prepareConfig });
+    clearAcpSessionConfigSnapshot("claude");
+    onTestFinished(() => clearAcpSessionConfigSnapshot("claude"));
+    const observedAt = Date.now() - 100;
+    persistAcpSessionConfigSnapshot(db, "claude", providerChoices("claude-fast", "claude-deep", "fast-effort"), observedAt);
+    db.setSetting("claude", "claude-fast");
+    const persisted = JSON.parse(db.getSetting("$acp:config-snapshot:claude")!);
+    expect(persisted.effortModel).toBe("claude-fast");
+    expect(persisted.options.every((option: object) => !("currentValue" in option))).toBe(true);
+    const before = db.raw.prepare("SELECT total_changes() AS count").get();
+    const model = await run<TargetedRead>({ command: "models", provider: "claude" });
+    expect(model.choiceContext).toEqual({ provider: "claude", model: "claude-fast", observedAt, status: "observed" });
+    const effort = await run<TargetedRead>({ command: "effort", provider: "claude" });
+    expect(effort.choiceContext).toEqual(model.choiceContext);
+    expect(effort.options?.map(o => o.label)).toContain("fast-effort");
+    expect(getAcpSessionConfigSnapshot("claude")).toBeNull();
+    expect(db.raw.prepare("SELECT total_changes() AS count").get()).toEqual(before);
+    // A legacy selected-provider path can hydrate the same stripped observation;
+    // preserve its persisted association without making the targeted read hydrate.
+    const hydrated = readPersistedAcpSessionConfigSnapshot(db, "claude")!;
+    replaceAcpSessionConfigSnapshot("claude", hydrated.options, [], hydrated.savedAt);
+    expect((await run<TargetedRead>({ command: "effort", provider: "claude" })).choiceContext).toEqual(model.choiceContext);
+    clearAcpSessionConfigSnapshot("claude");
+    // The same catalogue is not evidence for another configured model.
+    db.setSetting("claude", "claude-deep");
+    const wrongModel = await run<TargetedRead>({ command: "effort", provider: "claude" });
+    expect(wrongModel.choiceContext).toMatchObject({ provider: "claude", model: "claude-deep", status: "unavailable", observedAt: null });
+    expect(wrongModel.options).toEqual([]);
+    // An explicit provider default does not prove which opaque model it resolves to.
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: "acp:c1" };
+    applyModelSelection(db, "claude", null, identity);
+    const unknown = await run<TargetedRead>({ command: "effort", provider: "claude" });
+    expect(unknown.choiceContext).toMatchObject({ provider: "claude", model: null, status: "unavailable" });
+    expect(unknown.options).toEqual([]);
+    // Older persisted snapshots deliberately stripped currentValue and lack model provenance.
+    applyModelSelection(db, "claude", undefined, identity);
+    db.setSetting("claude", "claude-fast");
+    db.setSetting("$acp:config-snapshot:claude", JSON.stringify({ schemaVersion: 1, savedAt: observedAt,
+      options: providerChoices("claude-fast", "claude-deep", "old-effort").map(({currentValue: _, ...option}) => option) }));
+    expect((await run<TargetedRead>({ command: "models", provider: "claude" })).choiceContext?.status).toBe("observed");
+    expect((await run<TargetedRead>({ command: "effort", provider: "claude" })).options).toEqual([]);
+    expect(prepareConfig).not.toHaveBeenCalled();
+  });
+
+  it("does not start cold or stale provider discovery or combine observations from different models", async () => {
+    const prepareConfig = vi.fn(async () => { throw new Error("targeted read must not start discovery"); });
+    const { db, run } = setup({ prepareConfig });
+    clearAcpSessionConfigSnapshot("claude");
+    onTestFinished(() => clearAcpSessionConfigSnapshot("claude"));
+    db.setSetting("claude", "claude-fast");
+    expect((await run<TargetedRead>({ command: "models", provider: "claude" })).choiceContext).toEqual({
+      provider: "claude", model: null, status: "unavailable", observedAt: null,
+    });
+    const old = Date.now() - ACP_CONFIG_SNAPSHOT_REFRESH_MS - 1;
+    persistAcpSessionConfigSnapshot(db, "claude", providerChoices("claude-fast", "claude-deep", "fast-effort"), old);
+    replaceAcpSessionConfigSnapshot("claude", providerChoices("claude-fast", "claude-deep", "fast-effort"), [], old);
+    expect((await run<TargetedRead>({ command: "models", provider: "claude" })).options).toEqual([]);
+    // A newer observation for another model supersedes a previously useful persisted one.
+    persistAcpSessionConfigSnapshot(db, "claude", providerChoices("claude-fast", "claude-deep", "fast-effort"), Date.now() - 10);
+    replaceAcpSessionConfigSnapshot("claude", providerChoices("claude-deep", "claude-fast", "deep-effort"), [], Date.now());
+    expect((await run<TargetedRead>({ command: "effort", provider: "claude" })).options).toEqual([]);
+    // Same-millisecond snapshots need not represent the same provider observation.
+    const sameTime = Date.now();
+    persistAcpSessionConfigSnapshot(db, "claude", providerChoices("claude-fast", "claude-deep", "fast-effort"), sameTime);
+    replaceAcpSessionConfigSnapshot("claude", providerChoices("claude-deep", "claude-fast", "deep-effort"), [], sameTime);
+    expect((await run<TargetedRead>({ command: "effort", provider: "claude" })).options).toEqual([]);
+    expect(prepareConfig).not.toHaveBeenCalled();
+  });
+
+  it("uses the target persisted OpenRouter catalogue and preserves credential-mode filtering", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    clearAcpSessionConfigSnapshot("opencode");
+    onTestFinished(() => { clearAcpSessionConfigSnapshot("opencode"); vi.unstubAllEnvs(); });
+    const prepareConfig = vi.fn(async () => {});
+    const { db, run, repo, exec } = setup({ chain: ["codex", "opencode"], available: ["opencode"], prepareConfig });
+    const at = Date.now();
+    persistAcpSessionConfigSnapshot(db, "opencode", [{ id: "models", type: "select", category: "model",
+      options: [{ value: "openrouter/example/free:free", name: "Example" },
+        { value: "openai/native", name: "Native" }, { value: "openrouter/scaledown/toolcall:free", name: "Hidden" }] }], at);
+    const result = await run<TargetedRead>({ command: "models", provider: "opencode" });
+    expect(result.choiceContext).toEqual({ provider: "opencode", model: null, observedAt: at, status: "observed" });
+    expect(result.options?.map(o => ({ label: o.label, tier: o.tier }))).toEqual([{ label: "Example (Free)", tier: "free" }]);
+    expect(exec.status(repo.get("s1")!).selectedProvider).toBe("codex");
+    expect(getAcpSessionConfigSnapshot("opencode")).toBeNull();
+    // A native-only observation is not an OpenRouter catalogue.
+    persistAcpSessionConfigSnapshot(db, "opencode", [{ id: "models", type: "select", category: "model",
+      options: [{ value: "openai/native", name: "Native" }] }]);
+    expect((await run<TargetedRead>({ command: "models", provider: "opencode" })).choiceContext?.status).toBe("unavailable");
+    expect(prepareConfig).not.toHaveBeenCalled();
+  });
+
+  it("does not start or cancel another Run while reading a provider cache during execution", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const prepareConfig = vi.fn(async () => { throw new Error("targeted read must not start discovery"); });
+    const { app, db, repo, exec, run, prompts } = setup({ gate, prepareConfig });
+    clearAcpSessionConfigSnapshot("claude");
+    onTestFinished(() => clearAcpSessionConfigSnapshot("claude"));
+    db.setSetting("claude", "claude-fast");
+    const active = connectWithAcpInitialization(acp.client({ name: "generic" }), app, agent =>
+      agent.request(acp.methods.agent.session.prompt, { sessionId: "s1", prompt: [{ type: "text", text: "existing Run" }] }));
+    try {
+      await vi.waitFor(() => expect(prompts).toEqual(["existing Run"]));
+      const before = exec.status(repo.get("s1")!);
+      expect(before.state).toBe("running");
+      expect((await run<TargetedRead>({ command: "models", provider: "claude" })).choiceContext?.status).toBe("unavailable");
+      replaceAcpSessionConfigSnapshot("claude", providerChoices("claude-fast", "claude-deep", "high"));
+      expect((await run<TargetedRead>({ command: "effort", provider: "claude" })).choiceContext?.status).toBe("observed");
+      expect(exec.status(repo.get("s1")!)).toEqual(before);
+      expect(prompts).toEqual(["existing Run"]);
+      expect(prepareConfig).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await active;
+    }
+  });
+
+  it("rejects target mutations, invalid or unavailable providers and mismatched workspace authority before discovery", async () => {
+    const prepareConfig = vi.fn(async () => {});
+    const { db, root, run, repo, exec } = setup({ available: ["codex"], prepareConfig });
+    const other = join(root, "other"); mkdirSync(other);
+    const before = db.raw.prepare("SELECT total_changes() AS count").get();
+    for (const params of [
+      { command: "models", provider: "claude" },
+      { command: "models", provider: "unknown" },
+      { command: "models", provider: "" },
+      { command: "models", provider: null },
+      { command: "models", provider: "codex", argument: "anything" },
+      { command: "models", provider: "codex", select: "workspace-default" },
+      { command: "effort", provider: "codex", confirm: false },
+      { command: "reset", provider: "codex", confirm: true },
+      { command: "switch", provider: "codex", select: "provider:claude" },
+      { command: "stop", provider: "codex" },
+      { command: "models", provider: "codex", cwd: other },
+      { command: "models", provider: "codex", cwd: tmpdir() },
+      { command: "models", provider: "codex", sessionId: "unknown" },
+    ]) await expect(run(params)).rejects.toMatchObject({ code: -32602 });
+    expect(prepareConfig).not.toHaveBeenCalled();
+    expect(db.raw.prepare("SELECT total_changes() AS count").get()).toEqual(before);
+    expect(exec.status(repo.get("s1")!).selectedProvider).toBe("codex");
+  });
+
   it("shows every live provider-advertised model and effort option in outward Desk commands", async () => {
     clearAcpSessionConfigSnapshot("codex");
     onTestFinished(() => clearAcpSessionConfigSnapshot("codex"));
@@ -281,10 +473,13 @@ describe("outward ACP commands", () => {
   });
 
   it("advertises command controls only when their owners are wired", async () => {
-    const { app } = setup();
+    const { app, root } = setup();
     const initialized = await connectWithAcpInitialization(acp.client({ name: "generic" }), app, (agent) =>
       agent.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
-    expect(initialized.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1, workstreamObservation: 1, commands: 1, busyMessages: 1 } });
+    expect(initialized.agentCapabilities?._meta).toEqual({ "agent-bridge": { workstreams: 1, workstreamObservation: 1, commands: 1, providerChoiceReads: 1, busyMessages: 1 } });
+    const bare = await connectWithAcpInitialization(acp.client({ name: "generic" }), createOutwardAcpAgent({ workspaceRoot: root }), agent =>
+      agent.request(acp.methods.agent.initialize, { protocolVersion: 1, clientCapabilities: {} }));
+    expect(bare.agentCapabilities?._meta?.["agent-bridge"]).toBeUndefined();
   });
 
   it("keeps recovery and provider-switch commands available when the selected provider is unavailable", async () => {

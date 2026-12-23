@@ -13,6 +13,7 @@ import { join } from "node:path";
 import type { BridgeConfig, BotKind, RouteableBotKind } from "./types.js";
 import type { ChainCliKind } from "./providers/types.js";
 import type { BridgeDb } from "./db.js";
+import type { AcpSessionConfigOptionSnapshot } from "./acp/sessionConfig.js";
 import { buildModelKeyboard, buildModelsText, readModelPreference } from "./bridge.js";
 import { listLocalCatalog } from "./skills.js";
 import { buildEffortKeyboard, buildEffortText, resolveEffortPreference } from "./effort.js";
@@ -203,12 +204,15 @@ export function handleCommand(
     config,
     surfaceIdentity = "diagnostic",
     defaultBusyMessageMode = "augment",
+    observedOption,
   }: {
     db: BridgeDb;
     chatId: string;
     config: BridgeConfig;
     surfaceIdentity?: string;
     defaultBusyMessageMode?: BusyMessageMode;
+    /** Read-only choice presentation from an explicit provider observation. */
+    observedOption?: AcpSessionConfigOptionSnapshot;
   }
 ): CommandResult | null {
   const text = normalizeCommand(prompt);
@@ -237,8 +241,8 @@ export function handleCommand(
     const filter = workstream ? "" : String(prompt || "").trim().replace(/^\/models\S*\s*/i, "").trim();
     const { value, providerDefault } = readModelPreference(db, kind, identity);
     const current = value ?? (workstream && kind !== "opencode" && !providerDefault ? bot.modelPreference[0] : null);
-    const modelsText = buildModelsText(kind, { db, config, identity, filter });
-    const replyMarkup = buildModelKeyboard(kind, bot.modelPreference, current, providerDefault, workstream, { filter });
+    const modelsText = buildModelsText(kind, { db, config, identity, filter, observedOption });
+    const replyMarkup = buildModelKeyboard(kind, bot.modelPreference, current, providerDefault, workstream, { filter, observedOption });
     if (!workstream && Array.isArray(replyMarkup?.inline_keyboard) && replyMarkup.inline_keyboard.length === 0) {
       return { kind: "message", text: modelsText };
     }
@@ -254,8 +258,8 @@ export function handleCommand(
     const { value: current, providerDefault } = resolveEffortPreference(kind, db, process.env, { surfaceIdentity, chatKey: chatId });
     return {
       kind: "keyboard_message",
-      text: buildEffortText(kind, current, providerDefault, workstream),
-      reply_markup: buildEffortKeyboard(kind, current, providerDefault, workstream),
+      text: buildEffortText(kind, current, providerDefault, workstream, observedOption),
+      reply_markup: buildEffortKeyboard(kind, current, providerDefault, workstream, observedOption),
     };
   }
 

@@ -225,6 +225,8 @@ export function acpConfigSnapshotSettingKey(providerId: string): string {
 export interface PersistedAcpSessionConfigSnapshot {
   readonly savedAt: number;
   readonly options: readonly AcpSessionConfigOptionSnapshot[];
+  /** Model value co-observed with the effort selector; not a session preference. */
+  readonly effortModel?: string;
 }
 
 const snapshots = new Map<string, readonly AcpSessionConfigOptionSnapshot[]>();
@@ -273,6 +275,17 @@ function isValidPersistedOption(value: unknown): value is AcpSessionConfigOption
   return true;
 }
 
+/** Only a complete co-observation of a selectable model and effort proves the model association. */
+function observedEffortModel(
+  options: readonly AcpSessionConfigOptionSnapshot[],
+  model: unknown = findByCategory(options, "model")?.currentValue,
+): string | undefined {
+  return typeof model === "string" && model.length > 0
+    && findByCategory(options, "model")?.options?.some(candidate => candidate.value === model)
+    && findByCategory(options, "thought_level")?.options?.length
+    ? model : undefined;
+}
+
 export function readPersistedAcpSessionConfigSnapshot(
   db: { getSetting(key: string): string | null },
   providerId: string,
@@ -290,10 +303,9 @@ export function readPersistedAcpSessionConfigSnapshot(
     if (record.savedAt > now || now - record.savedAt > ACP_CONFIG_SNAPSHOT_MAX_AGE_MS) return null;
     if (!Array.isArray(record.options) || record.options.length === 0) return null;
     if (!record.options.every(isValidPersistedOption)) return null;
-    return {
-      savedAt: record.savedAt,
-      options: record.options.map((option) => normalizeOption(option, false, providerId)),
-    };
+    const options = record.options.map((option) => normalizeOption(option, false, providerId));
+    const effortModel = observedEffortModel(options, record.effortModel);
+    return { savedAt: record.savedAt, options, ...(effortModel ? { effortModel } : {}) };
   } catch {
     return null;
   }
@@ -308,9 +320,11 @@ export function persistAcpSessionConfigSnapshot(
   if (configOptions.length === 0) return;
   // Strip per-session currentValue so one chat's runtime selection never leaks across restarts.
   const normalized = configOptions.map((option) => normalizeOption(option, false, providerId));
+  const effortModel = observedEffortModel(normalized, findByCategory(configOptions, "model")?.currentValue);
   db.setSetting(
     acpConfigSnapshotSettingKey(providerId),
-    JSON.stringify({ schemaVersion: ACP_CONFIG_SNAPSHOT_SCHEMA_VERSION, savedAt: now, options: normalized }),
+    JSON.stringify({ schemaVersion: ACP_CONFIG_SNAPSHOT_SCHEMA_VERSION, savedAt: now, options: normalized,
+      ...(effortModel ? { effortModel } : {}) }),
   );
 }
 
@@ -326,6 +340,33 @@ export function getAcpSessionConfigSnapshot(providerId: string): {
     savedAt: snapshotSavedAt.get(providerId) ?? 0,
     stale: staleValues.get(providerId) ?? [],
   };
+}
+
+/**
+ * Fresh provider catalogue evidence only. Do not hydrate shared runtime state,
+ * refresh, or start native discovery for speculative outward choice reads.
+ */
+export function readObservedAcpSessionConfigSnapshot(
+  db: { getSetting(key: string): string | null },
+  providerId: string,
+  now = Date.now(),
+): PersistedAcpSessionConfigSnapshot | null {
+  const live = getAcpSessionConfigSnapshot(providerId);
+  const persisted = readPersistedAcpSessionConfigSnapshot(db, providerId, now);
+  const liveFresh = live && live.savedAt <= now && now - live.savedAt < ACP_CONFIG_SNAPSHOT_REFRESH_MS;
+  const persistedFresh = persisted && now - persisted.savedAt < ACP_CONFIG_SNAPSHOT_REFRESH_MS;
+  if (!liveFresh) return persistedFresh ? persisted : null;
+  if (persistedFresh && persisted.savedAt > live.savedAt) return persisted;
+  const options = live.options.map(option => normalizeOption(option, false, providerId));
+  let effortModel = observedEffortModel(live.options);
+  if (persistedFresh && persisted.savedAt === live.savedAt) {
+    // A hydrated copy has the same stripped options as the persisted observation.
+    // Equal timestamps alone do not establish identity: conflicting observations fail closed.
+    if (JSON.stringify(options) !== JSON.stringify(persisted.options)) return null;
+    if (effortModel && persisted.effortModel && effortModel !== persisted.effortModel) effortModel = undefined;
+    else effortModel ??= persisted.effortModel;
+  }
+  return { savedAt: live.savedAt, options, ...(effortModel ? { effortModel } : {}) };
 }
 
 export function replaceAcpSessionConfigSnapshot(

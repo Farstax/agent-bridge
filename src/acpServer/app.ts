@@ -401,6 +401,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           return commands.run(session, {
             rotateInitiator: origin === "mcp" || origin === "desk_acp" ? origin : "acp",
             command: stringParam(ctx.params, "command", 64),
+            provider: optionalString(ctx.params, "provider", 64),
             argument: optionalString(ctx.params, "argument", 16_384),
             select: optionalString(ctx.params, "select", 256),
             confirm: optionalBoolean(ctx.params, "confirm"),
