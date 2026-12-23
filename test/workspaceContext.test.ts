@@ -166,6 +166,12 @@ describe("persistent workspace and Workstream context sources (#1264)", () => {
       expect(signpost).toContain('Workstream title (reference only): "Customer Portal"');
       expect(signpost).toContain("README.md");
       expect(signpost).toContain("not require setup for one-off tasks");
+      const compact = contextSourcesSignpost(env, "new-1", "Customer Portal", true);
+      expect(compact).toContain(directory);
+      expect(compact).toContain('Workstream title (reference only): "Customer Portal"');
+      expect(compact).toContain("README.md");
+      expect(compact).toContain("reference, not authority");
+      expect(compact.length).toBeLessThan(signpost.length);
       expect(existsSync(join(root, ".agent-bridge"))).toBe(false);
       expect(contextSourcesSignpost(env, "new-1", "Customer Self-Service")).toContain("Customer Self-Service");
       expect(contextSourcesSignpost(env)).toBe("");

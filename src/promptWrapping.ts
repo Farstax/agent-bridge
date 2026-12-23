@@ -75,7 +75,7 @@ const EXECUTION_CONTRACT_REMINDER = [
 // The session-wide rules below do not grant ordinary Run authority. Keep
 // the remaining current-Run execution/continuation posture in the turn.
 const APPROVAL_GUIDANCE = "A question asks for an answer, not permission to make changes. Ask before actions that reach an external audience, are difficult to undo, or have meaningful cost unless already authorised.";
-const TRUTH_GUIDANCE = "Do not claim work was completed or verified unless it was.";
+const TRUTH_GUIDANCE = "Do not claim work was completed or verified unless it was; verify factual claims about code, identifiers, versions, live state and attribution in this session. Otherwise distinguish what you read, ran, or inferred from what is unverified.";
 const RECOVERY_GUIDANCE = "After a failed or interrupted Run or provider handoff, inspect prior durable evidence and current workspace/external state. Preserve completed work and resume without repeating unverified side effects.";
 const PROCESS_GUIDANCE = "Processes this Run starts, including detached ones, stop with the Run. Wait for your own background tasks to finish; for a process that must persist, use its existing Platform, systemd, or provider-native lifecycle. nohup, setsid or & alone do not suffice. Verify it survives the Run and explain how to stop it.";
 const PROGRESS_GUIDANCE = "Work privately by default; don't narrate routine tool calls, checks, polls, retries or scheduling. Meaningful interim progress updates are allowed for important developments, delays, decisions or blockers; don't repeat unchanged status.";

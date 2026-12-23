@@ -117,7 +117,18 @@ function renderList(db: BridgeDb, surfaceIdentity: string, chatKey: string, owne
 function main(args: string[]): string {
   const command = args[0];
   if (command === "--help" || command === "-h" || command === "help") {
-    return "Usage: agent-bridge-routines <list|create|update|run|disable|delete> ...\nUse the scheduled-routines Skill for command details.";
+    return [
+      "Usage: agent-bridge-routines <command> [options]",
+      "  list",
+      "  create --name NAME --instruction TEXT --timezone ZONE [--kind companion|autonomous]",
+      "         (--once YYYY-MM-DDTHH:mm | --weekly mon,tue,... --time HH:mm)",
+      "  update ID [--name NAME] [--instruction TEXT] [--timezone ZONE] [--kind companion|autonomous]",
+      "         [--once YYYY-MM-DDTHH:mm | --weekly mon,tue,... --time HH:mm] [--enable | --disable]",
+      "  run ID",
+      "  disable ID",
+      "  delete ID",
+      "Use the scheduled-routines Skill for command details. Autonomous routines require Telegram interactive supervision.",
+    ].join("\n");
   }
   if (!command) return fail("usage: agent-bridge-routines <list|create|update|run|disable|delete> ...");
   const scope = openScopedDb();

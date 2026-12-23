@@ -2178,7 +2178,7 @@ export class BridgeEngine {
     const contextPrompt = this._buildRecentContextPrompt(chatKey, prompt, contextMode);
     const access = this._buildContextAccess(chatKey, runId, executionKind, chatId, threadId, laneHandle, outcomeEligible, ordinaryWorkstreamId, selection?.context === "fresh", compactExecutionContract);
     const managedWorkspacePrompt = this.opts.workspaceContext === undefined
-      ? prependWorkspaceContext(contextPrompt, process.env, { includeManagedContext: includeFreshContext })
+      ? prependWorkspaceContext(contextPrompt, process.env, { includeManagedContext: includeFreshContext, compact: compactExecutionContract })
       : (includeFreshContext && this.opts.workspaceContext
           ? `[Managed workspace context]\n${this.opts.workspaceContext}\n\n${contextPrompt}`
           : contextPrompt);
@@ -2198,7 +2198,7 @@ export class BridgeEngine {
     const handoffPrompt = includeFreshContext ? prependHandoffModel(fallbackPrompt, model) : fallbackPrompt;
     const workstream = contextWorkstreamId ? new OutwardAcpSessionRepository(this.db.raw).get(contextWorkstreamId) : null;
     const sourceSignpost = contextSourcesSignpost(process.env, contextWorkstreamId,
-      workstream?.conversationId === chatKey ? workstream.title : undefined);
+      workstream?.conversationId === chatKey ? workstream.title : undefined, compactExecutionContract);
     const promptWithSources = sourceSignpost ? `${sourceSignpost}\n\n${handoffPrompt}` : handoffPrompt;
     const soulContext = includeFreshContext ? this.opts.soulContext ?? null : null;
     if (!access) return { prompt: promptWithSources, soulContext, includeResponseContract: includeFreshContext };

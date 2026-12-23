@@ -877,15 +877,15 @@ describe("Codex ACP supervised stdio turn", () => {
         FAKE_ACP_IMAGE_CAPABILITY: "1",
         FAKE_ACP_STORE: join(root, "sessions.json"),
       };
-      const turn = async (sessionId: string | null, ordinary: boolean, rewrite = false) => {
+      const turn = async (sessionId: string | null, ordinary: boolean, rewrite = false, compact = false, capability = true) => {
         const invocation = buildCliInvocation({
           bot: "codex", prompt: "current objective; opaque managed workspace/history/scratch content", sessionId,
-          command: "codex", model: null, includeExecutionContract: ordinary, includeResponseContract: true,
+          command: "codex", model: null, includeExecutionContract: ordinary, includeResponseContract: true, compactExecutionContract: compact,
           soulContext: "opaque user SOUL", attachments: [doc, image], outputDir: root,
         });
         return runProviderInvocation("codex", invocation, process.cwd(), {
           timeoutMs: 5_000, idleTimeoutMs: 5_000, bot: "codex", chatId: `acp-system-${sessionId ?? Date.now()}`,
-          contextEnv,
+          contextEnv: capability ? contextEnv : { ...contextEnv, FAKE_ACP_SYSTEM_PROMPT_LOG: "" },
         }, {
           prompt: rewrite ? invocation.prompt! + "\nCaller-rewritten current turn." : invocation.prompt!, sessionId, command: invocation.command, model: null, executionMode: "safe",
           outputFormat: "json", soulContext: "opaque user SOUL", attachments: [doc, image], outputDir: root,
@@ -899,18 +899,21 @@ describe("Codex ACP supervised stdio turn", () => {
       expect(rewritten.sessionId).toBe(first.sessionId);
       const rewrittenFresh = await turn(null, true, true);
       const excludedFresh = await turn(null, false);
+      const compact = await turn(first.sessionId, true, false, true);
+      const compactRewrite = await turn(first.sessionId, true, true, true);
+      const noCapability = await turn(first.sessionId, true, false, true, false);
       const setup = await discoverAcpProviderConfig({
         bot: "codex", cwd: process.cwd(), conversationId: "conv-native-config",
         existingAcpSessionId: first.sessionId, executionMode: "safe", env: contextEnv,
       });
       expect(setup.sessionId).toBe(first.sessionId);
       const requests = readFileSync(systemLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
-      expect(requests).toHaveLength(6);
-      expect(requests.slice(1)).toEqual(Array(5).fill(requests[0]));
+      expect(requests).toHaveLength(8);
+      expect(requests.slice(1)).toEqual(Array(7).fill(requests[0]));
       expect(requests[0]).toMatchObject({ mode: "append", content: [{ type: "text" }] });
       const stable = requests[0].content[0].text;
       const turnTexts = readFileSync(turnLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
-      expect(turnTexts).toHaveLength(5);
+      expect(turnTexts).toHaveLength(8);
       const blockTurns = readFileSync(blocksLog, "utf8").trim().split("\n").map(line => JSON.parse(line) as Array<{ type: string }>);
       expect(blockTurns).toHaveLength(turnTexts.length);
       for (const blocks of blockTurns) {
@@ -919,7 +922,7 @@ describe("Codex ACP supervised stdio turn", () => {
           { type: "image", data: imageData.toString("base64"), mimeType: "image/png", uri: pathToFileURL(image).href },
         ]);
       }
-      const [ordinary, excluded, rewrittenResumeText, rewrittenFreshText, excludedFreshText] = turnTexts;
+      const [ordinary, excluded, rewrittenResumeText, rewrittenFreshText, excludedFreshText, compactText, compactRewriteText, noCapabilityText] = turnTexts;
       expect(stable).toContain("Do not claim work was completed or verified unless it was");
       expect(stable).not.toMatch(/opaque |attachment.txt|AGENT_BRIDGE_OUTCOME_COMMAND|Treat an operator request as an objective/);
       expect(ordinary).toContain("Agent Bridge execution contract:");
@@ -941,6 +944,18 @@ describe("Codex ACP supervised stdio turn", () => {
         expect(text).toContain("Agent Bridge execution contract:");
         expect(text).toContain("Do not claim work was completed or verified unless it was");
       }
+      const deliveryRule = "A generated image or tool result is not a delivery receipt";
+      for (const text of [excluded, rewrittenResumeText, rewrittenFreshText, excludedFreshText, compactRewriteText, noCapabilityText]) expect(text).toContain(deliveryRule);
+      expect(ordinary).not.toContain(deliveryRule);
+      expect(compactText).not.toContain(deliveryRule);
+      expect(compactText).toContain("(the Bridge delivery folder for this Run).");
+      expect(compactText).toContain("[Agent Bridge execution reminder]");
+      expect(compactText).toContain("Response contract:");
+      expect(compactText).toContain(root);
+      expect(compactText).toContain(`[Attached file saved at: ${doc}]`);
+      expect(compactText.length).toBeLessThan(noCapabilityText.length);
+      expect(stable).toContain(deliveryRule);
+      for (const turn of [compact, compactRewrite, noCapability]) expect(turn.telemetry?.executionContractReusable).toBeUndefined();
       // Do not let compact cadence infer a full user-history seed from a
       // native-only fresh prompt; the next ordinary resume can refresh.
       expect(first.telemetry?.executionContractReusable).toBe(false);
@@ -953,7 +968,7 @@ describe("Codex ACP supervised stdio turn", () => {
       if (previousArgs === undefined) delete process.env.CODEX_ACP_ARGS; else process.env.CODEX_ACP_ARGS = previousArgs;
       rmSync(root, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, 30_000);
 
   it("runs ACP transport through runProviderInvocation instead of oneshot parse", async () => {
     const previousCommand = process.env.CODEX_ACP_COMMAND;

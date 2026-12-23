@@ -178,10 +178,12 @@ export function buildCliInvocation({
       effort,
       toolMode,
     });
-    // Keep the original prompt for unsupported/retained sessions and existing
-    // callers. The alternative is composed from the same inputs, not parsed.
-    if (!sessionId && includeExecutionContract && toolMode !== "none") {
-      return { ...invocation, nativePrompt: seedExecutionContract(prompt, sessionId, includeResponseContract, toolMode, includeExecutionContract, compactExecutionContract, true) };
+    // Keep the original prompt for unsupported peers and existing callers.
+    // A compact resume already has a durable full-contract cadence witness.
+    // Only its delivery paragraph may be shortened on negotiated native setup.
+    // The alternate is composed from the same inputs, not parsed.
+    if ((!sessionId || compactExecutionContract) && includeExecutionContract && toolMode !== "none") {
+      return { ...invocation, nativePrompt: sessionId ? providerPrompt : seedExecutionContract(prompt, sessionId, includeResponseContract, toolMode, includeExecutionContract, compactExecutionContract, true) };
     }
     return invocation;
   }
@@ -209,7 +211,9 @@ export async function runProviderInvocation(
       ...request,
       // A caller-supplied different prompt is never replaced by an earlier
       // candidate; retain that text as supplied.
-      nativePrompt: request.prompt === invocation.prompt ? invocation.nativePrompt : undefined,
+      nativePrompt: request.prompt === invocation.prompt
+        && invocation.nativeSessionMode === (request.sessionId ? "resume" : "fresh")
+        ? invocation.nativePrompt : undefined,
     }, cwd, {
       ...options,
       bot: options.bot ?? (bot as RouteableBotKind),

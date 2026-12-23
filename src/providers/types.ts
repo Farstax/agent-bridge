@@ -46,7 +46,7 @@ export type ChainCliKind = "codex" | "claude" | "antigravity" | "grok" | "cursor
 // implied by which runtime module is called.
 export interface ProviderInvocationRequest {
   prompt: string;
-  /** Same current turn with only stable Bridge guidance separated for native ACP. */
+  /** Same current turn with stable guidance separated on fresh setup, or delivery-only trim on a proven compact resume. */
   nativePrompt?: string;
   sessionId: string | null;
   command: string;
