@@ -45,7 +45,7 @@ export interface RunFailedEvent extends BridgeEventBase {
   /** A completed exchange may still lack its required objective disposition. */
   text?: string;
   telemetry?: RunTelemetry;
-  category?: "cli" | "timeout" | "transport" | "render" | "unknown";
+  category?: "cli" | "timeout" | "transport" | "render" | "unknown" | "possible_oom";
 }
 
 /**
@@ -65,6 +65,8 @@ export interface RunDiagnosticEvent extends BridgeEventBase {
   message: string;
   classification: "capacity_exhausted" | "model_unavailable" | "auth_required" | "transient" | "fatal" | "unknown";
   fallbackEligible: boolean;
+  /** A shared cgroup reported a kill during this SIGKILL attempt; victim unknown. */
+  hostOom?: { kind: "possible_oom"; oomKillDelta: number };
   /** ACP provider failures only: whether `session/prompt` had been submitted when the attempt failed. */
   promptSubmitted?: boolean;
 }
@@ -189,6 +191,7 @@ export const type = {
     message: string;
     classification: RunDiagnosticEvent["classification"];
     fallbackEligible: boolean;
+    hostOom?: RunDiagnosticEvent["hostOom"];
     promptSubmitted?: boolean;
     threadId?: string;
   }): RunDiagnosticEvent {
@@ -205,6 +208,7 @@ export const type = {
       message: fields.message,
       classification: fields.classification,
       fallbackEligible: fields.fallbackEligible,
+      ...(fields.hostOom ? { hostOom: fields.hostOom } : {}),
       ...(fields.promptSubmitted === undefined ? {} : { promptSubmitted: fields.promptSubmitted }),
     };
   },

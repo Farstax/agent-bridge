@@ -31,6 +31,7 @@ import {
 } from "./providers/registry.js";
 import {
   runSupervisedProcess,
+  possibleOomKill,
   runSupervisedStdioSession,
   getExecutionProcessState,
   buildSafeChildEnv,
@@ -268,6 +269,9 @@ function extractUpstreamCliError(raw: string): string | null {
 }
 
 export function toUserMessage(err: Error): string {
+  const oom = possibleOomKill(err);
+  if (oom) return oom.message;
+  if (err.name === "RunOutcomeReconciliationError" && possibleOomKill(err.cause)) return sanitizeProviderFailureText(err.message);
   if (classifyAnyProviderError(err).kind === "auth_required") return "Authentication required";
 
   const detail = actionableProviderFailureDetail(err);
