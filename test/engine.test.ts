@@ -138,7 +138,7 @@ describe("BridgeEngine", () => {
     async function exerciseContract(turns: Array<{
       session?: string; resultSession?: string; workstream?: string; used?: number;
       ambiguousRunBefore?: boolean; unobservedCompletionBefore?: boolean; rejectResume?: boolean;
-      compactSetting?: string; delegated?: boolean; omitOutcome?: boolean;
+      compactSetting?: string; delegated?: boolean; omitOutcome?: boolean; nativeSeed?: boolean;
     }>, withHelpers = false, provider: RouteableBotKind = "grok"): Promise<string[]> {
       const captured: string[] = [];
       let observation = turns[0];
@@ -153,7 +153,7 @@ describe("BridgeEngine", () => {
         return {
           text: "done",
           sessionId: observation.resultSession ?? observation.session ?? "native-pilot",
-          telemetry: { provider, contextEndTokens: observation.used },
+          telemetry: { provider, contextEndTokens: observation.used, ...(observation.nativeSeed ? { executionContractReusable: false } : {}) },
         };
       });
       const buildEngine = () => new BridgeEngine({
@@ -271,6 +271,17 @@ describe("BridgeEngine", () => {
       expect(rows.find(row => row.runId === "fixture-run-2")?.telemetry).toMatchObject({
         executionContract: "full", outcomeMissingAtPrimaryEnd: false,
       });
+    });
+
+    it("refreshes a full user-history seed before compacting after a native-only fresh seed", async () => {
+      const prompts = await exerciseContract([
+        { nativeSeed: true },
+        { session: "native-pilot" },
+        { session: "native-pilot" },
+      ]);
+      expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+        .toEqual([true, true, false]);
+      expect(prompts[2]).toContain("[Agent Bridge execution reminder]");
     });
 
     it("refreshes on context shrinkage", async () => {

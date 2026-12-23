@@ -129,6 +129,8 @@ export interface AcpTurnInput {
   readonly runId: string;
   readonly existingAcpSessionId: string | null;
   readonly prompt: string | ContentBlock | ContentBlock[];
+  /** Stable append instructions and equivalent fresh-only turn content. */
+  readonly systemInstructions?: { readonly text: string; readonly freshPrompt: string | ContentBlock | ContentBlock[] };
   readonly executionMode: "safe" | "trusted";
   /** Provider-owned session metadata forwarded on new/load/resume. */
   readonly sessionMeta?: Readonly<Record<string, unknown>>;
@@ -214,6 +216,8 @@ export interface AcpTurnResult {
   /** Receipt time of the final *post-submission* context update, when observed. */
   readonly contextObservedAtMs?: number;
   readonly initialize: InitializeResponse;
+  /** Fresh session setup succeeded and stable text was omitted from the submitted turn. */
+  readonly nativePromptUsed?: true;
 }
 
 type SessionModeState = {
@@ -657,10 +661,14 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       await agent.request(acp.methods.agent.authenticate, { methodId: input.authenticateMethodId });
     }
 
+    const advertised = initialize.agentCapabilities?.sessionCapabilities?.systemPrompt;
+    const native = input.systemInstructions && advertised != null && typeof advertised === "object" && !Array.isArray(advertised)
+      ? input.systemInstructions : undefined;
     const sessionParams = {
       cwd: input.cwd,
       mcpServers: [] as [],
       ...(input.sessionMeta ? { _meta: input.sessionMeta } : {}),
+      ...(native ? { systemPrompt: { mode: "append" as const, content: [{ type: "text" as const, text: native.text }] } } : {}),
     };
     let acpSessionId = input.existingAcpSessionId;
     let sessionMode: AcpSessionMode = "fresh";
@@ -729,7 +737,10 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       };
     }
 
-    const blocks = promptBlocks(input.prompt);
+    // A changed prompt on load/resume can take effect only after native
+    // compaction. A successful setup is not proof that it is effective yet.
+    const nativePromptUsed = native !== undefined && sessionMode === "fresh";
+    const blocks = promptBlocks(nativePromptUsed ? native.freshPrompt : input.prompt);
     assertPromptCapabilities(blocks, initialize);
 
     let quotaFailure: string | null = null;
@@ -827,6 +838,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       contextUsageAtStart,
       contextUsage: contextAtEnd?.usage ?? contextUsageAtStart,
       contextObservedAtMs: contextAtEnd?.observedAtMs,
+      ...(nativePromptUsed ? { nativePromptUsed: true as const } : {}),
       initialize,
     };
   };

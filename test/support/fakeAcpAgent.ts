@@ -12,6 +12,8 @@ interface FakeSession {
 
 export interface FakeAcpAgentOptions {
   loadSession?: boolean;
+  systemPrompt?: acp.SessionCapabilities["systemPrompt"];
+  onSessionSystemPrompt?: (prompt: acp.SystemPrompt | null | undefined) => void;
   resume?: boolean;
   close?: boolean;
   permissionOn?: string;
@@ -89,13 +91,15 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
           sessionCapabilities: {
             ...(options.resume ? { resume: {} } : {}),
             ...(options.close ? { close: {} } : {}),
+            ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
           },
           ...(options.promptCapabilities ? { promptCapabilities: options.promptCapabilities } : {}),
         },
         ...(options.steeringSupported ? { _meta: { steering: { supported: true } } } : {}),
       };
     })
-    .onRequest(acp.methods.agent.session.new, async () => {
+    .onRequest(acp.methods.agent.session.new, async (ctx) => {
+      options.onSessionSystemPrompt?.(ctx.params.systemPrompt);
       const sessionId = `acp-${randomUUID()}`;
       sessions.set(sessionId, { history: [], pending: null });
       persistSessions(sessions);
@@ -118,6 +122,7 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
       };
     })
     .onRequest(acp.methods.agent.session.load, async (ctx) => {
+      options.onSessionSystemPrompt?.(ctx.params.systemPrompt);
       const session = get(ctx.params.sessionId);
       if (options.contextOnLoad) await ctx.client.notify(acp.methods.client.session.update, {
         sessionId: ctx.params.sessionId,
@@ -153,6 +158,7 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
       configOptions: [effortConfigOption(ctx.params.value)],
     }))
     .onRequest(acp.methods.agent.session.resume, async (ctx) => {
+      options.onSessionSystemPrompt?.(ctx.params.systemPrompt);
       // ACP v1: session/resume never replays previous messages, unlike
       // session/load. Optional occupancy reports current context, not history.
       get(ctx.params.sessionId);
@@ -449,6 +455,10 @@ export function startFakeAcpStdioServer(): void {
     resume: process.env.FAKE_ACP_RESUME === "1",
     close: true,
     permissionOn: process.env.FAKE_ACP_PERMISSION_ON,
+    ...(process.env.FAKE_ACP_SYSTEM_PROMPT_LOG ? {
+      systemPrompt: {},
+      onSessionSystemPrompt: (value: acp.SystemPrompt | null | undefined) => appendFileSync(process.env.FAKE_ACP_SYSTEM_PROMPT_LOG!, JSON.stringify(value ?? null) + "\n"),
+    } : {}),
   }).connect(stream);
 }
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { PassThrough } from "node:stream";
 import { AcpSessionMap, liveDeliveryText, nodeStdioStream, runAcpTurn } from "../src/acp/index.js";
@@ -33,6 +33,53 @@ describe("ACP core client", () => {
     expect(map.lookup("telegram:interactive", "conv-bridge-1", "codex")?.conversationId).toBe("conv-bridge-1");
     expect(result.events.some((event) => event.kind === "session_update" && event.notification?.update.sessionUpdate === "tool_call")).toBe(true);
     expect(result.usage?.outputTokens).toBe(8);
+  });
+
+  it.each([true, false])("negotiates stable append instructions on fresh and %s resumed turns, preserving the fallback on resume", async (resume) => {
+    const received: unknown[] = [];
+    const peer = createFakeAcpAgent({ resume, systemPrompt: {}, onSessionSystemPrompt: value => received.push(value) });
+    const base = {
+      peer, cwd: process.cwd(), conversationId: "conv-bridge-native", runId: "run-native",
+      executionMode: "safe" as const, prompt: "full fallback + current objective",
+      systemInstructions: { text: "stable Bridge instructions", freshPrompt: "current objective" },
+    };
+    const first = await runAcpTurn({ ...base, existingAcpSessionId: null });
+    expect(received).toEqual([{ mode: "append", content: [{ type: "text", text: "stable Bridge instructions" }] }]);
+    expect(first.liveText).toBe("live:current objective");
+    expect(first.nativePromptUsed).toBe(true);
+    const next = await runAcpTurn({ ...base, existingAcpSessionId: first.acpSessionId });
+    expect(received).toHaveLength(2);
+    expect(received[1]).toEqual(received[0]);
+    expect(next.liveText).toBe("live:full fallback + current objective");
+    expect(next.nativePromptUsed).not.toBe(true);
+  });
+
+  it.each([undefined, null])("keeps user-channel instructions when the advertised capability is %s", async (systemPrompt) => {
+    const received: unknown[] = [];
+    const result = await runAcpTurn({
+      peer: createFakeAcpAgent({ systemPrompt, onSessionSystemPrompt: value => received.push(value) }),
+      cwd: process.cwd(), conversationId: "conv-bridge-native", runId: "run-native",
+      existingAcpSessionId: null, executionMode: "safe",
+      prompt: "full fallback + current objective",
+      systemInstructions: { text: "stable Bridge instructions", freshPrompt: "current objective" },
+    });
+    expect(received).toEqual([undefined]);
+    expect(result.liveText).toBe("live:full fallback + current objective");
+    expect(result.nativePromptUsed).not.toBe(true);
+  });
+
+  it("never submits the task if the advertised native append setup rejects", async () => {
+    const submitted = vi.fn();
+    await expect(runAcpTurn({
+      peer: createFakeAcpAgent({ systemPrompt: {}, onSessionSystemPrompt: value => {
+        if (value) throw acp.RequestError.invalidParams({}, "unsupported system prompt");
+      } }),
+      cwd: process.cwd(), conversationId: "conv-bridge-native", runId: "run-native",
+      existingAcpSessionId: null, executionMode: "safe", prompt: "full fallback",
+      systemInstructions: { text: "stable Bridge instructions", freshPrompt: "current objective" },
+      onPromptSubmitted: submitted,
+    })).rejects.toThrow(/unsupported system prompt/);
+    expect(submitted).not.toHaveBeenCalled();
   });
 
   it("replays history on session/load without treating it as live delivery", async () => {
