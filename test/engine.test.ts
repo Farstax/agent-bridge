@@ -138,7 +138,7 @@ describe("BridgeEngine", () => {
     async function exerciseContract(turns: Array<{
       session?: string; resultSession?: string; workstream?: string; used?: number;
       ambiguousRunBefore?: boolean; unobservedCompletionBefore?: boolean; rejectResume?: boolean;
-      compactSetting?: string; delegated?: boolean; omitOutcome?: boolean; nativeSeed?: boolean;
+      compactSetting?: string; delegated?: boolean; omitOutcome?: boolean; nativeSeed?: boolean; cancelled?: boolean;
     }>, withHelpers = false, provider: RouteableBotKind = "grok"): Promise<string[]> {
       const captured: string[] = [];
       let observation = turns[0];
@@ -149,6 +149,7 @@ describe("BridgeEngine", () => {
           rejectResume = false;
           throw attachProviderFailureEvidence(new Error("CLI exited with code 1: No conversation found with session ID: native-pilot"), { promptSubmitted: false });
         }
+        if (observation.cancelled) return { text: "", sessionId: observation.resultSession ?? observation.session ?? "native-pilot", stopReason: "cancelled" };
         if (withHelpers && !observation.omitOutcome) requestAgentBridgeOutcome(["complete", "--evidence", "verified"], options.contextEnv);
         return {
           text: "done",
@@ -282,6 +283,21 @@ describe("BridgeEngine", () => {
       expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
         .toEqual([true, true, false]);
       expect(prompts[2]).toContain("[Agent Bridge execution reminder]");
+    });
+
+    it("requires a full seed after cancellation, whether fresh or resumed", async () => {
+      const warm = { session: "native-pilot" };
+      const prompts = await exerciseContract([
+        { cancelled: true },
+        warm,
+        { ...warm, cancelled: true },
+        warm,
+      ]);
+      expect(prompts.map(prompt => prompt.includes("Agent Bridge execution contract:")))
+        .toEqual([true, true, false, true]);
+      const rows = db.recentRunTelemetry({ surfaceIdentity: "acp:outward", chatKey: "conversation-pilot" }, 4);
+      expect(rows.map(row => [row.status, row.telemetry?.executionContract]))
+        .toEqual([["done", "full"], ["cancelled", undefined], ["done", "full"], ["cancelled", undefined]]);
     });
 
     it("refreshes on context shrinkage", async () => {

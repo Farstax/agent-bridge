@@ -98,6 +98,32 @@ describe("ACP core client", () => {
     expect(submitted).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("does not silently retry or submit a prompt when native append setup is rejected (resume=%s)", async (resume) => {
+    const received: unknown[] = [];
+    let rejectSetup = false;
+    const peer = createFakeAcpAgent({
+      resume, systemPrompt: {},
+      onSessionSystemPrompt: value => {
+        received.push(value);
+        if (rejectSetup && value) throw acp.RequestError.invalidParams({}, "cannot apply system prompt to existing session");
+      },
+    });
+    const base = {
+      peer, cwd: process.cwd(), conversationId: "conv-native-rejected-resume", runId: "initial",
+      executionMode: "safe" as const, prompt: "full fallback",
+      systemInstructions: { text: "stable Bridge instructions", freshPrompt: "current objective" },
+    };
+    const first = await runAcpTurn({ ...base, existingAcpSessionId: null });
+    rejectSetup = true;
+    const submitted = vi.fn();
+    await expect(runAcpTurn({
+      ...base, runId: "resume", existingAcpSessionId: first.acpSessionId, onPromptSubmitted: submitted,
+    })).rejects.toThrow(/cannot apply system prompt to existing session/);
+    expect(received).toHaveLength(2);
+    expect(received[1]).toEqual(received[0]);
+    expect(submitted).not.toHaveBeenCalled();
+  });
+
   it("replays history on session/load without treating it as live delivery", async () => {
     const agent = createFakeAcpAgent({ loadSession: true, resume: false, close: true });
     const first = await runAcpTurn({
