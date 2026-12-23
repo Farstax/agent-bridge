@@ -180,7 +180,10 @@ export function buildCliInvocation({
     });
     // Keep the original prompt for unsupported/retained sessions and existing
     // callers. The alternative is composed from the same inputs, not parsed.
-    return { ...invocation, nativePrompt: seedExecutionContract(prompt, sessionId, includeResponseContract, toolMode, includeExecutionContract, compactExecutionContract, true) };
+    if (!sessionId && includeExecutionContract && toolMode !== "none") {
+      return { ...invocation, nativePrompt: seedExecutionContract(prompt, sessionId, includeResponseContract, toolMode, includeExecutionContract, compactExecutionContract, true) };
+    }
+    return invocation;
   }
   return { command, args: appendEffortArgs(command, [], effort), nativeSessionMode: "fresh" };
 }
@@ -206,7 +209,7 @@ export async function runProviderInvocation(
       ...request,
       // A caller-supplied different prompt is never replaced by an earlier
       // candidate; retain that text as supplied.
-      nativePrompt: request.prompt === invocation.prompt ? invocation.nativePrompt : undefined,
+      nativePrompt: request.prompt === invocation.prompt ? invocation.nativePrompt ?? request.prompt : undefined,
     }, cwd, {
       ...options,
       bot: options.bot ?? (bot as RouteableBotKind),
