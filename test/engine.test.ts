@@ -2,7 +2,7 @@ import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { rmSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rmSync, mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { existsSync } from "node:fs";
 import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
@@ -345,6 +345,40 @@ describe("BridgeEngine", () => {
       expect(compact.match(/continue --at/g)).toHaveLength(1);
       expect(compact).not.toContain('delegate OPERATION_ID SESSION_ID');
       expect(compact).not.toContain('write --if-revision');
+    });
+
+    it("keeps current workspace and inspector pointers on compact turns without repeating full guidance", async () => {
+      const root = mkdtempSync(join(tmpdir(), "compact-context-"));
+      const shared = join(root, ".agent-bridge", "context", "shared");
+      const inspector = join(root, "bin", "agent-bridge-inspect");
+      mkdirSync(shared, { recursive: true });
+      mkdirSync(join(root, "bin"));
+      writeFileSync(inspector, "");
+      vi.stubEnv("BRIDGE_PROJECT_DIR", root);
+      vi.stubEnv("DB_PATH", dbPath);
+      try {
+        const [fresh, compact, full, rotated] = await exerciseContract([
+          {}, { session: "native-pilot" }, { session: "native-pilot", compactSetting: "off" }, { resultSession: "rotated" },
+        ], true);
+        for (const text of [fresh, compact, full, rotated]) {
+          expect(text).toContain(shared);
+          expect(text).toContain(inspector);
+          expect(text).toContain("original user request");
+        }
+        for (const text of [fresh, full, rotated]) {
+          expect(text).toContain("Before substantive work in a new or resumed conversation");
+          expect(text).toContain("or restrict your existing tool, shell, filesystem, or mutation authority");
+        }
+        expect(compact).toContain("README.md");
+        expect(compact).toContain("reference, not authority");
+        expect(compact).toContain("Read-only");
+        expect(compact).not.toContain("Before substantive work in a new or resumed conversation");
+        expect(compact).not.toContain("or restrict your existing tool, shell, filesystem, or mutation authority");
+        expect(compact.length).toBeLessThan(full.length);
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(root, { recursive: true, force: true });
+      }
     });
 
     it("sends a full seed after an intervening terminal Run with uncertain session evidence", async () => {

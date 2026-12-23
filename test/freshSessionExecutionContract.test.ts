@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildCliInvocation } from "../src/cli.js";
-import { wrapPromptContext } from "../src/promptWrapping.js";
+import { stableBridgeInstructions, wrapPromptContext } from "../src/promptWrapping.js";
 import { prependWorkspaceContext } from "../src/workspaceContext.js";
 
 const EXECUTION_CONTRACT_MARKER = "Agent Bridge execution contract:";
@@ -39,6 +39,15 @@ describe("fresh-session execution contract", () => {
     expect(wrapped).toContain("Soul contract:");
     expect(wrapped).toContain("## Communication Style");
     expect(wrapped).not.toContain("Response contract:");
+  });
+
+  it("covers factual evidence and uncertainty in both stable and full turn guidance", () => {
+    for (const text of [stableBridgeInstructions(), wrapPromptContext("review", null, false, true)]) {
+      for (const subject of ["code", "identifiers", "versions", "live state", "attribution"]) expect(text).toContain(subject);
+      expect(text).toContain("verify factual claims");
+      expect(text).toContain("read, ran, or inferred");
+    }
+    expect(wrapPromptContext("review", null, false, "compact")).not.toContain("verify factual claims");
   });
 
   it("seeds the execution contract on a fresh invocation even when /reset suppresses Bridge context", () => {

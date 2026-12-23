@@ -393,14 +393,14 @@ function providerBotKind(providerId: string): RouteableBotKind {
 function promptText(request: ProviderInvocationRequest, documents: string[], nativeInstructions = false): string {
   return appendOutputDirInstruction(
     appendAttachmentAnnotations(
-      wrapPromptContext(nativeInstructions ? request.nativePrompt! : request.prompt, request.soulContext, request.includeResponseContract, false, nativeInstructions),
+      wrapPromptContext(nativeInstructions ? request.nativePrompt! : request.prompt, request.soulContext, request.includeResponseContract, false, nativeInstructions && !request.sessionId),
       documents,
     ),
     request.outputDir, nativeInstructions,
   );
 }
 
-function buildPromptVariants(request: ProviderInvocationRequest): { prompt: ContentBlock[]; freshPrompt?: ContentBlock[] } {
+function buildPromptVariants(request: ProviderInvocationRequest): { prompt: ContentBlock[]; freshPrompt?: ContentBlock[]; resumedPrompt?: ContentBlock[] } {
   // The delegation/execution contract is seeded upstream in
   // src/cli.ts::seedExecutionContract() so it is present on ordinary
   // tool-enabled turns regardless of fresh/resume; do not add it again here.
@@ -423,8 +423,8 @@ function buildPromptVariants(request: ProviderInvocationRequest): { prompt: Cont
     : { type: "resource_link", name: basename(path), uri: pathToFileURL(path).href, mimeType: mimeTypeFromExtension(path) });
   return {
     prompt: [{ type: "text", text: promptText(request, documents) }, ...attachmentBlocks],
-    ...(!request.sessionId && request.nativePrompt !== undefined
-      ? { freshPrompt: [{ type: "text", text: promptText(request, documents, true) }, ...attachmentBlocks] }
+    ...(request.nativePrompt !== undefined
+      ? { [request.sessionId ? "resumedPrompt" : "freshPrompt"]: [{ type: "text", text: promptText(request, documents, true) }, ...attachmentBlocks] }
       : {}),
   };
 }
@@ -585,8 +585,8 @@ export async function runResolvedAcpProviderTurn(
 ): Promise<CliResult> {
   const providerId = runtime.providerId;
   // Attachment reads and prompt construction are Bridge-local, not provider failures.
-  const { prompt: blocks, freshPrompt } = buildPromptVariants(request);
-  const systemInstructions = { text: stableBridgeInstructions(), freshPrompt };
+  const { prompt: blocks, freshPrompt, resumedPrompt } = buildPromptVariants(request);
+  const systemInstructions = { text: stableBridgeInstructions(), freshPrompt, resumedPrompt };
   if (policy.providerId !== providerId) {
     throw new Error(`ACP runtime/policy mismatch: ${providerId} != ${policy.providerId}`);
   }

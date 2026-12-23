@@ -52,7 +52,14 @@ describe("scheduled routine route descriptor (#947)", () => {
 
 describe("agent-bridge-routines route output (#947)", () => {
   it("prints help without requiring a conversation scope", () => {
-    expect(helper("telegram:interactive", ["--help"], "unused.sqlite")).toMatch(/Usage: agent-bridge-routines/);
+    const help = execFileSync(process.execPath, ["--import", "tsx", "scripts/agent-bridge-routines.ts", "--help"], {
+      cwd: process.cwd(), encoding: "utf8",
+      env: { ...process.env, AGENT_BRIDGE_CONTEXT_DB: "", AGENT_BRIDGE_SURFACE_IDENTITY: "", AGENT_BRIDGE_CHAT_KEY: "", AGENT_BRIDGE_OWNER_KEY: "" },
+    });
+    expect(help).toMatch(/Usage: agent-bridge-routines/);
+    for (const command of ["list", "create", "update", "run", "disable", "delete"]) expect(help).toMatch(new RegExp("\\b" + command + "\\b"));
+    for (const flag of ["--name", "--instruction", "--timezone", "--kind", "--once", "--weekly", "--time", "--enable", "--disable"]) expect(help).toContain(flag);
+    expect(help).toContain("scheduled-routines");
   });
 
   it("binds ACP routines to the supervised Workstream rather than an account-wide owner key", () => {
