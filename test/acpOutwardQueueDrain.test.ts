@@ -762,6 +762,120 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it.each(["pending", "advanced", "claimed", "queued", "unconfirmed", "unrelated", "blocked"] as const)(
+    "settles a yielded delegated objective from its child report wake (%s)", async scenario => {
+    const f = fixture();
+    const { delegateWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const parent = sessions.create({ sessionId: "parent", conversationId: "acp:parent", cwd: f.root });
+    const child = sessions.create({ sessionId: "child", conversationId: "acp:child", cwd: f.root });
+    let parentTaskId = 0;
+    let parentRun = "";
+    let reportRun = "";
+    const calls: string[] = [];
+    let worker!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
+      (key, disposition) => worker.projectQueueDisposition(key, disposition));
+    worker = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], lookupSession: id => sessions.get(id),
+      enableDeferredCapacity: true,
+      createEngine: (session, provider) => {
+        let turn: import("../src/engine.js").SurfaceNeutralTurnInput;
+        const engine = new BridgeEngine({
+          kind: provider, executionKind: provider, surfaceIdentity: OUTWARD_ACP_SURFACE,
+          botConfig: { command: provider, modelPreference: [] }, allowedUserIds: new Set(),
+          executionMode: "safe", pollIntervalMs: 1000, workingDir: f.root,
+        }, f.db, NO_DELIVERY, {
+          runProviderInvocation: async () => {
+            calls.push(turn.prompt);
+            const authority = { runId: turn.runId, provider, lane: turn.laneHandle, sessionId: session.sessionId };
+            const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: turn.chatKey };
+            let text = "finished";
+            let status: "complete" | "continue" | "blocked" = "complete";
+            if (turn.prompt === "chief task") {
+              parentTaskId = delegateWorkstream(f.db, authority, { operationId: "parent", targetSessionId: parent.sessionId, prompt: "parent task", resumeOn: "report" }).id;
+            } else if (turn.prompt === "parent task" || turn.prompt === "different objective") {
+              if (turn.prompt === "parent task") {
+                parentRun = turn.runId;
+                status = "continue";
+                requestRunContinuation(f.db, { originRunId: turn.runId, ...identity, provider, reason: "check child", afterSeconds: 60, outwardSessionId: parent.sessionId });
+              }
+              if ((scenario === "unrelated") === (turn.prompt === "different objective")) {
+                delegateWorkstream(f.db, authority, { operationId: "child", targetSessionId: child.sessionId, prompt: "child task", resumeOn: "report" });
+              }
+            } else if (turn.prompt.startsWith("[Correlated Workstream report;") && session.sessionId === parent.sessionId) {
+              reportRun = turn.runId;
+              text = "Actual final report";
+              if (scenario === "blocked") status = "blocked";
+            } else if (session.sessionId === parent.sessionId) {
+              text = "Stale continuation";
+              if (scenario === "advanced" && calls.filter(prompt => prompt.includes("check child")).length === 1) {
+                parentRun = turn.runId;
+                status = "continue";
+                requestRunContinuation(f.db, { originRunId: turn.runId, ...identity, provider, reason: "check child", afterSeconds: 60, outwardSessionId: parent.sessionId });
+              }
+            }
+            if (!(scenario === "unconfirmed" && reportRun === turn.runId)) {
+              recordRunOutcome(f.db, { ...authority, ...identity, status, detail: status === "continue" ? "check child" : "verified", lock: turn.laneHandle });
+            }
+            return { text, sessionId: session.sessionId + "-native", stopReason: "end_turn" as const };
+          },
+        });
+        return { executeSurfaceNeutralTurn: async input => { turn = input; return engine.executeSurfaceNeutralTurn(input); },
+          recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey) };
+      },
+    });
+    try {
+      await worker.execute(base(f.session, "chief task", { ordinaryContinuations: true }));
+      await core.recoverPendingQueue(parent.conversationId);
+      let wake = listRunContinuations(f.db).find(item => item.originRunId === parentRun)!;
+      expect(wake.state).toBe("pending");
+      if (scenario === "advanced") {
+        const first = claimDueRunContinuation(f.db, wake.id, Date.parse(wake.dueAt) + 1)!;
+        await resumeOutwardOrdinaryContinuation(f.db, id => sessions.get(id), worker, first);
+        expect(f.db.getEventReceipt(parentTaskId)?.run_id).toBe(parentRun);
+        expect(listRunContinuations(f.db).find(item => item.id === wake.id)?.state).toBe("completed");
+        wake = listRunContinuations(f.db).find(item => item.originRunId === parentRun)!;
+        expect(wake.state).toBe("pending");
+      }
+      if (scenario === "unrelated") await worker.execute(base(parent, "different objective", { ordinaryContinuations: true }));
+      const claimed = scenario === "claimed" || scenario === "queued" ? claimDueRunContinuation(f.db, wake.id, Date.parse(wake.dueAt) + 1) : null;
+      if (claimed || scenario === "claimed" || scenario === "queued") expect(claimed?.state).toBe("claimed");
+      await core.recoverPendingQueue(child.conversationId);
+      if (scenario === "queued") {
+        const { admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
+        const heldLane = f.db.acquireLock(OUTWARD_ACP_SURFACE, parent.conversationId)!;
+        try {
+          setLaneBusyMessageMode(f.db, OUTWARD_ACP_SURFACE, parent.conversationId, "queue", "queue");
+          await resumeOutwardOrdinaryContinuation(f.db, id => sessions.get(id), worker, claimed!);
+          expect(listRunContinuations(f.db).find(item => item.id === wake.id)?.queuedClaim).toBeDefined();
+          expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, parent.conversationId)).toBe(2);
+        } finally { f.db.unlock(heldLane); }
+      }
+      for (let i = 0; i < 3; i++) await worker.drainAllQueued();
+      expect(reportRun).not.toBe("");
+      if (scenario === "unconfirmed" || scenario === "unrelated" || scenario === "blocked") {
+        expect(f.db.getEventReceipt(parentTaskId)).toMatchObject({ status: "run_created", run_id: parentRun });
+        expect(listRunContinuations(f.db).find(item => item.id === wake.id)?.state).toBe("pending");
+        return;
+      }
+      expect(f.db.getEventReceipt(parentTaskId)).toMatchObject({ status: "completed", run_id: reportRun, result_reference: reportRun });
+      expect(listRunContinuations(f.db).find(item => item.id === wake.id)?.state).toBe("cancelled");
+      expect(listCollaborationMessages(f.db, f.session)).toEqual([expect.objectContaining({ text: expect.stringContaining("Actual final report") })]);
+      expect(f.db.listEventReceipts("workstream-collaboration", ["completed"]).filter(r => r.event_id === "resume:" + parentTaskId)).toHaveLength(1);
+      const count = calls.length;
+      if (scenario === "claimed") await expect(resumeOutwardOrdinaryContinuation(f.db, id => sessions.get(id), worker, claimed!)).rejects.toThrow();
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE,
+        item => resumeOutwardOrdinaryContinuation(f.db, id => sessions.get(id), worker, item), Date.parse(wake.dueAt) + 1);
+      await worker.drainAllQueued();
+      expect(calls).toHaveLength(count);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, parent.conversationId)).toBe(0);
+      expect(calls.filter(prompt => prompt.includes("check child"))).toHaveLength(scenario === "advanced" ? 1 : 0);
+      expect(listCollaborationMessages(f.db, f.session)[0].text).toContain("Actual final report");
+    } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it("uses the successful resumed Run configuration for its next timed invocation", async () => {
     const f = fixture();
     const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");

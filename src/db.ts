@@ -826,13 +826,15 @@ export class BridgeDb {
     return this.eventReceipts.getActiveCollaborationForRun(runId);
   }
 
-  /** Called in the existing successor admission transaction, not by an agent. */
-  advanceWorkstreamCollaborationRun(previousRunId: string, runId: string): void {
+  /** Called in successor admission or fenced correlated report settlement. */
+  advanceWorkstreamCollaborationRun(previousRunId: string, runId: string, completedReport = false): void {
     const receipt = this.getActiveWorkstreamCollaborationForRun(previousRunId);
     if (!receipt) return;
     const previous = this.getRun(previousRunId);
     const successor = this.getRun(runId);
-    if (!this.raw.inTransaction || !previous || !successor || successor.status !== "running" ||
+    if (!this.raw.inTransaction || !previous || !successor ||
+        (completedReport ? previous.status !== "done" || previous.outcome_status !== "continue" ||
+          successor.status !== "done" || successor.outcome_status !== "complete" : successor.status !== "running") ||
         previous.surface_identity !== successor.surface_identity || previous.chat_id !== successor.chat_id ||
         !this.eventReceipts.advanceCollaborationRun(receipt.id, previousRunId, runId)) {
       throw new Error("collaboration successor authority lost");
