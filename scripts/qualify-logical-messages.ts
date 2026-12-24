@@ -3,6 +3,7 @@
  * Explicit logical-message qualification. Stdout is one closed metadata record.
  * The fixed prompt never comes from argv, and the answer is not printed.
  */
+import { requestsCliHelp } from "../src/cliHelp.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,7 +39,12 @@ function botFor(provider: ProviderId): RouteableBotKind {
 }
 
 async function main(): Promise<void> {
-  const providerId = assertProviderId(providerArgument(process.argv.slice(2)));
+  const args = process.argv.slice(2);
+  if (requestsCliHelp(args)) {
+    console.log("Usage: npm run qualify:logical-messages -- --provider ID\nRun an explicit native logical-message qualification and emit a metadata-only record.");
+    return;
+  }
+  const providerId = assertProviderId(providerArgument(args));
   const cwd = mkdtempSync(join(tmpdir(), "logical-message-qualification-"));
   try {
     const toolFree = getAcpProviderPolicy(providerId)?.toolFree === true;

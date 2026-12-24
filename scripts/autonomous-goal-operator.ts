@@ -15,18 +15,23 @@
  * AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE or the CODEX_ACP_COMMAND/CLAUDE_ACP_COMMAND/
  * AGY_ACP_COMMAND overrides the running bridge already has.
  */
+import { requestsCliHelp } from "../src/cliHelp.js";
 import { existsSync } from "node:fs";
 import { config as loadDotenv } from "dotenv";
 import { runAutonomousGoalOperatorStandalone } from "../src/autonomousGoalRuntime.js";
 
-function usage(): never {
-  console.error([
+function usageText(): string {
+  return [
     "Usage:",
     "  npx tsx scripts/autonomous-goal-operator.ts <db-path> create <goal-id> <prompt...> [--constraints c1|c2] [--bot name] [--max-cycles N]",
     "  npx tsx scripts/autonomous-goal-operator.ts <db-path> run <goal-id>",
     "  npx tsx scripts/autonomous-goal-operator.ts <db-path> status <goal-id>",
     "  npx tsx scripts/autonomous-goal-operator.ts <db-path> cancel <goal-id> [reason...]",
-  ].join("\n"));
+  ].join("\n");
+}
+
+function usage(): never {
+  console.error(usageText());
   process.exit(1);
 }
 
@@ -39,10 +44,16 @@ function usage(): never {
  * line-by-line after the process returns.
  */
 async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const commands = ["create", "run", "status", "cancel"];
+  if (requestsCliHelp(args, commands) || (args.length === 3 && requestsCliHelp(args.slice(1), commands))) {
+    console.log(usageText());
+    return;
+  }
   const envFile = process.env.LOCAL_BRIDGE_ENV_FILE || "/etc/agent-bridge-local/env";
   if (existsSync(envFile)) loadDotenv({ path: envFile, override: false, quiet: true });
 
-  const [databasePath, ...operatorArgs] = process.argv.slice(2);
+  const [databasePath, ...operatorArgs] = args;
   if (!databasePath || operatorArgs.length === 0) usage();
   const goal = await runAutonomousGoalOperatorStandalone(databasePath, operatorArgs, {
     onCycleReconciled: (event) => console.log(JSON.stringify(event)),

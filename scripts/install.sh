@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
+  printf '%s\n' 'Usage: bash scripts/install.sh [--non-interactive] [--skip-cli-install]
+Install a source deployment and bundled Skills. Use --skip-cli-install to leave native CLI installation unchanged.'
+  exit 0
+fi
+
+for arg in "$@"; do
+  case "$arg" in
+    --non-interactive|--skip-cli-install) ;;
+    *) echo "Unknown install option: $arg" >&2; exit 2 ;;
+  esac
+done
+
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SYSTEMD_DIR="/etc/systemd/system"
 DEFAULTS_DIR="/etc/default"

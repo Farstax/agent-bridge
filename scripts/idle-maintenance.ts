@@ -5,12 +5,18 @@
  * supply its own LIVE PID; this short-lived CLI must not own a durable fence.
  * A deferred/unknown outcome never authorises a service stop.
  */
+import { requestsCliHelp } from "../src/cliHelp.js";
 import {
   readIdleUpgradeRolesState, releaseIdleUpgrade, recoverIdleUpgradeRoles, tryAdmitIdleUpgradeRoles,
 } from "../src/idleUpgradeAdmission.js";
 
 const args = process.argv.slice(2);
 const action = args[0];
+const usage = "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]";
+if (requestsCliHelp(args, ["status", "acquire", "release", "recover"])) {
+  console.log(usage);
+  process.exit(0);
+}
 function values(flag: string): string[] {
   const result: string[] = [];
   for (let index = 0; index < args.length; index++) {
@@ -20,7 +26,7 @@ function values(flag: string): string[] {
 }
 const dbPaths = values("--db");
 if (dbPaths.length === 0 || !["status", "acquire", "release", "recover"].includes(action ?? "")) {
-  console.error("Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]");
+  console.error(usage);
   process.exit(2);
 }
 try {

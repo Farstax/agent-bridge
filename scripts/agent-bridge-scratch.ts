@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { requestsCliHelp } from "../src/cliHelp.js";
 import { helperErrorMessage } from "../src/db/helperError.js";
 import { readFileSync } from "node:fs";
 import Database from "better-sqlite3";
@@ -33,6 +34,7 @@ function requireExactArgs(command: "read" | "write" | "clear", args: string[]): 
 }
 
 export function runAgentBridgeScratch(args: string[], env: EnvLike = process.env, readStdin: () => string = () => readFileSync(0, "utf8")): string {
+  if (requestsCliHelp(args, ["read", "write", "clear"])) return "Usage: agent-bridge-scratch read | write --if-revision <n> (body on stdin) | clear --if-revision <n>";
   const command = args[0];
   if (command !== "read" && command !== "write" && command !== "clear") {
     throw new Error('usage: read | write --if-revision <n> (body on stdin) | clear --if-revision <n>');

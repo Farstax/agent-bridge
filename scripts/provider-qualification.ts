@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { requestsCliHelp } from "../src/cliHelp.js";
 import { execFileSync } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -101,7 +102,16 @@ function assertStagedExecutable(path: string): string {
 }
 
 async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (requestsCliHelp(argv)) {
+    console.log(["Usage: npm run qualify:provider -- --provider ID [options]",
+      "  --model ID --expected-version VERSION --previous-version VERSION",
+      "  --evidence PATH --bridge-commit COMMIT --runtime-env-dir DIR",
+      "  --staged-executable PATH --if-needed --print-env",
+      "Qualifies the specified native provider; --print-env cannot be combined with --staged-executable."].join("\n"));
+    return;
+  }
+  const args = parseArgs(argv);
   if (args.printEnv && args.stagedExecutable !== undefined) {
     throw new Error("--print-env cannot be combined with --staged-executable");
   }

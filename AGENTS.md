@@ -47,6 +47,8 @@ The shared Skills own repeatable engineering process. Do not duplicate their rul
 
 ## Verification and CI
 
+- **Agent-facing command help:** Every new agent-facing command, CLI or helper must support standalone `--help` and `-h` (including applicable subcommands), print accurate usage with arguments and flags, exit successfully, and be checked without credentials, Run context or side effects. Preserve protocol-only entry points and literal data or passthrough arguments.
+
 - **Focused iteration:** Run targeted local tests during implementation. Keep PRs draft during iteration where practical.
 - **Local full pack:** `npm run qualify:local` runs `scripts/qualify-local.sh` (full tests, typecheck, architecture lint) with no network or credentials.
 - **Hosted PR CI:** Runs the same pack as two Vitest shards plus typecheck/architecture lint; required `Test & Typecheck` fails closed unless all succeed.
