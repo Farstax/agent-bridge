@@ -3,7 +3,8 @@ import type Database from "better-sqlite3";
 import type { RunContextOccupancy } from "./runRepository.js";
 import type { BotKind } from "../types.js";
 
-export type RotateInitiator = "acp" | "desk_acp" | "mcp";
+export type RotateInitiator = "acp" | "desk_acp" | "mcp" | "auto";
+export type AutoRotateReason = "context_red" | "context_amber_cold";
 
 export const WORKSTREAM_EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const WORKSTREAM_EVENT_NAMES = [
@@ -54,12 +55,16 @@ export class WorkstreamChangeLog {
     this.appendRow(workspace, workstreamId, event.name, data, now);
   }
 
-  recordRotation(workspace: string, workstreamId: string, initiator: RotateInitiator, provider: BotKind, context: RunContextOccupancy | null): void {
+  recordRotation(
+    workspace: string, workstreamId: string, initiator: RotateInitiator, provider: BotKind,
+    context: RunContextOccupancy | null, reason?: AutoRotateReason,
+  ): void {
     // Public ACP polling uses a canonical absolute workspace path. This
     // separate namespace shares retention without affecting public cursors.
     this.appendRow(`audit:${workspace}`, workstreamId, "workstream.session.rotated", {
       workstreamId, initiator, provider,
-      initiatorEvidence: initiator === "acp" ? "transport" : "adapter_report",
+      initiatorEvidence: initiator === "auto" ? "core" : initiator === "acp" ? "transport" : "adapter_report",
+      ...(reason ? { reason } : {}),
       context: context && { used: context.used, size: context.size, observedAt: context.observedAt },
     }, Date.now());
   }

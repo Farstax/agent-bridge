@@ -2,6 +2,9 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import { deleteConversationDirectory, ensureConversationDirectory } from "../conversationDirectory.js";
 import type { OutwardAcpSessionRecord, NewOutwardAcpSession } from "../repositories/outwardAcpSessionRepository.js";
+import type { ConversationIdentity } from "../conversationIdentity.js";
+import type { RunContextOccupancy } from "../repositories/runRepository.js";
+import { WorkstreamChangeLog, type AutoRotateReason } from "../repositories/workstreamChangeLog.js";
 import type { BridgeDb } from "../db.js";
 import type { BotKind } from "../types.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
@@ -42,6 +45,13 @@ export function withIdleOutwardWorkstreamLane<T>(db: BridgeDb, session: OutwardA
   }
 }
 
+function rotationBlockedByContinuation(db: BridgeDb, identity: ConversationIdentity, provider: BotKind, hasBinding: boolean): boolean {
+  return listRunContinuations(db, OUTWARD_ACP_SURFACE).some(wake =>
+    wake.chatKey === identity.chatKey && (wake.state === "pending" || wake.state === "claimed") &&
+    (wake.capacityWait === true || (hasBinding && wake.provider === provider &&
+      collaborationBindingIdentity(db, identity, wake.originRunId).chatKey === identity.chatKey)));
+}
+
 /** Refuse before containment (and again under the mutation fence) if rotation
  * would strand pending work. An ordinary wake is authorised against its
  * native binding; leaving its settings row alone is not preservation. Task
@@ -49,11 +59,7 @@ export function withIdleOutwardWorkstreamLane<T>(db: BridgeDb, session: OutwardA
 export function assertOutwardSessionRotatable(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): void {
   const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
   const bound = lookupProviderSession(db, identity, provider);
-  const blocked = listRunContinuations(db, OUTWARD_ACP_SURFACE).some(wake =>
-    wake.chatKey === identity.chatKey && (wake.state === "pending" || wake.state === "claimed") &&
-    (wake.capacityWait === true || (bound !== null && wake.provider === provider &&
-      collaborationBindingIdentity(db, identity, wake.originRunId).chatKey === identity.chatKey)));
-  if (blocked) {
+  if (rotationBlockedByContinuation(db, identity, provider, bound !== null)) {
     throw new acp.RequestError(-32002, "Rotate cannot proceed while a continuation depends on this session. Let it finish before rotating.",
       { sessionId: session.sessionId, blocker: "pending_continuation" });
   }
@@ -63,6 +69,35 @@ export function rotateOutwardProviderSession(db: BridgeDb, session: OutwardAcpSe
   assertOutwardSessionRotatable(db, session, provider);
   const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
   prepareProviderHandoff(db, identity, provider, "manual_rotate");
+}
+
+export function autoRotationReason(
+  context: RunContextOccupancy | null, provider: BotKind, now: number,
+): AutoRotateReason | null {
+  if (!context) return null;
+  if (context.used >= 150_000) return "context_red";
+  const cacheWindowMs = (provider === "antigravity" ? 30 : 60) * 60_000;
+  return context.used >= 100_000 && now - context.observedAt > cacheWindowMs ? "context_amber_cold" : null;
+}
+
+/** Call only inside the lane-fenced Run admission transaction. */
+export function autoRotateOutwardProviderSession(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): void {
+  const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+  // Rotation needs a binding anyway. Check what would block it before looking up that binding.
+  if (rotationBlockedByContinuation(db, identity, provider, true)) return;
+  let bound: string | null;
+  try {
+    bound = lookupProviderSession(db, identity, provider);
+  } catch {
+    // This optional lookup cannot decide whether an otherwise valid Run is admitted.
+    return;
+  }
+  if (!bound) return;
+  const context = db.latestRunContext(identity, provider, bound);
+  const reason = autoRotationReason(context, provider, Date.now());
+  if (!reason) return;
+  prepareProviderHandoff(db, identity, provider, "auto_rotate");
+  new WorkstreamChangeLog(db.raw).recordRotation(session.cwd, session.sessionId, "auto", provider, context, reason);
 }
 
 /** Durable provider selection without invoking or projecting provider execution. */
