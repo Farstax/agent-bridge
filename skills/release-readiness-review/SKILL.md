@@ -41,4 +41,12 @@ Any finding that requires code edits ends the review of that SHA. Fix in impleme
 
 ## Qualification placement
 
+Match proof level to the boundary the diff touches:
+
+- **CI / automated tests:** deterministic logic, configuration serialization, and pure state transitions.
+- **Pre-merge real-binary / local fixture:** required only when an irreversible authority, credential, permission, or install/migration boundary lives inside an external binary or transport that mocks cannot faithfully model (for example, testing a real HTTP client against a loopback server or a provider binary against a local write-counter fixture).
+- **Post-deploy live-vendor / fleet qualification:** real external accounts, multi-host rollout, and vendor quirks that do not make merging the change unsafe.
+
+Keep one blast radius per merge gate. Independent providers or surfaces with separate safety gates or credential availability must not block each other in one PR — split them, or keep unproved ones disabled and fail-closed with a separate issue/PR so proven slices can ship. If a pre-merge check needs credentials the qualification host lacks, qualify against a local fixture (when the boundary lives inside the binary) or split/defer that provider behind an explicit fail-closed gate rather than stalling unrelated work.
+
 Run the read-only source review before or alongside final exact-head CI. Merge readiness requires a head-pinned `source-review PASS`, passing required exact-head CI, satisfied mandatory acceptance evidence, and mergeability against `main`. Reuse valid source reviews and checks when the SHA has not changed; never treat pending, skipped, or failed checks as PASS.
