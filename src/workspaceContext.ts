@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { getSharedSkillsHomeDir, resolveSkillPaths } from "./skills.js";
 import type { InteractiveSurroundingContextMessage } from "./interactiveIngress.js";
 
@@ -162,15 +162,32 @@ export function loadWorkspaceContext(env: NodeJS.ProcessEnv = process.env): stri
   // file (for example Desk in a fresh workspace); providers that do not load
   // native Skill directories rely on this pointer.
   if (!file) return hasInstalledSkills(env) ? skillsContext(env) : "";
+  const skills = skillsContext(env);
+  const separator = "\n\n";
+  // The configured file is operator-owned, not selected by an ACP request.
+  // Do not disclose filesystem errors or path details on read failure.
+  let workspace: string;
   try {
-    const skills = skillsContext(env);
-    const separator = "\n\n";
-    const availableFileChars = Math.max(0, MAX_CONTEXT_CHARS - skills.length - separator.length);
-    const workspace = readFileSync(file, "utf8").slice(0, availableFileChars).trim();
-    return [workspace, skills].filter(Boolean).join(separator).slice(0, MAX_CONTEXT_CHARS);
+    workspace = readFileSync(file, "utf8").trim();
   } catch {
-    return "";
+    return [
+      "Configured managed workspace context is unavailable. Do not assume its contents; ask the operator if needed.",
+      ...(hasInstalledSkills(env) ? [skills] : []),
+    ].join(separator).slice(0, MAX_CONTEXT_CHARS);
   }
+  const availableFileChars = Math.max(0, MAX_CONTEXT_CHARS - skills.length - separator.length);
+  if (workspace.length <= availableFileChars) {
+    return [workspace, skills].filter(Boolean).join(separator).slice(0, MAX_CONTEXT_CHARS);
+  }
+  const source = JSON.stringify(resolve(file));
+  const notice = source.length <= 1024
+    ? `Managed workspace context truncated; read the configured source ${source} if needed and permitted.`
+    : "Managed workspace context truncated; ask the operator for the full configured source if needed.";
+  // Reserve the notice and Skill pointer before slicing; never split a
+  // surrogate pair at the artificial cut boundary.
+  const excerpt = workspace.slice(0, Math.max(0, availableFileChars - notice.length - separator.length))
+    .replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+  return [excerpt, notice, skills].filter(Boolean).join(separator).slice(0, MAX_CONTEXT_CHARS);
 }
 
 export function prependWorkspaceContext(
