@@ -1,5 +1,6 @@
 #!/usr/bin/env tsx
 
+import { requestsCliHelp } from "../src/cliHelp.js";
 import {
   installSkillGlobal,
   isUserOwnedSkill,
@@ -24,8 +25,8 @@ import {
 } from "../src/skillCollections.js";
 import { projectUserSkillGlobal, uninstallUserSkillGlobal } from "../src/userSkills.js";
 
-function usage(): never {
-  console.error([
+function usageText(): string {
+  return [
     "Usage:",
     "  npx tsx scripts/skill-manager.ts list",
     "  npx tsx scripts/skill-manager.ts inventory",
@@ -43,7 +44,11 @@ function usage(): never {
     "  npx tsx scripts/skill-manager.ts collections install <collection-id> [--catalogue <source>] [--link-mode symlink|copy]",
     "  npx tsx scripts/skill-manager.ts collections update <collection-id> [--catalogue <source>] [--link-mode symlink|copy]",
     "  npx tsx scripts/skill-manager.ts collections remove <collection-id>",
-  ].join("\n"));
+  ].join("\n");
+}
+
+function usage(): never {
+  console.error(usageText());
   process.exit(1);
 }
 
@@ -109,7 +114,13 @@ async function runCollectionCommand(subcommand: string | undefined, args: string
 }
 
 async function main(): Promise<void> {
-  const [command, maybeSkillName, ...rest] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  if (requestsCliHelp(args, ["list", "inventory", "install", "project-user", "project-cursor", "verify", "uninstall-user", "uninstall", "reconcile-bundled", "collections"])
+      || (args[0] === "collections" && requestsCliHelp(args.slice(1), ["list", "show", "status", "install", "update", "remove"]))) {
+    console.log(usageText());
+    return;
+  }
+  const [command, maybeSkillName, ...rest] = args;
 
   if (command === "collections") {
     await runCollectionCommand(maybeSkillName, rest);

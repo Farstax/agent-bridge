@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
+  printf '%s\n' 'Usage: bash scripts/upgrade.sh [--update | --clis-only | --skip-cli-install]
+Update source deployment, optionally update/qualify CLIs only or skip CLI installation.'
+  exit 0
+fi
+
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != "--update" && "$1" != "--clis-only" && "$1" != "--skip-cli-install" ) ]]; then
+  echo "Unknown upgrade option; see --help" >&2
+  exit 2
+fi
+
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SYSTEMD_DIR="/etc/systemd/system"
 # Security floors per supported Node.js line (October 2026 security releases).

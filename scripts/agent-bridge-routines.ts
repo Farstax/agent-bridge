@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { requestsCliHelp } from "../src/cliHelp.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { BridgeDb } from "../src/db.js";
@@ -116,7 +117,7 @@ function renderList(db: BridgeDb, surfaceIdentity: string, chatKey: string, owne
 
 function main(args: string[]): string {
   const command = args[0];
-  if (command === "--help" || command === "-h" || command === "help") {
+  if (requestsCliHelp(args, ["list", "create", "update", "run", "disable", "delete"]) || command === "help") {
     return [
       "Usage: agent-bridge-routines <command> [options]",
       "  list",

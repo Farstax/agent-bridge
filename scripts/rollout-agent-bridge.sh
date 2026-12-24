@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+
+if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
+  printf '%s\n' 'Usage: rollout-agent-bridge --expected-commit SHA --authorization-file approval.json --artifact-sha256 SHA256 --evidence-sha256 SHA256 --environment identity --evidence-file qualification-evidence.json
+Guarded rollout helper; prefer agent-bridge-deploy for normal authorized installation.'
+  exit 0
+fi
 umask 077
 
 # Guarded production rollout helper. Install root-owned at:

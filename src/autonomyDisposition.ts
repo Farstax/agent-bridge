@@ -58,6 +58,14 @@ export function createAutonomyDispositionChannel(runId: string): AutonomyDisposi
   const script = `#!/usr/bin/env node
 const fs = require("node:fs");
 const args = process.argv.slice(2);
+const usage = "Usage: autonomy continue|done [--notify]\\n       autonomy blocked authority|decision|external [--notify]";
+const explanation = "blocked ends the objective: use it only for missing authority, a required human decision, or an unresolvable external dependency. A failed CI run, refused rollout admission, or other stopped operation is repairable: repair and use continue.";
+const help = (arg) => arg === "--help" || arg === "-h";
+if ((args.length === 1 && help(args[0])) || (args.length === 2 && ["continue", "done", "blocked"].includes(args[0]) && help(args[1]))) {
+  console.log(usage);
+  console.log(explanation);
+  process.exit(0);
+}
 let notify = false;
 if (args[args.length - 1] === "--notify") {
   notify = true;
@@ -66,8 +74,8 @@ if (args[args.length - 1] === "--notify") {
 const valid = (args.length === 1 && ["continue", "done"].includes(args[0]))
   || (args.length === 2 && args[0] === "blocked" && ["authority", "decision", "external"].includes(args[1]));
 if (!valid) {
-  console.error("usage: autonomy continue|done|blocked authority|decision|external [--notify]");
-  console.error("blocked ends the objective: use it only for missing authority, a required human decision, or an unresolvable external dependency. A failed CI run, refused rollout admission, or other stopped operation is repairable: repair and use continue.");
+  console.error(usage);
+  console.error(explanation);
   process.exit(2);
 }
 const record = args[0] === "blocked" ? { disposition: "blocked", escalation: args[1], notify } : { disposition: args[0], notify };

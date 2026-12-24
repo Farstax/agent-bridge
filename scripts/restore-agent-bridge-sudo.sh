@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
+  printf '%s\n' 'Usage: sudo bash scripts/restore-agent-bridge-sudo.sh
+Restore the installed restart and rollout helper paths and their sudo rules.'
+  exit 0
+fi
+
+if [[ $# -ne 0 ]]; then
+  echo "restore-agent-bridge-sudo takes no arguments; see --help" >&2
+  exit 2
+fi
+
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
   echo "Run this script as root: sudo bash scripts/restore-agent-bridge-sudo.sh" >&2
   exit 1

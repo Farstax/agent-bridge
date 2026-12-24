@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { requestsCliHelp } from "../src/cliHelp.js";
 import Database from "better-sqlite3";
 import { BridgeDb } from "../src/db.js";
 import { SensorRegistry } from "../src/sensors/registry.js";
@@ -12,6 +13,7 @@ function openContextDb(): { db?: BridgeDb; close: () => void } {
 }
 
 async function main(args: string[]): Promise<string> {
+  if (requestsCliHelp(args, ["list", "run"])) return "Usage: agent-bridge-sensors list | run <sensor-id|--all> [--json]\nRuns read-only sensor checks; use list to discover sensor IDs.";
   const command = args[0];
   const context = openContextDb();
   try {

@@ -9,6 +9,17 @@
 # see AGENTS.md "Provider qualification and CLI drift". Those fail/skip
 # explicitly on their own opt-in triggers and do not gate this pack.
 set -euo pipefail
+
+if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
+  printf '%s\n' 'Usage: npm run qualify:local
+Run the deterministic test, typecheck and architecture gates. AGENT_BRIDGE_QUALIFY_SCOPE=tests|static and AGENT_BRIDGE_TEST_SHARD=N/M select CI scopes.'
+  exit 0
+fi
+
+if [[ $# -ne 0 ]]; then
+  echo "qualify:local takes no arguments; see --help" >&2
+  exit 2
+fi
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # Keep the local/default resource envelope identical to hosted CI. Callers may

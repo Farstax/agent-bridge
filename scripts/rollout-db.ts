@@ -6,8 +6,25 @@
  * LOGIC: Migration barrier hooks are impossible without an explicit canonical test root and may only target paths inside it.
  */
 
+import { requestsCliHelp } from "../src/cliHelp.js";
 import { chmodSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+
+// Operator help must precede test-root validation and offline-fence lifting.
+if (requestsCliHelp(process.argv.slice(2), ["bootstrap", "verify-provenance", "relocate", "inspect", "checkpoint", "prune", "compact", "migrate", "validate", "reconcile", "growth", "isolate-recovery-copy"])) {
+  console.log([
+    "Usage: node --import tsx scripts/rollout-db.ts <command> [options]",
+    "  bootstrap --db PATH --role ROLE --confirm-new-role PATH [--evidence PATH]",
+    "  verify-provenance --db PATH --role ROLE --installation-id ID",
+    "  relocate --from ABSOLUTE_PATH --to ABSOLUTE_PATH",
+    "  inspect | checkpoint | prune | compact | migrate | validate | growth | reconcile --db PATH [--db PATH ...]",
+    "    [--evidence PATH] [--resolving-unit PATH=UNIT] [--database-role PATH=ROLE]",
+    "    [--allow-retired-health] [--restart-boundary TIME] (reconcile requires --reason TEXT)",
+    "  isolate-recovery-copy --db PATH --database-role PATH=interactive --copy-id ID --recovery-point-created-at TIME [--offline-staged]",
+    "  Roles: shared, discord, health, interactive, slack. Mutations require the applicable rollout/containment authority.",
+  ].join("\n"));
+  process.exit(0);
+}
 
 const TEST_ROOT_ENV = "AGENT_BRIDGE_ROLLOUT_TEST_ROOT";
 const BARRIER_ENV = "AGENT_BRIDGE_ROLLOUT_TEST_MIGRATE_BARRIER_FILE";

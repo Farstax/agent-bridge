@@ -1,4 +1,5 @@
 #!/usr/bin/env tsx
+import { requestsCliHelp } from "../src/cliHelp.js";
 import { existsSync, readFileSync } from "node:fs";
 import { realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
@@ -624,6 +625,10 @@ function argValue(name: string): string | null {
 }
 
 async function main(): Promise<void> {
+  if (requestsCliHelp(process.argv.slice(2))) {
+    console.log("Usage: npx tsx scripts/optimize-prompt-loop.ts [--passes N] [--dataset PATH]\nExperiment with prompt optimisation using the configured Agy runtime; passes are bounded to 3–5.");
+    return;
+  }
   const generatorModel = process.env.OPTIMIZER_GENERATOR_MODEL || process.env.OPTIMIZER_MODEL || "gpt-5.5";
   const judgeModel = process.env.OPTIMIZER_JUDGE_MODEL || process.env.OPTIMIZER_MODEL || generatorModel;
   const optimizerModel = process.env.OPTIMIZER_MODEL || generatorModel;
