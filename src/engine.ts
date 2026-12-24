@@ -2087,6 +2087,7 @@ export class BridgeEngine {
     const dbPath = this.opts.fullConfig?.dbPath;
     const status = this.db.getConvStatus(chatKey, this.surfaceIdentity);
     const hasContext = !excludeHistory && !!dbPath && status.turnCount > 0;
+    const canReadAutonomousEvidence = Boolean(dbPath && runId && laneHandle && this.surfaceIdentity === "autonomous");
     const commandPath = join(process.cwd(), "bin", "agent-bridge-context");
     const waitCommandPath = join(process.cwd(), "bin", "agent-bridge-wait");
     const outcomeCommandPath = join(process.cwd(), "bin", "agent-bridge-outcome");
@@ -2136,7 +2137,7 @@ export class BridgeEngine {
           ...(ownerKey ? { AGENT_BRIDGE_OWNER_KEY: ownerKey } : {}),
           ...(routineWorkstreamId ? { AGENT_BRIDGE_ROUTINE_WORKSTREAM_ID: routineWorkstreamId } : {}),
         } : {}),
-        ...(hasContext ? {
+        ...(hasContext || canReadAutonomousEvidence ? {
           AGENT_BRIDGE_CONTEXT_AVAILABLE: "1",
           AGENT_BRIDGE_CONTEXT_COMMAND: commandPath,
         } : {}),

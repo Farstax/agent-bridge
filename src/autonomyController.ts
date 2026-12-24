@@ -309,6 +309,7 @@ export class AutonomyController {
       bot: input.bot,
       maxCycles: input.maxCycles ?? predecessor?.maxCycles ?? this.options.maxCycles,
       initialEvidence,
+      predecessorGoalId: predecessor?.goalId,
       supervisorRoute,
     });
     if (result.created && predecessor) this.promoteSuccessorInputs(predecessor.goalId, result.goal.goalId);

@@ -130,12 +130,13 @@ The Core surface-neutral provider router owns retry, alternate-model/provider se
 
 ## Context Helper
 
-`agent-bridge-context` is an agent-facing exact-turn retrieval helper.
+`agent-bridge-context` is an agent-facing scoped retained-evidence retrieval helper.
 
 Supported modes are:
 
 - `--recent <n>` for bounded recent exact turns;
-- `--search <query>` for scoped older evidence.
+- `--search <query>` for scoped older evidence;
+- `--evidence [RUN_ID] --offset N` inside an active autonomous Run: list retained completed-cycle Run IDs (20 per page) or read a selected answer (1,800 Unicode code points per page). Follow the indicated offset for further pages. The exact live lane and wake receipt restrict results to this Episode and its explicitly linked direct predecessor. Missing historical predecessor links or pruned receipts do not confer access. Embedded-NUL text cannot be safely paged and is explicitly unavailable; the retained source is unchanged. The existing 2,000/8,000 continuity-projection bounds and last-eight initial evidence contract remain unchanged; earlier answers can be read as evidence, not authority.
 
 Historical generated-summary and project-memory helper flags are not supported retrieval paths. They must not expose stored summary or project-memory contents.
 

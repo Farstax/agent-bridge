@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { openDb } from "../src/db.js";
+import { renderAgentBridgeContext } from "../src/contextCommand.js";
 import { BridgeEngine } from "../src/engine.js";
 import {
   AUTONOMOUS_EVENT_SOURCE,
@@ -92,7 +93,7 @@ function mockSurfaceNeutral(engine: BridgeEngine, implementation: (input: any) =
     adaptSurfaceResult(input, await implementation(input)));
 }
 
-function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, db: ReturnType<typeof openDb>, capacity = false) {
+function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, db: ReturnType<typeof openDb>, capacity = false, withContext = false) {
   const dispositionAwareRunCliAsync = async (...args: any[]) => {
     const result = await runCliAsync(...args) as { text: string; autonomyDisposition?: TestDisposition; autonomyNotify?: boolean };
     if (!result.autonomyDisposition) return result;
@@ -127,6 +128,7 @@ function makeEngine(runCliAsync: (...args: any[]) => Promise<{ text: string }>, 
   return new BridgeEngine(
     {
       ...(capacity ? { maxConcurrentExecutions: 1, executionCapacityDb: db } : {}),
+      ...(withContext ? { fullConfig: { dbPath: db.raw.name } as any } : {}),
       surfaceIdentity: AUTONOMOUS_RUN_SURFACE,
       kind: "autonomous",
       executionKind: "claude",
@@ -149,6 +151,63 @@ function removeDb(dbPath: string) {
 }
 
 describe("autonomous goal production runtime", () => {
+  it("recovers omitted prior cycle evidence through the scoped context helper without replay", async () => {
+    const { db, dbPath } = makeDb();
+    const goalId = "bounded-evidence";
+    try {
+      createAutonomousGoal(db, { goalId: "other", prompt: "Other goal", constraints: [], bot: "claude", maxCycles: 1 });
+      await drainAutonomousGoal(db, "other", makeEngine(async () => cycleOutput("done", "foreign secret"), db));
+      const foreignRun = (db.raw.prepare("SELECT run_id FROM bridge_runs WHERE chat_id = 'autonomous:other'").get() as { run_id: string }).run_id;
+      createAutonomousGoal(db, { goalId, prompt: "Goal", constraints: [], bot: "claude", maxCycles: 6 });
+      let firstRun = "";
+      let nulRun = "";
+      let nulResult = "";
+      let cycles = 0;
+      let prompt = "";
+      let list = "";
+      let recovered = "";
+      let foreign = "";
+      let stale = "";
+      let foreignResult = "";
+      let firstPage = "";
+      let helperPath = "";
+      const engine = makeEngine(async (_command, args, _cwd, options) => {
+        cycles++;
+        const env = options.contextEnv;
+        if (cycles === 1) firstRun = env.AGENT_BRIDGE_RUN_ID;
+        if (cycles === 2) nulRun = env.AGENT_BRIDGE_RUN_ID;
+        if (cycles === 6) {
+          prompt = args[0];
+          helperPath = env.AGENT_BRIDGE_CONTEXT_COMMAND;
+          firstPage = renderAgentBridgeContext(["--evidence", firstRun], env);
+          foreignResult = renderAgentBridgeContext(["--evidence", foreignRun], env);
+          nulResult = renderAgentBridgeContext(["--evidence", nulRun], env);
+          list = renderAgentBridgeContext(["--evidence"], env);
+          recovered = renderAgentBridgeContext(["--evidence", firstRun, "--offset", "4000"], env);
+          foreign = renderAgentBridgeContext(["--evidence", firstRun], { ...env, AGENT_BRIDGE_CHAT_KEY: "autonomous:other" });
+          stale = renderAgentBridgeContext(["--evidence", firstRun], { ...env, AGENT_BRIDGE_LOCK_ACQUISITION_ID: "stale" });
+        }
+        return cycleOutput(cycles === 6 ? "done" : "continue", cycles === 1 ? "x".repeat(1799) + "😀" + "x".repeat(2300) + "unique omitted tail" : cycles === 2 ? "before\u0000after" : "y".repeat(1999));
+      }, db, false, true);
+      await drainAutonomousGoal(db, goalId, engine);
+      expect(cycles).toBe(6);
+      expect(prompt).not.toContain("unique omitted tail");
+      expect(prompt).toContain("--evidence");
+      expect(helperPath).toMatch(/bin\/agent-bridge-context$/);
+      expect(list).toContain(firstRun);
+      expect(list).not.toContain(foreignRun);
+      expect(foreignResult).toContain("unavailable");
+      expect(nulResult).toContain("embedded NUL");
+      expect(firstPage).toContain("😀");
+      expect(firstPage).toContain("--offset 1800");
+      expect(firstPage.length).toBeLessThanOrEqual(4000);
+      expect(recovered).toContain("unique omitted tail");
+      expect(foreign).toContain("unavailable");
+      expect(stale).toContain("unavailable");
+      expect(getAutonomousGoal(db, goalId).status).toBe("complete");
+    } finally { db.close(); removeDb(dbPath); }
+  });
+
   it.each(["goal projection", "terminal event"])("retries a rolled-back %s without executing the provider again", async (boundary) => {
     const { db, dbPath } = makeDb();
     try {
