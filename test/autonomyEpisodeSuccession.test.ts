@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
+import { renderAgentBridgeContext } from "../src/contextCommand.js";
 import { AutonomyController } from "../src/autonomyController.js";
 import { matchAutonomousTelegramSupervisorReply } from "../src/autonomyTelegram.js";
 import {
@@ -49,6 +50,39 @@ async function eventually(check: () => boolean, attempts = 80): Promise<void> {
 }
 
 describe("bounded autonomous Episode succession (#512)", () => {
+  it("recovers retained predecessor evidence only in its authorized successor", async () => {
+    const dir = autonomyDir();
+    const dbPath = join(dir, "autonomy.sqlite");
+    const db = openDb(dbPath, { serviceId: "evidence-successor", runId: "test-process" });
+    const first = dispositionEngine("continue", false, "x".repeat(4100) + "predecessor fact");
+    let call = 0;
+    let previousRun = "";
+    let recovered = "";
+    let list = "";
+    let prompt = "";
+    const engine = { executeSurfaceNeutralTurn: vi.fn(async input => {
+      call++;
+      if (call === 1) previousRun = input.runId;
+      else {
+        prompt = input.prompt;
+        const env = { AGENT_BRIDGE_CONTEXT_DB: dbPath, AGENT_BRIDGE_CHAT_KEY: input.chatKey, AGENT_BRIDGE_SURFACE_IDENTITY: "autonomous", AGENT_BRIDGE_RUN_ID: input.runId, AGENT_BRIDGE_LOCK_SERVICE_ID: input.laneHandle.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: input.laneHandle.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: input.laneHandle.acquisitionId };
+        list = renderAgentBridgeContext(["--evidence"], env);
+        recovered = renderAgentBridgeContext(["--evidence", previousRun, "--offset", "4000"], env);
+      }
+      return first.executeSurfaceNeutralTurn(input);
+    }) };
+    const controller = new AutonomyController({ db, autonomyDir: dir, maxCycles: 1, requireEpisodeApproval: false, maxEpisodesPerDay: 2, engineForBot: () => engine as any });
+    try {
+      await controller.start({ bot: "claude" });
+      await eventually(() => call === 2 && controller.status().state === "terminal");
+      expect(prompt).not.toContain("predecessor fact");
+      expect(prompt).toContain("--evidence");
+      expect(list).toContain(previousRun);
+      expect(recovered).toContain("predecessor fact");
+      expect(call).toBe(2);
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("parses approval policy and daily Episode ceiling while preserving conservative defaults", () => {
     const enabled = resolveAutonomyRuntimeConfig({
       AGENT_BRIDGE_AUTONOMY_DIR: "/tmp/autonomy",
