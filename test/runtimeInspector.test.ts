@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { openDb } from "../src/db.js";
+import { markProviderRuntimeAuthDegraded } from "../src/providers/runtimeAvailability.js";
 import { claimScheduledRoutineOccurrence, createScheduledRoutine } from "../src/scheduledRoutines.js";
 import { encodeScheduledOccurrenceEvidence, linkScheduledOccurrenceRun, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
 import { createAutonomousGoal } from "../src/autonomousGoalRuntime.js";
@@ -572,7 +573,7 @@ describe("runtime inspector", () => {
       const pastSeconds = (Date.now() - 10_000) / 1000;
       utimesSync(credentials, pastSeconds, pastSeconds);
 
-      // Marker written after credentials
+      // A pre-evidence marker written after credentials cannot establish an auth failure.
       writeFileSync(lockFile, JSON.stringify({
         schemaVersion: 1,
         state: "runtime-auth-degraded",
@@ -580,6 +581,14 @@ describe("runtime inspector", () => {
         markedAt: new Date().toISOString(),
       }) + "\n");
 
+      const legacyView = JSON.parse(renderAgentBridgeInspection(["--json"], {
+        AGENT_BRIDGE_CONTEXT_DB: path, HOME: dir,
+      }));
+      expect(legacyView.providers.find((p: { id: string }) => p.id === "claude").availabilityReasonCode)
+        .not.toBe("runtime_auth_degraded");
+
+      // Use the real writer for the confirmed failure; stale credentials must still gate OAuth.
+      markProviderRuntimeAuthDegraded("claude", dir, "oauth_refresh_failed");
       const degradedView = JSON.parse(renderAgentBridgeInspection(["--json"], {
         AGENT_BRIDGE_CONTEXT_DB: path,
         HOME: dir,
