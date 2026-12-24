@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { rmSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
+import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import {
@@ -515,6 +516,33 @@ describe("ordinary Run continuation", () => {
     expect(listRunContinuations(reopened)[0].state).toBe("claimed");
     reopened.close();
   });
+
+  it.each(["origin still running", "idle maintenance fence refuses a rollout-interrupted origin"])(
+    "answers a no-op claim without taking the SQLite writer lock: %s",
+    (scenario) => {
+      const { db, path } = setup();
+      const writer = new Database(path);
+      try {
+        db.insertRun("noop-origin", { surfaceIdentity: "telegram:interactive", chatKey: "123" }, "claude");
+        requestRunContinuation(db, {
+          originRunId: "noop-origin", surfaceIdentity: "telegram:interactive", chatKey: "123",
+          provider: "claude", reason: "wait", afterSeconds: 5,
+        }, 1_000);
+        if (scenario !== "origin still running") {
+          db.updateRunFailed("noop-origin", "interrupted_by_controlled_rollout");
+          db.setSetting("agent-bridge:idle-maintenance:v1", "{}");
+        }
+        db.raw.pragma("busy_timeout = 0");
+        writer.exec("BEGIN IMMEDIATE");
+        expect(claimDueRunContinuation(db, "noop-origin", 6_000)).toBeNull();
+        writer.exec("ROLLBACK");
+        expect(listRunContinuations(db)[0].state).toBe("pending");
+      } finally {
+        writer.close();
+        db.close();
+      }
+    },
+  );
 
   it.each(["telegram:interactive", "discord:interactive", "slack:interactive"])("rotates an unadmitted ordinary wake without transferring authority to its stale dispatcher (%s)", (surfaceIdentity) => {
     const { db } = setup();
