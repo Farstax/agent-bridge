@@ -1,3 +1,4 @@
+import { RequestError } from "@agentclientprotocol/sdk/unstable";
 import { PROVIDER_IDS, type ProviderErrorClassification, type ProviderId } from "./types.js";
 
 export const CLAUDE_OAUTH_REFRESH_CONTENTION_MARKER =
@@ -39,6 +40,8 @@ const CAPACITY_PATTERNS: Partial<Readonly<Record<ProviderId, readonly RegExp[]>>
   opencode: [/\b429\b/, /\b402\b.*Payment Required/i],
 };
 
+export const OPERATION_ACCESS_DENIED_REASON = "operation_access_denied";
+
 const AUTH_PATTERNS: readonly RegExp[] = [
   /authentication required/i,
   /auth required/i,
@@ -46,9 +49,10 @@ const AUTH_PATTERNS: readonly RegExp[] = [
   /please log in/i,
   /invalid api key/i,
   /failed to authenticate/i,
-  /unauthorized/i,
-  /permission denied/i,
-  /XAI_API_KEY/i,
+  /\bHTTP(?: status)?\s+401\b/i,
+  /api_error_status"?:\s*401\b/i,
+  /API error \(status 401\b/i,
+  /XAI_API_KEY (?:is )?(?:missing|not set|required)/i,
   /grok login/i,
   /cursor-agent login/i,
   /agent login first/i,
@@ -211,6 +215,12 @@ export function classifyProviderError(providerId: ProviderId, error: Error | str
     return { kind: "transient", reason: CLAUDE_OAUTH_REFRESH_CONTENTION_PATTERN.source };
   }
 
+  if (error instanceof RequestError && error.code === RequestError.authRequired().code) {
+    return { kind: "auth_required", reason: "acp:authRequired" };
+  }
+  if (providerId === "claude" && isClaudeOAuthRefreshFailure(error)) {
+    return { kind: "auth_required", reason: "claude:oauth_refresh_failed" };
+  }
   const authReason = matchReason(message, AUTH_PATTERNS);
   if (authReason) return { kind: "auth_required", reason: authReason };
 
@@ -221,6 +231,10 @@ export function classifyProviderError(providerId: ProviderId, error: Error | str
 
   const modelReason = matchReason(message, MODEL_UNAVAILABLE_PATTERNS);
   if (modelReason) return { kind: "model_unavailable", reason: modelReason };
+
+  if (/\b(?:unauthorized|permission denied)\b/i.test(message)) {
+    return { kind: "fatal", reason: OPERATION_ACCESS_DENIED_REASON };
+  }
 
   const providerTransientReason = matchReason(message, TRANSIENT_PATTERNS_BY_PROVIDER[providerId] ?? []);
   if (providerTransientReason) return { kind: "transient", reason: providerTransientReason };
@@ -235,13 +249,16 @@ export function classifyProviderError(providerId: ProviderId, error: Error | str
 }
 
 /**
- * Only a definitively verified auth failure should disable Claude for every
- * chat. Refresh-lock contention is classified as transient above because it
- * has been observed firing on an ordinary dropped ACP connection with a
- * valid, working credential — it must never drive that global lockout.
+ * Only an explicit terminal provider rejection of OAuth refresh is evidence
+ * of refresh failure. Plain error/assistant/tool text and refresh-lock
+ * contention are not evidence for workspace-wide credential degradation.
+ * Claude ACP forwards terminal failure detail as Internal error: <detail>.
  */
-export function isClaudeRuntimeAuthFailure(error: Error | string): boolean {
-  return classifyProviderError("claude", error).kind === "auth_required";
+export function isClaudeOAuthRefreshFailure(error: Error | string): boolean {
+  return error instanceof RequestError
+    && error.code === RequestError.internalError().code
+    && /^Internal error: Failed to refresh OAuth token:\s*\S/i.test(error.message)
+    && !isClaudeOAuthRefreshContention(error);
 }
 
 export function classifyAnyProviderError(error: Error | string): ProviderErrorClassification {

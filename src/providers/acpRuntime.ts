@@ -1,6 +1,6 @@
 /** Provider-neutral ACP launch, lifecycle, presentation and result plumbing. */
 import { accessSync, constants as fsConstants, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, extname } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
@@ -18,6 +18,7 @@ import type { BotKind, CliOptions, CliResult, RouteableBotKind, RunTelemetry } f
 import { type as bridgeEventType, type BridgeEvent } from "../events/types.js";
 import {
   getProviderApiKeySecretValues,
+  isProviderApiKeyVerified,
   redactProviderApiKeySecrets,
 } from "./apiKeyAuth.js";
 import { createStreamingSecretRedactor } from "./streamingSecretRedactor.js";
@@ -25,9 +26,11 @@ import type { ProviderId, ProviderInvocation, ProviderInvocationRequest } from "
 import type { AcpRegistryAgentEntry } from "./acpRegistry.js";
 import { getLockedAcpRegistryEntry } from "./acpRegistry.js";
 import { AcpTransientRetryCancelledError, runWithAcpTransientRetry, waitForAcpTransientRetry } from "./acpTransientRetry.js";
-import { isClaudeRuntimeAuthFailure } from "./errorClassification.js";
+import { classifyProviderError, isClaudeOAuthRefreshFailure } from "./errorClassification.js";
 import {
   clearProviderRuntimeAuthDegraded,
+  hasReadableClaudeCredentials,
+  type ClaudeRuntimeAuthDegradedReason,
   markProviderRuntimeAuthDegraded,
 } from "./runtimeAvailability.js";
 import { buildAcpFailureDiagnosticEvent } from "./acpFailureDiagnostic.js";
@@ -592,6 +595,9 @@ export async function runResolvedAcpProviderTurn(
   }
   const effectiveEnv = { ...process.env, ...(options.contextEnv ?? {}) };
   const runtimeHome = effectiveEnv.HOME?.trim() || homedir();
+  const usesWorkspaceClaudeOAuth = providerId === "claude"
+    && !isProviderApiKeyVerified("claude", effectiveEnv)
+    && (!effectiveEnv.CLAUDE_CONFIG_DIR || resolve(effectiveEnv.CLAUDE_CONFIG_DIR) === resolve(runtimeHome, ".claude"));
   if (runtime.transport !== "acp-stdio") throw new Error(`Provider ${providerId} is not an ACP runtime`);
   // Provider-owned setup may fail before a native session exists. Keep
   // provenance confined to the provider hooks, not Bridge delivery/storage.
@@ -759,16 +765,27 @@ export async function runResolvedAcpProviderTurn(
     const classifiedError = redacted instanceof Error || typeof redacted === "string"
       ? redacted
       : new Error(String(redacted));
-    if (providerId === "claude" && isClaudeRuntimeAuthFailure(classifiedError)) {
-      markProviderRuntimeAuthDegraded("claude", runtimeHome);
-    }
-    // Cancellation is never a provider failure and must not gain recovery evidence.
+    // Cancellation is never a provider failure and must not change availability.
     if (bridgeFailure) throw bridgeFailure;
     if (abortRequested() || redacted instanceof AcpTransientRetryCancelledError) throw redacted;
-    throw attachProviderFailureEvidence(redacted, { promptSubmitted: promptEverSubmitted, sessionId: submittedSessionId });
+    let claudeAuthDegradedReason: ClaudeRuntimeAuthDegradedReason | null = null;
+    if (usesWorkspaceClaudeOAuth && classifyProviderError("claude", classifiedError).kind === "auth_required") {
+      // A sign-in rejection alone does not prove why an existing credential
+      // failed. Only the actual missing/unreadable prerequisite or a terminal
+      // native OAuth refresh rejection can disable every Workstream.
+      claudeAuthDegradedReason = !hasReadableClaudeCredentials(runtimeHome) ? "credentials_unavailable"
+        : isClaudeOAuthRefreshFailure(classifiedError) ? "oauth_refresh_failed" : null;
+      if (claudeAuthDegradedReason) {
+        markProviderRuntimeAuthDegraded("claude", runtimeHome, claudeAuthDegradedReason);
+        console.warn(`[claude] runtime-auth-degraded: ${claudeAuthDegradedReason}`);
+      }
+    }
+    throw attachProviderFailureEvidence(redacted, {
+      promptSubmitted: promptEverSubmitted, sessionId: submittedSessionId,
+      ...(claudeAuthDegradedReason ? { claudeAuthDegradedReason } : {}),
+    });
   }
   if (bridgeFailure) throw bridgeFailure;
-  if (providerId === "claude") clearProviderRuntimeAuthDegraded("claude", runtimeHome);
   const flushed = liveRedactor.flush();
   if (flushed) options.onProgress?.(flushed);
   answerPreview?.finish(result.stopReason);
@@ -794,6 +811,9 @@ export async function runResolvedAcpProviderTurn(
     }
     if (bridgeFailure) throw bridgeFailure;
     throw attachProviderFailureEvidence(classifiedError, { promptSubmitted: promptEverSubmitted, sessionId: submittedSessionId });
+  }
+  if (usesWorkspaceClaudeOAuth && promptEverSubmitted && parsed.stopReason !== "cancelled") {
+    clearProviderRuntimeAuthDegraded("claude", runtimeHome);
   }
   if (parsed.stopReason === "cancelled" && request.outputDir) {
     try {

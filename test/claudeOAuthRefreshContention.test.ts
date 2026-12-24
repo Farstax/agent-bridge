@@ -74,7 +74,7 @@ describe("Claude OAuth refresh contention", () => {
       chmodSync(claude, 0o755);
       writeFileSync(credentials, "{}\n");
 
-      markProviderRuntimeAuthDegraded("claude", home);
+      markProviderRuntimeAuthDegraded("claude", home, "oauth_refresh_failed");
       const unavailable = getAvailableCliKinds({
         homeDir: home,
         env: { HOME: home, PATH: bin },
@@ -104,10 +104,10 @@ describe("Claude OAuth refresh contention", () => {
     const home = mkdtempSync(join(tmpdir(), "claude-runtime-auth-state-"));
     const lockFile = join(home, ".agent-bridge", "locks", "claude-credentials.lock");
     try {
-      markProviderRuntimeAuthDegraded("claude", home);
+      markProviderRuntimeAuthDegraded("claude", home, "oauth_refresh_failed");
       expect(readFileSync(lockFile, "utf8")).toContain("runtime-auth-degraded");
       clearProviderRuntimeAuthDegraded("claude", home);
-      expect(readFileSync(lockFile, "utf8")).toBe("");
+      expect(JSON.parse(readFileSync(lockFile, "utf8"))).toMatchObject({ state: "runtime-auth-cleared", reason: "oauth_refresh_failed" });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -119,7 +119,7 @@ describe("Claude OAuth refresh contention", () => {
     try {
       mkdirSync(join(home, ".claude"), { recursive: true });
       writeFileSync(credentials, "{}\n");
-      markProviderRuntimeAuthDegraded("claude", home);
+      markProviderRuntimeAuthDegraded("claude", home, "oauth_refresh_failed");
 
       expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(true);
       clearProviderRuntimeAuthDegraded("claude", home);
@@ -151,7 +151,7 @@ describe("Claude OAuth refresh contention", () => {
       writeFileSync(credentials, "{\"token\":\"old\"}\n");
 
       // 1. Terminal auth failure marks Claude degraded
-      markProviderRuntimeAuthDegraded("claude", home);
+      markProviderRuntimeAuthDegraded("claude", home, "oauth_refresh_failed");
       expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(true);
 
       // 2. Routing excludes Claude
@@ -172,6 +172,7 @@ describe("Claude OAuth refresh contention", () => {
         schemaVersion: 1,
         state: "runtime-auth-degraded",
         provider: "claude",
+        reason: "oauth_refresh_failed",
         markedAt: new Date(pastMs).toISOString(),
       }) + "\n");
       utimesSync(lockPath, pastMs / 1000, pastMs / 1000);
@@ -196,7 +197,7 @@ describe("Claude OAuth refresh contention", () => {
       expect(afterRefresh.has("claude")).toBe(true);
 
       // 6. If execution fails again, re-marking sets current markedAt (> credMs) and excludes Claude again
-      markProviderRuntimeAuthDegraded("claude", home);
+      markProviderRuntimeAuthDegraded("claude", home, "oauth_refresh_failed");
       expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(true);
       const afterReFailure = getAvailableCliKinds({
         homeDir: home,
@@ -211,7 +212,7 @@ describe("Claude OAuth refresh contention", () => {
       // 7. Successful execution clears the lock file through existing clear path
       clearProviderRuntimeAuthDegraded("claude", home);
       expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(false);
-      expect(readFileSync(lockPath, "utf8")).toBe("");
+      expect(JSON.parse(readFileSync(lockPath, "utf8"))).toMatchObject({ state: "runtime-auth-cleared", reason: "oauth_refresh_failed" });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -222,7 +223,7 @@ describe("Claude OAuth refresh contention", () => {
     const credentials = join(home, ".claude", ".credentials.json");
     try {
       mkdirSync(join(home, ".claude"), { recursive: true });
-      markProviderRuntimeAuthDegraded("claude", home);
+      markProviderRuntimeAuthDegraded("claude", home, "oauth_refresh_failed");
       // No credentials file
       expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(true);
 
@@ -231,6 +232,29 @@ describe("Claude OAuth refresh contention", () => {
       const futureSeconds = (Date.now() + 5000) / 1000;
       utimesSync(credentials, futureSeconds, futureSeconds);
       expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("does not gate Claude on a pre-evidence marker, and does not gate verified API-key access on an OAuth failure", () => {
+    const home = mkdtempSync(join(tmpdir(), "claude-auth-legacy-"));
+    try {
+      mkdirSync(join(home, ".agent-bridge", "locks"), { recursive: true });
+      mkdirSync(join(home, ".claude"), { recursive: true });
+      const credentials = join(home, ".claude", ".credentials.json");
+      writeFileSync(credentials, "{}");
+      writeFileSync(join(home, ".agent-bridge", "locks", "claude-credentials.lock"), JSON.stringify({
+        schemaVersion: 1, state: "runtime-auth-degraded", provider: "claude", markedAt: new Date().toISOString(),
+      }));
+      expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(false);
+      markProviderRuntimeAuthDegraded("claude", home, "oauth_refresh_failed");
+      expect(getAvailableCliKinds({
+        homeDir: home, env: { HOME: home, ANTHROPIC_API_KEY: "fixture-key" },
+        exists: (path) => path === credentials, commandExists: () => true,
+        agyRuntimeReady: () => false, readCursorStatus: () => ({ isAuthenticated: false }),
+        verifyApiKey: (provider) => provider === "claude",
+      }).has("claude")).toBe(true);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

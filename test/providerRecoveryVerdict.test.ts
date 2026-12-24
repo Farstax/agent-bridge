@@ -57,6 +57,15 @@ describe("provider recovery verdict", () => {
       .toMatchObject({ reason: "provider_transport_failure" });
   });
 
+  it("does not fall back on denied tool or repository operations", () => {
+    for (const provider of ["claude", "codex", "agy", "grok", "cursor", "opencode", "custom-acp"] as const) {
+      for (const message of ["Permission denied", "MCP tool unauthorized"]) {
+        const error = attachProviderFailureEvidence(acp.RequestError.internalError({ message }), { promptSubmitted: true });
+        expect(decideProviderRecovery(provider, error).reason).toBeNull();
+      }
+    }
+  });
+
   it("does not route another provider after outcome reconciliation is exhausted", () => {
     const cause = tagged("Individual quota reached", true);
     const wrapped = new RunOutcomeReconciliationError("outcome reconciliation failed", { cause });

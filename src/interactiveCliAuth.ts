@@ -123,9 +123,11 @@ export function getAvailableCliKinds(options: AvailableCliOptions = {}): Set<Cli
     || (isProviderApiKeyConfigured("codex", env) && verifyApiKey("codex"));
   if (codexAuthenticated && hasRuntime("codex") && !failedProviders.has("codex")) available.add("codex");
 
-  const claudeAuthenticated = exists(paths.claude)
+  // The persistent Claude marker describes workspace OAuth, not an independently
+  // verified API key. Keep an authorised key route available after OAuth fails.
+  const claudeAuthenticated = (exists(paths.claude) && !failedProviders.has("claude"))
     || (isProviderApiKeyConfigured("claude", env) && verifyApiKey("claude"));
-  if (claudeAuthenticated && hasRuntime("claude") && !failedProviders.has("claude")) available.add("claude");
+  if (claudeAuthenticated && hasRuntime("claude")) available.add("claude");
 
   // Official Agy sign-in is cached in Google's native secure keyring, not
   // necessarily a readable file. No status-path probe or false-negative OAuth

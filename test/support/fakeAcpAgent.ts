@@ -203,6 +203,16 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         while (!existsSync(pidFile)) await new Promise((resolve) => setTimeout(resolve, 10));
       }
 
+      if (text.includes("THROW_PROVIDER_PERMISSION_ERROR")) {
+        throw acp.RequestError.internalError({ message: "MCP tool permission denied: unauthorized" });
+      }
+      if (text.includes("THROW_PROVIDER_AUTH_REQUIRED")) {
+        throw acp.RequestError.authRequired();
+      }
+      if (text.includes("THROW_CLAUDE_REFRESH_FAILURE")) {
+        throw acp.RequestError.internalError(undefined, "Failed to refresh OAuth token: invalid_grant");
+      }
+
       if (text.includes("THROW_CREDENTIAL_ERROR")) {
         throw acp.RequestError.internalError({
           message: "usage limit reached",

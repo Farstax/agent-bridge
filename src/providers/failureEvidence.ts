@@ -1,3 +1,5 @@
+import type { ClaudeRuntimeAuthDegradedReason } from "./runtimeAvailability.js";
+
 /**
  * Provider-origin evidence carried on an error from the ACP runtime to the
  * recovery owners. `promptSubmitted` is false only when no `session/prompt`
@@ -8,6 +10,8 @@ export interface ProviderFailureEvidence {
   readonly promptSubmitted: boolean;
   /** Native session of the submitted attempt, observed at the protocol boundary. */
   readonly sessionId?: string;
+  /** Bridge-observed credential evidence; never inferred from generic auth text. */
+  readonly claudeAuthDegradedReason?: ClaudeRuntimeAuthDegradedReason;
 }
 
 const EVIDENCE_KEY = "providerFailureEvidence";
@@ -24,8 +28,10 @@ export function readProviderFailureEvidence(error: unknown): ProviderFailureEvid
   if (!value || typeof value !== "object") return null;
   const submitted = (value as { promptSubmitted?: unknown }).promptSubmitted;
   const sessionId = (value as { sessionId?: unknown }).sessionId;
+  const authReason = (value as { claudeAuthDegradedReason?: unknown }).claudeAuthDegradedReason;
   return typeof submitted === "boolean" ? { promptSubmitted: submitted,
-    ...(submitted && typeof sessionId === "string" && sessionId ? { sessionId } : {}) } : null;
+    ...(submitted && typeof sessionId === "string" && sessionId ? { sessionId } : {}),
+    ...(authReason === "credentials_unavailable" || authReason === "oauth_refresh_failed" ? { claudeAuthDegradedReason: authReason } : {}) } : null;
 }
 
 /** Submission is monotonic: once any attempt submitted the prompt it stays submitted. */

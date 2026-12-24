@@ -104,6 +104,35 @@ describe("outward ACP Run provider attribution", () => {
     }
   });
 
+  it("delivers a verified Claude credential reason through outward ACP and durable history", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-claude-auth-"));
+    const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });
+    try {
+      const session = new OutwardAcpSessionRepository(db.raw).create({
+        sessionId: "outward-claude-auth", conversationId: "acp:outward-claude-auth", cwd: root,
+      });
+      const executor = new BridgeOutwardAcpPromptExecutor({
+        db, providerChain: ["claude"],
+        createEngine: () => ({
+          executeSurfaceNeutralTurn: async () => {
+            throw attachProviderFailureEvidence(new Error("Authentication required"), {
+              promptSubmitted: false, claudeAuthDegradedReason: "credentials_unavailable",
+            });
+          },
+        }),
+      });
+      await expect(executor.execute({ session, prompt: "Run task", signal: new AbortController().signal, onUpdate: () => {} }))
+        .rejects.toMatchObject({ code: -32000, data: { providerFailures: [
+          { provider: "claude", reason: "provider_auth_required", authDetail: "Claude credentials are missing or unreadable" },
+        ] } });
+      const saved = db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'assistant'").all();
+      expect(JSON.stringify(saved)).toContain("Claude credentials are missing or unreadable");
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("does not present a quota as terminal when recovery bookkeeping throws", async () => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-quota-handoff-"));
     const db = openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" });

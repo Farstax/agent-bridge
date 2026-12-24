@@ -1,14 +1,17 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { buildCliInvocation } from "../src/cli.js";
+import { buildCliInvocation, toUserMessage } from "../src/cli.js";
 import { runAcpTurn } from "../src/acp/client.js";
 import { getLockedAcpRegistryEntry } from "../src/providers/acpRegistry.js";
-import { resolveProviderRuntime } from "../src/providers/acpRuntime.js";
+import { resolveProviderRuntime, runAcpProviderTurn } from "../src/providers/acpRuntime.js";
 import { claudeAcpPolicy } from "../src/providers/claudeAcpPolicy.js";
 import { getAcpProviderPolicy, supportsToolFreeMode } from "../src/providers/registry.js";
+import { claudeCredentialLockFile, claudeCredentialsFile, isProviderRuntimeAuthDegraded } from "../src/providers/runtimeAvailability.js";
+import { getAvailableCliKinds } from "../src/interactiveCliAuth.js";
 import type { ProviderInvocationRequest } from "../src/providers/types.js";
 
 function request(overrides: Partial<ProviderInvocationRequest> = {}): ProviderInvocationRequest {
@@ -29,6 +32,55 @@ function request(overrides: Partial<ProviderInvocationRequest> = {}): ProviderIn
 }
 
 describe("Claude ACP provider", () => {
+  it.each([
+    ["THROW_PROVIDER_PERMISSION_ERROR", true, null],
+    ["THROW_PROVIDER_AUTH_REQUIRED", true, null],
+    ["THROW_PROVIDER_AUTH_REQUIRED", false, "credentials_unavailable"],
+    ["THROW_CLAUDE_REFRESH_FAILURE", true, "oauth_refresh_failed"],
+  ] as const)("uses credential-specific evidence before degrading availability (%s, file=%s)", async (prompt, hasCredentials, reason) => {
+    const home = mkdtempSync(join(tmpdir(), "claude-auth-evidence-"));
+    try {
+      mkdirSync(join(home, ".claude"), { recursive: true });
+      if (hasCredentials) writeFileSync(claudeCredentialsFile(home), "{}");
+      const env = {
+        HOME: home,
+        CLAUDE_CONFIG_DIR: undefined,
+        ANTHROPIC_API_KEY: undefined,
+        CREDENTIALS_DIRECTORY: undefined,
+        CLAUDE_ACP_COMMAND: process.execPath,
+        CLAUDE_ACP_ARGS: `--import tsx ${fileURLToPath(new URL("./support/fakeAcpAgent.ts", import.meta.url))}`,
+      };
+      const invoke = (text: string) => runAcpProviderTurn("claude", request({ prompt: text }), process.cwd(), {
+        timeoutMs: 5_000, idleTimeoutMs: 5_000, contextEnv: env,
+      }, { conversationId: "claude-auth-evidence", runId: "claude-auth-evidence" });
+      const failure = await invoke(prompt).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toMatch(/Internal error|Authentication required/i);
+      if (prompt === "THROW_PROVIDER_PERMISSION_ERROR") expect(toUserMessage(failure as Error)).toBe("MCP tool permission denied: unauthorized");
+      if (reason === "credentials_unavailable") expect(toUserMessage(failure as Error)).toContain("credentials are missing or unreadable");
+      if (reason === "oauth_refresh_failed") expect(toUserMessage(failure as Error)).toContain("OAuth token refresh failed");
+      expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(reason !== null);
+      if (hasCredentials) {
+        expect(getAvailableCliKinds({
+          homeDir: home, env, commandExists: () => true, agyRuntimeReady: () => false,
+          readCursorStatus: () => ({ isAuthenticated: false }),
+        }).has("claude")).toBe(reason === null);
+      }
+      if (reason) {
+        const before = JSON.parse(readFileSync(claudeCredentialLockFile(home), "utf8"));
+        expect(before).toMatchObject({ reason, state: "runtime-auth-degraded", markedAt: expect.any(String) });
+        if (!hasCredentials) writeFileSync(claudeCredentialsFile(home), "{}");
+        await expect(invoke("hello")).resolves.toMatchObject({ text: expect.any(String) });
+        expect(isProviderRuntimeAuthDegraded("claude", home)).toBe(false);
+        expect(JSON.parse(readFileSync(claudeCredentialLockFile(home), "utf8"))).toMatchObject({
+          reason, markedAt: before.markedAt, clearedAt: expect.any(String),
+        });
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it("locks the official Registry distribution and selects it for execution", () => {
     expect(getLockedAcpRegistryEntry("claude")).toEqual(expect.objectContaining({
       id: "claude-acp",

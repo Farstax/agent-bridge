@@ -18,6 +18,8 @@ import {
 } from "./providers/acpRuntime.js";
 import { appendEffortArgs, type EffortLevel } from "./effort.js";
 import { isProviderFallbackEligibleError } from "./providers/fallbackEligibility.js";
+import { readProviderFailureEvidence } from "./providers/failureEvidence.js";
+import { describeClaudeAuthDegradedReason } from "./providers/runtimeAvailability.js";
 import { classifyAnyProviderError } from "./providers/errorClassification.js";
 import {
   actionableProviderFailureDetail,
@@ -288,7 +290,10 @@ export function toUserMessage(err: Error): string {
   const oom = possibleOomKill(err);
   if (oom) return oom.message;
   if (err.name === "RunOutcomeReconciliationError" && possibleOomKill(err.cause)) return sanitizeProviderFailureText(err.message);
-  if (classifyAnyProviderError(err).kind === "auth_required") return "Authentication required";
+  if (classifyAnyProviderError(err).kind === "auth_required") {
+    const reason = readProviderFailureEvidence(err)?.claudeAuthDegradedReason;
+    return reason ? describeClaudeAuthDegradedReason(reason) : "Authentication required";
+  }
 
   const detail = actionableProviderFailureDetail(err);
   if (detail) return sanitizeProviderFailureText(detail);
