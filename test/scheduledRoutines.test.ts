@@ -112,6 +112,29 @@ describe("scheduled companion routines", () => {
     }))).toThrow(/predate routine creation/);
   });
 
+  it.each([
+    ["no pending manual trigger or scheduled occurrence", "2026-08-31T05:59:00.000Z", false],
+    ["already recorded scheduled occurrence", "2026-08-31T06:01:00.000Z", true],
+  ] as const)("does not take a writer lock for %s", async (_case, now, alreadyClaimed) => {
+    const db = setup();
+    createScheduledRoutine(db, weekly());
+    if (alreadyClaimed) {
+      expect(claimScheduledRoutineOccurrence(db, "routine-1", "2026-08-31T06:00:00.000Z")).toBe(true);
+    }
+    const writer = openDb(paths[paths.length - 1], { serviceId: "other-writer", runId: "other-process" });
+    const dispatch = vi.fn(async () => {});
+    db.raw.pragma("busy_timeout = 0");
+    writer.raw.exec("BEGIN IMMEDIATE");
+    try {
+      await scanScheduledRoutines(db, "telegram:interactive", dispatch, Date.parse(now));
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      writer.raw.exec("ROLLBACK");
+      writer.close();
+      db.close();
+    }
+  });
+
   it("claims one intended occurrence only once across repeated scans", () => {
     const db = setup();
     createScheduledRoutine(db, weekly());

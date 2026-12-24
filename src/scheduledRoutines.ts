@@ -354,6 +354,11 @@ function claimScheduledRoutineForDispatch(
   routine: ScheduledRoutine,
   intendedAt: string,
 ): string | null {
+  // A durable occurrence already exists. If a deferred claim is released
+  // after this read, the next scan can claim it; INSERT OR IGNORE inside
+  // the immediate transaction still decides every new scheduled claim.
+  const occurrenceKey = scheduledOccurrenceKey(routine.id, intendedAt);
+  if (db.raw.prepare("SELECT 1 FROM settings WHERE key = ?").get(occurrenceKey)) return null;
   return db.runInTransaction(() => {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(routineKey(routine.id)) as { value: string } | undefined;
     const current = row ? parseRoutine(row.value) : null;
@@ -361,7 +366,7 @@ function claimScheduledRoutineForDispatch(
     if (current.surfaceIdentity !== routine.surfaceIdentity || current.chatKey !== routine.chatKey || current.ownerKey !== routine.ownerKey) return null;
     if (!claimScheduledRoutineOccurrence(db, routine.id, intendedAt)) return null;
     if (current.schedule.type === "once") replaceRoutine(db, { ...current, enabled: false });
-    return scheduledOccurrenceKey(routine.id, intendedAt);
+    return occurrenceKey;
   });
 }
 
@@ -461,6 +466,9 @@ export function requestScheduledRoutineRun(
 }
 
 function claimPendingManualTrigger(db: BridgeDb, id: string): string | null {
+  // Absence is only a scan hint; a trigger arriving after this read is picked
+  // up on the next scan. Any actual claim still rereads inside the writer lock.
+  if (!db.raw.prepare("SELECT 1 FROM settings WHERE key = ?").get(triggerKey(id))) return null;
   return db.runInTransaction(() => {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(triggerKey(id)) as { value: string } | undefined;
     if (!row) return null;
