@@ -1484,7 +1484,14 @@ describe("outward ACP durable queue ownership", () => {
     try {
       worker.selectProvider(f.session, "claude");
       f.db.setSetting("claude", "sonnet");
-      persistProviderSession(f.db, destination, "claude", "ordinary-native-session");
+      const observedAt = Date.now();
+      f.db.insertRun("ordinary-native-origin", destination, "claude");
+      f.db.insertEvent("ordinary-native-origin", 1, "run.completed", new Date(observedAt).toISOString(), {
+        sessionId: "ordinary-native-session",
+        telemetry: { contextEndTokens: 160_000, contextWindowTokens: 250_000, contextObservedAtMs: observedAt },
+      });
+      expect(f.db.updateRunCompleted("ordinary-native-origin", "", "ordinary-native-session")).toBe(true);
+      persistProviderSession(f.db, destination, "claude", "ordinary-native-session", "ordinary-native-origin");
       f.db.addConvTurn(destination.chatKey, "user", "ORDINARY_PRIVATE_HISTORY_MARKER", "claude", { surfaceIdentity: destination.surfaceIdentity });
       const request = { operationId: "review", targetSessionId: f.session.sessionId, prompt: "delegated review",
         ...(fresh ? { execution: { provider: "claude" as const, model: "opus", effort: "low", context: "fresh" as const } } : {}) };
@@ -1492,7 +1499,10 @@ describe("outward ACP durable queue ownership", () => {
       f.db.updateRunCompleted("orchestrator-run", "delegated", "origin-session");
       await f.db.settleLaneRun(lane, "orchestrator-run");
       f.db.unlock(lane);
+      const contextRead = vi.spyOn(f.db, "latestRunContext");
       await core.recoverPendingQueue(destination.chatKey);
+      expect(contextRead).not.toHaveBeenCalled();
+      contextRead.mockRestore();
       expect(invocations).toMatchObject([{ provider: "claude", model: fresh ? "opus" : "sonnet", modelRequired: fresh, effortRequired: fresh, ...(fresh ? { effort: "low" } : {}) }]);
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
       expect(f.db.getSetting("claude")).toBe("sonnet");
@@ -1507,7 +1517,8 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.getEventReceipt(Number(questionId!))?.status).toBe("dispatching");
       expect(f.db.getEventReceipt(receipt.id)?.payload_json).toContain("delegated review");
       await worker.execute(base(f.session, "Ordinary intervening objective"));
-      expect(invocations[1].sessionId).toBe("ordinary-native-session");
+      expect(invocations[1].sessionId).toBeNull();
+      expect(invocations[1].prompt).toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
       // An ordinary provider preference change is not a task configuration change.
       f.db.setSetting("claude", "haiku");

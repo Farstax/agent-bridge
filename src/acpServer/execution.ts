@@ -34,7 +34,7 @@ import { configuredOutwardProviderChain } from "../providers/selection.js";
 import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord, OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
-import { withIdleOutwardWorkstreamLane, selectOutwardWorkstreamProvider, updateOutwardWorkstream, cleanupArchivedWorkstream } from "./workstreamLifecycle.js";
+import { withIdleOutwardWorkstreamLane, selectOutwardWorkstreamProvider, updateOutwardWorkstream, cleanupArchivedWorkstream, autoRotateOutwardProviderSession } from "./workstreamLifecycle.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../repositories/conversationRepository.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
 import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
@@ -1192,6 +1192,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           if (!current || current.archivedAt || current.conversationId !== input.session.conversationId || current.cwd !== input.session.cwd) {
             throw new Error("scheduled ACP routine Workstream authority changed");
           }
+        }
+        if (!input.ordinaryResume && !input.capacityResume && !collaborationKey) {
+          autoRotateOutwardProviderSession(db, input.session, provider);
         }
         admittedStore.admitRun(runId, input.session.conversationId, provider, { handle: lane, ids: queued ? [queued.id] : [] });
         if (routineKey && !linkScheduledOccurrenceRun(db, routineKey, runId)) {

@@ -996,6 +996,16 @@ describe("outward ACP durable capacity worker (#1114)", () => {
     const observer = openDb(path, { databaseRole: "interactive", serviceId: "acp:outward:capacity-stopper" });
     const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "capacity-stop", conversationId: "acp:capacity-stop", cwd: root });
     const requestId = "capacity-stop-receipt";
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+    const observedAt = Date.now();
+    db.insertRun("capacity-prior-native", identity, "codex");
+    db.insertEvent("capacity-prior-native", 1, "run.completed", new Date(observedAt).toISOString(), {
+      sessionId: "bound-native",
+      telemetry: { contextEndTokens: 160_000, contextWindowTokens: 250_000, contextObservedAtMs: observedAt },
+    });
+    expect(db.updateRunCompleted("capacity-prior-native", "", "bound-native")).toBe(true);
+    persistProviderSession(db, identity, "codex", "bound-native", "capacity-prior-native");
+    const contextRead = vi.spyOn(db, "latestRunContext");
     db.insertRun("capacity-stop-origin", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId }, "codex");
     db.updateRunFailed("capacity-stop-origin", "MODEL_CAPACITY_EXHAUSTED");
     const wait = requestRunContinuation(db, {
@@ -1003,14 +1013,15 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       chatKey: session.conversationId, provider: "codex", capacityWait: true, afterSeconds: 5, reason: "capacity",
       outward: { sessionId: session.sessionId, prompt: "accepted before capacity", attachmentCount: 1, receiptKey: `acp-request:${session.sessionId}:${requestId}` },
     });
+    const freshInput = { session, prompt: "ordinary while waiting", signal: new AbortController().signal, onUpdate: () => {} };
     await stageOutwardAcpAttachments(root, [
       { type: "resource", resource: { uri: "file:///capacity.txt", mimeType: "text/plain", text: "retained capacity input" } },
     ], async (files) => { await retainOutwardAcpAttachmentsForWait(root, files, wait.id); });
-    const claimed = claimDueRunContinuation(db, wait.id, Date.now() + 6_000, { runId: "capacity-worker" })!;
     const lane = JSON.stringify([OUTWARD_ACP_SURFACE, session.conversationId]);
     const make = (target: typeof db) => new BridgeOutwardAcpPromptExecutor({
       db: target, providerChain: ["codex"] as const, remoteStopWaitMs: 5_000,
       createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
+        expect(input.sessionId).toBe("bound-native");
         input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, command: "fake", cwd: root, model: null }));
         const coordinator = executionLaneCoordinator(target, OUTWARD_ACP_SURFACE);
         while (!coordinator.isAborted(lane)) await new Promise((resolve) => setTimeout(resolve, 10));
@@ -1020,6 +1031,10 @@ describe("outward ACP durable capacity worker (#1114)", () => {
     const owner = make(db);
     const stopper = make(observer);
     try {
+      await expect(owner.execute(freshInput)).rejects.toMatchObject({ code: -32002 });
+      expect(contextRead).not.toHaveBeenCalled();
+      const claimed = claimDueRunContinuation(db, wait.id, Date.now() + 6_000, { runId: "capacity-worker" })!;
+      await expect(owner.execute(freshInput)).rejects.toMatchObject({ code: -32002 });
       const execution = owner.execute({
         session, prompt: claimed.outward!.prompt, capacityResume: { id: claimed.id, claimToken: claimed.claimToken! },
         signal: new AbortController().signal, onUpdate: () => undefined,
@@ -1029,6 +1044,7 @@ describe("outward ACP durable capacity worker (#1114)", () => {
       }
       expect(db.listRunningRuns(OUTWARD_ACP_SURFACE).some((run) => run.chat_id === session.conversationId)).toBe(true);
 
+      expect(contextRead).not.toHaveBeenCalled();
       expect(await stopper.cancel(session)).toBe("confirmed");
       expect((await execution).stopReason).toBe("cancelled");
       expect(listRunContinuations(db, OUTWARD_ACP_SURFACE).find((item) => item.id === wait.id)?.state).toBe("cancelled");
