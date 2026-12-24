@@ -35,20 +35,43 @@ describe("workspace context", () => {
   it("keeps shared skill discovery visible within the workspace-context size bound", () => {
     const dir = mkdtempSync(join(tmpdir(), "workspace-context-"));
     const file = join(dir, "workspace-context.md");
-    writeFileSync(file, "x".repeat(20_000));
+    writeFileSync(file, "x".repeat(7_000) + "😺".repeat(6_000) + "OMITTED_TAIL");
     try {
       const context = loadWorkspaceContext({
         AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE: file,
         SHARED_MEMORY_HOME: "/srv/agent-bridge-home",
       });
       expect(context.length).toBeLessThanOrEqual(8_000);
+      expect(context).toContain("truncated");
+      expect(context).toContain(JSON.stringify(file));
+      expect(context).not.toContain("OMITTED_TAIL");
+      expect(context.isWellFormed()).toBe(true);
       expect(context).toContain("/srv/agent-bridge-home/.agents/skills");
       expect(context).toContain("<shared-skills-root>/<skill-name>/SKILL.md");
       expect(context).not.toContain(".skill-lock.json");
       expect(context).not.toContain("/.codex/skills");
       expect(context).not.toContain("/.claude/skills");
       expect(context).not.toContain("/.gemini/antigravity-cli/skills");
+      // Exercise the opposite parity at the artificial UTF-16 cut boundary.
+      writeFileSync(file, "x".repeat(7_001) + "😺".repeat(6_000));
+      expect(loadWorkspaceContext({ AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE: file, SHARED_MEMORY_HOME: "/srv/agent-bridge-home" }).isWellFormed()).toBe(true);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("keeps the overflow signpost bounded for a long configured source path", () => {
+    const home = mkdtempSync(join(tmpdir(), "workspace-context-home-"));
+    try {
+      const sourceDir = join(home, ...Array(6).fill("a".repeat(200)));
+      mkdirSync(sourceDir, { recursive: true });
+      const file = join(sourceDir, "context.md");
+      writeFileSync(file, "x".repeat(20_000));
+      const context = loadWorkspaceContext({ HOME: home, AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE: file });
+      expect(context.length).toBeLessThanOrEqual(8_000);
+      expect(context).toContain("truncated");
+      expect(context).toContain("operator");
+      expect(context).toContain(join(home, ".agents/skills"));
+      expect(context).not.toContain(file);
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
   it("fails open with an empty string when no context file is configured and no Skill is installed", () => {
@@ -72,11 +95,25 @@ describe("workspace context", () => {
     } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
-  it("fails open with an empty string when the configured context file is unreadable", () => {
-    const missingFile = join(mkdtempSync(join(tmpdir(), "workspace-context-")), "does-not-exist.md");
-    expect(loadWorkspaceContext({ AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE: missingFile })).toBe("");
-    expect(prependWorkspaceContext("Please inspect the repository", { AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE: missingFile }))
-      .toBe("Please inspect the repository");
+  it("reports unavailable managed context without concealing independently installed Skills", () => {
+    const home = mkdtempSync(join(tmpdir(), "workspace-context-home-"));
+    const missingFile = join(home, "missing-context.md");
+    const env = { HOME: home, AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE: missingFile };
+    try {
+      const withoutSkills = loadWorkspaceContext(env);
+      expect(withoutSkills).toContain("unavailable");
+      expect(withoutSkills).not.toContain(home);
+      mkdirSync(join(home, ".agents/skills/example"), { recursive: true });
+      writeFileSync(join(home, ".agents/skills/example/SKILL.md"), "Skill fixture");
+      const withSkills = loadWorkspaceContext(env);
+      expect(withSkills).toContain("unavailable");
+      expect(withSkills).toContain(join(home, ".agents/skills"));
+      expect(withSkills).not.toContain(missingFile);
+      expect(prependWorkspaceContext("Please inspect the repository", env)).toContain(withSkills);
+      expect(prependWorkspaceContext("Please inspect the repository", env, { includeManagedContext: false }))
+        .toBe("Please inspect the repository");
+      expect(existsSync(missingFile)).toBe(false);
+    } finally { rmSync(home, { recursive: true, force: true }); }
   });
 
   it("prepends managed context without copying environment secrets", () => {
@@ -114,6 +151,8 @@ describe("workspace context", () => {
       const prompt = prependWorkspaceContext("Please inspect the repository", { AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE: file });
       expect(prompt).toContain("Repository: owner/repo");
       expect(prompt).toContain("Default branch: main");
+      expect(prompt).not.toContain("truncated");
+      expect(prompt).not.toContain("unavailable");
       expect(prompt).toMatch(/^\[Managed workspace context\]\nRepository: owner\/repo/);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

@@ -51,7 +51,7 @@ describe("provider-native context lifecycle", () => {
     const dir = mkdtempSync(join(tmpdir(), "workspace-context-lifecycle-"));
     const file = join(dir, "workspace-context.md");
     const workspaceMarker = "managed-workspace-marker-706";
-    writeFileSync(file, `${workspaceMarker}\n`);
+    writeFileSync(file, `${workspaceMarker}\n${"x".repeat(20_000)}\nOMITTED_TAIL`);
     const previousWorkspaceFile = process.env.AGENT_BRIDGE_WORKSPACE_CONTEXT_FILE;
     const previousProjectDir = process.env.BRIDGE_PROJECT_DIR;
     const sharedDir = join(dir, ".agent-bridge/context/shared");
@@ -85,11 +85,16 @@ describe("provider-native context lifecycle", () => {
 
       expect(capturedPrompts).toHaveLength(2);
       expect(capturedPrompts[0]).toContain(workspaceMarker);
+      expect(capturedPrompts[0]).toContain("truncated");
+      expect(capturedPrompts[0]).toContain(JSON.stringify(file));
+      expect(capturedPrompts[0]).not.toContain("OMITTED_TAIL");
       expect(capturedPrompts[0]).toContain(sharedDir);
       expect(capturedPrompts[0]).not.toContain("not-to-be-injected-company-details");
       expect(capturedPrompts[0]).toContain("fresh passive evidence");
       expect(capturedPrompts[0]).toContain("Agent Bridge execution contract:");
       expect(capturedPrompts[1]).not.toContain(workspaceMarker);
+      expect(capturedPrompts[1]).not.toContain(JSON.stringify(file));
+      expect(capturedPrompts[1]).not.toContain("truncated");
       expect(capturedPrompts[1]).toContain(sharedDir);
       expect(capturedPrompts[1]).not.toContain("not-to-be-injected-company-details");
       expect(capturedPrompts[1]).toContain("[Passive Discord surrounding context]");
