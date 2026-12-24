@@ -1567,7 +1567,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         const label = failure.provider === "claude" ? "Claude" : failure.provider === "antigravity" ? "Antigravity" : failure.provider;
         return failure.reason === "provider_quota"
           ? `${label} hit its usage quota${failure.resetHint ? ` (reported reset: ${failure.resetHint})` : ""}. `
-          : `${label} requires authentication${failure.promptSubmitted ? "" : " and did not receive the prompt"}. `;
+          : `${failure.authDetail ?? `${label} requires authentication`}${failure.promptSubmitted ? "" : " and did not receive the prompt"}. `;
       }).join("");
       const explanation = "The agent could not finish this Run. "
         + (recoveryChainExhausted ? "Available authorised provider recovery attempts were exhausted. " : "")

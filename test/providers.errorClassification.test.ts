@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   classifyAnyProviderError,
   classifyProviderError,
-  isClaudeRuntimeAuthFailure,
   isFallbackEligibleProviderError,
   isRetryEligibleProviderError,
 } from "../src/providers/errorClassification.js";
@@ -24,14 +23,24 @@ describe("provider error classification", () => {
     const contention = new Error(
       "Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh.",
     );
-    expect(isClaudeRuntimeAuthFailure(contention)).toBe(false);
+    expect(classifyProviderError("claude", contention).kind).toBe("transient");
   });
 
   it("treats a verified Claude auth failure as an auth failure", () => {
     const authRequired = new Error("Authentication required: please log in");
-    expect(isClaudeRuntimeAuthFailure(authRequired)).toBe(true);
+    expect(classifyProviderError("claude", authRequired).kind).toBe("auth_required");
   });
 
+
+  it("does not interpret ordinary permission errors as provider sign-in failures", () => {
+    for (const provider of ["claude", "codex", "agy", "grok", "cursor", "opencode", "custom-acp"] as const) {
+      for (const message of ["permission denied", "MCP tool: unauthorized", "repository access unauthorized"]) {
+        expect(classifyProviderError(provider, RequestError.internalError({ message })).kind).not.toBe("auth_required");
+      }
+      expect(classifyProviderError(provider, new Error("HTTP 401 Unauthorized")).kind).toBe("auth_required");
+      expect(classifyProviderError(provider, new RequestError(RequestError.authRequired().code, "Provider rejected credentials")).kind).toBe("auth_required");
+    }
+  });
 
   it("classifies Codex's in-band 'model is at capacity' systemError as transient, not capacity_exhausted", () => {
     // src/acp/client.ts's AcpSystemError for a threadStatus.type === "systemError"

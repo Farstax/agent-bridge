@@ -215,6 +215,7 @@ export interface OutwardProviderFailure {
   reason: "provider_quota" | "provider_auth_required";
   promptSubmitted: boolean;
   resetHint?: string;
+  authDetail?: string;
 }
 
 export interface SurfaceNeutralTurnInput {

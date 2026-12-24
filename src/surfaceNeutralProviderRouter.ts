@@ -254,6 +254,7 @@ export function createSurfaceNeutralProviderRouter<P extends RouteableBotKind = 
             input.onProviderFailure(failure, {
               provider, reason: quota ? "provider_quota" : "provider_auth_required",
               promptSubmitted: currentEvidence.promptSubmitted, ...(resetHint ? { resetHint } : {}),
+              ...(currentEvidence.claudeAuthDegradedReason ? { authDetail: toUserMessage(failure) } : {}),
             });
           }
           const possiblyExecuted = currentEvidence?.promptSubmitted !== false;

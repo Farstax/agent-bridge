@@ -3,6 +3,7 @@ import {
   classifyAnyProviderError,
   classifyProviderError,
   isFallbackEligibleProviderError,
+  OPERATION_ACCESS_DENIED_REASON,
 } from "./errorClassification.js";
 import { readProviderFailureEvidence } from "./failureEvidence.js";
 import type { ProviderErrorClassification, ProviderId } from "./types.js";
@@ -41,7 +42,8 @@ export function decideProviderRecovery(provider: ProviderId | null, error: Error
     : isFallbackEligibleProviderError(classification) ? "capacity"
     : providerError instanceof CliTimeoutError || classification.kind === "transient"
       || classification.kind === "unknown" ? "provider_transport_failure"
-    : classification.kind === "fatal" && !/not a git repository/i.test(classification.reason) ? "provider_unavailable"
+    : classification.kind === "fatal" && classification.reason !== OPERATION_ACCESS_DENIED_REASON
+      && !/not a git repository/i.test(classification.reason) ? "provider_unavailable"
     : null;
   return { classification, reason };
 }
