@@ -318,15 +318,22 @@ function retireCapacityInput(db: BridgeDb, wait: RunContinuation, ids: number[],
   return true;
 }
 
+/** Read-only evidence that a linked successor is ready for reconciliation. */
+function reconcilableCapacitySuccessor(db: BridgeDb, wait: RunContinuation) {
+  if (!wait.successorRunId || db.hasChatLock(wait.chatKey)) return null;
+  const run = db.getRun(wait.successorRunId);
+  if (!run || run.surface_identity !== wait.surfaceIdentity || run.chat_id !== wait.chatKey ||
+      (run.status !== "done" && run.status !== "failed" && run.status !== "cancelled")) return null;
+  return run;
+}
+
 /** A linked successor is the durable disposition, not a new dispatch budget.
  * Reconcile any surviving exact queue receipts before releasing the capacity hold.
  * Called inside the continuation transaction; never take over an existing lane.
  */
 function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, nowMs: number): void {
-  if (!wait.successorRunId || db.hasChatLock(wait.chatKey)) return;
-  const run = db.getRun(wait.successorRunId);
-  if (!run || run.surface_identity !== wait.surfaceIdentity || run.chat_id !== wait.chatKey ||
-      (run.status !== "done" && run.status !== "failed" && run.status !== "cancelled")) return;
+  const run = reconcilableCapacitySuccessor(db, wait);
+  if (!run) return;
   const ids = (wait.retainedPendingMessageIds ?? []).filter(id =>
     db.hasAnyPendingMessageId(wait.surfaceIdentity, wait.chatKey, [id]));
   if (ids.length) {
@@ -567,39 +574,26 @@ function provenPostRolloutAudit(db: BridgeDb, originRunId: string): { id: string
   return { id: audits[0].id, completedAt: audits[0].completedAt };
 }
 
-/**
- * Read-only observation that the claim below can only return null without any
- * write. It mirrors the early, unchanged gates of the claim (unexpired ordinary
- * wake, then a still-running origin without rollout provenance, or the idle
- * maintenance fence over a rollout-interrupted origin) and is conservative:
- * anything else, including every cancel/expiry/binding/successor path, still
- * takes the immediate transaction and revalidates under it. A race that makes
- * the wake actionable right after a negative observation is retried by the
- * next scan.
- */
-function claimIsObservablyNoop(db: BridgeDb, id: string, nowMs: number): boolean {
-  const current = parse(db.getSetting(key(id)) ?? "");
-  if (!current) return true;
-  if (current.state !== "pending" && !(current.state === "claimed" && current.capacityWait === true)) return true;
-  if (current.capacityWait || Date.parse(current.expiresAt) <= nowMs) return false;
-  const originRun = db.getRun(current.originRunId);
-  if (!originRun) return true;
-  if (originRun.status === "running") return !current.rolloutProvenance;
-  if (originRun.status === "failed" && originRun.error === "interrupted_by_controlled_rollout"
-    && !(current.outwardSessionId && (originRun.outcome_status === "complete" || originRun.outcome_status === "blocked"))) {
-    return db.getSetting("agent-bridge:idle-maintenance:v1") !== null;
-  }
-  return false;
-}
-
 export function claimDueRunContinuation(
   db: BridgeDb,
   id: string,
   nowMs = Date.now(),
   options?: ClaimRunContinuationOptions,
 ): RunContinuation | null {
-  if (claimIsObservablyNoop(db, id, nowMs)) return null;
-  return db.runInTransaction(() => {
+  // Inspection alone must not compete for the WAL writer lock. Plan under a
+  // read snapshot, then recompute the same decision inside the existing
+  // immediate transaction before applying any transition.
+  const claim = (ready: RunContinuation) => (): RunContinuation => {
+    const claimed: RunContinuation = {
+      ...ready, state: "claimed", claimedAt: new Date(nowMs).toISOString(),
+      claimRunId: options?.runId ?? (db as any).runId,
+      claimToken: options?.claimToken ?? randomUUID(),
+      claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
+    };
+    writeContinuation(db, claimed);
+    return claimed;
+  };
+  const plan = (): (() => RunContinuation | null) | null => {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
     const current = row ? parse(row.value) : null;
     if (!current) return null;
@@ -607,19 +601,24 @@ export function claimDueRunContinuation(
     const isClaimedCapacity = current.state === "claimed" && current.capacityWait === true;
     if (!isPending && !isClaimedCapacity) return null;
     if (current.capacityWait && current.successorRunId) {
-      reconcileLinkedCapacitySuccessor(db, current, nowMs);
-      return null;
+      if (!reconcilableCapacitySuccessor(db, current)) return null;
+      return () => {
+        reconcileLinkedCapacitySuccessor(db, current, nowMs);
+        return null;
+      };
     }
 
     if (Date.parse(current.expiresAt) <= nowMs) {
       if (current.capacityWait) return null;
-      const expired = { ...current, state: "expired" as const };
-      if (current.outwardSessionId) retireAcceptedObjectiveLink(db, current);
-      writeContinuation(db, expired);
-      settleCollaborationWake(db, expired, "expired");
-      return null;
+      return () => {
+        const expired = { ...current, state: "expired" as const };
+        if (current.outwardSessionId) retireAcceptedObjectiveLink(db, current);
+        writeContinuation(db, expired);
+        settleCollaborationWake(db, expired, "expired");
+        return null;
+      };
     }
-    const cancel = (error: string, terminalState: "cancelled" | "failed" = "cancelled"): null => {
+    const cancel = (error: string, terminalState: "cancelled" | "failed" = "cancelled") => (): null => {
       const cancelled: RunContinuation = {
         ...current,
         state: terminalState,
@@ -662,10 +661,11 @@ export function claimDueRunContinuation(
         if (current.retainedPendingMessageIds?.length && !db.hasAnyPendingMessageId(current.surfaceIdentity, current.chatKey, current.retainedPendingMessageIds)) {
           const failure = capacitySuccessorFailure(db, current);
           const state = capacityCompletionProven(db, current) ? "completed" : failure;
-          if (state) {
+          if (state) return () => {
             writeContinuation(db, { ...current, state, completedAt: new Date(nowMs).toISOString(),
                 ...(failure ? { error: `successor Run ${failure}` } : {}) });
-          }
+            return null;
+          };
           // No receipt and no terminal successor is an ambiguous outcome; never replay it.
           return null;
         }
@@ -686,20 +686,7 @@ export function claimDueRunContinuation(
         || originRun.bot !== current.provider
       ) return cancel("capacity wait origin no longer matches its settled provider attempt");
       if (isPending && Date.parse(current.dueAt) > nowMs) return null;
-      const claimRunId = options?.runId ?? (db as any).runId;
-      const claimToken = options?.claimToken ?? randomUUID();
-      const leaseMs = options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000;
-      const claimExpiresAt = new Date(nowMs + leaseMs).toISOString();
-      const claimed: RunContinuation = {
-        ...current,
-        state: "claimed",
-        claimedAt: new Date(nowMs).toISOString(),
-        claimRunId,
-        claimToken,
-        claimExpiresAt,
-      };
-      writeContinuation(db, claimed);
-      return claimed;
+      return claim(current);
     }
 
     // A reconciler must never write a continuation under the all-role fence.
@@ -724,115 +711,111 @@ export function claimDueRunContinuation(
     if (rolloutProvenance) {
       if (db.raw.prepare("SELECT 1 FROM settings WHERE key = 'agent-bridge:idle-maintenance:v1'").get()) return null;
       const prov = rolloutProvenance;
-
-      const isProcessAlive = options?.isProcessAlive ?? ((runId: string) => getRunOwnedProcessState(runId) !== "absent");
-      if (isProcessAlive(current.originRunId)) {
-        return cancel("originating Run process or descendant is still active");
-      }
-
-      if (
-        prov.originRunId !== current.originRunId
-        || prov.surfaceIdentity !== current.surfaceIdentity
-        || prov.chatKey !== current.chatKey
-        || prov.provider !== current.provider
-        || prov.reason !== "interrupted_by_controlled_rollout"
-      ) {
-        return cancel("invalid rollout provenance metadata");
-      }
-
-      if (
-        originRun.status !== "failed"
-        || originRun.error !== "interrupted_by_controlled_rollout"
-        || originRun.surface_identity !== current.surfaceIdentity
-        || originRun.chat_id !== current.chatKey
-        || originRun.bot !== current.provider
-      ) {
-        return cancel("originating Run does not match rollout provenance");
-      }
-
-      const auditRow = db.raw.prepare(`
-        SELECT id, kind, subject_id, status, reason, before_json
-        FROM reconciliation_audit
-        WHERE id = ?
-      `).get(prov.reconciliationAuditId) as {
-        id: string;
-        kind: string;
-        subject_id: string;
-        status: string;
-        reason: string;
-        before_json: string;
-      } | undefined;
-
-      if (
-        !auditRow
-        || auditRow.kind !== "run"
-        || auditRow.subject_id !== current.originRunId
-        || auditRow.status !== "completed"
-        || auditRow.reason !== "interrupted_by_controlled_rollout"
-      ) {
-        return cancel("reconciliation audit evidence missing or invalid");
-      }
-
-      try {
-        const before = JSON.parse(auditRow.before_json);
-        if (before.containmentState !== "proven" || before.processState !== "absent") {
-          return cancel("reconciliation containment not proven");
+      // Recovery is uncommon and process-table inspection can be costly.
+      // The definitive recovery checks run only in the immediate action.
+      return () => {
+        const isProcessAlive = options?.isProcessAlive ?? ((runId: string) => getRunOwnedProcessState(runId) !== "absent");
+        if (isProcessAlive(current.originRunId)) {
+          return cancel("originating Run process or descendant is still active")();
         }
-      } catch {
-        return cancel("reconciliation audit payload malformed");
-      }
 
-      if (db.hasChatLock(current.chatKey) || db.hasRunLock(originRun.run_id)) {
-        return null;
-      }
+        if (
+          prov.originRunId !== current.originRunId
+          || prov.surfaceIdentity !== current.surfaceIdentity
+          || prov.chatKey !== current.chatKey
+          || prov.provider !== current.provider
+          || prov.reason !== "interrupted_by_controlled_rollout"
+        ) {
+          return cancel("invalid rollout provenance metadata")();
+        }
 
-      const claimedCount = (db.raw.prepare(`
-        SELECT COUNT(*) AS count
-        FROM pending_messages
-        WHERE chat_key = ? AND surface = ? AND (state = 'claimed' OR claim_run_id IS NOT NULL)
-      `).get(current.chatKey, current.surfaceIdentity) as { count: number }).count;
-      if (claimedCount > 0) return null;
+        if (
+          originRun.status !== "failed"
+          || originRun.error !== "interrupted_by_controlled_rollout"
+          || originRun.surface_identity !== current.surfaceIdentity
+          || originRun.chat_id !== current.chatKey
+          || originRun.bot !== current.provider
+        ) {
+          return cancel("originating Run does not match rollout provenance")();
+        }
 
-      const abortCount = (db.raw.prepare(`
-        SELECT COUNT(*) AS count
-        FROM pending_messages
-        WHERE chat_key = ? AND surface = ? AND prompt IN ('/stop', '/cancel', '/reset')
-      `).get(current.chatKey, current.surfaceIdentity) as { count: number }).count;
-      if (abortCount > 0) {
-        return cancel("originating Run cancelled or reset by user");
-      }
+        const auditRow = db.raw.prepare(`
+          SELECT id, kind, subject_id, status, reason, before_json
+          FROM reconciliation_audit
+          WHERE id = ?
+        `).get(prov.reconciliationAuditId) as {
+          id: string;
+          kind: string;
+          subject_id: string;
+          status: string;
+          reason: string;
+          before_json: string;
+        } | undefined;
 
-      // Existing agent-requested Workstream wakes stay unchanged on an aborted
-      // rollout. Only after an audited interruption do they become eligible
-      // inspection-first recovery candidates, preserving their original due
-      // time and the same unique continuation record.
-      const originalId = !current.rolloutRecoveryOnly && current.outwardSessionId
-        && current.surfaceIdentity === "acp:outward"
-        ? originalAcceptedTurnId(db, originRun, current) : null;
-      const eligible = current.rolloutRecoveryOnly || originalId !== null;
-      const recoveryWake: RunContinuation = originalId === null ? current
-        : { ...current, rolloutRecoveryOnly: true, recoveryOriginalTurnId: originalId };
-      if (current.outwardSessionId && !eligible) {
-        return cancel("interrupted Workstream objective could not be attributed to one accepted user turn", "failed");
-      }
-      if (recoveryWake.rolloutRecoveryOnly && db.raw.prepare(
-        "SELECT 1 FROM settings WHERE key IN (?, ?) LIMIT 1",
-      ).get(`outward-stop-fence:${recoveryWake.chatKey}`, `outward-cancel:${recoveryWake.originRunId}`)) {
-        return cancel("originating Workstream was stopped by the user");
-      }
-      if (recoveryWake.rolloutRecoveryOnly && !acceptedRecoveryTurn(db, recoveryWake)) {
-        return cancel("accepted originating Workstream objective or authority changed", "failed");
-      }
-      if (Date.parse(current.dueAt) > nowMs) return null;
+        if (
+          !auditRow
+          || auditRow.kind !== "run"
+          || auditRow.subject_id !== current.originRunId
+          || auditRow.status !== "completed"
+          || auditRow.reason !== "interrupted_by_controlled_rollout"
+        ) {
+          return cancel("reconciliation audit evidence missing or invalid")();
+        }
 
-      const claimed: RunContinuation = {
-        ...recoveryWake, rolloutProvenance, state: "claimed", claimedAt: new Date(nowMs).toISOString(),
-        claimRunId: options?.runId ?? (db as any).runId,
-        claimToken: options?.claimToken ?? randomUUID(),
-        claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
+        try {
+          const before = JSON.parse(auditRow.before_json);
+          if (before.containmentState !== "proven" || before.processState !== "absent") {
+            return cancel("reconciliation containment not proven")();
+          }
+        } catch {
+          return cancel("reconciliation audit payload malformed")();
+        }
+
+        if (db.hasChatLock(current.chatKey) || db.hasRunLock(originRun.run_id)) {
+          return null;
+        }
+
+        const claimedCount = (db.raw.prepare(`
+          SELECT COUNT(*) AS count
+          FROM pending_messages
+          WHERE chat_key = ? AND surface = ? AND (state = 'claimed' OR claim_run_id IS NOT NULL)
+        `).get(current.chatKey, current.surfaceIdentity) as { count: number }).count;
+        if (claimedCount > 0) return null;
+
+        const abortCount = (db.raw.prepare(`
+          SELECT COUNT(*) AS count
+          FROM pending_messages
+          WHERE chat_key = ? AND surface = ? AND prompt IN ('/stop', '/cancel', '/reset')
+        `).get(current.chatKey, current.surfaceIdentity) as { count: number }).count;
+        if (abortCount > 0) {
+          return cancel("originating Run cancelled or reset by user")();
+        }
+
+        // Existing agent-requested Workstream wakes stay unchanged on an aborted
+        // rollout. Only after an audited interruption do they become eligible
+        // inspection-first recovery candidates, preserving their original due
+        // time and the same unique continuation record.
+        const originalId = !current.rolloutRecoveryOnly && current.outwardSessionId
+          && current.surfaceIdentity === "acp:outward"
+          ? originalAcceptedTurnId(db, originRun, current) : null;
+        const eligible = current.rolloutRecoveryOnly || originalId !== null;
+        const recoveryWake: RunContinuation = originalId === null ? current
+          : { ...current, rolloutRecoveryOnly: true, recoveryOriginalTurnId: originalId };
+        if (current.outwardSessionId && !eligible) {
+          return cancel("interrupted Workstream objective could not be attributed to one accepted user turn", "failed")();
+        }
+        if (recoveryWake.rolloutRecoveryOnly && db.raw.prepare(
+          "SELECT 1 FROM settings WHERE key IN (?, ?) LIMIT 1",
+        ).get(`outward-stop-fence:${recoveryWake.chatKey}`, `outward-cancel:${recoveryWake.originRunId}`)) {
+          return cancel("originating Workstream was stopped by the user")();
+        }
+        if (recoveryWake.rolloutRecoveryOnly && !acceptedRecoveryTurn(db, recoveryWake)) {
+          return cancel("accepted originating Workstream objective or authority changed", "failed")();
+        }
+        if (Date.parse(current.dueAt) > nowMs) return null;
+
+        return claim({ ...recoveryWake, rolloutProvenance: prov })();
       };
-      writeContinuation(db, claimed);
-      return claimed;
     }
 
     const boundSessionId = lookupProviderSession(db, collaborationBindingIdentity(db, { surfaceIdentity: current.surfaceIdentity, chatKey: current.chatKey }, current.originRunId), current.provider);
@@ -859,15 +842,10 @@ export function claimDueRunContinuation(
       );
     }
     if (Date.parse(current.dueAt) > nowMs) return null;
-    const claimed = {
-      ...current, state: "claimed" as const, claimedAt: new Date(nowMs).toISOString(),
-      claimRunId: options?.runId ?? (db as any).runId,
-      claimToken: options?.claimToken ?? randomUUID(),
-      claimExpiresAt: new Date(nowMs + (options?.leaseMs ?? (db as any).lockLeaseMs ?? 90_000)).toISOString(),
-    };
-    writeContinuation(db, claimed);
-    return claimed;
-  });
+    return claim(current);
+  };
+  if (!db.raw.transaction(plan).deferred()) return null;
+  return db.runInTransaction(() => plan()?.() ?? null);
 }
 
 export function cancelPendingRunContinuation(
@@ -1276,6 +1254,7 @@ export async function scanRunContinuations(
         // Reconcile a linked successor even beyond the wait's original expiry.
         // Never convert an admitted successor into an expiry notice or a retry.
         if (candidate.successorRunId) {
+          if (!reconcilableCapacitySuccessor(db, candidate)) continue;
           db.runInTransaction(() => {
             const current = parse(db.getSetting(key(candidate.id)) ?? "");
             if (current?.capacityWait && (current.state === "pending" || current.state === "claimed")) {
