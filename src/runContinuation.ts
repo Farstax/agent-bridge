@@ -567,12 +567,38 @@ function provenPostRolloutAudit(db: BridgeDb, originRunId: string): { id: string
   return { id: audits[0].id, completedAt: audits[0].completedAt };
 }
 
+/**
+ * Read-only observation that the claim below can only return null without any
+ * write. It mirrors the early, unchanged gates of the claim (unexpired ordinary
+ * wake, then a still-running origin without rollout provenance, or the idle
+ * maintenance fence over a rollout-interrupted origin) and is conservative:
+ * anything else, including every cancel/expiry/binding/successor path, still
+ * takes the immediate transaction and revalidates under it. A race that makes
+ * the wake actionable right after a negative observation is retried by the
+ * next scan.
+ */
+function claimIsObservablyNoop(db: BridgeDb, id: string, nowMs: number): boolean {
+  const current = parse(db.getSetting(key(id)) ?? "");
+  if (!current) return true;
+  if (current.state !== "pending" && !(current.state === "claimed" && current.capacityWait === true)) return true;
+  if (current.capacityWait || Date.parse(current.expiresAt) <= nowMs) return false;
+  const originRun = db.getRun(current.originRunId);
+  if (!originRun) return true;
+  if (originRun.status === "running") return !current.rolloutProvenance;
+  if (originRun.status === "failed" && originRun.error === "interrupted_by_controlled_rollout"
+    && !(current.outwardSessionId && (originRun.outcome_status === "complete" || originRun.outcome_status === "blocked"))) {
+    return db.getSetting("agent-bridge:idle-maintenance:v1") !== null;
+  }
+  return false;
+}
+
 export function claimDueRunContinuation(
   db: BridgeDb,
   id: string,
   nowMs = Date.now(),
   options?: ClaimRunContinuationOptions,
 ): RunContinuation | null {
+  if (claimIsObservablyNoop(db, id, nowMs)) return null;
   return db.runInTransaction(() => {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
     const current = row ? parse(row.value) : null;
