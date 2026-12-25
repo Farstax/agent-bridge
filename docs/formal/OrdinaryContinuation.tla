@@ -5,9 +5,9 @@ EXTENDS Naturals, TLC
 \* ambiguous/submitted failure can only settle unresolved, never rotate.
 CONSTANT Tokens, NoToken, Providers, NoProvider
 VARIABLES state, token, successor, fenced, stopped, outcome, used, retired,
-          origin, selected, switched, authorised, lock, capacityWaiting, executionProvider
+          origin, selected, switched, authorised, lock, capacityWaiting, executionProvider, bindingCleared
 lifecycle == <<state, token, successor, fenced, stopped, outcome, used, retired>>
-policy == <<origin, selected, switched, authorised, lock, capacityWaiting>>
+policy == <<origin, selected, switched, authorised, lock, capacityWaiting, bindingCleared>>
 vars == <<lifecycle, policy, executionProvider>>
 
 Dispositions == {"complete", "continue", "blocked", "unresolved"}
@@ -21,7 +21,7 @@ Init == /\ state = "pending" /\ token = NoToken /\ successor = FALSE
         /\ origin \in Providers /\ selected \in Providers /\ switched = FALSE
         /\ authorised \in SUBSET Providers /\ lock \in Providers \cup {NoProvider}
         /\ capacityWaiting \in BOOLEAN
-        /\ executionProvider = NoProvider
+        /\ executionProvider = NoProvider /\ bindingCleared = FALSE
 Fence == /\ ~fenced /\ fenced' = TRUE
          /\ UNCHANGED <<state, token, successor, stopped, outcome, used, retired, policy, executionProvider>>
 Unfence == /\ fenced /\ fenced' = FALSE
@@ -31,25 +31,32 @@ Unfence == /\ fenced /\ fenced' = FALSE
 Select(p) == /\ state \in {"pending", "claimed"} /\ ~successor /\ ~fenced /\ ~stopped
              /\ p \in Providers /\ Allowed(p) /\ p # selected
              /\ selected' = p /\ switched' = TRUE
-             /\ UNCHANGED <<lifecycle, origin, authorised, lock, capacityWaiting, executionProvider>>
+             /\ UNCHANGED <<lifecycle, origin, authorised, lock, capacityWaiting, executionProvider, bindingCleared>>
+\* A deliberate same-provider Rotate advances the generation and clears the
+\* binding. The accepted objective is abstracted as already proven here.
+Rotate == /\ state = "pending" /\ ~successor /\ ~fenced /\ ~stopped
+          /\ ~capacityWaiting /\ ~bindingCleared /\ selected = origin
+          /\ bindingCleared' = TRUE /\ switched' = TRUE
+          /\ UNCHANGED <<lifecycle, origin, selected, authorised, lock, capacityWaiting, executionProvider>>
 \* Effective configuration may differ at admission. Freeze the policy after
 \* admission in this abstraction; it represents the admission-time decision.
 Configure(a, l) == /\ state \in {"pending", "claimed"} /\ ~successor /\ ~fenced /\ ~stopped
                    /\ a \in SUBSET Providers /\ l \in Providers \cup {NoProvider}
                    /\ authorised' = a /\ lock' = l
-                   /\ UNCHANGED <<lifecycle, origin, selected, switched, capacityWaiting, executionProvider>>
+                   /\ UNCHANGED <<lifecycle, origin, selected, switched, capacityWaiting, executionProvider, bindingCleared>>
 \* Another accepted objective can establish a durable capacity wait after
 \* this wake is claimed but before it obtains the Workstream lane.
 CapacityWaitEstablished == /\ ~capacityWaiting /\ ~successor /\ state \in {"pending", "claimed"}
                            /\ capacityWaiting' = TRUE
-                           /\ UNCHANGED <<lifecycle, origin, selected, switched, authorised, lock, executionProvider>>
+                           /\ UNCHANGED <<lifecycle, origin, selected, switched, authorised, lock, executionProvider, bindingCleared>>
 CapacityRecovered == /\ capacityWaiting /\ capacityWaiting' = FALSE
-                    /\ UNCHANGED <<lifecycle, origin, selected, switched, authorised, lock, executionProvider>>
+                    /\ UNCHANGED <<lifecycle, origin, selected, switched, authorised, lock, executionProvider, bindingCleared>>
 Claim(t) == /\ state = "pending" /\ ~fenced /\ ~stopped /\ t \in Tokens \ used
             /\ state' = "claimed" /\ token' = t /\ used' = used \cup {t}
             /\ UNCHANGED <<successor, fenced, stopped, outcome, retired, policy, executionProvider>>
 Admit(t, p) == /\ Eligible(t)
                /\ ~capacityWaiting
+               /\ (~bindingCleared \/ switched)
                /\ p = DesiredProvider
                /\ Allowed(p)
                /\ successor' = TRUE /\ executionProvider' = p
@@ -86,7 +93,7 @@ Settle(t, result) == /\ state = "claimed" /\ token = t /\ successor /\ ~fenced
                      /\ state' = IF result = "unresolved" THEN "failed" ELSE "completed"
                      /\ outcome' = result
                      /\ UNCHANGED <<token, successor, fenced, stopped, used, retired, policy, executionProvider>>
-Next == Fence \/ Unfence \/ Reclaim \/ Stop \/ Expire
+Next == Fence \/ Unfence \/ Reclaim \/ Stop \/ Expire \/ Rotate
         \/ (\E p \in Providers: Select(p))
         \/ (\E a \in SUBSET Providers, l \in Providers \cup {NoProvider}: Configure(a, l))
         \/ CapacityWaitEstablished \/ CapacityRecovered
@@ -111,6 +118,7 @@ TypeOK == /\ state \in {"pending", "claimed", "completed", "failed", "expired", 
           /\ authorised \subseteq Providers /\ lock \in Providers \cup {NoProvider}
           /\ capacityWaiting \in BOOLEAN
           /\ executionProvider \in Providers \cup {NoProvider}
+          /\ bindingCleared \in BOOLEAN
 NoFalseCompletion == state = "completed" => successor /\ outcome \in {"complete", "continue", "blocked"}
 NoRequeueAfterAdmission == successor => state # "pending"
 NoRetiredClaim == state = "claimed" => token \notin retired
@@ -124,4 +132,6 @@ ClaimSettles == (state = "claimed") ~> (state # "claimed")
 \* admission transition even after a deliberate switch away from its origin.
 ValidAdmissionEnabled == (token \in Tokens /\ Eligible(token) /\ Allowed(DesiredProvider) /\ ~capacityWaiting)
                          => ENABLED Admit(token, DesiredProvider)
+RotationSafety == (~bindingCleared /\ bindingCleared') => state = "pending"
+RotationBeforeClaim == [][RotationSafety]_vars
 =============================================================================

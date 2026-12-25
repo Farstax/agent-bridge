@@ -8,7 +8,7 @@ import { WorkstreamChangeLog, type AutoRotateReason } from "../repositories/work
 import type { BridgeDb } from "../db.js";
 import type { BotKind } from "../types.js";
 import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
-import { hasPendingCapacityWait, listRunContinuations, outwardSelectionRevision, outwardSelectionRevisionKey } from "../runContinuation.js";
+import { acceptedContinuationObjective, ordinaryWakeBindingAuthorised, hasPendingCapacityWait, listRunContinuations, outwardSelectionRevision, outwardSelectionRevisionKey } from "../runContinuation.js";
 import { listScheduledRoutines, outwardRoutineOwnerKey } from "../scheduledRoutines.js";
 import { prepareProviderHandoff } from "../providerFallback.js";
 import { lookupProviderSession } from "../providers/sessionRuntime.js";
@@ -45,30 +45,56 @@ export function withIdleOutwardWorkstreamLane<T>(db: BridgeDb, session: OutwardA
   }
 }
 
-function rotationBlockedByContinuation(db: BridgeDb, identity: ConversationIdentity, provider: BotKind, hasBinding: boolean): boolean {
-  return listRunContinuations(db, OUTWARD_ACP_SURFACE).some(wake =>
-    wake.chatKey === identity.chatKey && (wake.state === "pending" || wake.state === "claimed") &&
-    (wake.capacityWait === true || (hasBinding && wake.provider === provider &&
-      collaborationBindingIdentity(db, identity, wake.originRunId).chatKey === identity.chatKey)));
+/** Return the number of pending wakes that can be carried across this binding
+ * change, or null when rotation must not proceed. A Workstream-wide generation
+ * must not turn an unrelated fallback wake into a deliberate provider switch. */
+function rotationCarryCount(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind, bound: string | null): number | null {
+  const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+  const wakes = listRunContinuations(db, OUTWARD_ACP_SURFACE).filter(wake =>
+    wake.chatKey === identity.chatKey && (wake.state === "pending" || wake.state === "claimed"));
+  if (wakes.some(wake => wake.capacityWait)) return null;
+  const ordinary = wakes.filter(wake => collaborationBindingIdentity(db, identity, wake.originRunId).chatKey === identity.chatKey);
+  const affected = ordinary.filter(wake => wake.provider === provider);
+  if (affected.some(wake => wake.state === "claimed")) return null;
+  if (!bound || !affected.length) return 0;
+  const revision = outwardSelectionRevision(db, identity.chatKey);
+  if (getStoredCliPreference(db, identity) !== provider || revision >= Number.MAX_SAFE_INTEGER ||
+      ordinary.some(wake => wake.provider !== provider && wake.selectionRevision !== undefined && wake.selectionRevision >= revision)) return null;
+  for (const wake of affected) {
+    const origin = db.getRun(wake.originRunId);
+    if (wake.state !== "pending" || wake.rolloutRecoveryOnly || wake.rolloutProvenance || wake.successorRunId ||
+        db.getActiveWorkstreamCollaborationForRun(wake.originRunId) ||
+        wake.outwardSessionId !== session.sessionId || wake.selectionRevision === undefined || wake.selectionRevision > revision ||
+        !origin || origin.status !== "done" || origin.surface_identity !== identity.surfaceIdentity ||
+        origin.chat_id !== identity.chatKey || origin.bot !== provider || !ordinaryWakeBindingAuthorised(db, wake, origin.session_id, bound) ||
+        !acceptedContinuationObjective(db, wake)) return null;
+  }
+  return affected.length;
 }
 
-/** Refuse before containment (and again under the mutation fence) if rotation
- * would strand pending work. An ordinary wake is authorised against its
- * native binding; leaving its settings row alone is not preservation. Task
- * conversations have separate bindings that ordinary rotation never clears. */
-export function assertOutwardSessionRotatable(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): void {
+/** Refuse before containment and again under the mutation fence. */
+export function assertOutwardSessionRotatable(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): number {
   const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
-  const bound = lookupProviderSession(db, identity, provider);
-  if (rotationBlockedByContinuation(db, identity, provider, bound !== null)) {
+  const count = rotationCarryCount(db, session, provider, lookupProviderSession(db, identity, provider));
+  if (count === null) {
     throw new acp.RequestError(-32002, "Rotate cannot proceed while a continuation depends on this session. Let it finish before rotating.",
       { sessionId: session.sessionId, blocker: "pending_continuation" });
   }
+  return count;
 }
 
-export function rotateOutwardProviderSession(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): void {
-  assertOutwardSessionRotatable(db, session, provider);
+function advanceBindingGeneration(db: BridgeDb, chatKey: string): void {
+  const revision = outwardSelectionRevision(db, chatKey);
+  if (revision >= Number.MAX_SAFE_INTEGER) throw new Error("outward selection revision exhausted");
+  db.setSetting(outwardSelectionRevisionKey(chatKey), String(revision + 1));
+}
+
+export function rotateOutwardProviderSession(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): number {
+  const count = assertOutwardSessionRotatable(db, session, provider);
   const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
   prepareProviderHandoff(db, identity, provider, "manual_rotate");
+  if (count) advanceBindingGeneration(db, identity.chatKey);
+  return count;
 }
 
 export function autoRotationReason(
@@ -83,8 +109,6 @@ export function autoRotationReason(
 /** Call only inside the lane-fenced Run admission transaction. */
 export function autoRotateOutwardProviderSession(db: BridgeDb, session: OutwardAcpSessionRecord, provider: BotKind): void {
   const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
-  // Rotation needs a binding anyway. Check what would block it before looking up that binding.
-  if (rotationBlockedByContinuation(db, identity, provider, true)) return;
   let bound: string | null;
   try {
     bound = lookupProviderSession(db, identity, provider);
@@ -93,11 +117,14 @@ export function autoRotateOutwardProviderSession(db: BridgeDb, session: OutwardA
     return;
   }
   if (!bound) return;
+  const count = rotationCarryCount(db, session, provider, bound);
+  if (count === null) return;
   const context = db.latestRunContext(identity, provider, bound);
   const reason = autoRotationReason(context, provider, Date.now());
   if (!reason) return;
   prepareProviderHandoff(db, identity, provider, "auto_rotate");
-  new WorkstreamChangeLog(db.raw).recordRotation(session.cwd, session.sessionId, "auto", provider, context, reason);
+  if (count) advanceBindingGeneration(db, identity.chatKey);
+  new WorkstreamChangeLog(db.raw).recordRotation(session.cwd, session.sessionId, "auto", provider, context, reason, count);
 }
 
 /** Durable provider selection without invoking or projecting provider execution. */
@@ -118,9 +145,7 @@ export function selectOutwardWorkstreamProvider(db: BridgeDb, providerChain: rea
       } else {
         applyManualCliSwitchHandoff(db, identity, target as CliKind);
       }
-      const revision = outwardSelectionRevision(db, session.conversationId);
-      if (revision >= Number.MAX_SAFE_INTEGER) throw new Error("outward selection revision exhausted");
-      db.setSetting(outwardSelectionRevisionKey(session.conversationId), String(revision + 1));
+      advanceBindingGeneration(db, session.conversationId);
     }
   });
 

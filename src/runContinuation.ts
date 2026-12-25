@@ -71,6 +71,7 @@ export interface RequestRunContinuationInput {
   outwardSessionId?: string;
 }
 
+/** Existing Workstream binding generation: deliberate selection or an eligible same-provider rotation. */
 export function outwardSelectionRevisionKey(chatKey: string): string {
   return `outward-selection-revision:v1:${JSON.stringify(chatKey)}`;
 }
