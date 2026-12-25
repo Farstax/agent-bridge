@@ -7,7 +7,8 @@
  */
 import { requestsCliHelp } from "../src/cliHelp.js";
 import {
-  readIdleUpgradeRolesState, releaseIdleUpgrade, recoverIdleUpgradeRoles, tryAdmitIdleUpgradeRoles,
+  IDLE_RELEASE_DEFAULT_BUDGET_MS, readIdleUpgradeRolesState, releaseIdleUpgradeWithRetry, recoverIdleUpgradeRoles,
+  tryAdmitIdleUpgradeRoles,
 } from "../src/idleUpgradeAdmission.js";
 
 const args = process.argv.slice(2);
@@ -56,12 +57,21 @@ try {
       throw new Error("one exact --token for each --db role is required");
     }
     // Attempt every release even if an earlier role cannot be released.
+    // Transient SQLite locks are retried within a bounded budget; every other
+    // failure is final and reported with a stable marker. Tokens are never printed.
+    const rawBudget = process.env.AGENT_BRIDGE_IDLE_RELEASE_BUDGET_MS;
+    const parsedBudget = rawBudget !== undefined && /^\d{1,6}$/.test(rawBudget) ? Number(rawBudget) : NaN;
+    const budgetMs = Number.isFinite(parsedBudget) ? Math.min(parsedBudget, 120_000) : IDLE_RELEASE_DEFAULT_BUDGET_MS;
+    const reasons = new Set<string>();
     let released = true;
     for (let index = 0; index < dbPaths.length; index++) {
-      try { if (!releaseIdleUpgrade(dbPaths[index], tokens[index])) released = false; }
-      catch { released = false; }
+      const outcome = releaseIdleUpgradeWithRetry(dbPaths[index], tokens[index], { budgetMs });
+      if (outcome.released) continue;
+      released = false;
+      reasons.add(outcome.reason);
+      console.error(`idle_fence_release_failed reason=${outcome.reason} role=${index + 1}${outcome.code ? ` code=${outcome.code}` : ""}`);
     }
-    console.log(JSON.stringify({ released }));
+    console.log(JSON.stringify(released ? { released } : { released, reasons: [...reasons].sort() }));
     if (!released) process.exitCode = 2;
   }
 } catch (error) {

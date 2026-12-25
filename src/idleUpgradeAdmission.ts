@@ -128,9 +128,9 @@ const TRANSIENT_QUERIES = [
 ] as const;
 const ACTIVE_QUERIES = [...INTERRUPTIBLE_QUERIES, reservationQuery, dispatchQuery] as const;
 
-function openExisting(path: string, readonly: boolean): Database.Database {
+function openExisting(path: string, readonly: boolean, busyTimeoutMs = 2_000): Database.Database {
   if (!path || path === ":memory:") throw new Error("a persistent existing Bridge database is required");
-  const db = new Database(path, { readonly, fileMustExist: true, timeout: 2_000 });
+  const db = new Database(path, { readonly, fileMustExist: true, timeout: busyTimeoutMs });
   db.pragma("foreign_keys = ON");
   return db;
 }
@@ -504,8 +504,8 @@ export function reconcileContainedMixedCollaboration(db: BridgeDb, reason: strin
 }
 
 /** Exact owner token is required, including for rollback and pre-stop failure. */
-export function releaseIdleUpgrade(dbPath: string, token: string): boolean {
-  const db = openExisting(dbPath, false);
+export function releaseIdleUpgrade(dbPath: string, token: string, busyTimeoutMs?: number): boolean {
+  const db = openExisting(dbPath, false, busyTimeoutMs);
   try {
     return withImmediate(db, () => {
       const record = storedFence(db);
@@ -517,6 +517,57 @@ export function releaseIdleUpgrade(dbPath: string, token: string): boolean {
   } finally { db.close(); }
 }
 
+export type IdleReleaseFailureReason = "busy_exhausted" | "token_mismatch" | "error";
+export type IdleReleaseOutcome =
+  | { released: true }
+  | { released: false; reason: IdleReleaseFailureReason; code?: string };
+export interface IdleReleaseRetryOptions {
+  /** Total time spent retrying SQLITE_BUSY/SQLITE_LOCKED before giving up. */
+  budgetMs?: number;
+  /** Per-attempt SQLite busy timeout. */
+  busyTimeoutMs?: number;
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => void;
+}
+export const IDLE_RELEASE_DEFAULT_BUDGET_MS = 20_000;
+
+function isTransientSqliteLock(error: unknown): boolean {
+  return error instanceof Database.SqliteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code);
+}
+
+function blockingSleep(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Exact-token release with bounded retry for SQLITE_BUSY/SQLITE_LOCKED only.
+ * A token mismatch or missing fence, and any other error, fail immediately;
+ * the fence is never removed except by a successful exact-token transaction.
+ * Outcomes carry reason codes only, never tokens or error text.
+ */
+export function releaseIdleUpgradeWithRetry(dbPath: string, token: string, options: IdleReleaseRetryOptions = {}): IdleReleaseOutcome {
+  const budgetMs = options.budgetMs ?? IDLE_RELEASE_DEFAULT_BUDGET_MS;
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? blockingSleep;
+  const maxBackoffMs = options.maxBackoffMs ?? 1_000;
+  let backoffMs = options.initialBackoffMs ?? 100;
+  const deadline = now() + budgetMs;
+  for (;;) {
+    try {
+      return releaseIdleUpgrade(dbPath, token, options.busyTimeoutMs)
+        ? { released: true }
+        : { released: false, reason: "token_mismatch" };
+    } catch (error) {
+      if (!isTransientSqliteLock(error)) return { released: false, reason: "error", code: failureCode(error) };
+      const remaining = deadline - now();
+      if (remaining <= 0) return { released: false, reason: "busy_exhausted", code: failureCode(error) };
+      sleep(Math.min(backoffMs, remaining));
+      backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
+    }
+  }
+}
 
 /**
  * An upgrade owner must fence the entire known database cohort before it may
