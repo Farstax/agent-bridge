@@ -494,6 +494,7 @@ describe("accepted idle fence release self-heal", () => {
     "def fake_helper(c, record):",
     "    helper_calls.append(record)",
     "    return helper.pop(0)",
+    "real_helper, real_clear = module.run_fence_recovery_helper, module.clear_rollout_sentinel",
     "module.run_fence_recovery_helper = fake_helper",
     "cleared = []",
     "def fake_clear(c, artifact_dir, production):",
@@ -657,6 +658,45 @@ describe("accepted idle fence release self-heal", () => {
       "    assert str(error) == 'fence_recovery_action_required reason=error'",
       "assert receipt()['status'] == 'failed' and receipt()['recoveryReason'] == 'error'",
       "assert len(helper_calls) == 1 and sentinel.exists()",
+    ]);
+  });
+
+  it("invokes the release's recover-accepted helper and the guarded sentinel clear, trusting only stable markers", () => {
+    run([
+      "conf = root / 'rollout.conf'",
+      "conf.write_text(f'release_root={root}/releases\\nnode_bin=/usr/bin/node\\nlog_dir={logs}\\n')",
+      "module.ROLLOUT_CONFIG = conf",
+      "results = []",
+      "def fake_run(argv, **kwargs):",
+      "    calls.append(argv)",
+      "    return results.pop(0)",
+      "module.subprocess.run = fake_run",
+      "R = lambda code, err: types.SimpleNamespace(returncode=code, stderr=err, stdout='{}')",
+      "cases = [",
+      "    (R(0, 'idle_fence_recovered attempts=3 elapsed_ms=40\\n'), None),",
+      "    (R(75, 'idle_fence_recovery_failed reason=busy_exhausted attempts=9 elapsed_ms=600000 code=SQLITE_BUSY\\n'), 'busy_exhausted'),",
+      "    (R(75, 'idle_fence_recovery_failed reason=owner_alive attempts=1 elapsed_ms=2\\n'), 'owner_alive'),",
+      "    (R(2, 'idle_fence_recovery_failed reason=ownership_conflict attempts=1 elapsed_ms=2\\n'), 'ownership_conflict'),",
+      "    (R(2, 'idle_fence_recovery_failed reason=identity_invalid attempts=0 elapsed_ms=0\\n'), 'identity_invalid'),",
+      "    (R(2, 'idle_fence_recovery_failed reason=something_new attempts=0 elapsed_ms=0\\n'), 'error'),",
+      "    (R(2, 'idle_fence_recovered attempts=1 elapsed_ms=1\\n'), 'error'),",
+      "    (R(2, 'root-owned containment verification is required\\n'), 'error'),",
+      "]",
+      "for result, expected in cases:",
+      "    results.append(result)",
+      "    assert real_helper(commit, artifact / 'idle-fence-owner.json') == expected, (result, expected)",
+      "argv = calls[-1]",
+      "assert argv[0] == '/usr/bin/node' and argv[1] == f'{root}/releases/{commit}/node_modules/tsx/dist/cli.mjs'",
+      "assert argv[2:] == [f'{root}/releases/{commit}/scripts/idle-maintenance.ts', 'recover-accepted', '--identity', str(artifact / 'idle-fence-owner.json'), '--containment-verified']",
+      "results.append(types.SimpleNamespace(returncode=0))",
+      "real_clear(commit, artifact, False)",
+      "assert calls[-1] == ['/usr/local/sbin/rollout-sentinel-clear', '--expected-commit', commit, '--artifact-dir', str(artifact)]",
+      "results.append(types.SimpleNamespace(returncode=1))",
+      "try:",
+      "    real_clear(commit, artifact, False)",
+      "    raise AssertionError('failed clear was trusted')",
+      "except RuntimeError:",
+      "    pass",
     ]);
   });
 
