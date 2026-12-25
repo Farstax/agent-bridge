@@ -531,7 +531,7 @@ export interface IdleReleaseRetryOptions {
   now?: () => number;
   sleep?: (ms: number) => void;
 }
-export const IDLE_RELEASE_DEFAULT_BUDGET_MS = 20_000;
+export const IDLE_RELEASE_DEFAULT_BUDGET_MS = 30_000;
 
 function isTransientSqliteLock(error: unknown): boolean {
   return error instanceof Database.SqliteError && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(error.code);
