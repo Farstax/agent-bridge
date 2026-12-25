@@ -1531,11 +1531,10 @@ def run_fence_recovery_helper(commit: str, record: Path) -> str | None:
     return "error"
 
 
-def clear_rollout_sentinel(commit: str, artifact: Path, production: bool) -> None:
+def clear_rollout_sentinel(commit: str, artifact: Path, production: bool) -> bool:
     # The existing guarded owner: rollout lock, exact commit/artifact match, audit.
-    if subprocess.run([SENTINEL_CLEAR, "--expected-commit", commit, "--artifact-dir", str(artifact)],
-                      check=False).returncode:
-        fail("rollout sentinel clear failed")
+    return subprocess.run([SENTINEL_CLEAR, "--expected-commit", commit, "--artifact-dir", str(artifact)],
+                          check=False).returncode == 0
 
 
 def arm_fence_recovery_timer(identity: str, commit: str, sha256: str, attempt: int) -> str:
@@ -1578,8 +1577,12 @@ def attempt_fence_recovery(directory: Path, commit: str, sha256: str, production
                 if reason is None:
                     # Re-check immediately before the guarded clear.
                     accepted_fence_evidence(commit, sentinel, production)
-                    clear_rollout_sentinel(commit, artifact, production)
-                    progress["sentinelRemoved"] = True
+                    if clear_rollout_sentinel(commit, artifact, production):
+                        progress["sentinelRemoved"] = True
+                    else:
+                        # Fences are released; the next attempt re-proves the
+                        # evidence, finds nothing fenced and retries the clear.
+                        reason = "readback_pending"
         if progress["sentinelRemoved"]:
             reason = "fence_recovered" if verify_handoff_readback(commit, production) else "readback_pending"
     except FenceRecoveryRefused as error:

@@ -214,7 +214,7 @@ it is safe. Each attempt runs under the deployment lock:
 | Outcome | Receipt |
 | --- | --- |
 | Fences released, sentinel cleared, readback passes | `verified`, `detail=fence_recovered` |
-| `busy_exhausted`, `owner_alive` or `readback_pending` | `recovering` with that detail |
+| `busy_exhausted`, `owner_alive` or `readback_pending` (release not yet healthy, or the sentinel clear must be retried) | `recovering` with that detail |
 | `ownership_conflict`, `identity_invalid`, `recovery_ineligible`, `sentinel_mismatch` or `error` | `failed`, `detail=action_required`, `recoveryReason` |
 
 Every receipt records `recoveryAttempts`. A `recovering` receipt is retried by

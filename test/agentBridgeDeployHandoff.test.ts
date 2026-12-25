@@ -497,9 +497,13 @@ describe("accepted idle fence release self-heal", () => {
     "real_helper, real_clear = module.run_fence_recovery_helper, module.clear_rollout_sentinel",
     "module.run_fence_recovery_helper = fake_helper",
     "cleared = []",
+    "clear_ok = {'ok': True}",
     "def fake_clear(c, artifact_dir, production):",
     "    cleared.append((c, artifact_dir))",
+    "    if not clear_ok['ok']:",
+    "        return False",
     "    sentinel.unlink()",
+    "    return True",
     "module.clear_rollout_sentinel = fake_clear",
     "STATE = ['rollout-agent-bridge: accepted release idle fence needs trusted recovery', 'STATE: ACCEPTED_IDLE_FENCE_RELEASE_FAILED — healthy release accepted, fence release unverified; sentinel retained for trusted recovery']",
     "module.run_deployment = lambda *args: module.raise_rollout_failure(1, STATE)",
@@ -579,6 +583,18 @@ describe("accepted idle fence release self-heal", () => {
       "assert module.recover_accepted_handoff(identity) == f'recovering {commit} {sha256} detail=readback_pending attempts=2'",
       "assert len(helper_calls) == 1, 'helper must not run before the release is healthy'",
       "assert len(timers()) == 2",
+    ]);
+  });
+
+  it("retries a failed guarded sentinel clear after the fences are released", () => {
+    run([
+      "helper.extend([None, None])",
+      "clear_ok['ok'] = False",
+      "assert worker() == f'recovering {commit} {sha256} detail=readback_pending attempts=1'",
+      "assert sentinel.exists() and len(timers()) == 1",
+      "clear_ok['ok'] = True",
+      "assert module.recover_accepted_handoff(identity) == f'verified {commit} {sha256} detail=fence_recovered attempts=2'",
+      "assert len(cleared) == 2 and not sentinel.exists()",
     ]);
   });
 
@@ -689,14 +705,10 @@ describe("accepted idle fence release self-heal", () => {
       "assert argv[0] == '/usr/bin/node' and argv[1] == f'{root}/releases/{commit}/node_modules/tsx/dist/cli.mjs'",
       "assert argv[2:] == [f'{root}/releases/{commit}/scripts/idle-maintenance.ts', 'recover-accepted', '--identity', str(artifact / 'idle-fence-owner.json'), '--containment-verified']",
       "results.append(types.SimpleNamespace(returncode=0))",
-      "real_clear(commit, artifact, False)",
+      "assert real_clear(commit, artifact, False) is True",
       "assert calls[-1] == ['/usr/local/sbin/rollout-sentinel-clear', '--expected-commit', commit, '--artifact-dir', str(artifact)]",
       "results.append(types.SimpleNamespace(returncode=1))",
-      "try:",
-      "    real_clear(commit, artifact, False)",
-      "    raise AssertionError('failed clear was trusted')",
-      "except RuntimeError:",
-      "    pass",
+      "assert real_clear(commit, artifact, False) is False",
     ]);
   });
 
