@@ -190,6 +190,42 @@ complete result evidence exists, and the sentinel is removed. Historical
 before/after comparisons of runs, events, locks and delivery state are not
 rollout gates.
 
+### Accepted release whose idle fence release failed
+
+A rollout can pass acceptance and still fail to release its idle fence, for
+example under long SQLite write-lock contention or a crash before the release.
+It then exits with `STATE: ACCEPTED_IDLE_FENCE_RELEASE_FAILED` and retains the
+sentinel. At acquire time it records the fence owner's process identity, the
+role databases and the sentinel's `dev:inode` in `idle-fence-owner.json`; the
+record holds no tokens.
+
+The handoff worker finishes such a release itself, and only when it can prove
+it is safe. Each attempt runs under the deployment lock:
+
+1. It checks the rollout's own evidence: a valid sentinel for this commit, a
+   phase ledger that ends at `ACCEPTED`, and an owner record whose sentinel
+   identity matches the sentinel that is actually present.
+2. It confirms that the commit is current and its services are active.
+3. It runs `idle-maintenance recover-accepted`, which releases only fences
+   installed by the recorded owner, and only once that owner has exited.
+4. It clears the sentinel through `rollout-sentinel-clear`, then runs the
+   full handoff readback.
+
+| Outcome | Receipt |
+| --- | --- |
+| Fences released, sentinel cleared, readback passes | `verified`, `detail=fence_recovered` |
+| `busy_exhausted`, `owner_alive` or `readback_pending` (release not yet healthy, or the sentinel clear must be retried) | `recovering` with that detail |
+| `ownership_conflict`, `identity_invalid`, `recovery_ineligible`, `sentinel_mismatch` or `error` | `failed`, `detail=action_required`, `recoveryReason` |
+
+Every receipt records `recoveryAttempts`. A `recovering` receipt is retried by
+a root-owned transient timer 15 minutes later
+(`agent-bridge-deploy --recover-accepted <handoff id>`), and by
+`--resume-pending` as a backstop if the timer is lost. There is no attempt cap,
+because every attempt is idempotent and any unsafe outcome ends the loop. While
+a release is `recovering`, new handoffs are refused with a `recovering` message,
+and `--retire-failed` does not apply. Any other rollout failure keeps the
+existing `failed`/`action_required` receipt.
+
 ## Supersession
 
 The former multi-file workflow requiring separate artifact/evidence inputs,

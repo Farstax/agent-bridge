@@ -40,6 +40,15 @@ SYSTEMD_RUN = "/usr/bin/systemd-run"
 RUNUSER = "/usr/sbin/runuser"
 SUDO = "/usr/bin/sudo"
 JOURNALCTL = "/usr/bin/journalctl"
+ROLLOUT_CONFIG = Path("/etc/agent-bridge/rollout.conf")
+SENTINEL_CLEAR = "/usr/local/sbin/rollout-sentinel-clear"
+ACCEPTED_FENCE_RELEASE_FAILED = "STATE: ACCEPTED_IDLE_FENCE_RELEASE_FAILED"
+FENCE_RECOVERY_INTERVAL = "15min"
+# Outcomes that may clear by themselves are retried; every other reason stops.
+FENCE_RECOVERY_TRANSIENT = ("busy_exhausted", "owner_alive", "readback_pending")
+FENCE_RECOVERY_HELPER_REASONS = ("busy_exhausted", "owner_alive", "ownership_conflict", "identity_invalid", "error")
+# The helper's own budget is ten minutes per attempt.
+FENCE_RECOVERY_HELPER_TIMEOUT_SECONDS = 15 * 60
 SUDO_CHECK_TIMEOUT_SECONDS = 5
 
 # These helpers are safe to converge only after the release archive has been
@@ -69,6 +78,18 @@ def staging_module(helper: Path):
 
 def fail(message: str) -> None:
     raise RuntimeError(message)
+
+
+class AcceptedFenceReleaseFailed(RuntimeError):
+    """The rollout accepted a healthy release but could not release its idle fence."""
+
+
+class FenceRecoveryRefused(RuntimeError):
+    """Automatic fence recovery cannot be proven safe; a person must decide."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
 
 
 class DeploymentDeferred(RuntimeError):
@@ -105,6 +126,10 @@ def raise_rollout_failure(return_code: int, diagnostics) -> None:
         raise DeploymentDeferred(match.group(1))
     if signal == "rollout-agent-bridge: insufficient disk for rollout and rollback; no safe, useful offline compaction available":
         raise DeploymentDeferred("disk_headroom_insufficient")
+    # Only a candidate: eligibility is proven from the rollout's own durable
+    # evidence (sentinel, phase ledger, owner record), never from log text.
+    if return_code == 1 and any(line.startswith(ACCEPTED_FENCE_RELEASE_FAILED + " ") for line in lines):
+        raise AcceptedFenceReleaseFailed("rollout_hard_or_ambiguous_failure")
     fail("rollout_hard_or_ambiguous_failure")
 
 
@@ -1039,6 +1064,8 @@ def retire_failed_handoff() -> str:
                 continue
             if status == "failed":
                 failed.append((directory, receipt))
+            elif status == "recovering":
+                fail("a recovering handoff is not terminally failed; its accepted release is still releasing its idle fence automatically")
             elif status in ("accepted", "activating", "deferred"):
                 fail("another accepted deployment request is unresolved")
             else:
@@ -1106,8 +1133,30 @@ def persist_handoff_file(path: Path, content: bytes) -> None:
         raise
 
 
-def update_handoff_result(directory: Path, status: str, commit: str, sha256: str, detail: str = "", approval_reference: str | None = None) -> None:
-    if status not in ("accepted", "activating", "verified", "deferred", "failed"):
+def write_handoff_json(directory: Path, name: str, record: dict) -> None:
+    descriptor, temp_name = tempfile.mkstemp(prefix=f".{Path(name).stem}-", dir=directory)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(record, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, directory / name)
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def update_handoff_result(directory: Path, status: str, commit: str, sha256: str, detail: str = "",
+                          approval_reference: str | None = None, recovery_reason: str | None = None,
+                          recovery_attempts: int | None = None) -> None:
+    if status not in ("accepted", "activating", "verified", "deferred", "failed", "recovering"):
         fail("invalid deployment handoff status")
     prior = directory / "result.json"
     if approval_reference is None and prior.is_file() and not prior.is_symlink():
@@ -1120,23 +1169,11 @@ def update_handoff_result(directory: Path, status: str, commit: str, sha256: str
         fail("invalid accepted handoff approval reference")
     record = {"status": status, "targetCommit": commit, "archiveSha256": sha256,
               "approvalReference": approval_reference, "detail": detail}
-    descriptor, name = tempfile.mkstemp(prefix=".result-", dir=directory)
-    temp = Path(name)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            json.dump(record, stream, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp, directory / "result.json")
-        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
-    finally:
-        temp.unlink(missing_ok=True)
+    if recovery_reason is not None:
+        record["recoveryReason"] = recovery_reason
+    if recovery_attempts is not None:
+        record["recoveryAttempts"] = recovery_attempts
+    write_handoff_json(directory, "result.json", record)
 
 
 def handoff_unit(commit: str, sha256: str) -> str:
@@ -1144,18 +1181,34 @@ def handoff_unit(commit: str, sha256: str) -> str:
     return f"agent-bridge-deploy-{int(hashlib.sha256((commit + sha256).encode()).hexdigest()[:20], 16)}.service"
 
 
-def verify_handoff_readback(commit: str) -> bool:
-    config = Path("/etc/agent-bridge/rollout.conf")
-    current = Path(configured_value(config, "current_pointer"))
+def rollout_log_dir(production: bool) -> Path:
+    if not production:
+        fail("rollout log directory is only configured for root deployment")
+    return Path(configured_value(ROLLOUT_CONFIG, "log_dir"))
+
+
+def release_health_readback(commit: str) -> bool:
+    """The accepted release is the current pointer and every service is active."""
+    current = Path(configured_value(ROLLOUT_CONFIG, "current_pointer"))
     if not current.is_symlink() or os.readlink(current) != commit:
         return False
-    for line in config.read_text(encoding="utf8").splitlines():
+    for line in ROLLOUT_CONFIG.read_text(encoding="utf8").splitlines():
         if line.startswith("unit=") and subprocess.run(
             ["/usr/bin/systemctl", "is-active", "--quiet", line.partition("=")[2]],
             check=False,
         ).returncode:
             return False
-    sentinel = Path(configured_value(config, "log_dir")) / ".rollout-in-progress"
+    return True
+
+
+def rollout_sentinel(production: bool) -> Path:
+    return rollout_log_dir(production) / ".rollout-in-progress"
+
+
+def verify_handoff_readback(commit: str, production: bool = True) -> bool:
+    if not release_health_readback(commit):
+        return False
+    sentinel = rollout_sentinel(production)
     return not sentinel.exists() and not sentinel.is_symlink()
 
 
@@ -1197,6 +1250,9 @@ def accept_handoff(
         directory = root / identity
         if directory.is_symlink():
             fail("deployment handoff identity is a symlink")
+        own_result = directory / "result.json"
+        if own_result.exists() and json.loads(secure_file(own_result, production)).get("status") == "recovering":
+            fail("this release is recovering its idle fence automatically; wait for it to be verified")
         # One accepted request at a time: a different release must not displace
         # or race a request whose authority was already durably accepted.
         failed_others = []
@@ -1210,6 +1266,8 @@ def accept_handoff(
                 fail("existing deployment handoff cannot be safely inventoried")
             if other_status == "verified":
                 continue
+            if other_status == "recovering":
+                fail("another accepted release is recovering its idle fence automatically; wait for it to be verified")
             if other_status == "failed" and supersede_failed:
                 failed_others.append((other, other_receipt))
                 continue
@@ -1310,6 +1368,7 @@ def resume_pending_handoff() -> str:
         return "none"
     secure_handoff_directory(root, production)
     pending = []
+    recovering = []
     for directory in root.iterdir():
         if not directory.is_dir() or directory.is_symlink():
             continue
@@ -1325,12 +1384,19 @@ def resume_pending_handoff() -> str:
                 fail("unresolved manual deployment requires a recovery decision")
             if result.get("status") in ("accepted", "activating", "deferred"):
                 pending.append(directory)
+            elif result.get("status") == "recovering":
+                recovering.append(directory)
             elif result.get("status") != "verified":
                 fail("pending handoff has an unknown terminal status")
         except (OSError, ValueError, json.JSONDecodeError):
             fail("pending handoff cannot be safely inventoried")
-    if len(pending) > 1:
+    if len(pending) + len(recovering) > 1:
         fail("multiple unresolved handoff targets require a bounded recovery audit")
+    if recovering:
+        # Backstop for a lost recovery timer, for example after a reboot.
+        commit, sha256 = recovering[0].name.split("-", 1)
+        with exclusive_deployment_lock(production):
+            return attempt_fence_recovery(recovering[0], commit, sha256, production)
     if not pending:
         return "none"
     directory = pending[0]
@@ -1397,10 +1463,177 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
     except DeploymentDeferred as error:
         update_handoff_result(directory, "deferred", commit, sha256, error.reason)
         raise
+    except AcceptedFenceReleaseFailed:
+        with exclusive_deployment_lock(production):
+            return attempt_fence_recovery(directory, commit, sha256, production)
     except Exception:
         # Provenance, approval, rollback and ambiguous failures require action.
         update_handoff_result(directory, "failed", commit, sha256, "action_required")
         raise
+
+
+def accepted_fence_evidence(commit: str, sentinel: Path, production: bool) -> tuple[Path, Path]:
+    """Prove from the rollout's own root-owned evidence that it accepted this
+    release and only its fence release failed. Returns (artifact_dir, record)."""
+    try:
+        fields = dict(line.partition("=")[::2] for line in secure_file(sentinel, production).decode().splitlines())
+        artifact = Path(fields.get("artifact_dir", ""))
+        if (fields.get("expected_commit") != commit or artifact.parent != sentinel.parent
+                or not artifact.name.endswith("-" + commit) or artifact.is_symlink() or not artifact.is_dir()
+                or fields.get("phase_ledger") != str(artifact / "phase-ledger.log")):
+            raise FenceRecoveryRefused("recovery_ineligible")
+        phases = [line for line in secure_file(artifact / "phase-ledger.log", production).decode().splitlines() if line]
+        if not phases or not phases[-1].startswith("phase=ACCEPTED "):
+            raise FenceRecoveryRefused("recovery_ineligible")
+    except (RuntimeError, OSError, UnicodeDecodeError) as error:
+        if isinstance(error, FenceRecoveryRefused):
+            raise
+        raise FenceRecoveryRefused("recovery_ineligible") from error
+    record = artifact / "idle-fence-owner.json"
+    try:
+        owner = json.loads(secure_file(record, production))
+    except (RuntimeError, OSError, ValueError) as error:
+        raise FenceRecoveryRefused("identity_invalid") from error
+    if not isinstance(owner, dict) or owner.get("schemaVersion") != 1 or owner.get("targetCommit") != commit:
+        raise FenceRecoveryRefused("identity_invalid")
+    if owner.get("sentinel") != {"path": str(sentinel), "identity": sentinel_identity(sentinel)}:
+        raise FenceRecoveryRefused("sentinel_mismatch")
+    return artifact, record
+
+
+def sentinel_identity(sentinel: Path) -> str:
+    metadata = sentinel.lstat()
+    return f"{metadata.st_dev}:{metadata.st_ino}" if stat.S_ISREG(metadata.st_mode) else ""
+
+
+def run_fence_recovery_helper(commit: str, record: Path) -> str | None:
+    """Run the accepted release's root-only recover-accepted. None means every
+    recorded role is released; otherwise a stable reason."""
+    release = Path(configured_value(ROLLOUT_CONFIG, "release_root")) / commit
+    node = configured_value(ROLLOUT_CONFIG, "node_bin")
+    try:
+        result = subprocess.run(
+            [node, str(release / "node_modules/tsx/dist/cli.mjs"), str(release / "scripts/idle-maintenance.ts"),
+             "recover-accepted", "--identity", str(record), "--containment-verified"],
+            cwd=release, check=False, capture_output=True, text=True, timeout=FENCE_RECOVERY_HELPER_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "error"
+    # The helper prints only stable markers and counters, never tokens.
+    for line in result.stderr.splitlines():
+        print(line, file=sys.stderr)
+    if result.returncode == 0 and any(line.startswith("idle_fence_recovered ") for line in result.stderr.splitlines()):
+        return None
+    for line in result.stderr.splitlines():
+        match = re.match(r"idle_fence_recovery_failed reason=([a-z_]+) ", line)
+        if match and match.group(1) in FENCE_RECOVERY_HELPER_REASONS:
+            return match.group(1)
+    return "error"
+
+
+def clear_rollout_sentinel(commit: str, artifact: Path, production: bool) -> bool:
+    # The existing guarded owner: rollout lock, exact commit/artifact match, audit.
+    return subprocess.run([SENTINEL_CLEAR, "--expected-commit", commit, "--artifact-dir", str(artifact)],
+                          check=False).returncode == 0
+
+
+def arm_fence_recovery_timer(identity: str, commit: str, sha256: str, attempt: int) -> str:
+    # One transient timer per attempt, bound to the handoff identity, so a
+    # finished timer never collides with the next one.
+    unit = handoff_unit(commit, sha256).replace("agent-bridge-deploy-", "agent-bridge-fence-recovery-").removesuffix(".service") + f"-{attempt}"
+    command = [SYSTEMD_RUN, "--system", f"--unit={unit}", f"--on-active={FENCE_RECOVERY_INTERVAL}",
+               "--timer-property=AccuracySec=1min", "--collect", "--quiet", "--service-type=exec",
+               "/usr/bin/python3", str(Path(__file__).resolve()), "--recover-accepted", identity]
+    if subprocess.run(command, check=False).returncode:
+        print(f"agent-bridge-deploy: fence_recovery timer could not be armed unit={unit}; --resume-pending will retry", file=sys.stderr)
+    return unit
+
+
+def attempt_fence_recovery(directory: Path, commit: str, sha256: str, production: bool) -> str:
+    """One idempotent self-heal attempt for an accepted release whose idle fence
+    release failed. Caller holds the exclusive deployment lock."""
+    progress_path = directory / "fence-recovery.json"
+    progress = {"attempts": 0, "reasons": [], "sentinelRemoved": False}
+    try:
+        if progress_path.exists() or progress_path.is_symlink():
+            stored = json.loads(secure_file(progress_path, production))
+            if (not isinstance(stored, dict) or set(stored) != set(progress) or type(stored["attempts"]) is not int
+                    or not isinstance(stored["reasons"], list) or not isinstance(stored["sentinelRemoved"], bool)):
+                raise FenceRecoveryRefused("error")
+            progress = stored
+    except Exception:
+        progress["unreadable"] = True
+    attempts = progress["attempts"] + 1
+    try:
+        if progress.pop("unreadable", False):
+            raise FenceRecoveryRefused("error")
+        sentinel = rollout_sentinel(production)
+        if not progress["sentinelRemoved"]:
+            artifact, record = accepted_fence_evidence(commit, sentinel, production)
+            if not release_health_readback(commit):
+                reason = "readback_pending"
+            else:
+                reason = run_fence_recovery_helper(commit, record)
+                if reason is None:
+                    # Re-check immediately before the guarded clear.
+                    accepted_fence_evidence(commit, sentinel, production)
+                    if clear_rollout_sentinel(commit, artifact, production):
+                        progress["sentinelRemoved"] = True
+                    else:
+                        # Fences are released; the next attempt re-proves the
+                        # evidence, finds nothing fenced and retries the clear.
+                        reason = "readback_pending"
+        if progress["sentinelRemoved"]:
+            reason = "fence_recovered" if verify_handoff_readback(commit, production) else "readback_pending"
+    except FenceRecoveryRefused as error:
+        reason = error.reason
+    except Exception:
+        reason = "error"
+    progress.update(attempts=attempts, reasons=[*progress["reasons"], reason])
+    write_handoff_json(directory, "fence-recovery.json", progress)
+    if reason == "fence_recovered":
+        update_handoff_result(directory, "verified", commit, sha256, "fence_recovered", recovery_attempts=attempts)
+        print(f"agent-bridge-deploy: fence_recovery status=verified detail=fence_recovered attempts={attempts}", file=sys.stderr)
+        clean_verified_archive(directory / "release.tar.gz")
+        return f"verified {commit} {sha256} detail=fence_recovered attempts={attempts}"
+    if reason in FENCE_RECOVERY_TRANSIENT:
+        update_handoff_result(directory, "recovering", commit, sha256, reason, recovery_attempts=attempts)
+        unit = arm_fence_recovery_timer(directory.name, commit, sha256, attempts)
+        print(f"agent-bridge-deploy: fence_recovery status=recovering detail={reason} attempts={attempts} "
+              f"next_attempt={FENCE_RECOVERY_INTERVAL} unit={unit}.timer", file=sys.stderr)
+        return f"recovering {commit} {sha256} detail={reason} attempts={attempts}"
+    update_handoff_result(directory, "failed", commit, sha256, "action_required",
+                          recovery_reason=reason, recovery_attempts=attempts)
+    print(f"agent-bridge-deploy: fence_recovery status=failed detail=action_required reason={reason} attempts={attempts}", file=sys.stderr)
+    raise FenceRecoveryRefused(f"fence_recovery_action_required reason={reason}")
+
+
+def recover_accepted_handoff(identity: str) -> str:
+    """Timer entry: re-attempt one recovering handoff under the deployment lock."""
+    reject_root_test_overrides()
+    production = os.geteuid() == 0 or os.environ.get("AGENT_BRIDGE_DEPLOY_TEST") != "1"
+    if production and os.geteuid() != 0:
+        fail("fence recovery must run as root")
+    try:
+        commit, sha256 = identity.split("-", 1)
+    except ValueError:
+        fail("invalid handoff identity")
+    if handoff_identity(commit, sha256) != identity:
+        fail("invalid handoff identity")
+    root = handoff_root(production)
+    with exclusive_deployment_lock(production):
+        secure_handoff_directory(root, production, create=False)
+        directory = root / identity
+        if directory.is_symlink() or not directory.is_dir():
+            fail("recovering handoff is missing")
+        secure_handoff_directory(directory, production)
+        receipt = json.loads(secure_file(directory / "result.json", production))
+        if receipt.get("targetCommit") != commit or receipt.get("archiveSha256") != sha256:
+            fail("recovering handoff identity does not match receipt")
+        if receipt.get("status") != "recovering":
+            # A previous attempt already finished; repeated timers are harmless.
+            return f"{receipt.get('status')} {commit} {sha256} detail={receipt.get('detail') or ''}"
+        return attempt_fence_recovery(directory, commit, sha256, production)
 
 
 def run_deployment(archive: Path, approval: Path | None, owner_request: Path | None = None, accepted_reference: str | None = None) -> str:
@@ -1525,10 +1758,16 @@ def main() -> int:
     parser.add_argument("--resume-pending", action="store_true", help="Resume an existing immutable deployment request")
     parser.add_argument("--supersede-failed", action="store_true", help="Retire a terminally failed prior handoff before accepting a new one")
     parser.add_argument("--retire-failed", action="store_true", help="Retire the single terminally failed handoff without accepting a replacement")
+    parser.add_argument("--recover-accepted", metavar="HANDOFF_ID", help="Re-attempt releasing the idle fence of an accepted release that is recovering")
     args = parser.parse_args()
     if args.approval is not None and args.owner_request is not None:
         parser.error("provide at most one of --approval or --owner-request")
     reject_root_test_overrides()
+    if args.recover_accepted:
+        if args.release or args.handoff or args.internal_worker or args.validate_only or args.approval or args.owner_request or args.handoff_id or args.resume_pending or args.supersede_failed or args.retire_failed:
+            parser.error("--recover-accepted accepts no release or authority overrides")
+        print(recover_accepted_handoff(args.recover_accepted))
+        return 0
     if args.retire_failed:
         if args.release or args.handoff or args.internal_worker or args.validate_only or args.approval or args.owner_request or args.handoff_id or args.resume_pending or args.supersede_failed:
             parser.error("--retire-failed accepts no release or authority overrides")
