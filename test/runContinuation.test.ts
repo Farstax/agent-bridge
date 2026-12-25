@@ -29,6 +29,7 @@ import {
   reconcileRunContinuations,
   linkRunContinuationRun,
   linkCapacityContinuationRun,
+  type RunContinuation,
 } from "../src/runContinuation.js";
 import { BridgeEngine } from "../src/engine.js";
 import { EVENT_RECEIPT_CORRELATION_PREFIX } from "../src/interactiveIngress.js";
@@ -216,6 +217,120 @@ describe("outward ACP durable capacity continuations (#1114)", () => {
 });
 
 describe("ordinary Run continuation", () => {
+  it("scans a future-due ordinary wake without acquiring a writer lock, then claims exactly once", async () => {
+    const { db, path } = setup();
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "contended" };
+    const wake = requestForActiveRun(db, {
+      ...identity, originRunId: "contended-wake", provider: "codex", reason: "later",
+      afterSeconds: 5, delivery: { chatId: 42, chatType: "private" },
+    }, 1_000);
+    completeOriginRun(db, wake.originRunId);
+    const writer = openDb(path, { serviceId: "other-writer", runId: "other-process" });
+    const dispatch = vi.fn(async (claimed: RunContinuation) => { admitSuccessor(db, claimed); });
+    db.raw.pragma("busy_timeout = 0");
+    try {
+      writer.raw.exec("BEGIN IMMEDIATE");
+      try {
+        await scanRunContinuations(db, identity.surfaceIdentity, dispatch, 5_999);
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toEqual(wake);
+      } finally {
+        writer.raw.exec("ROLLBACK");
+        writer.close();
+      }
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, 6_000);
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, 7_000);
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toMatchObject({ state: "completed", expiresAt: wake.expiresAt });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rechecks the exact wake under the writer lock when Stop wins after a read-only claim decision", async () => {
+    const { db, path } = setup();
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "stop-race" };
+    const wake = requestForActiveRun(db, {
+      ...identity, originRunId: "stop-race-wake", provider: "codex", reason: "later",
+      afterSeconds: 5, delivery: { chatId: 42, chatType: "private" },
+    }, 1_000);
+    completeOriginRun(db, wake.originRunId);
+    const writer = openDb(path, { serviceId: "other-writer", runId: "other-process" });
+    const immediate = db.runInTransaction.bind(db);
+    const dispatch = vi.fn();
+    try {
+      vi.spyOn(db, "runInTransaction").mockImplementationOnce((operation) => {
+        expect(cancelPendingRunContinuation(writer, wake.id, "stopped", 6_000)).toBe(true);
+        return immediate(operation);
+      });
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, 6_000);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toMatchObject({ state: "cancelled", error: "stopped" });
+    } finally {
+      writer.close();
+      db.close();
+    }
+  });
+
+  it("scans a capacity wait while its Workstream is busy without acquiring a writer lock", async () => {
+    const { db, path } = setup();
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "capacity-contended" };
+    const wait = requestForActiveRun(db, {
+      ...identity, originRunId: "capacity-contended-wake", provider: "codex", reason: "capacity",
+      afterSeconds: 5, capacityWait: true, delivery: { chatId: 42, chatType: "private" },
+    }, 1_000);
+    db.updateRunFailed(wait.originRunId, "MODEL_CAPACITY_EXHAUSTED");
+    const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+    const writer = openDb(path, { serviceId: "other-writer", runId: "other-process" });
+    const dispatch = vi.fn();
+    db.raw.pragma("busy_timeout = 0");
+    writer.raw.exec("BEGIN IMMEDIATE");
+    try {
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, 6_000);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toEqual(wait);
+    } finally {
+      writer.raw.exec("ROLLBACK");
+      writer.close();
+      db.unlock(lane);
+      db.close();
+    }
+  });
+
+  it.each(["before", "after"] as const)("does not acquire a writer lock for a running linked capacity successor %s expiry", async (expiry) => {
+    const { db, path } = setup();
+    const identity = { surfaceIdentity: "acp:outward", chatKey: "linked-capacity" };
+    const wait = requestForActiveRun(db, {
+      ...identity, originRunId: "linked-origin", provider: "codex", reason: "capacity",
+      afterSeconds: 5, capacityWait: true, outward: { sessionId: "workstream", prompt: "original", attachmentCount: 0 },
+    }, 1_000);
+    db.updateRunFailed(wait.originRunId, "MODEL_CAPACITY_EXHAUSTED");
+    const claimed = claimDueRunContinuation(db, wait.id, 6_000)!;
+    db.insertRun("linked-successor", identity, "codex");
+    expect(linkCapacityContinuationRun(db, wait.id, claimed.claimToken!, "linked-successor")).toBe(true);
+    const writer = openDb(path, { serviceId: "other-writer", runId: "other-process" });
+    const dispatch = vi.fn();
+    db.raw.pragma("busy_timeout = 0");
+    const scanAt = expiry === "before" ? 7_000 : Date.parse(wait.expiresAt) + 1;
+    try {
+      writer.raw.exec("BEGIN IMMEDIATE");
+      try {
+        await scanRunContinuations(db, identity.surfaceIdentity, dispatch, scanAt);
+        expect(dispatch).not.toHaveBeenCalled();
+        expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toMatchObject({ state: "claimed", successorRunId: "linked-successor" });
+      } finally {
+        writer.raw.exec("ROLLBACK");
+        writer.close();
+      }
+      db.updateRunFailed("linked-successor", "ambiguous after submission");
+      await scanRunContinuations(db, identity.surfaceIdentity, dispatch, scanAt + 1_000);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(listRunContinuations(db, identity.surfaceIdentity)[0]).toMatchObject({ state: "failed", successorRunId: "linked-successor" });
+    } finally {
+      db.close();
+    }
+  });
+
   it("discovers a newly due Workstream on a later runner tick while the prior dispatch is active and joins on shutdown", async () => {
     const { db } = setup();
     const first = { originRunId: "periodic-held", surfaceIdentity: "acp:outward", chatKey: "periodic-held-chat", provider: "codex", reason: "capacity", afterSeconds: 5, capacityWait: true as const, outward: { sessionId: "held", prompt: "held", attachmentCount: 0 } };

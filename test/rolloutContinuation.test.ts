@@ -107,6 +107,44 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
     restartedDb.close();
   });
 
+  it("rechecks the maintenance fence when it appears after a read-only rollout claim decision", () => {
+    const { db, path } = setup();
+    const runId = "rollout-preflight-fence-race";
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "123" };
+    db.insertRun(runId, identity, "codex");
+    requestRunContinuation(db, {
+      ...identity, originRunId: runId, provider: "codex", reason: "verify rollout", afterSeconds: 5,
+      delivery: { chatId: 123, chatType: "private" },
+    }, 1_000);
+    expect(db.reconcileControlledRollout({
+      reason: "interrupted_by_controlled_rollout", nowMs: 2_000, isProcessAlive: () => false,
+    }).reconciledRunIds).toEqual([runId]);
+
+    const immediate = db.runInTransaction.bind(db);
+    const isProcessAlive = vi.fn(() => false);
+    let fenceToken: string | undefined;
+    try {
+      vi.spyOn(db, "runInTransaction").mockImplementationOnce((operation) => {
+        const admitted = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
+        if (admitted.state !== "admitted") throw new Error("expected fence");
+        fenceToken = admitted.fence.token;
+        return immediate(operation);
+      });
+      expect(claimDueRunContinuation(db, runId, 6_000, { isProcessAlive })).toBeNull();
+      expect(listRunContinuations(db)[0]).toMatchObject({ state: "pending" });
+      expect(listRunContinuations(db)[0].rolloutProvenance).toBeUndefined();
+      expect(isProcessAlive).not.toHaveBeenCalled();
+      expect(releaseIdleUpgrade(path, fenceToken!)).toBe(true);
+      fenceToken = undefined;
+      expect(claimDueRunContinuation(db, runId, 6_000, { isProcessAlive }))
+        .toMatchObject({ state: "claimed", rolloutProvenance: { originRunId: runId } });
+      expect(isProcessAlive).toHaveBeenCalledOnce();
+    } finally {
+      if (fenceToken) releaseIdleUpgrade(path, fenceToken);
+      db.close();
+    }
+  });
+
   it("reconciles an existing continuation while the exact SQLite fence is held and only claims after release", () => {
     const { db, path } = setup();
     const runId = "fenced-rollout-recovery";
