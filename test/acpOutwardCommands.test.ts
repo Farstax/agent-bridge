@@ -13,7 +13,7 @@ import { applyModelSelection, readModelPreference } from "../src/bridge.js";
 import { ACP_CONFIG_SNAPSHOT_REFRESH_MS, clearAcpSessionConfigSnapshot, getAcpSessionConfigSnapshot, persistAcpSessionConfigSnapshot, readPersistedAcpSessionConfigSnapshot, replaceAcpSessionConfigSnapshot } from "../src/acp/sessionConfig.js";
 import { WorkstreamChangeLog } from "../src/repositories/workstreamChangeLog.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
-import { claimDueRunContinuation, listRunContinuations, ordinaryWakeBindingAuthorised, requestRunContinuation } from "../src/runContinuation.js";
+import { claimDueRunContinuation, listRunContinuations, ordinaryWakeBindingAuthorised, requestRunContinuation, outwardSelectionRevision, OUTWARD_RUN_ACCEPTED_TURN_PREFIX } from "../src/runContinuation.js";
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
 import { AcpCommands, type AcpCommandOptions, type AcpCommandResult } from "../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
@@ -887,6 +887,76 @@ describe("outward ACP commands", () => {
     expect(lookupProviderSession(db, identity, "codex")).toBe(change === "archived" ? "old-session" : "new-session");
     expect(getHandoffReason(db, identity.surfaceIdentity, identity.chatKey, "codex")).toBeNull();
     expect(rotateAudits(db)).toEqual([]);
+  });
+
+  it.each(["manual", "auto", "rotate then switch", "switch then rotate", "no preference", "other wake", "future other wake", "legacy", "claimed", "forged", "collaboration resume", "stop", "reset"] as const)("carries a proven pending wake across %s rotation", async mode => {
+    const { run, db, repo, exec, nativeSessionIds, prompts, app, root } = setup();
+    const session = repo.get("s1")!;
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+    if (mode !== "no preference") setUserCliPreference(db, identity, "codex");
+    db.insertRun("rotate-origin", identity, "codex");
+    const turnId = db.addConvTurn(identity.chatKey, "user", "Verify the pending build", "codex", { surfaceIdentity: identity.surfaceIdentity });
+    db.setSetting(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + "rotate-origin", String(turnId));
+    persistProviderSession(db, identity, "codex", "old-native", "rotate-origin");
+    const wake = requestRunContinuation(db, { originRunId: "rotate-origin", ...identity, provider: "codex",
+      reason: "Check pending build", afterSeconds: 60, outwardSessionId: session.sessionId });
+    const now = Date.now();
+    db.insertEvent("rotate-origin", 1, "run.completed", new Date(now).toISOString(), { sessionId: "old-native",
+      telemetry: { contextEndTokens: 160_000, contextWindowTokens: 250_000, contextObservedAtMs: now } });
+    expect(db.updateRunCompleted("rotate-origin", "pending", "old-native")).toBe(true);
+    if (mode === "other wake" || mode === "future other wake") {
+      db.insertRun("fallback-origin", identity, "claude");
+      const other = requestRunContinuation(db, { originRunId: "fallback-origin", ...identity, provider: "claude",
+        reason: "Different objective", afterSeconds: 60, outwardSessionId: session.sessionId });
+      expect(db.updateRunCompleted("fallback-origin", "pending", "claude-native")).toBe(true);
+      persistProviderSession(db, identity, "claude", "claude-native", "fallback-origin");
+      if (mode === "future other wake") db.setSetting(`run-continuation:v1:${other.id}`, JSON.stringify({ ...other, selectionRevision: (other.selectionRevision ?? 0) + 1 }));
+    }
+    if (mode === "legacy") db.setSetting(`run-continuation:v1:${wake.id}`, JSON.stringify({ ...wake, selectionRevision: undefined }));
+    if (mode === "claimed") expect(claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)).not.toBeNull();
+    if (mode === "forged") persistProviderSession(db, identity, "codex", "unproven", "rotate-origin");
+    if (mode === "collaboration resume") {
+      const endpoint = { ...identity, sessionId: session.sessionId };
+      const task = db.createEventReceipt({ event_id: "task", source: "workstream-collaboration", event_kind: "task",
+        idempotency_key: "task", received_at: new Date(now).toISOString(), occurred_at: new Date(now).toISOString(),
+        authority_scope: root, payload_json: JSON.stringify({ originRunId: "rotate-origin", originScope: identity.chatKey,
+          source: endpoint, destination: endpoint, prompt: "check", resumeOn: "report" }) });
+      const receipt = db.createEventReceipt({ event_id: "resume", source: "workstream-collaboration", event_kind: "resume",
+        idempotency_key: "resume", received_at: new Date(now).toISOString(), occurred_at: new Date(now).toISOString(),
+        authority_scope: root, payload_json: JSON.stringify({ taskId: task.id, source: endpoint, destination: endpoint }) });
+      db.linkEventReceiptRun(receipt.id, wake.originRunId);
+      expect(db.getActiveWorkstreamCollaborationForRun(wake.originRunId)?.id).toBe(receipt.id);
+    }
+    if (["no preference", "other wake", "future other wake", "legacy", "claimed", "forged", "collaboration resume"].includes(mode)) {
+      await expect(run({ command: "rotate", confirm: true })).rejects.toMatchObject({ code: -32002 });
+      expect(outwardSelectionRevision(db, identity.chatKey)).toBe(wake.selectionRevision);
+      expect(rotateAudits(db)).toEqual([]);
+      expect(lookupProviderSession(db, identity, "codex")).toBe(mode === "forged" ? "unproven" : "old-native");
+      return;
+    }
+    const selectClaude = () => connectWithAcpInitialization(acp.client({ name: "rotate-switch" }), app, (agent) =>
+      agent.request(WORKSTREAM_METHODS.selectProvider, { sessionId: session.sessionId, cwd: root, provider: "claude" }));
+    if (mode === "switch then rotate") await selectClaude();
+    if (mode === "auto") await exec.execute({ session, prompt: "Inspect status", signal: new AbortController().signal, onUpdate: () => {} });
+    else await run({ command: "rotate", confirm: true });
+    if (mode === "rotate then switch") await selectClaude();
+    if (mode === "stop" || mode === "reset") {
+      await run({ command: mode, confirm: true });
+      expect(claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1)).toBeNull();
+      expect(nativeSessionIds).toEqual([]);
+      return;
+    }
+    const switched = mode === "switch then rotate" || mode === "rotate then switch";
+    expect(outwardSelectionRevision(db, identity.chatKey)).toBe((wake.selectionRevision ?? 0) + (mode === "rotate then switch" ? 2 : 1));
+    if (mode !== "switch then rotate") expect(rotateAudits(db)).toMatchObject([{ carriedPendingWakes: 1 }]);
+    const claim = claimDueRunContinuation(db, wake.id, Date.parse(wake.dueAt) + 1, { runId: "worker" })!;
+    expect(claim).not.toBeNull();
+    await exec.execute({ session, prompt: "Check pending build", signal: new AbortController().signal, onUpdate: () => {},
+      ordinaryResume: { id: wake.id, claimToken: claim.claimToken!, provider: "codex", providerSessionId: lookupProviderSession(db, identity, "codex") ?? undefined } });
+    expect(nativeSessionIds).toEqual(mode === "auto" ? [null, "codex-session"] : [null]);
+    expect(db.getRun(mode === "auto" ? "run-2" : "run-1")?.bot).toBe(switched ? "claude" : "codex");
+    expect(prompts.at(-1)).toContain("Verify the pending build");
+    expect(listRunContinuations(db, identity.surfaceIdentity).find(item => item.id === wake.id)?.successorRunId).toBe(mode === "auto" ? "run-2" : "run-1");
   });
 
   it("refuses rotation without invalidating an ordinary continuation tied to the current native session", async () => {

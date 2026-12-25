@@ -293,8 +293,8 @@ export class AcpCommands {
             throw new acp.RequestError(-32002, "Workstream Run or provider changed before Rotate; inspect its status and confirm again", { sessionId: session.sessionId });
           }
           db.runInTransaction(() => {
-            rotateOutwardProviderSession(db, current, target);
-            new WorkstreamChangeLog(db.raw).recordRotation(current.cwd, current.sessionId, request.rotateInitiator ?? "acp", target, status.context);
+            const carried = rotateOutwardProviderSession(db, current, target);
+            new WorkstreamChangeLog(db.raw).recordRotation(current.cwd, current.sessionId, request.rotateInitiator ?? "acp", target, status.context, undefined, carried);
           });
           return {
             command: name,

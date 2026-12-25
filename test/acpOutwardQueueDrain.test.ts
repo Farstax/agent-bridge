@@ -18,6 +18,8 @@ import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
 import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
+import { rotateOutwardProviderSession, withIdleOutwardWorkstreamLane } from "../src/acpServer/workstreamLifecycle.js";
+import { setUserCliPreference } from "../src/interactiveBot.js";
 import { outwardCapacityCompletionProven, resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
 import { claimScheduledRoutineOccurrence, createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines, updateScheduledRoutine, deleteScheduledRoutine } from "../src/scheduledRoutines.js";
@@ -2437,8 +2439,10 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await executor.shutdown(); f.cleanup(); }
   });
 
-  it.each(["quiet", "initial missing", "terminal missing", "transport failure", "meaningful"] as const)
+  it.each(["quiet", "initial missing", "terminal missing", "transport failure", "meaningful", "rotated direct", "rotated queued"] as const)
     ("settles ordinary continuation history without fabricating quiet responses (%s)", async scenario => {
+    const rotated = scenario === "rotated direct" || scenario === "rotated queued";
+    const meaningful = scenario === "meaningful" || rotated;
     const f = fixture();
     const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
     const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
@@ -2458,6 +2462,11 @@ describe("outward ACP durable queue ownership", () => {
           runProviderInvocation: async () => {
             runIds.push(input.runId);
             const index = runIds.length;
+            if (rotated && index === 2) {
+              expect(input.sessionId).toBeNull();
+              expect(input.prompt).toContain("inspect result");
+            }
+            if (rotated && index === 3) expect(input.sessionId).toBe("fresh-bound");
             const status = index < 3 ? "continue" : "complete";
             const detail = index < 3 ? "check result" : "verified";
             if (status === "continue") requestRunContinuation(f.db, {
@@ -2468,12 +2477,12 @@ describe("outward ACP durable queue ownership", () => {
             if (index === 2 && scenario === "transport failure") {
               throw attachProviderFailureEvidence(new Error("ECONNRESET after outcome"), { promptSubmitted: true, sessionId: "bound" });
             }
-            if ((index === 1 && scenario === "initial missing") || (index === 2 && scenario !== "meaningful")
+            if ((index === 1 && scenario === "initial missing") || (index === 2 && !meaningful)
               || (index === 3 && scenario === "terminal missing")) {
               throw new MissingAcpAnswerError(provider, "live text", "bound", "end_turn");
             }
             return { text: index === 1 ? "Meaningful progress." : index === 2 ? "New progress." : "Final report.",
-              sessionId: "bound", stopReason: "end_turn" };
+              sessionId: rotated && index > 1 ? "fresh-bound" : "bound", stopReason: "end_turn" };
           },
         });
         return { executeSurfaceNeutralTurn: turn => { input = turn; return engine.executeSurfaceNeutralTurn(turn); },
@@ -2481,6 +2490,7 @@ describe("outward ACP durable queue ownership", () => {
       },
     });
     try {
+      if (rotated) setUserCliPreference(f.db, identity, "codex");
       await executor.execute(base(f.session, "inspect result", { ordinaryContinuations: true }));
       const history = () => f.db.getRecentConvTurns(identity.chatKey, 10, undefined, OUTWARD_ACP_SURFACE);
       const initialAnswer = scenario === "initial missing" ? expect.stringContaining("recorded continue") : "Meaningful progress.";
@@ -2489,12 +2499,18 @@ describe("outward ACP durable queue ownership", () => {
       const dispatch = (wake: Parameters<typeof resumeOutwardOrdinaryContinuation>[3]) =>
         resumeOutwardOrdinaryContinuation(f.db, lookup, executor, wake);
       const firstWake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(wake => wake.state === "pending")!;
-      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(firstWake.dueAt) + 1);
+      if (rotated) withIdleOutwardWorkstreamLane(f.db, f.session, () => f.db.runInTransaction(() => rotateOutwardProviderSession(f.db, f.session, "codex")));
+      const lane = scenario === "rotated queued" ? f.db.acquireLock(identity.surfaceIdentity, identity.chatKey)! : null;
+      try {
+        await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(firstWake.dueAt) + 1);
+        if (lane) expect(runIds).toHaveLength(1);
+      } finally { if (lane) f.db.unlock(lane); }
+      if (lane) await executor.drainQueued(f.session);
       expect(runIds).toHaveLength(2);
-      expect(f.db.getRun(runIds[1])).toMatchObject({ status: "done", outcome_status: "continue", session_id: "bound" });
+      expect(f.db.getRun(runIds[1])).toMatchObject({ status: "done", outcome_status: "continue", session_id: rotated ? "fresh-bound" : "bound" });
       expect(listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(wake => wake.id === firstWake.id)).toMatchObject({ state: "completed", successorRunId: runIds[1] });
       const continuedAnswers = [initialAnswer, ...(scenario === "transport failure" ? [expect.stringContaining("recorded continue")]
-        : scenario === "meaningful" ? ["New progress."] : [])];
+        : meaningful ? ["New progress."] : [])];
       expect(answers()).toEqual(continuedAnswers);
       const secondWake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE).find(wake => wake.state === "pending")!;
       await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(secondWake.dueAt) + 1);

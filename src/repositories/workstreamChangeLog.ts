@@ -57,7 +57,7 @@ export class WorkstreamChangeLog {
 
   recordRotation(
     workspace: string, workstreamId: string, initiator: RotateInitiator, provider: BotKind,
-    context: RunContextOccupancy | null, reason?: AutoRotateReason,
+    context: RunContextOccupancy | null, reason?: AutoRotateReason, carriedPendingWakes = 0,
   ): void {
     // Public ACP polling uses a canonical absolute workspace path. This
     // separate namespace shares retention without affecting public cursors.
@@ -65,6 +65,7 @@ export class WorkstreamChangeLog {
       workstreamId, initiator, provider,
       initiatorEvidence: initiator === "auto" ? "core" : initiator === "acp" ? "transport" : "adapter_report",
       ...(reason ? { reason } : {}),
+      ...(carriedPendingWakes ? { carriedPendingWakes } : {}),
       context: context && { used: context.used, size: context.size, observedAt: context.observedAt },
     }, Date.now());
   }
