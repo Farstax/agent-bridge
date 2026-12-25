@@ -75,6 +75,28 @@ describe("releaseIdleUpgradeWithRetry", () => {
     expect(db.getSetting(IDLE_UPGRADE_FENCE_KEY)).toBeTruthy();
   });
 
+  it("keeps retrying for 30 seconds by default", () => {
+    const fence = admit();
+    const release = holdWriteLock();
+    const clock = fakeClock();
+    const outcome = releaseIdleUpgradeWithRetry(path, fence.token, {
+      busyTimeoutMs: 0, now: clock.now,
+      sleep: (ms) => { clock.sleep(ms); if (clock.now() >= 29_000) release(); },
+    });
+    expect(outcome).toEqual({ released: true });
+    expect(readIdleUpgradeState(path)).toBe("idle");
+  });
+
+  it("gives up with busy_exhausted once the 30-second default budget is spent", () => {
+    const fence = admit();
+    holdWriteLock();
+    const clock = fakeClock();
+    const outcome = releaseIdleUpgradeWithRetry(path, fence.token, { busyTimeoutMs: 0, now: clock.now, sleep: clock.sleep });
+    expect(outcome).toMatchObject({ released: false, reason: "busy_exhausted" });
+    expect(clock.now()).toBe(30_000);
+    expect(db.getSetting(IDLE_UPGRADE_FENCE_KEY)).toBeTruthy();
+  });
+
   it("fails fast with token_mismatch and never retries or removes the fence", () => {
     admit();
     let sleeps = 0;
