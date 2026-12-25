@@ -496,6 +496,10 @@ if [[ "\${cmd[1]:-}" == */tsx/dist/cli.mjs && "\${cmd[2]:-}" == */scripts/idle-m
   fi
   if [[ "$action" == status && "\${cmd[4]:-}" == --owner-identity ]]; then
     [[ "\${FAKE_IDLE_OWNER_IDENTITY_FAIL:-}" != 1 ]] || exit 2
+    if [[ "\${FAKE_IDLE_OWNER_IDENTITY_FAIL:-}" == second ]]; then
+      [[ ! -e "\${AGENT_BRIDGE_ROLLOUT_TEST_ROOT}/fake-idle-owner-read" ]] || exit 2
+      touch -- "\${AGENT_BRIDGE_ROLLOUT_TEST_ROOT}/fake-idle-owner-read"
+    fi
     owner_pid="$(cat -- "\${AGENT_BRIDGE_ROLLOUT_TEST_ROOT}/fake-idle-owner-pid")"
     node -e 'const [pid,...a]=process.argv.slice(1);const owner={bootId:"11111111-2222-4333-8444-555555555555",pid:Number(pid),startTicks:"424242"};console.log(JSON.stringify({roles:a.flatMap((v,i)=>v==="--db"?[{dbPath:a[i+1],fenced:true,owner}]:[])}));' -- "$owner_pid" "\${cmd[@]:5}"
     exit 0

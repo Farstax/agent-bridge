@@ -509,6 +509,17 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
         expect(record.roles).toEqual([...fixture.dbPaths, relocatedPath]);
       }, 15_000);
 
+      it("discards the acquire-time record when the relocated role cannot be added", () => {
+        const fixture = createFixture();
+        const relocatedPath = join(dirname(fixture.dbPaths[2]), "health-relocated.sqlite");
+        writeFileSync(join(fixture.envDir, "agent-bridge-health"), `HEALTH_DB_PATH=${relocatedPath}\n`, { mode: 0o600 });
+        rewriteConfig(fixture, (lines) => [...lines, `legacy_database=${fixture.dbPaths[2]}`]);
+        const result = runRollout(fixture, undefined, undefined, { FAKE_IDLE_OWNER_IDENTITY_FAIL: "second" });
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+        expect(existsSync(join(fixture.root, "fake-idle-owner-read"))).toBe(true);
+        expect(ownerRecordPath(fixture)).toBeUndefined();
+      }, 15_000);
+
       it("does not change the rollout outcome when the owner read-back fails", () => {
         const fixture = createFixture();
         const result = runRollout(fixture, undefined, undefined, { FAKE_IDLE_OWNER_IDENTITY_FAIL: "1" });

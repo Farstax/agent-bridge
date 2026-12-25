@@ -3488,7 +3488,11 @@ if [[ -n "$health_relocation_source" ]] && (( retiring_health == 0 )); then
   done
   [[ "$relocated_fence_token" =~ ^[0-9a-f-]{36}$ ]] || die "relocated health idle fence token unavailable"
   idle_release_args+=(--db "$health_relocation_target" --token "$relocated_fence_token")
-  record_idle_fence_owner || echo "idle fence owner record unavailable; automatic fence recovery will refuse" >&2
+  # A record without the copied role must not survive: recovery would leave it fenced.
+  if ! record_idle_fence_owner; then
+    /usr/bin/rm -f -- "$artifact_dir/idle-fence-owner.json"
+    echo "idle fence owner record unavailable; automatic fence recovery will refuse" >&2
+  fi
 fi
 release_rollout_idle_fence || die "accepted release idle fence needs trusted recovery"
 # Everything after this line is best-effort retirement of databases/units
