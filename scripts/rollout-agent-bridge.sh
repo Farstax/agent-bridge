@@ -2772,13 +2772,25 @@ release_rollout_idle_fence() {
       return 1
       ;;
   esac
-  local outcome
-  if ! outcome="$(run_as_runtime "$node_bin" "$project_dir/node_modules/tsx/dist/cli.mjs" "$project_dir/scripts/idle-maintenance.ts" release "${idle_release_args[@]}")"; then
-    echo "protected idle fence release failed; retain rollout sentinel for trusted recovery" >&2
-    return 1
+  local outcome release_stderr release_status=0 release_reasons=""
+  release_stderr="$(/usr/bin/mktemp "${TMPDIR:-/tmp}/idle-fence-release.XXXXXX")" || release_stderr=""
+  outcome="$(run_as_runtime "$node_bin" "$project_dir/node_modules/tsx/dist/cli.mjs" "$project_dir/scripts/idle-maintenance.ts" release "${idle_release_args[@]}" 2> "${release_stderr:-/dev/null}")" || release_status=$?
+  if [[ -n "$release_stderr" ]]; then
+    # Stable reason markers only (never tokens): busy_exhausted, token_mismatch, error.
+    release_reasons="$(/usr/bin/sed -n 's/^idle_fence_release_failed reason=\([a-z_]*\) .*/\1/p' "$release_stderr" | /usr/bin/sort -u | /usr/bin/paste -sd, -)"
+    /usr/bin/grep -E '^idle_fence_release_failed reason=[a-z_]+ role=[0-9]+( code=[A-Z_]+)?$' "$release_stderr" >&2 || true
+    /usr/bin/rm -f -- "$release_stderr"
   fi
-  if [[ "$outcome" != '{"released":true}' ]]; then
-    echo "protected idle fence release was not verified; retain rollout sentinel for trusted recovery" >&2
+  if (( release_status != 0 )) || [[ "$outcome" != '{"released":true}' ]]; then
+    : "${release_reasons:=unclassified}"
+    if [[ -d "${artifact_dir:-}" ]]; then
+      printf '{"released":false,"reasons":"%s","recordedAt":"%s"}\n' "$release_reasons" "$(/usr/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$artifact_dir/idle-fence-release-failure.json" || true
+    fi
+    if (( release_status != 0 )); then
+      echo "protected idle fence release failed reason=${release_reasons}; retain rollout sentinel for trusted recovery" >&2
+    else
+      echo "protected idle fence release was not verified reason=${release_reasons}; retain rollout sentinel for trusted recovery" >&2
+    fi
     return 1
   fi
   idle_fence_state=none

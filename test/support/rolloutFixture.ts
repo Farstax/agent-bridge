@@ -503,6 +503,11 @@ if [[ "\${cmd[1]:-}" == */tsx/dist/cli.mjs && "\${cmd[2]:-}" == */scripts/idle-m
       echo 'Usage: idle-maintenance ...' >&2
       exit 2
     fi
+    if [[ -n "\${FAKE_IDLE_FENCE_RELEASE_REASON:-}" ]]; then
+      echo "idle_fence_release_failed reason=\${FAKE_IDLE_FENCE_RELEASE_REASON} role=1" >&2
+      printf '{"released":false,"reasons":["%s"]}\\n' "\${FAKE_IDLE_FENCE_RELEASE_REASON}"
+      exit 2
+    fi
     if [[ "\${FAKE_IDLE_FENCE_RELEASE_FAIL:-}" == 1 ]]; then
       echo '{"released":false}'
       exit 2

@@ -448,6 +448,21 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       expect(actions(fixture).match(/^systemctl:stop\b/gm) ?? []).toHaveLength(1);
     });
 
+    it.each(["busy_exhausted", "token_mismatch", "error"])("surfaces the %s release reason in the failure line and receipt", (reason) => {
+      const fixture = createFixture();
+      const result = runRollout(fixture, undefined, undefined, { FAKE_IDLE_FENCE_RELEASE_REASON: reason });
+      const output = `${result.stdout}\n${result.stderr}`;
+      expect(result.status).not.toBe(0);
+      expect(output).toContain(`protected idle fence release failed reason=${reason}; retain rollout sentinel`);
+      expect(output).toContain(`idle_fence_release_failed reason=${reason} role=1`);
+      expect(output).toContain("STATE: ACCEPTED_IDLE_FENCE_RELEASE_FAILED");
+      expect(existsSync(join(fixture.logDir, ".rollout-in-progress"))).toBe(true);
+      const receipt = readdirSync(fixture.logDir, { recursive: true, encoding: "utf8" })
+        .find((entry) => entry.endsWith("idle-fence-release-failure.json"));
+      expect(receipt).toBeDefined();
+      expect(JSON.parse(readFileSync(join(fixture.logDir, receipt!), "utf8"))).toMatchObject({ released: false, reasons: reason });
+    });
+
     it("releases both original and copied health database fences after relocation acceptance", () => {
       const fixture = createFixture();
       const relocatedPath = join(dirname(fixture.dbPaths[2]), "health-relocated.sqlite");
