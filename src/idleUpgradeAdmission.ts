@@ -13,7 +13,8 @@
  */
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { currentBootId, readProcessStartTicks } from "./runOwnedProcesses.js";
 import { hasUncontainedCapacityClaims, isCapacityClaimContained, isLegacyCapacityContainmentCandidate } from "./repositories/executionCapacityRepository.js";
 import { parseRunContinuation, cancelPendingRunContinuation, OUTWARD_RUN_ACCEPTED_TURN_PREFIX } from "./runContinuation.js";
@@ -559,6 +560,43 @@ function blockingSleep(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+class TransientLockExhausted extends Error {
+  constructor(readonly code: string) { super("transient SQLite lock outlasted the retry budget"); }
+}
+
+/** One retry budget shared by every SQLite operation in a release or recovery pass. */
+class TransientLockRetry {
+  attempts = 0;
+  private readonly deadline: number;
+  private backoffMs: number;
+  constructor(
+    budgetMs: number,
+    private readonly now: () => number,
+    private readonly sleep: (ms: number) => void,
+    private readonly maxBackoffMs: number,
+    initialBackoffMs: number,
+    private readonly jitter: (ms: number) => number = (ms) => ms,
+  ) {
+    this.deadline = now() + budgetMs;
+    this.backoffMs = initialBackoffMs;
+  }
+
+  /** Retries SQLITE_BUSY/SQLITE_LOCKED only; every other error is rethrown at once. */
+  run<T>(operation: () => T): T {
+    for (;;) {
+      this.attempts++;
+      try { return operation(); }
+      catch (error) {
+        if (!isTransientSqliteLock(error)) throw error;
+        const remaining = this.deadline - this.now();
+        if (remaining <= 0) throw new TransientLockExhausted(failureCode(error));
+        this.sleep(Math.min(this.jitter(this.backoffMs), remaining));
+        this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
+      }
+    }
+  }
+}
+
 /**
  * Exact-token release with bounded retry for SQLITE_BUSY/SQLITE_LOCKED only.
  * A token mismatch or missing fence, and any other error, fail immediately;
@@ -566,24 +604,17 @@ function blockingSleep(ms: number): void {
  * Outcomes carry reason codes only, never tokens or error text.
  */
 export function releaseIdleUpgradeWithRetry(dbPath: string, token: string, options: IdleReleaseRetryOptions = {}): IdleReleaseOutcome {
-  const budgetMs = options.budgetMs ?? IDLE_RELEASE_DEFAULT_BUDGET_MS;
-  const now = options.now ?? Date.now;
-  const sleep = options.sleep ?? blockingSleep;
-  const maxBackoffMs = options.maxBackoffMs ?? 1_000;
-  let backoffMs = options.initialBackoffMs ?? 100;
-  const deadline = now() + budgetMs;
-  for (;;) {
-    try {
-      return releaseIdleUpgrade(dbPath, token, options.busyTimeoutMs)
-        ? { released: true }
-        : { released: false, reason: "token_mismatch" };
-    } catch (error) {
-      if (!isTransientSqliteLock(error)) return { released: false, reason: "error", code: failureCode(error) };
-      const remaining = deadline - now();
-      if (remaining <= 0) return { released: false, reason: "busy_exhausted", code: failureCode(error) };
-      sleep(Math.min(backoffMs, remaining));
-      backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
-    }
+  const retry = new TransientLockRetry(
+    options.budgetMs ?? IDLE_RELEASE_DEFAULT_BUDGET_MS, options.now ?? Date.now, options.sleep ?? blockingSleep,
+    options.maxBackoffMs ?? 1_000, options.initialBackoffMs ?? 100,
+  );
+  try {
+    return retry.run(() => releaseIdleUpgrade(dbPath, token, options.busyTimeoutMs))
+      ? { released: true }
+      : { released: false, reason: "token_mismatch" };
+  } catch (error) {
+    if (error instanceof TransientLockExhausted) return { released: false, reason: "busy_exhausted", code: error.code };
+    return { released: false, reason: "error", code: failureCode(error) };
   }
 }
 
@@ -664,31 +695,32 @@ export function releaseIdleUpgradeRoles(roles: readonly IdleUpgradeRoleFence[]):
 }
 
 /**
+ * PID/start-ticks can be recycled after a reboot, so an owner from an older
+ * boot is conclusively dead. On this boot an unreadable /proc record is not
+ * proof of death; only ESRCH is. EPERM or a transient read stays ambiguous.
+ */
+function fenceOwnerMayBeAlive(fence: IdleUpgradeOwnerIdentity, bootId: string): boolean {
+  if (bootId !== fence.bootId) return false;
+  const ticks = readProcessStartTicks(fence.pid);
+  if (ticks !== null) return ticks === fence.startTicks;
+  try { process.kill(fence.pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
+/**
  * A process death alone is insufficient: an interrupted release can have
  * contained services. The caller must independently prove that the release
  * transaction/containment is finished before requesting orphan recovery.
  */
-export function recoverIdleUpgrade(dbPath: string, containmentEnded: (fence: IdleUpgradeFence) => boolean): boolean {
-  const db = openExisting(dbPath, false);
+export function recoverIdleUpgrade(dbPath: string, containmentEnded: (fence: IdleUpgradeFence) => boolean, busyTimeoutMs?: number): boolean {
+  const db = openExisting(dbPath, false, busyTimeoutMs);
   try {
     return withImmediate(db, () => {
       const record = storedFence(db);
       if (!record.fence) return false; // malformed owner stays unknown/fenced
       const fence = record.fence;
       const bootId = currentBootId();
-      if (!bootId) return false;
-      // PID/start-ticks can be recycled after a reboot. An old boot owner
-      // is conclusively dead; clearing still requires containment proof.
-      if (bootId === fence.bootId) {
-        const ticks = readProcessStartTicks(fence.pid);
-        if (ticks === fence.startTicks) return false;
-        if (ticks === null) {
-          // An unreadable /proc record is not proof of death. ESRCH is; EPERM
-          // or a transient /proc read remains ambiguous and fenced.
-          try { process.kill(fence.pid, 0); return false; }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false; }
-        }
-      }
+      if (!bootId || fenceOwnerMayBeAlive(fence, bootId)) return false;
       if (!containmentEnded(fence)) return false;
       db.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
       uninstallGuard(db);
@@ -724,14 +756,7 @@ export function recoverIdleUpgradeRoles(
       if (!record.exists) continue;
       if (!record.fence) return false;
       const { fence } = record;
-      if (fence.bootId === bootId) {
-        const ticks = readProcessStartTicks(fence.pid);
-        if (ticks === fence.startTicks) return false;
-        if (ticks === null) {
-          try { process.kill(fence.pid, 0); return false; }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false; }
-        }
-      }
+      if (fenceOwnerMayBeAlive(fence, bootId)) return false;
       if (!containmentEnded(dbPath, fence)) return false;
       recoverable.push({ dbPath, fence });
     } catch { return false; }
@@ -746,4 +771,98 @@ export function recoverIdleUpgradeRoles(
     } catch { fullyRecovered = false; }
   }
   return fullyRecovered;
+}
+
+export const IDLE_RECOVERY_DEFAULT_BUDGET_MS = 10 * 60_000;
+export type IdleRecoveryFailureReason = "busy_exhausted" | "owner_alive" | "ownership_conflict" | "identity_invalid" | "error";
+export type IdleRecoveryOutcome =
+  & ({ recovered: true } | { recovered: false; reason: IdleRecoveryFailureReason; code?: string })
+  & { attempts: number; elapsedMs: number };
+export interface IdleRecoveryOptions {
+  /** Total time spent retrying SQLITE_BUSY/SQLITE_LOCKED in this pass. */
+  budgetMs?: number;
+  /** Per-operation SQLite busy timeout. */
+  busyTimeoutMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => void;
+  /** Uniform [0, 1) source for backoff jitter. */
+  random?: () => number;
+}
+
+interface IdleFenceOwnerRecord { owner: IdleUpgradeOwnerIdentity; roles: string[] }
+
+/**
+ * The owner record written by the rollout at acquire time. It must be a
+ * regular 0600 file owned by this process's effective user, opened without
+ * following symlinks, naming one well-formed owner and distinct absolute roles.
+ */
+function readIdleFenceOwnerRecord(path: string): IdleFenceOwnerRecord | null {
+  let descriptor: number | undefined;
+  try {
+    descriptor = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    const stats = fstatSync(descriptor);
+    if (!stats.isFile() || (stats.mode & 0o777) !== 0o600 || stats.uid !== process.geteuid?.()) return null;
+    const item: unknown = JSON.parse(readFileSync(descriptor, "utf8"));
+    if (!item || typeof item !== "object") return null;
+    const { schemaVersion, owner, roles } = item as { schemaVersion?: unknown; owner?: Partial<IdleUpgradeOwnerIdentity>; roles?: unknown };
+    if (schemaVersion !== 1 || !owner || typeof owner !== "object") return null;
+    if (typeof owner.bootId !== "string" || !/^[0-9a-f-]{36}$/.test(owner.bootId)
+        || !Number.isSafeInteger(owner.pid) || owner.pid! <= 0
+        || typeof owner.startTicks !== "string" || !/^\d+$/.test(owner.startTicks)) return null;
+    if (!Array.isArray(roles) || roles.length === 0 || new Set(roles).size !== roles.length
+        || roles.some((role) => typeof role !== "string" || !isAbsolute(role) || /[\0\r\n]/.test(role))) return null;
+    return { owner: { bootId: owner.bootId, pid: owner.pid!, startTicks: owner.startTicks }, roles };
+  } catch { return null; }
+  finally { if (descriptor !== undefined) closeSync(descriptor); }
+}
+
+/**
+ * Finish an accepted rollout's fence release after the rollout itself failed
+ * to. A role is released only if its stored fence was installed by exactly the
+ * recorded owner process instance, and only once that owner is dead. The whole
+ * cohort is preflighted before any role changes; each release then re-checks
+ * its fence by token inside its own IMMEDIATE transaction. Roles already
+ * released are skipped, so a repeated pass is safe. Tokens never leave the DB.
+ */
+export function recoverAcceptedIdleUpgradeRoles(identityPath: string, options: IdleRecoveryOptions = {}): IdleRecoveryOutcome {
+  const now = options.now ?? Date.now;
+  const random = options.random ?? Math.random;
+  const started = now();
+  const retry = new TransientLockRetry(
+    options.budgetMs ?? IDLE_RECOVERY_DEFAULT_BUDGET_MS, now, options.sleep ?? blockingSleep, 5_000, 100,
+    (ms) => ms / 2 + random() * (ms / 2),
+  );
+  const finish = (result: { recovered: true } | { recovered: false; reason: IdleRecoveryFailureReason; code?: string }): IdleRecoveryOutcome =>
+    ({ ...result, attempts: retry.attempts, elapsedMs: now() - started });
+
+  const record = readIdleFenceOwnerRecord(identityPath);
+  if (!record) return finish({ recovered: false, reason: "identity_invalid" });
+  const bootId = currentBootId();
+  if (!bootId) return finish({ recovered: false, reason: "error", code: "UNVERIFIED" });
+  const { owner } = record;
+  try {
+    const fenced: IdleUpgradeRoleFence[] = [];
+    for (const dbPath of record.roles) {
+      const stored = retry.run(() => {
+        const db = openExisting(dbPath, true, options.busyTimeoutMs);
+        try { return storedFence(db); } finally { db.close(); }
+      });
+      if (!stored.exists) continue;
+      const { fence } = stored;
+      if (!fence || fence.bootId !== owner.bootId || fence.pid !== owner.pid || fence.startTicks !== owner.startTicks) {
+        return finish({ recovered: false, reason: "ownership_conflict" });
+      }
+      fenced.push({ dbPath, fence });
+    }
+    if (fenced.length > 0 && fenceOwnerMayBeAlive(owner, bootId)) return finish({ recovered: false, reason: "owner_alive" });
+    for (const { dbPath, fence } of fenced) {
+      const released = retry.run(() => recoverIdleUpgrade(dbPath, (current) => current.token === fence.token, options.busyTimeoutMs));
+      // The fence changed after preflight: never guess which owner holds it now.
+      if (!released) return finish({ recovered: false, reason: "ownership_conflict" });
+    }
+    return finish({ recovered: true });
+  } catch (error) {
+    if (error instanceof TransientLockExhausted) return finish({ recovered: false, reason: "busy_exhausted", code: error.code });
+    return finish({ recovered: false, reason: "error", code: failureCode(error) });
+  }
 }

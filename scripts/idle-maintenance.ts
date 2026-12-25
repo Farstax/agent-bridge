@@ -7,14 +7,19 @@
  */
 import { requestsCliHelp } from "../src/cliHelp.js";
 import {
-  IDLE_RELEASE_DEFAULT_BUDGET_MS, readIdleUpgradeRoleOwners, readIdleUpgradeRolesState, releaseIdleUpgradeWithRetry, recoverIdleUpgradeRoles,
+  IDLE_RELEASE_DEFAULT_BUDGET_MS, readIdleUpgradeRoleOwners, readIdleUpgradeRolesState, recoverAcceptedIdleUpgradeRoles,
+  releaseIdleUpgradeWithRetry, recoverIdleUpgradeRoles,
   tryAdmitIdleUpgradeRoles,
 } from "../src/idleUpgradeAdmission.js";
 
 const args = process.argv.slice(2);
 const action = args[0];
-const usage = "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-identity (status; stored fence owner per role, never tokens)] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]";
-if (requestsCliHelp(args, ["status", "acquire", "release", "recover"])) {
+const usage = [
+  "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-identity (status; stored fence owner per role, never tokens)] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]",
+  "       idle-maintenance recover-accepted --identity <owner-record> --containment-verified (root-only; release only fences installed by the recorded owner, after it exited)",
+].join("\n");
+const actions = ["status", "acquire", "release", "recover", "recover-accepted"];
+if (requestsCliHelp(args, actions)) {
   console.log(usage);
   process.exit(0);
 }
@@ -26,7 +31,7 @@ function values(flag: string): string[] {
   return result;
 }
 const dbPaths = values("--db");
-if (dbPaths.length === 0 || !["status", "acquire", "release", "recover"].includes(action ?? "")) {
+if (!actions.includes(action ?? "") || (action === "recover-accepted" ? values("--identity").length !== 1 || dbPaths.length > 0 : dbPaths.length === 0)) {
   console.error(usage);
   process.exit(2);
 }
@@ -43,6 +48,22 @@ try {
     const result = tryAdmitIdleUpgradeRoles(dbPaths, Number(rawOwner[0]), { interruptActive: args.includes("--interrupt-active") });
     console.log(JSON.stringify(result));
     if (result.state !== "admitted") process.exitCode = result.state === "deferred_busy" ? 75 : 2;
+  } else if (action === "recover-accepted") {
+    // The caller (a root deployer) proved the release was accepted and healthy.
+    // This command proves only that each fence belongs to that exited owner.
+    if (process.getuid?.() !== 0 || !args.includes("--containment-verified")) {
+      throw new Error("root-owned containment verification is required");
+    }
+    const outcome = recoverAcceptedIdleUpgradeRoles(values("--identity")[0]);
+    const evidence = `attempts=${outcome.attempts} elapsed_ms=${outcome.elapsedMs}`;
+    if (outcome.recovered) {
+      console.error(`idle_fence_recovered ${evidence}`);
+    } else {
+      console.error(`idle_fence_recovery_failed reason=${outcome.reason} ${evidence}${outcome.code ? ` code=${outcome.code}` : ""}`);
+      // Transient outcomes may clear by themselves; every other refusal is final.
+      process.exitCode = outcome.reason === "busy_exhausted" || outcome.reason === "owner_alive" ? 75 : 2;
+    }
+    console.log(JSON.stringify(outcome));
   } else if (action === "recover") {
     // Only the privileged release transaction may assert proof that rollback
     // or activation ended and all originally contained services were restored.
