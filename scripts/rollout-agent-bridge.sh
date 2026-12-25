@@ -2778,7 +2778,8 @@ release_rollout_idle_fence() {
   if [[ -n "$release_stderr" ]]; then
     # Stable reason markers only (never tokens): busy_exhausted, token_mismatch, error.
     release_reasons="$(/usr/bin/sed -n 's/^idle_fence_release_failed reason=\([a-z_]*\) .*/\1/p' "$release_stderr" | /usr/bin/sort -u | /usr/bin/paste -sd, -)"
-    /usr/bin/grep -E '^idle_fence_release_failed reason=[a-z_]+ role=[0-9]+( code=[A-Z_]+)?$' "$release_stderr" >&2 || true
+    # Relay all helper diagnostics as before; the helper never prints tokens.
+    /usr/bin/cat -- "$release_stderr" >&2 || true
     /usr/bin/rm -f -- "$release_stderr"
   fi
   if (( release_status != 0 )) || [[ "$outcome" != '{"released":true}' ]]; then
