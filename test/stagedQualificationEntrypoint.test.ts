@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -106,6 +106,32 @@ exec "${process.execPath}" "${resolve("node_modules/tsx/dist/cli.mjs")}" "${fixt
     const unsafe = run(writable);
     expect(unsafe.status).toBe(2);
     expect(unsafe.stderr).toMatch(/group- or world-writable/);
+  });
+
+  it("refuses the active evidence path without leaking a qualification workspace", () => {
+    const root = mkdtempSync(join(tmpdir(), "staged-entrypoint-active-evidence-"));
+    try {
+      const candidate = join(root, "agy");
+      const scratch = join(root, "tmp");
+      const evidence = join(root, ".agent-bridge", "provider-qualification.json");
+      writeFileSync(candidate, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+      mkdirSync(scratch);
+      mkdirSync(join(root, ".agent-bridge"));
+      writeFileSync(evidence, "existing evidence\n");
+
+      const result = spawnSync(process.execPath, ["--import", "tsx", entrypoint, "--provider", "agy", "--staged-executable", candidate,
+        "--evidence", evidence, "--runtime-env-dir", root], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: root, TMPDIR: scratch, AGENT_BRIDGE_ENVIRONMENT_CLASS: "test" },
+        timeout: 10_000,
+      });
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toMatch(/staged qualification cannot overwrite active production qualification evidence/);
+      expect(readFileSync(evidence, "utf8")).toBe("existing evidence\n");
+      expect(readdirSync(scratch).filter(name => name.startsWith("agent-bridge-qualify-"))).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects --staged-executable without explicit --evidence", () => {

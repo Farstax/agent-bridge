@@ -871,8 +871,6 @@ export async function qualifyProvider(options: ProviderQualificationOptions): Pr
   );
   const { executionMode, timeoutMs, idleTimeoutMs } = runtimePolicy;
   const homeDir = options.homeDir ?? homedir();
-  const ownsWorkspace = !options.cwd;
-  const cwd = options.cwd ?? mkdtempSync(join(tmpdir(), `agent-bridge-qualify-${options.providerId}-`));
   const defaultEvidencePath = qualificationEvidencePath(homeDir);
   if (stagedExecutable) {
     if (!options.evidencePath) {
@@ -892,6 +890,8 @@ export async function qualifyProvider(options: ProviderQualificationOptions): Pr
   let overall: ProviderQualificationRecord["overall"] = "pass";
 
   const versionCommand = resolveQualificationVersionCommand(options.providerId, runtimeEnv, executable);
+  const ownsWorkspace = !options.cwd;
+  const cwd = options.cwd ?? mkdtempSync(join(tmpdir(), `agent-bridge-qualify-${options.providerId}-`));
   try {
     try {
       if (runtime.selectedVersion && requestedExpectedVersion && requestedExpectedVersion !== runtime.selectedVersion) {
