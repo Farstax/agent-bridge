@@ -7,13 +7,13 @@
  */
 import { requestsCliHelp } from "../src/cliHelp.js";
 import {
-  IDLE_RELEASE_DEFAULT_BUDGET_MS, readIdleUpgradeRolesState, releaseIdleUpgradeWithRetry, recoverIdleUpgradeRoles,
+  IDLE_RELEASE_DEFAULT_BUDGET_MS, readIdleUpgradeRoleOwners, readIdleUpgradeRolesState, releaseIdleUpgradeWithRetry, recoverIdleUpgradeRoles,
   tryAdmitIdleUpgradeRoles,
 } from "../src/idleUpgradeAdmission.js";
 
 const args = process.argv.slice(2);
 const action = args[0];
-const usage = "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]";
+const usage = "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-identity (status; stored fence owner per role, never tokens)] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]";
 if (requestsCliHelp(args, ["status", "acquire", "release", "recover"])) {
   console.log(usage);
   process.exit(0);
@@ -31,7 +31,9 @@ if (dbPaths.length === 0 || !["status", "acquire", "release", "recover"].include
   process.exit(2);
 }
 try {
-  if (action === "status") {
+  if (action === "status" && args.includes("--owner-identity")) {
+    console.log(JSON.stringify({ roles: readIdleUpgradeRoleOwners(dbPaths) }));
+  } else if (action === "status") {
     const state = readIdleUpgradeRolesState(dbPaths);
     console.log(JSON.stringify({ state }));
     if (state !== "idle") process.exitCode = state === "deferred_busy" ? 75 : 2;

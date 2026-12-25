@@ -463,6 +463,84 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       expect(JSON.parse(readFileSync(join(fixture.logDir, receipt!), "utf8"))).toMatchObject({ released: false, reasons: reason });
     });
 
+    describe("idle fence owner record", () => {
+      const FAKE_TOKEN = "00000000-0000-4000-8000-000000000001";
+      const UUID_SHAPED = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
+      function ownerRecordPath(fixture: Fixture): string | undefined {
+        const entry = readdirSync(fixture.logDir, { recursive: true, encoding: "utf8" })
+          .find((name) => name.endsWith("idle-fence-owner.json"));
+        return entry ? join(fixture.logDir, entry) : undefined;
+      }
+
+      it("records the non-secret fence owner, roles and sentinel identity at acquire, never a token", () => {
+        const fixture = createFixture();
+        const result = runRollout(fixture, undefined, undefined, { FAKE_IDLE_FENCE_RELEASE_REASON: "busy_exhausted" });
+        expect(result.status).not.toBe(0);
+        const path = ownerRecordPath(fixture);
+        expect(path).toBeDefined();
+        const stats = lstatSync(path!);
+        expect(stats.isFile()).toBe(true);
+        expect(stats.mode & 0o777).toBe(0o600);
+        expect(stats.uid).toBe(process.getuid!());
+        const raw = readFileSync(path!, "utf8");
+        expect(raw).not.toContain(FAKE_TOKEN);
+        const record = JSON.parse(raw);
+        const sentinel = statSync(join(fixture.logDir, ".rollout-in-progress"));
+        expect(record).toEqual({
+          schemaVersion: 1,
+          targetCommit: fixture.expectedCommit,
+          owner: { bootId: expect.stringMatching(/^[0-9a-f-]{36}$/), pid: expect.any(Number), startTicks: expect.stringMatching(/^\d+$/) },
+          roles: fixture.dbPaths,
+          sentinel: { path: join(fixture.logDir, ".rollout-in-progress"), identity: `${sentinel.dev}:${sentinel.ino}` },
+          recordedAt: expect.any(String),
+        });
+        // The boot id is the only UUID-shaped value; no token-shaped value is persisted.
+        expect(raw.match(UUID_SHAPED)).toEqual([record.owner.bootId]);
+      });
+
+      it("adds the relocated health role with the same owner after acceptance", () => {
+        const fixture = createFixture();
+        const relocatedPath = join(dirname(fixture.dbPaths[2]), "health-relocated.sqlite");
+        writeFileSync(join(fixture.envDir, "agent-bridge-health"), `HEALTH_DB_PATH=${relocatedPath}\n`, { mode: 0o600 });
+        rewriteConfig(fixture, (lines) => [...lines, `legacy_database=${fixture.dbPaths[2]}`]);
+        const result = runRollout(fixture);
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+        const record = JSON.parse(readFileSync(ownerRecordPath(fixture)!, "utf8"));
+        expect(record.roles).toEqual([...fixture.dbPaths, relocatedPath]);
+      }, 15_000);
+
+      it("discards the acquire-time record when the relocated role cannot be added", () => {
+        const fixture = createFixture();
+        const relocatedPath = join(dirname(fixture.dbPaths[2]), "health-relocated.sqlite");
+        writeFileSync(join(fixture.envDir, "agent-bridge-health"), `HEALTH_DB_PATH=${relocatedPath}\n`, { mode: 0o600 });
+        rewriteConfig(fixture, (lines) => [...lines, `legacy_database=${fixture.dbPaths[2]}`]);
+        const result = runRollout(fixture, undefined, undefined, { FAKE_IDLE_OWNER_IDENTITY_FAIL: "second" });
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+        expect(existsSync(join(fixture.root, "fake-idle-owner-read"))).toBe(true);
+        expect(ownerRecordPath(fixture)).toBeUndefined();
+      }, 15_000);
+
+      it("does not change the rollout outcome when the owner read-back fails", () => {
+        const fixture = createFixture();
+        const result = runRollout(fixture, undefined, undefined, { FAKE_IDLE_OWNER_IDENTITY_FAIL: "1" });
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+        expect(`${result.stdout}\n${result.stderr}`).toContain("idle fence owner record unavailable");
+        expect(ownerRecordPath(fixture)).toBeUndefined();
+        expect(existsSync(join(fixture.logDir, ".rollout-in-progress"))).toBe(false);
+      });
+
+      it("refuses to write through a symlink planted at the record path", () => {
+        const fixture = createFixture();
+        const target = join(fixture.root, "symlink-target");
+        writeFileSync(target, "untouched\n");
+        const result = runRollout(fixture, undefined, undefined, { FAKE_PLANT_OWNER_RECORD_SYMLINK: target });
+        expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+        expect(`${result.stdout}\n${result.stderr}`).toContain("idle fence owner record unavailable");
+        expect(readFileSync(target, "utf8")).toBe("untouched\n");
+        expect(lstatSync(ownerRecordPath(fixture)!).isSymbolicLink()).toBe(true);
+      });
+    });
+
     it("releases both original and copied health database fences after relocation acceptance", () => {
       const fixture = createFixture();
       const relocatedPath = join(dirname(fixture.dbPaths[2]), "health-relocated.sqlite");

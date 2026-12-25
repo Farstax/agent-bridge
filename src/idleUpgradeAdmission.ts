@@ -339,6 +339,24 @@ export function readIdleUpgradeState(dbPath: string): IdleUpgradeState {
   } finally { db?.close(); }
 }
 
+/** The non-secret process instance recorded in a fence; never its token. */
+export interface IdleUpgradeOwnerIdentity { bootId: string; pid: number; startTicks: string }
+export type IdleUpgradeRoleOwner =
+  | { dbPath: string; fenced: false }
+  | { dbPath: string; fenced: true; owner: IdleUpgradeOwnerIdentity | null };
+
+/** Read each role's stored fence owner. Throws if any role cannot be read. */
+export function readIdleUpgradeRoleOwners(dbPaths: readonly string[]): IdleUpgradeRoleOwner[] {
+  return dbPaths.map((dbPath) => {
+    const db = openExisting(dbPath, true);
+    try {
+      const { exists, fence } = storedFence(db);
+      if (!exists) return { dbPath, fenced: false };
+      return { dbPath, fenced: true, owner: fence && { bootId: fence.bootId, pid: fence.pid, startTicks: fence.startTicks } };
+    } finally { db.close(); }
+  });
+}
+
 /** Atomically install one durable owner fence, or return a retryable busy state. */
 export function tryAdmitIdleUpgrade(dbPath: string, ownerPid = process.pid, options: IdleUpgradeAdmissionOptions = {}): IdleUpgradeAdmission {
   let stage: AdmissionFailure["stage"] = "owner";

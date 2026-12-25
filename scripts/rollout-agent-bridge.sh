@@ -2798,6 +2798,58 @@ release_rollout_idle_fence() {
   return 0
 }
 
+# Record the non-secret owner identity stored in every fenced role, plus this
+# rollout's sentinel identity, so a trusted root owner can later prove these
+# fences belong to this accepted rollout. Never records tokens. Best effort:
+# without a valid record, automatic recovery refuses; this rollout is unchanged.
+record_idle_fence_owner() {
+  local -a role_paths=() owner_db_args=()
+  local arg_index identity
+  for (( arg_index=0; arg_index<${#idle_release_args[@]}; arg_index+=4 )); do
+    role_paths+=("${idle_release_args[$((arg_index + 1))]}")
+    owner_db_args+=(--db "${idle_release_args[$((arg_index + 1))]}")
+  done
+  identity="$(run_as_runtime "$node_bin" "$project_dir/node_modules/tsx/dist/cli.mjs" "$project_dir/scripts/idle-maintenance.ts" status --owner-identity "${owner_db_args[@]}")" || return 1
+  /usr/bin/python3 - "$identity" "$artifact_dir" "$expected_commit" "$sentinel_path" "$sentinel_identity" "$$" "${role_paths[@]}" <<'PY'
+import datetime, json, os, re, sys, tempfile
+identity, artifact_dir, commit, sentinel_path, sentinel_identity, owner_pid, *paths = sys.argv[1:]
+roles = json.loads(identity).get("roles")
+if not isinstance(roles, list) or [role.get("dbPath") for role in roles] != paths or not paths:
+    raise SystemExit("owner read-back role mismatch")
+owners = []
+for role in roles:
+    owner = role.get("owner") if role.get("fenced") is True else None
+    if not isinstance(owner, dict) or set(owner) != {"bootId", "pid", "startTicks"} \
+            or not re.fullmatch(r"[0-9a-f-]{36}", str(owner["bootId"])) \
+            or type(owner["pid"]) is not int or not re.fullmatch(r"\d+", str(owner["startTicks"])):
+        raise SystemExit("role is not fenced by a well-formed owner")
+    owners.append(owner)
+if any(owner != owners[0] for owner in owners) or owners[0]["pid"] != int(owner_pid):
+    raise SystemExit("roles are not fenced by this rollout")
+if not re.fullmatch(r"\d+:\d+", sentinel_identity):
+    raise SystemExit("sentinel identity unavailable")
+destination = os.path.join(artifact_dir, "idle-fence-owner.json")
+if os.path.islink(destination) or (os.path.lexists(destination) and not os.path.isfile(destination)):
+    raise SystemExit("unsafe existing owner record")
+record = {
+    "schemaVersion": 1, "targetCommit": commit, "owner": owners[0], "roles": paths,
+    "sentinel": {"path": sentinel_path, "identity": sentinel_identity},
+    "recordedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+descriptor, temporary = tempfile.mkstemp(dir=artifact_dir, prefix=".idle-fence-owner.")
+try:
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(record, handle)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, destination)
+except BaseException:
+    os.unlink(temporary)
+    raise
+PY
+}
+
 on_exit() {
   status=$?
   set +e
@@ -3282,6 +3334,7 @@ mapfile -t idle_release_args < "$artifact_dir/idle-upgrade-release-args.txt"
 idle_fence_state=acquired
 hash_evidence_file "$artifact_dir/idle-upgrade-admission.json"
 echo "protected all-role idle fence acquired"
+record_idle_fence_owner || echo "idle fence owner record unavailable; automatic fence recovery will refuse" >&2
 
 echo "stopping all services"
 stop_attempted=1
@@ -3435,6 +3488,11 @@ if [[ -n "$health_relocation_source" ]] && (( retiring_health == 0 )); then
   done
   [[ "$relocated_fence_token" =~ ^[0-9a-f-]{36}$ ]] || die "relocated health idle fence token unavailable"
   idle_release_args+=(--db "$health_relocation_target" --token "$relocated_fence_token")
+  # A record without the copied role must not survive: recovery would leave it fenced.
+  if ! record_idle_fence_owner; then
+    /usr/bin/rm -f -- "$artifact_dir/idle-fence-owner.json"
+    echo "idle fence owner record unavailable; automatic fence recovery will refuse" >&2
+  fi
 fi
 release_rollout_idle_fence || die "accepted release idle fence needs trusted recovery"
 # Everything after this line is best-effort retirement of databases/units

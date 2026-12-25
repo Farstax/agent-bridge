@@ -494,7 +494,23 @@ if [[ "\${cmd[1]:-}" == */tsx/dist/cli.mjs && "\${cmd[2]:-}" == */scripts/idle-m
     echo '{"state":"unknown"}'
     exit 2
   fi
+  if [[ "$action" == status && "\${cmd[4]:-}" == --owner-identity ]]; then
+    [[ "\${FAKE_IDLE_OWNER_IDENTITY_FAIL:-}" != 1 ]] || exit 2
+    if [[ "\${FAKE_IDLE_OWNER_IDENTITY_FAIL:-}" == second ]]; then
+      [[ ! -e "\${AGENT_BRIDGE_ROLLOUT_TEST_ROOT}/fake-idle-owner-read" ]] || exit 2
+      touch -- "\${AGENT_BRIDGE_ROLLOUT_TEST_ROOT}/fake-idle-owner-read"
+    fi
+    owner_pid="$(cat -- "\${AGENT_BRIDGE_ROLLOUT_TEST_ROOT}/fake-idle-owner-pid")"
+    node -e 'const [pid,...a]=process.argv.slice(1);const owner={bootId:"11111111-2222-4333-8444-555555555555",pid:Number(pid),startTicks:"424242"};console.log(JSON.stringify({roles:a.flatMap((v,i)=>v==="--db"?[{dbPath:a[i+1],fenced:true,owner}]:[])}));' -- "$owner_pid" "\${cmd[@]:5}"
+    exit 0
+  fi
   if [[ "$action" == acquire ]]; then
+    for (( index=4; index<\${#cmd[@]}; index++ )); do
+      if [[ "\${cmd[$index]}" == --owner-pid ]]; then printf '%s\\n' "\${cmd[$((index + 1))]}" > "\${AGENT_BRIDGE_ROLLOUT_TEST_ROOT}/fake-idle-owner-pid"; fi
+    done
+    if [[ -n "\${FAKE_PLANT_OWNER_RECORD_SYMLINK:-}" ]]; then
+      ln -s -- "\${FAKE_PLANT_OWNER_RECORD_SYMLINK}" "$(cat -- "\${AGENT_BRIDGE_ROLLOUT_TEST_ROOT}/logs/latest")/idle-fence-owner.json"
+    fi
     node -e 'const a=process.argv.slice(1);const paths=a.flatMap((v,i)=>v==="--db"?[a[i+1]]:[]);const token="00000000-0000-4000-8000-000000000001";console.log(JSON.stringify({state:"admitted",roles:paths.map(dbPath=>({dbPath,fence:{token}}))}));' -- "\${cmd[@]:4}"
     exit 0
   fi
