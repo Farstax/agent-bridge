@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import type { AcpRegistryAgentEntry } from "./acpRegistry.js";
 
 /** Exact Cursor binary build selected by the Registry archive lock. */
@@ -7,7 +9,15 @@ export const CURSOR_ACP_VERSION = "2026.11.22-e9042b2";
 export function resolveCursorAcpCommand(
   env: Record<string, string | undefined> = process.env,
 ): string {
-  return env.CURSOR_ACP_COMMAND?.trim() || "cursor-agent";
+  const configured = env.CURSOR_ACP_COMMAND?.trim();
+  if (configured) return configured;
+  // The release-locked installer activates this link in the runtime user's
+  // home. Managed services deliberately do not put ~/.local/bin on PATH.
+  if (env.HOME && isAbsolute(env.HOME)) {
+    const managed = join(env.HOME, ".local", "bin", "cursor-agent");
+    if (existsSync(managed)) return managed;
+  }
+  return "cursor-agent";
 }
 
 export function resolveCursorAcpArgs(

@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as childProcess from "node:child_process";
+import * as fs from "node:fs";
+import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { chmodSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -10,7 +13,12 @@ import { buildSensorsKeyboard, formatSensorReport, formatSensorReports, handleSe
 import { normalizeSensorReport } from "../src/sensors/report.js";
 import { readAptUpdateStatus, readMemAvailableBytes, readPressureAverage, ServerSensor } from "../src/sensors/server.js";
 import { AgentBridgeSensor } from "../src/sensors/agentBridge.js";
+import { CURSOR_ACP_VERSION } from "../src/providers/cursorAcpConfig.js";
+import { resolveProviderRuntime } from "../src/providers/acpRuntime.js";
 import { clearProviderRuntimeAuthDegraded, markProviderRuntimeAuthDegraded } from "../src/providers/runtimeAvailability.js";
+
+vi.mock("node:child_process", async (original) => ({ ...await original<typeof import("node:child_process")>() }));
+vi.mock("node:fs", async (original) => ({ ...await original<typeof import("node:fs")>() }));
 
 const paths: string[] = [];
 const temporary = (name: string) => {
@@ -20,6 +28,7 @@ const temporary = (name: string) => {
 };
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const path of paths.splice(0)) try { rmSync(path); } catch { /* already gone */ }
 });
 
@@ -53,6 +62,120 @@ describe("sensors", { timeout: 30_000 }, () => {
     // Qualification is evidence from release/CI runs, absent on other hosts. It must not drive runtime health.
     expect(bridge.checks.some((check) => check.name.startsWith("provider-qualification"))).toBe(false);
     db.close();
+  });
+
+  it.each([
+    { environment: "nspawn", ufwActive: false, status: "green", hostManaged: true },
+    { environment: "host", ufwActive: true, status: "green", hostManaged: false },
+    { environment: "host", ufwActive: false, status: "amber", hostManaged: false },
+    { environment: "probe-failed", ufwActive: false, status: "amber", hostManaged: false },
+    { environment: "empty-probe", ufwActive: false, status: "amber", hostManaged: false },
+  ])("reports the firewall truthfully for $environment with local UFW active=$ufwActive", async ({ environment, ufwActive, status, hostManaged }) => {
+    const actual = childProcess.execSync;
+    const probe = vi.spyOn(childProcess, "execSync").mockImplementation(((command: string, options: Parameters<typeof childProcess.execSync>[1]) => {
+      if (command === "systemd-detect-virt --container") {
+        if (environment === "nspawn") return Buffer.from("systemd-nspawn\n");
+        if (environment === "empty-probe") return Buffer.from("");
+        if (environment === "host") throw Object.assign(new Error("not a container"), { status: 1 });
+        throw Object.assign(new Error("could not execute probe"), { code: "ENOENT" });
+      }
+      if (command === "systemctl is-active ufw") {
+        if (ufwActive) return Buffer.from("active\n");
+        throw Object.assign(new Error("inactive or missing"), { status: 4 });
+      }
+      return actual(command, options);
+    }) as typeof childProcess.execSync);
+    const report = await new ServerSensor(temporary("absent-apt-check")).check();
+    const firewall = report.checks.find((check) => check.name === "firewall");
+    expect(firewall).toMatchObject({ status });
+    if (hostManaged) {
+      expect(firewall?.message).toContain("managed by host");
+      expect(firewall?.message).toContain("host status not checked");
+      expect(probe.mock.calls.some(([command]) => command === "systemctl is-active ufw")).toBe(false);
+    } else {
+      expect(firewall?.message).not.toContain("managed by host");
+      expect(probe.mock.calls.some(([command]) => command === "systemctl is-active ufw")).toBe(true);
+    }
+  });
+
+  it.each([
+    { type: 0x01021994, sizeMiB: 96, freeMiB: 74, status: "green" },
+    { type: 0x01021994, sizeMiB: 96, freeMiB: 10, status: "amber" },
+    { type: 0x01021994, sizeMiB: 96, freeMiB: 1, status: "red" },
+    { type: 0x01021994, sizeMiB: 96, freeMiB: 0, status: "red" },
+    { type: 0x01021994, sizeMiB: 16384, freeMiB: 600, status: "amber" },
+    { type: 0x01021994, sizeMiB: 32768, freeMiB: 3072, status: "green" },
+    { type: 0xef53, sizeMiB: 16384, freeMiB: 409, status: "red" },
+    { type: 0xef53, sizeMiB: 16384, freeMiB: 480, status: "amber" },
+    { type: 0xef53, sizeMiB: 16384, freeMiB: 1024, status: "amber" },
+    { type: 0xef53, sizeMiB: 16384, freeMiB: 2048, status: "green" },
+    { type: 0xef53, sizeMiB: 96, freeMiB: 74, status: "red" },
+  ])("checks real filesystem type $type: $freeMiB MiB available of $sizeMiB MiB", async ({ type, sizeMiB, freeMiB, status }) => {
+    const actual = fs.statfsSync;
+    vi.spyOn(fs, "statfsSync").mockImplementation(((path: fs.PathLike) => {
+      if (["/", "/tmp", os.homedir()].includes(String(path))) {
+        return { type, bsize: 4096, blocks: sizeMiB * 256, bavail: freeMiB * 256, bfree: freeMiB * 256, files: 1000, ffree: 1000 };
+      }
+      return actual(path);
+    }) as typeof fs.statfsSync);
+    const report = await new ServerSensor(temporary("absent-apt-check")).check();
+    const diskChecks = report.checks.filter((check) => ["disk-space", "disk-space-tmp", "disk-space-home"].includes(check.name));
+    expect(diskChecks).toHaveLength(3);
+    for (const check of diskChecks) {
+      expect(check.status).toBe(status);
+      if (type === 0x01021994) {
+        expect(check.message).toContain(`${freeMiB} MiB free`);
+        expect(check.message).toContain(`${sizeMiB} MiB`);
+      }
+    }
+  });
+
+  it("uses each guest mount's own filesystem type and available capacity", async () => {
+    const fixtures = {
+      "/": { type: 0xef53, blocks: 16384 * 256, bavail: 3072 * 256 },
+      "/tmp": { type: 0x01021994, blocks: 96 * 256, bavail: 74 * 256 },
+      [os.homedir()]: { type: 0xef53, blocks: 16384 * 256, bavail: 409 * 256 },
+    };
+    const actual = fs.statfsSync;
+    vi.spyOn(fs, "statfsSync").mockImplementation(((path: fs.PathLike) => {
+      const fixture = fixtures[String(path)];
+      return fixture ? { ...fixture, bsize: 4096, bfree: fixture.bavail, files: 1000, ffree: 1000 } : actual(path);
+    }) as typeof fs.statfsSync);
+    const report = await new ServerSensor(temporary("absent-apt-check")).check();
+    expect(report.checks.find((check) => check.name === "disk-space")).toMatchObject({ status: "green", value: 3 });
+    expect(report.checks.find((check) => check.name === "disk-space-tmp")).toMatchObject({ status: "green", value: 74 / 1024 });
+    expect(report.checks.find((check) => check.name === "disk-space-home")).toMatchObject({ status: "red", value: 0.4 });
+  });
+
+  it("checks the installed Cursor release link even when the managed service PATH omits it", async () => {
+    const home = fs.mkdtempSync(join(tmpdir(), "cursor-sensor-home-"));
+    const managed = join(home, ".local", "bin", "cursor-agent");
+    const path = join(home, "path");
+    try {
+      fs.mkdirSync(path);
+      fs.mkdirSync(join(home, ".local", "bin"), { recursive: true });
+      const binary = join(home, "locked-cursor-binary");
+      writeFileSync(binary, `#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = "--version" ] || exit 2\nprintf '%s\\n' '${CURSOR_ACP_VERSION}'\n`);
+      chmodSync(binary, 0o755);
+      fs.symlinkSync(binary, managed);
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("PATH", path);
+      vi.stubEnv("CURSOR_ACP_COMMAND", undefined);
+      const report = await new AgentBridgeSensor().check();
+      expect(report.checks.find((check) => check.name === "cli-update-cursor")).toMatchObject({
+        status: "green",
+        message: expect.stringContaining(CURSOR_ACP_VERSION),
+      });
+      expect(resolveProviderRuntime("cursor").executable).toBe(managed);
+      expect(resolveProviderRuntime("cursor", { HOME: home, CURSOR_ACP_COMMAND: "/explicit/cursor-agent" }).executable).toBe("/explicit/cursor-agent");
+      rmSync(managed);
+      expect(resolveProviderRuntime("cursor").executable).toBe("cursor-agent");
+      const missing = await new AgentBridgeSensor().check();
+      expect(missing.checks.find((check) => check.name === "cli-update-cursor")?.status).toBe("red");
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("reports a missing DB handle instead of claiming a successful read", async () => {
