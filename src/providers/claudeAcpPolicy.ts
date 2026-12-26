@@ -10,6 +10,7 @@ import {
   CLAUDE_OAUTH_REFRESH_CONTENTION_MARKER,
   isClaudeOAuthRefreshContention,
 } from "./errorClassification.js";
+import { createToolActivityProjector } from "./acpAnswerPreview.js";
 import { createStreamingSecretRedactor } from "./streamingSecretRedactor.js";
 import type { ProviderInvocationRequest } from "./types.js";
 import { resolveClaudeAcpArgs, resolveClaudeAcpCommand } from "./claudeAcpConfig.js";
@@ -122,12 +123,14 @@ function sessionSettings(
 export function createClaudeAcpAnswerPreview(
   onAnswerDelta: (text: string) => void,
   secrets: readonly string[],
+  onCommentary?: (text: string | null, messageKey?: string) => void,
 ): AcpAnswerPreview {
   const redactor = createStreamingSecretRedactor(secrets);
   const nextText = createLogicalPreviewTextStream();
   let pending = "";
   let normalAnswer = false;
   let suppressTurn = false;
+  const activity = createToolActivityProjector("description", secrets, onCommentary);
   const target = CLAUDE_REFRESH_DIAGNOSTIC_PREFIX.toLowerCase();
 
   const emit = (text: string): void => {
@@ -145,11 +148,13 @@ export function createClaudeAcpAnswerPreview(
     const candidate = pending.trimStart().toLowerCase();
     if (candidate === target || candidate.startsWith(target)) {
       suppressTurn = true;
+      activity.finish();
       pending = "";
       return;
     }
     if (target.startsWith(candidate)) return;
     normalAnswer = true;
+    activity.finish();
     emit(pending);
     pending = "";
   };
@@ -158,10 +163,13 @@ export function createClaudeAcpAnswerPreview(
     observe(event: AcpRetainedEvent): void {
       if (event.presentationSuppressed || event.kind !== "session_update" || event.channel !== "live" || !event.notification) return;
       if (event.acpSessionId && event.notification.sessionId !== event.acpSessionId) return;
-      const text = nextText(event.notification.update);
+      const update = event.notification.update;
+      if (!normalAnswer && !suppressTurn) activity.observe(update);
+      const text = nextText(update);
       if (text) observeText(text);
     },
     finish(stopReason: string): void {
+      activity.finish();
       if (stopReason === "cancelled" || suppressTurn) return;
       if (!normalAnswer && pending) {
         normalAnswer = true;

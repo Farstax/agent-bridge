@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import type { ContentBlock } from "@agentclientprotocol/sdk/unstable";
 import { nodeStdioStream, runAcpTurn } from "../acp/index.js";
-import { createLogicalPreviewTextStream } from "../acp/logicalMessages.js";
+import { createStandardAnswerPreview } from "./acpAnswerPreview.js";
 import type { AcpRetainedEvent, AcpSessionConfigRequest, AcpTurnInput, AcpTurnResult } from "../acp/client.js";
 import { replaceAcpSessionConfigSnapshot } from "../acp/sessionConfig.js";
 import { isAbortRequested, runSupervisedStdioSession } from "../cliSupervisor.js";
@@ -92,7 +92,7 @@ export interface AcpProviderPolicy {
     readonly createPreview?: (
       onAnswerDelta: (text: string) => void,
       secrets: readonly string[],
-      onCommentary?: (text: string, messageKey?: string) => void,
+      onCommentary?: (text: string | null, messageKey?: string) => void,
     ) => AcpAnswerPreview;
   };
   /** Provider-owned child environment policy applied by the shared supervisor path. */
@@ -550,30 +550,6 @@ export function acpTurnResultToCliResult(
   };
 }
 
-function createStandardAnswerPreview(
-  onAnswerDelta: (text: string) => void,
-  secrets: readonly string[],
-): AcpAnswerPreview {
-  const redactor = createStreamingSecretRedactor(secrets);
-  const nextText = createLogicalPreviewTextStream();
-  return {
-    observe(event): void {
-      if (event.presentationSuppressed) return;
-      if (event.kind !== "session_update" || event.channel !== "live" || !event.notification) return;
-      if (event.acpSessionId && event.notification.sessionId !== event.acpSessionId) return;
-      const text = nextText(event.notification.update);
-      if (!text) return;
-      const safe = redactor.push(text);
-      if (safe) onAnswerDelta(safe);
-    },
-    finish(stopReason): void {
-      if (stopReason === "cancelled") return;
-      const safe = redactor.flush();
-      if (safe) onAnswerDelta(safe);
-    },
-  };
-}
-
 export async function runResolvedAcpProviderTurn(
   policy: AcpProviderPolicy,
   runtime: ResolvedProviderRuntime,
@@ -615,9 +591,9 @@ export async function runResolvedAcpProviderTurn(
   const redactionEnv = { ...process.env, ...contextEnv };
   const secretValues = getProviderApiKeySecretValues(redactionEnv);
   const liveRedactor = createStreamingSecretRedactor(secretValues);
-  const newAnswerPreview = () => options.onAnswerDelta && runtime.provisionalAnswers
-    ? (policy.presentation.createPreview?.(options.onAnswerDelta, secretValues, options.onInterimCommentary)
-      ?? createStandardAnswerPreview(options.onAnswerDelta, secretValues))
+  const newAnswerPreview = () => (options.onAnswerDelta || (options.onInterimCommentary && policy.presentation.createPreview)) && runtime.provisionalAnswers
+    ? (policy.presentation.createPreview?.(options.onAnswerDelta ?? (() => {}), secretValues, options.onInterimCommentary)
+      ?? createStandardAnswerPreview(options.onAnswerDelta ?? (() => {}), secretValues))
     : null;
   let answerPreview = newAnswerPreview();
   const activityProjector = options.onProgress?.activity && policy.createActivityProjector

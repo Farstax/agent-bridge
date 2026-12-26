@@ -81,6 +81,27 @@ describe("database schema versioning", { timeout: 15_000 }, () => {
     }
   });
 
+  it("upgrades an existing v30 event store to indexed Run reads and preserves inserts after reopen", () => {
+    const fixture = tempDbPath("event-index");
+    try {
+      const old = openDb(fixture.path);
+      old.raw.exec("DROP INDEX IF EXISTS bridge_events_run_seq; PRAGMA user_version = 30");
+      old.raw.prepare("INSERT INTO bridge_runs (run_id, chat_id, bot, status, started_at) VALUES (?, ?, ?, ?, ?)").run("run", "chat", "claude", "done", "now");
+      old.insertEvent("run", 2, "fixture", "now", { value: 2 });
+      old.insertEvent("run", 1, "fixture", "now", { value: 1 });
+      old.close();
+      const migrated = openDb(fixture.path);
+      const plan = migrated.raw.prepare("EXPLAIN QUERY PLAN SELECT * FROM bridge_events WHERE run_id = ? ORDER BY seq ASC").all("run");
+      expect(JSON.stringify(plan)).toContain("USING INDEX bridge_events_run_seq");
+      expect(migrated.getEventsForRun("run").map(row => row.seq)).toEqual([1, 2]);
+      migrated.insertEvent("run", 3, "fixture", "now", { value: 3 });
+      migrated.close();
+      const reopened = openDb(fixture.path);
+      expect(reopened.getEventsForRun("run").map(row => row.seq)).toEqual([1, 2, 3]);
+      reopened.close();
+    } finally { rmSync(fixture.dir, { recursive: true, force: true }); }
+  });
+
   it("preserves scoped OpenCode failure recovery using the existing provider-state schema", () => {
     const db = openDb(":memory:");
     try {

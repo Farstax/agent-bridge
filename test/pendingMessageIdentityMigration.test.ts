@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { applyMigrations, CURRENT_SCHEMA_VERSION } from "../src/db/schema.js";
 import { applyPendingMessageIdentityMigration } from "../src/db/pendingMessageIdentityMigration.js";
 import { applyPendingMessageIdentityRepairMigration } from "../src/db/pendingMessageIdentityRepairMigration.js";
+import { applyLegacyCompatibleBaseline } from "../src/db/legacyBaselineMigration.js";
 import { openDb } from "../src/db.js";
 
 const DISCORD_18_DIGIT_ID = "123456789012345678";
@@ -13,6 +14,28 @@ const DISCORD_USER_ID = "3234567890123456789";
 function columnTypes(db: Database.Database): Map<string, string> {
   const columns = db.prepare("PRAGMA table_info(pending_messages)").all() as Array<{ name: string; type: string }>;
   return new Map(columns.map((column) => [column.name, column.type.toUpperCase()]));
+}
+
+// These minimal historical fixtures still need the common event tables from
+// schema v1: later registered migrations (e.g. v31) must not skip missing tables.
+function legacyQueueFixture(): Database.Database {
+  const raw = new Database(":memory:");
+  const baseline = new Database(":memory:");
+  try {
+    applyLegacyCompatibleBaseline(baseline);
+    // Reuse the real v1 DDL without introducing unrelated, partially migrated
+    // tables into this intentionally narrow pending-message fixture.
+    for (const name of ["bridge_runs", "bridge_events"]) {
+      const table = baseline.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) as { sql: string };
+      raw.exec(table.sql);
+    }
+    return raw;
+  } catch (error) {
+    raw.close();
+    throw error;
+  } finally {
+    baseline.close();
+  }
 }
 
 describe("pending message surface identities", () => {
@@ -71,7 +94,7 @@ describe("pending message surface identities", () => {
   });
 
   it("migrates exact legacy INTEGER identities without a JavaScript number round-trip", () => {
-    const raw = new Database(":memory:");
+    const raw = legacyQueueFixture();
     try {
       raw.exec(`
         CREATE TABLE pending_messages (
@@ -144,7 +167,7 @@ describe("pending message surface identities", () => {
       db.close();
     }
 
-    const raw = new Database(":memory:");
+    const raw = legacyQueueFixture();
     try {
       raw.exec(`
         CREATE TABLE pending_messages (
@@ -170,7 +193,7 @@ describe("pending message surface identities", () => {
   });
 
   it("repairs an already-v13 mixed queue without changing Discord text", () => {
-    const raw = new Database(":memory:");
+    const raw = legacyQueueFixture();
     try {
       raw.exec(`
         CREATE TABLE pending_messages (

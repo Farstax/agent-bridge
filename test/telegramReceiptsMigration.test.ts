@@ -48,6 +48,8 @@ describe("schema v27 Telegram polling receipts (#1221)", () => {
     expect(migrationGrowthClass(26)).toBe("copy");
     expect(migrationGrowthClass(27)).toBe("copy");
     expect(migrationGrowthClass(28)).toBe("copy");
-    expect(migrationGrowthClass(29)).toBe("none");
+    // The later event index conservatively reserves copy-class disk space.
+    expect(migrationGrowthClass(29)).toBe("copy");
+    expect(migrationGrowthClass(30)).toBe("copy");
   });
 });

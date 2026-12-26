@@ -28,7 +28,7 @@ import { applyRecoveryCopyIsolationMigration } from "./recoveryCopyIsolationMigr
 import { applyConversationDirectoriesMigration } from "./conversationDirectoriesMigration.js";
 
 /** The schema version reached after the complete registered migration plan. */
-export const CURRENT_SCHEMA_VERSION = 30;
+export const CURRENT_SCHEMA_VERSION = 31;
 
 export interface Migration {
   version: number;
@@ -47,7 +47,7 @@ const MIGRATION_GROWTH: Readonly<Record<number, "none" | "copy">> = {
   1: "copy", 2: "copy", 3: "copy", 4: "copy", 5: "copy", 6: "none",
   7: "copy", 8: "copy", 9: "copy", 10: "copy", 11: "copy", 12: "copy",
   13: "copy", 14: "copy", 15: "copy", 16: "copy", 17: "copy", 18: "copy",
-  19: "none", 20: "copy", 21: "none", 22: "none", 23: "none", 24: "none", 25: "none", 26: "none", 27: "copy", 28: "none", 29: "copy", 30: "none",
+  19: "none", 20: "copy", 21: "none", 22: "none", 23: "none", 24: "none", 25: "none", 26: "none", 27: "copy", 28: "none", 29: "copy", 30: "none", 31: "copy",
 };
 
 export function migrationGrowthClass(currentVersion: number): "none" | "copy" {
@@ -218,6 +218,7 @@ export function schemaTablesForRole(databaseRole = "shared"): readonly string[] 
  * Version 27 extends the existing event receipt source constraint to Telegram polling (#1221).
  * Version 28 correlates accepted queue rows and the existing lane acquisition to admitted Runs (#1169).
  * Version 29 permits collaboration operations in the existing event_receipts table (#1350).
+ * Version 31 indexes bridge_events by Run and sequence for ordered event reads.
  * Each step is transactional and user_version remains authoritative.
  */
 const DEFAULT_MIGRATIONS: readonly Migration[] = [
@@ -262,5 +263,8 @@ const DEFAULT_MIGRATIONS: readonly Migration[] = [
       CREATE INDEX workstream_change_expiry ON workstream_change_events(at_ms);
       INSERT INTO settings (key, value) VALUES ('workstream-event-epoch', lower(hex(randomblob(16))));
     `);
+  } },
+  { version: 31, name: "index-bridge-events-run-sequence", up: (db) => {
+    db.exec("CREATE INDEX IF NOT EXISTS bridge_events_run_seq ON bridge_events(run_id, seq)");
   } },
 ];

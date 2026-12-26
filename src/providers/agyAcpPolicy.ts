@@ -1,5 +1,6 @@
 import { acpSessionConfigIntents } from "../acp/sessionConfig.js";
 import type { AcpProviderPolicy, AcpProviderSessionSettings } from "./acpRuntime.js";
+import { createStandardAnswerPreview, createToolActivityProjector } from "./acpAnswerPreview.js";
 import { assertAgyAcpVersion, resolveAgyAcpArgs, resolveAgyAcpCommand } from "./agyAcpConfig.js";
 import type { ProviderInvocationRequest } from "./types.js";
 
@@ -38,6 +39,9 @@ export const agyAcpPolicy: AcpProviderPolicy = {
   steeringSupported: false,
   presentation: {
     provisionalAnswers: true,
+    createPreview: (onAnswerDelta, secrets, onCommentary) => createStandardAnswerPreview(
+      onAnswerDelta, secrets, createToolActivityProjector("toolSummary", secrets, onCommentary),
+    ),
   },
   resolveExecutable: resolveAgyAcpCommand,
   resolveArgs: (env, entry) => resolveAgyAcpArgs(env, entry),
