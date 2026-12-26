@@ -1,4 +1,5 @@
 import type { BridgeDb } from "../db.js";
+import { projectOutwardAttachmentMetadata, type OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
 import { listCollaborationMessages, type CollaborationQuestionView } from "../workstreamCollaboration.js";
 import { OUTWARD_USER_TURN_COLLABORATION_PREFIX, type CollaborationPromptOrigin } from "../repositories/conversationRepository.js";
@@ -13,6 +14,7 @@ type DisplayRecord = {
   createdAt: string;
   state: "pending" | "cancelled" | "failed";
   attachments: number;
+  attachmentMetadata?: OutwardAttachmentMetadata[];
   mcpOrigin?: string;
 };
 
@@ -21,13 +23,14 @@ function mcpPromptOrigin(name: string): CollaborationPromptOrigin {
 }
 
 /** Display evidence follows the existing queue snapshot, not a second admission record. */
-export function readQueuedMcpOrigin(db: BridgeDb, correlationKey: string): string | undefined {
+export function readQueuedPromptMetadata(db: BridgeDb, correlationKey: string): { mcpOrigin?: string; attachments?: OutwardAttachmentMetadata[] } {
   const raw = db.getSetting(keyFor(correlationKey));
-  if (raw === null) return undefined;
+  if (raw === null) return {};
   try {
-    const name = (JSON.parse(raw) as DisplayRecord)?.mcpOrigin;
-    return typeof name === "string" ? name : undefined;
-  } catch { return undefined; }
+    const record = JSON.parse(raw) as DisplayRecord;
+    return { mcpOrigin: typeof record?.mcpOrigin === "string" ? record.mcpOrigin : undefined,
+      attachments: projectOutwardAttachmentMetadata(record?.attachmentMetadata) };
+  } catch { return {}; }
 }
 
 /** Called within the existing accepted-turn or injected-turn transaction. */
@@ -36,13 +39,14 @@ export function recordOutwardMcpTurn(db: BridgeDb, turnId: number, name: string 
 }
 
 export function rememberQueuedDisplay(
-  db: BridgeDb, sessionId: string, requestId: string, text: string, attachments: number, mcpOrigin?: string,
+  db: BridgeDb, sessionId: string, requestId: string, text: string, attachments: number, mcpOrigin?: string, attachmentMetadata?: OutwardAttachmentMetadata[],
 ): void {
   const key = keyFor(`acp-request:${sessionId}:${requestId}`);
   // Called inside the same immediate transaction as queue admission.
   if (db.getSetting(key) !== null) return;
   db.setSetting(key, JSON.stringify({
     text, createdAt: new Date().toISOString(), state: "pending", attachments, mcpOrigin,
+    attachmentMetadata: projectOutwardAttachmentMetadata(attachmentMetadata),
   } satisfies DisplayRecord));
 }
 
@@ -77,6 +81,7 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
   admitted?: true;
   question?: CollaborationQuestionView;
   collaborationOrigin?: CollaborationPromptOrigin;
+  attachments?: OutwardAttachmentMetadata[];
 }> {
   const prefix = sessionPrefix(sessionId);
   const rows = db.raw.prepare(
@@ -84,6 +89,7 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
   ).all(prefix, `${prefix}\uffff`) as Array<{ key: string; value: string }>;
   const queued = rows.map(({ key, value }) => {
     const record = JSON.parse(value) as DisplayRecord;
+    const attachments = projectOutwardAttachmentMetadata(record.attachmentMetadata);
     return {
       id: `user-${key.slice(prefix.length)}`,
       role: "user" as const,
@@ -92,6 +98,7 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
       state: record.state,
       admitted: true as const,
       ...(typeof record.mcpOrigin === "string" ? { collaborationOrigin: mcpPromptOrigin(record.mcpOrigin) } : {}),
+      ...(attachments ? { attachments } : {}),
     };
   });
   // Shared-role database fixtures and installations have no outward sessions.

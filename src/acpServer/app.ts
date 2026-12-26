@@ -14,6 +14,7 @@ import type {
 import { OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type OutwardWorkstreamControl } from "./execution.js";
 import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
+import type { OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 import { listDeskArtifacts, listDeskArtifactsMany, readDeskArtifact, type DeskArtifact } from "./artifacts.js";
 import { WORKSTREAM_EVENT_NAMES, type WorkstreamChangeLog, type WorkstreamEventPoll } from "../repositories/workstreamChangeLog.js";
 import { readWorkspaceContext } from "../workspaceContext.js";
@@ -42,12 +43,12 @@ export interface OutwardAcpSessionStore {
   /** Durable Run authority for generated files. */
   isCompletedRun?(conversationId: string, runId: string): boolean;
   historyPage?(conversationId: string, beforeId?: number, limit?: number): {
-    turns: ReadonlyArray<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin }>;
+    turns: ReadonlyArray<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin; attachments?: OutwardAttachmentMetadata[] }>;
     nextCursor: number | null;
     turnCount: number;
   };
   /** Display-only queued submissions and passive messages, never session/load replay. */
-  queuedDisplay?(sessionId: string): ReadonlyArray<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "pending" | "cancelled" | "failed" | "complete"; admitted?: true; collaborationOrigin?: CollaborationPromptOrigin; question?: CollaborationQuestionView }>;
+  queuedDisplay?(sessionId: string): ReadonlyArray<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "pending" | "cancelled" | "failed" | "complete"; admitted?: true; collaborationOrigin?: CollaborationPromptOrigin; question?: CollaborationQuestionView; attachments?: OutwardAttachmentMetadata[] }>;
   list?(cwd: string, options: { includeArchived?: boolean }): OutwardAcpSessionRecord[];
   update?(sessionId: string, change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null;
 }
@@ -279,14 +280,14 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           throw acp.RequestError.invalidParams({ field: "limit" }, "invalid history page size");
         }
         const page = sessions.historyPage(session.conversationId, beforeId as number | undefined, limit as number | undefined);
-        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true; collaborationOrigin?: CollaborationPromptOrigin; question?: CollaborationQuestionView }> = [];
+        const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true; collaborationOrigin?: CollaborationPromptOrigin; question?: CollaborationQuestionView; attachments?: OutwardAttachmentMetadata[] }> = [];
         for (const turn of page.turns) {
           const id = `${session.sessionId}:${turn.role}:${turn.ordinal}`;
           const last = messages.at(-1);
           if (turn.role === "assistant" && last?.id === id) {
             last.text += (last.text && turn.text ? ACP_MESSAGE_SEPARATOR : "") + turn.text;
             last.createdAt = turn.createdAt;
-          } else messages.push({ id, role: turn.role, text: turn.text, createdAt: turn.createdAt, state: "complete", ...(turn.role === "user" && turn.operationId ? { operationId: turn.operationId } : {}), ...(turn.role === "user" && turn.collaborationOrigin ? { collaborationOrigin: turn.collaborationOrigin } : {}) });
+          } else messages.push({ id, role: turn.role, text: turn.text, createdAt: turn.createdAt, state: "complete", ...(turn.role === "user" && turn.operationId ? { operationId: turn.operationId } : {}), ...(turn.role === "user" && turn.collaborationOrigin ? { collaborationOrigin: turn.collaborationOrigin } : {}), ...(turn.role === "user" && turn.attachments ? { attachments: turn.attachments } : {}) });
         }
         // Display-only messages are separate from provider-facing conversation_turns.
         // Present it on the newest page; transcript cursors/ordinals remain unchanged.
@@ -516,12 +517,13 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       throw acp.RequestError.invalidParams({ field: "_meta.agent-bridge/request-id" }, "busy-message opt-in requires a stable request ID");
     }
     try {
-      return await stageOutwardAcpAttachments(authorizedCwd, ctx.params.prompt, (attachments, runId) => promptExecutor.execute({
+      return await stageOutwardAcpAttachments(authorizedCwd, ctx.params.prompt, (attachments, runId, attachmentMetadata) => promptExecutor.execute({
         session,
         prompt: attachments.length
           ? `${prompt}\n\n${attachments.map((path) => `[Attached file: ${basename(path)}]`).join("\n")}`
           : prompt,
         attachments,
+        attachmentMetadata,
         ...(runId ? { runId } : {}),
         signal: ctx.signal,
         deferCapacity: ctx.params._meta?.["agent-bridge/defer-capacity"] === 1,

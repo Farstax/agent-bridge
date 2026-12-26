@@ -6,9 +6,7 @@ import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 
-const MAX_FILES = 16;
-const MAX_FILE_BYTES = 16 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+import { MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 // A full Desk envelope expands to roughly 43 MiB in base64; allow bounded JSON/metadata overhead.
 export const OUTWARD_ACP_MAX_FRAME_BYTES = 48 * 1024 * 1024;
 const STALE_ATTACHMENT_AGE_MS = 24 * 60 * 60 * 1000;
@@ -115,13 +113,13 @@ function decodeBase64(value: string, maxBytes = MAX_FILE_BYTES): Buffer {
   return bytes;
 }
 
-type Payload = { name: string; bytes: Buffer };
+type Payload = { name: string; mimeType: string; bytes: Buffer };
 
 function payloadFor(block: ContentBlock, index: number, remainingBytes: number): Payload {
   if (block.type === "image") {
     const mimeType = block.mimeType.toLowerCase();
     if (mimeType !== "image/png" && mimeType !== "image/jpeg") throw new OutwardAttachmentValidationError(`unsupported attachment type: ${mimeType}`);
-    return { name: safeName(block.uri ?? undefined, mimeType, index), bytes: decodeBase64(block.data, Math.min(MAX_FILE_BYTES, remainingBytes)) };
+    return { name: safeName(block.uri ?? undefined, mimeType, index), mimeType, bytes: decodeBase64(block.data, Math.min(MAX_FILE_BYTES, remainingBytes)) };
   }
   if (block.type !== "resource") throw new OutwardAttachmentValidationError("unsupported ACP attachment block; embedded image or resource content is required");
   const resource = block.resource;
@@ -143,14 +141,14 @@ function payloadFor(block: ContentBlock, index: number, remainingBytes: number):
   const bytes = textResource
     ? Buffer.from(resource.text, "utf8")
     : decodeBase64(resource.blob, Math.min(MAX_FILE_BYTES, remainingBytes));
-  return { name: safeName(resource.uri, mimeType, index), bytes };
+  return { name: safeName(resource.uri, mimeType, index), mimeType, bytes };
 }
 
 /** Stage bounded embedded ACP files in a private task-owned directory and always remove it. */
 export async function stageOutwardAcpAttachments<T>(
   cwd: string,
   blocks: readonly ContentBlock[],
-  operation: (paths: string[], runId?: string) => Promise<T>,
+  operation: (paths: string[], runId?: string, metadata?: OutwardAttachmentMetadata[]) => Promise<T>,
 ): Promise<T> {
   // resource_link is a metadata-only prompt block handled by promptText(); it
   // is never fetched or staged as a file. Only embedded payload blocks enter
@@ -181,7 +179,11 @@ export async function stageOutwardAcpAttachments<T>(
       await writeFile(path, payload.bytes, { flag: "wx", mode: 0o600 });
       paths.push(path);
     }
-    return await operation(paths, runId);
+    // Use the staged, sanitized basename without its deterministic collision prefix.
+    // The decoded length, never a client size hint, is the retained size.
+    return await operation(paths, runId, payloads.map(({ name, mimeType, bytes }) => ({
+      name: name.slice(3), mimeType, size: bytes.byteLength,
+    })));
   } finally {
     await rm(staging, { recursive: true, force: true });
   }

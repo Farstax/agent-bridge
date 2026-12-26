@@ -1933,7 +1933,11 @@ describe("outward ACP durable queue ownership", () => {
       (key, disposition) => recovered.projectQueueDisposition(key, disposition));
     try {
       await vi.waitFor(() => expect(f.ran).toContain("A active"));
-      await f.executor.execute(base(f.session, "B queued", { busyMessages: true, requestId: "B" }));
+      await stageOutwardAcpAttachments(f.root, [
+        { type: "resource", resource: { uri: "file:///resume.txt", mimeType: "text/plain", text: "retained queued bytes" } },
+      ], (attachments, _runId, attachmentMetadata) => f.executor.execute(base(f.session, "B queued", {
+        busyMessages: true, requestId: "B", attachments, attachmentMetadata,
+      })));
       await f.executor.execute(base(f.session, "C queued", { busyMessages: true, requestId: "C" }));
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(2);
       const stopping = f.executor.shutdown();
@@ -1946,6 +1950,8 @@ describe("outward ACP durable queue ownership", () => {
         db: f.db, providerChain: ["codex"], lookupSession: (id) => new OutwardAcpSessionRepository(f.db.raw).get(id),
         createEngine: () => ({ executeSurfaceNeutralTurn: async (input) => {
           restarted.push(input.prompt);
+          expect((input.attachments ?? []).map(path => readFileSync(path, "utf8")))
+            .toEqual(input.prompt === "B queued" ? ["retained queued bytes"] : []);
           input.collect(eventType.runStarted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
             chatKey: input.chatKey, command: "fake", cwd: f.root, model: null }));
           input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId),
@@ -1955,6 +1961,11 @@ describe("outward ACP durable queue ownership", () => {
       });
       await core.recoverPendingQueue(f.session.conversationId);
       expect(restarted).toEqual(["B queued", "C queued"]);
+      expect(f.db.getConvHistoryPage(f.session.conversationId, 50, undefined, OUTWARD_ACP_SURFACE).turns.filter(turn => turn.role === "user").map(turn => [turn.operationId, turn.attachments])).toEqual([
+        [undefined, undefined],
+        ["B", [{ name: "resume.txt", mimeType: "text/plain", size: Buffer.byteLength("retained queued bytes") }]],
+        ["C", undefined],
+      ]);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
     } finally { release(); await f.executor.shutdown(); if (recovered!) await recovered.shutdown(); f.cleanup(); }
   }, 10_000);

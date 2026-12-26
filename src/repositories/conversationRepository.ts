@@ -1,6 +1,8 @@
 import type Database from "better-sqlite3";
+import { projectOutwardAttachmentMetadata, type OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 
 export const OUTWARD_USER_TURN_OPERATION_PREFIX = "outward-user-turn-operation:v1:";
+export const OUTWARD_USER_TURN_ATTACHMENTS_PREFIX = "outward-user-turn-attachments:v1:";
 export const OUTWARD_USER_TURN_COLLABORATION_PREFIX = "outward-user-turn-collaboration:v1:";
 
 /** Presentation-only provenance of an independently accepted agent prompt. */
@@ -266,7 +268,7 @@ export class ConversationRepository {
 
   /** Read-only keyset pages of complete outward Workstream exchanges. Cursor is an exclusive durable row ID. */
   getConvHistoryPage(chatKey: string, limit: number, beforeId?: number, surfaceIdentity?: string): {
-    turns: Array<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin }>;
+    turns: Array<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin; attachments?: OutwardAttachmentMetadata[] }>;
     nextCursor: number | null;
     turnCount: number;
   } {
@@ -303,9 +305,16 @@ export class ConversationRepository {
         ? (readOperation.get(OUTWARD_USER_TURN_COLLABORATION_PREFIX + row.id) as { value: string } | undefined)?.value
         : undefined;
       const collaborationOrigin = collaboration ? this.projectCollaborationOrigin(chatKey, collaboration) : undefined;
+      const savedAttachments = row.role === "user" && surface === "acp:outward" && row.surface_identity === surface
+        ? (readOperation.get(OUTWARD_USER_TURN_ATTACHMENTS_PREFIX + row.id) as { value: string } | undefined)?.value
+        : undefined;
+      let attachments: OutwardAttachmentMetadata[] | undefined;
+      if (savedAttachments) {
+        try { attachments = projectOutwardAttachmentMetadata(JSON.parse(savedAttachments)); } catch { /* legacy/unreadable metadata remains absent */ }
+      }
       return { id: row.id, role: row.role as "user" | "assistant", text: row.text,
         createdAt: row.created_at, ordinal, ...(operationId ? { operationId } : {}),
-        ...(collaborationOrigin ? { collaborationOrigin } : {}) };
+        ...(collaborationOrigin ? { collaborationOrigin } : {}), ...(attachments ? { attachments } : {}) };
     });
     return { turns, nextCursor: roots.length > limit ? firstId : null, turnCount: total.n };
   }

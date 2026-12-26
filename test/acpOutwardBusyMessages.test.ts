@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openDb } from "../src/db.js";
 import { cleanupStaleOutwardAcpAttachments } from "../src/acpServer/attachments.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
+import { OUTWARD_USER_TURN_ATTACHMENTS_PREFIX } from "../src/repositories/conversationRepository.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
 // Issue #1130 slice 1: outward ACP shares Bridge's durable admission, queue,
@@ -159,6 +160,12 @@ describe("outward ACP busy-message admission over real stdio", () => {
     try {
       expect(db.raw.prepare("SELECT text FROM conversation_turns WHERE role = 'user' ORDER BY id").all())
         .toEqual(["hold:original", "hold:second\n\n[Attached file: 01-first.txt]", "third instruction\n\n[Attached file: 01-second.txt]"].map((text) => ({ text })));
+      const conversationId = new OutwardAcpSessionRepository(db.raw).get(sid)!.conversationId;
+      expect(db.getConvHistoryPage(conversationId, 50, undefined, "acp:outward").turns.filter(item => item.role === "user").map(item => item.attachments)).toEqual([
+        undefined,
+        [{ name: "first.txt", mimeType: "text/plain", size: Buffer.byteLength("first amendment attachment") }],
+        [{ name: "second.txt", mimeType: "text/plain", size: Buffer.byteLength("second amendment attachment") }],
+      ]);
       expect(db.raw.prepare("SELECT status FROM bridge_runs ORDER BY rowid").all())
         .toEqual(["cancelled", "cancelled", "done"].map((status) => ({ status })));
       expect(db.raw.prepare("SELECT key FROM settings WHERE key GLOB 'augment-fallback:v1:*'").all()).toEqual([]);
@@ -407,6 +414,11 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(executions().filter((entry) => entry.prompt.startsWith("same request"))).toHaveLength(1);
     expect(executions()[1].attachments).toHaveLength(1);
     expect(["left body", "right body"]).toContain(executions()[1].attachments[0]);
+    const d = agent(); await d.initialize();
+    const page = (await d.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    expect(page.filter((message: any) => message.operationId === "raced-request")).toEqual([
+      expect.objectContaining({ role: "user", attachments: [{ name: "note.txt", mimeType: "text/plain", size: Buffer.byteLength(executions()[1].attachments[0]) }] }),
+    ]);
   }, 60000);
 
   it("does not queue a duplicate request that races the first direct Run", async () => {
@@ -647,7 +659,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(readdirSync(root).some((name) => name.startsWith(".agent-bridge-queued-attachments-"))).toBe(true);
     const queuedHistory = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
     expect(queuedHistory).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: `user-${requestId}`, text: expect.stringContaining("discarded queue item"), state: "pending", collaborationOrigin: { kind: "mcp", title: null } }),
+      expect.objectContaining({ id: `user-${requestId}`, text: expect.stringContaining("discarded queue item"), state: "pending", collaborationOrigin: { kind: "mcp", title: null }, attachments: [{ name: "stop.txt", mimeType: "text/plain", size: 17 }] }),
     ]));
 
     const c = agent(); await c.initialize();
@@ -658,7 +670,7 @@ describe("outward ACP busy-message admission over real stdio", () => {
     expect(readdirSync(root).some((name) => name.startsWith(".agent-bridge-queued-attachments-"))).toBe(false);
     const cancelledHistory = (await c.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
     expect(cancelledHistory).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: `user-${requestId}`, text: expect.stringContaining("discarded queue item"), state: "cancelled", collaborationOrigin: { kind: "mcp", title: null } }),
+      expect.objectContaining({ id: `user-${requestId}`, text: expect.stringContaining("discarded queue item"), state: "cancelled", collaborationOrigin: { kind: "mcp", title: null }, attachments: [{ name: "stop.txt", mimeType: "text/plain", size: 17 }] }),
     ]));
     const isolated = await session(c);
     const otherHistory = (await c.request("_agent-bridge/workstreams/history_page", { sessionId: isolated, cwd: root })).result.messages;
@@ -717,6 +729,65 @@ describe("outward ACP busy-message admission over real stdio", () => {
     const runs = executions();
     expect(runs).toHaveLength(1);
     expect(runs[0].attachments.map(body => body.length)).toEqual([bytes, bytes]);
+  }, 60000);
+
+  it("retains only bounded accepted attachment metadata across an ACP reconnect", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    const invalid = await prompt(a, sid, "", {}, [{ type: "image", mimeType: "image/png", data: "!" }]);
+    expect(invalid.error.code).toBe(-32602);
+    const text = "body of a private attachment: έ";
+    const blob = Buffer.from("body of another private attachment", "utf8");
+    const files = [
+      { type: "resource", resource: { uri: "file:///private/../report.txt?secret=secret-query", mimeType: "text/plain", text } },
+      { type: "resource", resource: { uri: "file:///another/report.txt", mimeType: "text/plain", blob: blob.toString("base64") } },
+      { type: "image", uri: "file:///%2Fetc%2Fpasswd.png", mimeType: "image/png", data: "AA==" },
+    ];
+    const response = await prompt(a, sid, "", { "agent-bridge/request-id": "attachment-only" }, files);
+    expect(response.error).toBeUndefined();
+    expect(response.result.stopReason).toBe("end_turn");
+    await prompt(a, sid, "regular text");
+    expect(readdirSync(root).filter(name => name.startsWith(".agent-bridge-attachments-"))).toEqual([]);
+    await a.close();
+    const b = agent(); await b.initialize();
+    const history = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    const user = history.find((message: any) => message.operationId === "attachment-only");
+    expect(user).toMatchObject({
+      role: "user", state: "complete",
+      text: "Please review the attached files.\n\n[Attached file: 01-report.txt]\n[Attached file: 02-report.txt]\n[Attached file: 03-_etc_passwd.png]",
+    });
+    const metadata = [
+      { name: "report.txt", mimeType: "text/plain", size: Buffer.byteLength(text) },
+      { name: "report.txt", mimeType: "text/plain", size: blob.length },
+      { name: "_etc_passwd.png", mimeType: "image/png", size: 1 },
+    ];
+    expect(user.attachments).toEqual(metadata);
+    expect(history.filter((message: any) => message.role === "user")).toHaveLength(2);
+    expect(history.filter((message: any) => message.operationId !== "attachment-only").every((message: any) => message.attachments === undefined)).toBe(true);
+    expect(JSON.stringify(history)).not.toContain(text);
+    expect(JSON.stringify(history)).not.toContain(blob.toString("base64"));
+    expect(JSON.stringify(history)).not.toContain("secret-query");
+    const store = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const settings = JSON.stringify(store.raw.prepare("SELECT value FROM settings").all());
+      expect(settings).not.toContain(text);
+      expect(settings).not.toContain(blob.toString("base64"));
+      expect(settings).not.toContain("secret-query");
+      const conversationId = new OutwardAcpSessionRepository(store.raw).get(sid)!.conversationId;
+      const turns = store.getConvHistoryPage(conversationId, 50, undefined, "acp:outward").turns;
+      const turn = turns.find((item) => item.operationId === "attachment-only")!;
+      expect(JSON.parse(store.getSetting(OUTWARD_USER_TURN_ATTACHMENTS_PREFIX + turn.id)!)).toEqual(metadata);
+      // Provider-facing history and unscoped/other-surface reads never gain this projection.
+      expect(store.getRecentConvTurns(conversationId, 50, undefined, "acp:outward").every((item) => !("attachments" in item))).toBe(true);
+      expect(store.getConvHistoryPage(conversationId, 50).turns.every((item) => item.attachments === undefined)).toBe(true);
+      // Malformed durable metadata is omitted, not interpreted as a filename or size.
+      store.setSetting(OUTWARD_USER_TURN_ATTACHMENTS_PREFIX + turn.id, JSON.stringify([{ name: "../../secret", mimeType: "text/plain", size: 1 }]));
+      expect(store.getConvHistoryPage(conversationId, 50, undefined, "acp:outward").turns.find((item) => item.id === turn.id)?.attachments).toBeUndefined();
+      store.setSetting(OUTWARD_USER_TURN_ATTACHMENTS_PREFIX + turn.id, JSON.stringify([{ name: "report.txt", mimeType: "text/plain", size: 16 * 1024 * 1024 + 1 }]));
+      expect(store.getConvHistoryPage(conversationId, 50, undefined, "acp:outward").turns.find((item) => item.id === turn.id)?.attachments).toBeUndefined();
+    } finally { store.close(); }
+    const isolated = await session(b);
+    expect((await b.request("_agent-bridge/workstreams/history_page", { sessionId: isolated, cwd: root })).result.messages).toEqual([]);
   }, 60000);
 
   it("retains queued attachments across the submitting connection and releases them after execution", async () => {
