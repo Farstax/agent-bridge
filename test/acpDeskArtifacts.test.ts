@@ -266,6 +266,35 @@ describe("outward ACP generated file handoff", () => {
     } finally { for (const dir of dirs) await cleanOutputDir(dir); }
   });
 
+  it("evicts an older recovered candidate before newer already-published files", async () => {
+    const conversation = `acp:${randomUUID()}`, oldRun = randomUUID(), now = Date.now();
+    const dirs: string[] = [];
+    const bytes = Buffer.alloc(8 * 1024 * 1024, 1);
+    try {
+      fixtureDb.insertRun(oldRun, { surfaceIdentity: "acp:outward", chatKey: conversation }, "codex");
+      const oldDir = await prepareOutputDir(conversation, "codex", oldRun); dirs.push(oldDir);
+      await writeFile(join(oldDir, "older.txt"), "old");
+      await retain(oldDir, conversation, oldRun, 0, fixtureDb, now - 1000);
+      const [older] = stagedDeskRunArtifacts(conversation, oldRun, fixtureDb);
+      // Other completed files fill the cap before this delayed candidate's
+      // terminal publication resumes.
+      for (let index = 0; index < 4; index++) {
+        const runId = randomUUID();
+        const dir = await prepareOutputDir(conversation, "codex", runId); dirs.push(dir);
+        await writeFile(join(dir, "a.png"), bytes); await writeFile(join(dir, "b.png"), bytes);
+        await retainDeskArtifacts(dir, conversation, runId, index + 1, fixtureDb, now + index);
+        await list(conversation, fixtureDb, now + index);
+      }
+      const prior = await list(conversation, fixtureDb, now + 4);
+      expect(prior).toHaveLength(8);
+      fixtureDb.updateRunCompleted(oldRun, "done", null);
+      const after = await list(conversation, fixtureDb, now + 4);
+      expect(after.find(item => item.id === older!.id)?.availability).toBe("evicted");
+      expect(after.filter(item => !item.availability)).toEqual(prior);
+      expect(await read(conversation, older!.id, fixtureDb, now + 4)).toMatchObject({ status: "evicted" });
+    } finally { for (const dir of dirs) await cleanOutputDir(dir); }
+  });
+
   it("enforces the guest cap across Workstreams and keeps the eviction reason durable", async () => {
     const bytes = Buffer.alloc(8 * 1024 * 1024, 1);
     const dirs: string[] = [];

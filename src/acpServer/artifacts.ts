@@ -319,8 +319,7 @@ function sweepAndPublish(db: BridgeDb, now: number): void {
     const bytes = (list: Entry[]) => list.reduce((sum, entry) => sum + entry.artifact.size, 0);
     const evictUntil = (scope: (entry: Entry) => boolean, cap: number) => {
       while (bytes(live.filter(scope)) > cap) {
-        const victim = live.find(entry => scope(entry) && canEvict(entry) && entry.stored !== candidate)
-          ?? live.find(entry => scope(entry) && canEvict(entry));
+        const victim = live.find(entry => scope(entry) && canEvict(entry));
         if (!victim) throw new Error("Desk artifact cap cannot be safely reclaimed");
         markUnavailable(victim, "evicted");
         live.splice(live.indexOf(victim), 1);
