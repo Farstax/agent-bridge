@@ -133,6 +133,33 @@ describe("normalized provider run telemetry", () => {
     });
   });
 
+  it.each(["resume", "load"] as const)("records numeric ACP setup durations for fresh and %s before prompt submission", async (resumption) => {
+    const pause = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    const peer = createFakeAcpAgent({ resume: resumption === "resume", loadSession: resumption === "load", onInitialize: pause, onSessionSystemPrompt: pause });
+    const base = { peer, cwd: process.cwd(), conversationId: "timing-private-id", prompt: "secret-prompt", executionMode: "trusted" as const };
+    const fresh = await runAcpTurn({ ...base, runId: "timing-fresh", existingAcpSessionId: null });
+    const turn = await runAcpTurn({ ...base, runId: "timing-resume", existingAcpSessionId: fresh.acpSessionId });
+    for (const [result, sessionMode] of [[fresh, "fresh"], [turn, resumption]] as const) {
+      const timing = acpTurnResultToCliResult("claude", result).telemetry?.acpSetupTiming;
+      expect(timing).toEqual({ sessionMode, initializeMs: expect.any(Number), sessionOpenMs: expect.any(Number), prePromptMs: expect.any(Number) });
+      expect(timing!.initializeMs).toBeGreaterThanOrEqual(20);
+      expect(timing!.sessionOpenMs).toBeGreaterThanOrEqual(20);
+      expect(timing!.prePromptMs).toBeGreaterThanOrEqual(timing!.initializeMs + timing!.sessionOpenMs - 1);
+      expect(JSON.stringify(timing)).not.toMatch(/secret-prompt|timing-private-id|acp-/);
+    }
+  });
+
+  it("does not report submitted-prompt setup timing on setup-only or early-cancelled turns", async () => {
+    const peer = createFakeAcpAgent();
+    const base = { peer, cwd: process.cwd(), conversationId: "setup-only", existingAcpSessionId: null,
+      prompt: "hello", executionMode: "trusted" as const };
+    const setup = await runAcpTurn({ ...base, runId: "setup", setupOnly: true });
+    expect(setup.setupTiming).toBeUndefined();
+    const cancelled = await runAcpTurn({ ...base, runId: "cancelled", abortRequested: () => true });
+    expect(cancelled.stopReason).toBe("cancelled");
+    expect(cancelled.setupTiming).toBeUndefined();
+  });
+
   it("persists actual pre-prompt and post-prompt context, observation time and cache writes on run.completed", async () => {
     const peer = createFakeAcpAgent({ resume: true, contextOnResume: { used: 8, size: 100_000 }, cachedWriteTokens: 3 });
     const base = { peer, cwd: process.cwd(), conversationId: "conv-usage", prompt: "hello", executionMode: "trusted" as const };
@@ -153,6 +180,7 @@ describe("normalized provider run telemetry", () => {
       store.finalize();
       const payload = JSON.parse(db.getEventsForRun(runId)[1].payload_json);
       expect(payload.telemetry).toMatchObject({
+        acpSetupTiming: { sessionMode: "resume", initializeMs: expect.any(Number), sessionOpenMs: expect.any(Number), prePromptMs: expect.any(Number) },
         contextStartTokens: 8,
         contextEndTokens: 12,
         contextWindowTokens: 100_000,

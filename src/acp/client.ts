@@ -15,6 +15,7 @@ import type {
   Usage,
 } from "@agentclientprotocol/sdk/unstable";
 import { Readable, Writable } from "node:stream";
+import type { AcpSetupTiming } from "../types.js";
 import { bridgeInitializeRequest } from "./capabilities.js";
 import { mapAcpPermissionRequest } from "./permissions.js";
 import { AcpReplayGate, liveDeliveryMessages, liveDeliveryText, type AcpObservedUpdate } from "./replay.js";
@@ -27,7 +28,7 @@ import {
   type AcpStaleSessionConfigValue,
 } from "./sessionConfig.js";
 
-export type AcpSessionMode = "fresh" | "load" | "resume";
+export type AcpSessionMode = AcpSetupTiming["sessionMode"];
 const ACP_SYSTEM_ERROR_DIAGNOSTIC_MAX_CHARS = 2_000;
 
 /**
@@ -216,6 +217,7 @@ export interface AcpTurnResult {
   /** Receipt time of the final *post-submission* context update, when observed. */
   readonly contextObservedAtMs?: number;
   readonly initialize: InitializeResponse;
+  readonly setupTiming?: AcpSetupTiming;
   /** Fresh session setup succeeded and stable text was omitted from the submitted turn. */
   readonly nativePromptUsed?: true;
 }
@@ -526,6 +528,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     throw new Error("ACP session id must not equal the Bridge conversation id");
   }
 
+  const setupStartedAt = performance.now();
   const gate = new AcpReplayGate();
   const trace = createAcpEventTrace(input.runId);
   const updates: TimestampedAcpUpdate[] = [];
@@ -650,6 +653,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
 
   const execute = async (agent: ClientContext): Promise<AcpTurnResult> => {
     const initialize = await agent.request(acp.methods.agent.initialize, bridgeInitializeRequest(input.providerId));
+    const initializeMs = Math.round(performance.now() - setupStartedAt);
     if (input.authenticateMethodId) {
       const method = initialize.authMethods?.find((candidate) => candidate.id === input.authenticateMethodId);
       if (!method) {
@@ -677,6 +681,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     let sessionMode: AcpSessionMode = "fresh";
     let setupState: SessionSetupState = {};
 
+    const sessionOpenStartedAt = performance.now();
     if (acpSessionId && agentSupportsResume(initialize)) {
       sessionMode = "resume";
       currentAcpSessionId = acpSessionId;
@@ -711,6 +716,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       currentAcpSessionId = acpSessionId;
       currentSessionMode = sessionMode;
     }
+
+    const sessionOpenMs = Math.round(performance.now() - sessionOpenStartedAt);
 
     if (!acpSessionId) throw new Error("ACP session id missing after session setup");
     // A load/resume may replay authoritative config_option_update notifications
@@ -798,6 +805,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     const contextUsageAtStart = contextUsageFrom(updates, acpSessionId)?.usage;
     const promptStartIndex = updates.length;
     // Evidence for recovery owners: from here the provider may have started the task.
+    const setupTiming = { sessionMode, initializeMs, sessionOpenMs, prePromptMs: Math.round(performance.now() - setupStartedAt) };
     promptSubmitted = true;
     input.onPromptSubmitted?.(acpSessionId);
     const requestPrompt = () => agent.request(acp.methods.agent.session.prompt, {
@@ -846,6 +854,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       contextUsageAtStart,
       contextUsage: contextAtEnd?.usage ?? contextUsageAtStart,
       contextObservedAtMs: contextAtEnd?.observedAtMs,
+      setupTiming,
       ...(nativePromptUsed ? { nativePromptUsed: true as const } : {}),
       initialize,
     };

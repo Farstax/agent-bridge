@@ -500,10 +500,11 @@ function telemetryFromAcpTurn(providerId: string, result: AcpTurnResult): RunTel
   const { usage, contextUsageAtStart: start, contextUsage, contextObservedAtMs } = result;
   const end = contextObservedAtMs === undefined ? undefined : contextUsage;
   const window = end?.size ?? start?.size;
-  if (!usage && window === undefined && !result.nativePromptUsed) return undefined;
+  if (!usage && window === undefined && !result.nativePromptUsed && !result.setupTiming) return undefined;
   const cacheWrites = usage?.cachedWriteTokens;
   return {
     provider: providerBotKind(providerId),
+    ...(result.setupTiming ? { acpSetupTiming: result.setupTiming } : {}),
     // Native-only fresh text is not a full seed in retained user history.
     // Reuse the existing cadence witness refusal, since changed native
     // instructions can be delayed after a restart/resume.
