@@ -361,7 +361,7 @@ jobs:
               const list = (env) => spawnSync("./bin/agent-bridge-workstream", ["list"], { env, encoding: "utf8", timeout: 30000 });
               const accepted = list(env);
               assert.equal(accepted.status, 0, accepted.stderr || String(accepted.error));
-              assert.deepEqual(JSON.parse(accepted.stdout), [{ sessionId: target.sessionId, title: null }]);
+              assert.deepEqual(JSON.parse(accepted.stdout), [{ sessionId: target.sessionId, title: null, provider: "codex", model: null, effort: null }]);
               const rejected = list({ ...env, AGENT_BRIDGE_LOCK_ACQUISITION_ID: "not-current" });
               assert.equal(rejected.status, 1, rejected.stderr || String(rejected.error));
               assert.match(rejected.stderr, /collaboration requires an active authorised outward Run/);
