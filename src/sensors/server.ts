@@ -25,6 +25,20 @@ export function readPressureAverage(pressure: string, window: "avg10" | "avg60" 
   return some ? Number(some[1]) : null;
 }
 
+// Only positive container detection can suppress the local UFW probe. A
+// missing/failed detector leaves the existing host check in force.
+function isContainer(): boolean {
+  try {
+    const kind = execSync("systemd-detect-virt --container", { stdio: ["ignore", "pipe", "ignore"], timeout: 1000 }).toString().trim();
+    return kind !== "" && kind !== "none";
+  } catch {
+    return false;
+  }
+}
+
+// Linux statfs identifies tmpfs directly, without relying on mount paths.
+const TMPFS_MAGIC = 0x01021994;
+
 export class ServerSensor implements Sensor {
   readonly id = "server";
   readonly label = "Server health";
@@ -198,17 +212,21 @@ export class ServerSensor implements Sensor {
     // ── Security Checks ──────────────────────────────────────────────────────
 
     // 6. Firewall (UFW) Status
+    const container = isContainer();
     let ufwStatus: "green" | "amber" = "green";
-    let ufwMsg = "UFW firewall is active";
-    try {
-      const output = execSync("systemctl is-active ufw", { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
-      if (output !== "active") {
+    let ufwMsg = "Firewall managed by host (host status not checked)";
+    if (!container) {
+      ufwMsg = "UFW firewall is active";
+      try {
+        const output = execSync("systemctl is-active ufw", { stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+        if (output !== "active") {
+          ufwStatus = "amber";
+          ufwMsg = `UFW firewall is inactive (status: ${output})`;
+        }
+      } catch {
         ufwStatus = "amber";
-        ufwMsg = `UFW firewall is inactive (status: ${output})`;
+        ufwMsg = "UFW firewall service check failed or inactive";
       }
-    } catch {
-      ufwStatus = "amber";
-      ufwMsg = "UFW firewall service check failed or inactive";
     }
     checks.push({
       name: "firewall",
@@ -281,52 +299,41 @@ export class ServerSensor implements Sensor {
       message: envMsg,
     });
 
-    // 9. Disk Space (root filesystem)
-    let diskStatus: "green" | "amber" | "red" = "green";
-    let diskMsg = "Disk space OK";
-    let diskFreeGB: number | undefined;
-    try {
-      const stats = statfsSync("/");
-      const freeBytes = stats.bavail * stats.bsize;
-      diskFreeGB = Math.round((freeBytes / (1024 ** 3)) * 10) / 10;
-      if (diskFreeGB < 0.5) {
-        diskStatus = "red";
-        diskMsg = `Only ${diskFreeGB} GB free on /`;
-      } else if (diskFreeGB < 2) {
-        diskStatus = "amber";
-        diskMsg = `${diskFreeGB} GB free on / (low)`;
-      } else {
-        diskMsg = `${diskFreeGB} GB free on /`;
-      }
-    } catch (err) {
-      diskStatus = "amber";
-      diskMsg = `Disk check failed: ${(err as Error).message}`;
-    }
-    checks.push({ name: "disk-space", status: diskStatus, message: diskMsg, value: diskFreeGB });
-
-    // 10. Disk Space — /tmp
-    for (const [mountLabel, mountPath] of [["disk-space-tmp", "/tmp"], ["disk-space-home", os.homedir()]] as [string, string][]) {
-      let mStatus: "green" | "amber" | "red" = "green";
-      let mMsg = `${mountPath} OK`;
-      let mFreeGB: number | undefined;
+    // 9–10. Disk Space (root, /tmp and home)
+    for (const [name, path] of [["disk-space", "/"], ["disk-space-tmp", "/tmp"], ["disk-space-home", os.homedir()]]) {
+      let status: "green" | "amber" | "red" = "green";
+      let message: string;
+      let freeGB: number | undefined;
       try {
-        const mStats = statfsSync(mountPath);
-        const mFreeBytes = mStats.bavail * mStats.bsize;
-        mFreeGB = Math.round((mFreeBytes / (1024 ** 3)) * 10) / 10;
-        if (mFreeGB < 0.5) {
-          mStatus = "red";
-          mMsg = `Only ${mFreeGB} GB free on ${mountPath}`;
-        } else if (mFreeGB < 2) {
-          mStatus = "amber";
-          mMsg = `${mFreeGB} GB free on ${mountPath} (low)`;
+        const stats = statfsSync(path);
+        const freeBytes = stats.bavail * stats.bsize;
+        freeGB = freeBytes / (1024 ** 3);
+        if (stats.type === TMPFS_MAGIC) {
+          const totalGB = stats.blocks * stats.bsize / (1024 ** 3);
+          // Small tmpfs mounts cannot meet the disk's absolute thresholds.
+          // Warn below 20% free, critically below 5%, capped at the original
+          // absolute thresholds so large tmpfs mounts still have useful limits.
+          if (freeGB === 0 || freeGB < Math.min(0.5, totalGB * 0.05)) status = "red";
+          else if (freeGB < Math.min(2, totalGB * 0.2)) status = "amber";
+          message = `${(freeBytes / 1024 ** 2).toFixed(0)} MiB free of ${(totalGB * 1024).toFixed(0)} MiB on ${path} (tmpfs)`;
         } else {
-          mMsg = `${mFreeGB} GB free on ${mountPath}`;
+          // Preserve the existing thresholds and rounded diagnostics for real disks.
+          freeGB = Math.round(freeGB * 10) / 10;
+          if (freeGB < 0.5) {
+            status = "red";
+            message = `Only ${freeGB} GB free on ${path}`;
+          } else if (freeGB < 2) {
+            status = "amber";
+            message = `${freeGB} GB free on ${path} (low)`;
+          } else {
+            message = `${freeGB} GB free on ${path}`;
+          }
         }
       } catch (err) {
-        mStatus = "amber";
-        mMsg = `${mountPath} disk check failed: ${(err as Error).message}`;
+        status = "amber";
+        message = `${path === "/" ? "Disk" : `${path} disk`} check failed: ${(err as Error).message}`;
       }
-      checks.push({ name: mountLabel, status: mStatus, message: mMsg, value: mFreeGB });
+      checks.push({ name, status, message, value: freeGB });
     }
 
     // 11. Inode Exhaustion (root filesystem)
@@ -429,7 +436,9 @@ export class ServerSensor implements Sensor {
       label: this.label,
       status: worst,
       checks,
-      summary: worst === "green" ? "Server stats and security policies nominal" : "Server resource or security policy warning",
+      summary: worst === "green"
+        ? (container ? "Guest checks nominal; host firewall not checked" : "Server stats and security policies nominal")
+        : "Server resource or security policy warning",
       timestamp: new Date().toISOString(),
     });
   }

@@ -17,10 +17,11 @@ Pinned Agy ACP distribution: official Registry `antigravity-acp@1.2.1`
 (`agy_acp_server.par` with args `--uid=`). The binary is not npm-bundled;
 ordinary Runs never download it. Set `AGY_ACP_COMMAND` to the installed
 server path.
-Pinned Cursor ACP distribution: release lock `cursor` 2026.09.23-86fc751
-(`cursor-agent acp`; binary 2026.09.23-86fc751). The Cursor CLI is not
-vendored into git or npm; ordinary Runs use `CURSOR_ACP_COMMAND` or PATH
-`cursor-agent`.
+Pinned Cursor ACP distribution: release lock `cursor` 2026.11.22-e9042b2
+(`cursor-agent acp`; binary 2026.11.22-e9042b2). The Cursor CLI is not
+vendored into git or npm; ordinary Runs use `CURSOR_ACP_COMMAND`, the
+installed `$HOME/.local/bin/cursor-agent` link, or PATH `cursor-agent`
+if that link is absent.
 
 ## Installation and update paths
 
@@ -191,14 +192,14 @@ Cursor uses the same managed ACP lifecycle as Codex and Claude. There is no
 native `cursor-agent -p --output-format json` invocation or parser path.
 
 ```bash
-CURSOR_ACP_COMMAND=...              # optional override of PATH `cursor-agent`
+CURSOR_ACP_COMMAND=...              # optional override of managed link or PATH `cursor-agent`
 CURSOR_ACP_ARGS=...                 # optional extra argv; default is `acp`
 ```
 
-The release locks Cursor `2026.09.23-86fc751` (binary archive
-`2026.09.23-86fc751`) and resolves the default executable as `cursor-agent`
-with args `acp`. Ordinary Runs authenticate with ACP `cursor_login` only when
-a cached Cursor login already exists at workspace-local
+The release locks Cursor `2026.11.22-e9042b2` (binary archive
+`2026.11.22-e9042b2`) and resolves the managed link even when the service
+PATH excludes `~/.local/bin`, with args `acp`. Ordinary Runs authenticate
+with ACP `cursor_login` only when a cached Cursor login already exists at workspace-local
 `~/.config/cursor/auth.json` or `~/.cursor/auth.json` --
 `authenticate({methodId:"cursor_login"})` blocks indefinitely with no cached
 login, so Agent Bridge never triggers it during an ordinary Run. Cached
