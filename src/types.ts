@@ -186,6 +186,17 @@ export interface RunTelemetryFallback {
   attempt: number;
 }
 
+/** ACP round trips observed by Bridge, not provider-internal phase timings. */
+export interface AcpSetupTiming {
+  sessionMode: "fresh" | "load" | "resume";
+  /** Elapsed from client turn entry through initialize response. */
+  initializeMs: number;
+  /** Elapsed for the session/new, load or resume RPC and local setup processing. */
+  sessionOpenMs: number;
+  /** Total client turn entry to submission boundary, including settings/quota checks. */
+  prePromptMs: number;
+}
+
 export interface RunTelemetry {
   provider: RouteableBotKind;
   model?: string | null;
@@ -208,6 +219,8 @@ export interface RunTelemetry {
   costUsd?: number;
   durationMs?: number;
   providerDurationMs?: number;
+  /** Timings for the most recent observed ACP prompt with a terminal response. */
+  acpSetupTiming?: AcpSetupTiming;
   providerApiDurationMs?: number;
   turns?: number;
   stopReason?: string;
