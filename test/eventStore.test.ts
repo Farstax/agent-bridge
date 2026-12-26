@@ -116,7 +116,7 @@ describe("EventStore", () => {
       db.setSetting("outward-stop-fence:" + origin.chatKey, "stopping");
       const result = JSON.parse(requestWorkstreamCollaboration([command], env));
       if (command === "list") {
-        expect(result).toEqual([{ sessionId: target.sessionId, title: null }]);
+        expect(result).toEqual([{ sessionId: target.sessionId, title: null, provider: "codex", model: null, effort: null }]);
       } else {
         expect(result).toEqual([expect.objectContaining({ id: "collaboration-report:" + task.receiptId,
           text: expect.stringContaining("review result marker") })]);
@@ -150,7 +150,7 @@ describe("EventStore", () => {
     const originLane = db.acquireLock(originIdentity.surfaceIdentity, originIdentity.chatKey)!;
     new EventStore(db, originIdentity).admitRun("origin-run", source.conversationId, "codex", { handle: originLane, ids: [] });
     const authority = { runId: "origin-run", provider: "codex", lane: originLane, sessionId: source.sessionId };
-    expect(discoverWorkstreams(db, authority)).toEqual([{ sessionId: target.sessionId, title: null }]);
+    expect(discoverWorkstreams(db, authority)).toEqual([{ sessionId: target.sessionId, title: null, provider: "codex", model: null, effort: null }]);
     const request = { operationId: "review-1", targetSessionId: target.sessionId, prompt: "review the changes" };
     expect(() => delegateWorkstream(db, { ...authority, lane: { ...originLane, acquisitionId: "forged" } }, request)).toThrow(/active authorised/);
     expect(() => delegateWorkstream(db, authority, { ...request, targetSessionId: "other-workspace" })).toThrow(/destination/);
@@ -162,7 +162,7 @@ describe("EventStore", () => {
       AGENT_BRIDGE_LOCK_SERVICE_ID: originLane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: originLane.runId,
       AGENT_BRIDGE_LOCK_ACQUISITION_ID: originLane.acquisitionId,
     };
-    expect(JSON.parse(requestWorkstreamCollaboration(["list"], env))).toEqual([{ sessionId: target.sessionId, title: null }]);
+    expect(JSON.parse(requestWorkstreamCollaboration(["list"], env))).toEqual([{ sessionId: target.sessionId, title: null, provider: "codex", model: null, effort: null }]);
     const accepted = JSON.parse(requestWorkstreamCollaboration(["delegate", request.operationId, target.sessionId, request.prompt], env));
     const receipt = db.getEventReceipt(accepted.receiptId)!;
     expect(receipt).toMatchObject({ event_id: request.operationId, authority_scope: cwd });

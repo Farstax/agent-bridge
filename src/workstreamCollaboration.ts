@@ -19,9 +19,14 @@ import {
   type ConversationIdentity,
 } from "./conversationIdentity.js";
 import { TelegramChatDestinations } from "./telegramChatDestinations.js";
-import { createOutwardWorkstream, updateOutwardWorkstream, cleanupArchivedWorkstream, selectOutwardWorkstreamProvider, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
+import { createOutwardWorkstream, updateOutwardWorkstream, cleanupArchivedWorkstream, selectOutwardWorkstreamProvider, selectedOutwardWorkstreamProvider, withIdleOutwardWorkstreamLane, titleParam, MANAGED_WORKSTREAM_LIMIT } from "./acpServer/workstreamLifecycle.js";
 import { lookupProviderSession, persistProviderSession, clearWorkstreamTaskSessions } from "./providers/sessionRuntime.js";
 import { deleteConversationDirectory } from "./conversationDirectory.js";
+import { readModelPreference } from "./bridge.js";
+import { resolveEffortPreference } from "./effort.js";
+import { buildAcpTelegramConfigCallbackData } from "./acp/telegramConfigCallback.js";
+import { getCachedAvailableCliKinds, commandExistsOnPath } from "./interactiveCliAuth.js";
+import { selectWorkstreamSetting, observedWorkstreamSetting, outwardCommandConfig } from "./acpServer/workstreamSettings.js";
 
 export interface CollaborationRunAuthority {
   runId: string;
@@ -204,15 +209,23 @@ function activeSource(db: BridgeDb, authority: CollaborationRunAuthority): Colla
   return source;
 }
 
-export function discoverWorkstreams(db: BridgeDb, authority: CollaborationRunAuthority): Array<{ sessionId: string; title: string | null }> {
+export function discoverWorkstreams(db: BridgeDb, authority: CollaborationRunAuthority, env: NodeJS.ProcessEnv = process.env): Array<{ sessionId: string; title: string | null; provider?: BotKind; model?: string | null; effort?: string | null }> {
   // Authority and discovery share one read snapshot, not the writer slot.
   return db.raw.transaction(() => {
     const source = activeSource(db, authority);
     const candidates = source.native
       ? [...new Map(nativeConversationsOnSurface(db, source.native.surfaceIdentity).filter(s => s.cwd === source.cwd).map(s => [s.sessionId, s])).values()]
       : new OutwardAcpSessionRepository(db.raw).list(source.cwd);
+    const chain = source.native ? null : configuredOutwardProviderChain(env);
     return candidates.filter(session => session.sessionId !== source.sessionId)
-      .map(session => ({ sessionId: session.sessionId, title: session.title ?? null }));
+      .map(session => {
+        const info = { sessionId: session.sessionId, title: session.title ?? null };
+        if (!chain) return info; // Native conversation management remains surface-owned.
+        const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+        const provider = selectedOutwardWorkstreamProvider(db, chain, session);
+        return { ...info, provider, model: readModelPreference(db, provider, identity).value,
+          effort: resolveEffortPreference(provider, db, env, identity).value };
+      });
   })();
 }
 
@@ -823,6 +836,54 @@ export async function deliverNativeCollaborationMessages(db: BridgeDb, surface: 
   }
 }
 
+type WorkstreamPreferences = { model?: string | null; effort?: string | null };
+
+function parseWorkstreamPreferences(raw: string | undefined): WorkstreamPreferences | undefined {
+  if (raw === undefined) return undefined;
+  const value = JSON.parse(raw);
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => key !== "model" && key !== "effort")) {
+    throw new Error("invalid Workstream preference JSON: use model and/or effort");
+  }
+  const preferences: WorkstreamPreferences = {};
+  for (const key of ["model", "effort"] as const) {
+    if (!(key in value)) continue;
+    const next = value[key];
+    if (next !== null && (typeof next !== "string" || !next.trim() || next.trim() !== next || next.length > 256)) {
+      throw new Error("invalid Workstream " + key + " preference");
+    }
+    preferences[key] = next;
+  }
+  return Object.keys(preferences).length ? preferences : undefined;
+}
+
+function configureWorkstreamPreferences(db: BridgeDb, authority: CollaborationRunAuthority, session: OutwardAcpSessionRecord,
+  provider: BotKind, preferences: WorkstreamPreferences, chain: readonly BotKind[], env: NodeJS.ProcessEnv): void {
+  // A provider child cannot prove the workspace's OpenCode credential mode:
+  // unrelated keys are stripped and even a native OpenCode Run suppresses its
+  // parent's OpenRouter key. Caller environment is not spending authority.
+  if (provider === "opencode") throw new Error("OpenCode preferences must be set in Desk; the Workstream helper cannot verify workspace spending authority");
+  if (!chain.includes(provider) || (authority.provider !== provider &&
+      !getCachedAvailableCliKinds({ env, homeDir: env.HOME, commandExists: command => commandExistsOnPath(command, env.PATH) }).has(provider))) {
+    throw new Error("provider is not available for Workstream preferences; verify connection in Desk");
+  }
+  const config = outwardCommandConfig(env.AGENT_BRIDGE_CONTEXT_DB!, env);
+  withIdleOutwardWorkstreamLane(db, session, () => {
+    const choose = (name: "models" | "effort", value: string | null) => {
+      // Use the same cache-only choice proof as Desk's provider-targeted read,
+      // after a model change in this transaction, not an effort list observed
+      // for another model. A clear needs no catalogue.
+      const option = value === null ? undefined : observedWorkstreamSetting(db, config, session, name, provider).option;
+      if (value !== null && !option?.options?.some(candidate => candidate.value === value)) {
+        throw new Error("no recent provider observation offers this Workstream " + (name === "models" ? "model" : "effort") + "; list choices in Desk");
+      }
+      const token = value === null ? "workspace-default" : buildAcpTelegramConfigCallbackData(provider, name === "models" ? "model" : "thought_level", value);
+      selectWorkstreamSetting(db, config, session, name, provider, token, option);
+    };
+    if (preferences.model !== undefined) choose("models", preferences.model);
+    if (preferences.effort !== undefined) choose("effort", preferences.effort);
+  });
+}
+
 /** Agent management reuses ordinary session creation and the same fenced
  * Workstream controls as Desk; the receipt makes each command idempotent. */
 function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, args: string[], env: NodeJS.ProcessEnv): string {
@@ -832,15 +893,18 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
   const execute = () => {
     const source = activeSource(db, authority);
     if (source.native) throw new Error("native conversation management belongs to its existing surface");
-    const [command, operationId, targetOrTitle, titleOrProvider, providerArg] = args;
+    const [command, operationId, targetOrTitle, titleOrProvider] = args;
     if (!/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) throw new Error("invalid collaboration operation ID");
     const creating = command === "create";
     const archiving = command === "archive";
     const title = archiving ? undefined : titleParam({ title: creating ? targetOrTitle : titleOrProvider });
-    const provider = creating ? titleOrProvider : providerArg;
+    const optional = archiving ? [] : args.slice(creating ? 3 : 4);
+    const jsonOnly = optional.length === 1 && optional[0].trimStart().startsWith("{");
+    const provider = jsonOnly ? undefined : optional[0];
+    const preferences = parseWorkstreamPreferences(jsonOnly ? optional[0] : optional[1]);
     if (provider && !chain.includes(provider as BotKind)) throw new Error("provider is not configured for this workspace");
     const payload = { version: 1, source: endpoint(source),
-      ...(creating ? {} : { targetSessionId: targetOrTitle }), title, provider };
+      ...(creating ? {} : { targetSessionId: targetOrTitle }), title, provider, ...(preferences ? { preferences } : {}) };
     const idempotencyKey = WORKSTREAM_COLLABORATION_PREFIX + JSON.stringify([source.conversationId, operationId]);
     const prior = db.getEventReceiptByIdempotencyKey(idempotencyKey);
     if (prior) {
@@ -852,6 +916,7 @@ function manageWorkstream(db: BridgeDb, authority: CollaborationRunAuthority, ar
       ? (newSession = sessions.get(createOutwardWorkstream(sessions, source.cwd, MANAGED_WORKSTREAM_LIMIT))!)
       : authorisedTarget(db, source, targetOrTitle);
     if (provider) selectOutwardWorkstreamProvider(db, chain, session, provider);
+    if (preferences) configureWorkstreamPreferences(db, authority, session, selectedOutwardWorkstreamProvider(db, chain, session), preferences, chain, env);
     updateOutwardWorkstream(sessions, db, session, { title, ...(archiving ? { archived: true } : {}) });
     const now = new Date().toISOString();
     const { receipt, created } = db.admitEventReceipt({ event_id: operationId, source: "workstream-collaboration",
@@ -902,13 +967,13 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
   const db = new BridgeDb(raw, { serviceId: "workstream-collaboration-helper", runId: authority.runId, leaseMs: 90_000 });
   try {
     const [command, operationId, targetSessionId, prompt] = args;
-    if (command === "list" && args.length === 1) return JSON.stringify(discoverWorkstreams(db, authority));
+    if (command === "list" && args.length === 1) return JSON.stringify(discoverWorkstreams(db, authority, env));
     if (command === "inbox" && args.length === 1) {
       // The read-only authority check and report projection share one snapshot.
       return JSON.stringify(db.raw.transaction(() => listCollaborationMessages(db, activeSource(db, authority)))());
     }
-    if ((command === "create" && (args.length === 3 || args.length === 4)) ||
-        (command === "configure" && (args.length === 4 || args.length === 5)) ||
+    if ((command === "create" && args.length >= 3 && args.length <= 5) ||
+        (command === "configure" && args.length >= 4 && args.length <= 6) ||
         (command === "archive" && args.length === 3)) return manageWorkstream(db, authority, args, env);
     const receipt = command === "delegate" && (args.length === 4 || args.length === 5)
       ? delegateWorkstream(db, authority, { operationId, targetSessionId, prompt, ...(args.length === 5 ? (() => { const { resumeOn, ...execution } = JSON.parse(args[4]); return { execution, resumeOn }; })() : {}) }, env)
@@ -916,7 +981,7 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
         ? askWorkstream(db, authority, operationId, targetSessionId)
         : command === "reply" && args.length === 4
           ? replyWorkstream(db, authority, operationId, targetSessionId, prompt) : null;
-    if (!receipt) throw new Error("expected list, inbox, create OPERATION_ID TITLE [PROVIDER], configure OPERATION_ID SESSION_ID TITLE [PROVIDER], archive OPERATION_ID SESSION_ID, delegate OPERATION_ID SESSION_ID TASK_TEXT [EXECUTION_JSON], ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
+    if (!receipt) throw new Error("expected list, inbox, create OPERATION_ID TITLE [PROVIDER] [PREFERENCES_JSON], configure OPERATION_ID SESSION_ID TITLE [PROVIDER] [PREFERENCES_JSON], archive OPERATION_ID SESSION_ID, delegate OPERATION_ID SESSION_ID TASK_TEXT [EXECUTION_JSON], ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
     return JSON.stringify({ operationId: receipt.event_id, receiptId: receipt.id, receiptStatus: receipt.status, runId: receipt.run_id });
   } finally { db.close(); }
 }

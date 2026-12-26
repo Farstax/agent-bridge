@@ -34,7 +34,7 @@ import { configuredOutwardProviderChain } from "../providers/selection.js";
 import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord, OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
-import { withIdleOutwardWorkstreamLane, selectOutwardWorkstreamProvider, updateOutwardWorkstream, cleanupArchivedWorkstream, autoRotateOutwardProviderSession } from "./workstreamLifecycle.js";
+import { withIdleOutwardWorkstreamLane, selectedOutwardWorkstreamProvider, selectOutwardWorkstreamProvider, updateOutwardWorkstream, cleanupArchivedWorkstream, autoRotateOutwardProviderSession } from "./workstreamLifecycle.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX, OUTWARD_USER_TURN_ATTACHMENTS_PREFIX } from "../repositories/conversationRepository.js";
 import { projectOutwardAttachmentMetadata, type OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
@@ -335,8 +335,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
 
   /** Durable per-Workstream selection when it is still in the chain, else the chain head. */
   private selectedProvider(session: OutwardAcpSessionRecord): BotKind {
-    const stored = getStoredCliPreference(this.options.db, this.identity(session));
-    return stored === "opencode" || (stored && this.options.providerChain.includes(stored as BotKind)) ? stored as BotKind : this.options.providerChain[0];
+    return selectedOutwardWorkstreamProvider(this.options.db, this.options.providerChain, session);
   }
 
   private routerFor(session: OutwardAcpSessionRecord, initialProvider: BotKind, boundContinuation = false): SurfaceNeutralProviderRouter {
@@ -2175,19 +2174,7 @@ const NO_DELIVERY_PLATFORM: MessagingPlatform = {
  */
 
 
-/** Settings view for outward ACP commands (/models reads provider bot config). */
-export function outwardCommandConfig(dbPath: string, env: NodeJS.ProcessEnv = process.env): BridgeConfig {
-  const head = configuredOutwardProviderChain(env)[0];
-  return {
-    allowedUserIds: new Set<string>(),
-    serviceEnvFile: env.BRIDGE_ENV_FILE ?? null,
-    serviceKind: head,
-    pollIntervalMs: 1000,
-    executionMode: resolveExecutionMode(head, env),
-    dbPath,
-    bots: loadBotsConfig(env),
-  };
-}
+export { outwardCommandConfig } from "./workstreamSettings.js";
 
 export function createProductionOutwardAcpPromptExecutor(
   db: BridgeDb,

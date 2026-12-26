@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { getAcpSessionConfigOption } from "./sessionConfig.js";
+import { getAcpSessionConfigOption, type AcpSessionConfigOptionSnapshot } from "./sessionConfig.js";
 
 export type AcpTelegramConfigCategory = "model" | "thought_level";
 
@@ -55,6 +55,7 @@ export function buildAcpTelegramConfigCallbackData(
  */
 export function resolveAcpTelegramConfigCallback(
   data: string,
+  observedOption?: AcpSessionConfigOptionSnapshot,
 ): AcpTelegramConfigCallbackResolution | null {
   const [action, providerId, token, ...extra] = data.split(":");
   if (!providerId || extra.length > 0) return null;
@@ -83,7 +84,8 @@ export function resolveAcpTelegramConfigCallback(
   }
   if (!token) return null;
 
-  const option = getAcpSessionConfigOption(providerId, category);
+  const option = observedOption === undefined ? getAcpSessionConfigOption(providerId, category)
+    : observedOption.category === category && observedOption.type === "select" ? observedOption : null;
   const matchedValues = new Set(
     (option?.options ?? [])
       .filter((candidate) => valueToken(candidate.value) === token)

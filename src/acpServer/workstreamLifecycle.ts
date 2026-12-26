@@ -127,6 +127,12 @@ export function autoRotateOutwardProviderSession(db: BridgeDb, session: OutwardA
   new WorkstreamChangeLog(db.raw).recordRotation(session.cwd, session.sessionId, "auto", provider, context, reason, count);
 }
 
+/** Durable per-Workstream selection when still in chain, otherwise chain head. */
+export function selectedOutwardWorkstreamProvider(db: BridgeDb, providerChain: readonly BotKind[], session: OutwardAcpSessionRecord): BotKind {
+  const stored = getStoredCliPreference(db, { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId });
+  return stored === "opencode" || (stored && providerChain.includes(stored as BotKind)) ? stored as BotKind : providerChain[0];
+}
+
 /** Durable provider selection without invoking or projecting provider execution. */
 export function selectOutwardWorkstreamProvider(db: BridgeDb, providerChain: readonly BotKind[], session: OutwardAcpSessionRecord, provider: string): void {
   const target = providerChain.find((candidate) => candidate === provider);
