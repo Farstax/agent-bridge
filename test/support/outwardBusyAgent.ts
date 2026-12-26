@@ -120,6 +120,7 @@ const commands = new AcpCommands({ db, config: outwardCommandConfig(dbPath, { IN
 const stream = acp.ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>, { maxMessageBytes: OUTWARD_ACP_MAX_FRAME_BYTES });
 const changeLog = new WorkstreamChangeLog(db.raw);
 const connection = createOutwardAcpAgent({
+  artifactDb: db,
   workstreamEvents: changeLog.poll.bind(changeLog),
   sessions: {
     create: (s) => sessions.create(s), get: (id) => sessions.get(id), list: (cwd, o) => sessions.list(cwd, o),

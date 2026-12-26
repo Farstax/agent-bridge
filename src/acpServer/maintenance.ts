@@ -22,6 +22,10 @@ const db = openProductionDb(dbPath, {
   databaseRole: "interactive",
 });
 try {
+  if (!dryRun) {
+    const { cleanupExpiredDeskArtifacts } = await import("./artifacts.js");
+    cleanupExpiredDeskArtifacts(db);
+  }
   if (!dryRun && dailyMaintenance) {
     db.pruneExpiredSessions();
     new WorkstreamChangeLog(db.raw).prune();

@@ -8,7 +8,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openDb } from "../src/db.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { prepareOutputDir, cleanOutputDir } from "../src/fileOutput.js";
-import { retainDeskArtifacts } from "../src/acpServer/artifacts.js";
+import { retainDeskArtifacts, deskArtifactDirectory, stagedDeskRunArtifacts } from "../src/acpServer/artifacts.js";
 import { OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { requestRunContinuation } from "../src/runContinuation.js";
@@ -341,8 +341,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     // materialization is not a prerequisite for polling or Run settlement.
     const id = "durable-feed-workstream";
     const db = openDb(dbPath, { databaseRole: "interactive" });
-    try { new OutwardAcpSessionRepository(db.raw).create({ sessionId: id, conversationId: id, cwd: root }); }
-    finally { db.close(); }
+    new OutwardAcpSessionRepository(db.raw).create({ sessionId: id, conversationId: id, cwd: root });
     expect((await a.call("send_message", { workstreamId: id, message: "hold:durable-feed", requestId: "durable-feed" })).isError).toBe(false);
     const { result } = await a.rpc.request("_agent-bridge/workstreams/status", { sessionId: id, cwd: root });
     const { runId } = result.status.lastRun;
@@ -350,7 +349,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const dir = await prepareOutputDir(conversationId, "codex", runId);
     try {
       writeFileSync(join(dir, "private-no-feed-filename.txt"), "private-no-feed-bytes");
-      expect(await retainDeskArtifacts(dir, conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      expect(await retainDeskArtifacts(dir, conversationId, runId, 1, db)).toMatchObject({ retained: 1 });
       const before = await a.call("list_events", { cursor: first.body.cursor });
       expect(before.body.events.map((e: any) => e.name)).toEqual(["workstream.state.changed"]);
       expect(before.body.events[0].data).toMatchObject({ from: "idle", to: "running" });
@@ -372,6 +371,7 @@ describe("MCP adapter over the real outward ACP boundary", () => {
 
     } finally {
       release("durable-feed");
+      db.close();
       await cleanOutputDir(dir);
     }
   }, 60000);
@@ -480,7 +480,14 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       db.raw.exec(`CREATE TRIGGER reject_test_settlement BEFORE UPDATE OF status ON bridge_runs
         WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'fixture settlement rollback'); END`);
       writeFileSync(join(dir, "candidate.txt"), "not available until settlement");
-      expect(await retainDeskArtifacts(dir, result.workstream.conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      expect(await retainDeskArtifacts(dir, result.workstream.conversationId, runId, 1, db)).toMatchObject({ retained: 1 });
+      const [staged] = stagedDeskRunArtifacts(result.workstream.conversationId, runId, db);
+      const stagePath = join(deskArtifactDirectory(db, result.workstream.conversationId, runId), ".desk-artifacts.json");
+      const pending = JSON.parse(readFileSync(stagePath, "utf8"));
+      pending.artifacts[0].availability = "evicted";
+      writeFileSync(stagePath, JSON.stringify(pending));
+      // Uncompleted tombstone IDs must be no existence oracle across ACP.
+      expect((await a.rpc.request("_agent-bridge/artifacts/read", { sessionId: id, cwd: root, artifactId: staged!.id })).result).toEqual({ status: "not_found" });
       const baseline = samples;
       await waitFor(() => samples >= baseline + 2);
       expect(changes).toEqual([]);
@@ -513,11 +520,13 @@ describe("MCP adapter over the real outward ACP boundary", () => {
     const bytes = Buffer.from("exact artifact bytes\n");
     const uri = `workstream:///${id}`;
     const changes: object[] = [];
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const retainedDir = deskArtifactDirectory(db, conversationId, runId);
     a.client.setNotificationHandler(ResourceUpdatedNotificationSchema, event => { changes.push(event.params); });
     await a.client.subscribeResource({ uri });
     try {
       writeFileSync(join(dir, "report.txt"), bytes);
-      expect(await retainDeskArtifacts(dir, conversationId, runId, 1)).toMatchObject({ retained: 1 });
+      expect(await retainDeskArtifacts(dir, conversationId, runId, 1, db)).toMatchObject({ retained: 1 });
       await waitFor(() => changes.length === 1);
       expect(changes).toEqual([{ uri }]);
       const listed = await a.call("list_artifacts", { workstreamId: id });
@@ -530,18 +539,20 @@ describe("MCP adapter over the real outward ACP boundary", () => {
       expect((await foreign.call("list_artifacts", { workstreamId: id })).isError).toBe(true);
       expect((await a.call("read_artifact", { workstreamId: id, artifactId: "../report.txt" })).isError).toBe(true);
       // The original manifest cannot authorize an oversized replacement.
-      truncateSync(join(dir, `.artifact-${artifactId}`), 8 * 1024 * 1024 + 1);
+      truncateSync(join(retainedDir, `.artifact-${artifactId}`), 8 * 1024 * 1024 + 1);
       expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
-      writeFileSync(join(dir, `.artifact-${artifactId}`), bytes);
-      const manifestPath = join(dir, ".desk-artifacts.json");
+      writeFileSync(join(retainedDir, `.artifact-${artifactId}`), bytes);
+      const manifestPath = join(retainedDir, ".desk-artifacts.json");
       const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
       manifest.expiresAt = new Date(0).toISOString();
+      manifest.artifacts[0].expiresAt = manifest.expiresAt;
       writeFileSync(manifestPath, JSON.stringify(manifest));
       expect((await a.call("read_artifact", { workstreamId: id, artifactId })).isError).toBe(true);
       await waitFor(() => changes.length === 2);
-      expect((await a.call("list_artifacts", { workstreamId: id })).body.artifacts).toEqual([]);
+      expect((await a.call("list_artifacts", { workstreamId: id })).body.artifacts).toEqual([expect.objectContaining({ id: artifactId, availability: "expired" })]);
+      expect((await a.call("read_artifact", { workstreamId: id, artifactId })).body.status).toBe("expired");
       expect(executions()).toHaveLength(1);
-    } finally { await cleanOutputDir(dir); }
+    } finally { db.close(); await cleanOutputDir(dir); }
   }, 60000);
 
   it("reads exact request evidence during queueing, after settlement and after an unrelated Run", async () => {

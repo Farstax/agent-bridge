@@ -16,6 +16,7 @@ import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import type { OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 import { listDeskArtifacts, listDeskArtifactsMany, readDeskArtifact, type DeskArtifact } from "./artifacts.js";
+import type { BridgeDb } from "../db.js";
 import { WORKSTREAM_EVENT_NAMES, type WorkstreamChangeLog, type WorkstreamEventPoll } from "../repositories/workstreamChangeLog.js";
 import { readWorkspaceContext } from "../workspaceContext.js";
 import type { CollaborationQuestionView } from "../workstreamCollaboration.js";
@@ -59,6 +60,8 @@ export interface OutwardAcpAgentOptions {
   attachmentEnvelope?: boolean;
   workstreamEvents?: WorkstreamChangeLog["poll"];
   sessions?: OutwardAcpSessionStore;
+  /** The same opened interactive database owns durable artifact publication. */
+  artifactDb?: BridgeDb;
   promptExecutor?: OutwardAcpPromptExecutor;
   workstreams?: OutwardWorkstreamControl;
   commands?: AcpCommands;
@@ -203,6 +206,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
   const workspaceRoot = realpathSync(options.workspaceRoot ?? process.cwd());
   if (!statSync(workspaceRoot).isDirectory()) throw new Error("outward ACP workspace root must be a directory");
   const sessions = options.sessions;
+  const artifactDb = options.artifactDb;
   const supportsLoad = Boolean(sessions?.get && sessions?.history);
   const workstreams = options.workstreams;
   const supportsWorkstreams = Boolean(workstreams && sessions?.get && sessions.list && sessions.update);
@@ -220,7 +224,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       deferredCapacity: supportsWorkstreams && options.promptExecutor?.supportsDeferredCapacity === true,
       ordinaryContinuations: supportsWorkstreams && options.promptExecutor?.supportsOrdinaryContinuations === true,
       busyMessages: supportsWorkstreams && options.promptExecutor?.supportsBusyMessages === true,
-      artifacts: supportsWorkstreams && Boolean(sessions?.isCompletedRun),
+      artifacts: supportsWorkstreams && Boolean(sessions?.isCompletedRun && artifactDb),
       historyPages: supportsWorkstreams && Boolean(sessions?.historyPage),
     }),
     agentInfo: { ...BRIDGE_ACP_AGENT_INFO },
@@ -305,13 +309,13 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         const listed = sessions.list!(cwd, { includeArchived }).filter(session =>
           observed === undefined || (observed as unknown[]).includes(session.sessionId));
         const statuses = control.statusMany?.(listed) ?? listed.map((session) => control.status(session));
-        const artifacts = observed === undefined ? undefined : await listDeskArtifactsMany(listed.map(session => session.conversationId));
+        const artifacts = observed === undefined || !artifactDb ? undefined : await listDeskArtifactsMany(listed.map(session => session.conversationId), artifactDb);
         return {
           workstreams: listed.map((session, index) => ({
             ...workstreamView(session),
             status: statuses[index],
             ...(artifacts ? { artifactRevision: createHash("sha256").update(JSON.stringify(
-              authorisedArtifacts(session, artifacts.get(session.conversationId) ?? []).map(item => item.id).sort(),
+              authorisedArtifacts(session, artifacts.get(session.conversationId) ?? []).map(item => [item.id, item.availability ?? "available"]).sort(),
             )).digest("hex") } : {}),
           })),
         };
@@ -375,16 +379,18 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       .onRequest(WORKSTREAM_METHODS.listArtifacts, objectParams, async (ctx) => {
         const session = getKnown(ctx.params);
         const offset = sessions.historyPage ? 0 : (sessions.userTurnOffset?.(session.conversationId) ?? 0);
-        const artifacts = authorisedArtifacts(session, await listDeskArtifacts(session.conversationId));
+        const artifacts = authorisedArtifacts(session, artifactDb ? await listDeskArtifacts(session.conversationId, artifactDb) : []);
         return { artifacts: artifacts
           .map((item) => ({ ...item, turnIndex: item.turnIndex - offset })) };
       })
       .onRequest(WORKSTREAM_METHODS.readArtifact, objectParams, async (ctx) => {
         const session = getKnown(ctx.params);
         const id = stringParam(ctx.params, "artifactId", 64);
-        const result = await readDeskArtifact(session.conversationId, id);
-        return result.status === "found" && !sessions.isCompletedRun?.(session.conversationId, result.artifact.runId)
-          ? { status: "not_found" as const } : result;
+        if (!artifactDb) return { status: "not_found" as const };
+        const result = await readDeskArtifact(session.conversationId, id, artifactDb);
+        if (result.status === "not_found" || !sessions.isCompletedRun?.(session.conversationId, result.artifact.runId))
+          return { status: "not_found" as const };
+        return result.status === "found" ? result : { status: result.status };
       });
     if (options.commands) {
       const commands = options.commands;

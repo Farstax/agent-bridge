@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { retainDeskArtifacts, listDeskArtifacts, readDeskArtifact } from "../src/acpServer/artifacts.js";
+import { retainDeskArtifacts, stagedDeskRunArtifacts, deskArtifactDirectory } from "../src/acpServer/artifacts.js";
 import { BridgeEngine } from "../src/engine.js";
 import { createSurfaceNeutralProviderRouter } from "../src/surfaceNeutralProviderRouter.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
@@ -175,7 +175,7 @@ describe("ordinary Run objective settlement", () => {
     let output = "";
     const retainFiles = vi.fn(async (dir: string) => {
       output = dir;
-      return retainDeskArtifacts(dir, "chat", "run-one", 0);
+      return retainDeskArtifacts(dir, "chat", "run-one", 0, db);
     });
     const router = createSurfaceNeutralProviderRouter({
       db, surfaceIdentity: "acp:outward", initialProvider: "claude", providerChain: ["claude", "codex"],
@@ -192,11 +192,9 @@ describe("ordinary Run objective settlement", () => {
       expect(successor).toHaveBeenCalledTimes(transportFailure === true ? 1 : 0);
       if (transportFailure === true) expect(lookupProviderSession(db, { surfaceIdentity: "acp:outward", chatKey: "chat" }, "claude")).toBe("same-acp-session");
       expect(result.text).toContain("Original user-facing answer");
-      const files = await listDeskArtifacts("chat");
+      const files = stagedDeskRunArtifacts("chat", "run-one", db);
       expect(files).toHaveLength(1);
-      expect(await readDeskArtifact("chat", files[0]!.id)).toMatchObject({
-        status: "found", base64: Buffer.from("original artifact").toString("base64"),
-      });
+      expect(readFileSync(join(deskArtifactDirectory(db, "chat", "run-one"), `.artifact-${files[0]!.id}`), "utf8")).toBe("original artifact");
     } finally {
       if (output) rmSync(output, { recursive: true, force: true });
       db.close();
@@ -207,7 +205,7 @@ describe("ordinary Run objective settlement", () => {
     const { db, engine, handle, invocation } = fixture("retry-throws", surfaceIdentity, "transient");
     const collect = vi.fn();
     let output = "";
-    let original: Awaited<ReturnType<typeof listDeskArtifacts>> = [];
+    let original: ReturnType<typeof stagedDeskRunArtifacts> = [];
     const nativeDir = mkdtempSync(join(tmpdir(), "native-generated-image-"));
     dirs.push(nativeDir);
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j8XcAAAAASUVORK5CYII=", "base64");
@@ -233,8 +231,8 @@ describe("ordinary Run objective settlement", () => {
         runId: "run-one", laneHandle: handle, ordinaryWorkstreamId: "chat", collect,
         onOutputArtifacts: async dir => {
           output = dir;
-          const result = await retainDeskArtifacts(dir, "chat", "run-one", 0);
-          if (!original.length) original = await listDeskArtifacts("chat");
+          const result = await retainDeskArtifacts(dir, "chat", "run-one", 0, db);
+          if (!original.length) original = stagedDeskRunArtifacts("chat", "run-one", db);
           return result;
         },
         eventContext: { runId: "run-one", bot: "claude", chatId: "chat", serviceId: handle.serviceId, acquisitionId: handle.acquisitionId },
@@ -246,17 +244,13 @@ describe("ordinary Run objective settlement", () => {
       expect(completed[0].text).toBe(result.text);
       expect(result.text.match(/Objective completion is unconfirmed/g)).toHaveLength(1);
       expect(original).toHaveLength(2);
-      const retainedAfterRecovery = await listDeskArtifacts("chat");
+      const retainedAfterRecovery = stagedDeskRunArtifacts("chat", "run-one", db);
       expect(retainedAfterRecovery).toEqual(original);
       const text = original.find(artifact => artifact.name === "original.txt")!;
-      expect(await readDeskArtifact("chat", text.id)).toMatchObject({
-        status: "found", base64: Buffer.from("original artifact").toString("base64"),
-      });
+      expect(readFileSync(join(deskArtifactDirectory(db, "chat", "run-one"), `.artifact-${text.id}`), "utf8")).toBe("original artifact");
       const imageArtifact = retainedAfterRecovery.find(artifact => artifact.name === "generated.png");
       expect(imageArtifact).toBeDefined();
-      expect(await readDeskArtifact("chat", imageArtifact!.id)).toMatchObject({
-        status: "found", base64: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j8XcAAAAASUVORK5CYII=", "base64").toString("base64"),
-      });
+      expect(readFileSync(join(deskArtifactDirectory(db, "chat", "run-one"), `.artifact-${imageArtifact!.id}`))).toEqual(png);
     } finally {
       if (output) rmSync(output, { recursive: true, force: true });
       db.close();

@@ -128,7 +128,7 @@ try {
     }),
   });
   const events = new WorkstreamChangeLog(db.raw);
-  const connection = createOutwardAcpAgent({ releaseIdentity, workstreamEvents: events.poll.bind(events), attachmentEnvelope: true, sessions, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
+  const connection = createOutwardAcpAgent({ releaseIdentity, workstreamEvents: events.poll.bind(events), attachmentEnvelope: true, sessions, artifactDb: db, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
   await connection.closed;
 } finally {
   try {
