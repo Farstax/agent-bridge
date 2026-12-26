@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 
-// #1318: hosted PR CI runs the suite as two native Vitest shards with two
+// #1318: hosted PR CI runs the suite as four native Vitest shards with two
 // workers each; the required "Test & Typecheck" check is a fail-closed fan-in.
 const root = fileURLToPath(new URL("..", import.meta.url));
 const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
@@ -51,25 +51,35 @@ function runQualify(env: Record<string, string>) {
   const result = spawnSync("bash", [qualifyLocal], {
     encoding: "utf8",
     // Hosted shard jobs export these variables; never inherit them here.
-    env: { ...process.env, AGENT_BRIDGE_QUALIFY_SCOPE: "", AGENT_BRIDGE_TEST_SHARD: "", PATH: `${bin}:${process.env.PATH}`, ...env },
+    env: { ...process.env, AGENT_BRIDGE_QUALIFY_SCOPE: "", AGENT_BRIDGE_TEST_SHARD: "", RUN_NSPAWN_QUALIFICATION: "", AGENT_BRIDGE_TEST_REPORT: "", PATH: `${bin}:${process.env.PATH}`, ...env },
   });
   let calls: string[] = [];
   try { calls = readFileSync(log, "utf8").trim().split("\n"); } catch { /* no npm calls */ }
   return { result, calls };
 }
 
-describe("two-shard hosted PR CI (#1318)", () => {
-  it("runs exactly two native Vitest shards with the default two workers and real nspawn", () => {
+describe("sharded hosted PR CI (#1318, #1531)", () => {
+  it("runs four ordinary native Vitest shards with the default two workers", () => {
     const shard = jobBlock("test-shard");
-    expect(shard).toContain("shard: [1, 2]");
+    expect(shard).toContain("shard: [1, 2, 3, 4]");
     expect(shard).toContain("fail-fast: false");
-    expect(shard).toContain('AGENT_BRIDGE_TEST_SHARD: "${{ matrix.shard }}/2"');
+    expect(shard).toContain('AGENT_BRIDGE_TEST_SHARD: "${{ matrix.shard }}/4"');
     expect(shard).toContain("AGENT_BRIDGE_QUALIFY_SCOPE: tests");
-    expect(shard).toContain('RUN_NSPAWN_QUALIFICATION: "1"');
-    expect(shard).toContain("systemd-container");
+    expect(shard).not.toContain("RUN_NSPAWN_QUALIFICATION");
+    expect(shard).not.toContain("systemd-container");
     expect(shard).toContain('test "$(git rev-parse HEAD)" = "${EXPECTED_SHA}"');
     expect(shard).toContain("github.event.pull_request.draft == false");
     expect(ci).not.toContain("AGENT_BRIDGE_TEST_MAX_WORKERS");
+  });
+
+  it("runs real nspawn/OOM qualification once at the exact head through the shared gate", () => {
+    const nspawn = jobBlock("nspawn-qualification");
+    expect(nspawn).toContain('RUN_NSPAWN_QUALIFICATION: "1"');
+    expect(nspawn).toContain("AGENT_BRIDGE_QUALIFY_SCOPE: nspawn");
+    expect(nspawn).toContain("systemd-container");
+    expect(nspawn).toContain("npm run qualify:local");
+    expect(nspawn).toContain('test "$(git rev-parse HEAD)" = "${EXPECTED_SHA}"');
+    expect(nspawn).toContain("github.event.pull_request.draft == false");
   });
 
   it("runs typecheck and architecture lint once at the exact head", () => {
@@ -83,22 +93,24 @@ describe("two-shard hosted PR CI (#1318)", () => {
   it("keeps the required Test & Typecheck check as an always-run fan-in of every qualification job", () => {
     const gate = jobBlock("test");
     expect(gate).toContain("name: Test & Typecheck");
-    expect(gate).toContain("needs: [test-shard, static]");
+    expect(gate).toContain("needs: [test-shard, nspawn-qualification, static]");
     expect(gate).toMatch(/if: always\(\) && \(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft == false\)/);
     expect(gate).toContain("NEEDS_JSON: ${{ toJSON(needs) }}");
     expect(ci).toContain("cancel-in-progress: true");
   });
 
-  it("passes the gate only when both qualification jobs succeeded", () => {
-    expect(runGate({ "test-shard": { result: "success" }, static: { result: "success" } }).status).toBe(0);
+  it("passes the gate only when every qualification job succeeded", () => {
+    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: "success" }, static: { result: "success" } }).status).toBe(0);
   });
 
   it.each(["failure", "cancelled", "skipped"])("fails the gate closed when a qualification job is %s", (bad) => {
-    expect(runGate({ "test-shard": { result: bad }, static: { result: "success" } }).status).not.toBe(0);
-    expect(runGate({ "test-shard": { result: "success" }, static: { result: bad } }).status).not.toBe(0);
+    expect(runGate({ "test-shard": { result: bad }, "nspawn-qualification": { result: "success" }, static: { result: "success" } }).status).not.toBe(0);
+    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: "success" }, static: { result: bad } }).status).not.toBe(0);
+    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: bad }, static: { result: "success" } }).status).not.toBe(0);
   });
 
   it("fails the gate closed when an expected job is missing", () => {
+    expect(runGate({ "test-shard": { result: "success" }, static: { result: "success" } }).status).not.toBe(0);
     expect(runGate({ static: { result: "success" } }).status).not.toBe(0);
     expect(runGate({}).status).not.toBe(0);
   });
@@ -113,9 +125,16 @@ describe("two-shard hosted PR CI (#1318)", () => {
 
 describe("qualify-local scopes (#1318)", () => {
   it("runs only the requested Vitest shard for the tests scope", () => {
-    const { result, calls } = runQualify({ AGENT_BRIDGE_QUALIFY_SCOPE: "tests", AGENT_BRIDGE_TEST_SHARD: "2/2" });
+    const { result, calls } = runQualify({ AGENT_BRIDGE_QUALIFY_SCOPE: "tests", AGENT_BRIDGE_TEST_SHARD: "2/4" });
     expect(result.status, result.stderr).toBe(0);
-    expect(calls).toEqual(["npm test -- --shard=2/2"]);
+    expect(calls).toEqual(["npm test -- --shard=2/4 --exclude test/recoveryCopyIsolation.test.ts --exclude test/cliSupervisorOom.test.ts"]);
+  });
+
+  it("runs both nspawn files only, preserving the real runtime opt-in and report", () => {
+    const { result, calls } = runQualify({ AGENT_BRIDGE_QUALIFY_SCOPE: "nspawn", RUN_NSPAWN_QUALIFICATION: "1", AGENT_BRIDGE_TEST_REPORT: "/tmp/timings.json" });
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls).toEqual(["npm test -- test/recoveryCopyIsolation.test.ts test/cliSupervisorOom.test.ts --reporter=default --reporter=json --outputFile.json=/tmp/timings.json"]);
+    expect(runQualify({ AGENT_BRIDGE_QUALIFY_SCOPE: "nspawn" }).result.status).not.toBe(0);
   });
 
   it("refuses a tests scope without a shard and a malformed shard", () => {

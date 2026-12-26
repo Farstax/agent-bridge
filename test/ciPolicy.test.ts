@@ -97,6 +97,10 @@ describe("CI qualification ownership policy", () => {
     expect(stress).toContain(".github/workflows/ci.yml");
     expect(stress).toContain("package.json");
     expect(stress.match(/\/usr\/bin\/time -v npm /g)).toHaveLength(2);
+    expect(stress).toContain("sample: [baseline, leak-detection]");
+    expect(stress).toContain("if: matrix.sample == 'baseline'");
+    expect(stress).toContain("if: matrix.sample == 'leak-detection'");
+    expect(stress).toContain("fail-fast: false");
   });
 
   it("keeps release-artifact evidence truthful for the qualified main state", () => {

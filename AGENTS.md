@@ -51,7 +51,7 @@ The shared Skills own repeatable engineering process. Do not duplicate their rul
 
 - **Focused iteration:** Run targeted local tests during implementation. Keep PRs draft during iteration where practical.
 - **Local full pack:** `npm run qualify:local` runs `scripts/qualify-local.sh` (full tests, typecheck, architecture lint) with no network or credentials.
-- **Hosted PR CI:** Runs the same pack as two Vitest shards plus typecheck/architecture lint; required `Test & Typecheck` fails closed unless all succeed.
+- **Hosted PR CI:** Runs the same pack as four ordinary Vitest shards, a dedicated real nspawn/OOM job, and typecheck/architecture lint; required `Test & Typecheck` fails closed unless all succeed.
 - **Main and releases:** Release Artifact qualifies `main` once and emits the immutable release archive. A merged push may reuse PR qualification only when automation proves identical Git trees and a passing source `verify` job.
 - **Formal models (conditional):** Consult `docs/formal/TRANSITION-MAP.md` only when changing core durable or concurrent lock, claim, receipt, continuation, ownership-fence, or rollback state machines. Update affected TLA+ models and run bounded TLC only for those changes; never as a routine PR gate.
 - **Tests:** Follow `test/AGENTS.md`. Assert observable behavior, not source shape or prose wording.
