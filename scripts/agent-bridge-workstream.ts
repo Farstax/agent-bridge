@@ -8,12 +8,14 @@ if (requestsCliHelp(args, ["list", "inbox", "create", "configure", "archive", "d
   console.log([
     "Usage: agent-bridge-workstream <command> [arguments]",
     "  list | inbox",
-    "  create OPERATION_ID TITLE [PROVIDER]",
-    "  configure OPERATION_ID SESSION_ID TITLE [PROVIDER]",
+    "  create OPERATION_ID TITLE [PROVIDER] [PREFERENCES_JSON]",
+    "  configure OPERATION_ID SESSION_ID TITLE [PROVIDER] [PREFERENCES_JSON]",
     "  archive OPERATION_ID SESSION_ID",
     "  delegate OPERATION_ID SESSION_ID TASK_TEXT [EXECUTION_JSON]",
     "  ask OPERATION_ID QUESTION",
     "  reply OPERATION_ID QUESTION_ID ANSWER",
+    'Preferences JSON: {"model":"advertised-id","effort":"advertised-level"}; null clears an override; omit to leave unchanged.',
+    "Preference changes require idle authorised Workstreams and recent observed provider choices. OpenCode model clear is not allowed.",
     'Use execution JSON for supported delegation options (including resumeOn); commands are scoped to the active Run.'
   ].join("\n"));
   process.exit(0);

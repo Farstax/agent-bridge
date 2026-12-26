@@ -7,6 +7,21 @@ description: Use when delegating tasks to specialist Workstreams or choosing pro
 
 Use per-Workstream defaults and override them only when the task calls for it. Pass provider, model, effort, context and wake preferences as fields in the optional JSON argument to `delegate`. Discover specialists with `"$AGENT_BRIDGE_WORKSTREAM_COMMAND" list` and use a stable operation ID for each task.
 
+## Set Workstream defaults
+
+When the current Run is authorised to manage outward Workstreams, use `create` and `configure` with optional preference JSON:
+
+```bash
+"$AGENT_BRIDGE_WORKSTREAM_COMMAND" create OPERATION_ID "Security reviewer" claude '{"model":"advertised-model-id","effort":"medium"}'
+"$AGENT_BRIDGE_WORKSTREAM_COMMAND" configure OPERATION_ID SESSION_ID "Security reviewer" '{"effort":null}'
+```
+
+- Use exact opaque model/effort values currently offered for that provider. A recent observed provider catalogue is required; effort must have been observed for the selected model. If unavailable, list the relevant choices in Desk first; the helper never starts a provider or guesses.
+- Omitted fields leave preferences unchanged; JSON `null` clears the scoped override to inherit the workspace preference. OpenCode models require exact conversation-specific selection and cannot be cleared to a workspace model. The helper accepts OpenCode preferences only from an active OpenRouter Run with its own scoped credential mode visible; use Desk for other OpenCode credential modes or unavailable provider connections.
+- The target must be idle. An invalid setting refuses the whole management operation. Retry the same operation ID only for identical work.
+- `list` returns the outward Workstream's selected provider and configured model/effort (scoped or inherited; null when no concrete value is configured). This is preference readback, not proof of native execution or a model's availability.
+- Explicit task selections in `delegate` still override the Workstream defaults for that task only.
+
 ## Core principles
 
 1. **Match tier to task risk, not one flagship for everything.**

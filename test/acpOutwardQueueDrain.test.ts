@@ -6,9 +6,10 @@ import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } 
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
-import { mkdtempSync, realpathSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { EventStore } from "../src/events/store.js";
 import type { QueueProjection } from "../src/queueDisposition.js";
@@ -1057,7 +1058,7 @@ describe("outward ACP durable queue ownership", () => {
               expect(command("list").map((item: {sessionId: string}) => item.sessionId).sort()).toEqual(specialists.map(item => item.sessionId).sort());
               specialistId = command("create", "create-specialist", "Reviewer", "codex").sessionId;
               command("configure", "configure-specialist", specialistId, "Independent reviewer", "claude");
-              expect(command("list")).toContainEqual({ sessionId: specialistId, title: "Independent reviewer" });
+              expect(command("list")).toContainEqual({ sessionId: specialistId, title: "Independent reviewer", provider: "claude", model: null, effort: null });
               const specialist = sessions.get(specialistId)!;
               f.db.addConvTurn(specialist.conversationId, "user", "PRIVATE_PREVIOUS_REVIEW", "claude", { surfaceIdentity: OUTWARD_ACP_SURFACE });
               for (const [i, specialist] of specialists.entries()) command("delegate", "specialist-" + i, specialist.sessionId, "Review " + i,
@@ -1331,7 +1332,7 @@ describe("outward ACP durable queue ownership", () => {
       const { getStoredCliPreference } = await import("../src/interactiveBot.js");
       const target = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: specialist.conversationId };
       expect(getStoredCliPreference(f.db, target)).toBe("claude");
-      expect(command("list")).toContainEqual({ sessionId: created.sessionId, title: "Security reviewer" });
+      expect(command("list")).toContainEqual({ sessionId: created.sessionId, title: "Security reviewer", provider: "claude", model: null, effort: null });
       command("configure", "rename-reviewer", created.sessionId, "Independent reviewer", "codex");
       expect(sessions.get(created.sessionId)?.title).toBe("Independent reviewer");
       expect(getStoredCliPreference(f.db, target)).toBe("codex");
@@ -1353,6 +1354,131 @@ describe("outward ACP durable queue ownership", () => {
       expect(() => command("create", "unauthorised-provider", "Forbidden", "grok")).toThrow(/configured/);
       expect(sessions.list(f.root, { includeArchived: true })).toHaveLength(2);
     } finally { await f.executor.shutdown(); f.cleanup(); }
+  });
+
+  it("sets, validates and clears Workstream defaults using the authorised CLI and observed provider choices", async () => {
+    const f = fixture();
+    const { persistAcpSessionConfigSnapshot, ACP_CONFIG_SNAPSHOT_REFRESH_MS } = await import("../src/acp/sessionConfig.js");
+    const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+    const { readModelPreference } = await import("../src/bridge.js");
+    const { getStoredCliPreference } = await import("../src/interactiveBot.js");
+    const { effortSettingKey, resolveEffort } = await import("../src/effort.js");
+    const { AcpCommands } = await import("../src/acpServer/commands.js");
+    const { outwardCommandConfig } = await import("../src/acpServer/execution.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("configure-origin", origin.chatKey, "codex", { handle: lane, ids: [] });
+    mkdirSync(join(f.root, ".claude"), { recursive: true });
+    writeFileSync(join(f.root, ".claude", ".credentials.json"), "{}");
+    const env = {
+      HOME: f.root, PATH: process.env.PATH, CLAUDE_ACP_COMMAND: process.execPath, CODEX_ACP_COMMAND: process.execPath,
+      AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"), AGENT_BRIDGE_RUN_ID: "configure-origin",
+      AGENT_BRIDGE_PROVIDER: "codex", AGENT_BRIDGE_OUTWARD_SESSION_ID: f.session.sessionId,
+      AGENT_BRIDGE_SURFACE_IDENTITY: lane.surface, AGENT_BRIDGE_CHAT_KEY: lane.chatKey,
+      AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lane.runId,
+      AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId, INTERACTIVE_CLI_CHAIN: "codex,claude,opencode",
+    };
+    const command = (...args: string[]) => JSON.parse(requestWorkstreamCollaboration(args, env));
+    const cli = (...args: string[]) => {
+      const result = spawnSync(process.execPath, ["--import", resolve("node_modules/tsx/dist/loader.mjs"),
+        resolve("scripts/agent-bridge-workstream.ts"), ...args], { env, cwd: f.root, encoding: "utf8", timeout: 10000 });
+      expect(result.status, result.stderr).toBe(0);
+      return JSON.parse(result.stdout);
+    };
+    const choices = [
+      { id: "model", type: "select", category: "model", currentValue: "sonnet", options: [{ value: "sonnet" }, { value: "opus" }] },
+      { id: "effort", type: "select", category: "thought_level", currentValue: "medium", options: [{ value: "medium" }, { value: "low" }] },
+    ];
+    try {
+      f.db.setSetting("claude", "opus");
+      f.db.setSetting(effortSettingKey("claude"), "low");
+      expect(() => command("create", "cold", "No observation", "claude", '{"model":"sonnet"}')).toThrow(/observ|available/i);
+      expect(sessions.list(f.root)).toHaveLength(1);
+      persistAcpSessionConfigSnapshot(f.db, "claude", choices);
+      const created = cli("create", "create-defaults", "Specialist", "claude", '{"model":"sonnet","effort":"medium"}');
+      expect(command("create", "create-defaults", "Specialist", "claude", '{"effort":"medium","model":"sonnet"}')).toEqual(created);
+      expect(() => command("create", "create-defaults", "Specialist", "claude", '{"effort":"low","model":"sonnet"}')).toThrow(/different work/);
+      const specialist = sessions.get(created.sessionId)!;
+      const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: specialist.conversationId };
+      expect(cli("list")).toContainEqual({ sessionId: specialist.sessionId, title: "Specialist", provider: "claude", model: "sonnet", effort: "medium" });
+      const commands = new AcpCommands({ db: f.db, config: outwardCommandConfig(env.AGENT_BRIDGE_CONTEXT_DB, env),
+        control: new BridgeOutwardAcpPromptExecutor({ db: f.db, providerChain: ["codex", "claude"], createEngine: () => { throw new Error("configuration must not execute a provider"); } }) });
+      expect((await commands.run(specialist, { command: "models", provider: "claude" })).effectiveValue).toBe("sonnet");
+      expect((await commands.run(specialist, { command: "effort", provider: "claude" })).effectiveValue).toBe("medium");
+      const unchanged = () => {
+        expect(sessions.get(specialist.sessionId)?.title).toBe("Specialist");
+        expect(getStoredCliPreference(f.db, identity)).toBe("claude");
+        expect(readModelPreference(f.db, "claude", identity).value).toBe("sonnet");
+        expect(resolveEffort("claude", f.db, {}, identity)).toBe("medium");
+      };
+      for (const args of [
+        ["claude", '{"model":"not-advertised"}'],
+        ["claude", '{"model":"opus","effort":"medium"}'],
+        ["claude", '{"effort":"unavailable"}'],
+        ["codex", '{"model":"sonnet"}'],
+        ["opencode", '{"model":"openrouter/example/paid"}'],
+        ['{"model":false}'],
+        ['{"provider":"codex"}'],
+      ]) {
+        expect(() => command("configure", "invalid-default", specialist.sessionId, "Changed", ...args)).toThrow();
+        unchanged();
+      }
+      const targetLane = f.db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      try {
+        expect(() => command("configure", "busy-default", specialist.sessionId, "Changed", '{"effort":"low"}')).toThrow(/busy/i);
+        unchanged();
+      } finally { f.db.unlock(targetLane); }
+      persistAcpSessionConfigSnapshot(f.db, "claude", choices, Date.now() - ACP_CONFIG_SNAPSHOT_REFRESH_MS - 1);
+      expect(() => command("configure", "stale-default", specialist.sessionId, "Changed", '{"model":"sonnet"}')).toThrow(/observ|available/i);
+      unchanged();
+      cli("configure", "clear-defaults", specialist.sessionId, "Specialist", '{"model":null,"effort":null}');
+      expect(command("list")).toContainEqual({ sessionId: specialist.sessionId, title: "Specialist", provider: "claude", model: "opus", effort: "low" });
+      expect(readModelPreference(f.db, "claude", identity).value).toBe("opus");
+      expect(resolveEffort("claude", f.db, {}, identity)).toBe("low");
+      // Existing configure remains compatible without a catalogue, and scoped
+      // Claude values never transfer to the newly selected provider.
+      command("configure", "switch-defaults", specialist.sessionId, "Specialist", "codex");
+      expect(command("list")).toContainEqual({ sessionId: specialist.sessionId, title: "Specialist", provider: "codex", model: null, effort: null });
+    } finally { await f.executor.shutdown(); f.cleanup(); }
+  }, 30000);
+
+  it("never widens OpenRouter model authority from the Workstream helper", async () => {
+    const f = fixture();
+    const { persistAcpSessionConfigSnapshot } = await import("../src/acp/sessionConfig.js");
+    const { requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+    const { readModelPreference } = await import("../src/bridge.js");
+    const sessions = new OutwardAcpSessionRepository(f.db.raw);
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin).admitRun("openrouter-origin", origin.chatKey, "opencode", { handle: lane, ids: [] });
+    const target = sessions.create({ sessionId: "specialist", conversationId: "acp:specialist", cwd: f.root });
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: target.conversationId };
+    const env = {
+      HOME: f.root, PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key-not-real",
+      AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"), AGENT_BRIDGE_RUN_ID: "openrouter-origin",
+      AGENT_BRIDGE_PROVIDER: "opencode", AGENT_BRIDGE_OUTWARD_SESSION_ID: f.session.sessionId,
+      AGENT_BRIDGE_SURFACE_IDENTITY: lane.surface, AGENT_BRIDGE_CHAT_KEY: lane.chatKey,
+      AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lane.runId,
+      AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId, INTERACTIVE_CLI_CHAIN: "codex,opencode",
+    };
+    const args = (json: string) => ["configure", "router-default", target.sessionId, "Specialist", "opencode", json];
+    try {
+      persistAcpSessionConfigSnapshot(f.db, "opencode", [
+        { id: "model", type: "select", category: "model", currentValue: "openrouter/example/paid",
+          options: [{ value: "openrouter/example/paid" }, { value: "openai/native" }, { value: "openrouter/scaledown/toolcall:free" }] },
+        { id: "effort", type: "select", category: "thought_level", currentValue: "medium", options: [{ value: "medium" }] },
+      ]);
+      expect(() => requestWorkstreamCollaboration(args('{"model":"openrouter/example/paid"}'), { ...env, OPENROUTER_API_KEY: undefined })).toThrow(/OpenRouter Run/);
+      vi.stubEnv("OPENROUTER_API_KEY", env.OPENROUTER_API_KEY);
+      const command = (json: string) => JSON.parse(requestWorkstreamCollaboration(args(json), env));
+      for (const model of ["openai/native", "openrouter/scaledown/toolcall:free", "openrouter/not-advertised", null]) {
+        expect(() => command(JSON.stringify({ model }))).toThrow();
+        expect(readModelPreference(f.db, "opencode", identity).value).toBeNull();
+      }
+      expect(command('{"model":"openrouter/example/paid","effort":"medium"}')).toEqual({ sessionId: target.sessionId });
+      expect(readModelPreference(f.db, "opencode", identity).value).toBe("openrouter/example/paid");
+    } finally { vi.unstubAllEnvs(); await f.executor.shutdown(); f.cleanup(); }
   });
 
   it.each(["pre-submission", "cross-provider", "fresh-session"] as const)("resumes the actual asking provider after %s recovery", async (mode) => {
@@ -1447,7 +1573,7 @@ describe("outward ACP durable queue ownership", () => {
 
   it.each([true, false])("isolates delegated task context from ordinary preferences (fresh=%s)", async (fresh) => {
     const f = fixture();
-    const { delegateWorkstream, askWorkstream, replyWorkstream, admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, askWorkstream, replyWorkstream, admitCollaborationResumptions, requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
     const { getStoredCliPreference } = await import("../src/interactiveBot.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const source = sessions.create({ sessionId: "orchestrator", conversationId: "acp:orchestrator", cwd: f.root });
@@ -1485,7 +1611,23 @@ describe("outward ACP durable queue ownership", () => {
     });
     try {
       worker.selectProvider(f.session, "claude");
-      f.db.setSetting("claude", "sonnet");
+      f.db.setSetting("claude", "haiku");
+      const { persistAcpSessionConfigSnapshot } = await import("../src/acp/sessionConfig.js");
+      persistAcpSessionConfigSnapshot(f.db, "claude", [
+        { id: "model", type: "select", category: "model", currentValue: "sonnet", options: [{ value: "sonnet" }, { value: "opus" }] },
+        { id: "effort", type: "select", category: "thought_level", currentValue: "medium", options: [{ value: "medium" }, { value: "low" }] },
+      ]);
+      mkdirSync(join(f.root, ".claude"), { recursive: true });
+      writeFileSync(join(f.root, ".claude", ".credentials.json"), "{}");
+      requestWorkstreamCollaboration(["configure", "defaults", f.session.sessionId, "Specialist",
+        '{"model":"sonnet","effort":"medium"}'], {
+        HOME: f.root, CLAUDE_ACP_COMMAND: process.execPath,
+        AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"), AGENT_BRIDGE_RUN_ID: "orchestrator-run",
+        AGENT_BRIDGE_PROVIDER: "codex", AGENT_BRIDGE_OUTWARD_SESSION_ID: source.sessionId,
+        AGENT_BRIDGE_SURFACE_IDENTITY: lane.surface, AGENT_BRIDGE_CHAT_KEY: lane.chatKey,
+        AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lane.runId,
+        AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId, INTERACTIVE_CLI_CHAIN: "codex,claude",
+      });
       const observedAt = Date.now();
       f.db.insertRun("ordinary-native-origin", destination, "claude");
       f.db.insertEvent("ordinary-native-origin", 1, "run.completed", new Date(observedAt).toISOString(), {
@@ -1505,9 +1647,9 @@ describe("outward ACP durable queue ownership", () => {
       await core.recoverPendingQueue(destination.chatKey);
       expect(contextRead).not.toHaveBeenCalled();
       contextRead.mockRestore();
-      expect(invocations).toMatchObject([{ provider: "claude", model: fresh ? "opus" : "sonnet", modelRequired: fresh, effortRequired: fresh, ...(fresh ? { effort: "low" } : {}) }]);
+      expect(invocations).toMatchObject([{ provider: "claude", model: fresh ? "opus" : "sonnet", modelRequired: fresh, effortRequired: fresh, effort: fresh ? "low" : "medium" }]);
       expect(f.db.getEventReceipt(receipt.id)?.status).toBe("completed");
-      expect(f.db.getSetting("claude")).toBe("sonnet");
+      expect(f.db.getSetting("claude")).toBe("haiku");
       const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-native-session");
       expect(invocations[0].sessionId).toBeNull();
@@ -1519,11 +1661,12 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.getEventReceipt(Number(questionId!))?.status).toBe("dispatching");
       expect(f.db.getEventReceipt(receipt.id)?.payload_json).toContain("delegated review");
       await worker.execute(base(f.session, "Ordinary intervening objective"));
-      expect(invocations[1].sessionId).toBeNull();
+      expect(invocations[1]).toMatchObject({ sessionId: null, model: "sonnet", effort: "medium" });
       expect(invocations[1].prompt).toContain("ORDINARY_PRIVATE_HISTORY_MARKER");
       expect(lookupProviderSession(f.db, destination, "claude")).toBe("ordinary-next-session");
       // An ordinary provider preference change is not a task configuration change.
-      f.db.setSetting("claude", "haiku");
+      const { applyModelSelection } = await import("../src/bridge.js");
+      applyModelSelection(f.db, "claude", "haiku", destination);
       const replyLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
       new EventStore(f.db, origin).admitRun("reply-run", origin.chatKey, "codex", { handle: replyLane, ids: [] });
       const reply = replyWorkstream(f.db, { runId: "reply-run", provider: "codex", lane: replyLane, sessionId: source.sessionId }, "answer", questionId!, "Use the security criterion");
