@@ -87,7 +87,7 @@ and fall back to normal interactive discovery on user intent if unavailable.
 Embedded ACP `image` and `resource` payloads are staged for one Run in a
 private, randomly named directory under the validated Workstream `cwd`. Supported files
 are text/code, JSON, CSV, logs, Markdown, PNG, JPEG and PDF. Input allows up to
-eight files, 8 MiB per file and 16 MiB total. Names are reduced to bounded safe
+16 files, 16 MiB per file and 32 MiB total. Names are reduced to bounded safe
 filenames, and content stays inside the authorized workspace. Unsupported
 blocks and file types fail before provider execution. Staged files are removed
 after success, failure or cancellation. The existing daily maintenance owner
@@ -95,6 +95,15 @@ removes only owner-marked staging directories more than 24 hours old when
 the staging process is known to be absent. Legacy directories without a
 process marker are retained because their ownership cannot be proven. A `resource_link` alone is metadata, not uploaded bytes,
 and is not treated as an attachment.
+
+Accepted outward user messages in `_agent-bridge/workstreams/history_page`
+may include `attachments: [{ name, mimeType, size }]` as presentation-only
+metadata, including accepted queued submissions. This is derived from validated
+embedded payloads, with the sanitized staging basename (without its numeric
+collision prefix) and decoded byte size. Entries preserve order, including
+duplicate names. No file body, URI, path or thumbnail is stored in this metadata;
+provider-facing transcript text and staging/retirement remain unchanged.
+Historical messages without this evidence omit the field rather than infer it.
 
 ## Schedules (opt-in capability)
 
