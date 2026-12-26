@@ -15,7 +15,7 @@ if (requestsCliHelp(args, ["list", "inbox", "create", "configure", "archive", "d
     "  ask OPERATION_ID QUESTION",
     "  reply OPERATION_ID QUESTION_ID ANSWER",
     'Preferences JSON: {"model":"advertised-id","effort":"advertised-level"}; null clears an override; omit to leave unchanged.',
-    "Preference changes require idle authorised Workstreams and recent observed provider choices. OpenCode model clear is not allowed.",
+    "Preference changes require idle authorised Workstreams and recent observed provider choices. Set OpenCode preferences in Desk.",
     'Use execution JSON for supported delegation options (including resumeOn); commands are scoped to the active Run.'
   ].join("\n"));
   process.exit(0);

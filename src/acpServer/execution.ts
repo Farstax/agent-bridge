@@ -2174,19 +2174,7 @@ const NO_DELIVERY_PLATFORM: MessagingPlatform = {
  */
 
 
-/** Settings view for outward ACP commands (/models reads provider bot config). */
-export function outwardCommandConfig(dbPath: string, env: NodeJS.ProcessEnv = process.env): BridgeConfig {
-  const head = configuredOutwardProviderChain(env)[0];
-  return {
-    allowedUserIds: new Set<string>(),
-    serviceEnvFile: env.BRIDGE_ENV_FILE ?? null,
-    serviceKind: head,
-    pollIntervalMs: 1000,
-    executionMode: resolveExecutionMode(head, env),
-    dbPath,
-    bots: loadBotsConfig(env),
-  };
-}
+export { outwardCommandConfig } from "./workstreamSettings.js";
 
 export function createProductionOutwardAcpPromptExecutor(
   db: BridgeDb,

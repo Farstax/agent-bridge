@@ -26,9 +26,7 @@ import { readModelPreference } from "./bridge.js";
 import { resolveEffortPreference } from "./effort.js";
 import { buildAcpTelegramConfigCallbackData } from "./acp/telegramConfigCallback.js";
 import { getCachedAvailableCliKinds, commandExistsOnPath } from "./interactiveCliAuth.js";
-import { isOpenRouterModelMode } from "./providers/openrouterModels.js";
-import { outwardCommandConfig } from "./acpServer/execution.js";
-import { selectWorkstreamSetting, observedWorkstreamSetting } from "./acpServer/workstreamSettings.js";
+import { selectWorkstreamSetting, observedWorkstreamSetting, outwardCommandConfig } from "./acpServer/workstreamSettings.js";
 
 export interface CollaborationRunAuthority {
   runId: string;
@@ -860,12 +858,10 @@ function parseWorkstreamPreferences(raw: string | undefined): WorkstreamPreferen
 
 function configureWorkstreamPreferences(db: BridgeDb, authority: CollaborationRunAuthority, session: OutwardAcpSessionRecord,
   provider: BotKind, preferences: WorkstreamPreferences, chain: readonly BotKind[], env: NodeJS.ProcessEnv): void {
-  // The provider child intentionally cannot see other providers' API keys. In
-  // particular a native OpenCode Run suppresses the OpenRouter key even when
-  // the workspace has one. Refuse rather than guess the owner's model menu.
-  if (provider === "opencode" && (authority.provider !== provider || !isOpenRouterModelMode(provider, env) || !isOpenRouterModelMode(provider))) {
-    throw new Error("OpenCode model preferences require an active OpenRouter Run; use Desk for other credential modes");
-  }
+  // A provider child cannot prove the workspace's OpenCode credential mode:
+  // unrelated keys are stripped and even a native OpenCode Run suppresses its
+  // parent's OpenRouter key. Caller environment is not spending authority.
+  if (provider === "opencode") throw new Error("OpenCode preferences must be set in Desk; the Workstream helper cannot verify workspace spending authority");
   if (!chain.includes(provider) || (authority.provider !== provider &&
       !getCachedAvailableCliKinds({ env, homeDir: env.HOME, commandExists: command => commandExistsOnPath(command, env.PATH) }).has(provider))) {
     throw new Error("provider is not available for Workstream preferences; verify connection in Desk");

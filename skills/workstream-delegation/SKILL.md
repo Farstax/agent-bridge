@@ -17,7 +17,7 @@ When the current Run is authorised to manage outward Workstreams, use `create` a
 ```
 
 - Use exact opaque model/effort values currently offered for that provider. A recent observed provider catalogue is required; effort must have been observed for the selected model. If unavailable, list the relevant choices in Desk first; the helper never starts a provider or guesses.
-- Omitted fields leave preferences unchanged; JSON `null` clears the scoped override to inherit the workspace preference. OpenCode models require exact conversation-specific selection and cannot be cleared to a workspace model. The helper accepts OpenCode preferences only from an active OpenRouter Run with its own scoped credential mode visible; use Desk for other OpenCode credential modes or unavailable provider connections.
+- Omitted fields leave preferences unchanged; JSON `null` clears the scoped override to inherit the workspace preference. OpenCode models require exact conversation-specific selection and cannot be cleared to a workspace model. Set OpenCode model/effort in Desk, where the workspace credential mode is authoritative; the agent helper cannot prove that mode from a provider child’s environment. Use Desk for other provider connections that are unavailable to the helper.
 - The target must be idle. An invalid setting refuses the whole management operation. Retry the same operation ID only for identical work.
 - `list` returns the outward Workstream's selected provider and configured model/effort (scoped or inherited; null when no concrete value is configured). This is preference readback, not proof of native execution or a model's availability.
 - Explicit task selections in `delegate` still override the Workstream defaults for that task only.

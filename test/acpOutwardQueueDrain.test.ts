@@ -1058,7 +1058,7 @@ describe("outward ACP durable queue ownership", () => {
               expect(command("list").map((item: {sessionId: string}) => item.sessionId).sort()).toEqual(specialists.map(item => item.sessionId).sort());
               specialistId = command("create", "create-specialist", "Reviewer", "codex").sessionId;
               command("configure", "configure-specialist", specialistId, "Independent reviewer", "claude");
-              expect(command("list")).toContainEqual({ sessionId: specialistId, title: "Independent reviewer", provider: "claude", model: null, effort: null });
+              expect(command("list")).toContainEqual({ sessionId: specialistId, title: "Independent reviewer", provider: "claude", model: "sonnet", effort: "low" });
               const specialist = sessions.get(specialistId)!;
               f.db.addConvTurn(specialist.conversationId, "user", "PRIVATE_PREVIOUS_REVIEW", "claude", { surfaceIdentity: OUTWARD_ACP_SURFACE });
               for (const [i, specialist] of specialists.entries()) command("delegate", "specialist-" + i, specialist.sessionId, "Review " + i,
@@ -1469,15 +1469,19 @@ describe("outward ACP durable queue ownership", () => {
           options: [{ value: "openrouter/example/paid" }, { value: "openai/native" }, { value: "openrouter/scaledown/toolcall:free" }] },
         { id: "effort", type: "select", category: "thought_level", currentValue: "medium", options: [{ value: "medium" }] },
       ]);
-      expect(() => requestWorkstreamCollaboration(args('{"model":"openrouter/example/paid"}'), { ...env, OPENROUTER_API_KEY: undefined })).toThrow(/OpenRouter Run/);
+      expect(() => requestWorkstreamCollaboration(args('{"model":"openrouter/example/paid"}'), { ...env, OPENROUTER_API_KEY: undefined })).toThrow(/spending authority/);
       vi.stubEnv("OPENROUTER_API_KEY", env.OPENROUTER_API_KEY);
       const command = (json: string) => JSON.parse(requestWorkstreamCollaboration(args(json), env));
-      for (const model of ["openai/native", "openrouter/scaledown/toolcall:free", "openrouter/not-advertised", null]) {
-        expect(() => command(JSON.stringify({ model }))).toThrow();
+      for (const model of ["openai/native", "openrouter/scaledown/toolcall:free", "openrouter/example/paid", null]) {
+        expect(() => command(JSON.stringify({ model }))).toThrow(/spending authority/);
         expect(readModelPreference(f.db, "opencode", identity).value).toBeNull();
       }
-      expect(command('{"model":"openrouter/example/paid","effort":"medium"}')).toEqual({ sessionId: target.sessionId });
-      expect(readModelPreference(f.db, "opencode", identity).value).toBe("openrouter/example/paid");
+      expect(() => command('{"effort":"medium"}')).toThrow(/spending authority/);
+      expect(sessions.get(target.sessionId)?.title ?? null).toBeNull();
+      // Provider-only configure retains its previous authority; actual model
+      // selection still goes through the workspace-owned Desk command.
+      expect(JSON.parse(requestWorkstreamCollaboration(["configure", "router-provider", target.sessionId, "Specialist", "opencode"], env))).toEqual({ sessionId: target.sessionId });
+      expect(readModelPreference(f.db, "opencode", identity).value).toBeNull();
     } finally { vi.unstubAllEnvs(); await f.executor.shutdown(); f.cleanup(); }
   });
 

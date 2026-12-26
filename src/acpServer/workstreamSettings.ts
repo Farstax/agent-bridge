@@ -10,6 +10,22 @@ import type { OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionR
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import type { AcpCommandOption, AcpCommandResult } from "./commands.js";
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
+import { configuredOutwardProviderChain } from "../providers/selection.js";
+import { loadBotsConfig, resolveExecutionMode } from "../config.js";
+
+/** Settings view for outward ACP commands (/models reads provider bot config). */
+export function outwardCommandConfig(dbPath: string, env: NodeJS.ProcessEnv = process.env): BridgeConfig {
+  const head = configuredOutwardProviderChain(env)[0];
+  return {
+    allowedUserIds: new Set<string>(),
+    serviceEnvFile: env.BRIDGE_ENV_FILE ?? null,
+    serviceKind: head,
+    pollIntervalMs: 1000,
+    executionMode: resolveExecutionMode(head, env),
+    dbPath,
+    bots: loadBotsConfig(env),
+  };
+}
 
 type KeyboardButton = { text: string; callback_data: string };
 
