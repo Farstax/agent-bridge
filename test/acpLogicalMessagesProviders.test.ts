@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { createLogicalPreviewTextStream, reconstructLogicalMessages, renderLogic
 import { liveDeliveryText, type AcpObservedUpdate } from "../src/acp/replay.js";
 import type { AcpRetainedEvent } from "../src/acp/client.js";
 import { createCodexAcpAnswerPreview } from "../src/providers/codexAcpAnswerPreview.js";
+import { agyAcpPolicy } from "../src/providers/agyAcpPolicy.js";
 import { createClaudeAcpAnswerPreview } from "../src/providers/claudeAcpPolicy.js";
 import { createGrokAcpAnswerPreview, grokAcpPolicy, selectGrokAcpAnswer } from "../src/providers/grokAcpPolicy.js";
 import { acpTurnResultToCliResult } from "../src/providers/acpRuntime.js";
@@ -48,6 +49,57 @@ describe("provider-shaped fixtures", () => {
     for (const update of fixture.updates) preview.observe(retained(update));
     preview.finish("end_turn");
     expect(out.join("")).toBe(fixture.expected);
+  });
+
+  it.each([["Claude", "description", createClaudeAcpAnswerPreview], ["Antigravity", "toolSummary", agyAcpPolicy.presentation.createPreview]] as const)("%s emits only bounded parent tool summaries, coalesced, and clears on answer", (_provider, field, createPreview) => {
+    let now = 1000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const activity: Array<[string | null, string | undefined]> = [];
+      expect(createPreview).toBeTypeOf("function");
+      if (!createPreview) throw new Error("missing preview");
+      const preview = createPreview(() => {}, ["secret-fixture-value"],
+        (text: string | null, key?: string) => activity.push([text, key]));
+      const tool = (description: unknown, title = "cat /private/secret-fixture-value") =>
+        retained({sessionUpdate: "tool_call_update", toolCallId: "t", status: "in_progress",
+          title, kind: "execute", rawInput: { [field]: description, command: "cat /private/secret-fixture-value" }} as SessionUpdate);
+      preview.observe(tool(undefined));
+      preview.observe(tool("a".repeat(281)));
+      preview.observe(tool("Checking repository configuration"));
+      preview.observe(tool("Checking repository configuration"));
+      preview.observe(tool("Too fast"));
+      now += 1000;
+      preview.observe(tool("Checking repository configuration"));
+      preview.observe(tool("Inspecting secret-fixture-value"));
+      now += 1000;
+      preview.observe(tool("Reading /private/path"));
+      now += 1000;
+      preview.observe({...tool("Child"), notification: { ...tool("Child").notification!, sessionId: "child"}});
+      preview.observe(tool("Bad\nline"));
+      preview.observe(tool("Bad\u0085line"));
+      preview.observe({ ...tool("Suppressed"), presentationSuppressed: true });
+      preview.observe(retained({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "Answer"}}));
+      preview.observe(tool("Late work"));
+      preview.finish("end_turn");
+      expect(activity).toEqual([
+        ["Checking repository configuration", "1"],
+        ["Inspecting [REDACTED_PROVIDER_CREDENTIAL]", "1"],
+        [null, undefined],
+      ]);
+      activity.length = 0;
+      const cancelled = createPreview(() => {}, [], (text, key) => activity.push([text, key]));
+      cancelled.observe(tool("Before cancel"));
+      cancelled.finish("cancelled");
+      cancelled.observe(tool("After cancel"));
+      expect(activity).toEqual([["Before cancel", "1"], [null, undefined]]);
+      // Without the opt-in callback, normal answer preview is unaffected.
+      const answers: string[] = [];
+      const disabled = createPreview((text) => answers.push(text), []);
+      disabled.observe(tool("Disabled activity"));
+      disabled.observe(retained({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "Answer"}}));
+      disabled.finish("end_turn");
+      expect(answers.join("")).toBe("Answer");
+    } finally { clock.mockRestore(); }
   });
 
   it("codex: terminal selection and live preview keep phase authority and agree", () => {

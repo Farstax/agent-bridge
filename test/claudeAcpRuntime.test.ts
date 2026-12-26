@@ -81,6 +81,30 @@ describe("Claude ACP provider", () => {
     }
   }, 20_000);
 
+  it.each(["claude", "agy"] as const)("projects %s activity independently of answer preview over the real ACP boundary", async (provider) => {
+    const home = mkdtempSync(join(tmpdir(), "claude-interim-"));
+    try {
+      const updates: Array<[string | null, string | undefined]> = [];
+      const fixture = fileURLToPath(new URL("./support/fakeAcpAgent.ts", import.meta.url));
+      const command = join(home, "fake-agy");
+      writeFileSync(command, `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "agy 1.6.1"; exit 0; fi
+exec "${process.execPath}" --import tsx "${fixture}"
+`, { mode: 0o700 });
+      const result = await runAcpProviderTurn(provider, request({ prompt: provider === "agy" ? "AGY_INTERIM_FIXTURE" : "CLAUDE_INTERIM_FIXTURE" }), process.cwd(), {
+        timeoutMs: 5000,
+        idleTimeoutMs: 5000,
+        contextEnv: { HOME: home, CLAUDE_CONFIG_DIR: undefined, ANTHROPIC_API_KEY: "secret-fixture-value", AGY_ACP_COMMAND: command,
+          CREDENTIALS_DIRECTORY: undefined, CLAUDE_ACP_COMMAND: process.execPath,
+          CLAUDE_ACP_ARGS: `--import tsx ${fileURLToPath(new URL("./support/fakeAcpAgent.ts", import.meta.url))}` },
+        onInterimCommentary: (text, key) => updates.push([text, key]),
+      }, { conversationId: "claude-interim", runId: "claude-interim" });
+      expect(updates).toEqual([["Inspecting [REDACTED_PROVIDER_CREDENTIAL]", "1"], [null, undefined]]);
+      expect(result.text).not.toContain("raw-command-argument");
+      expect(result.text).not.toContain("Inspecting");
+    } finally { rmSync(home, { recursive: true, force: true }); }
+  });
+
   it("locks the official Registry distribution and selects it for execution", () => {
     expect(getLockedAcpRegistryEntry("claude")).toEqual(expect.objectContaining({
       id: "claude-acp",

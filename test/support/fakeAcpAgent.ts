@@ -321,6 +321,19 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
           _meta: { providerSecret: "notice-envelope-secret" },
         } as acp.SessionNotification);
       }
+      if (text.includes("CLAUDE_INTERIM_FIXTURE") || text.includes("AGY_INTERIM_FIXTURE")) {
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId: ctx.params.sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "claude-activity",
+            title: "cat /secret/raw-command-argument secret-fixture-value",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { [text.includes("AGY_INTERIM_FIXTURE") ? "toolSummary" : "description"]: "Inspecting secret-fixture-value", command: "cat /secret/raw-command-argument" },
+          },
+        });
+      }
       await ctx.client.notify(acp.methods.client.session.update, {
         sessionId: ctx.params.sessionId,
         update: {
