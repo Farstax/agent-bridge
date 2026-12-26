@@ -419,6 +419,43 @@ the event-log epoch before serving writes if no external incarnation is
 available; a database alone cannot identify every rewind to its own history.
 A lost or unrecognized anchor signals truncation rather than guessing.
 
+### Generated file retention
+
+New outward ACP generated files are staged from the existing agent-facing
+`/tmp/bridge-out/<run>` output folder into a private `data/<database-basename>.desk-artifacts`
+directory beside the opened interactive database (for example
+`/var/lib/agent-bridge/data/interactive.sqlite.desk-artifacts`). This avoids
+release replacement and the temporary-file janitor; managed workspace disk
+backups retain this workspace-owned data directory. An old binary predating
+this store will not list the new files, but does not move or delete them.
+Legacy `/tmp` manifests retain their original 24-hour expiry with no backfill.
+
+The exact completed Run remains the publication and readback authority. Files
+staged by an uncompleted Run are not readable or evictable as deliverables.
+After successful terminal settlement, existing maintenance or readback can
+finish an interrupted publication without rerunning the Run. Admission and
+eviction serialize through the same interactive DB; byte copies are bounded
+outside that lock. The guest's retained byte caps remain 8 MiB per file,
+16 MiB per Run, 64 MiB per conversation and 96 MiB per guest. Private
+in-flight staging is additionally bounded per Run; it does not evict older
+completed files on cancellation. Completed delivery uses a seven-day expiry
+and evicts the oldest retained live files when necessary after reclaiming
+expired bytes. A malformed owned manifest containing unknown bytes blocks
+new admission/publication until repaired; maintenance still expires valid
+records and never guesses ownership of unknown content. Existing ACP
+maintenance sweeps durable expiry; reads enforce
+expiry immediately. Metadata-only expired/evicted records persist up to an
+additional seven days (at most 1,024 unavailable durable records); after that
+their IDs are unknown. Legacy temporary records may disappear sooner at their
+original expiry or temporary-files cleanup.
+
+`list_artifacts` can include `availability: "expired" | "evicted"` on such
+records; `read_artifact` returns the same explicit status without bytes.
+Unknown IDs and all files from an unauthorized or uncompleted Run return
+`not_found`. Artifact observations include availability changes, not just
+creation IDs. Public share lifetimes are independently enforced by their
+hosting owner; this does not publish any file or extend existing links.
+
 An external Muse check should use an already authorized read-only test
 Workspace, start a cursor, complete one known harmless Run, verify the event
 and read back its stored outcome. Disconnect, let another test Run finish

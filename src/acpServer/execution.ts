@@ -50,7 +50,7 @@ import { recordWorkstreamStateChange, workstreamRunState, type WorkstreamState }
 import { queuedHistoryRevisions } from "../repositories/workstreamHistoryRevision.js";
 import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedPromptMetadata, recordOutwardMcpTurn } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
-import { discardDeskRunArtifacts, listDeskArtifacts, retainDeskArtifacts } from "./artifacts.js";
+import { cleanupExpiredDeskArtifacts, discardDeskRunArtifacts, stagedDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, continuationRequiresInspection, type RunContinuation } from "../runContinuation.js";
 
 
@@ -1083,7 +1083,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       ? "collaboration authority revoked"
       : active?.cancelReason ? active.cancelReason
       : db.getSetting(stopFenceKey(input.session.conversationId)) ? "user" : null;
-    let retainedArtifactEvidence: Awaited<ReturnType<typeof listDeskArtifacts>> = [];
+    let retainedArtifactEvidence: ReturnType<typeof stagedDeskRunArtifacts> = [];
     const settle = (
       terminal: Parameters<typeof EventStore.settleAcceptedRun>[1]["terminal"],
       project: NonNullable<Parameters<typeof EventStore.settleAcceptedRun>[1]["project"]>,
@@ -1463,8 +1463,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       })), ...(result.requestedConfig ? { requestedConfig: result.requestedConfig } : {}), ...(result.effectiveConfig ? { effectiveConfig: result.effectiveConfig } : {}) });
       // Stop admission and settlement serialize in SQLite: Core re-reads Stop
       // evidence inside this transaction, including from another process.
-      if (!cancelled) retainedArtifactEvidence = (await listDeskArtifacts(input.session.conversationId))
-        .filter(artifact => artifact.runId === runId);
+      if (!cancelled) retainedArtifactEvidence = stagedDeskRunArtifacts(input.session.conversationId, runId, db);
       const settled = settle(result.stopReason === "cancelled" ? { status: "cancelled", reason: "provider" } : { status: "done", store: eventStore }, (status, store) => {
         const stopReason = stopped();
         if (status === "cancelled") {
@@ -1497,9 +1496,16 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       cancelled = settled.status === "cancelled";
       if (cancelled) {
         resetCommentary(); resetPreview();
-        await discardDeskRunArtifacts(input.session.conversationId, runId).catch(() => {
+        await discardDeskRunArtifacts(input.session.conversationId, runId, db).catch(() => {
           console.warn("[acp:outward] could not reclaim cancelled Desk artifacts");
         });
+      }
+      if (!cancelled && retainedArtifactEvidence.length) {
+        // The existing terminal transaction has committed. Only now may this
+        // completed Run displace earlier files. A failed publication remains
+        // private pending evidence for readback/maintenance recovery.
+        try { cleanupExpiredDeskArtifacts(db); }
+        catch { console.warn("[acp:outward] Desk artifact publication deferred"); }
       }
       await retireOwner("before-delivery");
       if (!cancelled && result.text && !previewEmitted) {
@@ -1519,7 +1525,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         await coordinator.clearSteerHandle(laneKey);
       }
       clearLivePreview?.();
-      await discardDeskRunArtifacts(input.session.conversationId, runId).catch(() => {
+      await discardDeskRunArtifacts(input.session.conversationId, runId, db).catch(() => {
         console.warn("[acp:outward] could not reclaim failed Desk artifacts");
       });
       if (error instanceof QueuedMessageStopped) return { stopReason: "cancelled" };
@@ -2263,7 +2269,7 @@ export function createProductionOutwardAcpPromptExecutor(
           ...turnInput,
           onOutputArtifacts: (outDir) => {
             const turnCount = db.getConvHistoryPage(session.conversationId, 1, undefined, OUTWARD_ACP_SURFACE).turnCount;
-            return retainDeskArtifacts(outDir, session.conversationId, turnInput.runId, Math.max(0, turnCount - 1));
+            return retainDeskArtifacts(outDir, session.conversationId, turnInput.runId, Math.max(0, turnCount - 1), db);
           },
         }),
         recoverPendingQueue: (chatKey, activeContinuationId, capacityClaimToken) =>
