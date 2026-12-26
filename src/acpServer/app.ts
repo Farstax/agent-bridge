@@ -41,7 +41,7 @@ export interface OutwardAcpSessionStore {
   userTurnOffset?(conversationId: string): number;
   /** Durable Run authority for generated files. */
   isCompletedRun?(conversationId: string, runId: string): boolean;
-  historyPage?(conversationId: string, beforeId?: number): {
+  historyPage?(conversationId: string, beforeId?: number, limit?: number): {
     turns: ReadonlyArray<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin }>;
     nextCursor: number | null;
     turnCount: number;
@@ -274,7 +274,11 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         if (beforeId !== undefined && (!Number.isSafeInteger(beforeId) || (beforeId as number) < 1)) {
           throw acp.RequestError.invalidParams({ field: "beforeId" }, "invalid history cursor");
         }
-        const page = sessions.historyPage(session.conversationId, beforeId as number | undefined);
+        const limit = ctx.params.limit;
+        if (limit !== undefined && (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > 50)) {
+          throw acp.RequestError.invalidParams({ field: "limit" }, "invalid history page size");
+        }
+        const page = sessions.historyPage(session.conversationId, beforeId as number | undefined, limit as number | undefined);
         const messages: Array<{ id: string; role: "user" | "assistant"; text: string; createdAt: string; state: "complete" | "pending" | "cancelled" | "failed"; admitted?: boolean; operationId?: string; displayOnly?: true; collaborationOrigin?: CollaborationPromptOrigin; question?: CollaborationQuestionView }> = [];
         for (const turn of page.turns) {
           const id = `${session.sessionId}:${turn.role}:${turn.ordinal}`;

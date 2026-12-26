@@ -359,8 +359,8 @@ describe("outward ACP Workstreams (#1101)", () => {
 
   it("persists actual request IDs with direct executed user turns for exact history reconciliation", async () => {
     const f = fixture();
-    f.sessions.historyPage = (conversationId, beforeId) =>
-      f.db.getConvHistoryPage(conversationId, 50, beforeId, OUTWARD_ACP_SURFACE);
+    f.sessions.historyPage = (conversationId, beforeId, limit = 50) =>
+      f.db.getConvHistoryPage(conversationId, limit, beforeId, OUTWARD_ACP_SURFACE);
     f.repo.create({ sessionId: "correlated", conversationId: "acp:correlated", cwd: f.root });
     const exec = executor(f.db, []);
     const app = agent(f, { promptExecutor: exec, workstreams: exec });
@@ -385,8 +385,8 @@ describe("outward ACP Workstreams (#1101)", () => {
 
   it("uses the last retained assistant completion time for combined responses", async () => {
     const f = fixture();
-    f.sessions.historyPage = (conversationId, beforeId) =>
-      f.db.getConvHistoryPage(conversationId, 50, beforeId, OUTWARD_ACP_SURFACE);
+    f.sessions.historyPage = (conversationId, beforeId, limit = 50) =>
+      f.db.getConvHistoryPage(conversationId, limit, beforeId, OUTWARD_ACP_SURFACE);
     f.repo.create({ sessionId: "history-time", conversationId: "acp:history-time", cwd: f.root });
     const add = (role: "user" | "assistant", text: string, time: string) =>
       f.db.addConvTurn("acp:history-time", role, text, undefined, { surfaceIdentity: OUTWARD_ACP_SURFACE }, time);
@@ -418,8 +418,8 @@ describe("outward ACP Workstreams (#1101)", () => {
 
   it("authorizes and serves complete 50-turn pages through the outward ACP extension", async () => {
     const f = fixture();
-    f.sessions.historyPage = (conversationId, beforeId) =>
-      f.db.getConvHistoryPage(conversationId, 50, beforeId, OUTWARD_ACP_SURFACE);
+    f.sessions.historyPage = (conversationId, beforeId, limit = 50) =>
+      f.db.getConvHistoryPage(conversationId, limit, beforeId, OUTWARD_ACP_SURFACE);
     f.repo.create({ sessionId: "history-1", conversationId: "acp:history-1", cwd: f.root });
     for (let i = 0; i < 105; i++) {
       const id = f.db.addConvTurn("acp:history-1", "user", `question ${i}`, undefined, { surfaceIdentity: OUTWARD_ACP_SURFACE });
@@ -429,8 +429,8 @@ describe("outward ACP Workstreams (#1101)", () => {
     const notice = { id: "display:notice", role: "assistant" as const, text: "Retained notice", createdAt: new Date().toISOString(), state: "complete" as const };
     f.sessions.queuedDisplay = () => [notice];
     const originalHistoryPage = f.sessions.historyPage!;
-    f.sessions.historyPage = (conversationId, beforeId) => {
-      const page = originalHistoryPage(conversationId, beforeId);
+    f.sessions.historyPage = (conversationId, beforeId, limit) => {
+      const page = originalHistoryPage(conversationId, beforeId, limit);
       return { ...page, turns: page.turns.map(turn => turn.ordinal === 55 && turn.role === "user"
         ? { ...turn, collaborationOrigin: { kind: "delegated" as const, sessionId: "source", title: "Chief Agent" } } : turn) };
     };
@@ -447,6 +447,21 @@ describe("outward ACP Workstreams (#1101)", () => {
     expect(first.messages[1]).not.toHaveProperty("operationId");
     expect(first.messages.at(-2)).toMatchObject({ id: "history-1:assistant:104", text: "answer 104" });
     expect(first.turnCount).toBe(105);
+    const compact = await call<typeof first>(app, WORKSTREAM_METHODS.historyPage,
+      { sessionId: "history-1", cwd: f.root, limit: 20 });
+    expect(compact.messages).toHaveLength(41); // 20 complete exchanges and display-only notice.
+    expect(compact.messages[0]?.id).toBe("history-1:user:85");
+    expect(compact.messages.at(-2)?.id).toBe("history-1:assistant:104");
+    expect(compact.turnCount).toBe(105);
+    const compactPrevious = await call<typeof first>(app, WORKSTREAM_METHODS.historyPage,
+      { sessionId: "history-1", cwd: f.root, beforeId: compact.nextCursor });
+    expect(compactPrevious.messages).toHaveLength(100);
+    expect(compactPrevious.messages[0]?.id).toBe("history-1:user:35");
+    expect(compactPrevious.messages.at(-1)?.id).toBe("history-1:assistant:84");
+    for (const limit of [0, -1, 51, 1.5, "20", null]) {
+      await expect(call(app, WORKSTREAM_METHODS.historyPage,
+        { sessionId: "history-1", cwd: f.root, limit })).rejects.toMatchObject({ code: -32602 });
+    }
     const second = await call<typeof first>(app, WORKSTREAM_METHODS.historyPage,
       { sessionId: "history-1", cwd: f.root, beforeId: first.nextCursor });
     expect(second.messages[0]?.id).toBe("history-1:user:5");
