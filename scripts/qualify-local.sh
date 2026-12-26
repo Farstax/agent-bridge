@@ -12,7 +12,7 @@ set -euo pipefail
 
 if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
   printf '%s\n' 'Usage: npm run qualify:local
-Run the deterministic test, typecheck and architecture gates. AGENT_BRIDGE_QUALIFY_SCOPE=tests|static and AGENT_BRIDGE_TEST_SHARD=N/M select CI scopes.'
+Run the deterministic test, typecheck and architecture gates. AGENT_BRIDGE_QUALIFY_SCOPE=tests|nspawn|static and AGENT_BRIDGE_TEST_SHARD=N/M select CI scopes.'
   exit 0
 fi
 
@@ -26,17 +26,20 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # still override NODE_OPTIONS explicitly when diagnosing a different envelope.
 export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=3072}"
 
-# Hosted PR CI splits the gate into two native Vitest test shards plus one
-# static job (#1318). Local and release qualification keep the default "all"
+# Hosted PR CI partitions ordinary tests and runs the nspawn/OOM fixtures
+# separately from the static job (#1318, #1531). Local and release qualification keep the default "all"
 # scope: the full unsharded suite with the vitest.config.ts worker default.
 scope="${AGENT_BRIDGE_QUALIFY_SCOPE:-all}"
 case "$scope" in
-  all|tests|static) ;;
+  all|tests|nspawn|static) ;;
   *) echo "qualify:local: unknown AGENT_BRIDGE_QUALIFY_SCOPE=${scope}" >&2; exit 2 ;;
 esac
 
 if [[ "$scope" != static ]]; then
   test_args=()
+  # The dedicated real-runtime job and ordinary shards partition these same
+  # files exactly once; default local/release qualification stays unfiltered.
+  nspawn_files=(test/recoveryCopyIsolation.test.ts test/cliSupervisorOom.test.ts)
   if [[ "$scope" == tests ]]; then
     shard="${AGENT_BRIDGE_TEST_SHARD:-}"
     if [[ ! "$shard" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
@@ -44,6 +47,18 @@ if [[ "$scope" != static ]]; then
       exit 2
     fi
     test_args+=("--shard=${shard}")
+    for file in "${nspawn_files[@]}"; do
+      test_args+=("--exclude" "$file")
+    done
+  elif [[ "$scope" == nspawn ]]; then
+    if [[ "${RUN_NSPAWN_QUALIFICATION:-}" != 1 ]]; then
+      echo "qualify:local: nspawn scope requires RUN_NSPAWN_QUALIFICATION=1" >&2
+      exit 2
+    fi
+    test_args+=("${nspawn_files[@]}")
+  fi
+  if [[ -n "${AGENT_BRIDGE_TEST_REPORT:-}" ]]; then
+    test_args+=(--reporter=default --reporter=json "--outputFile.json=${AGENT_BRIDGE_TEST_REPORT}")
   fi
   echo "==> npm test ${test_args[*]} (NODE_OPTIONS=${NODE_OPTIONS})"
   node scripts/normalize-grok-bin-symlink.mjs
@@ -54,8 +69,8 @@ if [[ "$scope" != static ]]; then
   fi
 fi
 
-if [[ "$scope" == tests ]]; then
-  echo "qualify:local: test shard ok"
+if [[ "$scope" == tests || "$scope" == nspawn ]]; then
+  echo "qualify:local: $scope ok"
   exit 0
 fi
 

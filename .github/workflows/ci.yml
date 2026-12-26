@@ -13,16 +13,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # #1318: two native Vitest shards (default two workers each) on separate
-  # hosted runners. Vitest partitions test files, so each file runs exactly once.
+  # #1318 keeps two workers per runner. #1531 widens file partitioning and
+  # isolates the real nspawn/OOM fixtures; the shared gate owns exclusions.
   test-shard:
-    name: Test shard ${{ matrix.shard }}/2
+    name: Test shard ${{ matrix.shard }}/4
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout the exact event head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Verify the exact event head
+        run: test "$(git rev-parse HEAD)" = "${EXPECTED_SHA}"
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+
+      - run: npm ci
+
+      - name: Run repository qualification gate (test shard)
+        run: npm run qualify:local
+        env:
+          NODE_OPTIONS: "--max-old-space-size=3072"
+          AGENT_BRIDGE_QUALIFY_SCOPE: tests
+          AGENT_BRIDGE_TEST_SHARD: "${{ matrix.shard }}/4"
+          AGENT_BRIDGE_TEST_REPORT: "${{ runner.temp }}/vitest-timings.json"
+
+      - name: Retain per-file test timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-timings-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/vitest-timings.json
+          retention-days: 7
+
+  nspawn-qualification:
+    name: Real nspawn & OOM qualification
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout the exact event head
         uses: actions/checkout@v4
@@ -47,13 +85,21 @@ jobs:
           sudo apt-get install -y systemd-container
           systemd-nspawn --version
 
-      - name: Run repository qualification gate (test shard)
+      - name: Run repository qualification gate (nspawn)
         run: npm run qualify:local
         env:
           NODE_OPTIONS: "--max-old-space-size=3072"
           RUN_NSPAWN_QUALIFICATION: "1"
-          AGENT_BRIDGE_QUALIFY_SCOPE: tests
-          AGENT_BRIDGE_TEST_SHARD: "${{ matrix.shard }}/2"
+          AGENT_BRIDGE_QUALIFY_SCOPE: nspawn
+          AGENT_BRIDGE_TEST_REPORT: "${{ runner.temp }}/vitest-timings.json"
+
+      - name: Retain per-file test timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-timings-nspawn-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/vitest-timings.json
+          retention-days: 7
 
   static:
     name: Typecheck & Architecture
@@ -88,7 +134,7 @@ jobs:
   # expected qualification job succeeded.
   test:
     name: Test & Typecheck
-    needs: [test-shard, static]
+    needs: [test-shard, nspawn-qualification, static]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
@@ -98,7 +144,7 @@ jobs:
         run: |
           node -e '
             const needs = JSON.parse(process.env.NEEDS_JSON || "{}");
-            const bad = ["test-shard", "static"].filter((job) => needs[job]?.result !== "success");
+            const bad = ["test-shard", "nspawn-qualification", "static"].filter((job) => needs[job]?.result !== "success");
             if (bad.length) {
               console.error("qualification incomplete: " + bad.map((job) => job + "=" + (needs[job]?.result ?? "missing")).join(", "));
               process.exit(1);

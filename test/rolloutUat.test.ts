@@ -25,7 +25,7 @@
 // completely rather than leaking real systemd state.
 //
 // Gated behind AGENT_BRIDGE_REAL_SYSTEMD_TEST=1, matching the one
-// existing real-systemd test in rolloutHelper.test.ts, so ordinary CI
+// existing real-systemd test in rolloutHelperRecovery.test.ts, so ordinary CI
 // runs (which may not have a user systemd session) stay fast and skip
 // this file entirely.
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";

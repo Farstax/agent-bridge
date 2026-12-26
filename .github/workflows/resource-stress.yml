@@ -25,9 +25,13 @@ concurrency:
 
 jobs:
   stress:
-    name: Repeated Resource Stress
+    name: Repeated Resource Stress (${{ matrix.sample }})
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [baseline, leak-detection]
     steps:
       - name: Checkout the exact event head
         uses: actions/checkout@v4
@@ -47,11 +51,13 @@ jobs:
       - run: npm ci
 
       - name: Baseline full-suite resource sample
+        if: matrix.sample == 'baseline'
         run: /usr/bin/time -v npm test
         env:
           NODE_OPTIONS: "--max-old-space-size=3072"
 
       - name: Repeat with async leak detection
+        if: matrix.sample == 'leak-detection'
         run: /usr/bin/time -v npm run test:resources
         env:
           NODE_OPTIONS: "--max-old-space-size=3072"

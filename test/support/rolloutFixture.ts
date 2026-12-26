@@ -1,5 +1,5 @@
 // Shared fixture/harness support for the guarded-rollout test suites
-// (test/rolloutHelper.test.ts and test/rolloutUat.test.ts, Phase 4C
+// (test/rolloutHelper*.test.ts and test/rolloutUat.test.ts, Phase 4C
 // issue #135). Single source of truth so the two suites can never drift
 // on what a "fixture" actually looks like.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -925,4 +925,98 @@ export function prepareImmutableRelease(fixture: Fixture, activeCommit = fixture
   }) + "\n", { mode: 0o444 });
   chmodSync(join(releaseRoot, `.${fixture.expectedCommit}.staging-provenance.json`), 0o444);
   return { currentPointer, releaseDir };
+}
+
+export function writeAuthorization(fixture: Fixture, overrides: Record<string, unknown> = {}): string {
+  const path = join(fixture.root, "approval.json");
+  const evidencePath = join(fixture.root, "qualification-evidence.json");
+  writeFileSync(evidencePath, '{"qualification":"offline-pass","commit":"' + fixture.expectedCommit + '"}\n', { mode: 0o600 });
+  writeFileSync(path, JSON.stringify({
+    principal: "operator@example.invalid",
+    reference: "issue-183-deployment-qualification",
+    approved_target_commit: fixture.expectedCommit,
+    approved_at: "2026-07-26T12:00:00Z",
+    expires_at: "2099-07-26T12:00:00Z",
+    scope: "issue-183-production-activation",
+    approved_artifact_sha256: "b".repeat(64),
+    approved_evidence_sha256: sha256(evidencePath),
+    approved_environment: "production-content-crawler",
+    approved_rollout_helper_sha256: sha256(helperPath),
+    approved_rollout_config_sha256: sha256(fixture.configFile),
+    approved_activation_helper_sha256: sha256(join(fixture.root, "bin", "release-activate")),
+    approved_authorization_validator_sha256: sha256(join(fixture.root, "bin", "rollout-authorization-trusted")),
+    approved_acceptance_validator_sha256: sha256(join(fixture.root, "bin", "rollout-acceptance-trusted")),
+    approved_release_stage_sha256: sha256(join(fixture.root, "bin", "release-stage")),
+    approved_rollout_restore_sha256: sha256(join(fixture.root, "bin", "rollout-restore")),
+    ...overrides,
+  }) + "\n", { mode: 0o600 });
+  chmodSync(path, 0o600);
+  return path;
+}
+
+export function retireHealthInventory(fixture: Fixture): void {
+  rewriteConfig(fixture, (lines) => lines.filter((line) =>
+    line !== "unit=agent-bridge-health.service" && line !== `database=${fixture.dbPaths[2]}`));
+}
+
+export function useLegacyBotInventory(fixture: Fixture): void {
+  const unit = "agent-bridge-bot.service";
+  writeFileSync(join(fixture.envDir, "agent-bridge-bot"), `DB_PATH=${fixture.dbPaths[3]}\n`, { mode: 0o600 });
+  rewriteConfig(fixture, (lines) => [
+    ...lines.filter((line) => !line.startsWith("unit=") && !line.startsWith("database=")),
+    `unit=${unit}`,
+    `database=${fixture.dbPaths[3]}`,
+  ]);
+  writeFileSync(fixture.stateFile, `${unit}\n`);
+  const dropInDir = join(fixture.root, "systemd", `${unit}.d`);
+  mkdirSync(dropInDir, { recursive: true });
+  writeFileSync(join(dropInDir, "provider-api-keys.conf"), "[Service]\n", { mode: 0o600 });
+}
+
+export function installCanonicalHealthUnit(fixture: Fixture, content = [
+  "User=rollout-test",
+  "ExecStart=/usr/bin/node --import tsx src/index-health.ts",
+  "",
+].join("\n")): string {
+  const unitPath = join(fixture.root, "systemd", "agent-bridge-health.service");
+  mkdirSync(dirname(unitPath), { recursive: true });
+  writeFileSync(unitPath, content);
+  return unitPath;
+}
+
+export function stageSuccessorRelease(fixture: Fixture, currentPointer: string): void {
+  execFileSync("git", ["-C", fixture.project, "config", "user.email", "rollout-test@example.invalid"]);
+  execFileSync("git", ["-C", fixture.project, "config", "user.name", "Rollout Test"]);
+  execFileSync("git", ["-C", fixture.project, "commit", "--allow-empty", "-m", "successor release"], { stdio: "ignore" });
+  const secondCommit = execFileSync("git", ["-C", fixture.project, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const releaseRoot = dirname(currentPointer);
+  const secondRelease = join(releaseRoot, secondCommit);
+  execFileSync("cp", ["-a", join(releaseRoot, fixture.expectedCommit), secondRelease]);
+  execFileSync("chmod", ["-R", "u+w", secondRelease]);
+  const manifestPath = join(secondRelease, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  manifest.commit = secondCommit;
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  execFileSync("chmod", ["-R", "a-w", secondRelease]);
+  writeFileSync(join(releaseRoot, `.${secondCommit}.staging-provenance.json`), JSON.stringify({
+    schema_version: 1,
+    commit: secondCommit,
+    archive_sha256: "b".repeat(64),
+    release_stage_sha256: sha256(join(fixture.root, "bin", "release-stage")),
+  }) + "\n", { mode: 0o444 });
+  fixture.expectedCommit = secondCommit;
+}
+
+export function runAuthorizedRollout(fixture: Fixture, authorizationFile: string, overrides: Record<string, string> = {}) {
+  return spawnSync("bash", [helperPath,
+    "--expected-commit", fixture.expectedCommit,
+    "--artifact-sha256", overrides.artifact ?? "b".repeat(64),
+    "--evidence-sha256", overrides.evidence ?? sha256(join(fixture.root, "qualification-evidence.json")),
+    "--environment", overrides.environment ?? "production-content-crawler",
+    "--evidence-file", join(fixture.root, "qualification-evidence.json"),
+    "--authorization-file", authorizationFile,
+  ], {
+    encoding: "utf8",
+    env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root, FAKE_CORRUPT_DB: fixture.dbPaths[0] },
+  });
 }
