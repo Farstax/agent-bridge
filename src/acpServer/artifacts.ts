@@ -358,7 +358,10 @@ function readableEntries(db: BridgeDb, conversationIds: readonly string[], now: 
   let found = entries(db, conversationIds);
   if (found.some(stored => !stored.legacy && !stored.data.published
       && exactRun(db, stored.data)?.status === "done")) {
-    cleanupExpiredDeskArtifacts(db, now);
+    // Deferred publication fails closed: unpublished files stay private,
+    // but a cap/accounting failure must not fail Workstream or history reads.
+    try { cleanupExpiredDeskArtifacts(db, now); }
+    catch { console.warn("[acp:outward] Desk artifact publication deferred"); }
     found = entries(db, conversationIds);
   }
   return found.filter(stored => (stored.legacy || stored.data.published) && exactRun(db, stored.data)?.status === "done");
