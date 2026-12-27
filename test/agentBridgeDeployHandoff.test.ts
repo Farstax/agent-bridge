@@ -40,6 +40,112 @@ function probe(program: string) {
 }
 
 describe("durable independent OSS deployer handoff (#1347)", () => {
+  it("requires exact manager and canonical cgroup quiescence before permitting a handoff successor", () => {
+    const result = probe([
+      "unit = module.handoff_unit(commit, sha256)",
+      "parent = root / 'system.slice'; parent.mkdir()",
+      "module.DEPLOY_CGROUP_PARENT = parent",
+      "module.os.geteuid = lambda: os.stat(parent).st_uid",
+      "group = parent / unit",
+      "def readback(load='not-found',active='inactive',sub='dead',main='0',control='0',path='',code=0):",
+      "    body = f'LoadState={load}\\nActiveState={active}\\nSubState={sub}\\nMainPID={main}\\nControlPID={control}\\nControlGroup={path}\\n'",
+      "    module.subprocess.run = lambda *args, **kwargs: types.SimpleNamespace(returncode=code, stdout=body)",
+      "readback(); assert not module.handoff_unit_is_active(unit, True)",
+      "group.mkdir(); events=group/'cgroup.events'; events.write_text('populated 1\\n')",
+      "assert module.handoff_unit_is_active(unit, True)",
+      "events.write_text('populated 0\\n'); assert not module.handoff_unit_is_active(unit, True)",
+      "readback('loaded','deactivating','stop-sigterm',path='/system.slice/'+unit); assert module.handoff_unit_is_active(unit, True)",
+      "readback('loaded','failed','failed',main='1',path='/system.slice/'+unit); assert module.handoff_unit_is_active(unit, True)",
+      "readback(path='/system.slice/other.service'); assert module.handoff_unit_is_active(unit, True)",
+      "readback(code=1); assert module.handoff_unit_is_active(unit, True)",
+      "readback(); events.write_text('populated 0\\npopulated 1\\n'); assert module.handoff_unit_is_active(unit, True)",
+      "events.unlink(); assert module.handoff_unit_is_active(unit, True)",
+      "group.rmdir(); parent.rmdir(); assert module.handoff_unit_is_active(unit, True)",
+      "assert module.handoff_unit_is_active('other.service', True)",
+      "print('quiescence')",
+    ].join("\n"));
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("quiescence");
+  });
+
+  it("does not invent a pending receipt or clean a healthy-looking prior worker's archive while quiescence is unverified", () => {
+    const result = probe([
+      "unit=module.handoff_unit(commit,sha256)",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE']=unit",
+      "try:",
+      "    module.accept_handoff(archive,None,None)",
+      "    raise AssertionError('accepted without a durable receipt')",
+      "except RuntimeError as error: assert 'quiescence' in str(error)",
+      "assert not (root/'handoffs'/(commit+'-'+sha256)/'result.json').exists() and len(calls)==0",
+      "os.environ.pop('AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE')",
+      "module.accept_handoff(archive,None,None)",
+      "directory=root/'handoffs'/(commit+'-'+sha256)",
+      "copied=directory/'release.tar.gz'",
+      "module.update_handoff_result(directory,'activating',commit,sha256)",
+      "# Enter the real production branch, replacing only privileged host I/O with this fixture.",
+      "module.os.geteuid=lambda:0",
+      "module.reject_root_test_overrides=lambda:None",
+      "module.HANDOFF_ROOT=root/'handoffs'",
+      "module.RETIRED_HANDOFF_ROOT=root/'retired'",
+      "module.validate_private_file=lambda *args:None",
+      "module.validate_private_helper=lambda *args:None",
+      "module.configured_value=lambda *args: str(root) if args[1]=='release_root' else 'fixture'",
+      "module.admit_staging=lambda *args:None",
+      "secure_dir=module.secure_handoff_directory; module.secure_handoff_directory=lambda path,production,create=True:secure_dir(path,False,create)",
+      "secure_file=module.secure_file; module.secure_file=lambda path,production:secure_file(path,False)",
+      "secure_archive=module.secure_handoff_archive; module.secure_handoff_archive=lambda path,sha,production:secure_archive(path,sha,False)",
+      "lock=module.exclusive_deployment_lock; module.exclusive_deployment_lock=lambda production:lock(False)",
+      "busy=[True]; health_calls=[]",
+      "module.handoff_unit_is_active=lambda actual,production: busy[0] if actual==unit and production else (_ for _ in ()).throw(AssertionError('unexpected unit'))",
+      "module.verify_handoff_readback=lambda *args: health_calls.append(args) or True",
+      "assert 'pending' in module.accept_handoff(archive,None,None)",
+      "assert 'pending' in module.resume_pending_handoff()",
+      "assert copied.exists() and len(calls)==1 and not health_calls",
+      "assert json.loads((directory/'result.json').read_text())['status']=='activating'",
+      "busy[0]=False",
+      "assert module.resume_pending_handoff().startswith('verified ')",
+      "assert not copied.exists() and len(calls)==1 and health_calls==[(commit,)]",
+      "print('existing pending preserved')",
+    ].join("\n"));
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("existing pending preserved");
+  });
+
+  it("refuses a different target while a known verified worker is not quiescent", () => {
+    const result = probe([
+      "module.accept_handoff(archive,None,None)",
+      "prior=root/'handoffs'/(commit+'-'+sha256)",
+      "module.update_handoff_result(prior,'verified',commit,sha256)",
+      "old_unit=module.handoff_unit(commit,sha256)",
+      "other=root/'other.tar.gz'; other.write_bytes(b'other artifact')",
+      "other_sha=hashlib.sha256(other.read_bytes()).hexdigest(); other_commit='b'*40",
+      "def validate_other(*args):",
+      "    module.VERIFIED_MANIFESTS[other_sha]={'commit':other_commit,'_staging_footprint':(4096,2,other.stat().st_size)}",
+      "    return other_commit,other_sha,None",
+      "module.validate_archive=validate_other",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE']=old_unit",
+      "try:",
+      "    module.accept_handoff(other,None,None)",
+      "    raise AssertionError('launched with old verified worker not quiescent')",
+      "except RuntimeError as error: assert 'quiescence' in str(error)",
+      "next_dir=root/'handoffs'/(other_commit+'-'+other_sha)",
+      "assert not next_dir.exists() and len(calls)==1",
+      "os.environ.pop('AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE')",
+      "module.accept_handoff(other,None,None); assert len(calls)==2",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE']=old_unit",
+      "try:",
+      "    module.resume_pending_handoff()",
+      "    raise AssertionError('resumed with old verified worker not quiescent')",
+      "except RuntimeError as error: assert 'quiescence' in str(error)",
+      "assert len(calls)==2",
+      "os.environ.pop('AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE')",
+      "assert 'pending' in module.resume_pending_handoff() and len(calls)==3",
+      "print('prior verified worker excluded')",
+    ].join("\n"));
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("prior verified worker excluded");
+  });
+
   it("copies exact archive before returning and starts an independent non-waiting worker", () => {
     const result = probe([
       "receipt = module.accept_handoff(archive, None, None)",
