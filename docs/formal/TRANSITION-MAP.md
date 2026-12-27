@@ -88,8 +88,10 @@ The separate transport dispatch/receipt paths remain; they must not decide diffe
 2. `settleRunContinuation` now admits writes only from `pending` or `claimed`; once `failed`, `completed`, `cancelled` or `expired`, a later expiry cannot overwrite terminal evidence. Expiry reclaims in `scanRunContinuations` also re-read the live state, require a capacity wait and reject a terminal value before creating an expiry claim. `test/runContinuation.test.ts` injects a competing failure during awaited expiry notification and separately settles between a stale scan candidate and its transactional re-read. Refresh the owning regression when this transition changes; historical results are not current-head proof.
 3. Receipt insertion and duplicate lookup now share an immediate transaction, preventing retention from deleting the selected duplicate between statements. `test/db.test.ts` forces that ordering on two SQLite connections. Run ingress likewise creates its receipt and links its Run in one immediate transaction; `test/runIngress.test.ts` covers rollback on admission failure, duplicate authority/scope and a two-process admission race. An existing unlinked receipt remains ambiguous and fails closed; no external effect deduplication is inferred.
    Legacy root rollout and separate role bootstrap share the fixed rollout
-   mutation lock. Rollout takes its existing FD9 before autonomy convergence
-   and systemd inventory evidence (removing the separate early FD8/unlock).
+   mutation lock. Rollout takes its existing FD9 before reading authority,
+   autonomy convergence and systemd inventory evidence (removing the
+   separate early FD8/unlock). The newly covered runtime version probe
+   receives no inherited FD9.
    Both standalone entrypoints validate the same root-owned single-link
    inode and canonical parent, open nontruncating, and require exact absence
    of the managed receipt directory under the held lock. Accepted, pending,

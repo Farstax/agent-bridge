@@ -126,6 +126,60 @@ fi
 for command_path in "$systemctl_cmd" "$runuser_cmd" "$journalctl_cmd" "$cp_cmd" "$restore_cmd" "$release_stage_cmd" /usr/bin/find /usr/bin/flock /usr/bin/git /usr/bin/python3 /usr/bin/sha256sum /usr/bin/tee /usr/bin/realpath /usr/bin/stat /usr/bin/df /usr/bin/id /usr/bin/mv /usr/bin/rm /usr/bin/cut /usr/bin/sleep /usr/bin/mkdir /usr/bin/chmod /usr/bin/chown /usr/bin/dirname /usr/bin/date /usr/bin/mktemp /usr/bin/ln /usr/bin/hostname /usr/bin/sed /usr/bin/grep /usr/bin/readlink /usr/bin/cat; do
   [[ -x "$command_path" ]] || die "required command is unavailable: $command_path"
 done
+# These standalone legacy entrypoints use the same mutation-lock inode as
+# the root wrapper, not another lock or a receipt parser. The sticky-root
+# directory allowance matches the wrapper's existing /run/lock boundary.
+acquire_legacy_rollout_lock() {
+  local parent owner mode links identity
+  parent="$(/usr/bin/dirname -- "$lock_file")"
+  if (( test_mode == 1 )); then /usr/bin/mkdir -p -- "$parent"; fi
+  [[ -d "$parent" && ! -L "$parent" && "$(/usr/bin/realpath -e "$parent")" == "$parent" ]] ||
+    die "unsafe rollout lock directory"
+  read -r owner mode <<< "$(/usr/bin/stat -c '%u %a' "$parent")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] &&
+    (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || die "unsafe rollout lock directory"
+  if [[ ! -e "$lock_file" && ! -L "$lock_file" ]]; then
+    (set -o noclobber; : > "$lock_file") || die "unsafe rollout lock creation"
+  fi
+  [[ -f "$lock_file" && ! -L "$lock_file" ]] || die "unsafe rollout lock file"
+  read -r owner mode links <<< "$(/usr/bin/stat -c '%u %a %h' "$lock_file")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ && "$links" == 1 ]] &&
+    (( (8#$mode & 022) == 0 )) || die "unsafe rollout lock file"
+  identity="$(/usr/bin/stat -c '%d:%i' "$lock_file")"
+  exec 9<>"$lock_file"
+  /usr/bin/flock --exclusive --nonblock 9 || die "a rollout or bootstrap is already active"
+  [[ ! -L "$lock_file" && "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$lock_file")" == "$identity:$owner:$mode:1" &&
+      "$(/usr/bin/stat -Lc '%d:%i:%u:%a:%h' "/proc/$$/fd/9")" == "$identity:$owner:$mode:1" ]] ||
+    die "unsafe rollout lock inode changed"
+}
+
+# Absence alone permits legacy ownership. A managed directory with any
+# contents, including a missing/corrupt receipt or dangling link, refuses.
+require_legacy_rollout_owner() {
+  local parent owner mode
+  parent="$(/usr/bin/dirname -- "$config_file")"
+  [[ -d "$parent" && ! -L "$parent" && "$(/usr/bin/realpath -e "$parent")" == "$parent" ]] ||
+    die "unsafe rollout receipt parent"
+  read -r owner mode <<< "$(/usr/bin/stat -c '%u %a' "$parent")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] &&
+    (( (8#$mode & 022) == 0 )) || die "unsafe rollout receipt parent"
+  /usr/bin/python3 - "$parent/rollout-transaction" <<'PY_RECEIPT_ABSENCE' || die "managed rollout receipt requires transaction owner"
+import os
+import sys
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+sys.exit(1)
+PY_RECEIPT_ABSENCE
+}
+
+# Serialize authoritative config read as well as every later write. No
+# second lock acquisition is needed after validation/convergence.
+acquire_legacy_rollout_lock
+require_legacy_rollout_owner
 [[ -f "$config_file" && ! -L "$config_file" ]] || die "missing fixed rollout config: $config_file"
 if (( test_mode == 0 )); then
   [[ "$(/usr/bin/stat -c %U "$config_file")" == "root" ]] || die "rollout config must be owned by root"
@@ -239,7 +293,7 @@ fi
 (( ${#databases[@]} > 0 )) || die "fixed database allowlist must contain at least one entry"
 [[ "$node_bin" == /* && "$backup_dir" == /* && "$log_dir" == /* ]] || die "configured paths must be absolute"
 [[ -x "$node_bin" && ! -L "$node_bin" ]] || die "configured Node binary is missing or symlinked"
-node_version="$("$node_bin" -p 'process.versions.node')" || die "unable to read configured Node.js version"
+node_version="$("$node_bin" -p 'process.versions.node' 9>&-)" || die "unable to read configured Node.js version"
 node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $NODE_SECURITY_FLOORS"
 [[ "$runtime_user" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die "invalid runtime user"
 export AGENT_BRIDGE_RUNTIME_USER="$runtime_user"
@@ -375,55 +429,6 @@ drop_in_paths_are_supported() {
   [[ "$actual" == "$expected" ]]
 }
 
-# These standalone legacy entrypoints use the same mutation-lock inode as
-# the root wrapper, not another lock or a receipt parser. The sticky-root
-# directory allowance matches the wrapper's existing /run/lock boundary.
-acquire_legacy_rollout_lock() {
-  local parent owner mode links identity
-  parent="$(/usr/bin/dirname -- "$lock_file")"
-  if (( test_mode == 1 )); then /usr/bin/mkdir -p -- "$parent"; fi
-  [[ -d "$parent" && ! -L "$parent" && "$(/usr/bin/realpath -e "$parent")" == "$parent" ]] ||
-    die "unsafe rollout lock directory"
-  read -r owner mode <<< "$(/usr/bin/stat -c '%u %a' "$parent")"
-  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] &&
-    (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || die "unsafe rollout lock directory"
-  if [[ ! -e "$lock_file" && ! -L "$lock_file" ]]; then
-    (set -o noclobber; : > "$lock_file") || die "unsafe rollout lock creation"
-  fi
-  [[ -f "$lock_file" && ! -L "$lock_file" ]] || die "unsafe rollout lock file"
-  read -r owner mode links <<< "$(/usr/bin/stat -c '%u %a %h' "$lock_file")"
-  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ && "$links" == 1 ]] &&
-    (( (8#$mode & 022) == 0 )) || die "unsafe rollout lock file"
-  identity="$(/usr/bin/stat -c '%d:%i' "$lock_file")"
-  exec 9<>"$lock_file"
-  /usr/bin/flock --exclusive --nonblock 9 || die "a rollout or bootstrap is already active"
-  [[ ! -L "$lock_file" && "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$lock_file")" == "$identity:$owner:$mode:1" &&
-      "$(/usr/bin/stat -Lc '%d:%i:%u:%a:%h' "/proc/$$/fd/9")" == "$identity:$owner:$mode:1" ]] ||
-    die "unsafe rollout lock inode changed"
-}
-
-# Absence alone permits legacy ownership. A managed directory with any
-# contents, including a missing/corrupt receipt or dangling link, refuses.
-require_legacy_rollout_owner() {
-  local parent owner mode
-  parent="$(/usr/bin/dirname -- "$config_file")"
-  [[ -d "$parent" && ! -L "$parent" && "$(/usr/bin/realpath -e "$parent")" == "$parent" ]] ||
-    die "unsafe rollout receipt parent"
-  read -r owner mode <<< "$(/usr/bin/stat -c '%u %a' "$parent")"
-  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] &&
-    (( (8#$mode & 022) == 0 )) || die "unsafe rollout receipt parent"
-  /usr/bin/python3 - "$parent/rollout-transaction" <<'PY_RECEIPT_ABSENCE' || die "managed rollout receipt requires transaction owner"
-import os
-import sys
-try:
-    os.lstat(sys.argv[1])
-except FileNotFoundError:
-    sys.exit(0)
-except OSError:
-    sys.exit(1)
-sys.exit(1)
-PY_RECEIPT_ABSENCE
-}
 
 converge_deployer_autonomy_config() {
   [[ "$deployer_mode" == "1" ]] || return 0
@@ -534,9 +539,6 @@ converge_deployer_autonomy_config() {
   (( in_memory == 1 )) || databases+=("$autonomy_database")
 }
 
-# Acquire once before config convergence or inventory evidence writes.
-acquire_legacy_rollout_lock
-require_legacy_rollout_owner
 converge_deployer_autonomy_config
 rollout_config_sha256="$(/usr/bin/sha256sum "$config_file" | /usr/bin/cut -d' ' -f1)"
 installed_helper_sha256="$(/usr/bin/sha256sum "$0" | /usr/bin/cut -d' ' -f1)"

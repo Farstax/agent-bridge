@@ -97,6 +97,36 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     }
   });
 
+  it("locks the authoritative config before parsing it and does not leak the lock to the Node version probe", () => {
+    const fixture = useMinimalInventory(createFixture());
+    const alternateLog = join(fixture.root, "competing-logs");
+    mkdirSync(alternateLog, { mode: 0o700 });
+    mkdirSync(dirname(fixture.lockFile), { recursive: true });
+    const fakeNode = join(fixture.root, "node-version-race");
+    const observation = join(fixture.root, "version-probe-observation");
+    executable(fakeNode, `#!/usr/bin/bash
+set -euo pipefail
+if [[ "$1" == -p && "$2" == process.versions.node ]]; then
+  if [[ -e /proc/$$/fd/9 ]]; then echo inherited > "${observation}"; exit 1; fi
+  exec 6<>"${fixture.lockFile}"
+  if /usr/bin/flock --exclusive --nonblock 6; then
+    # A distinct exact lock holder changes authoritative config after the
+    # legacy caller observed its old bytes. No actual host state is used.
+    /usr/bin/sed -i 's@^log_dir=.*@log_dir=${alternateLog}@' "${fixture.configFile}"
+    echo changed > "${observation}"
+  else echo blocked > "${observation}"; fi
+fi
+exec "${process.execPath}" "$@"
+`);
+    rewriteConfig(fixture, lines => lines.map(line => line.startsWith("node_bin=") ? `node_bin=${fakeNode}` : line));
+    const before = readFileSync(fixture.configFile, "utf8");
+    const result = runRollout(fixture);
+    expect(readFileSync(observation, "utf8").trim()).toBe("blocked");
+    expect(readFileSync(fixture.configFile, "utf8")).toBe(before);
+    expect(readdirSync(alternateLog)).toEqual([]);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  });
+
   it("restores the verified databases and previous release after a pre-start migration failure", () => {
     const fixture = createFixture();
     const { currentPointer } = prepareImmutableRelease(fixture, fixture.previousCommit);

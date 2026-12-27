@@ -84,78 +84,6 @@ for command_path in "$runuser_cmd" "$id_cmd" /usr/bin/flock /usr/bin/python3 /us
   [[ -x "$command_path" ]] || die "required command is unavailable: $command_path"
 done
 
-[[ -f "$config_file" && ! -L "$config_file" ]] || die "missing fixed bootstrap config: $config_file"
-if (( test_mode == 0 )); then
-  [[ "$(/usr/bin/stat -c %U "$config_file")" == "root" ]] || die "bootstrap config must be owned by root"
-  config_mode="$(/usr/bin/stat -c %a "$config_file")"
-  (( (8#$config_mode & 022) == 0 )) || die "bootstrap config must not be group/world writable"
-fi
-
-project_dir=""
-runtime_user=""
-node_bin=""
-declare -A bootstrap_roles=()
-while IFS='=' read -r key value || [[ -n "$key$value" ]]; do
-  [[ -z "$key" || "$key" == \#* ]] && continue
-  [[ -n "$value" ]] || die "empty bootstrap config value for $key"
-  case "$key" in
-    project_dir) [[ -z "$project_dir" ]] || die "duplicate project_dir"; project_dir="$value" ;;
-    runtime_user) [[ -z "$runtime_user" ]] || die "duplicate runtime_user"; runtime_user="$value" ;;
-    node_bin) [[ -z "$node_bin" ]] || die "duplicate node_bin"; node_bin="$value" ;;
-    bootstrap_role)
-      [[ "$value" == *:/* ]] || die "bootstrap_role must be role:absolute-path, got: $value"
-      role_name="${value%%:*}"
-      role_path="${value#*:}"
-      is_allowed_role "$role_name" || die "unknown role in bootstrap_role entry: $role_name"
-      [[ -z "${bootstrap_roles[$role_name]:-}" ]] || die "duplicate bootstrap_role entry for role: $role_name"
-      bootstrap_roles[$role_name]="$role_path"
-      ;;
-    *) die "unknown bootstrap config key: $key" ;;
-  esac
-done < "$config_file"
-
-for value_name in project_dir runtime_user node_bin; do
-  [[ -n "${!value_name}" ]] || die "missing bootstrap config key: $value_name"
-done
-(( ${#bootstrap_roles[@]} > 0 )) || die "no bootstrap_role entries configured — new roles must be explicitly allowlisted"
-[[ "$project_dir" == /* && "$node_bin" == /* ]] || die "configured paths must be absolute"
-[[ -d "$project_dir" && ! -L "$project_dir" ]] || die "project directory is missing or symlinked"
-[[ "$(/usr/bin/realpath -e "$project_dir")" == "$project_dir" ]] || die "project directory is not canonical"
-[[ -x "$node_bin" && ! -L "$node_bin" ]] || die "configured Node binary is missing or symlinked"
-node_version="$("$node_bin" -p 'process.versions.node')" || die "unable to read configured Node.js version"
-node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $NODE_SECURITY_FLOORS"
-[[ "$runtime_user" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die "invalid runtime user"
-if (( test_mode == 0 )); then /usr/bin/id -u "$runtime_user" >/dev/null || die "runtime user does not exist"; fi
-
-[[ -n "${bootstrap_roles[$new_role]:-}" ]] || die "requested role is not in the fixed bootstrap allowlist: $new_role"
-[[ "${bootstrap_roles[$new_role]}" == "$new_role_path" ]] || die "requested role/path pair is not in the fixed bootstrap allowlist: $new_role:$new_role_path"
-
-# Deliberately no destination-existence check here, before the lock: a
-# SIGKILL or reboot between rollout-db.ts's atomic link() publish and its
-# own temp-name unlink() can leave the destination genuinely, validly
-# published *and* a stale extra hard link at the old temp name — recovering
-# from that must run under the same exclusive lock every other bootstrap
-# state check runs under, not before it. rollout-db.ts's own bootstrap mode
-# performs that inode-verified recovery first, then still refuses with
-# "already exists" if the destination turns out to be a real, already-
-# completed database rather than debris.
-parent_dir="$(/usr/bin/dirname "$new_role_path")"
-[[ -d "$parent_dir" && ! -L "$parent_dir" ]] || die "new-role parent directory is missing or symlinked: $parent_dir"
-[[ "$(/usr/bin/realpath -e "$parent_dir")" == "$parent_dir" ]] || die "new-role parent directory is not canonical: $parent_dir"
-# The parent directory must be owned by the *runtime user*, not root: this
-# script drops to the runtime user (run_as_runtime, below) before the
-# database is ever created there, exactly like every other production
-# database directory (they're written day-to-day by the services running as
-# that same user). Requiring root ownership here would be self-contradictory
-# — root would pass this check but the runtime user actually doing the write
-# would then get a permission error, or worse, the check would only pass if
-# the directory were writable by both, widening its permissions unnecessarily.
-runtime_uid="$("$id_cmd" -u "$runtime_user")"
-[[ "$runtime_uid" =~ ^[0-9]+$ ]] || die "cannot resolve UID for runtime user: $runtime_user"
-[[ "$(/usr/bin/stat -c %u "$parent_dir")" == "$runtime_uid" ]] || die "new-role parent directory must be owned by the runtime user ($runtime_user): $parent_dir"
-parent_mode="$(/usr/bin/stat -c %a "$parent_dir")"
-(( (8#$parent_mode & 022) == 0 )) || die "new-role parent directory must not be group/world writable: $parent_dir"
-
 # These standalone legacy entrypoints use the same mutation-lock inode as
 # the root wrapper, not another lock or a receipt parser. The sticky-root
 # directory allowance matches the wrapper's existing /run/lock boundary.
@@ -206,9 +134,82 @@ sys.exit(1)
 PY_RECEIPT_ABSENCE
 }
 
-# Independent invocation, exactly the same mutation lock and absence gate.
+# Serialize authoritative config read as well as every later write. No
+# second lock acquisition is needed after validation/convergence.
 acquire_legacy_rollout_lock
 require_legacy_rollout_owner
+[[ -f "$config_file" && ! -L "$config_file" ]] || die "missing fixed bootstrap config: $config_file"
+if (( test_mode == 0 )); then
+  [[ "$(/usr/bin/stat -c %U "$config_file")" == "root" ]] || die "bootstrap config must be owned by root"
+  config_mode="$(/usr/bin/stat -c %a "$config_file")"
+  (( (8#$config_mode & 022) == 0 )) || die "bootstrap config must not be group/world writable"
+fi
+
+project_dir=""
+runtime_user=""
+node_bin=""
+declare -A bootstrap_roles=()
+while IFS='=' read -r key value || [[ -n "$key$value" ]]; do
+  [[ -z "$key" || "$key" == \#* ]] && continue
+  [[ -n "$value" ]] || die "empty bootstrap config value for $key"
+  case "$key" in
+    project_dir) [[ -z "$project_dir" ]] || die "duplicate project_dir"; project_dir="$value" ;;
+    runtime_user) [[ -z "$runtime_user" ]] || die "duplicate runtime_user"; runtime_user="$value" ;;
+    node_bin) [[ -z "$node_bin" ]] || die "duplicate node_bin"; node_bin="$value" ;;
+    bootstrap_role)
+      [[ "$value" == *:/* ]] || die "bootstrap_role must be role:absolute-path, got: $value"
+      role_name="${value%%:*}"
+      role_path="${value#*:}"
+      is_allowed_role "$role_name" || die "unknown role in bootstrap_role entry: $role_name"
+      [[ -z "${bootstrap_roles[$role_name]:-}" ]] || die "duplicate bootstrap_role entry for role: $role_name"
+      bootstrap_roles[$role_name]="$role_path"
+      ;;
+    *) die "unknown bootstrap config key: $key" ;;
+  esac
+done < "$config_file"
+
+for value_name in project_dir runtime_user node_bin; do
+  [[ -n "${!value_name}" ]] || die "missing bootstrap config key: $value_name"
+done
+(( ${#bootstrap_roles[@]} > 0 )) || die "no bootstrap_role entries configured — new roles must be explicitly allowlisted"
+[[ "$project_dir" == /* && "$node_bin" == /* ]] || die "configured paths must be absolute"
+[[ -d "$project_dir" && ! -L "$project_dir" ]] || die "project directory is missing or symlinked"
+[[ "$(/usr/bin/realpath -e "$project_dir")" == "$project_dir" ]] || die "project directory is not canonical"
+[[ -x "$node_bin" && ! -L "$node_bin" ]] || die "configured Node binary is missing or symlinked"
+node_version="$("$node_bin" -p 'process.versions.node' 9>&-)" || die "unable to read configured Node.js version"
+node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $NODE_SECURITY_FLOORS"
+[[ "$runtime_user" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die "invalid runtime user"
+if (( test_mode == 0 )); then /usr/bin/id -u "$runtime_user" >/dev/null || die "runtime user does not exist"; fi
+
+[[ -n "${bootstrap_roles[$new_role]:-}" ]] || die "requested role is not in the fixed bootstrap allowlist: $new_role"
+[[ "${bootstrap_roles[$new_role]}" == "$new_role_path" ]] || die "requested role/path pair is not in the fixed bootstrap allowlist: $new_role:$new_role_path"
+
+# Deliberately no destination-existence check here, before the lock: a
+# SIGKILL or reboot between rollout-db.ts's atomic link() publish and its
+# own temp-name unlink() can leave the destination genuinely, validly
+# published *and* a stale extra hard link at the old temp name — recovering
+# from that must run under the same exclusive lock every other bootstrap
+# state check runs under, not before it. rollout-db.ts's own bootstrap mode
+# performs that inode-verified recovery first, then still refuses with
+# "already exists" if the destination turns out to be a real, already-
+# completed database rather than debris.
+parent_dir="$(/usr/bin/dirname "$new_role_path")"
+[[ -d "$parent_dir" && ! -L "$parent_dir" ]] || die "new-role parent directory is missing or symlinked: $parent_dir"
+[[ "$(/usr/bin/realpath -e "$parent_dir")" == "$parent_dir" ]] || die "new-role parent directory is not canonical: $parent_dir"
+# The parent directory must be owned by the *runtime user*, not root: this
+# script drops to the runtime user (run_as_runtime, below) before the
+# database is ever created there, exactly like every other production
+# database directory (they're written day-to-day by the services running as
+# that same user). Requiring root ownership here would be self-contradictory
+# — root would pass this check but the runtime user actually doing the write
+# would then get a permission error, or worse, the check would only pass if
+# the directory were writable by both, widening its permissions unnecessarily.
+runtime_uid="$("$id_cmd" -u "$runtime_user")"
+[[ "$runtime_uid" =~ ^[0-9]+$ ]] || die "cannot resolve UID for runtime user: $runtime_user"
+[[ "$(/usr/bin/stat -c %u "$parent_dir")" == "$runtime_uid" ]] || die "new-role parent directory must be owned by the runtime user ($runtime_user): $parent_dir"
+parent_mode="$(/usr/bin/stat -c %a "$parent_dir")"
+(( (8#$parent_mode & 022) == 0 )) || die "new-role parent directory must not be group/world writable: $parent_dir"
+
 
 [[ -f "$project_dir/scripts/rollout-db.ts" ]] || die "bootstrap helper is missing from expected project checkout"
 [[ -f "$project_dir/node_modules/tsx/dist/cli.mjs" ]] || die "tsx runtime is missing"
