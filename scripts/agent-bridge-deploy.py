@@ -23,6 +23,7 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -34,6 +35,8 @@ DEPLOY_UNIT = re.compile(r"^agent-bridge-deploy-[1-9][0-9]*\.service$")
 DEPLOY_UNIT_ENV = "AGENT_BRIDGE_DEPLOY_UNIT"
 ROLLOUT_SAFETY_RESERVE_ENV = "AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES"
 DEPLOY_LOCK = Path("/run/lock/agent-bridge-deploy.lock")
+ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
+RELEASE_STAGE_HELPER = Path("/usr/local/libexec/agent-bridge-release-stage")
 HANDOFF_ROOT = Path("/etc/agent-bridge/deploy-requests")
 RETIRED_HANDOFF_ROOT = Path("/var/lib/agent-bridge-retired-handoffs")
 SYSTEMD_RUN = "/usr/bin/systemd-run"
@@ -66,13 +69,18 @@ HELPER_REFRESH_MAP = (
 )
 
 
-def staging_module(helper: Path):
+def staging_module(helper: Path, expected_sha256: str | None = None):
     loader = importlib.machinery.SourceFileLoader("agent_bridge_release_stage", str(helper))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     if spec is None:
         fail(f"private release staging primitive is unavailable: {helper}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Verify and execute the same source snapshot; timestamp-valid pyc files
+    # are not evidence for the installed helper bytes or their digest.
+    source = helper.read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(source).hexdigest() != expected_sha256:
+        fail("installed staging helper pin mismatch")
+    exec(compile(source, str(helper), "exec"), module.__dict__)
     return module
 
 
@@ -874,32 +882,398 @@ def deployment_lock_path(production: bool) -> Path:
 
 
 @contextmanager
-def exclusive_deployment_lock(production: bool):
-    path = deployment_lock_path(production)
+def _deployment_lock_descriptor(path: Path, production: bool, *, blocking: bool = True, marker: str | None = None):
+    if production:
+        parent = path.parent.lstat()
+        # /run/lock may be root-owned sticky-writable; root's lock inode
+        # cannot be replaced by another UID once present.
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
+                or (parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX)):
+            fail("unsafe deployment lock directory")
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
         descriptor = os.open(path, flags, 0o600)
     except OSError as error:
         fail(f"unable to open deployment lock safely: {error}")
-    locked = False
     try:
         metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
-            fail("deployment lock must be a regular file")
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            fail("deployment lock must be a single-link regular file")
         if production and metadata.st_uid != 0:
             fail("deployment lock must be root-owned")
         if metadata.st_mode & 0o022:
             fail("deployment lock must not be group/world writable")
-        marker = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_LOCK_ATTEMPT_MARKER") if not production else None
         if marker:
             Path(marker).touch()
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        locked = True
-        yield
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        yield descriptor
     finally:
-        if locked:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        # Close, not explicit LOCK_UN: a future offline helper may inherit the
+        # same locked description and must retain exclusion until it exits.
         os.close(descriptor)
+
+
+def _require_legacy_rollout_owner(production: bool) -> None:
+    # No existing legacy path publishes this directory. Once the receipt owner
+    # exists (even accepted), legacy refresh/recovery cannot own new mutations.
+    config = ROLLOUT_CONFIG if production else os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG")
+    if config is None:
+        return
+    parent = Path(config).parent
+    info = parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022 or (production and info.st_uid != 0):
+        fail("unsafe rollout receipt parent")
+    try:
+        (parent / "rollout-transaction").lstat()
+    except FileNotFoundError:
+        return
+    fail("managed rollout receipt requires transaction owner")
+
+
+@contextmanager
+def exclusive_deployment_lock(production: bool):
+    marker = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_LOCK_ATTEMPT_MARKER") if not production else None
+    with _deployment_lock_descriptor(deployment_lock_path(production), production, marker=marker):
+        _require_legacy_rollout_owner(production)
+        yield
+
+
+# Dormant managed transaction foundation. The only production owner is the
+# installed root deployer; no command/flag invokes this path yet. Pending
+# receipts must be inspected against the exact old cohort before any refresh.
+def read_transaction_profile(config: Path) -> dict:
+    validate_private_file(config, False)
+    content = config.read_bytes()
+    lines = content.decode("utf-8").splitlines()
+    values: dict[str, str] = {}
+    units: list[str] = []
+    databases: list[str] = []
+    pins = {pin for _, _, pin in HELPER_REFRESH_MAP} | {"release_stage_sha256"}
+    keys = pins | {"release_root", "current_pointer", "environment", "runtime_user", "node_bin", "backup_dir", "log_dir"}
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or not value:
+            raise RolloutReceiptError("invalid fixed rollout configuration")
+        if key == "unit": units.append(value)
+        elif key == "database": databases.append(value)
+        elif key in keys and key not in values: values[key] = value
+        # Legacy project_dir/legacy_database relocation requires the existing
+        # compatibility migration first; the managed owner never guesses it.
+        else: raise RolloutReceiptError("unsupported or duplicate fixed rollout configuration")
+    if set(values) != keys or not all(SHA256.fullmatch(values[pin]) for pin in pins):
+        raise RolloutReceiptError("incomplete fixed rollout configuration")
+    # Match the existing roll-out owner ALLOWED_UNITS: current installer
+    # services plus the legacy unified bot/retired health inputs. Neither
+    # the control plane nor cleanup/other units belong to this inventory.
+    allowed_units = {
+        "agent-bridge-discord-interactive.service", "agent-bridge-slack-interactive.service",
+        "agent-bridge-bot.service", "agent-bridge-health.service",
+        "agent-bridge-interactive.service", "agent-bridge-outward-capacity.service",
+    }
+    if not units or len(set(units)) != len(units) or not set(units) <= allowed_units:
+        raise RolloutReceiptError("invalid fixed rollout units")
+    if not databases or len(set(databases)) != len(databases):
+        raise RolloutReceiptError("invalid fixed rollout databases")
+    for value in [*databases, *(values[key] for key in ("release_root", "node_bin", "backup_dir", "log_dir"))]:
+        if not os.path.isabs(value) or any(c.isspace() for c in value) or os.path.realpath(value) != value:
+            raise RolloutReceiptError("noncanonical fixed rollout path")
+    release_root=Path(values["release_root"])
+    current=Path(values["current_pointer"])
+    if current!=release_root/"current" or not release_root.is_dir() or not current.is_symlink():
+        raise RolloutReceiptError("invalid fixed release layout")
+    if not USERNAME.fullmatch(values["runtime_user"]) or not TOKEN.fullmatch(values["environment"]):
+        raise RolloutReceiptError("invalid fixed rollout identity")
+    return {"config":config,"configSha256":hashlib.sha256(content).hexdigest(),"values":values,
+            "units":units,"databases":databases,"release_root":release_root,"current":current}
+
+
+def validate_transaction_inventory(profile: dict, roles: list[dict], units: list[str], recovery: bool = False) -> None:
+    # Logical roles come from the existing authoritative discovery/readback,
+    # never from basename guesses. Bind that ordered physical inventory to the
+    # trusted configured allowlist before publishing or recovering a receipt.
+    if units!=profile["units"] or [r["path"] for r in roles]!=profile["databases"]:
+        raise RolloutReceiptError("physical rollout inventory differs from fixed profile")
+    for index, role in enumerate(roles):
+        if role["databaseIndex"]!=index:
+            raise RolloutReceiptError("invalid physical database slot")
+        path=Path(role["path"])
+        info,parent=path.lstat(),path.parent.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or not stat.S_ISDIR(parent.st_mode)
+            or (info.st_uid,info.st_gid)!=(role["databaseUid"],role["databaseGid"])
+            or (parent.st_dev,parent.st_ino,parent.st_uid,parent.st_gid)!=(role["parentDevice"],role["parentInode"],role["parentUid"],role["parentGid"])
+            or stat.S_IMODE(info.st_mode) not in ((role["mode"],0) if recovery else (role["mode"],))
+            or stat.S_IMODE(parent.st_mode) not in ((role["parentMode"],role["parentMode"]&~0o222) if recovery else (role["parentMode"],))):
+            raise RolloutReceiptError("physical rollout database metadata changed")
+
+
+def verify_prior_helper_cohort(profile: dict, previous: str) -> str:
+    # The bootstrap staging helper is independently pinned, not refreshed from
+    # release source. Release-owned helpers must match *both* config pins and
+    # the exact retained old artifact, not a mixed currently installed cohort.
+    if not SHA.fullmatch(previous) or digest(profile["config"])!=profile["configSha256"]:
+        raise RolloutReceiptError("previous rollout configuration changed")
+    validate_private_helper(RELEASE_STAGE_HELPER)
+    stage=staging_module(RELEASE_STAGE_HELPER,profile["values"]["release_stage_sha256"])
+    root=stage.validate_release_root(profile["release_root"])
+    prior=root/previous
+    provenance=stage.provenance_path(root,previous)
+    validate_private_file(provenance,False)
+    value=json.loads(provenance.read_text(encoding="utf-8"))
+    artifact=value.get("archive_sha256") if isinstance(value,dict) else None
+    if not isinstance(artifact,str) or not SHA256.fullmatch(artifact):
+        raise RolloutReceiptError("previous release provenance unavailable")
+    stage.validate_existing(prior,root,previous,artifact)
+    for relative, installed, pin in HELPER_REFRESH_MAP:
+        path=Path(installed)
+        validate_private_helper(path)
+        expected=profile["values"][pin]
+        if digest(path)!=expected or digest(prior/relative)!=expected:
+            raise RolloutReceiptError("previous release helper cohort mismatch")
+    return artifact
+
+
+@contextmanager
+def managed_transaction_owner():
+    # Fixed production trust path only, not a new public or internal CLI mode.
+    if os.geteuid()!=0:
+        raise RolloutReceiptError("managed transaction owner requires root")
+    reject_root_test_overrides()
+    with _deployment_lock_descriptor(DEPLOY_LOCK,True) as deploy_fd:
+        with _deployment_lock_descriptor(ROLLOUT_LOCK,True,blocking=False) as rollout_fd:
+            profile=read_transaction_profile(ROLLOUT_CONFIG)
+            owner=RolloutReceiptStore(profile,((DEPLOY_LOCK,deploy_fd),(ROLLOUT_LOCK,rollout_fd)))
+            if owner.recovery():
+                # Until actual containment/rollback/verification is wired, do
+                # not attempt recovery or permit refreshing any helper.
+                raise RolloutReceiptError("pending managed rollout requires recovery integration")
+            yield owner,rollout_fd
+
+
+TRANSACTION_MAX_BYTES=16384
+TRANSACTION_ROLES=frozenset(("interactive","discord","slack","shared","health"))
+TRANSACTION_PHASES=("draining","contained","backed_up","switching","verifying","accepted")
+TRANSACTION_SLOT_FIELDS={"databaseIndex","role"}
+TRANSACTION_ROLE_FIELDS=TRANSACTION_SLOT_FIELDS|{"path","mode","databaseUid","databaseGid","parentDevice","parentInode","parentMode","parentUid","parentGid"}
+TRANSACTION_FIELDS={"version","transactionId","phase","previousCommit","candidateCommit","artifactSha256","roles","precontainmentManifestSha256","backupManifestSha256","activeCommit","acceptedAt","outcome"}
+class RolloutReceiptError(RuntimeError): pass
+
+def receipt_matches(value,pattern):
+    return isinstance(value,str) and bool(re.fullmatch(pattern,value))
+def public_slot(r):
+    return {key:r[key] for key in ("databaseIndex","role")}
+def valid_slot(r):
+    return (isinstance(r,dict) and set(r)==TRANSACTION_SLOT_FIELDS and isinstance(r["role"],str) and r["role"] in TRANSACTION_ROLES
+            and type(r["databaseIndex"]) is int and r["databaseIndex"]>=0)
+def valid_role(r):
+    return (isinstance(r,dict) and set(r)==TRANSACTION_ROLE_FIELDS and valid_slot(public_slot(r))
+        and isinstance(r["path"],str) and os.path.isabs(r["path"]) and "\0" not in r["path"]
+        and os.path.normpath(r["path"])==r["path"]
+        and all(type(r[k]) is int and r[k]>=0 for k in TRANSACTION_ROLE_FIELDS-{"role","path"})
+        and 0<r["mode"]<=0o7777 and r["parentMode"]<=0o7777)
+def validate_precontainment_manifest(manifest,receipt):
+    if (not isinstance(manifest,dict) or set(manifest)!={"version","transactionId","roles","units","configSha256","previousArtifactSha256"}
+        or type(manifest["version"]) is not int or manifest["version"]!=1
+        or manifest["transactionId"]!=receipt["transactionId"]
+        or not all(receipt_matches(manifest[key],r"[0-9a-f]{64}") for key in ("configSha256","previousArtifactSha256"))
+        or not isinstance(manifest["roles"],list) or not all(valid_role(r) for r in manifest["roles"])
+        or [public_slot(r) for r in manifest["roles"]]!=receipt["roles"]
+        or len({r["path"] for r in manifest["roles"]})!=len(manifest["roles"])
+        or not isinstance(manifest["units"],list) or not manifest["units"]
+        or not all(receipt_matches(unit,r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service") for unit in manifest["units"])
+        or len(set(manifest["units"]))!=len(manifest["units"])):
+        raise RolloutReceiptError("invalid private precontainment inventory")
+    return manifest
+def validate_rollout_receipt(r):
+    if not isinstance(r,dict) or set(r)!=TRANSACTION_FIELDS or type(r["version"]) is not int or r["version"]!=1:
+        raise RolloutReceiptError("invalid receipt fields/version")
+    if (r["phase"] not in TRANSACTION_PHASES or not receipt_matches(r["transactionId"],r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+        or not all(receipt_matches(r[k],r"[0-9a-f]{40}") for k in ("previousCommit","candidateCommit"))
+        or not receipt_matches(r["artifactSha256"],r"[0-9a-f]{64}") or not isinstance(r["roles"],list)
+        or not r["roles"] or not all(valid_slot(role) for role in r["roles"])
+        or [role["databaseIndex"] for role in r["roles"]]!=list(range(len(r["roles"])))):
+        raise RolloutReceiptError("invalid receipt identity or roles")
+    if not receipt_matches(r["precontainmentManifestSha256"],r"[0-9a-f]{64}"):
+        raise RolloutReceiptError("missing private precontainment digest")
+    if r["phase"] in ("draining","contained") and r["backupManifestSha256"] is not None:
+        raise RolloutReceiptError("unexpected backup evidence")
+    if r["phase"] in ("backed_up","switching","verifying") and not receipt_matches(r["backupManifestSha256"],r"[0-9a-f]{64}"):
+        raise RolloutReceiptError("missing backup evidence")
+    if r["backupManifestSha256"] is not None and not receipt_matches(r["backupManifestSha256"],r"[0-9a-f]{64}"):
+        raise RolloutReceiptError("invalid backup digest")
+    if r["phase"]=="accepted":
+        if r["outcome"] not in ("deployed","rolled_back"):
+            raise RolloutReceiptError("invalid accepted outcome")
+        expected=r["previousCommit"] if r["outcome"]=="rolled_back" else r["candidateCommit"]
+        if r["activeCommit"]!=expected or not isinstance(r["acceptedAt"],str):
+            raise RolloutReceiptError("invalid active identity")
+        try:
+            if datetime.fromisoformat(r["acceptedAt"]).tzinfo is None: raise ValueError()
+        except ValueError as exc:
+            raise RolloutReceiptError("invalid acceptance timestamp") from exc
+        if r["outcome"]=="deployed" and not receipt_matches(r["backupManifestSha256"],r"[0-9a-f]{64}"):
+            raise RolloutReceiptError("missing accepted backup evidence")
+    elif any(r[k] is not None for k in ("activeCommit","acceptedAt","outcome")):
+        raise RolloutReceiptError("nonterminal receipt claims acceptance")
+    return r
+def transaction_trusted(st,uid,kind):
+    return kind(st.st_mode) and st.st_uid==uid and not (st.st_mode&0o022)
+def fsync_directory(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+def no_duplicate_keys(pairs):
+    result={}
+    for key,value in pairs:
+        if key in result: raise RolloutReceiptError("duplicate receipt key")
+        result[key]=value
+    return result
+
+class RolloutReceiptStore:
+    def __init__(self, profile, locked):
+        self.profile=profile
+        self.parent=profile["config"].parent
+        self.directory=self.parent/"rollout-transaction"
+        self.path=self.directory/"receipt.json"
+        self.private_directory=self.parent/"rollout-transaction-private"
+        self.locked=tuple(locked)
+        self.uid=os.geteuid()
+    def _require_lock(self):
+        if tuple(path for path,_ in self.locked)!=(DEPLOY_LOCK,ROLLOUT_LOCK):
+            raise RolloutReceiptError("both exact rollout locks required in order")
+        if not transaction_trusted(self.parent.lstat(),self.uid,stat.S_ISDIR): raise RolloutReceiptError("unsafe receipt parent")
+        for path,fd in self.locked:
+            info=path.lstat(); actual=os.fstat(fd)
+            if not transaction_trusted(info,self.uid,stat.S_ISREG) or info.st_nlink!=1 or (info.st_dev,info.st_ino)!=(actual.st_dev,actual.st_ino):
+                raise RolloutReceiptError("rollout lock inode changed")
+    def read(self):
+        self._require_lock()
+        try: info=self.directory.lstat()
+        except FileNotFoundError: return None
+        if not transaction_trusted(info,self.uid,stat.S_ISDIR): raise RolloutReceiptError("unsafe receipt directory")
+        try:
+            fd=os.open(self.path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+            with os.fdopen(fd,"rb") as handle:
+                info=os.fstat(handle.fileno())
+                if not transaction_trusted(info,self.uid,stat.S_ISREG) or info.st_nlink!=1 or not 0<info.st_size<=TRANSACTION_MAX_BYTES:
+                    raise RolloutReceiptError("unsafe receipt file")
+                data=handle.read(TRANSACTION_MAX_BYTES+1)
+                if len(data)!=info.st_size: raise RolloutReceiptError("unstable receipt file")
+            return validate_rollout_receipt(json.loads(data,object_pairs_hook=no_duplicate_keys))
+        except (OSError,ValueError,TypeError) as exc:
+            raise RolloutReceiptError("unreadable receipt") from exc
+    def _publish(self,r,first=False):
+        self._require_lock()
+        data=(json.dumps(validate_rollout_receipt(r),separators=(",",":"),sort_keys=True)+"\n").encode()
+        if len(data)>TRANSACTION_MAX_BYTES: raise RolloutReceiptError("receipt too large")
+        directory=Path(tempfile.mkdtemp(prefix=".rollout-transaction-",dir=self.parent)) if first else self.directory
+        fd,name=tempfile.mkstemp(prefix=".receipt-",dir=directory)
+        temporary=Path(name)
+        try:
+            with os.fdopen(fd,"wb") as handle:
+                handle.write(data);handle.flush()
+                os.fchmod(handle.fileno(),0o644);os.fsync(handle.fileno())
+            os.replace(temporary,directory/"receipt.json")
+            if first: directory.chmod(0o755)
+            fsync_directory(directory)
+            if first:
+                os.rename(directory,self.directory)
+                fsync_directory(self.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return r
+    def _trusted_private_directory(self):
+        info=self.private_directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=self.uid or stat.S_IMODE(info.st_mode)!=0o700:
+            raise RolloutReceiptError("unsafe private manifest directory")
+    def _write_private(self,manifest):
+        self._require_lock()
+        try: self.private_directory.mkdir(mode=0o700)
+        except FileExistsError: pass
+        self._trusted_private_directory()
+        data=(json.dumps(manifest,separators=(",",":"),sort_keys=True)+"\n").encode()
+        if len(data)>TRANSACTION_MAX_BYTES: raise RolloutReceiptError("private manifest too large")
+        path=self.private_directory/(manifest["transactionId"]+".json")
+        # Publish only an immutable, fully durable private inode before the
+        # public receipt can reference it; never modify a manifest in place.
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+        with os.fdopen(fd,"wb") as handle:
+            handle.write(data);handle.flush()
+            os.fchmod(handle.fileno(),0o600);os.fsync(handle.fileno())
+        fsync_directory(self.private_directory)
+        fsync_directory(self.parent)
+        return hashlib.sha256(data).hexdigest()
+    def private_manifest(self):
+        r=self.read()
+        if not r or r["phase"]=="accepted":
+            raise RolloutReceiptError("no pending private recovery inventory")
+        try:
+            self._trusted_private_directory()
+            path=self.private_directory/(r["transactionId"]+".json")
+            fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
+            with os.fdopen(fd,"rb") as handle:
+                info=os.fstat(handle.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid!=self.uid or stat.S_IMODE(info.st_mode)!=0o600
+                    or info.st_nlink!=1 or not 0<info.st_size<=TRANSACTION_MAX_BYTES):
+                    raise RolloutReceiptError("unsafe private manifest")
+                data=handle.read(TRANSACTION_MAX_BYTES+1)
+                if len(data)!=info.st_size or hashlib.sha256(data).hexdigest()!=r["precontainmentManifestSha256"]:
+                    raise RolloutReceiptError("private manifest digest mismatch")
+            manifest=validate_precontainment_manifest(json.loads(data,object_pairs_hook=no_duplicate_keys),r)
+            if manifest["configSha256"]!=self.profile["configSha256"] or digest(self.profile["config"])!=manifest["configSha256"]:
+                raise RolloutReceiptError("private rollout configuration changed")
+            validate_transaction_inventory(self.profile,manifest["roles"],manifest["units"],recovery=True)
+            return manifest
+        except (OSError,ValueError,TypeError) as exc:
+            raise RolloutReceiptError("unreadable private precontainment manifest") from exc
+    def recovery(self):
+        r=self.read()
+        if not r or r["phase"]=="accepted": return None
+        manifest=self.private_manifest()
+        if verify_prior_helper_cohort(self.profile,r["previousCommit"])!=manifest["previousArtifactSha256"]:
+            raise RolloutReceiptError("previous release provenance changed")
+        return "restore_backups" if r["phase"] in ("switching","verifying") else "restart_old"
+    def require_no_pending(self):
+        if self.recovery(): raise RolloutReceiptError("interrupted rollout must recover before helper refresh")
+    def begin(self,previous,candidate,artifact,roles):
+        self.require_no_pending()
+        old=self.read()
+        if old and old["activeCommit"]!=previous: raise RolloutReceiptError("previous commit mismatch")
+        if previous==candidate: raise RolloutReceiptError("same commit is a no-op")
+        if not isinstance(roles,list) or not roles or not all(valid_role(r) for r in roles):
+            raise RolloutReceiptError("invalid private roles")
+        units=self.profile["units"]
+        validate_transaction_inventory(self.profile,roles,units)
+        if not self.profile["current"].is_symlink() or os.readlink(self.profile["current"])!=previous:
+            raise RolloutReceiptError("previous release is not the current pointer")
+        previous_artifact=verify_prior_helper_cohort(self.profile,previous)
+        transaction_id=str(uuid4())
+        public={"version":1,"transactionId":transaction_id,"phase":"draining","previousCommit":previous,
+                "candidateCommit":candidate,"artifactSha256":artifact,"roles":[public_slot(r) for r in roles],
+                "precontainmentManifestSha256":"0"*64,"backupManifestSha256":None,
+                "activeCommit":None,"acceptedAt":None,"outcome":None}
+        validate_rollout_receipt(public)
+        manifest=validate_precontainment_manifest({"version":1,"transactionId":transaction_id,"roles":roles,"units":units,
+            "configSha256":self.profile["configSha256"],"previousArtifactSha256":previous_artifact},public)
+        public["precontainmentManifestSha256"]=self._write_private(manifest)
+        return self._publish(public,first=old is None)
+    def advance(self,phase,manifest=None):
+        r=self.read()
+        if not r or phase not in TRANSACTION_PHASES[1:-1] or TRANSACTION_PHASES.index(phase)!=TRANSACTION_PHASES.index(r["phase"])+1:
+            raise RolloutReceiptError("invalid transition")
+        if (phase=="backed_up")!=(manifest is not None): raise RolloutReceiptError("unexpected backup manifest")
+        self.private_manifest()
+        return self._publish({**r,"phase":phase,"backupManifestSha256":manifest if manifest is not None else r["backupManifestSha256"]})
+    def accept(self,active,rolled_back=False):
+        r=self.read()
+        if not r or r["phase"]=="accepted" or (not rolled_back and r["phase"]!="verifying"):
+            raise RolloutReceiptError("invalid acceptance")
+        expected=r["previousCommit"] if rolled_back else r["candidateCommit"]
+        if active!=expected: raise RolloutReceiptError("active commit mismatch")
+        self.private_manifest()
+        return self._publish({**r,"phase":"accepted","activeCommit":active,"acceptedAt":datetime.now(timezone.utc).isoformat(),
+                              "outcome":"rolled_back" if rolled_back else "deployed"})
 
 
 def mutating_deployment(production: bool) -> bool:
@@ -1228,7 +1602,7 @@ def accept_handoff(
     reject_root_test_overrides()
     production = os.geteuid() == 0 or os.environ.get("AGENT_BRIDGE_DEPLOY_TEST") != "1"
     config = Path("/etc/agent-bridge/rollout.conf") if production else None
-    stage_helper = Path("/usr/local/libexec/agent-bridge-release-stage") if production else Path(
+    stage_helper = RELEASE_STAGE_HELPER if production else Path(
         os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_STAGE_HELPER", Path(__file__).with_name("release-stage.py")))
     if production:
         assert config is not None
@@ -1648,7 +2022,7 @@ def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | 
     reject_root_test_overrides()
     production = os.geteuid() == 0 or os.environ.get("AGENT_BRIDGE_DEPLOY_TEST") != "1"
     config = Path("/etc/agent-bridge/rollout.conf") if production else None
-    stage_helper = Path("/usr/local/libexec/agent-bridge-release-stage") if production else Path(os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_STAGE_HELPER", Path(__file__).with_name("release-stage.py")))
+    stage_helper = RELEASE_STAGE_HELPER if production else Path(os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_STAGE_HELPER", Path(__file__).with_name("release-stage.py")))
     if production:
         assert config is not None
         validate_private_file(config, False)

@@ -75,6 +75,206 @@ function makeOwnerRequest(root: string, commit = COMMIT, repository = "Farstax/a
 }
 
 describe("single-input deployer contract", () => {
+  it.each(["accepted", "pending", "missing", "symlink"] as const)("refuses legacy staging and handoff when managed receipt ownership is %s", (state) => {
+    const release = makeRelease();
+    const root = mkdtempSync(join(tmpdir(), "bridge-managed-legacy-owner-"));
+    try {
+      const releaseRoot = join(root, "releases");
+      const configRoot = join(root, "etc");
+      const config = join(configRoot, "rollout.conf");
+      const receiptDirectory = join(configRoot, "rollout-transaction");
+      const handoffRoot = join(root, "handoffs");
+      mkdirSync(releaseRoot); mkdirSync(configRoot);
+      writeFileSync(config, "", { mode: 0o600 });
+      if (state === "symlink") symlinkSync(join(root, "missing-target"), receiptDirectory);
+      else {
+        mkdirSync(receiptDirectory);
+        if (state !== "missing") writeFileSync(join(receiptDirectory, "receipt.json"), JSON.stringify({ phase: state === "accepted" ? "accepted" : "switching" }));
+      }
+      const env = { ...process.env, AGENT_BRIDGE_DEPLOY_TEST: "1",
+        AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT: releaseRoot, AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG: config,
+        AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_ROOT: handoffRoot };
+      for (const extra of [[], ["--handoff"]]) {
+        const result = spawnSync("python3", [DEPLOYER, "--release", release.archive, "--approval", release.approval, ...extra], { encoding: "utf8", env });
+        expect(result.status, result.stdout + result.stderr).not.toBe(0);
+        expect(result.stderr).toContain("managed rollout receipt requires transaction owner");
+        expect(existsSync(join(releaseRoot, COMMIT))).toBe(false);
+        expect(existsSync(handoffRoot)).toBe(false);
+      }
+    } finally {
+      // A baseline success stages immutable bytes; make only our test tree
+      // removable so cleanup cannot mask the actual failed assertion.
+      const staged = join(root, "releases", COMMIT);
+      if (existsSync(staged)) execFileSync("chmod", ["-R", "u+w", staged]);
+      rmSync(root, { recursive: true, force: true }); rmSync(release.root, { recursive: true, force: true });
+    }
+  });
+
+  it("executes current staging source bytes even when a timestamp-valid pyc exists", () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-stage-loader-"));
+    const probe = String.raw`
+import importlib.util, os, sys, py_compile, hashlib
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("agent_bridge_deploy",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+source=Path(sys.argv[2])/"stage.py"
+source.write_bytes(b"marker = 'old'\n")
+py_compile.compile(str(source),doraise=True,invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+info=source.stat()
+source.write_bytes(b"marker = 'new'\n")
+os.utime(source,ns=(info.st_atime_ns,info.st_mtime_ns))
+assert m.staging_module(source).marker=="new","loader executed stale pyc"
+assert m.staging_module(source,hashlib.sha256(source.read_bytes()).hexdigest()).marker=="new"
+try: m.staging_module(source,hashlib.sha256(b"marker = 'old'\n").hexdigest())
+except RuntimeError as error: assert "pin mismatch" in str(error)
+else: raise AssertionError("loader executed source not matching the required pin")
+`;
+    try {
+      const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root], { encoding: "utf8" });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("binds the private receipt to the exact prior artifact, helper cohort, profile and both existing lock descriptors", () => {
+    const release = makeRelease(COMMIT, true);
+    const root = mkdtempSync(join(tmpdir(), "bridge-owner-foundation-"));
+    const probe = String.raw`
+import importlib.util, os, sys, json, stat, shutil, hashlib, subprocess
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("agent_bridge_deploy", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+root=Path(sys.argv[2]); archive=Path(sys.argv[3]); previous=sys.argv[4]; archive_sha=sys.argv[5]
+# The fixture uses the caller's own UID in place of installed root ownership.
+# Real files, prior-stage verification, hashes, locks and receipt operations.
+def fixture_private_file(path, executable):
+    info=path.lstat()
+    assert stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid() and not info.st_mode&0o022
+    assert not executable or info.st_mode&0o111
+m.validate_private_file=fixture_private_file
+etc=root/"etc"; etc.mkdir(mode=0o700)
+releases=root/"releases"; releases.mkdir()
+backup=root/"backup"; backup.mkdir()
+logs=root/"logs"; logs.mkdir()
+data=root/"data"; data.mkdir(mode=0o750)
+locks=root/"run"; locks.mkdir()
+m.DEPLOY_LOCK=locks/"agent-bridge-deploy.lock"; m.ROLLOUT_LOCK=locks/"agent-bridge-rollout.lock"
+m.ROLLOUT_CONFIG=etc/"rollout.conf"
+m.RELEASE_STAGE_HELPER=root/"release-stage"
+shutil.copy2("scripts/release-stage.py",m.RELEASE_STAGE_HELPER); m.RELEASE_STAGE_HELPER.chmod(0o700)
+stage=m.staging_module(m.RELEASE_STAGE_HELPER)
+stage.stage(archive,releases,previous,archive_sha,archive.stat().st_size)
+(releases/"current").symlink_to(previous)
+m.HELPER_REFRESH_MAP=tuple((relative,str(root/Path(installed).name),pin) for relative,installed,pin in m.HELPER_REFRESH_MAP)
+for relative,installed,pin in m.HELPER_REFRESH_MAP:
+    shutil.copy2(releases/previous/relative,installed); Path(installed).chmod(0o700)
+dbs=[data/"interactive.sqlite",data/"autonomy.sqlite"]
+for db in dbs: db.write_bytes(b"fixture"); db.chmod(0o600)
+units=["agent-bridge-bot.service","agent-bridge-outward-capacity.service"]
+values={"release_root":str(releases),"current_pointer":str(releases/"current"),
+        "environment":"fixture","runtime_user":"agentbridge","node_bin":str(Path(sys.executable).resolve()),
+        "backup_dir":str(backup),"log_dir":str(logs),"release_stage_sha256":m.digest(m.RELEASE_STAGE_HELPER)}
+values.update({pin:m.digest(Path(installed)) for _,installed,pin in m.HELPER_REFRESH_MAP})
+def write_config():
+    m.ROLLOUT_CONFIG.write_text("".join(f"{key}={value}\n" for key,value in values.items())+
+        "".join(f"unit={unit}\n" for unit in units)+"".join(f"database={db}\n" for db in dbs))
+    m.ROLLOUT_CONFIG.chmod(0o600)
+write_config()
+def denied(operation,message):
+    try: operation()
+    except (RuntimeError, OSError, ValueError) as error:
+        assert message in str(error),(str(error),message)
+    else: raise AssertionError("expected refusal: "+message)
+profile=m.read_transaction_profile(m.ROLLOUT_CONFIG)
+original_units=units[:]
+for forbidden in ("agent-bridge-platform.service","agent-bridge-control-plane.service","agent-bridge-unrelated.service","agent-bridge-tmp-cleanup.service"):
+    units[:]=[forbidden]; write_config()
+    denied(lambda:m.read_transaction_profile(m.ROLLOUT_CONFIG),"invalid fixed rollout units")
+units[:]=original_units; write_config()
+for legacy_key in ("project_dir","legacy_database"):
+    values[legacy_key]=str(root); write_config()
+    denied(lambda:m.read_transaction_profile(m.ROLLOUT_CONFIG),"unsupported or duplicate fixed rollout configuration")
+    del values[legacy_key]; write_config()
+assert m.read_transaction_profile(m.ROLLOUT_CONFIG)==profile
+assert m.verify_prior_helper_cohort(profile,previous)==archive_sha
+relative,installed,pin=m.HELPER_REFRESH_MAP[0]
+helper=Path(installed); original=helper.read_bytes(); old_pin=values[pin]
+helper.write_bytes(original+b"\n# mixed helper")
+denied(lambda:m.verify_prior_helper_cohort(profile,previous),"previous release helper cohort mismatch")
+# Even internally consistent installed pin + config cannot replace the
+# exact retained previous artifact's manifest-bound helper.
+values[pin]=m.digest(helper); write_config()
+mixed=m.read_transaction_profile(m.ROLLOUT_CONFIG)
+denied(lambda:m.verify_prior_helper_cohort(mixed,previous),"previous release helper cohort mismatch")
+helper.write_bytes(original); values[pin]=old_pin; write_config()
+profile=m.read_transaction_profile(m.ROLLOUT_CONFIG)
+roles=[]
+for index,db in enumerate(dbs):
+    info,parent=db.stat(),db.parent.stat()
+    roles.append({"databaseIndex":index,"role":"interactive","path":str(db),
+        "mode":stat.S_IMODE(info.st_mode),"databaseUid":info.st_uid,"databaseGid":info.st_gid,
+        "parentDevice":parent.st_dev,"parentInode":parent.st_ino,"parentMode":stat.S_IMODE(parent.st_mode),
+        "parentUid":parent.st_uid,"parentGid":parent.st_gid})
+with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
+    with m._deployment_lock_descriptor(m.ROLLOUT_LOCK,False,blocking=False) as rollout_fd:
+        owner=m.RolloutReceiptStore(profile,((m.DEPLOY_LOCK,deploy_fd),(m.ROLLOUT_LOCK,rollout_fd)))
+        wrong=m.RolloutReceiptStore(profile,((m.ROLLOUT_LOCK,rollout_fd),(m.DEPLOY_LOCK,deploy_fd)))
+        denied(wrong.read,"both exact rollout locks required")
+        denied(lambda:owner.begin(previous,"a"*40,"b"*64,list(reversed(roles))),"physical rollout inventory differs")
+        assert owner.read() is None
+        receipt=owner.begin(previous,"a"*40,"b"*64,roles)
+        assert receipt["phase"]=="draining"
+        assert receipt["roles"]==[{"databaseIndex":0,"role":"interactive"},{"databaseIndex":1,"role":"interactive"}]
+        assert owner.path.stat().st_mode&0o777==0o644
+        manifest=owner.private_manifest()
+        assert manifest["previousArtifactSha256"]==archive_sha and manifest["units"]==units
+        private=owner.private_directory/(receipt["transactionId"]+".json")
+        assert private.stat().st_mode&0o777==0o600 and private.parent.stat().st_mode&0o777==0o700
+        assert hashlib.sha256(private.read_bytes()).hexdigest()==receipt["precontainmentManifestSha256"]
+        assert str(root) not in owner.path.read_text()
+        original_private=private.read_bytes()
+        verify=m.verify_prior_helper_cohort
+        m.verify_prior_helper_cohort=lambda *_: (_ for _ in ()).throw(AssertionError("cohort read after private refusal"))
+        private.write_bytes(b"{}")
+        denied(owner.recovery,"private manifest digest mismatch")
+        private.write_bytes(original_private)
+        m.verify_prior_helper_cohort=verify
+        assert owner.recovery()=="restart_old"
+        helper.write_bytes(original+b"\n# wrong pending helper")
+        denied(owner.recovery,"previous release helper cohort mismatch")
+        helper.write_bytes(original)
+        # Kernel phase transitions only; no fake DB backup or service proof is
+        # claimed. Accepted state never consults pruned recovery evidence.
+        owner.advance("contained"); owner.advance("backed_up","c"*64)
+        owner.advance("switching"); owner.advance("verifying")
+        owner.accept("a"*40); private.unlink()
+        assert owner.recovery() is None
+        child=subprocess.Popen([sys.executable,"-c","import sys; sys.stdin.read()"],stdin=subprocess.PIPE,
+                               pass_fds=(rollout_fd,))
+    # Closing both owner descriptions must not explicitly unlock a surviving
+    # child that inherited the consequential rollout lock.
+    try:
+        try:
+            with m._deployment_lock_descriptor(m.ROLLOUT_LOCK,False,blocking=False): pass
+        except BlockingIOError: pass
+        else: raise AssertionError("child's inherited lock was released")
+    finally:
+        child.stdin.close(); assert child.wait(timeout=5)==0
+with m._deployment_lock_descriptor(m.ROLLOUT_LOCK,False,blocking=False): pass
+print("fixed prior cohort, private receipt and inherited lock verified")
+`;
+    try {
+      const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT, release.releaseSha], {
+        encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("fixed prior cohort, private receipt and inherited lock verified");
+    } finally {
+      const staged = join(root, "releases", COMMIT);
+      if (existsSync(staged)) execFileSync("chmod", ["-R", "u+w", staged]);
+      rmSync(root, { recursive: true, force: true }); rmSync(release.root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it("materializes owner authorization and continues without a manual approval file", () => {
     const fixture = createFixture();
     const release = makeRelease(fixture.expectedCommit);
