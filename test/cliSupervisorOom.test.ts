@@ -141,3 +141,106 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
     { encoding: "utf8", timeout: 40_000, maxBuffer: 1024 * 1024 });
     expect(output).toMatch(/BOUNDED_OOM_PASS [1-9][0-9]*/);
   }, 45_000);
+
+
+// #2045 isolated transport spike ONLY. This executes the actual compiled ACP
+// server in legacy/absent-receipt mode on a disposable hosted runner. It does
+// NOT introduce or prove a verifying-receipt admission path, and is not a
+// production rollout command. A finite input must receive its reply before
+// EOF closes the ACP stream.
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "spike: observes root-owned read-only anonymous stdin and finite initialize through systemd-run", async () => {
+    const { execFileSync, spawnSync } = await import("node:child_process");
+    const { mkdtempSync, writeFileSync, symlinkSync, rmSync } = await import("node:fs");
+    const { randomUUID } = await import("node:crypto");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const { openDb } = await import("../src/db.js");
+    const { PROTOCOL_VERSION } = await import("@agentclientprotocol/sdk/unstable");
+    const root = mkdtempSync(join(tmpdir(), "private-acp-transport-spike-"));
+    const dbPath = join(root, "interactive.sqlite");
+    try {
+      writeFileSync(join(root, "package.json"), '{"type":"module"}\n');
+      symlinkSync(join(process.cwd(), "node_modules"), join(root, "node_modules"));
+      openDb(dbPath, { databaseRole: "interactive" }).close();
+      // Compile real source, never use a test implementation of initialize.
+      execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "--outDir", join(root, "dist"),
+        "--declaration", "false", "--declarationMap", "false", "--sourceMap", "false"],
+      { cwd: process.cwd(), timeout: 90_000, encoding: "utf8" });
+      const entry = join(root, "dist/acpServer/stdio.js");
+      const request = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
+        params: { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} } }) + "\n";
+      // Actual descriptor observed by the same Node process, before importing
+      // the real compiled server. Test-only wrapper; no production branch.
+      const guard = String.raw`
+        import { fstatSync, readFileSync } from "node:fs";
+        const s = fstatSync(0);
+        const flags = /^flags:\s*([0-7]+)/m.exec(readFileSync("/proc/self/fdinfo/0","utf8"));
+        const group = readFileSync("/proc/self/cgroup","utf8").split("\n").find(l => l.startsWith("0::"));
+        if (!s.isFile() || s.uid !== 0 || (s.mode & 0o777) !== 0o600 || s.nlink !== 0 ||
+            !flags || (parseInt(flags[1], 8) & 3) !== 0 ||
+            group !== "0::/system.slice/" + process.env.SPIKE_UNIT) {
+          console.error("PRIVATE_STDIN_REFUSED");
+          process.exit(77);
+        }
+        console.error("PRIVATE_STDIN_OBSERVED");
+        await import(process.env.SPIKE_ENTRY);
+      `;
+      const python = String.raw`
+import json, os, subprocess, sys, tempfile
+node, root, entry, uid, unit, guard, request, mode = sys.argv[1:]
+# Never touch or qualify an actual installed managed workspace.
+if os.path.lexists("/etc/agent-bridge"):
+    raise SystemExit("fixture requires an absent managed receipt parent")
+command = ["/usr/bin/systemd-run","--quiet","--wait","--pipe","--collect",
+    "--uid="+uid, "--unit="+unit, "--working-directory="+root,
+    "--property=RuntimeMaxSec=30s","--property=TimeoutStopSec=5s",
+    "--property=PrivateNetwork=yes",
+    "--property=UnsetEnvironment=CODEX_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN GEMINI_API_KEY GOOGLE_API_KEY XAI_API_KEY GROK_CODE_XAI_API_KEY CURSOR_API_KEY CURSOR_AUTH_TOKEN OPENROUTER_API_KEY CREDENTIALS_DIRECTORY TELEGRAM_BOT_TOKEN_INTERACTIVE TELEGRAM_BOT_TOKEN_WORKER DISCORD_BOT_TOKEN SLACK_BOT_TOKEN SLACK_APP_TOKEN AGENT_BRIDGE_DESK_ROLLOUT_GENERATION",
+    "--setenv=NODE_ENV=production","--setenv=HOME="+root,
+    "--setenv=BRIDGE_PROJECT_DIR="+root,"--setenv=BRIDGE_ACP_WORKSPACE_ROOT="+root,
+    "--setenv=DB_PATH="+os.path.join(root,"interactive.sqlite"),
+    "--setenv=AGENT_BRIDGE_INSTALLATION_ID=", "--setenv=SPIKE_UNIT="+unit,
+    "--setenv=SPIKE_ENTRY="+entry, node,"--input-type=module","-e",guard]
+if mode=="pipe":
+    result=subprocess.run(command,input=request.encode(),capture_output=True,timeout=40)
+else:
+    with tempfile.TemporaryFile() as f:
+        os.fchmod(f.fileno(),0o600)
+        if mode=="runtime-owner": os.fchown(f.fileno(),int(uid),-1)
+        f.write(request.encode());f.flush();f.seek(0)
+        # Child receives a new read-only open file description, not O_RDWR.
+        fd=os.open("/proc/self/fd/"+str(f.fileno()),os.O_RDONLY|os.O_CLOEXEC)
+        try: result=subprocess.run(command,stdin=fd,capture_output=True,timeout=40)
+        finally: os.close(fd)
+print(json.dumps({"status":result.returncode,"stdout":result.stdout.decode(),"stderr":result.stderr.decode()}))
+      `;
+      function launch(mode: "root-owner" | "runtime-owner" | "pipe") {
+        const unit = "agent-bridge-desk-acp-" + randomUUID() + ".service";
+        const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-c", python,
+          process.execPath, root, entry, String(process.getuid!()), unit, guard, request, mode],
+        { encoding: "utf8", timeout: 45_000, maxBuffer: 1024 * 1024 });
+        expect(result.status, JSON.stringify({ stdout: result.stdout, stderr: result.stderr, error: result.error?.message })).toBe(0);
+        return JSON.parse(result.stdout) as { status: number; stdout: string; stderr: string };
+      }
+      const allowed = launch("root-owner");
+      expect(allowed.stderr).toContain("PRIVATE_STDIN_OBSERVED");
+      expect(allowed.status, JSON.stringify(allowed)).toBe(0);
+      const response = JSON.parse(allowed.stdout.trim());
+      expect(response).toMatchObject({ jsonrpc: "2.0", id: 1, result: {
+        protocolVersion: PROTOCOL_VERSION, agentInfo: { name: "agent-bridge" },
+        agentCapabilities: { loadSession: true },
+      } });
+      for (const mode of ["runtime-owner", "pipe"] as const) {
+        const refused = launch(mode);
+        expect(refused.status, JSON.stringify(refused)).not.toBe(0);
+        expect(refused.stderr).toContain("PRIVATE_STDIN_REFUSED");
+        expect(refused.stdout).toBe("");
+      }
+      const readback = openDb(dbPath, { databaseRole: "interactive" });
+      try {
+        expect(readback.raw.prepare("SELECT count(*) AS n FROM bridge_runs").get()).toEqual({ n: 0 });
+        expect(readback.raw.prepare("SELECT count(*) AS n FROM outward_acp_sessions").get()).toEqual({ n: 0 });
+      } finally { readback.close(); }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 240_000);
