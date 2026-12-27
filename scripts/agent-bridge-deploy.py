@@ -2832,18 +2832,103 @@ def sentinel_identity(sentinel: Path) -> str:
     return f"{metadata.st_dev}:{metadata.st_ino}" if stat.S_ISREG(metadata.st_mode) else ""
 
 
-def run_fence_recovery_helper(commit: str, record: Path) -> str | None:
+def validate_root_directory(path: Path) -> None:
+    if not path.is_absolute() or ".." in path.parts:
+        fail("private runtime path must be absolute and canonical")
+    for directory in (*reversed(path.parents), path):
+        metadata = directory.lstat()
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+            fail("private runtime directory is not root-controlled")
+
+
+def trusted_node_target(source: Path) -> Path:
+    validate_root_directory(source.parent)
+    candidate = source
+    metadata = candidate.lstat()
+    for _ in range(16):
+        if metadata.st_uid != 0:
+            fail("private runtime is not root-controlled")
+        if stat.S_ISLNK(metadata.st_mode):
+            candidate = Path(os.path.abspath(candidate.parent / os.readlink(candidate)))
+            validate_root_directory(candidate.parent)
+            metadata = candidate.lstat()
+            continue
+        validate_private_helper(candidate)
+        if source.resolve(strict=True) != candidate:
+            fail("private runtime identity is inconsistent")
+        return candidate
+    fail("private runtime alias is unresolved")
+
+
+def select_trusted_node(sources: tuple[Path, ...]) -> Path:
+    for source in sources:
+        try:
+            validate_root_directory(source.parent)
+            source.lstat()
+        except FileNotFoundError:
+            continue
+        return trusted_node_target(source)
+    fail("private system runtime is unavailable")
+
+
+def trusted_recovery_node() -> Path:
+    # Same fixed system runtime selection as the protected appliance. Only
+    # genuine absence permits trying the next source, not an unsafe alias.
+    return select_trusted_node((Path("/usr/local/bin/node"), Path("/usr/bin/node")))
+
+
+def verified_recovery_release(commit: str, archive_sha256: str) -> Path:
+    if not SHA.fullmatch(commit) or not SHA256.fullmatch(archive_sha256):
+        fail("accepted release identity is invalid")
+    validate_root_directory(ROLLOUT_CONFIG.parent)
+    validate_private_file(ROLLOUT_CONFIG, False)
+    root = Path(configured_value(ROLLOUT_CONFIG, "release_root"))
+    release = root / commit
+    validate_root_directory(release)
+    if release.stat().st_mode & 0o222:
+        fail("accepted release is writable")
+    validate_root_directory(RELEASE_STAGE_HELPER.parent)
+    validate_private_helper(RELEASE_STAGE_HELPER)
+    stage = staging_module(RELEASE_STAGE_HELPER, configured_value(ROLLOUT_CONFIG, "release_stage_sha256"))
+    provenance = stage.provenance_path(root, commit)
+    validate_private_file(provenance, False)
+    # The stage verifier binds exact contents, modes and archive provenance.
+    # Require source ownership as well, before trusting manifest or imports.
+    def walk_error(error):
+        raise error
+    for directory, dirs, files in os.walk(release, followlinks=False, onerror=walk_error):
+        for name in dirs + files:
+            path = Path(directory) / name
+            info = path.lstat()
+            if info.st_uid != 0 or (not stat.S_ISLNK(info.st_mode) and info.st_mode & 0o222):
+                fail("accepted release payload is not root-controlled")
+            if stat.S_ISLNK(info.st_mode) and not path.resolve().is_relative_to(release):
+                fail("accepted release alias leaves immutable root")
+    stage.validate_existing(release, root, commit, archive_sha256)
+    return release
+
+
+def run_fence_recovery_helper(commit: str, archive_sha256: str, record: Path) -> str | None:
     """Run the accepted release's root-only recover-accepted. None means every
     recorded role is released; otherwise a stable reason."""
-    release = Path(configured_value(ROLLOUT_CONFIG, "release_root")) / commit
-    node = configured_value(ROLLOUT_CONFIG, "node_bin")
     try:
+        release = verified_recovery_release(commit, archive_sha256)
+        node = trusted_recovery_node()
+        environment = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+        version = subprocess.run([str(node), "-p", "process.versions.node"], check=True,
+            capture_output=True, text=True, timeout=10, env=environment, cwd=release).stdout.strip()
+        installer = release / "scripts/agent-bridge-install.py"
+        validate_private_file(installer, False)
+        version_admitted = staging_module(installer).node_version_admitted
+        if len(version) > 32 or not version_admitted(version):
+            return "error"
         result = subprocess.run(
-            [node, str(release / "node_modules/tsx/dist/cli.mjs"), str(release / "scripts/idle-maintenance.ts"),
+            [str(node), str(release / "node_modules/tsx/dist/cli.mjs"), str(release / "scripts/idle-maintenance.ts"),
              "recover-accepted", "--identity", str(record), "--containment-verified"],
             cwd=release, check=False, capture_output=True, text=True, timeout=FENCE_RECOVERY_HELPER_TIMEOUT_SECONDS,
+            env=environment,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (RuntimeError, OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return "error"
     # The helper prints only stable markers and counters, never tokens.
     for line in result.stderr.splitlines():
@@ -2917,7 +3002,7 @@ def attempt_fence_recovery(directory: Path, commit: str, sha256: str, production
             if not release_health_readback(commit):
                 reason = "readback_pending"
             else:
-                reason = run_fence_recovery_helper(commit, record)
+                reason = run_fence_recovery_helper(commit, sha256, record)
                 if reason is None:
                     # Re-check immediately before the guarded clear.
                     accepted_fence_evidence(commit, sentinel, production)
