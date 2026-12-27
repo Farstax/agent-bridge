@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,6 +20,9 @@ from typing import NoReturn
 
 
 MANIFEST_COLUMNS = "index source backup uid gid mode size source_sha256 backup_sha256 parent_device parent_inode parent_uid parent_gid parent_mode".split()
+# A private TSV records only the fixed database inventory and numeric/hash
+# evidence, not database bytes. Bound the managed receipt snapshot in RAM.
+MAX_MANAGED_BACKUP_MANIFEST_BYTES = 1024 * 1024
 
 
 def fail(message: str) -> NoReturn:
@@ -55,10 +60,11 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def verify_parent(info: os.stat_result, args: argparse.Namespace, parent_mode: int) -> None:
+def verify_parent(info: os.stat_result, args: argparse.Namespace, parent_mode: int, *, allow_write_disabled: bool = False) -> None:
     if info.st_dev != args.parent_device or info.st_ino != args.parent_inode:
         fail("parent directory identity mismatch")
-    if info.st_uid != args.parent_uid or info.st_gid != args.parent_gid or stat.S_IMODE(info.st_mode) != parent_mode:
+    allowed_modes = (parent_mode, parent_mode & ~0o222) if allow_write_disabled else (parent_mode,)
+    if info.st_uid != args.parent_uid or info.st_gid != args.parent_gid or stat.S_IMODE(info.st_mode) not in allowed_modes:
         fail("parent directory metadata mismatch")
 
 
@@ -87,8 +93,17 @@ def validation_owner(paths: list[str]) -> int:
     return uid
 
 
-def validate_backup_set(manifest: str, backup_dir: str, databases: list[str]) -> str:
-    """Validate every exact legacy manifest row before any contained restore starts."""
+def validate_backup_set(manifest: str, backup_dir: str, databases: list[str],
+                        *, recover_parent_modes_with_manifest_sha256: str | None = None) -> str:
+    """Validate every exact manifest row before any contained restore starts.
+
+    The private managed recovery caller alone may supply its authenticated
+    interrupted-restore manifest digest, after holding the transaction locks
+    and containing all writers. This authorizes only reversal of restore()'s
+    exact temporary write-disable mode, not arbitrary mode repair. It is
+    deliberately unavailable through the legacy validation CLI.
+    """
+    recovering = recover_parent_modes_with_manifest_sha256 is not None
     if not databases or len(set(databases)) != len(databases) or not all(canonical(path) for path in [manifest, backup_dir, *databases]):
         fail("invalid canonical backup-set inventory")
     uid = validation_owner([manifest, backup_dir, *databases])
@@ -96,10 +111,20 @@ def validate_backup_set(manifest: str, backup_dir: str, databases: list[str]) ->
         info = os.lstat(directory)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
             fail("backup-set evidence directory is unsafe")
-    with os.fdopen(os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), "r", encoding="utf-8") as stream:
+    with ExitStack() as retained, os.fdopen(os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), "r", encoding="utf-8") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077 or info.st_nlink != 1:
             fail("backup-set manifest is unsafe")
+        if recovering:
+            # Parse exactly the bytes bound by the receipt, not a second
+            # open or a differently normalized representation.
+            raw_manifest = stream.buffer.read(MAX_MANAGED_BACKUP_MANIFEST_BYTES + 1)
+            if len(raw_manifest) > MAX_MANAGED_BACKUP_MANIFEST_BYTES:
+                fail("backup manifest too large")
+            if hashlib.sha256(raw_manifest).hexdigest() != recover_parent_modes_with_manifest_sha256:
+                fail("backup manifest SHA-256 mismatch")
+            stream = retained.enter_context(io.StringIO(raw_manifest.decode("utf-8"), newline=None))
+        parents = {}
         if stream.readline().rstrip("\n").split("\t") != MANIFEST_COLUMNS:
             fail("invalid backup manifest header")
         rows = ["\t".join(MANIFEST_COLUMNS)]
@@ -122,13 +147,28 @@ def validate_backup_set(manifest: str, backup_dir: str, databases: list[str]) ->
             parent = os.path.dirname(source)
             directory_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
-                verify_parent(os.fstat(directory_fd), args, int(row["parent_mode"], 8))
+                parent_mode = int(row["parent_mode"], 8)
+                verify_parent(os.fstat(directory_fd), args, parent_mode, allow_write_disabled=recovering)
+                if recovering:
+                    identity = (args.parent_device, args.parent_inode, args.parent_uid, args.parent_gid, parent_mode)
+                    # Distinct canonical paths referring to the same inode
+                    # are an ambiguous inventory, not independent repairs.
+                    if any(entry[3][:2] == identity[:2] for path, entry in parents.items() if path != parent):
+                        fail("ambiguous backup manifest parent identity")
+                    if parent in parents:
+                        if parents[parent][3] != identity:
+                            fail("conflicting backup manifest parent metadata")
+                    else:
+                        checked_fd = os.dup(directory_fd)
+                        retained.callback(os.close, checked_fd)
+                        parents[parent] = (checked_fd, args, parent_mode, identity)
                 if not stat.S_ISREG(os.stat(os.path.basename(source), dir_fd=directory_fd, follow_symlinks=False).st_mode):
                     fail("restore source must be a regular file")
                 fd = os.open(backup, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
                 try:
                     backup_stat = os.fstat(fd)
-                    if (not stat.S_ISREG(backup_stat.st_mode) or backup_stat.st_uid != args.uid or backup_stat.st_gid != args.gid
+                    if (not stat.S_ISREG(backup_stat.st_mode) or (recovering and backup_stat.st_nlink != 1)
+                            or backup_stat.st_uid != args.uid or backup_stat.st_gid != args.gid
                             or stat.S_IMODE(backup_stat.st_mode) != int(row["mode"], 8)):
                         fail("backup metadata mismatch")
                     verify_backup_content(fd, args)
@@ -139,6 +179,28 @@ def validate_backup_set(manifest: str, backup_dir: str, databases: list[str]) ->
             rows.append("\t".join(fields))
         if stream.readline():
             fail("backup manifest has extra rows")
+        if recovering:
+            def recheck(parent, fd, args, parent_mode, *, allow_write_disabled=True):
+                info = os.fstat(fd)
+                verify_parent(info, args, parent_mode, allow_write_disabled=allow_write_disabled)
+                named = os.lstat(parent)
+                if not canonical(parent) or not same_inode(named, info):
+                    fail("parent directory identity mismatch")
+                verify_parent(named, args, parent_mode, allow_write_disabled=allow_write_disabled)
+                return info
+
+            # Every expected row and backup has now been verified. Recheck
+            # every retained directory identity before the first mode write.
+            for parent, (fd, args, parent_mode, _) in parents.items():
+                recheck(parent, fd, args, parent_mode)
+            for parent, (fd, args, parent_mode, _) in parents.items():
+                if stat.S_IMODE(recheck(parent, fd, args, parent_mode).st_mode) != parent_mode:
+                    os.fchmod(fd, parent_mode)
+                recheck(parent, fd, args, parent_mode, allow_write_disabled=False)
+                # Even an already-restored mode may be from an interrupted
+                # prior normalization without a successful durability barrier.
+                os.fsync(fd)
+                recheck(parent, fd, args, parent_mode, allow_write_disabled=False)
         return "\n".join(rows)
 
 

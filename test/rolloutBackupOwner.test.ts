@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,10 @@ import { afterEach, describe, expect, it } from "vitest";
 
 const helper = fileURLToPath(new URL("../scripts/rollout-restore.py", import.meta.url));
 const roots: string[] = [];
-afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
+afterEach(() => roots.splice(0).forEach(root => {
+  for (const dir of ["db", "old-db"]) if (existsSync(join(root, dir))) chmodSync(join(root, dir), 0o700);
+  rmSync(root, { recursive: true, force: true });
+}));
 const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const mode = (path: string) => statSync(path).mode & 0o777;
 
@@ -198,4 +201,190 @@ signal.pause()
       if (copyPid > 1) try { process.kill(copyPid, "SIGKILL"); } catch { /* exited */ }
     }
   }, 15_000);
+});
+
+const importParentRecovery = `
+import argparse, importlib.util, os, signal, sys
+helper, manifest, backup_set, expected_digest, action, *dbs = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("rollout_restore", helper)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+if action == "kill":
+    with open(manifest) as stream:
+        columns = stream.readline().strip().split("\t")
+        row = dict(zip(columns, stream.readline().strip().split("\t")))
+    args = argparse.Namespace(**{key: int(row[key]) for key in
+        ("uid","gid","size","parent_device","parent_inode","parent_uid","parent_gid")},
+        source=row["source"], backup=row["backup"], mode=row["mode"],
+        sha256=row["source_sha256"], parent_mode=row["parent_mode"])
+    # The actual restore normally requires root to create within the
+    # write-disabled directory. Stop it immediately after the production
+    # fchmod; the real fixture user owns this isolated directory.
+    os.geteuid = lambda: 0
+    fchmod = os.fchmod
+    def kill_after_chmod(fd, mode):
+        fchmod(fd, mode)
+        os.kill(os.getpid(), signal.SIGKILL)
+    os.fchmod = kill_after_chmod
+    module.restore(args)
+else:
+    fchmod, fsync = os.fchmod, os.fsync
+    def record_chmod(fd, mode):
+        print("chmod", flush=True)
+        return fchmod(fd, mode)
+    def record_sync(fd):
+        print("sync", flush=True)
+        if action == "sync-eio":
+            raise OSError("fixture sync failure")
+        return fsync(fd)
+    os.fchmod, os.fsync = record_chmod, record_sync
+    if action == "late-parent-swap":
+        verified = 0
+        verify_backup = module.verify_backup_content
+        def swap_after_final_backup(fd, args):
+            global verified
+            verify_backup(fd, args)
+            verified += 1
+            if verified == len(dbs):
+                parent = os.path.dirname(dbs[0])
+                os.rename(parent, os.path.join(os.path.dirname(parent), "old-db"))
+                os.mkdir(parent, 0o500)
+        module.verify_backup_content = swap_after_final_backup
+    kwargs = {} if action == "legacy" else {"recover_parent_modes_with_manifest_sha256":expected_digest}
+    module.validate_backup_set(manifest, backup_set, dbs, **kwargs)
+    print("validated")
+`;
+
+function interruptedRestore() {
+  const f = fixture();
+  const backup = f.run();
+  expect(backup.status, backup.stderr).toBe(0);
+  const parent = join(f.root, "db");
+  const digest = sha(f.manifest);
+  const recover = (action = "recover", expectedDigest = digest) => spawnSync("/usr/bin/python3",
+    ["-c", importParentRecovery, helper, f.manifest, f.backupSet, expectedDigest, action, ...f.sources],
+    { encoding: "utf8", env: f.env });
+  expect(recover("kill").signal).toBe("SIGKILL");
+  expect(mode(parent)).toBe(0o500);
+  return { ...f, parent, digest, recover };
+}
+
+describe.skipIf(process.getuid?.() === 0)("private interrupted restore parent normalization", () => {
+  it("recovers the exact documented mode left by actual restore process death with one parent write", () => {
+    const f = interruptedRestore();
+    const legacy = f.recover("legacy");
+    expect(legacy.status).not.toBe(0);
+    expect(legacy.stderr).toContain("parent directory metadata mismatch");
+    expect(mode(f.parent)).toBe(0o500);
+    const result = f.recover();
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim().split("\n")).toEqual(["chmod", "sync", "validated"]);
+    expect(mode(f.parent)).toBe(0o700);
+    expect(f.sources.map(sha)).toEqual(f.initial);
+    expect(f.recover("legacy").status).toBe(0);
+    expect(f.recover().stdout.trim().split("\n")).toEqual(["sync", "validated"]);
+  });
+
+  it("refuses an oversized matching-digest manifest before parsing or changing parent modes", () => {
+    const f = interruptedRestore();
+    const original = readFileSync(f.manifest);
+    writeFileSync(f.manifest, Buffer.concat([original, Buffer.alloc(1024 * 1024, 0x61)]));
+    const result = f.recover("recover", sha(f.manifest));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("backup manifest too large");
+    expect(result.stdout).toBe("");
+    expect(mode(f.parent)).toBe(0o500);
+  });
+
+  it("refuses a wrong receipt digest before any parent mode mutation", () => {
+    const f = interruptedRestore();
+    const result = f.recover("recover", "0".repeat(64));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("backup manifest SHA-256 mismatch");
+    expect(result.stdout).toBe("");
+    expect(mode(f.parent)).toBe(0o500);
+  });
+
+  it("refuses any undocumented parent mode without normalizing it", () => {
+    const f = interruptedRestore();
+    chmodSync(f.parent, 0o550);
+    const result = f.recover();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("parent directory metadata mismatch");
+    expect(result.stdout).toBe("");
+    expect(mode(f.parent)).toBe(0o550);
+  });
+
+  it("refuses replaced parent inode even with identical original ownership and restricted mode", () => {
+    const f = interruptedRestore();
+    const original = join(f.root, "old-db");
+    renameSync(f.parent, original);
+    mkdirSync(f.parent, { mode: 0o700 });
+    for (const source of f.sources) {
+      copyFileSync(join(original, source.split("/").at(-1)!), source);
+    }
+    chmodSync(f.parent, 0o500);
+    chmodSync(original, 0o700);
+    const result = f.recover();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("parent directory identity mismatch");
+    expect(result.stdout).toBe("");
+    expect(mode(f.parent)).toBe(0o500);
+  });
+
+  it("rechecks named parent identity after the complete backup scan before chmod", () => {
+    const f = interruptedRestore();
+    const result = f.recover("late-parent-swap");
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("parent directory identity mismatch");
+    expect(result.stdout).toBe("");
+    expect(mode(f.parent)).toBe(0o500);
+    expect(mode(join(f.root, "old-db"))).toBe(0o500);
+  });
+
+  it.each(["corrupt-backup", "missing-backup", "hardlinked-backup", "missing-row", "conflicting-mode", "wrong-owner", "wrong-group"])(
+    "validates the entire expected backup set before touching any parent (%s)", defect => {
+      const f = interruptedRestore();
+      const laterBackup = join(f.backupSet, "02-second.db");
+      const rows = readFileSync(f.manifest, "utf8").trimEnd().split("\n");
+      if (defect === "corrupt-backup") writeFileSync(laterBackup, "corrupt");
+      else if (defect === "missing-backup") rmSync(laterBackup);
+      else if (defect === "hardlinked-backup") linkSync(laterBackup, join(f.root, "backup-alias"));
+      else if (defect === "missing-row") rows.pop();
+      else {
+        const fields = rows[2].split("\t");
+        if (defect === "conflicting-mode") fields[13] = "720"; // same restricted 500, conflicting original
+        else if (defect === "wrong-owner") fields[11] = String(Number(fields[11]) + 1);
+        else fields[12] = String(Number(fields[12]) + 1);
+        rows[2] = fields.join("\t");
+      }
+      writeFileSync(f.manifest, rows.join("\n") + "\n");
+      const result = f.recover("recover", sha(f.manifest));
+      expect(result.status).not.toBe(0);
+      const reason = {
+        "corrupt-backup": "backup size or SHA-256 mismatch",
+        "missing-backup": "FileNotFoundError",
+        "hardlinked-backup": "backup metadata mismatch",
+        "missing-row": "incomplete backup manifest",
+        "conflicting-mode": "conflicting backup manifest parent metadata",
+        "wrong-owner": "parent directory metadata mismatch",
+        "wrong-group": "parent directory metadata mismatch",
+      }[defect];
+      expect(result.stderr).toContain(reason);
+      expect(result.stdout).toBe("");
+      expect(mode(f.parent)).toBe(0o500);
+    },
+  );
+
+  it("refuses an fsync failure and re-syncs already-normal metadata on an exact retry", () => {
+    const f = interruptedRestore();
+    const failed = f.recover("sync-eio");
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain("fixture sync failure");
+    expect(failed.stdout.trim().split("\n")).toEqual(["chmod", "sync"]);
+    expect(mode(f.parent)).toBe(0o700);
+    const retry = f.recover();
+    expect(retry.status, retry.stderr).toBe(0);
+    expect(retry.stdout.trim().split("\n")).toEqual(["sync", "validated"]);
+  });
 });
