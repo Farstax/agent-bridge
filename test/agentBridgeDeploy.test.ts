@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import { afterEach } from "vitest";
+import { openDb } from "../src/db.js";
 import { cleanupRoots, createFixture, helperPath, useLegacyBotInventory } from "./support/rolloutFixture";
 
 const DEPLOYER = "scripts/agent-bridge-deploy.py";
@@ -29,7 +30,7 @@ function makeRelease(commit = COMMIT, includeRolloutHelpers = false): { archive:
     "scripts/rollout-restore.py", "scripts/rollout-authorization.py", "scripts/rollout-acceptance.py",
   ] : [];
   if (helpers.length) {
-    helpers.push("scripts/rollout-db.ts", "scripts/rollout-db-impl.ts", "node_modules/tsx/dist/cli.mjs");
+    helpers.push("scripts/rollout-db.ts", "scripts/rollout-db-impl.ts", "scripts/idle-maintenance.ts", "node_modules/tsx/dist/cli.mjs");
     for (const path of helpers) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       copyFileSync(path, join(root, path));
@@ -216,12 +217,28 @@ print("real stage child retained both owner locks")
     }
   }, 20_000);
 
-  it.each(["success", "failed-migration"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
+  it.each(["success", "failed-migration", "drain"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
     const release = makeRelease(COMMIT, true);
     const candidate = makeRelease("a".repeat(40), true);
     const systemdFixture = createFixture();
     useLegacyBotInventory(systemdFixture);
     const root = mkdtempSync(join(systemdFixture.root, "bridge-owner-foundation-"));
+    const idleBundle = join(systemdFixture.root, "idle-maintenance-bundled.mjs");
+    execFileSync("./node_modules/.bin/esbuild", [resolve("scripts/idle-maintenance.ts"), "--bundle", "--platform=node", "--format=esm", "--packages=external", `--outfile=${idleBundle}`]);
+    if (scenario === "drain") {
+      const primary = openDb(systemdFixture.dbPaths[3], { databaseRole: "interactive" });
+      try {
+        const identity = { surfaceIdentity: "acp:outward", chatKey: "draining" };
+        primary.insertRun("fixture-draining", identity, "claude");
+        primary.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "retained queue", chatId: "draining", chatType: "acp" });
+        primary.setSetting("run-continuation:v1:drain-fixture", JSON.stringify({
+          version: 1, id: "drain-fixture", originRunId: "fixture-draining", ...identity, provider: "claude",
+          reason: "retained wake", requestedAt: "2026-12-27T05:00:00.000Z", dueAt: "2026-12-27T06:00:00.000Z",
+          expiresAt: "2026-12-27T08:00:00.000Z", state: "pending", delivery: { chatId: "draining", chatType: "acp" },
+        }));
+      } finally { primary.close(); }
+      openDb(systemdFixture.dbPaths[0], { databaseRole: "interactive" }).close();
+    }
     const probe = String.raw`
 import importlib.util, os, sys, json, stat, shutil, hashlib, subprocess
 from pathlib import Path
@@ -230,6 +247,12 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 root=Path(sys.argv[2]); archive=Path(sys.argv[3]); previous=sys.argv[4]; archive_sha=sys.argv[5]
 candidate=Path(sys.argv[6]); candidate_sha=sys.argv[7]; systemd_root=Path(sys.argv[8]); scenario=sys.argv[12]
 os.environ["AGENT_BRIDGE_ROLLOUT_TEST_ROOT"]=str(systemd_root)
+# Route only the exact idle status command through the actual bundled CLI
+# (the legacy fake manager retains its existing acquire/release fixtures).
+runuser=systemd_root/"bin/runuser"; source=runuser.read_text()
+needle='if [ "${"$"}{1:-}" = -- ]; then shift; fi'
+replacement=needle+'\nif [[ "${"$"}{2:-}" == */tsx/dist/cli.mjs && "${"$"}{3:-}" == */scripts/idle-maintenance.ts && "${"$"}{4:-}" == status ]]; then exec "$1" "'+str(systemd_root/"idle-maintenance-bundled.mjs")+'" "${"$"}{@:4}"; fi'
+assert needle in source; runuser.write_text(source.replace(needle,replacement,1))
 
 # The fixture uses the caller's own UID in place of installed root ownership.
 # Real files, prior-stage verification, hashes, locks and receipt operations.
@@ -411,9 +434,10 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert prepared["auxiliaryUnits"]==[]
         assert prepared["preflight"]["inspect"]["mode"]=="inspect"
         assert [row["path"] for row in prepared["preflight"]["inspect"]["databases"]]==[str(db) for db in dbs]
-        assert prepared["preflight"]["growth"]=={str(db):"copy" for db in dbs}
+        assert prepared["preflight"]["growth"]=={str(db):("none" if scenario=="drain" else "copy") for db in dbs}
         assert prepared["preflight"]["hostCapacity"]==""
-        assert "migration_growth=" in prepared["preflight"]["finalCapacity"]
+        assert "database_backup=" in prepared["preflight"]["finalCapacity"]
+        assert ("migration_growth=" in prepared["preflight"]["finalCapacity"])==(scenario!="drain")
         # Zero declared components in this fixture. Final capacity is a
         # distinct boundary; a proven shortfall is safe deferral before drain.
         os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]="1"
@@ -423,7 +447,7 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         else: raise AssertionError("unadmitted final capacity did not defer")
         del os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]
         final=m.admit_managed_capacity(owner,releases/previous,releases/candidate_commit,prepared["preflight"]["growth"],"final")
-        assert "migration_growth=" in final and "database_backup=" in final
+        assert "database_backup=" in final and ("migration_growth=" in final)==(scenario!="drain")
         assert owner.read() is None
         private_actions=(systemd_root/"actions.log").read_text()
         assert " inspect --evidence -" in private_actions and " growth --evidence -" in private_actions
@@ -437,6 +461,17 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         invalid=copy.deepcopy(prepared); invalid["primaryByUnit"][units[0]]=str(dbs[1])
         denied(lambda:owner.begin(previous,candidate_commit,candidate_digest,invalid),"managed database associations")
         denied(lambda:owner.begin(previous,candidate_commit,"b"*64,prepared),"managed prepared artifact identity changed")
+        assert owner.read() is None
+        sentinel=logs/".rollout-in-progress"; sentinel.touch()
+        denied(lambda:owner.begin(previous,candidate_commit,candidate_digest,prepared),"legacy rollout sentinel")
+        sentinel.unlink()
+        import sqlite3
+        conn=sqlite3.connect(str(dbs[0]))
+        conn.execute("insert into settings values (?,?)",("agent-bridge:idle-maintenance:v1","malformed-marker")); conn.commit(); conn.close()
+        denied(lambda:owner.begin(previous,candidate_commit,candidate_digest,prepared),"legacy idle fence")
+        conn=sqlite3.connect(str(dbs[0]))
+        assert conn.execute("select value from settings where key='agent-bridge:idle-maintenance:v1'").fetchone()==("malformed-marker",)
+        conn.execute("delete from settings where key='agent-bridge:idle-maintenance:v1'"); conn.commit(); conn.close()
         assert owner.read() is None
         receipt=owner.begin(previous,candidate_commit,candidate_digest,prepared)
         assert receipt["phase"]=="draining"
@@ -453,6 +488,112 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert manifest["modeRecord"]==str(Path(manifest["artifactDir"])/"sqlite-fence-modes.json")
         assert manifest["backupManifest"]==str(Path(manifest["artifactDir"])/"backup-manifest.tsv")
         assert manifest["backupSet"]==str(backup/("transaction-"+receipt["transactionId"]))
+        if scenario=="drain":
+            # Actual current-schema previous idle CLI sees an active Run.
+            # Only a proven untouched old cohort can reopen on known busy.
+            dbs[0].chmod(0)
+            denied(lambda:m.wait_managed_drain(owner,budget_seconds=1.5,poll_seconds=1.5),"physical rollout database metadata changed")
+            assert owner.read()["phase"]=="draining" and not Path(manifest["artifactDir"]).exists()
+            dbs[0].chmod(roles[0]["mode"])
+            (systemd_root/"active-units").write_text("\n".join(units)+"\n")
+            bot_default=defaults/"agent-bridge-bot"; capacity_default=defaults/"agent-bridge-outward-capacity"
+            old_bot=bot_default.read_bytes(); old_capacity=capacity_default.read_bytes()
+            bot_default.write_text(f"DB_PATH={dbs[1]}\nAGENT_BRIDGE_AUTONOMY_DB_PATH={dbs[0]}\n")
+            capacity_default.write_text(f"DB_PATH={dbs[1]}\n")
+            denied(lambda:m.wait_managed_drain(owner,budget_seconds=1.5,poll_seconds=1.5),"managed effective inventory changed")
+            assert owner.read()["phase"]=="draining" and not Path(manifest["artifactDir"]).exists()
+            bot_default.write_bytes(old_bot); capacity_default.write_bytes(old_capacity)
+            (systemd_root/"active-units").write_text("")
+            denied(lambda:m.wait_managed_drain(owner,budget_seconds=1.5,poll_seconds=1.5),"previous readiness unverified")
+            assert owner.read()["phase"]=="draining" and not Path(manifest["artifactDir"]).exists()
+            (systemd_root/"active-units").write_text("\n".join(units)+"\n")
+            # Candidate helper is used for the prior component readback. A
+            # drifted staged tree cannot authorize reopening old admission.
+            payload=releases/candidate_commit/"runtime.js"; payload_bytes=payload.read_bytes(); payload_mode=stat.S_IMODE(payload.stat().st_mode)
+            payload.chmod(payload_mode|0o200); payload.write_bytes(payload_bytes+b"drift"); payload.chmod(payload_mode)
+            try:
+                denied(lambda:m.abandon_untouched_drain(owner,receipt),"release file hash or size mismatch")
+                assert owner.read()["phase"]=="draining" and not Path(manifest["artifactDir"]).exists()
+            finally:
+                payload.chmod(payload_mode|0o200); payload.write_bytes(payload_bytes); payload.chmod(payload_mode)
+            provenance=stage.provenance_path(releases,candidate_commit); provenance_bytes=provenance.read_bytes(); provenance_mode=stat.S_IMODE(provenance.stat().st_mode)
+            changed_provenance=json.loads(provenance_bytes); changed_provenance["archive_sha256"]="0"*64
+            provenance.chmod(provenance_mode|0o200); provenance.write_text(json.dumps(changed_provenance)); provenance.chmod(provenance_mode)
+            try:
+                denied(lambda:m.abandon_untouched_drain(owner,receipt),"staging provenance identity does not match")
+                assert owner.read()["phase"]=="draining"
+            finally:
+                provenance.chmod(provenance_mode|0o200); provenance.write_bytes(provenance_bytes); provenance.chmod(provenance_mode)
+            try: m.wait_managed_drain(owner,budget_seconds=1.5,poll_seconds=1.5)
+            except m.DeploymentDeferred as error: assert error.reason=="provider_sessions_active"
+            else: raise AssertionError("active Run was not deferred")
+            assert owner.read()["phase"]=="accepted" and owner.read()["activeCommit"]==previous
+            assert owner.read()["outcome"]=="rolled_back" and owner.read()["backupManifestSha256"] is None
+            assert not Path(manifest["artifactDir"]).exists()
+            assert "systemctl:stop" not in (systemd_root/"actions.log").read_text()
+            conn=sqlite3.connect(str(dbs[0]))
+            assert conn.execute("select status from bridge_runs where run_id='fixture-draining'").fetchone()==("running",)
+            conn.close()
+            # A synthetic auxiliary projection at the authoritative inventory
+            # seam only: this protected-bot fixture does not claim standalone
+            # remote MCP enrollment. Real private receipt, metadata and
+            # existing manager health checks still drive the abort owner.
+            aux={"unit":"agent-bridge-remote-mcp.service","parent":units[0],"enabled":True}
+            aux_inventory={**prepared,"auxiliaryUnits":[aux]}
+            original_inventory=m.read_managed_inventory
+            def with_aux(*args,**kwargs):
+                return {**original_inventory(*args,**kwargs),"auxiliaryUnits":[aux]}
+            m.read_managed_inventory=with_aux
+            aux_receipt=owner.begin(previous,candidate_commit,candidate_digest,aux_inventory)
+            try:
+                action_log=systemd_root/"actions.log"; old_actions=action_log.read_text()
+                denied(lambda:m.abandon_untouched_drain(owner,aux_receipt),"previous readiness unverified")
+                assert owner.read()["phase"]=="draining"
+                assert "systemctl:is-active --quiet "+aux["unit"] in action_log.read_text()[len(old_actions):]
+                (systemd_root/"active-units").write_text(chr(10).join([*units,aux["unit"]])+chr(10))
+                m.abandon_untouched_drain(owner,aux_receipt)
+                assert owner.read()["phase"]=="accepted"
+            finally:
+                m.read_managed_inventory=original_inventory
+                (systemd_root/"active-units").write_text(chr(10).join(units)+chr(10))
+            receipt=owner.begin(previous,candidate_commit,candidate_digest,prepared)
+            manifest=owner.private_manifest()
+            attempted=Path(manifest["artifactDir"]); attempted.mkdir(mode=0o700)
+            denied(lambda:m.wait_managed_drain(owner,budget_seconds=1,poll_seconds=.4),"may have attempted containment")
+            assert owner.read()["phase"]=="draining"
+            attempted.rmdir() # Test fixture only; product never clears this.
+            observations=[]; original_run=m.subprocess.run
+            def observe_status(argv,*args,**kwargs):
+                result=original_run(argv,*args,**kwargs)
+                if any(str(arg).endswith("idle-maintenance.ts") for arg in argv) and "status" in argv and "--owner-identity" not in argv:
+                    observations.append(result.returncode)
+                    assert not kwargs.get("pass_fds")
+                    if len(observations)==1:
+                        assert result.returncode==75
+                        # Simulate already-admitted Run terminal settlement;
+                        # only the actual idle owner interprets the resulting state.
+                        conn=sqlite3.connect(str(dbs[0]))
+                        conn.execute("update bridge_runs set status='completed' where run_id='fixture-draining'")
+                        conn.commit(); conn.close()
+                return result
+            m.subprocess.run=observe_status
+            m.wait_managed_drain(owner,budget_seconds=4.0,poll_seconds=0.05)
+            m.subprocess.run=original_run
+            assert observations==[75,0] and owner.read()["phase"]=="draining"
+            assert not Path(manifest["artifactDir"]).exists()
+            conn=sqlite3.connect(str(dbs[0]))
+            assert conn.execute("select count(*) from pending_messages where prompt='retained queue'").fetchone()==(1,)
+            assert json.loads(conn.execute("select value from settings where key='run-continuation:v1:drain-fixture'").fetchone()[0])["state"]=="pending"
+            conn.close()
+            # Actual malformed continuation returns unknown, never idle or
+            # a fabrication of a safe accepted receipt.
+            conn=sqlite3.connect(str(dbs[0]))
+            conn.execute("insert into settings values (?,?)",("run-continuation:v1:bad","malformed")); conn.commit(); conn.close()
+            denied(lambda:m.wait_managed_drain(owner,budget_seconds=2.0,poll_seconds=0.05),"managed drain status unverified")
+            assert owner.read()["phase"]=="draining" and not Path(manifest["artifactDir"]).exists()
+            assert "systemctl:stop" not in (systemd_root/"actions.log").read_text()
+            print("fixed prior cohort, private receipt and inherited lock verified")
+            raise SystemExit(0)
         private=owner.private_directory/(receipt["transactionId"]+".json")
         assert private.stat().st_mode&0o777==0o600 and private.parent.stat().st_mode&0o777==0o700
         assert hashlib.sha256(private.read_bytes()).hexdigest()==receipt["precontainmentManifestSha256"]
@@ -573,7 +714,7 @@ print("fixed prior cohort, private receipt and inherited lock verified")
     try {
       const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT, release.releaseSha,
         candidate.archive, candidate.releaseSha, systemdFixture.root, systemdFixture.dbPaths[3], systemdFixture.dbPaths[0], process.execPath, scenario], {
-        encoding: "utf8", timeout: 30_000, env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
+        encoding: "utf8", timeout: 45_000, env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
       expect(result.stdout).toContain("fixed prior cohort, private receipt and inherited lock verified");
@@ -585,7 +726,7 @@ print("fixed prior cohort, private receipt and inherited lock verified")
       rmSync(root, { recursive: true, force: true }); rmSync(release.root, { recursive: true, force: true });
       rmSync(candidate.root, { recursive: true, force: true });
     }
-  }, 35_000);
+  }, 50_000);
 
   it("materializes owner authorization and continues without a manual approval file", () => {
     const fixture = createFixture();
