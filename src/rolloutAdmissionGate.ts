@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 
 /** Temporary dual-fence compatibility. Remove this marker read and legacy
@@ -9,14 +9,17 @@ const RECEIPT_PARENT = "/etc/agent-bridge";
 const RECEIPT_DIRECTORY = "rollout-transaction";
 const RECEIPT_FILE = "receipt.json";
 const MAX_RECEIPT_BYTES = 16_384;
+// This is proof of a successful directory durability barrier, never cached
+// admission authority. Every call still reads the current receipt inode.
+let durableAcceptance: string | undefined;
 
 function absent(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
-function trustedDirectory(path: string, uid: number): boolean {
-  const info = lstatSync(path);
-  return info.isDirectory() && info.uid === uid && (info.mode & 0o022) === 0;
+function trustedDirectory(path: string, uid: number) {
+  const info = lstatSync(path, { bigint: true });
+  return info.isDirectory() && info.uid === BigInt(uid) && (info.mode & 0o022n) === 0n ? info : null;
 }
 
 /**
@@ -29,6 +32,7 @@ function trustedDirectory(path: string, uid: number): boolean {
  */
 export function receiptAllowsAdmission(parent: string, uid: number): boolean {
   let descriptor: number | undefined;
+  let directoryDescriptor: number | undefined;
   try {
     try {
       if (!trustedDirectory(parent, uid)) return false;
@@ -36,36 +40,60 @@ export function receiptAllowsAdmission(parent: string, uid: number): boolean {
       return absent(error);
     }
     const directory = join(parent, RECEIPT_DIRECTORY);
+    let directoryInfo;
     try {
-      if (!trustedDirectory(directory, uid)) return false;
+      directoryInfo = trustedDirectory(directory, uid);
+      if (!directoryInfo) return false;
     } catch (error) {
       return absent(error);
     }
-    descriptor = openSync(join(directory, RECEIPT_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const info = fstatSync(descriptor);
-    if (!info.isFile() || info.uid !== uid || (info.mode & 0o022) !== 0 || info.nlink !== 1 ||
-        info.size <= 0 || info.size > MAX_RECEIPT_BYTES) return false;
-    const contents = Buffer.alloc(info.size + 1);
+    const receiptPath = join(directory, RECEIPT_FILE);
+    descriptor = openSync(receiptPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = fstatSync(descriptor, { bigint: true });
+    if (!info.isFile() || info.uid !== BigInt(uid) || (info.mode & 0o022n) !== 0n || info.nlink !== 1n ||
+        info.size <= 0n || info.size > BigInt(MAX_RECEIPT_BYTES)) return false;
+    const size = Number(info.size);
+    const contents = Buffer.alloc(size + 1);
     let offset = 0;
     while (offset < contents.length) {
       const bytes = readSync(descriptor, contents, offset, contents.length - offset, offset);
       if (bytes === 0) break;
       offset += bytes;
     }
-    if (offset !== info.size) return false;
+    if (offset !== size) return false;
     const receipt: unknown = JSON.parse(contents.subarray(0, offset).toString("utf8"));
     if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
     const record = receipt as Record<string, unknown>;
     // A single accepted receipt is both the terminal record and admission
     // authority. Unknown/nonterminal phase or damaged evidence never opens it.
-    return record.version === 1 && record.phase === "accepted"
+    if (!(record.version === 1 && record.phase === "accepted"
       && typeof record.transactionId === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(record.transactionId)
       && typeof record.activeCommit === "string" && /^[0-9a-f]{40}$/.test(record.activeCommit)
-      && typeof record.acceptedAt === "string" && Number.isFinite(Date.parse(record.acceptedAt));
+      && typeof record.acceptedAt === "string" && Number.isFinite(Date.parse(record.acceptedAt)))) return false;
+    const acceptance = [directoryInfo.dev, directoryInfo.ino, info.dev, info.ino,
+      record.transactionId, record.activeCommit, record.acceptedAt].join(":");
+    if (durableAcceptance !== acceptance) {
+      // The release owner fsyncs the immutable receipt before rename. A
+      // reader may see that rename before the owner fsyncs the directory
+      // (or after it is killed). Make the name durable before admitting work.
+      directoryDescriptor = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+      const opened = fstatSync(directoryDescriptor, { bigint: true });
+      if (!opened.isDirectory() || opened.dev !== directoryInfo.dev || opened.ino !== directoryInfo.ino
+          || opened.uid !== BigInt(uid) || (opened.mode & 0o022n) !== 0n) return false;
+      fsyncSync(directoryDescriptor);
+      const current = lstatSync(receiptPath, { bigint: true });
+      if (current.dev !== info.dev || current.ino !== info.ino) return false;
+      durableAcceptance = acceptance;
+    }
+    return true;
   } catch {
     return false;
   } finally {
-    if (descriptor !== undefined) closeSync(descriptor);
+    try {
+      if (directoryDescriptor !== undefined) closeSync(directoryDescriptor);
+    } finally {
+      if (descriptor !== undefined) closeSync(descriptor);
+    }
   }
 }
 
@@ -92,7 +120,8 @@ export function rolloutAllowsAdmission(): boolean {
  * serialization point: SQLite has acquired its write transaction before it
  * evaluates the value/WHERE expression, including nested deferred savepoints.
  * A check before the write could race the deployer's BEGIN IMMEDIATE idle
- * observation. No receipt cache or persistent trigger is introduced here.
+ * observation. Only durability evidence is cached; no admission decision or
+ * persistent trigger is introduced here.
  */
 /** A scan/launch hint, not admission authority. Keep the original legacy
  * marker closed until its existing exact-token release during compatibility.

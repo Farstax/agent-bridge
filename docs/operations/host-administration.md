@@ -201,7 +201,12 @@ symlinked, untrusted or unknown/nonterminal receipt denies admission.
 The accepted wire shape is version 1, phase "accepted", transactionId UUID,
 activeCommit full lower-case 40-hex commit and acceptedAt timestamp. The
 root owner must prove actual active release/verified recovery before publishing
-this terminal receipt by atomic replacement and fsync. Receipt content must not
+this terminal receipt by fsyncing the file before atomic replacement and fsyncing
+the containing directory afterwards. Before admitting work from a newly observed
+accepted inode, each runtime also fsyncs that same trusted directory: a rename
+can become visible before the owner's durability barrier completes. Only this
+successful barrier is remembered per acceptance; admission always rereads the
+current receipt. A failed barrier denies admission. Receipt content must not
 contain credentials, paths, prompt text or other customer information.
 No new receipt writer, deployment or trigger removal is enabled by this change.
 

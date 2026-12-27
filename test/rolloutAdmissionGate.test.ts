@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,12 @@ import { requestRunContinuation, claimDueRunContinuation, listRunContinuations, 
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { createScheduledRoutine, requestScheduledRoutineRun, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { createAutonomousGoal } from "../src/autonomousGoalRuntime.js";
+import { managedRolloutGateFixture } from "./support/managedRolloutGateFixture.js";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, fsyncSync: vi.fn(actual.fsyncSync) };
+});
 
 let dir: string;
 let db: BridgeDb;
@@ -20,7 +26,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "bridge-receipt-gate-"));
   db = openDb(join(dir, "fixture.sqlite"));
 });
-afterEach(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { vi.mocked(fsyncSync).mockReset(); db.close(); rmSync(dir, { recursive: true, force: true }); });
 
 describe("managed deployment admission", () => {
   it("checks the current gate inside each admission write, without persisted triggers", () => {
@@ -210,4 +216,88 @@ it("does not consume a manual routine trigger if the deployment gate closes duri
   await scan();
   await scan();
   expect(dispatches).toBe(1);
+});
+
+it("makes the accepted generation durable before granting and caches only its durability proof", async () => {
+  const directory = join(dir, "rollout-transaction");
+  mkdirSync(directory, { mode: 0o755 });
+  publish(dir, accepted);
+  const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+  const sync = vi.mocked(fsyncSync);
+  sync.mockClear();
+  let failedFd = -1;
+  sync.mockImplementationOnce((fd) => { failedFd = fd; throw new Error("directory sync failed"); });
+  db.raw.function("bridge_admit", { directOnly: true }, value => {
+    if (!receiptAllowsAdmission(dir, uid)) throw new RolloutAdmissionError();
+    return value;
+  });
+  const insert = db.raw.prepare("INSERT INTO bridge_runs(run_id,surface_identity,chat_id,bot,status,started_at) VALUES (bridge_admit(?),'acp:outward','fixture','claude','running','2026-12-27T00:00:00.000Z')");
+  expect(() => insert.run("durable")).toThrow("workspace_rollout_in_progress");
+  expect(db.getRun("durable")).toBeUndefined();
+  expect(sync).toHaveBeenCalledTimes(1);
+  expect(() => actual.fstatSync(failedFd)).toThrow();
+  sync.mockImplementationOnce((fd) => {
+    expect(actual.fstatSync(fd).isDirectory()).toBe(true);
+    actual.fsyncSync(fd);
+  });
+  expect(insert.run("durable").changes).toBe(1);
+  expect(db.raw.prepare("SELECT count(*) AS n FROM bridge_runs WHERE run_id = ?").get("durable")).toEqual({ n: 1 });
+  for (let i = 0; i < 100; i++) expect(receiptAllowsAdmission(dir, uid)).toBe(true);
+  expect(sync).toHaveBeenCalledTimes(2);
+
+  // Every grant must read the currently published receipt, not the saved proof.
+  publish(dir, { ...accepted, phase: "draining" });
+  expect(receiptAllowsAdmission(dir, uid)).toBe(false);
+  publish(dir, "{invalid");
+  expect(receiptAllowsAdmission(dir, uid)).toBe(false);
+  const newer = { ...accepted, transactionId: "22222222-2222-2222-2222-222222222222" };
+  publish(dir, newer);
+  sync.mockClear();
+  expect(receiptAllowsAdmission(dir, uid)).toBe(true);
+  expect(receiptAllowsAdmission(dir, uid)).toBe(true);
+  expect(sync).toHaveBeenCalledTimes(1);
+  const third = { ...newer, transactionId: "33333333-3333-3333-3333-333333333333" };
+  publish(dir, third);
+  sync.mockImplementationOnce((fd) => {
+    actual.fsyncSync(fd);
+    publish(dir, { ...third, phase: "draining" });
+  });
+  expect(receiptAllowsAdmission(dir, uid)).toBe(false);
+  rmSync(join(directory, "receipt.json"));
+  writeFileSync(join(dir, "accepted"), JSON.stringify(newer), { mode: 0o644 });
+  symlinkSync(join(dir, "accepted"), join(directory, "receipt.json"));
+  expect(receiptAllowsAdmission(dir, uid)).toBe(false);
+});
+
+it("establishes the directory barrier when the deployer dies immediately after publishing acceptance", async () => {
+  const directory = join(dir, "rollout-transaction");
+  mkdirSync(directory, { mode: 0o755 });
+  publish(dir, { ...accepted, phase: "verifying" });
+  const child = spawn(process.execPath, ["-e", `
+    const fs = require("node:fs");
+    const candidate = process.argv[1] + ".next";
+    const fd = fs.openSync(candidate, "w", 0o644);
+    fs.writeFileSync(fd, process.argv[2]);
+    fs.fsyncSync(fd); fs.closeSync(fd);
+    fs.renameSync(candidate, process.argv[1]);
+    process.kill(process.pid, "SIGKILL");
+  `, join(directory, "receipt.json"), JSON.stringify(accepted)], { stdio: "ignore" });
+  expect(await once(child, "exit")).toEqual([null, "SIGKILL"]);
+  const actual = await vi.importActual<typeof import("node:fs")>("node:fs");
+  const sync = vi.mocked(fsyncSync);
+  sync.mockClear();
+  sync.mockImplementationOnce((fd) => {
+    expect(actual.fstatSync(fd).isDirectory()).toBe(true);
+    actual.fsyncSync(fd);
+  });
+  expect(receiptAllowsAdmission(dir, uid)).toBe(true);
+  expect(sync).toHaveBeenCalledTimes(1);
+});
+
+it("reads accepted managed receipts through the actual fixed-path runtime with bigint ownership metadata", async () => {
+  const fixture = managedRolloutGateFixture(dir, "accepted");
+  const child = spawn(process.execPath, ["--require", fixture.preload, "--import", "tsx", "-e",
+    'import { rolloutAllowsAdmission } from "./src/rolloutAdmissionGate.ts"; process.exitCode = rolloutAllowsAdmission() ? 0 : 1;'],
+  { stdio: ["ignore", "ignore", "inherit"] });
+  expect(await once(child, "exit")).toEqual([0, null]);
 });
