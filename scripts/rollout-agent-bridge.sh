@@ -535,6 +535,414 @@ managed_rollout_inventory() (
   fi
 )
 
+run_as_runtime() {
+  if [[ -v restore_fd ]]; then
+    "$runuser_cmd" --user "$runtime_user" -- "$@" {restore_fd}<&-
+  else
+    # Managed source-only capacity readback has no inherited private FDs.
+    "$runuser_cmd" --user "$runtime_user" -- "$@"
+  fi
+}
+
+rollout_disk_budgets() {
+  ROLLOUT_EVIDENCE_BUDGET_BYTES=16777216
+  ROLLOUT_SAFETY_RESERVE_BYTES=268435456
+  ROLLOUT_SYSTEM_CONFIG_BUDGET_BYTES=1048576
+  ROLLOUT_RELEASE_COMMIT_BUDGET_BYTES=1048576
+  ROLLOUT_HOST_COMPONENT_ROOT="${AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_ROOT:-/opt/agent-bridge/host-components}"
+}
+
+regular_file_bytes() {
+  local path="$1"
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    printf '0'
+    return 0
+  fi
+  [[ -f "$path" && ! -L "$path" ]] || die "disk admission cannot measure a non-regular path"
+  /usr/bin/stat -c %s -- "$path"
+}
+
+# Managed host components are charged to their actual destination
+# filesystem, never a single hardcoded root. Cursor installs beneath the
+# runtime user's home directory; every other managed component installs
+# beneath the root-owned /opt/agent-bridge/host-components tree.
+resolve_runtime_home() {
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME:-}" ]]; then
+    printf '%s' "${AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME}"
+    return 0
+  fi
+  local home
+  home="$(/usr/bin/getent passwd "$runtime_user" | /usr/bin/cut -d: -f6)"
+  [[ "$home" == /* ]] || die "runtime user home directory is unavailable for host-component admission"
+  printf '%s' "$home"
+}
+
+# The Agy installer's own root, including its supported override, so retention
+# and installation always resolve the same directory.
+agy_component_root() {
+  printf '%s' "${AGENT_BRIDGE_AGY_ACP_ROOT:-$ROLLOUT_HOST_COMPONENT_ROOT/agy-acp}"
+}
+
+host_component_root_for() {
+  local id="$1"
+  if [[ "$id" == cursor-acp ]]; then
+    resolve_runtime_home
+  else
+    printf '%s' "$ROLLOUT_HOST_COMPONENT_ROOT"
+  fi
+}
+
+# Prints "<id>\t<installer>\t<phase_protocol 0|1>" for every host component a
+# release declares.
+parse_release_host_components() {
+  local release_dir="$1"
+  [[ -f "$release_dir/package.json" && ! -L "$release_dir/package.json" ]] || die "release package manifest is missing: $release_dir"
+  /usr/bin/python3 - "$release_dir/package.json" <<'PY'
+import json, sys
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+components = manifest.get("agentBridge", {}).get("hostComponents", [])
+if not isinstance(components, list):
+    raise SystemExit("host component manifest is malformed")
+for component in components:
+    if not isinstance(component, dict):
+        raise SystemExit("host component manifest is malformed")
+    component_id = component.get("id")
+    installer = component.get("installer")
+    if not isinstance(component_id, str) or not component_id:
+        raise SystemExit("host component manifest entry is missing an id")
+    if not isinstance(installer, str) or not installer.startswith("scripts/") or ".." in installer.split("/"):
+        raise SystemExit("host component installer path is unsafe")
+    phase = 1 if component.get("phase_protocol") == 1 else 0
+    print(f"{component_id}\t{installer}\t{phase}")
+PY
+}
+
+# Cursor's installer enforces its unprivileged-runtime-user boundary on
+# every invocation, including this measurement call - never invoke it as
+# root.
+host_component_required_bytes() {
+  local release_dir="$1" installer="$2" id="$3" bytes
+  [[ -f "$release_dir/$installer" && ! -L "$release_dir/$installer" ]] || die "host component installer is missing: $release_dir/$installer"
+  if [[ "$id" == cursor-acp ]]; then
+    bytes="$(run_as_runtime /usr/bin/env "AGENT_BRIDGE_CURSOR_ACP_USER=$runtime_user" /usr/bin/bash "$release_dir/$installer" --print-required-bytes)" || die "host component byte preflight failed: $release_dir/$installer"
+  else
+    bytes="$(/usr/bin/bash "$release_dir/$installer" --print-required-bytes)" || die "host component byte preflight failed: $release_dir/$installer"
+  fi
+  bytes="${bytes//$'\n'/}"
+  [[ "$bytes" =~ ^[0-9]+$ ]] || die "host component byte preflight was not numeric: $release_dir/$installer"
+  printf '%s' "$bytes"
+}
+
+# Where a component's payload actually lives on disk, for measuring an
+# already-installed legacy footprint. Must track each installer's own
+# managed root exactly - install-cursor-acp.sh has always installed beneath
+# the runtime user's home (~/.local/share/agent-bridge/cursor-acp), never
+# under the root-owned /opt tree that host_component_root_for's admission
+# bucket otherwise defaults to for every other component.
+legacy_host_component_installed_root() {
+  local id="$1"
+  if [[ "$id" == cursor-acp ]]; then
+    printf '%s/.local/share/agent-bridge/cursor-acp' "$(resolve_runtime_home)"
+  elif [[ "$id" == agy-acp ]]; then
+    agy_component_root
+  else
+    printf '%s/%s' "$ROLLOUT_HOST_COMPONENT_ROOT" "$id"
+  fi
+}
+
+# A legacy (pre-phase-protocol) previous release must never be invoked with
+# invented prepare/commit semantics. Its rollback allocation is instead
+# conservatively bounded from the bytes it already occupies on its actual
+# installed root - the same footprint a from-scratch reinstall would need
+# to stage alongside, scaled by the same safety factor the phased
+# installers apply to a remote archive's Content-Length. When nothing is
+# installed yet there is nothing safe to bound, so admission must refuse
+# rather than guess.
+legacy_host_component_reserve_bytes() {
+  local id="$1" root
+  root="$(legacy_host_component_installed_root "$id")" || exit 1
+  # A legacy component that has never created its managed root has no
+  # rollback footprint to reserve. This is distinct from an unsafe or
+  # uninspectable root: a dangling symlink still fails closed below.
+  if [[ ! -e "$root" && ! -L "$root" ]]; then
+    printf '0'
+    return 0
+  fi
+  local safety_factor="${AGENT_BRIDGE_ROLLOUT_LEGACY_HOST_COMPONENT_SAFETY_FACTOR:-4}"
+  [[ "$safety_factor" =~ ^[0-9]+$ ]] || die "legacy host component safety factor is not numeric"
+  /usr/bin/python3 - "$root" "$safety_factor" <<'PY'
+import os, stat, sys
+root, factor = sys.argv[1], int(sys.argv[2])
+if not os.path.isdir(root) or os.path.islink(root):
+    print("unbounded")
+    raise SystemExit(0)
+total = 0
+for current, _dirs, files in os.walk(root, followlinks=False):
+    for name in files:
+        path = os.path.join(current, name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            print("unbounded")
+            raise SystemExit(0)
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        total += info.st_size
+print(total * factor)
+PY
+}
+
+# Prints "<destination-path>\t<bytes>\t<category>" lines for one release's
+# declared host components. Legacy (non-phased) entries are tolerated only
+# for the previous release and are never executed with phase semantics.
+# A process-substitution consumer (`< <(cmd)`) runs `cmd` in its own
+# unmonitored subshell - a `die` inside it would only exit that subshell,
+# silently truncating the loop instead of aborting the rollout. Every call
+# here that can fail closed is therefore captured into a variable first and
+# explicitly checked, then read back via a here-string (no extra subshell).
+host_component_requirement_lines() {
+  local release_dir="$1" label="$2" id installer phase_protocol dest bytes parsed
+  parsed="$(parse_release_host_components "$release_dir")" || die "release host component manifest is malformed: $release_dir"
+  [[ -n "$parsed" ]] || return 0
+  while IFS=$'\t' read -r id installer phase_protocol; do
+    [[ -n "$id" ]] || continue
+    dest="$(host_component_root_for "$id")" || exit 1
+    if (( phase_protocol == 1 )); then
+      bytes="$(host_component_required_bytes "$release_dir" "$installer" "$id")" || exit 1
+    else
+      [[ "$label" == previous ]] || die "release does not declare phased host-component preparation support: $id"
+      bytes="$(legacy_host_component_reserve_bytes "$id")" || exit 1
+      [[ "$bytes" != unbounded ]] || die "cannot conservatively bound legacy host component rollback allocation for $id; refusing before containment"
+    fi
+    printf '%s\t%s\t%s\n' "$dest" "$bytes" "host_component_${label}_${id}"
+  done <<< "$parsed"
+}
+
+# Aggregate requirement lines covering every host component this rollout
+# transaction can still touch (target preparation plus previous-release
+# rollback), or the raw test override that bypasses invoking real
+# installers.
+host_component_disk_requirement_lines() {
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES:-}" ]]; then
+    [[ "${AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES}" =~ ^[0-9]+$ ]] || die "host component byte hook is not numeric"
+    (( AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES == 0 )) && return 0
+    # IFS=$'\t' read (the only consumer of these lines) treats tab as IFS
+    # whitespace and strips a leading empty field, so the destination must
+    # never be empty - release_root is unset outside release mode.
+    printf '%s\t%s\t%s\n' "${release_root:-.}" "${AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES}" host_component
+    return 0
+  fi
+  (( release_mode == 1 )) || return 0
+  [[ "$previous_pointer_target" =~ ^[0-9a-f]{40}$ ]] || die "previous release pointer target is unavailable for host-component admission"
+  host_component_requirement_lines "$project_dir" target
+  host_component_requirement_lines "$release_root/$previous_pointer_target" previous
+}
+
+# True only when every component the previous release declares already
+# understands prepare/commit - the sole condition under which it is safe
+# to invoke its installer with phase semantics at all.
+previous_release_host_components_are_phased() {
+  local id installer phase_protocol parsed
+  parsed="$(parse_release_host_components "$release_root/$previous_pointer_target")" \
+    || die "previous release host component manifest is malformed: $release_root/$previous_pointer_target"
+  [[ -n "$parsed" ]] || return 0
+  while IFS=$'\t' read -r id installer phase_protocol; do
+    [[ -n "$id" ]] || continue
+    (( phase_protocol == 1 )) || return 1
+  done <<< "$parsed"
+  return 0
+}
+
+# Shared by admit_host_preparation and admit_rollout_disk (dynamic bash
+# scoping makes each caller's own `local -A device_*` arrays visible here).
+add_disk_requirement() {
+  local path="$1" bytes="$2" category="$3" device
+  [[ "$bytes" =~ ^[0-9]+$ ]] || die "disk admission requirement is not numeric: $category"
+  (( bytes == 0 )) && return 0
+  device="$(filesystem_identity "$path")"
+  device_required[$device]=$(( ${device_required[$device]:-0} + bytes ))
+  [[ -n "${device_path[$device]:-}" ]] || device_path[$device]="$path"
+  device_categories[$device]="${device_categories[$device]:-}${device_categories[$device]:+,}$category=$bytes"
+}
+
+filesystem_identity() {
+  local path="$1" probe="$1"
+  while [[ ! -e "$probe" && ! -L "$probe" ]]; do
+    probe="$(/usr/bin/dirname -- "$probe")"
+    [[ "$probe" != "/" ]] || break
+  done
+  [[ -d "$probe" && ! -L "$probe" ]] || die "disk admission cannot identify destination filesystem: $path"
+  /usr/bin/stat -c %d -- "$probe" || die "disk admission cannot identify destination filesystem: $path"
+}
+
+measure_available_bytes() {
+  local path="$1"
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES_COMMAND:-}" ]]; then
+    local command_bytes
+    command_bytes="$("${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES_COMMAND}" "$path")" || die "available byte command failed"
+    command_bytes="${command_bytes//$'\n'/}"
+    [[ "$command_bytes" =~ ^[0-9]+$ ]] || die "available byte command did not return an integer"
+    printf '%s' "$command_bytes"
+    return 0
+  fi
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES:-}" ]]; then
+    [[ "${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES}" =~ ^[0-9]+$ ]] || die "available byte hook is not numeric"
+    printf '%s' "${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES}"
+    return 0
+  fi
+  local probe="$path"
+  while [[ ! -e "$probe" && ! -L "$probe" ]]; do probe="$(/usr/bin/dirname -- "$probe")"; done
+  local available
+  available="$(/usr/bin/df -B1 --output=avail -- "$probe" | /usr/bin/tail -n 1 | /usr/bin/tr -d '[:space:]')" || die "unable to measure available disk"
+  [[ "$available" =~ ^[0-9]+$ ]] || die "unable to measure available disk"
+  printf '%s' "$available"
+}
+
+admit_rollout_disk() {
+  local database backup_bytes=0 slack_bytes=0 main_bytes wal_bytes migration_bytes migration_class
+  local evidence_bytes="$ROLLOUT_EVIDENCE_BUDGET_BYTES"
+  local reserve_bytes="$ROLLOUT_SAFETY_RESERVE_BYTES"
+  [[ -n "${AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES:-}" ]] && reserve_bytes="${AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES}"
+  [[ "$reserve_bytes" =~ ^[0-9]+$ && "$evidence_bytes" =~ ^[0-9]+$ ]] || die "disk admission budget is not numeric"
+  local post_checkpoint relocation_bytes=0
+  local -A device_required=() device_available=() device_path=() device_categories=()
+  disk_shortfall_device=""
+  disk_shortfall_bytes=0
+  disk_shortfall_available=0
+  local insufficient_devices=0
+  for database in "${databases[@]}"; do
+    main_bytes="$(regular_file_bytes "$database")"
+    wal_bytes="$(regular_file_bytes "${database}-wal")"
+    regular_file_bytes "${database}-shm" >/dev/null
+    # Checkpoint can grow the main file by the WAL before the WAL is removed.
+    # The backup and the restore temporary are both that post-checkpoint size.
+    post_checkpoint=$((main_bytes + wal_bytes))
+    backup_bytes=$((backup_bytes + post_checkpoint))
+    slack_bytes=$((slack_bytes + wal_bytes))
+    migration_class="${migration_growth_by_database[$database]:-}"
+    case "$migration_class" in
+      copy) migration_bytes="$post_checkpoint" ;;
+      none) migration_bytes=0 ;;
+      *) die "migration growth contract is missing for $database" ;;
+    esac
+    add_disk_requirement "$(/usr/bin/dirname -- "$database")" "$wal_bytes" checkpoint_slack
+    add_disk_requirement "$(/usr/bin/dirname -- "$database")" "$migration_bytes" migration_growth
+    add_disk_requirement "$(/usr/bin/dirname -- "$database")" "$post_checkpoint" restore_scratch
+    add_disk_requirement "$backup_dir" "$post_checkpoint" database_backup
+  done
+  local restore_bytes="$backup_bytes"
+  if [[ -n "$health_relocation_source" ]] && (( retiring_health == 0 )); then
+    relocation_bytes="$(regular_file_bytes "$health_relocation_source")"
+    add_disk_requirement "$(/usr/bin/dirname -- "$health_relocation_target")" "$relocation_bytes" health_relocation
+  fi
+  add_disk_requirement "$log_dir" "$evidence_bytes" evidence
+  # Contained publication writes only bounded temporary unit/pointer/receipt
+  # files. Charge their actual destination filesystems explicitly.
+  add_disk_requirement "$systemd_dir" "$ROLLOUT_SYSTEM_CONFIG_BUDGET_BYTES" system_config
+  if (( release_mode == 1 )); then
+    add_disk_requirement "$release_root" "$ROLLOUT_RELEASE_COMMIT_BUDGET_BYTES" release_commit
+  fi
+  # Host components are charged to their own real destination filesystem
+  # (Cursor to the runtime user's home, everything else to the managed
+  # /opt root) rather than a single assumed release-filesystem estimate.
+  local host_dest host_bytes host_category host_lines
+  host_lines="$(host_component_disk_requirement_lines)" || die "host component disk requirement enumeration failed"
+  while IFS=$'\t' read -r host_dest host_bytes host_category; do
+    [[ -n "$host_dest" ]] || continue
+    add_disk_requirement "$host_dest" "$host_bytes" "$host_category"
+  done <<< "$host_lines"
+  local device available required
+  for device in "${!device_required[@]}"; do
+    required=$(( device_required[$device] + reserve_bytes ))
+    available="$(measure_available_bytes "${device_path[$device]}")" || die "unable to measure available disk"
+    [[ "$available" =~ ^[0-9]+$ ]] || die "unable to measure available disk"
+    device_available[$device]="$available"
+    echo "disk admission device=$device path=${device_path[$device]} available=$available required=$required reserve=$reserve_bytes categories=${device_categories[$device]}"
+    if (( available < required )); then
+      echo "disk admission shortfall on device=$device: available=$available required=$required" >&2
+      insufficient_devices=$((insufficient_devices + 1))
+      disk_shortfall_device="$device"
+      disk_shortfall_bytes=$((required - available))
+      disk_shortfall_available="$available"
+    fi
+  done
+  if (( insufficient_devices > 0 )); then
+    (( insufficient_devices == 1 )) || disk_shortfall_device=""
+    return 1
+  fi
+  return 0
+}
+
+admit_host_preparation() {
+  (( release_mode == 1 )) || return 0
+  local reserve_bytes="$ROLLOUT_SAFETY_RESERVE_BYTES"
+  [[ -n "${AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES:-}" ]] && reserve_bytes="${AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES}"
+  [[ "$reserve_bytes" =~ ^[0-9]+$ ]] || die "disk admission budget is not numeric"
+  local -A device_required=() device_available=() device_path=() device_categories=()
+  local host_dest host_bytes host_category host_lines
+  host_lines="$(host_component_disk_requirement_lines)" || die "host component disk requirement enumeration failed"
+  while IFS=$'\t' read -r host_dest host_bytes host_category; do
+    [[ -n "$host_dest" ]] || continue
+    add_disk_requirement "$host_dest" "$host_bytes" "$host_category"
+  done <<< "$host_lines"
+  local device available required
+  for device in "${!device_required[@]}"; do
+    required=$(( device_required[$device] + reserve_bytes ))
+    available="$(measure_available_bytes "${device_path[$device]}")"
+    device_available[$device]="$available"
+    echo "host preparation admission device=$device path=${device_path[$device]} available=$available required=$required reserve=$reserve_bytes categories=${device_categories[$device]}"
+    (( available >= required )) || die "insufficient disk for host-component preparation on device=$device: available=$available required=$required"
+  done
+  return 0
+}
+
+# Call the same existing two admission decisions at their respective
+# transaction boundaries. The legacy caller owns its phase ledger; the
+# managed caller consumes private evidence without writing any phase.
+managed_rollout_capacity() (
+  set -Eeuo pipefail
+  (( $# >= 7 )) || die "invalid fixed capacity context"
+  capacity_mode="$1"; current_pointer="$2"; active_release_dir="$3"; project_dir="$4"
+  runtime_user="$5"; backup_dir="$6"; log_dir="$7"; shift 7
+  [[ "$capacity_mode" == host || "$capacity_mode" == final ]] || die "invalid fixed capacity mode"
+  (( $# % 2 == 0 )) || die "invalid fixed capacity database growth evidence"
+  release_mode=1
+  release_root="$(/usr/bin/dirname -- "$current_pointer")"
+  previous_pointer_target="$(/usr/bin/basename -- "$active_release_dir")"
+  [[ -L "$current_pointer" && "$(/usr/bin/realpath -e "$current_pointer")" == "$active_release_dir" &&
+     "$previous_pointer_target" =~ ^[0-9a-f]{40}$ ]] || die "active release changed before capacity readback"
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_TEST_ROOT:-}" ]]; then
+    (( EUID != 0 )) || die "test root is forbidden during root execution"
+    runuser_cmd="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/bin/runuser"
+    systemd_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/etc/systemd/system"
+  else
+    (( EUID == 0 )) || die "must run as root"
+    runuser_cmd="/usr/sbin/runuser"
+    systemd_dir="/etc/systemd/system"
+  fi
+  databases=()
+  declare -A migration_growth_by_database=()
+  while (( $# )); do
+    [[ "$1" == /* && ( "$2" == copy || "$2" == none ) && -z "${migration_growth_by_database[$1]:-}" ]] ||
+      die "invalid fixed capacity database growth evidence"
+    databases+=("$1"); migration_growth_by_database[$1]="$2"; shift 2
+  done
+  (( ${#databases[@]} > 0 )) || die "missing fixed capacity database growth evidence"
+  retiring_health=0; health_relocation_source=""; health_relocation_target=""
+  rollout_disk_budgets
+  previous_release_host_components_are_phased || die "compatibility floor requires phased previous host components"
+  if [[ "$capacity_mode" == host ]]; then
+    admit_host_preparation
+  else
+    if admit_rollout_disk; then
+      return 0
+    else
+      (( disk_shortfall_bytes > 0 )) || die "managed disk admission refusal is unverified"
+      exit 75
+    fi
+  fi
+)
+
 # Definitions only when the exact verified artifact is sourced.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
@@ -1116,9 +1524,6 @@ fi
 
 discover_rollout_inventory "$log_dir/systemd-inventory-${expected_commit}-$$"
 
-run_as_runtime() {
-  "$runuser_cmd" --user "$runtime_user" -- "$@" {restore_fd}<&-
-}
 # Converge installer-owned native authority under the existing release owner.
 # The readable actor file remains canonical across activation and rollback;
 # only release-matched source declarations and unit fragments are restored.
@@ -1876,10 +2281,7 @@ record_phase() {
 # deadlock the next rollback-safe rollout. Ambiguous, in-progress, and
 # sentinel-referenced artifacts are never deleted.
 ROLLOUT_TERMINAL_RETENTION_COUNT=1
-ROLLOUT_EVIDENCE_BUDGET_BYTES=16777216
-ROLLOUT_SAFETY_RESERVE_BYTES=268435456
-ROLLOUT_SYSTEM_CONFIG_BUDGET_BYTES=1048576
-ROLLOUT_RELEASE_COMMIT_BUDGET_BYTES=1048576
+rollout_disk_budgets
 
 rollout_artifact_has_last_phase() {
   local dir="$1" pattern="$2" ledger="$1/phase-ledger.log" last
@@ -2079,352 +2481,6 @@ reconcile_bundled_skills_after_acceptance() {
     echo "bundled skill reconciliation failed (non-fatal): $(printf '%s' "$output" | /usr/bin/tr -s '[:space:]' ' ' | /usr/bin/cut -c1-600)" >&2
   fi
   return 0
-}
-
-regular_file_bytes() {
-  local path="$1"
-  if [[ ! -e "$path" && ! -L "$path" ]]; then
-    printf '0'
-    return 0
-  fi
-  [[ -f "$path" && ! -L "$path" ]] || die "disk admission cannot measure a non-regular path"
-  /usr/bin/stat -c %s -- "$path"
-}
-
-# Managed host components are charged to their actual destination
-# filesystem, never a single hardcoded root. Cursor installs beneath the
-# runtime user's home directory; every other managed component installs
-# beneath the root-owned /opt/agent-bridge/host-components tree.
-resolve_runtime_home() {
-  if [[ -n "${AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME:-}" ]]; then
-    printf '%s' "${AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME}"
-    return 0
-  fi
-  local home
-  home="$(/usr/bin/getent passwd "$runtime_user" | /usr/bin/cut -d: -f6)"
-  [[ "$home" == /* ]] || die "runtime user home directory is unavailable for host-component admission"
-  printf '%s' "$home"
-}
-
-ROLLOUT_HOST_COMPONENT_ROOT="${AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_ROOT:-/opt/agent-bridge/host-components}"
-
-# The Agy installer's own root, including its supported override, so retention
-# and installation always resolve the same directory.
-agy_component_root() {
-  printf '%s' "${AGENT_BRIDGE_AGY_ACP_ROOT:-$ROLLOUT_HOST_COMPONENT_ROOT/agy-acp}"
-}
-
-host_component_root_for() {
-  local id="$1"
-  if [[ "$id" == cursor-acp ]]; then
-    resolve_runtime_home
-  else
-    printf '%s' "$ROLLOUT_HOST_COMPONENT_ROOT"
-  fi
-}
-
-# Prints "<id>\t<installer>\t<phase_protocol 0|1>" for every host component a
-# release declares.
-parse_release_host_components() {
-  local release_dir="$1"
-  [[ -f "$release_dir/package.json" && ! -L "$release_dir/package.json" ]] || die "release package manifest is missing: $release_dir"
-  /usr/bin/python3 - "$release_dir/package.json" <<'PY'
-import json, sys
-manifest = json.load(open(sys.argv[1], encoding="utf-8"))
-components = manifest.get("agentBridge", {}).get("hostComponents", [])
-if not isinstance(components, list):
-    raise SystemExit("host component manifest is malformed")
-for component in components:
-    if not isinstance(component, dict):
-        raise SystemExit("host component manifest is malformed")
-    component_id = component.get("id")
-    installer = component.get("installer")
-    if not isinstance(component_id, str) or not component_id:
-        raise SystemExit("host component manifest entry is missing an id")
-    if not isinstance(installer, str) or not installer.startswith("scripts/") or ".." in installer.split("/"):
-        raise SystemExit("host component installer path is unsafe")
-    phase = 1 if component.get("phase_protocol") == 1 else 0
-    print(f"{component_id}\t{installer}\t{phase}")
-PY
-}
-
-# Cursor's installer enforces its unprivileged-runtime-user boundary on
-# every invocation, including this measurement call - never invoke it as
-# root.
-host_component_required_bytes() {
-  local release_dir="$1" installer="$2" id="$3" bytes
-  [[ -f "$release_dir/$installer" && ! -L "$release_dir/$installer" ]] || die "host component installer is missing: $release_dir/$installer"
-  if [[ "$id" == cursor-acp ]]; then
-    bytes="$(run_as_runtime /usr/bin/env "AGENT_BRIDGE_CURSOR_ACP_USER=$runtime_user" /usr/bin/bash "$release_dir/$installer" --print-required-bytes)" || die "host component byte preflight failed: $release_dir/$installer"
-  else
-    bytes="$(/usr/bin/bash "$release_dir/$installer" --print-required-bytes)" || die "host component byte preflight failed: $release_dir/$installer"
-  fi
-  bytes="${bytes//$'\n'/}"
-  [[ "$bytes" =~ ^[0-9]+$ ]] || die "host component byte preflight was not numeric: $release_dir/$installer"
-  printf '%s' "$bytes"
-}
-
-# Where a component's payload actually lives on disk, for measuring an
-# already-installed legacy footprint. Must track each installer's own
-# managed root exactly - install-cursor-acp.sh has always installed beneath
-# the runtime user's home (~/.local/share/agent-bridge/cursor-acp), never
-# under the root-owned /opt tree that host_component_root_for's admission
-# bucket otherwise defaults to for every other component.
-legacy_host_component_installed_root() {
-  local id="$1"
-  if [[ "$id" == cursor-acp ]]; then
-    printf '%s/.local/share/agent-bridge/cursor-acp' "$(resolve_runtime_home)"
-  elif [[ "$id" == agy-acp ]]; then
-    agy_component_root
-  else
-    printf '%s/%s' "$ROLLOUT_HOST_COMPONENT_ROOT" "$id"
-  fi
-}
-
-# A legacy (pre-phase-protocol) previous release must never be invoked with
-# invented prepare/commit semantics. Its rollback allocation is instead
-# conservatively bounded from the bytes it already occupies on its actual
-# installed root - the same footprint a from-scratch reinstall would need
-# to stage alongside, scaled by the same safety factor the phased
-# installers apply to a remote archive's Content-Length. When nothing is
-# installed yet there is nothing safe to bound, so admission must refuse
-# rather than guess.
-legacy_host_component_reserve_bytes() {
-  local id="$1" root
-  root="$(legacy_host_component_installed_root "$id")" || exit 1
-  # A legacy component that has never created its managed root has no
-  # rollback footprint to reserve. This is distinct from an unsafe or
-  # uninspectable root: a dangling symlink still fails closed below.
-  if [[ ! -e "$root" && ! -L "$root" ]]; then
-    printf '0'
-    return 0
-  fi
-  local safety_factor="${AGENT_BRIDGE_ROLLOUT_LEGACY_HOST_COMPONENT_SAFETY_FACTOR:-4}"
-  [[ "$safety_factor" =~ ^[0-9]+$ ]] || die "legacy host component safety factor is not numeric"
-  /usr/bin/python3 - "$root" "$safety_factor" <<'PY'
-import os, stat, sys
-root, factor = sys.argv[1], int(sys.argv[2])
-if not os.path.isdir(root) or os.path.islink(root):
-    print("unbounded")
-    raise SystemExit(0)
-total = 0
-for current, _dirs, files in os.walk(root, followlinks=False):
-    for name in files:
-        path = os.path.join(current, name)
-        try:
-            info = os.lstat(path)
-        except OSError:
-            print("unbounded")
-            raise SystemExit(0)
-        if not stat.S_ISREG(info.st_mode):
-            continue
-        total += info.st_size
-print(total * factor)
-PY
-}
-
-# Prints "<destination-path>\t<bytes>\t<category>" lines for one release's
-# declared host components. Legacy (non-phased) entries are tolerated only
-# for the previous release and are never executed with phase semantics.
-# A process-substitution consumer (`< <(cmd)`) runs `cmd` in its own
-# unmonitored subshell - a `die` inside it would only exit that subshell,
-# silently truncating the loop instead of aborting the rollout. Every call
-# here that can fail closed is therefore captured into a variable first and
-# explicitly checked, then read back via a here-string (no extra subshell).
-host_component_requirement_lines() {
-  local release_dir="$1" label="$2" id installer phase_protocol dest bytes parsed
-  parsed="$(parse_release_host_components "$release_dir")" || die "release host component manifest is malformed: $release_dir"
-  [[ -n "$parsed" ]] || return 0
-  while IFS=$'\t' read -r id installer phase_protocol; do
-    [[ -n "$id" ]] || continue
-    dest="$(host_component_root_for "$id")" || exit 1
-    if (( phase_protocol == 1 )); then
-      bytes="$(host_component_required_bytes "$release_dir" "$installer" "$id")" || exit 1
-    else
-      [[ "$label" == previous ]] || die "release does not declare phased host-component preparation support: $id"
-      bytes="$(legacy_host_component_reserve_bytes "$id")" || exit 1
-      [[ "$bytes" != unbounded ]] || die "cannot conservatively bound legacy host component rollback allocation for $id; refusing before containment"
-    fi
-    printf '%s\t%s\t%s\n' "$dest" "$bytes" "host_component_${label}_${id}"
-  done <<< "$parsed"
-}
-
-# Aggregate requirement lines covering every host component this rollout
-# transaction can still touch (target preparation plus previous-release
-# rollback), or the raw test override that bypasses invoking real
-# installers.
-host_component_disk_requirement_lines() {
-  if [[ -n "${AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES:-}" ]]; then
-    [[ "${AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES}" =~ ^[0-9]+$ ]] || die "host component byte hook is not numeric"
-    (( AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES == 0 )) && return 0
-    # IFS=$'\t' read (the only consumer of these lines) treats tab as IFS
-    # whitespace and strips a leading empty field, so the destination must
-    # never be empty - release_root is unset outside release mode.
-    printf '%s\t%s\t%s\n' "${release_root:-.}" "${AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES}" host_component
-    return 0
-  fi
-  (( release_mode == 1 )) || return 0
-  [[ "$previous_pointer_target" =~ ^[0-9a-f]{40}$ ]] || die "previous release pointer target is unavailable for host-component admission"
-  host_component_requirement_lines "$project_dir" target
-  host_component_requirement_lines "$release_root/$previous_pointer_target" previous
-}
-
-# True only when every component the previous release declares already
-# understands prepare/commit - the sole condition under which it is safe
-# to invoke its installer with phase semantics at all.
-previous_release_host_components_are_phased() {
-  local id installer phase_protocol parsed
-  parsed="$(parse_release_host_components "$release_root/$previous_pointer_target")" \
-    || die "previous release host component manifest is malformed: $release_root/$previous_pointer_target"
-  [[ -n "$parsed" ]] || return 0
-  while IFS=$'\t' read -r id installer phase_protocol; do
-    [[ -n "$id" ]] || continue
-    (( phase_protocol == 1 )) || return 1
-  done <<< "$parsed"
-  return 0
-}
-
-# Shared by admit_host_preparation and admit_rollout_disk (dynamic bash
-# scoping makes each caller's own `local -A device_*` arrays visible here).
-add_disk_requirement() {
-  local path="$1" bytes="$2" category="$3" device
-  [[ "$bytes" =~ ^[0-9]+$ ]] || die "disk admission requirement is not numeric: $category"
-  (( bytes == 0 )) && return 0
-  device="$(filesystem_identity "$path")"
-  device_required[$device]=$(( ${device_required[$device]:-0} + bytes ))
-  [[ -n "${device_path[$device]:-}" ]] || device_path[$device]="$path"
-  device_categories[$device]="${device_categories[$device]:-}${device_categories[$device]:+,}$category=$bytes"
-}
-
-filesystem_identity() {
-  local path="$1" probe="$1"
-  while [[ ! -e "$probe" && ! -L "$probe" ]]; do
-    probe="$(/usr/bin/dirname -- "$probe")"
-    [[ "$probe" != "/" ]] || break
-  done
-  [[ -d "$probe" && ! -L "$probe" ]] || die "disk admission cannot identify destination filesystem: $path"
-  /usr/bin/stat -c %d -- "$probe" || die "disk admission cannot identify destination filesystem: $path"
-}
-
-measure_available_bytes() {
-  local path="$1"
-  if [[ -n "${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES_COMMAND:-}" ]]; then
-    local command_bytes
-    command_bytes="$("${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES_COMMAND}" "$path")" || die "available byte command failed"
-    command_bytes="${command_bytes//$'\n'/}"
-    [[ "$command_bytes" =~ ^[0-9]+$ ]] || die "available byte command did not return an integer"
-    printf '%s' "$command_bytes"
-    return 0
-  fi
-  if [[ -n "${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES:-}" ]]; then
-    [[ "${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES}" =~ ^[0-9]+$ ]] || die "available byte hook is not numeric"
-    printf '%s' "${AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES}"
-    return 0
-  fi
-  local probe="$path"
-  while [[ ! -e "$probe" && ! -L "$probe" ]]; do probe="$(/usr/bin/dirname -- "$probe")"; done
-  local available
-  available="$(/usr/bin/df -B1 --output=avail -- "$probe" | /usr/bin/tail -n 1 | /usr/bin/tr -d '[:space:]')" || die "unable to measure available disk"
-  [[ "$available" =~ ^[0-9]+$ ]] || die "unable to measure available disk"
-  printf '%s' "$available"
-}
-
-admit_rollout_disk() {
-  local database backup_bytes=0 slack_bytes=0 main_bytes wal_bytes migration_bytes migration_class
-  local evidence_bytes="$ROLLOUT_EVIDENCE_BUDGET_BYTES"
-  local reserve_bytes="$ROLLOUT_SAFETY_RESERVE_BYTES"
-  [[ -n "${AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES:-}" ]] && reserve_bytes="${AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES}"
-  [[ "$reserve_bytes" =~ ^[0-9]+$ && "$evidence_bytes" =~ ^[0-9]+$ ]] || die "disk admission budget is not numeric"
-  local post_checkpoint relocation_bytes=0
-  local -A device_required=() device_available=() device_path=() device_categories=()
-  disk_shortfall_device=""
-  disk_shortfall_bytes=0
-  disk_shortfall_available=0
-  local insufficient_devices=0
-  for database in "${databases[@]}"; do
-    main_bytes="$(regular_file_bytes "$database")"
-    wal_bytes="$(regular_file_bytes "${database}-wal")"
-    regular_file_bytes "${database}-shm" >/dev/null
-    # Checkpoint can grow the main file by the WAL before the WAL is removed.
-    # The backup and the restore temporary are both that post-checkpoint size.
-    post_checkpoint=$((main_bytes + wal_bytes))
-    backup_bytes=$((backup_bytes + post_checkpoint))
-    slack_bytes=$((slack_bytes + wal_bytes))
-    migration_class="${migration_growth_by_database[$database]:-}"
-    case "$migration_class" in
-      copy) migration_bytes="$post_checkpoint" ;;
-      none) migration_bytes=0 ;;
-      *) die "migration growth contract is missing for $database" ;;
-    esac
-    add_disk_requirement "$(/usr/bin/dirname -- "$database")" "$wal_bytes" checkpoint_slack
-    add_disk_requirement "$(/usr/bin/dirname -- "$database")" "$migration_bytes" migration_growth
-    add_disk_requirement "$(/usr/bin/dirname -- "$database")" "$post_checkpoint" restore_scratch
-    add_disk_requirement "$backup_dir" "$post_checkpoint" database_backup
-  done
-  local restore_bytes="$backup_bytes"
-  if [[ -n "$health_relocation_source" ]] && (( retiring_health == 0 )); then
-    relocation_bytes="$(regular_file_bytes "$health_relocation_source")"
-    add_disk_requirement "$(/usr/bin/dirname -- "$health_relocation_target")" "$relocation_bytes" health_relocation
-  fi
-  add_disk_requirement "$log_dir" "$evidence_bytes" evidence
-  # Contained publication writes only bounded temporary unit/pointer/receipt
-  # files. Charge their actual destination filesystems explicitly.
-  add_disk_requirement "$systemd_dir" "$ROLLOUT_SYSTEM_CONFIG_BUDGET_BYTES" system_config
-  if (( release_mode == 1 )); then
-    add_disk_requirement "$release_root" "$ROLLOUT_RELEASE_COMMIT_BUDGET_BYTES" release_commit
-  fi
-  # Host components are charged to their own real destination filesystem
-  # (Cursor to the runtime user's home, everything else to the managed
-  # /opt root) rather than a single assumed release-filesystem estimate.
-  local host_dest host_bytes host_category host_lines
-  host_lines="$(host_component_disk_requirement_lines)" || die "host component disk requirement enumeration failed"
-  while IFS=$'\t' read -r host_dest host_bytes host_category; do
-    [[ -n "$host_dest" ]] || continue
-    add_disk_requirement "$host_dest" "$host_bytes" "$host_category"
-  done <<< "$host_lines"
-  local device available required
-  for device in "${!device_required[@]}"; do
-    required=$(( device_required[$device] + reserve_bytes ))
-    available="$(measure_available_bytes "${device_path[$device]}")" || die "unable to measure available disk"
-    [[ "$available" =~ ^[0-9]+$ ]] || die "unable to measure available disk"
-    device_available[$device]="$available"
-    echo "disk admission device=$device path=${device_path[$device]} available=$available required=$required reserve=$reserve_bytes categories=${device_categories[$device]}"
-    if (( available < required )); then
-      echo "disk admission shortfall on device=$device: available=$available required=$required" >&2
-      insufficient_devices=$((insufficient_devices + 1))
-      disk_shortfall_device="$device"
-      disk_shortfall_bytes=$((required - available))
-      disk_shortfall_available="$available"
-    fi
-  done
-  if (( insufficient_devices > 0 )); then
-    (( insufficient_devices == 1 )) || disk_shortfall_device=""
-    return 1
-  fi
-  record_phase DISK_ADMITTED || die "disk admission evidence could not be recorded"
-}
-
-admit_host_preparation() {
-  (( release_mode == 1 )) || return 0
-  local reserve_bytes="$ROLLOUT_SAFETY_RESERVE_BYTES"
-  [[ -n "${AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES:-}" ]] && reserve_bytes="${AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES}"
-  [[ "$reserve_bytes" =~ ^[0-9]+$ ]] || die "disk admission budget is not numeric"
-  local -A device_required=() device_available=() device_path=() device_categories=()
-  local host_dest host_bytes host_category host_lines
-  host_lines="$(host_component_disk_requirement_lines)" || die "host component disk requirement enumeration failed"
-  while IFS=$'\t' read -r host_dest host_bytes host_category; do
-    [[ -n "$host_dest" ]] || continue
-    add_disk_requirement "$host_dest" "$host_bytes" "$host_category"
-  done <<< "$host_lines"
-  local device available required
-  for device in "${!device_required[@]}"; do
-    required=$(( device_required[$device] + reserve_bytes ))
-    available="$(measure_available_bytes "${device_path[$device]}")"
-    device_available[$device]="$available"
-    echo "host preparation admission device=$device path=${device_path[$device]} available=$available required=$required reserve=$reserve_bytes categories=${device_categories[$device]}"
-    (( available >= required )) || die "insufficient disk for host-component preparation on device=$device: available=$available required=$required"
-  done
-  record_phase HOST_PREPARATION_ADMITTED
 }
 
 # Only existing freelist pages on the refused device justify an offline VACUUM.
@@ -3260,6 +3316,7 @@ PY
 if (( release_mode == 1 )); then
   prune_immutable_release_retention
   admit_host_preparation
+  record_phase HOST_PREPARATION_ADMITTED
   "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$expected_commit" --prepare-host-components > "$artifact_dir/host-components-target-prepared.json"
   hash_evidence_file "$artifact_dir/host-components-target-prepared.json"
   # A legacy previous release predates prepare/commit and must never be
@@ -3277,7 +3334,9 @@ fi
 compaction_needed=0
 compaction_databases=()
 compaction_db_args=()
-if ! admit_rollout_disk; then
+if admit_rollout_disk; then
+  record_phase DISK_ADMITTED || die "disk admission evidence could not be recorded"
+else
   if select_disk_rescue_compaction; then
     compaction_needed=1
   else
@@ -3408,6 +3467,7 @@ if (( compaction_needed == 1 )); then
   clear_stale_sqlite_sidecars
   record_phase DISK_COMPACTED
   admit_rollout_disk || die "disk admission refused after verified offline compaction"
+  record_phase DISK_ADMITTED || die "disk admission evidence could not be recorded"
 fi
 
 echo "backing up all databases"

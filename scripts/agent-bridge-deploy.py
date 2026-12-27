@@ -1071,6 +1071,16 @@ def managed_inventory_source(release: Path) -> Path:
     return helper
 
 
+def managed_readback_environment(owner) -> dict[str, str]:
+    if owner.uid != 0:
+        return os.environ.copy()
+    environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    reserve = rollout_safety_reserve_override()
+    if reserve is not None:
+        environment[ROLLOUT_SAFETY_RESERVE_ENV] = reserve
+    return environment
+
+
 def read_managed_inventory(owner, previous_root: Path, candidate_root: Path) -> dict:
     profile = owner.profile
     managed_inventory_source(previous_root)
@@ -1083,7 +1093,7 @@ def read_managed_inventory(owner, previous_root: Path, candidate_root: Path) -> 
     # child has no arbitrary operational invocation, no inherited lock
     # authority, and its private diagnostics do not enter the public receipt.
     with tempfile.TemporaryDirectory(prefix=".rollout-inventory-", dir=log_dir) as scratch:
-        environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"} if owner.uid == 0 else os.environ.copy()
+        environment = managed_readback_environment(owner)
         result = subprocess.run([
             "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_inventory "$@"',
             "bash", str(helper), str(profile["current"]), str(previous_root), str(candidate_root),
@@ -1141,6 +1151,97 @@ def read_managed_inventory(owner, previous_root: Path, candidate_root: Path) -> 
             "autonomyByUnit": autonomy_by_unit, "auxiliaryUnits": auxiliary}
 
 
+def read_managed_db_preflight(owner, candidate_root: Path, inventory: dict) -> dict:
+    profile = owner.profile
+    roles = inventory["roles"]
+    resolving_units = inventory["resolvingUnits"]
+    args = []
+    for role in roles:
+        path = role["path"]
+        if "=" in path:  # Existing rollout-db association syntax is PATH=VALUE.
+            raise RolloutReceiptError("unsupported managed database association path")
+        args.extend(("--db", path))
+    for path, units in resolving_units.items():
+        for unit in units:
+            args.extend(("--resolving-unit", f"{path}={unit}"))
+    for role in roles:
+        args.extend(("--database-role", f'{role["path"]}={role["role"]}'))
+    node = Path(profile["values"]["node_bin"])
+    tsx = candidate_root / "node_modules/tsx/dist/cli.mjs"
+    tool = candidate_root / "scripts/rollout-db.ts"
+    if node.is_symlink() or not node.is_file() or not os.access(node, os.X_OK) or any(
+            path.is_symlink() or not path.is_file() for path in (tsx, tool)):
+        raise RolloutReceiptError("managed rollout database tool unavailable")
+    environment = managed_readback_environment(owner)
+    runuser = "/usr/sbin/runuser"
+    if owner.uid != 0:
+        test_root = environment.get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT")
+        if not test_root:
+            raise RolloutReceiptError("managed rollout database preflight requires root")
+        runuser = str(Path(test_root) / "bin/runuser")
+
+    def read(mode: str) -> dict:
+        validate_transaction_inventory(profile, roles, profile["units"])
+        # Same actual online inspect/growth entrypoint and argument semantics as
+        # legacy. Do not inherit root mutation FDs, provider credentials, or log
+        # private evidence. Bound the read to the existing 16 MiB evidence budget.
+        with tempfile.TemporaryFile(dir=profile["values"]["log_dir"]) as output:
+            result = subprocess.run([
+                runuser, "--user", profile["values"]["runtime_user"], "--",
+                str(node), str(tsx), str(tool), mode, "--evidence", "-", *args,
+            ], check=False, stdout=output, stderr=subprocess.DEVNULL, env=environment)
+            output.seek(0)
+            data = output.read(16 * 1024 * 1024 + 1)
+        if result.returncode or not 0 < len(data) <= 16 * 1024 * 1024:
+            raise RolloutReceiptError(f"managed database {mode} refused")
+        document = json.loads(data, object_pairs_hook=no_duplicate_keys)
+        if not isinstance(document, dict) or document.get("mode") != mode or not isinstance(document.get("databases"), list):
+            raise RolloutReceiptError(f"invalid managed database {mode} evidence")
+        rows = document["databases"]
+        if any(not isinstance(row, dict) for row in rows) or [row.get("path") for row in rows] != profile["databases"]:
+            raise RolloutReceiptError(f"managed database {mode} inventory mismatch")
+        return document
+
+    inspected = read("inspect")
+    for role, row in zip(roles, inspected["databases"]):
+        if (row.get("role") != role["role"] or row.get("integrity") != "ok"
+                or row.get("resolvingUnits") != resolving_units[role["path"]]):
+            raise RolloutReceiptError("managed database inspect association mismatch")
+    growth = read("growth")["databases"]
+    growth_by_path = {}
+    for row, inspected_row in zip(growth, inspected["databases"]):
+        if (row.get("schemaVersion") != inspected_row.get("schemaVersion")
+                or row.get("growthClass") not in ("copy", "none")):
+            raise RolloutReceiptError("managed database growth evidence changed")
+        growth_by_path[row["path"]] = row["growthClass"]
+    return {"inspect": inspected, "growth": growth_by_path}
+
+
+def admit_managed_capacity(owner, previous_root: Path, candidate_root: Path,
+                           growth_by_path: dict, mode: str) -> str:
+    if mode not in ("host", "final"):
+        raise RolloutReceiptError("invalid managed capacity boundary")
+    profile = owner.profile
+    if list(growth_by_path) != profile["databases"]:
+        raise RolloutReceiptError("managed capacity growth inventory mismatch")
+    growth_args = [value for path, growth in growth_by_path.items() for value in (path, growth)]
+    helper = managed_inventory_source(candidate_root)
+    result = subprocess.run([
+        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; declare -F managed_rollout_capacity >/dev/null || exit 78; managed_rollout_capacity "$@"',
+        "bash", str(helper), mode, str(profile["current"]), str(previous_root), str(candidate_root),
+        profile["values"]["runtime_user"], profile["values"]["backup_dir"], profile["values"]["log_dir"],
+        *growth_args,
+    ], check=False, capture_output=True, env=managed_readback_environment(owner))
+    if result.returncode == 78:
+        raise RolloutReceiptError("managed rollout capacity compatibility floor unavailable")
+    # Only the existing final formula's proven shortfall is a typed deferral.
+    if mode == "final" and result.returncode == 75:
+        raise DeploymentDeferred("disk_headroom_insufficient")
+    if result.returncode or len(result.stdout) > TRANSACTION_MAX_BYTES:
+        raise RolloutReceiptError(f"managed {mode} capacity readback refused")
+    return result.stdout.decode("utf-8")
+
+
 def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str) -> dict:
     # The existing request/authorization owner must already have validated
     # this archive. This dormant preparation shares staging and readback only;
@@ -1165,9 +1266,14 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
                            lock_fds=tuple(fd for _, fd in owner.locked))
     candidate_root = profile["release_root"] / candidate
     inventory = read_managed_inventory(owner, previous_root, candidate_root)
+    preflight = read_managed_db_preflight(owner, candidate_root, inventory)
+    # Final disk admission must wait for actual component preparation, which
+    # recalculates host requirements after downloads; don't reserve twice.
+    preflight["hostCapacity"] = admit_managed_capacity(owner, previous_root, candidate_root,
+                                                       preflight["growth"], "host")
     if digest(profile["config"]) != profile["configSha256"] or os.readlink(profile["current"]) != previous:
         raise RolloutReceiptError("managed rollout profile changed during preparation")
-    return {"previousCommit": previous, "previousArtifactSha256": previous_artifact, **inventory}
+    return {"previousCommit": previous, "previousArtifactSha256": previous_artifact, **inventory, "preflight": preflight}
 
 
 TRANSACTION_MAX_BYTES=16384
