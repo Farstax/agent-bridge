@@ -215,7 +215,7 @@ print("real stage child retained both owner locks")
     }
   }, 20_000);
 
-  it("binds the private receipt to the exact prior artifact, helper cohort, profile and both existing lock descriptors", () => {
+  it.each(["success", "failed-migration"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
     const release = makeRelease(COMMIT, true);
     const candidate = makeRelease("a".repeat(40), true);
     const systemdFixture = createFixture();
@@ -227,7 +227,7 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("agent_bridge_deploy", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 root=Path(sys.argv[2]); archive=Path(sys.argv[3]); previous=sys.argv[4]; archive_sha=sys.argv[5]
-candidate=Path(sys.argv[6]); candidate_sha=sys.argv[7]; systemd_root=Path(sys.argv[8])
+candidate=Path(sys.argv[6]); candidate_sha=sys.argv[7]; systemd_root=Path(sys.argv[8]); scenario=sys.argv[12]
 os.environ["AGENT_BRIDGE_ROLLOUT_TEST_ROOT"]=str(systemd_root)
 
 # The fixture uses the caller's own UID in place of installed root ownership.
@@ -326,6 +326,10 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
             old_helper.chmod(0o555)
             assert m.managed_inventory_source(old_release)==old_helper
             denied(lambda:m.managed_containment_source(old_release),"managed transaction compatibility floor")
+            old_helper.chmod(0o755)
+            old_helper.write_text("#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=1\n")
+            old_helper.chmod(0o555)
+            denied(lambda:m.managed_containment_source(old_release),"managed transaction compatibility floor")
         finally:
             old_release.chmod(0o755); old_scripts.chmod(0o755); old_helper.chmod(0o755)
         os.environ["FAKE_ENVIRONMENT_FILES_MODE"]="extra"
@@ -413,7 +417,7 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
             cgroup=systemd_root/"sys/fs/cgroup/agent-bridge-test"/unit
             cgroup.mkdir(parents=True,exist_ok=True); (cgroup/"cgroup.procs").touch()
         (systemd_root/"active-units").write_text("\n".join(units)+"\n")
-        holder=subprocess.Popen([sys.executable,"-c","import sys,time; f=open(sys.argv[1],'rb'); print('ready',flush=True); time.sleep(60)",str(dbs[0])],stdout=subprocess.PIPE)
+        holder=subprocess.Popen([sys.executable,"-c","import sys,time,sqlite3; db=sqlite3.connect(sys.argv[1]); db.execute('pragma journal_mode=wal'); db.execute('pragma wal_autocheckpoint=0'); db.execute('insert into settings values (?,?)',('rollout-fixture','retained-wal')); db.commit(); print('ready',flush=True); time.sleep(60)",str(dbs[0])],stdout=subprocess.PIPE)
         try:
             assert holder.stdout.readline()==b"ready\n"
             restore_owner=m.contain_managed_transaction(owner)
@@ -425,10 +429,18 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
         assert Path(manifest["modeRecord"]).is_file()
         assert json.loads((Path(manifest["artifactDir"])/"containment-evidence.json").read_text())["stopCommandSucceeded"]
-        # These isolated SQLite fixtures are already checkpointed and have
-        # no live sidecars. Production checkpoint orchestration is still a
-        # separate required step; prove the actual shared byte-copy primitive.
-        assert all(not Path(str(db)+suffix).exists() for db in dbs for suffix in ("-wal","-shm"))
+        assert Path(str(dbs[0])+"-wal").stat().st_size>0
+        # Actual checkpoint runtime must NOT receive either root lock FD.
+        runuser=systemd_root/"bin/runuser"; runuser_source=runuser.read_text()
+        lock_guard="for fd in /proc/$$/fd/*; do case $(readlink \"$fd\" 2>/dev/null || true) in "+str(m.DEPLOY_LOCK)+"|"+str(m.ROLLOUT_LOCK)+") exit 99;; esac; done"
+        runuser.write_text(runuser_source.replace("set -euo pipefail","set -euo pipefail\n"+lock_guard,1))
+        os.environ["FAKE_FAIL_PHASE"]="checkpoint"
+        denied(lambda:m.checkpoint_managed_transaction(owner,restore_owner),"managed offline checkpoint unverified")
+        assert owner.read()["phase"]=="contained" and not Path(manifest["backupSet"]).exists()
+        assert (Path(manifest["artifactDir"])/"verify-after-checkpoint-sqlite-writers.json").is_file()
+        del os.environ["FAKE_FAIL_PHASE"]
+        # The normal backup owner runs the real checkpoint itself, after
+        # checking private mode authority and before the first copy.
         mode_path=Path(manifest["modeRecord"]); original_modes=mode_path.read_bytes()
         wrong_modes=json.loads(original_modes); wrong_modes[str(dbs[0])]=0o400
         mode_path.write_text(json.dumps(wrong_modes))
@@ -436,17 +448,46 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert not Path(manifest["backupSet"]).exists() and owner.read()["phase"]=="contained"
         mode_path.write_bytes(original_modes)
         m.backup_managed_transaction(owner,restore_owner)
+        assert all(not Path(str(db)+suffix).exists() for db in dbs for suffix in ("-wal","-shm"))
         assert owner.read()["phase"]=="backed_up"
         assert owner.read()["backupManifestSha256"]==m.digest(Path(manifest["backupManifest"]))
         assert all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
         restore_owner.validate_backup_set(manifest["backupManifest"],manifest["backupSet"],list(map(str,dbs)))
+        import sqlite3
+        copied=sqlite3.connect((Path(manifest["backupSet"])/("01-"+dbs[0].name)).as_uri()+"?mode=ro&immutable=1",uri=True)
+        try: assert copied.execute("select value from settings where key='rollout-fixture'").fetchone()==("retained-wal",)
+        finally: copied.close()
+        if scenario=="failed-migration":
+            os.environ["FAKE_FAIL_PHASE"]="migrate"
+            denied(lambda:m.migrate_managed_transaction(owner,restore_owner),"managed offline migrate unverified")
+            del os.environ["FAKE_FAIL_PHASE"]
+            assert owner.read()["phase"]=="switching" and owner.recovery()=="restore_backups"
+            assert not (Path(manifest["artifactDir"])/"reconciliation-evidence.json").exists()
+            operations=("prune","migrate")
+        else:
+            m.migrate_managed_transaction(owner,restore_owner)
+            operations=("prune","migrate","reconcile","validate")
+        assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
+        assert owner.read()["backupManifestSha256"]==m.digest(Path(manifest["backupManifest"]))
+        for operation in operations:
+            assert (Path(manifest["artifactDir"])/("verify-after-"+operation+"-sqlite-writers.json")).is_file()
         # Restore fixture modes through existing owner for temporary cleanup.
         restore=releases/candidate_commit/"scripts/rollout-restore.py"
         subprocess.run([str(restore),"--unfence",manifest["modeRecord"],*map(str,dbs)],check=True)
         assert all(stat.S_IMODE(db.stat().st_mode)==roles[index]["mode"] for index,db in enumerate(dbs))
-        owner.advance("switching"); owner.advance("verifying")
-        owner.accept("a"*40); private.unlink()
-        assert owner.recovery() is None
+        migrated=sqlite3.connect(dbs[0].as_uri()+"?mode=ro",uri=True)
+        try:
+            assert migrated.execute("pragma user_version").fetchone()[0]>0
+            assert migrated.execute("select value from settings where key='rollout-fixture'").fetchone()==("retained-wal",)
+        finally: migrated.close()
+        if scenario=="success":
+            # Kernel transitions only: actual service start/activation/acceptance
+            # is not yet integrated or claimed by this offline fixture.
+            owner.advance("verifying")
+            owner.accept("a"*40); private.unlink()
+            assert owner.recovery() is None
+        else:
+            assert owner.read()["phase"]=="switching" and private.exists()
         child=subprocess.Popen([sys.executable,"-c","import sys; sys.stdin.read()"],stdin=subprocess.PIPE,
                                pass_fds=(rollout_fd,))
     # Closing both owner descriptions must not explicitly unlock a surviving
@@ -463,8 +504,8 @@ print("fixed prior cohort, private receipt and inherited lock verified")
 `;
     try {
       const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT, release.releaseSha,
-        candidate.archive, candidate.releaseSha, systemdFixture.root, systemdFixture.dbPaths[3], systemdFixture.dbPaths[0], process.execPath], {
-        encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
+        candidate.archive, candidate.releaseSha, systemdFixture.root, systemdFixture.dbPaths[3], systemdFixture.dbPaths[0], process.execPath, scenario], {
+        encoding: "utf8", timeout: 30_000, env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
       expect(result.stdout).toContain("fixed prior cohort, private receipt and inherited lock verified");
@@ -476,7 +517,7 @@ print("fixed prior cohort, private receipt and inherited lock verified")
       rmSync(root, { recursive: true, force: true }); rmSync(release.root, { recursive: true, force: true });
       rmSync(candidate.root, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 35_000);
 
   it("materializes owner authorization and continues without a manual approval file", () => {
     const fixture = createFixture();
