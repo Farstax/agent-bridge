@@ -87,6 +87,20 @@ The separate transport dispatch/receipt paths remain; they must not decide diffe
 1. `EventReceiptRepository.createReceipt` now delegates to `admitReceipt`: removes a duplicate read-then-insert branch and uses the existing SQLite unique-key admission authority for both APIs. `test/db.test.ts` checks both call orders, distinct SQLite connections, preserved in-flight/terminal status and no duplicate rows. The duplicate/retention interleaving is covered by a two-connection test; it does not establish exactly-once effects.
 2. `settleRunContinuation` now admits writes only from `pending` or `claimed`; once `failed`, `completed`, `cancelled` or `expired`, a later expiry cannot overwrite terminal evidence. Expiry reclaims in `scanRunContinuations` also re-read the live state, require a capacity wait and reject a terminal value before creating an expiry claim. `test/runContinuation.test.ts` injects a competing failure during awaited expiry notification and separately settles between a stale scan candidate and its transactional re-read. Refresh the owning regression when this transition changes; historical results are not current-head proof.
 3. Receipt insertion and duplicate lookup now share an immediate transaction, preventing retention from deleting the selected duplicate between statements. `test/db.test.ts` forces that ordering on two SQLite connections. Run ingress likewise creates its receipt and links its Run in one immediate transaction; `test/runIngress.test.ts` covers rollback on admission failure, duplicate authority/scope and a two-process admission race. An existing unlinked receipt remains ambiguous and fails closed; no external effect deduplication is inferred.
+   Legacy root rollout and separate role bootstrap share the fixed rollout
+   mutation lock. Rollout takes its existing FD9 before reading authority,
+   autonomy convergence and systemd inventory evidence (removing the
+   separate early FD8/unlock). The newly covered runtime version probe
+   receives no inherited FD9.
+   Both standalone entrypoints validate the same root-owned single-link
+   inode and canonical parent, open nontruncating, and require exact absence
+   of the managed receipt directory under the held lock. Accepted, pending,
+   malformed, missing receipt within that directory, and dangling directory
+   names all refuse legacy effects; no receipt lifecycle parser is added.
+   Existing legacy sentinel clearing remains separate until the actual
+   transition owner is integrated. This establishes caller exclusion at the
+   existing admission boundary, not installed activation/rollback proof.
+
 4. During writer termination, `contain_sqlite_writers` rechecks caller identity and ownership before escalation. A disposable process-tree test covers a caller opening the database during termination. This does not protect against PID reuse between observation and signalling and is not continuous writer exclusion.
    The same stop owner also enumerates loaded/activating, trusted-launcher
    `agent-bridge-desk-acp-<UUID>.service` units before any database-holder scan.

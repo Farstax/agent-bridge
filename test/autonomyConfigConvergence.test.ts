@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -38,6 +38,29 @@ function configureLegacyBotOnly(fixture: ReturnType<typeof createFixture>, auton
 }
 
 describe("autonomy database production config convergence (#498)", () => {
+  it.each(["accepted", "malformed", "missing", "dangling"])("refuses managed %s receipt authority before autonomy convergence", (kind) => {
+    const fixture = createFixture();
+    const autonomyPath = join(fixture.root, "company-autonomy", "bridge.sqlite");
+    const managed = join(fixture.root, "etc", "agent-bridge", "rollout-transaction");
+    if (kind === "dangling") symlinkSync(join(fixture.root, "absent"), managed);
+    else {
+      mkdirSync(managed, { mode: 0o700 });
+      if (kind !== "missing") writeFileSync(join(managed, "receipt.json"), kind === "accepted" ? JSON.stringify({
+        version: 1, phase: "accepted", transactionId: "11111111-1111-1111-1111-111111111111",
+        activeCommit: "a".repeat(40), acceptedAt: "2026-12-27T00:00:00.000Z",
+      }) : "malformed");
+    }
+    writeFileSync(join(fixture.envDir, "agent-bridge-interactive"),
+      `DB_PATH=${fixture.dbPaths[3]}\nAGENT_BRIDGE_AUTONOMY_DB_PATH=${autonomyPath}\n`, { mode: 0o600 });
+    const before = readFileSync(fixture.configFile, "utf8");
+    const result = runRollout(fixture, undefined, undefined, DEPLOYER_ENV);
+    expect(result.status, result.stdout + result.stderr).not.toBe(0);
+    expect(result.stderr).toMatch(/managed rollout receipt requires transaction owner/i);
+    expect(readFileSync(fixture.configFile, "utf8")).toBe(before);
+    expect(existsSync(join(fixture.root, "company-autonomy"))).toBe(false);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+  }, 30_000);
+
   it("converges a legacy deployer-managed rollout config before strict inventory validation", () => {
     const fixture = createFixture();
     const autonomyPath = join(fixture.root, "company-autonomy", "bridge.sqlite");

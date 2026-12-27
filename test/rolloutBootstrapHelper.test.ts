@@ -54,7 +54,7 @@ function createFixture(options: { allowlist?: string[]; preExisting?: boolean; n
   const newRolePath = join(dbDir, "new-role.sqlite");
   if (options.preExisting) writeFileSync(newRolePath, "already here");
 
-  if (options.nodeVersion) executable(join(root, "fake-node"), `#!/usr/bin/env bash\necho ${options.nodeVersion}\n`);
+  if (options.nodeVersion) executable(join(root, "fake-node"), `#!/usr/bin/env bash\nif [[ "$1" == -p ]]; then echo ${options.nodeVersion}; else touch "${root}/node-bootstrap-invoked"; fi\n`);
   const allowlist = options.allowlist ?? [`interactive:${newRolePath}`];
   writeFileSync(configFile, [
     `project_dir=${project}`,
@@ -107,6 +107,51 @@ afterEach(() => {
 describe("rollout-bootstrap.sh", () => {
   it("is executable", () => {
     execFileSync("test", ["-x", helperPath]);
+  });
+
+  it.each(["accepted", "malformed", "missing", "dangling"])("refuses managed %s receipt before standalone bootstrap", (kind) => {
+    const fixture = createFixture({ nodeVersion: "24.22.1" });
+    const managed = join(fixture.root, "etc", "agent-bridge", "rollout-transaction");
+    if (kind === "dangling") symlinkSync(join(fixture.root, "absent"), managed);
+    else {
+      mkdirSync(managed, { mode: 0o700 });
+      if (kind !== "missing") writeFileSync(join(managed, "receipt.json"), kind === "accepted" ? JSON.stringify({
+        version: 1, phase: "accepted", transactionId: "11111111-1111-1111-1111-111111111111",
+        activeCommit: "a".repeat(40), acceptedAt: "2026-12-27T00:00:00.000Z",
+      }) : "malformed");
+    }
+    const res = runBootstrapHelper(fixture, "interactive", fixture.newRolePath, fixture.newRolePath);
+    expect(existsSync(join(fixture.root, "node-bootstrap-invoked"))).toBe(false);
+    expect(res.status, res.stdout + res.stderr).not.toBe(0);
+    expect(res.stderr).toMatch(/managed rollout receipt requires transaction owner/i);
+    expect(existsSync(fixture.newRolePath)).toBe(false);
+  });
+
+  it.each(["symlink", "hardlink"])("refuses an unsafe %s bootstrap lock without truncating its target", (kind) => {
+    const fixture = createFixture({ nodeVersion: "24.22.1" });
+    mkdirSync(join(fixture.root, "run", "lock"), { recursive: true });
+    const target = join(fixture.root, "unrelated-lock-target");
+    writeFileSync(target, "keep these bytes", { mode: 0o600 });
+    if (kind === "symlink") symlinkSync(target, fixture.lockFile);
+    else execFileSync("ln", [target, fixture.lockFile]);
+    const res = runBootstrapHelper(fixture, "interactive", fixture.newRolePath, fixture.newRolePath);
+    expect(readFileSync(target, "utf8")).toBe("keep these bytes");
+    expect(existsSync(join(fixture.root, "node-bootstrap-invoked"))).toBe(false);
+    expect(res.status, res.stdout + res.stderr).not.toBe(0);
+    expect(res.stderr).toMatch(/unsafe rollout lock/i);
+    expect(existsSync(fixture.newRolePath)).toBe(false);
+  });
+
+  it("preserves a genuine legacy bootstrap launch and its existing lock inode without a managed directory", () => {
+    const fixture = createFixture({ nodeVersion: "24.22.1" });
+    mkdirSync(join(fixture.root, "run", "lock"), { recursive: true });
+    writeFileSync(fixture.lockFile, "preserve inode", { mode: 0o600 });
+    const before = execFileSync("stat", ["-c", "%d:%i", fixture.lockFile], { encoding: "utf8" });
+    const res = runBootstrapHelper(fixture, "interactive", fixture.newRolePath, fixture.newRolePath);
+    expect(res.status, res.stderr).toBe(0);
+    expect(existsSync(join(fixture.root, "node-bootstrap-invoked"))).toBe(true);
+    expect(readFileSync(fixture.lockFile, "utf8")).toBe("preserve inode");
+    expect(execFileSync("stat", ["-c", "%d:%i", fixture.lockFile], { encoding: "utf8" })).toBe(before);
   });
 
   it("bootstraps an allowlisted role/path pair for a genuinely missing database", () => {

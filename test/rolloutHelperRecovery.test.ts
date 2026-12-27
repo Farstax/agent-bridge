@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readlinkSync,
   readFileSync,
+  readdirSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -40,6 +41,92 @@ import {
 afterEach(cleanupRoots);
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
+  it.each(["accepted", "malformed", "missing", "dangling"])("refuses managed %s receipt before ordinary rollout evidence", (kind) => {
+    const fixture = useMinimalInventory(createFixture());
+    const managed = join(fixture.root, "etc", "agent-bridge", "rollout-transaction");
+    if (kind === "dangling") symlinkSync(join(fixture.root, "absent"), managed);
+    else {
+      mkdirSync(managed, { mode: 0o700 });
+      if (kind !== "missing") writeFileSync(join(managed, "receipt.json"), kind === "accepted" ? JSON.stringify({
+        version: 1, phase: "accepted", transactionId: "11111111-1111-1111-1111-111111111111",
+        activeCommit: "a".repeat(40), acceptedAt: "2026-12-27T00:00:00.000Z",
+      }) : "malformed");
+    }
+    const before = fixture.dbPaths.map(sha256);
+    const result = runRollout(fixture);
+    expect(result.status, result.stdout + result.stderr).not.toBe(0);
+    expect(result.stderr).toMatch(/managed rollout receipt requires transaction owner/i);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+    expect(actions(fixture)).not.toMatch(/systemctl:stop|\sbackup\s|\smigrate\s/);
+    expect(fixture.dbPaths.map(sha256)).toEqual(before);
+  });
+
+  it.each(["symlink", "hardlink"])("refuses an unsafe %s rollout lock without truncating its target", (kind) => {
+    const fixture = useMinimalInventory(createFixture());
+    mkdirSync(dirname(fixture.lockFile), { recursive: true });
+    const target = join(fixture.root, "unrelated-lock-target");
+    writeFileSync(target, "keep these bytes", { mode: 0o600 });
+    if (kind === "symlink") symlinkSync(target, fixture.lockFile);
+    else execFileSync("ln", [target, fixture.lockFile]);
+    const result = runRollout(fixture);
+    expect(readFileSync(target, "utf8")).toBe("keep these bytes");
+    expect(result.status, result.stdout + result.stderr).not.toBe(0);
+    expect(result.stderr).toMatch(/unsafe rollout lock/i);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+  });
+
+  it("holds the existing rollout inode before inventory publication", async () => {
+    const fixture = useMinimalInventory(createFixture());
+    mkdirSync(dirname(fixture.lockFile), { recursive: true });
+    writeFileSync(fixture.lockFile, "preserve inode", { mode: 0o600 });
+    const holder = spawn("bash", ["-c", 'exec 9<>"$1"; flock --exclusive 9 || exit; echo LOCKED; read -r || :', "--", fixture.lockFile],
+      { stdio: ["pipe", "pipe", "ignore"] });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.stdout.once("data", output => String(output).includes("LOCKED") ? resolve() : reject(new Error("unexpected lock acknowledgement")));
+        holder.once("error", reject);
+      });
+      const result = runRollout(fixture);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toMatch(/already active/i);
+      expect(readdirSync(fixture.logDir)).toEqual([]);
+      expect(readFileSync(fixture.lockFile, "utf8")).toBe("preserve inode");
+    } finally {
+      holder.stdin.end();
+      await new Promise<void>(resolve => holder.once("close", () => resolve()));
+    }
+  });
+
+  it("locks the authoritative config before parsing it and does not leak the lock to the Node version probe", () => {
+    const fixture = useMinimalInventory(createFixture());
+    const alternateLog = join(fixture.root, "competing-logs");
+    mkdirSync(alternateLog, { mode: 0o700 });
+    mkdirSync(dirname(fixture.lockFile), { recursive: true });
+    const fakeNode = join(fixture.root, "node-version-race");
+    const observation = join(fixture.root, "version-probe-observation");
+    executable(fakeNode, `#!/usr/bin/bash
+set -euo pipefail
+if [[ "$1" == -p && "$2" == process.versions.node ]]; then
+  if [[ -e /proc/$$/fd/9 ]]; then echo inherited > "${observation}"; exit 1; fi
+  exec 6<>"${fixture.lockFile}"
+  if /usr/bin/flock --exclusive --nonblock 6; then
+    # A distinct exact lock holder changes authoritative config after the
+    # legacy caller observed its old bytes. No actual host state is used.
+    /usr/bin/sed -i 's@^log_dir=.*@log_dir=${alternateLog}@' "${fixture.configFile}"
+    echo changed > "${observation}"
+  else echo blocked > "${observation}"; fi
+fi
+exec "${process.execPath}" "$@"
+`);
+    rewriteConfig(fixture, lines => lines.map(line => line.startsWith("node_bin=") ? `node_bin=${fakeNode}` : line));
+    const before = readFileSync(fixture.configFile, "utf8");
+    const result = runRollout(fixture);
+    expect(readFileSync(observation, "utf8").trim()).toBe("blocked");
+    expect(readFileSync(fixture.configFile, "utf8")).toBe(before);
+    expect(readdirSync(alternateLog)).toEqual([]);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  });
+
   it("restores the verified databases and previous release after a pre-start migration failure", () => {
     const fixture = createFixture();
     const { currentPointer } = prepareImmutableRelease(fixture, fixture.previousCommit);
@@ -388,8 +475,13 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
 
   it("accepts failed/dead exit 143 when stop is nonzero but every cgroup is empty", () => {
     const fixture = useMinimalInventory(createFixture());
+    mkdirSync(dirname(fixture.lockFile), { recursive: true });
+    writeFileSync(fixture.lockFile, "preserve inode", { mode: 0o600 });
+    const beforeLock = statSync(fixture.lockFile);
     const result = runRollout(fixture, undefined, "failed-empty-stop-error");
 
+    expect(readFileSync(fixture.lockFile, "utf8")).toBe("preserve inode");
+    expect(statSync(fixture.lockFile).ino).toBe(beforeLock.ino);
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
     const artifacts = readFileSync(join(fixture.logDir, "latest"), "utf8").trim();
     const evidence = JSON.parse(readFileSync(join(artifacts, "containment-evidence.json"), "utf8"));
