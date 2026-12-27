@@ -498,3 +498,26 @@ print("exact handoff worker quiescence verified")
     }
   }, 30_000,
 );
+
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "probes the configured managed Node version as the selected nonroot runtime user",
+  () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-managed-node-version-"));
+    roots.push(root);
+    const node = join(root, "node");
+    const evidence = join(root, "version-uid");
+    const user = execFileSync("/usr/bin/id", ["-un"], { encoding: "utf8" }).trim();
+    expect(process.getuid!()).not.toBe(0);
+    writeFileSync(node, `#!/usr/bin/bash
+set -euo pipefail
+printf '%s\n' "$EUID" > "${evidence}"
+(( EUID != 0 ))
+[[ "$*" == '-p process.versions.node' ]]
+printf '24.22.1\n'
+`, { mode: 0o700 });
+    const result = spawnSync("sudo", ["-n", "/usr/bin/bash", "-c",
+      'set -Eeuo pipefail; source "$1"; managed_node_security_floor "$2" /usr/sbin/runuser "$3"',
+      "bash", helper, node, user], { encoding: "utf8", timeout: 10_000 });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(readFileSync(evidence, "utf8").trim()).toBe(String(process.getuid!()));
+  }, 15_000);

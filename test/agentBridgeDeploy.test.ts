@@ -48,6 +48,7 @@ function makeRelease(commit = COMMIT, includeRolloutHelpers = false): { archive:
       ...helpers.map((path) => ({ path, sha256: sha256(readFileSync(join(root, path))), size: readFileSync(join(root, path)).length })),
     ],
     package_lock_sha256: sha256(lock),
+    ...(includeRolloutHelpers ? { host_components: [], build_strategy: "compiled" } : {}),
   };
   writeFileSync(join(root, "manifest.json"), `${JSON.stringify(manifest)}\n`);
   writeFileSync(join(root, "qualification-evidence.json"), qualification);
@@ -285,6 +286,13 @@ for legacy_key in ("project_dir","legacy_database"):
     del values[legacy_key]; write_config()
 assert m.read_transaction_profile(m.ROLLOUT_CONFIG)==profile
 assert m.verify_prior_helper_cohort(profile,previous)==archive_sha
+# A valid pin to the old staging implementation does not prove durable
+# artifact publication. Installed stage bootstrap must precede activation.
+old_stage=m.RELEASE_STAGE_HELPER.read_bytes(); old_stage_pin=values["release_stage_sha256"]
+m.RELEASE_STAGE_HELPER.write_bytes(old_stage.replace(b"DURABLE_STAGING_SUPPORTED = True",b"DURABLE_STAGING_SUPPORTED = False"))
+values["release_stage_sha256"]=m.digest(m.RELEASE_STAGE_HELPER); write_config()
+denied(lambda:m.verify_prior_helper_cohort(m.read_transaction_profile(m.ROLLOUT_CONFIG),previous),"durable staging")
+m.RELEASE_STAGE_HELPER.write_bytes(old_stage); values["release_stage_sha256"]=old_stage_pin; write_config()
 relative,installed,pin=m.HELPER_REFRESH_MAP[0]
 helper=Path(installed); original=helper.read_bytes(); old_pin=values[pin]
 helper.write_bytes(original+b"\n# mixed helper")
@@ -336,8 +344,67 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         denied(lambda:m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest),"effective inventory readback refused")
         del os.environ["FAKE_ENVIRONMENT_FILES_MODE"]
         assert owner.read() is None and os.readlink(releases/"current")==previous
+        # Existing prior prepared receipt is a real compatibility floor, not
+        # permission to repair/commit the active component cohort online.
+        calls=[]; original_run=m.subprocess.run
+        def observe(argv,*args,**kwargs):
+            if len(argv)>1 and str(argv[1]).endswith("release-activate.py"): calls.append((argv,kwargs.get("pass_fds")))
+            return original_run(argv,*args,**kwargs)
+        m.subprocess.run=observe
+        os.environ["AGENT_BRIDGE_RELEASE_ACTIVATE_TEST"]="1"
+        denied(lambda:m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest),"prior host component preparation")
+        assert not any("--prepare-host-components" in argv for argv,_ in calls)
+        prepared_root=releases/".host-components-prepared"; prepared_root.mkdir(mode=0o700)
+        prior_prepared=prepared_root/(previous+".json")
+        prior_prepared.write_text(json.dumps({"schema_version":1,"commit":"c"*40,"components":[]})); prior_prepared.chmod(0o400)
+        denied(lambda:m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest),"prior host component preparation")
+        prior_prepared.chmod(0o600); prior_prepared.write_text(json.dumps({"schema_version":1,"commit":previous,"components":[]})); prior_prepared.chmod(0o400)
+        calls.clear()
+        capacity_calls=[]; actual_capacity=m.admit_managed_capacity
+        def observe_capacity(*args):
+            capacity_calls.append((args[-1],len(calls)))
+            return actual_capacity(*args)
+        m.admit_managed_capacity=observe_capacity
         prepared=m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest)
+        assert capacity_calls==[("host",0),("final",2)]
+        assert len(calls)==2 and "--check-active-host-components" in calls[0][0]
+        assert "--prepare-host-components" in calls[1][0] and calls[1][0][-2]==candidate_commit
+        assert all(fds==(deploy_fd,rollout_fd) for _,fds in calls)
+        calls.clear()
+        def final_shortfall(*args):
+            if args[-1]!="final": return actual_capacity(*args)
+            os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]="1"
+            try: return actual_capacity(*args)
+            finally: del os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]
+        m.admit_managed_capacity=final_shortfall
+        try: m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest)
+        except m.DeploymentDeferred as error: assert error.reason=="disk_headroom_insufficient"
+        else: raise AssertionError("managed preparation accepted final capacity shortfall")
+        assert len(calls)==2 and "--prepare-host-components" in calls[1][0]
+        assert owner.read() is None and os.readlink(releases/"current")==previous
+        m.subprocess.run=original_run; m.admit_managed_capacity=actual_capacity
+        # Legacy implicit auxiliary capacity must not become an unbound
+        # stop target for the managed private inventory.
+        implicit=systemd_root/"systemd/agent-bridge-outward-capacity.service"
+        existed=implicit.exists()
+        if not existed: implicit.write_text("# Managed by Agent Bridge outward-capacity host component\n")
+        bot_profile=dict(profile,units=[units[0]])
+        bot_owner=m.RolloutReceiptStore(bot_profile,((m.DEPLOY_LOCK,deploy_fd),(m.ROLLOUT_LOCK,rollout_fd)))
+        try:
+            denied(lambda:m.read_managed_inventory(bot_owner,releases/previous,releases/candidate_commit),"effective inventory readback refused")
+        finally:
+            if not existed: implicit.unlink()
         assert prepared["previousCommit"]==previous and prepared["roles"]==roles
+        bad_node=root/"bad-node"; leaked=root/"bad-node-runtime"
+        bad_node.write_text("#!/usr/bin/bash\nif [[ $1 == -p && $2 == process.versions.node ]]; then echo 24.22.0; exit 0; fi\ntouch "+str(leaked)+"\nexit 99\n"); bad_node.chmod(0o700)
+        good_node=values["node_bin"]; values["node_bin"]=str(bad_node); write_config()
+        bad_owner=m.RolloutReceiptStore(m.read_transaction_profile(m.ROLLOUT_CONFIG),((m.DEPLOY_LOCK,deploy_fd),(m.ROLLOUT_LOCK,rollout_fd)))
+        action_log=systemd_root/"actions.log"; before_probe=action_log.read_text()
+        denied(lambda:m.read_managed_db_preflight(bad_owner,releases/candidate_commit,prepared),"configured Node security floor")
+        new_actions=action_log.read_text()[len(before_probe):].splitlines()
+        assert new_actions==[f"runuser:--user {values['runtime_user']} -- {bad_node} -p process.versions.node"],new_actions
+        assert not leaked.exists() and owner.read() is None
+        values["node_bin"]=good_node; write_config()
         assert prepared["resolvingUnits"]=={str(dbs[0]):units,str(dbs[1]):[units[0]]}
         assert prepared["primaryByUnit"]=={unit:str(dbs[0]) for unit in units}
         assert prepared["autonomyByUnit"]=={units[0]:str(dbs[1])}
@@ -346,6 +413,7 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert [row["path"] for row in prepared["preflight"]["inspect"]["databases"]]==[str(db) for db in dbs]
         assert prepared["preflight"]["growth"]=={str(db):"copy" for db in dbs}
         assert prepared["preflight"]["hostCapacity"]==""
+        assert "migration_growth=" in prepared["preflight"]["finalCapacity"]
         # Zero declared components in this fixture. Final capacity is a
         # distinct boundary; a proven shortfall is safe deferral before drain.
         os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]="1"
