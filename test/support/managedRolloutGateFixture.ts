@@ -20,7 +20,7 @@ const paths = new Map(Object.entries(${JSON.stringify({
     "/etc/agent-bridge/rollout-transaction": directory,
     "/etc/agent-bridge/rollout-transaction/receipt.json": receipt,
   })}));
-const owned = stat => Object.defineProperty(stat, "uid", {value:0});
+const owned = stat => Object.defineProperty(stat, "uid", {value:typeof stat.uid === "bigint" ? 0n : 0});
 const lstat = fs.lstatSync, open = fs.openSync, fstat = fs.fstatSync, close = fs.closeSync, mapped = new Set();
 fs.lstatSync = (path, ...args) => paths.has(path) ? owned(lstat(paths.get(path), ...args)) : lstat(path, ...args);
 fs.openSync = (path, ...args) => {

@@ -7,6 +7,7 @@ import { requestRunContinuation, claimDueRunContinuation, listRunContinuations, 
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
 import { createScheduledRoutine, requestScheduledRoutineRun, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { createAutonomousGoal } from "../src/autonomousGoalRuntime.js";
+import { managedRolloutGateFixture } from "./support/managedRolloutGateFixture.js";
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -291,4 +292,12 @@ it("establishes the directory barrier when the deployer dies immediately after p
   });
   expect(receiptAllowsAdmission(dir, uid)).toBe(true);
   expect(sync).toHaveBeenCalledTimes(1);
+});
+
+it("reads accepted managed receipts through the actual fixed-path runtime with bigint ownership metadata", async () => {
+  const fixture = managedRolloutGateFixture(dir, "accepted");
+  const child = spawn(process.execPath, ["--require", fixture.preload, "--import", "tsx", "-e",
+    'import { rolloutAllowsAdmission } from "./src/rolloutAdmissionGate.ts"; process.exitCode = rolloutAllowsAdmission() ? 0 : 1;'],
+  { stdio: ["ignore", "ignore", "inherit"] });
+  expect(await once(child, "exit")).toEqual([0, null]);
 });
