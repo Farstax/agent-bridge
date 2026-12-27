@@ -375,6 +375,56 @@ drop_in_paths_are_supported() {
   [[ "$actual" == "$expected" ]]
 }
 
+# These standalone legacy entrypoints use the same mutation-lock inode as
+# the root wrapper, not another lock or a receipt parser. The sticky-root
+# directory allowance matches the wrapper's existing /run/lock boundary.
+acquire_legacy_rollout_lock() {
+  local parent owner mode links identity
+  parent="$(/usr/bin/dirname -- "$lock_file")"
+  if (( test_mode == 1 )); then /usr/bin/mkdir -p -- "$parent"; fi
+  [[ -d "$parent" && ! -L "$parent" && "$(/usr/bin/realpath -e "$parent")" == "$parent" ]] ||
+    die "unsafe rollout lock directory"
+  read -r owner mode <<< "$(/usr/bin/stat -c '%u %a' "$parent")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] &&
+    (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || die "unsafe rollout lock directory"
+  if [[ ! -e "$lock_file" && ! -L "$lock_file" ]]; then
+    (set -o noclobber; : > "$lock_file") || die "unsafe rollout lock creation"
+  fi
+  [[ -f "$lock_file" && ! -L "$lock_file" ]] || die "unsafe rollout lock file"
+  read -r owner mode links <<< "$(/usr/bin/stat -c '%u %a %h' "$lock_file")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ && "$links" == 1 ]] &&
+    (( (8#$mode & 022) == 0 )) || die "unsafe rollout lock file"
+  identity="$(/usr/bin/stat -c '%d:%i' "$lock_file")"
+  exec 9<>"$lock_file"
+  /usr/bin/flock --exclusive --nonblock 9 || die "a rollout or bootstrap is already active"
+  [[ ! -L "$lock_file" && "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$lock_file")" == "$identity:$owner:$mode:1" &&
+      "$(/usr/bin/stat -Lc '%d:%i:%u:%a:%h' "/proc/$$/fd/9")" == "$identity:$owner:$mode:1" ]] ||
+    die "unsafe rollout lock inode changed"
+}
+
+# Absence alone permits legacy ownership. A managed directory with any
+# contents, including a missing/corrupt receipt or dangling link, refuses.
+require_legacy_rollout_owner() {
+  local parent owner mode
+  parent="$(/usr/bin/dirname -- "$config_file")"
+  [[ -d "$parent" && ! -L "$parent" && "$(/usr/bin/realpath -e "$parent")" == "$parent" ]] ||
+    die "unsafe rollout receipt parent"
+  read -r owner mode <<< "$(/usr/bin/stat -c '%u %a' "$parent")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] &&
+    (( (8#$mode & 022) == 0 )) || die "unsafe rollout receipt parent"
+  /usr/bin/python3 - "$parent/rollout-transaction" <<'PY_RECEIPT_ABSENCE' || die "managed rollout receipt requires transaction owner"
+import os
+import sys
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+sys.exit(1)
+PY_RECEIPT_ABSENCE
+}
+
 converge_deployer_autonomy_config() {
   [[ "$deployer_mode" == "1" ]] || return 0
   local autonomy_unit="" unit
@@ -413,15 +463,9 @@ converge_deployer_autonomy_config() {
   local autonomy_database="$convergence_env_value"
   [[ -n "$autonomy_database" ]] || return 0
 
-  # The public deployer already serializes deployments, but this helper is
-  # also a supported privileged boundary. Serialize the config/parent
-  # convergence itself so direct concurrent invocations cannot race an
-  # append or directory creation before the helper's later rollout lock.
-  /usr/bin/mkdir -p "$(/usr/bin/dirname "$lock_file")"
-  exec 8>"$lock_file"
-  /usr/bin/flock --exclusive --nonblock 8 || die "another rollout is already active"
-
-  # Re-read the live config under the convergence lock. If another
+  # The caller holds the existing rollout mutation lock, from before
+  # convergence until the last rollout/recovery effect.
+  # Re-read the live config under the rollout lock. If another
   # invocation already converged this path (or the config was already
   # correct before this helper started), preserve #499's existing path
   # semantics and skip the migration-only sibling-state restriction.
@@ -434,8 +478,6 @@ converge_deployer_autonomy_config() {
   done
   if (( already_configured == 1 )); then
     (( in_memory == 1 )) || databases+=("$autonomy_database")
-    /usr/bin/flock --unlock 8
-    exec 8>&-
     return 0
   fi
 
@@ -490,10 +532,11 @@ converge_deployer_autonomy_config() {
   /usr/bin/mv -T -- "$config_tmp" "$config_file"
   echo "converged configured autonomy database into fixed rollout inventory path=$autonomy_database"
   (( in_memory == 1 )) || databases+=("$autonomy_database")
-  /usr/bin/flock --unlock 8
-  exec 8>&-
 }
 
+# Acquire once before config convergence or inventory evidence writes.
+acquire_legacy_rollout_lock
+require_legacy_rollout_owner
 converge_deployer_autonomy_config
 rollout_config_sha256="$(/usr/bin/sha256sum "$config_file" | /usr/bin/cut -d' ' -f1)"
 installed_helper_sha256="$(/usr/bin/sha256sum "$0" | /usr/bin/cut -d' ' -f1)"
@@ -2952,9 +2995,6 @@ on_exit() {
 # motivated this) would leave behind a sentinel this invocation created
 # without on_exit() ever running to auto-remove it via the pure-precondition-
 # failure path.
-/usr/bin/mkdir -p "$(/usr/bin/dirname "$lock_file")"
-exec 9>"$lock_file"
-/usr/bin/flock --exclusive --nonblock 9 || die "another rollout is already active"
 
 timestamp="$(/usr/bin/date -u +%Y%m%dT%H%M%SZ)"
 if (( test_mode == 1 )) && [[ -n "${AGENT_BRIDGE_ROLLOUT_TEST_TIMESTAMP:-}" ]]; then
@@ -2988,9 +3028,9 @@ converge_sentinel_clear_helper
 trap on_exit EXIT
 
 # Interrupted-rollout sentinel (Phase 4C.4, issue #135). Checked and, if
-# absent, created here — immediately after the lock is acquired and before
-# any precondition check runs, including the artifact-directory-uniqueness
-# check just below — to close the check-then-act race an earlier draft had:
+# absent, created here under the already-held mutation lock, before the
+# artifact-directory-uniqueness check just below — to close the check-then-act
+# race an earlier draft had:
 # a second invocation observing "no sentinel" and only acquiring the lock
 # after a third invocation had already failed and left one behind. Lives
 # beneath the already-validated canonical, root-owned $log_dir rather than

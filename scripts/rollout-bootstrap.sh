@@ -80,7 +80,7 @@ else
   test_mode=0
 fi
 
-for command_path in "$runuser_cmd" "$id_cmd" /usr/bin/flock /usr/bin/realpath /usr/bin/stat /usr/bin/mkdir /usr/bin/dirname; do
+for command_path in "$runuser_cmd" "$id_cmd" /usr/bin/flock /usr/bin/python3 /usr/bin/realpath /usr/bin/stat /usr/bin/mkdir /usr/bin/dirname; do
   [[ -x "$command_path" ]] || die "required command is unavailable: $command_path"
 done
 
@@ -156,12 +156,59 @@ runtime_uid="$("$id_cmd" -u "$runtime_user")"
 parent_mode="$(/usr/bin/stat -c %a "$parent_dir")"
 (( (8#$parent_mode & 022) == 0 )) || die "new-role parent directory must not be group/world writable: $parent_dir"
 
-# Same lock file as rollout-agent-bridge.sh: a bootstrap and an ordinary
-# migrate rollout must never run concurrently, even though bootstrap is a
-# structurally separate invocation.
-/usr/bin/mkdir -p "$(/usr/bin/dirname "$lock_file")"
-exec 9>"$lock_file"
-/usr/bin/flock --exclusive --nonblock 9 || die "a rollout or bootstrap is already active"
+# These standalone legacy entrypoints use the same mutation-lock inode as
+# the root wrapper, not another lock or a receipt parser. The sticky-root
+# directory allowance matches the wrapper's existing /run/lock boundary.
+acquire_legacy_rollout_lock() {
+  local parent owner mode links identity
+  parent="$(/usr/bin/dirname -- "$lock_file")"
+  if (( test_mode == 1 )); then /usr/bin/mkdir -p -- "$parent"; fi
+  [[ -d "$parent" && ! -L "$parent" && "$(/usr/bin/realpath -e "$parent")" == "$parent" ]] ||
+    die "unsafe rollout lock directory"
+  read -r owner mode <<< "$(/usr/bin/stat -c '%u %a' "$parent")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] &&
+    (( (8#$mode & 022) == 0 || (8#$mode & 01000) != 0 )) || die "unsafe rollout lock directory"
+  if [[ ! -e "$lock_file" && ! -L "$lock_file" ]]; then
+    (set -o noclobber; : > "$lock_file") || die "unsafe rollout lock creation"
+  fi
+  [[ -f "$lock_file" && ! -L "$lock_file" ]] || die "unsafe rollout lock file"
+  read -r owner mode links <<< "$(/usr/bin/stat -c '%u %a %h' "$lock_file")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ && "$links" == 1 ]] &&
+    (( (8#$mode & 022) == 0 )) || die "unsafe rollout lock file"
+  identity="$(/usr/bin/stat -c '%d:%i' "$lock_file")"
+  exec 9<>"$lock_file"
+  /usr/bin/flock --exclusive --nonblock 9 || die "a rollout or bootstrap is already active"
+  [[ ! -L "$lock_file" && "$(/usr/bin/stat -c '%d:%i:%u:%a:%h' "$lock_file")" == "$identity:$owner:$mode:1" &&
+      "$(/usr/bin/stat -Lc '%d:%i:%u:%a:%h' "/proc/$$/fd/9")" == "$identity:$owner:$mode:1" ]] ||
+    die "unsafe rollout lock inode changed"
+}
+
+# Absence alone permits legacy ownership. A managed directory with any
+# contents, including a missing/corrupt receipt or dangling link, refuses.
+require_legacy_rollout_owner() {
+  local parent owner mode
+  parent="$(/usr/bin/dirname -- "$config_file")"
+  [[ -d "$parent" && ! -L "$parent" && "$(/usr/bin/realpath -e "$parent")" == "$parent" ]] ||
+    die "unsafe rollout receipt parent"
+  read -r owner mode <<< "$(/usr/bin/stat -c '%u %a' "$parent")"
+  [[ "$owner" == "$EUID" && "$mode" =~ ^[0-7]{3,4}$ ]] &&
+    (( (8#$mode & 022) == 0 )) || die "unsafe rollout receipt parent"
+  /usr/bin/python3 - "$parent/rollout-transaction" <<'PY_RECEIPT_ABSENCE' || die "managed rollout receipt requires transaction owner"
+import os
+import sys
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+except OSError:
+    sys.exit(1)
+sys.exit(1)
+PY_RECEIPT_ABSENCE
+}
+
+# Independent invocation, exactly the same mutation lock and absence gate.
+acquire_legacy_rollout_lock
+require_legacy_rollout_owner
 
 [[ -f "$project_dir/scripts/rollout-db.ts" ]] || die "bootstrap helper is missing from expected project checkout"
 [[ -f "$project_dir/node_modules/tsx/dist/cli.mjs" ]] || die "tsx runtime is missing"
