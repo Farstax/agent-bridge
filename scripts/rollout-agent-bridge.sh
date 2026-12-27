@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1
-# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=1
+# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=2
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -537,7 +537,9 @@ managed_rollout_inventory() (
 )
 
 run_as_runtime() {
-  if [[ -v restore_fd ]]; then
+  if [[ -v managed_deploy_fd && -v managed_rollout_fd ]]; then
+    "$runuser_cmd" --user "$runtime_user" -- "$@" {managed_deploy_fd}<&- {managed_rollout_fd}<&-
+  elif [[ -v restore_fd ]]; then
     "$runuser_cmd" --user "$runtime_user" -- "$@" {restore_fd}<&-
   else
     # Managed source-only capacity readback has no inherited private FDs.
@@ -1198,6 +1200,86 @@ managed_stop_and_contain() (
   retiring_health=0; health_relocation_source=""; health_relocation_target=""
   sqlite_fence_active=0
   if stop_and_verify_all_services; then return 0; else return 1; fi
+)
+
+validate_sqlite_sidecars() {
+  local database sidecar
+  for database in "${databases[@]}"; do
+    for sidecar in "${database}-wal" "${database}-shm"; do
+      if [[ -e "$sidecar" || -L "$sidecar" ]]; then
+        [[ -f "$sidecar" && ! -L "$sidecar" ]] || die "SQLite sidecar is not a regular non-symlink file: $sidecar"
+      fi
+    done
+  done
+}
+
+clear_stale_sqlite_sidecars() {
+  local database wal_size
+  validate_sqlite_sidecars
+  for database in "${databases[@]}"; do
+    if [[ -e "${database}-wal" ]]; then
+      wal_size="$(/usr/bin/stat -c %s "${database}-wal")"
+      [[ "$wal_size" =~ ^[0-9]+$ ]] || die "unable to determine SQLite WAL size: ${database}-wal"
+      (( wal_size == 0 )) || die "database has a non-empty WAL after offline checkpoint: $database"
+    fi
+    if [[ -e "${database}-wal" || -e "${database}-shm" ]]; then
+      echo "clear-stale-sidecars database=$database"
+      /usr/bin/rm -f -- "${database}-wal" "${database}-shm"
+      [[ ! -e "${database}-wal" && ! -L "${database}-wal" && ! -e "${database}-shm" && ! -L "${database}-shm" ]] || die "failed to clear stale SQLite sidecars: $database"
+    fi
+  done
+}
+
+# Each tool invocation lifts the SQLite fence for its own run, so another
+# process of the runtime user could open the database inside that window.
+# While the fence is held, every tool run is followed by a holder re-check that
+# fails closed (the caller's failure path re-contains and rolls back).
+run_db_tool() {
+  local tool_status=0
+  run_as_runtime "$node_bin" "$project_dir/node_modules/tsx/dist/cli.mjs" "$project_dir/scripts/rollout-db.ts" "$@" || tool_status=$?
+  # A failed tool may also have lifted modes or allowed a late holder.
+  # Reprove exclusion before any success or the caller's rollback decision.
+  (( sqlite_fence_active == 0 )) || contain_sqlite_writers "verify-after-${1}.json" 1 || { echo "SQLite writer appeared during offline database tool: $1" >&2; return 1; }
+  return "$tool_status"
+}
+
+# Only the fixed transaction owner calls these exact offline phases. No
+# arbitrary runtime operation or inherited privileged lock reaches runuser.
+managed_offline_database_phase() (
+  set -Eeuo pipefail
+  umask 077
+  (( $# >= 11 )) || die "invalid fixed offline database context"
+  local phase="$1"; artifact_dir="$2"; project_dir="$3"; restore_exec="$4"
+  sqlite_fence_record="$5"; runtime_user="$6"; node_bin="$7"
+  managed_deploy_fd="$8"; managed_rollout_fd="$9"; local database_count="${10}"; shift 10
+  [[ "$database_count" =~ ^[1-9][0-9]*$ && "$database_count" -lt "$#" &&
+     "$managed_deploy_fd" =~ ^[0-9]+$ && "$managed_rollout_fd" =~ ^[0-9]+$ &&
+     "$managed_deploy_fd" -ge 3 && "$managed_rollout_fd" -ge 3 &&
+     "$managed_deploy_fd" != "$managed_rollout_fd" ]] || die "invalid fixed offline database inventory"
+  databases=("${@:1:database_count}"); shift "$database_count"; local -a db_args=("$@")
+  backup_database_inventory=("${databases[@]}")
+  retiring_health=0; health_relocation_source=""; health_relocation_target=""
+  sqlite_fence_active=1
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_TEST_ROOT:-}" ]]; then
+    (( EUID != 0 )) || die "test root is forbidden during root execution"
+    runuser_cmd="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/bin/runuser"
+  else
+    (( EUID == 0 )) || die "must run as root"
+    runuser_cmd="/usr/sbin/runuser"
+  fi
+  if [[ "$phase" == checkpoint ]]; then
+    run_db_tool inspect --evidence - "${db_args[@]}" > "$artifact_dir/stopped-evidence.json" || return 1
+    validate_sqlite_sidecars
+    run_db_tool checkpoint --evidence - "${db_args[@]}" > "$artifact_dir/checkpoint-evidence.json" || return 1
+    clear_stale_sqlite_sidecars
+  elif [[ "$phase" == migrate ]]; then
+    run_db_tool prune --evidence - "${db_args[@]}" > "$artifact_dir/acp-telemetry-retention-evidence.json" || return 1
+    run_db_tool migrate --evidence - "${db_args[@]}" > "$artifact_dir/migration-evidence.json" || return 1
+    run_db_tool reconcile --reason interrupted_by_controlled_rollout --evidence - "${db_args[@]}" > "$artifact_dir/reconciliation-evidence.json" || return 1
+    run_db_tool validate --evidence - "${db_args[@]}" > "$artifact_dir/validation-evidence.json" || return 1
+  else
+    die "invalid fixed offline database phase"
+  fi
 )
 
 # Definitions only when the exact verified artifact is sourced.
@@ -2834,34 +2916,6 @@ record_recovery_phase() {
   fi
 }
 
-validate_sqlite_sidecars() {
-  local database sidecar
-  for database in "${databases[@]}"; do
-    for sidecar in "${database}-wal" "${database}-shm"; do
-      if [[ -e "$sidecar" || -L "$sidecar" ]]; then
-        [[ -f "$sidecar" && ! -L "$sidecar" ]] || die "SQLite sidecar is not a regular non-symlink file: $sidecar"
-      fi
-    done
-  done
-}
-
-clear_stale_sqlite_sidecars() {
-  local database wal_size
-  validate_sqlite_sidecars
-  for database in "${databases[@]}"; do
-    if [[ -e "${database}-wal" ]]; then
-      wal_size="$(/usr/bin/stat -c %s "${database}-wal")"
-      [[ "$wal_size" =~ ^[0-9]+$ ]] || die "unable to determine SQLite WAL size: ${database}-wal"
-      (( wal_size == 0 )) || die "database has a non-empty WAL after offline checkpoint: $database"
-    fi
-    if [[ -e "${database}-wal" || -e "${database}-shm" ]]; then
-      echo "clear-stale-sidecars database=$database"
-      /usr/bin/rm -f -- "${database}-wal" "${database}-shm"
-      [[ ! -e "${database}-wal" && ! -L "${database}-wal" && ! -e "${database}-shm" && ! -L "${database}-shm" ]] || die "failed to clear stale SQLite sidecars: $database"
-    fi
-  done
-}
-
 # Removes the sentinel only when sentinel_removable=1 was explicitly set —
 # never inferred from $? (the script's own exit status stays nonzero on
 # every failure path, including a cleanly auto-restored one, so exit code
@@ -3299,15 +3353,6 @@ build_db_args
 preflight_db_args=("${db_args[@]}")
 inspect_db_flags=()
 if (( retiring_health == 1 && retired_health_database_present == 1 )); then inspect_db_flags+=(--allow-retired-health); fi
-# Each tool invocation lifts the SQLite fence for its own run, so another
-# process of the runtime user could open the database inside that window.
-# While the fence is held, every tool run is followed by a holder re-check that
-# fails closed (the caller's failure path re-contains and rolls back).
-run_db_tool() {
-  run_as_runtime "$node_bin" "$project_dir/node_modules/tsx/dist/cli.mjs" "$project_dir/scripts/rollout-db.ts" "$@" || return $?
-  (( sqlite_fence_active == 0 )) || contain_sqlite_writers "verify-after-${1}.json" 1 || { echo "SQLite writer appeared during offline database tool: $1" >&2; return 1; }
-}
-
 # A configured autonomy database has no dependency on the old process.  Make
 # and validate it before containment so a missing file can never become an
 # unreserved post-stop allocator.

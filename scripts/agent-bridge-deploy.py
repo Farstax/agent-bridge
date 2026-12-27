@@ -1100,7 +1100,7 @@ def managed_containment_source(release: Path) -> Path:
     helper = managed_inventory_source(release)
     with helper.open("rb") as stream:
         header = stream.read(256)
-    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=1\n"):
+    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=2\n"):
         raise RolloutReceiptError("managed transaction compatibility floor unavailable")
     return helper
 
@@ -1187,8 +1187,7 @@ def read_managed_inventory(owner, previous_root: Path, candidate_root: Path) -> 
     return inventory
 
 
-def read_managed_db_preflight(owner, candidate_root: Path, inventory: dict) -> dict:
-    profile = owner.profile
+def managed_db_args(inventory: dict) -> list[str]:
     roles = inventory["roles"]
     resolving_units = inventory["resolvingUnits"]
     args = []
@@ -1202,6 +1201,14 @@ def read_managed_db_preflight(owner, candidate_root: Path, inventory: dict) -> d
             args.extend(("--resolving-unit", f"{path}={unit}"))
     for role in roles:
         args.extend(("--database-role", f'{role["path"]}={role["role"]}'))
+    return args
+
+
+def read_managed_db_preflight(owner, candidate_root: Path, inventory: dict) -> dict:
+    profile = owner.profile
+    roles = inventory["roles"]
+    resolving_units = inventory["resolvingUnits"]
+    args = managed_db_args(inventory)
     node = Path(profile["values"]["node_bin"])
     tsx = candidate_root / "node_modules/tsx/dist/cli.mjs"
     tool = candidate_root / "scripts/rollout-db.ts"
@@ -1382,9 +1389,69 @@ def contain_managed_transaction(owner):
     return restore_owner
 
 
+def run_managed_offline_database_phase(owner, restore_owner, phase: str) -> None:
+    receipt = owner.read()
+    required = {"checkpoint": "contained", "migrate": "switching"}
+    if not receipt or phase not in required or receipt["phase"] != required[phase]:
+        raise RolloutReceiptError("invalid managed offline database phase")
+    manifest = owner.private_manifest()
+    profile = owner.profile
+    candidate = profile["release_root"] / receipt["candidateCommit"]
+    helper = managed_containment_source(candidate)
+    restore = candidate / "scripts/rollout-restore.py"
+    if Path(restore_owner.__file__) != restore:
+        raise RolloutReceiptError("managed offline helper identity changed")
+    if any(stat.S_IMODE(Path(path).lstat().st_mode) != 0 for path in profile["databases"]):
+        raise RolloutReceiptError("managed offline database not contained")
+    owner._require_lock()
+    fds = tuple(fd for _, fd in owner.locked)
+    result = subprocess.run([
+        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_offline_database_phase "$@"',
+        "bash", str(helper), phase, manifest["artifactDir"], str(candidate), str(restore), manifest["modeRecord"],
+        profile["values"]["runtime_user"], profile["values"]["node_bin"], *map(str,fds),
+        str(len(profile["databases"])), *profile["databases"], *managed_db_args(manifest),
+    ], env=managed_readback_environment(owner), check=False, pass_fds=fds)
+    if result.returncode:
+        raise RolloutReceiptError(f"managed offline {phase} unverified")
+    # Preserve actual tool evidence for later acceptance, without retaining
+    # another lifecycle ledger. The backup manifest has its own digest.
+    names = (("stopped-evidence", "checkpoint-evidence") if phase == "checkpoint" else
+             ("acp-telemetry-retention-evidence","migration-evidence","reconciliation-evidence","validation-evidence"))
+    directory = Path(manifest["artifactDir"])
+    for name in names:
+        path = directory / (name + ".json")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_nlink != 1
+                    or info.st_mode & 0o077 or not 0 < info.st_size <= 16 * 1024 * 1024):
+                raise RolloutReceiptError("invalid managed offline database evidence")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    fsync_directory(directory)
+
+
+def checkpoint_managed_transaction(owner, restore_owner) -> None:
+    run_managed_offline_database_phase(owner, restore_owner, "checkpoint")
+
+
+def migrate_managed_transaction(owner, restore_owner) -> None:
+    receipt = owner.read()
+    if not receipt or receipt["phase"] != "backed_up":
+        raise RolloutReceiptError("managed migration requires complete backup")
+    manifest = owner.private_manifest()
+    if digest(Path(manifest["backupManifest"])) != receipt["backupManifestSha256"]:
+        raise RolloutReceiptError("managed migration backup manifest changed")
+    # The complete backup is already durable. Record restore-required before
+    # the first backup-protected prune/migration, not after it succeeds.
+    owner.advance("switching")
+    run_managed_offline_database_phase(owner, restore_owner, "migrate")
+
+
 def backup_managed_transaction(owner, restore_owner) -> None:
-    # Caller is the same fixed owner after the existing offline checkpoint.
-    # Reuse the verified candidate restore module, not a new byte-copy owner.
+    # The same fixed owner checkpoints offline before copying. Reuse the
+    # verified candidate restore module, not a new byte-copy owner.
     receipt = owner.read()
     if not receipt or receipt["phase"] != "contained":
         raise RolloutReceiptError("managed backup requires contained receipt")
@@ -1399,6 +1466,7 @@ def backup_managed_transaction(owner, restore_owner) -> None:
         recorded = restore_owner.read_fence_modes(handle, allowed)
     if any(recorded.get(role["path"]) != role["mode"] for role in manifest["roles"]):
         raise RolloutReceiptError("managed precontainment modes changed")
+    checkpoint_managed_transaction(owner, restore_owner)
     owner._require_lock()
     restore_owner.backup_databases(manifest["backupManifest"], manifest["backupSet"], manifest["modeRecord"],
                                    owner.locked[1][1], databases)
