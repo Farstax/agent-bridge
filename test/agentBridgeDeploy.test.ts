@@ -1019,6 +1019,18 @@ except RuntimeError as error:
       writeFileSync(join(installedRoot, path), "#!/bin/sh\necho 'unsafe old rollout helper invoked'\nexit 96\n", { mode: 0o755 });
     }
     const installedRollout = join(installedRoot, installedHelpers[0]);
+    const installedRestore = join(installedRoot, installedHelpers[2]);
+    const fixtureRestore = join(fixture.root, "bin", "rollout-restore");
+    // The non-root rollout fixture's fixed bin path represents the installed
+    // helper. Map the actual refreshed bytes there, just as the production
+    // caller sees the refreshed private path and its matching config pin.
+    const runner = join(installedRoot, "run-refreshed-rollout");
+    writeFileSync(runner, `#!/bin/sh
+set -eu
+/usr/bin/cp --preserve=mode -- "${installedRestore}" "${fixtureRestore}.new"
+/usr/bin/mv -T -- "${fixtureRestore}.new" "${fixtureRestore}"
+exec "${installedRollout}" "$@"
+`, { mode: 0o750 });
     const result = spawnSync("python3", [installedDeployer, "--release", release.archive, "--approval", release.approval], {
       encoding: "utf8",
       env: {
@@ -1028,7 +1040,7 @@ except RuntimeError as error:
         AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT: releaseRoot,
         AGENT_BRIDGE_DEPLOY_TEST_HELPER_ROOT: installedRoot,
         AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG: fixture.configFile,
-        AGENT_BRIDGE_DEPLOY_TEST_RUNNER: installedRollout,
+        AGENT_BRIDGE_DEPLOY_TEST_RUNNER: runner,
         AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root,
         FAKE_IDLE_UPGRADE_STATE: "deferred_busy",
       },
@@ -1037,6 +1049,8 @@ except RuntimeError as error:
     expect(`${result.stdout}\n${result.stderr}`).toContain("provider_sessions_active");
     expect(`${result.stdout}\n${result.stderr}`).not.toContain("unsafe old rollout helper invoked");
     expect(readFileSync(installedRollout, "utf8")).toContain("release_rollout_idle_fence");
+    expect(readFileSync(fixtureRestore)).toEqual(readFileSync(installedRestore));
+    expect(readFileSync(fixture.configFile, "utf8")).toContain(`rollout_restore_sha256=${sha256(readFileSync(installedRestore))}`);
     const actions = readFileSync(fixture.actionLog, "utf8");
     expect(actions).toContain("scripts/idle-maintenance.ts acquire");
     expect(actions).not.toContain("systemctl:stop");
