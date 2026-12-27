@@ -123,7 +123,7 @@ else
   test_mode=0
 fi
 
-for command_path in "$systemctl_cmd" "$runuser_cmd" "$journalctl_cmd" "$cp_cmd" "$restore_cmd" "$release_stage_cmd" /usr/bin/find /usr/bin/flock /usr/bin/git /usr/bin/python3 /usr/bin/sha256sum /usr/bin/tee /usr/bin/realpath /usr/bin/stat /usr/bin/df /usr/bin/id /usr/bin/mv /usr/bin/rm /usr/bin/cut /usr/bin/sleep /usr/bin/mkdir /usr/bin/chmod /usr/bin/chown /usr/bin/dirname /usr/bin/date /usr/bin/mktemp /usr/bin/ln /usr/bin/hostname /usr/bin/sed /usr/bin/grep /usr/bin/readlink /usr/bin/cat; do
+for command_path in "$systemctl_cmd" "$runuser_cmd" "$journalctl_cmd" "$cp_cmd" "$restore_cmd" "$release_stage_cmd" /usr/bin/find /usr/bin/flock /usr/bin/git /usr/bin/python3 /usr/bin/sha256sum /usr/bin/tee /usr/bin/realpath /usr/bin/stat /usr/bin/df /usr/bin/id /usr/bin/mv /usr/bin/rm /usr/bin/cut /usr/bin/sleep /usr/bin/mkdir /usr/bin/chmod /usr/bin/chown /usr/bin/dirname /usr/bin/date /usr/bin/mktemp /usr/bin/ln /usr/bin/sync /usr/bin/hostname /usr/bin/sed /usr/bin/grep /usr/bin/readlink /usr/bin/cat; do
   [[ -x "$command_path" ]] || die "required command is unavailable: $command_path"
 done
 [[ -f "$config_file" && ! -L "$config_file" ]] || die "missing fixed rollout config: $config_file"
@@ -621,6 +621,18 @@ if [[ "$deployer_mode" != 1 ]] && { (( test_mode == 0 )) || [[ -n "$rollout_help
   [[ "$rollout_helper_sha256" =~ ^[0-9a-f]{64}$ ]] || die "rollout_helper_sha256 must be a full lowercase SHA-256 pin"
   installed_helper_sha256="$(/usr/bin/sha256sum "$0" | /usr/bin/cut -d' ' -f1)"
   [[ "$installed_helper_sha256" == "$rollout_helper_sha256" ]] || die "rollout helper SHA-256 mismatch: configured=$rollout_helper_sha256 installed=$installed_helper_sha256"
+fi
+
+# The whole-set preflight is part of the release-matched restore helper. The
+# public deployer refreshes this exact cohort; a direct privileged invocation
+# must also refuse a mixed helper cohort before any containment.
+if (( test_mode == 0 || release_mode == 1 )); then
+  restore_source="$project_dir/scripts/rollout-restore.py"
+  validate_secure_path "$restore_source" file
+  validate_secure_path "$restore_cmd" file
+  restore_source_hash="$(/usr/bin/sha256sum "$restore_source" | /usr/bin/cut -d' ' -f1)" || die "cannot hash release-matched rollout-restore helper"
+  restore_installed_hash="$(/usr/bin/sha256sum "$restore_cmd" | /usr/bin/cut -d' ' -f1)" || die "cannot hash installed rollout-restore helper"
+  [[ "$restore_source_hash" =~ ^[0-9a-f]{64}$ && "$restore_installed_hash" == "$restore_source_hash" ]] || die "installed rollout-restore helper differs from target release"
 fi
 
 declare -A selected_units=()
@@ -1410,7 +1422,6 @@ backup_databases() {
     [[ -d "$source_dir" && ! -L "$source_dir" && "$(/usr/bin/realpath -e "$source_dir")" == "$source_dir" ]] || die "database parent is unsafe: $source_dir"
     [[ ! -e "${source}-wal" && ! -e "${source}-shm" ]] || die "database has live WAL/SHM sidecars after service stop: $source"
     backup="$backup_set/$(printf '%02d' "$((index + 1))")-${source##*/}"
-    expected_backups[$index]="$backup"
     [[ ! -e "$backup" && ! -L "$backup" ]] || die "backup destination already exists: $backup"
     uid="$(/usr/bin/stat -c %u "$source")"
     gid="$(/usr/bin/stat -c %g "$source")"
@@ -1438,33 +1449,32 @@ backup_databases() {
     (( test_mode == 0 )) || /usr/bin/chmod 0 "$source"
     [[ "$source_hash" == "$backup_hash" ]] || die "byte-exact backup verification failed: $source"
     [[ "$(/usr/bin/stat -c %u "$backup")" == "$uid" && "$(/usr/bin/stat -c %g "$backup")" == "$gid" && "$(/usr/bin/stat -c %a "$backup")" == "$mode" && "$(/usr/bin/stat -c %s "$backup")" == "$size" ]] || die "backup metadata verification failed: $source"
+    /usr/bin/sync "$backup" || die "backup durability failed: $source"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$index" "$source" "$backup" "$uid" "$gid" "$mode" "$size" "$source_hash" "$backup_hash" "$parent_device" "$parent_inode" "$parent_uid" "$parent_gid" "$parent_mode" >> "$manifest"
   done
+  # Persist the verified files and manifest names before the parent can mark the cohort complete.
+  /usr/bin/sync "$manifest" "$backup_set" "$backup_dir" "$artifact_dir" "$log_dir" || die "backup-set durability failed"
 }
 
 restore_backups() {
-  [[ -s "$manifest" ]] || return 0
   echo "restoring pre-rollout databases from $manifest"
-  local restore_failed=0 restored_count=0
-  local index source source_dir backup uid gid mode size source_hash backup_hash actual_backup_hash
-  local parent_device parent_inode parent_uid parent_gid parent_mode
+  local restore_failed=0 restored_count=0 index source backup uid gid mode size source_hash backup_hash
+  local parent_device parent_inode parent_uid parent_gid parent_mode validated_manifest
+  local -a validation_args=(--validate-set "$manifest" --backup-dir "$backup_set")
+  for source in "${backup_database_inventory[@]}"; do validation_args+=(--database "$source"); done
+  # Require a verified snapshot of the complete inventory before the first
+  # descriptor restore. The restore helper revalidates each actual source
+  # parent and backup descriptor at the consequential replacement.
+  validated_manifest="$("$restore_cmd" "${validation_args[@]}")" || { echo "ROLLBACK INCOMPLETE; backup set validation failed; services remain stopped" >&2; return 1; }
   while IFS=$'\t' read -r index source backup uid gid mode size source_hash backup_hash parent_device parent_inode parent_uid parent_gid parent_mode; do
     [[ "$index" == "index" ]] && continue
-    [[ "$index" =~ ^[0-9]+$ && "$index" == "$restored_count" ]] || { echo "invalid rollback manifest index: $index" >&2; restore_failed=1; continue; }
-    [[ "$source" == "${backup_database_inventory[$index]:-}" && "$backup" == "${expected_backups[$index]:-}" ]] || { echo "rollback manifest path mismatch at index $index" >&2; restore_failed=1; continue; }
-    source_dir="$(/usr/bin/dirname "$source")"
-    [[ -f "$source" && ! -L "$source" && -f "$backup" && ! -L "$backup" ]] || { echo "unsafe rollback source or backup at index $index" >&2; restore_failed=1; continue; }
-    [[ "$(/usr/bin/realpath -e "$source")" == "$source" && "$(/usr/bin/realpath -e "$backup")" == "$backup" && "$(/usr/bin/dirname "$backup")" == "$backup_set" ]] || { echo "rollback path escaped fixed inventory at index $index" >&2; restore_failed=1; continue; }
-    [[ -d "$source_dir" && ! -L "$source_dir" && "$(/usr/bin/realpath -e "$source_dir")" == "$source_dir" && "$(/usr/bin/stat -c %d "$source_dir")" == "$parent_device" && "$(/usr/bin/stat -c %i "$source_dir")" == "$parent_inode" && "$(/usr/bin/stat -c %u "$source_dir")" == "$parent_uid" && "$(/usr/bin/stat -c %g "$source_dir")" == "$parent_gid" && "$(/usr/bin/stat -c %a "$source_dir")" == "$parent_mode" ]] || { echo "rollback parent metadata mismatch at index $index" >&2; restore_failed=1; continue; }
-    actual_backup_hash="$(/usr/bin/sha256sum "$backup" | /usr/bin/cut -d' ' -f1)"
-    [[ "$source_hash" == "$backup_hash" && "$actual_backup_hash" == "$backup_hash" && "$(/usr/bin/stat -c %u "$backup")" == "$uid" && "$(/usr/bin/stat -c %g "$backup")" == "$gid" && "$(/usr/bin/stat -c %a "$backup")" == "$mode" && "$(/usr/bin/stat -c %s "$backup")" == "$size" ]] || { echo "rollback backup metadata/hash mismatch at index $index" >&2; restore_failed=1; continue; }
     if ! "$restore_cmd" --source "$source" --backup "$backup" --uid "$uid" --gid "$gid" --mode "$mode" --size "$size" --sha256 "$source_hash" --parent-device "$parent_device" --parent-inode "$parent_inode" --parent-uid "$parent_uid" --parent-gid "$parent_gid" --parent-mode "$parent_mode"; then
       echo "descriptor-based rollback failed: $source" >&2; restore_failed=1; continue
     fi
     /usr/bin/rm -f -- "${source}-wal" "${source}-shm"
     [[ "$(/usr/bin/sha256sum "$source" | /usr/bin/cut -d' ' -f1)" == "$source_hash" && "$(/usr/bin/stat -c %u "$source")" == "$uid" && "$(/usr/bin/stat -c %g "$source")" == "$gid" && "$(/usr/bin/stat -c %a "$source")" == "$mode" && "$(/usr/bin/stat -c %s "$source")" == "$size" ]] || { echo "restored database verification failed: $source" >&2; restore_failed=1; continue; }
     restored_count=$((restored_count + 1))
-  done < "$manifest"
+  done <<< "$validated_manifest"
   (( restored_count == ${#backup_database_inventory[@]} )) || restore_failed=1
   (( restore_failed == 0 )) || { echo "ROLLBACK INCOMPLETE; services remain stopped" >&2; return 1; }
   echo "database rollback completed with metadata and hashes verified"
@@ -3045,7 +3055,6 @@ previous_pointer_target=""
 idle_fence_state=none
 rollout_deferral=""
 declare -a idle_release_args=()
-declare -a expected_backups=()
 
 converge_sentinel_clear_helper
 
