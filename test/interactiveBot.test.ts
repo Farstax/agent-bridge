@@ -806,6 +806,19 @@ describe("dispatchInteractiveWithFallback", () => {
     expect(claude).toHaveBeenCalledTimes(1);
   });
 
+  it("open reset retains the stored preferred provider and clears only its native session after an earlier fallback", async () => {
+    const identity={ surfaceIdentity:"telegram:interactive", chatKey:"chat:1" };
+    setUserCliPreference(db,identity,"codex");
+    persistProviderSession(db,identity,"codex","preferred-session");
+    persistProviderSession(db,identity,"claude","fallback-session");
+    fallbackChain.setActiveCli(identity.chatKey,"claude");
+    expect(await dispatchInteractiveTurnWithFallback({...identity,actorId:"1",messageId:"reset",text:"/reset",delivery:{chatId:1,chatType:"private"},attachments:[]},deps())).toBe("committed");
+    expect(getUserCliPreference(db,identity)).toBe("codex");
+    expect(lookupProviderSession(db,identity,"codex")).toBeNull();
+    expect(lookupProviderSession(db,identity,"claude")).toBe("fallback-session");
+    expect(codex).not.toHaveBeenCalled();expect(claude).not.toHaveBeenCalled();
+  });
+
   it("wakes a capacity-held queue through the existing queue recovery boundary", async () => {
     const recover = vi.fn().mockResolvedValue(true);
     const result = await resumeCapacityHeldQueue(

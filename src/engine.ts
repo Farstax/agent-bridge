@@ -56,7 +56,7 @@ import { cleanOutputDir, prepareOutputDir, uploadOutputFiles } from "./fileOutpu
 import { createPollErrorState, planPollError, notePollSuccess } from "./polling.js";
 import { sendSurfaceMessage, sendMessageWithProgress, PreviewCleanupError } from "./messageDelivery.js";
 import { applyModelSelection, buildModelKeyboard, buildModelsText, findModelKeyboardPage, getCliWorkingDir, readModelPreference } from "./bridge.js";
-import { handleCommand, normalizeCommand, buildTelegramCommands, isAntigravityNarrationVisible } from "./commands.js";
+import { handleCommand, normalizeCommand, buildTelegramCommands, isAntigravityNarrationVisible, type CommandResult } from "./commands.js";
 import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, setLaneBusyMessageMode } from "./busyMessageMode.js";
 import { applyEffortSelection, buildEffortKeyboard, buildEffortText, resolveDefaultEffort, resolveEffortPreference, storeEffortPreference, type EffortLevel } from "./effort.js";
 import {
@@ -421,8 +421,12 @@ export class BridgeEngine {
           }
           return "deferred";
         }
-        console.error(`[${this.kind}] mediaBuffer flush error`, err);
         const turn = turns[0];
+        if (turn?.surfaceIdentity === "discord:interactive" && !turn.scheduledOccurrenceKey && isRolloutAdmissionRefusal(err)) {
+          await this.sendText(turn.delivery.chatId, { text: "Workspace update in progress. This request did not complete; check prior results before retrying.", message_thread_id: turn.threadId }).catch(() => undefined);
+          return "failed";
+        }
+        console.error(`[${this.kind}] mediaBuffer flush error`, err);
         if (groupId && turn) await this.sendText(turn.delivery.chatId, {
           text: "Error: Unable to process this album. Check prior results before repeating your request.",
           message_thread_id: turn.threadId,
@@ -656,6 +660,12 @@ export class BridgeEngine {
       throw new Error("interactive media group crossed surface, conversation or actor boundary");
     }
 
+    const directDiscord = primaryMessage.surfaceIdentity === "discord:interactive" && !primaryMessage.scheduledOccurrenceKey;
+    const resetRequested = normalizeCommand(primaryMessage.text) === "/reset";
+    if ((resetRequested || directDiscord) && !rolloutAllowsNativeDispatch(this.db.raw)) {
+      await this.sendText(primaryMessage.delivery.chatId, { text: "Workspace update in progress. This request was not started; please try again after the update.", message_thread_id: primaryMessage.threadId });
+      return "failed";
+    }
     if (!primaryMessage.queueOnly &&
         (!primaryMessage.scheduledOccurrenceKey || primaryMessage.scheduledOccurrenceKey.startsWith(EVENT_RECEIPT_CORRELATION_PREFIX))) {
       observeNativeCollaboration(this.db, primaryMessage, this.opts.workingDir ?? process.env.BRIDGE_ACP_WORKSPACE_ROOT ?? process.env.BRIDGE_ROOT_DIR ?? getCliWorkingDir());
@@ -685,33 +695,75 @@ export class BridgeEngine {
         if (normalizeCommand(commandText) === "/reset") {
           const kind = this.kind;
           let resetHandle: ExecutionLaneHandle | null = null;
+          let resetAdmitted = false;
           const unconfirmed = setTimeout(() => {
-            void this.sendText(initialChatId, { text: "Reset requested. The running provider has not confirmed that it ended yet. The reset completes when it does.", message_thread_id: initialThreadId }).catch(() => undefined);
+            void this.sendText(initialChatId, { text: "Reset requested. The running provider has not confirmed that it ended yet. The reset is not complete.", message_thread_id: initialThreadId }).catch(() => undefined);
           }, STOP_CONFIRMATION_MS);
           try {
-            // Join and escalate an existing cancellation rather than competing
-            // for its process or clearing its fence.
-            if (this.laneCoordinator.hasCancellation(executionLane)) {
+            // Preserve existing cancellation escalation behaviour. If Stop is
+            // already pending, joining it has no new reset effect. A rollout
+            // refusal before escalation does not touch its cancellation state.
+            const existing = this.laneCoordinator.getCancellation(executionLane);
+            if (existing) {
+              if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
+              resetAdmitted = existing.mode !== "stop";
               await this._cancelLane(chatKey, "stop").promise;
             }
-            resetHandle = await this.laneCoordinator.containExecution(executionLane);
+            // Existing immediate writer ownership serializes this admission
+            // with the rollout's idle observation. containExecution fences and
+            // starts abort synchronously before it awaits process settlement.
+            // Never return or await its promise inside the SQLite transaction.
+            const start: { containment?: Promise<ExecutionLaneHandle | null> } = {};
+            try {
+              this.db.runInTransaction(() => {
+                if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
+                start.containment = this.laneCoordinator.containExecution(executionLane);
+                resetAdmitted = true;
+              });
+            } catch (error) {
+              // Even if a later transaction failure is reported, join any
+              // cancellation already initiated; never repeat it on refusal.
+              if (start.containment) resetHandle = await start.containment;
+              throw error;
+            }
+            resetHandle = await start.containment!;
             if (!resetHandle || !this.db.ownsLock(resetHandle)) {
-              resetHandle = this.db.acquireLock(this.surfaceIdentity, chatKey);
+              resetHandle = this.db.runInTransaction(() => {
+                if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
+                return this.db.acquireLock(this.surfaceIdentity, chatKey);
+              });
             }
             if (!resetHandle || this.db.listRunningRuns(this.surfaceIdentity).some((run) => run.chat_id === chatKey)) {
               await this.sendText(initialChatId, { text: "Reset cannot proceed until the running execution confirms Stop.", message_thread_id: initialThreadId });
               return "fenced";
             }
-            this._discardPendingMessages(chatKey);
-            const response = this.db.runWithLockFence(resetHandle, () => handleCommand(kind, commandText, {
-              db: this.db, chatId: chatKey, config: this._effectiveConfig(), surfaceIdentity: this.surfaceIdentity,
-              defaultBusyMessageMode: this.opts.busyMessageMode ?? "augment",
-            }));
+            // Queue retirement, session, continuation and note clearing are
+            // one existing discard transaction. Attachment cleanup only runs
+            // after it commits, never inside an outer transaction.
+            const handle = resetHandle;
+            const result: { response: CommandResult | null } = { response: null };
+            this.discardPendingMessages(chatKey, () => {
+              this.db.runWithLockFence(handle, () => {
+                if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
+              });
+            }, () => {
+              result.response = handleCommand(kind, commandText, {
+                db: this.db, chatId: chatKey, config: this._effectiveConfig(), surfaceIdentity: this.surfaceIdentity,
+                defaultBusyMessageMode: this.opts.busyMessageMode ?? "augment",
+              });
+            });
+            const response = result.response;
             if (response?.kind === "message") await this.sendText(initialChatId, { text: response.text, message_thread_id: initialThreadId });
             return "committed";
+          } catch (error) {
+            if (!isRolloutAdmissionRefusal(error)) throw error;
+            await this.sendText(initialChatId, { text: resetAdmitted
+              ? "Workspace update in progress. Reset did not complete; running work may have stopped. Check the current state before retrying."
+              : "Workspace update in progress. Reset was not started; try again after the update.", message_thread_id: initialThreadId });
+            return "failed";
           } finally {
             clearTimeout(unconfirmed);
-            if (!this.laneCoordinator.hasCancellation(executionLane)) {
+            if (resetAdmitted && !this.laneCoordinator.hasCancellation(executionLane)) {
               this.laneCoordinator.clearAborted(executionLane);
               this.laneCoordinator.clearResetting(executionLane);
             }
@@ -1644,10 +1696,6 @@ export class BridgeEngine {
       }
     };
     return { runId, eventContext, collect, store, events };
-  }
-
-  private _discardPendingMessages(chatKey: string): void {
-    this.discardPendingMessages(chatKey);
   }
 
   /** Core-owned atomic queue retirement used by every surface's Stop path. */

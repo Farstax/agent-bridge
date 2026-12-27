@@ -18,6 +18,7 @@
  */
 
 import dotenv from "dotenv";
+import { rolloutAllowsNativeDispatch } from "./rolloutAdmissionGate.js";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
 import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
@@ -36,7 +37,6 @@ import {
   dispatchInteractiveTurnWithFallback,
   dispatchClaimedInteractiveWithFallback,
   resumeCapacityHeldQueue,
-  clearInteractiveFallbackState,
   switchManualCli,
   type CliKind,
 } from "./interactiveBot.js";
@@ -47,7 +47,7 @@ import { resolveDiscordStartInteraction } from "./discordStart.js";
 import { parseCliChain, interactiveChainKinds } from "./providers/selection.js";
 import { deriveConversationOwnerKey } from "./conversationOwnerKey.js";
 import { ScheduledRoutineRunner, buildScheduledInteractiveTurn } from "./scheduledRoutines.js";
-import { RunContinuationRunner, buildDiscordRunContinuationTurn, cancelPendingRunContinuationsForChat } from "./runContinuation.js";
+import { RunContinuationRunner, buildDiscordRunContinuationTurn } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
 
 import { nativeActorIds } from "./interactiveEnv.js";
@@ -115,12 +115,17 @@ let scheduledRoutineRunner: ScheduledRoutineRunner | null = null;
 let runContinuationRunner: RunContinuationRunner | null = null;
 // ── DiscordClient ─────────────────────────────────────────────────────────────
 
+const updatesInFlight = new Set<Promise<void>>();
+const UPDATE_REFUSAL = "Workspace update in progress. Please try again after the update completes.";
 const client = new DiscordClient({
   token,
   applicationId,
   guildId: process.env.DISCORD_GUILD_ID,
   onUpdate: (update: DiscordUpdate) => {
-    handleDiscordUpdate(update).catch((err) => console.error("[discord-interactive] update handling failed", err));
+    if (isShutdownRequested()) return;
+    const operation = handleDiscordUpdate(update).catch((err) => console.error("[discord-interactive] update handling failed", err));
+    updatesInFlight.add(operation);
+    void operation.then(() => updatesInFlight.delete(operation), () => updatesInFlight.delete(operation));
   },
   onReady: () => {
     if (isShutdownRequested()) return;
@@ -366,6 +371,11 @@ async function handleMessage(d: any): Promise<void> {
 
   const turn = adaptDiscordMessage(d, "discord:interactive");
   if (!turn) return;
+  const stop = content.toLowerCase() === "/stop" || content.toLowerCase() === "/cancel";
+  if (!stop && !rolloutAllowsNativeDispatch(db.raw)) {
+    await client.sendMessage({ chat_id: channelId, text: UPDATE_REFUSAL });
+    return;
+  }
 
   await dispatchInteractiveTurnWithFallback(turn, {
     engines,
@@ -384,6 +394,11 @@ async function handleMessage(d: any): Promise<void> {
 
 // ── Interaction handler ───────────────────────────────────────────────────────
 
+async function refuseInteraction(d: any): Promise<void> {
+  await client.answerCallbackQuery({ interaction_id: d.id, interaction_token: d.token, type: 4,
+    data: { content: UPDATE_REFUSAL, flags: 64 } });
+}
+
 async function handleInteraction(d: any): Promise<void> {
   const interactionType = d.type as number;
 
@@ -392,6 +407,7 @@ async function handleInteraction(d: any): Promise<void> {
     const userId = String(d.member?.user?.id ?? d.user?.id ?? "");
     if (!allowedUserIds.has(userId)) return;
     const channelId = String(d.channel_id ?? "");
+    if (!rolloutAllowsNativeDispatch(db.raw)) { await refuseInteraction(d); return; }
     if (customId.startsWith("queue_mode:")) {
       const value = customId.slice("queue_mode:".length);
       if (!isBusyMessageModeSelection(value)) return;
@@ -422,6 +438,12 @@ async function handleInteraction(d: any): Promise<void> {
     if (!allowedUserIds.has(userId)) return;
 
     const channelId = String(d.channel_id ?? "");
+    const readOnly = commandName === "queue_mode" ||
+      (commandName === "cli" && !d.data?.options?.find((o: any) => o.name === "to")?.value);
+    if (commandName !== "stop" && !readOnly && !rolloutAllowsNativeDispatch(db.raw)) {
+      await refuseInteraction(d);
+      return;
+    }
 
     if (commandName === "queue_mode") {
       const effective = resolveLaneBusyMessageMode(db, "discord:interactive", channelId, busyMessageMode);
@@ -473,6 +495,10 @@ async function handleInteraction(d: any): Promise<void> {
         interaction_token: d.token,
         type: 5,
       }).catch((err) => console.warn("[discord-interactive] /start ACK failed", err));
+      if (!rolloutAllowsNativeDispatch(db.raw)) {
+        await client.sendMessage({ chat_id: channelId, text: UPDATE_REFUSAL });
+        return;
+      }
       await dispatchInteractiveTurnWithFallback(resolution.turn, {
         engines,
         fallbackChain,
@@ -502,9 +528,9 @@ async function handleInteraction(d: any): Promise<void> {
       attachments: [],
     };
 
-    if (commandName === "reset") {
-      clearInteractiveFallbackState(fallbackChain, chatKey);
-      cancelPendingRunContinuationsForChat(db, "discord:interactive", chatKey, "session reset by user");
+    if (commandName !== "stop" && !readOnly && !rolloutAllowsNativeDispatch(db.raw)) {
+      await client.sendMessage({ chat_id: channelId, text: UPDATE_REFUSAL });
+      return;
     }
     await dispatchInteractiveTurnWithFallback(turn, {
       engines,
@@ -526,7 +552,7 @@ const shutdown = async (signal: string) => {
   runContinuationRunner?.stop();
   client.destroy();
   const containment = shutdownCliProcessesAndWait();
-  await Promise.all([containment, startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
+  await Promise.all([containment, startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait(), Promise.allSettled(updatesInFlight)]);
   db.close();
   process.exit(0);
 };

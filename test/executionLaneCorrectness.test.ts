@@ -4,6 +4,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { openDb } from "../src/db.js";
+import { admitInteractivePolledUpdate, dispatchInteractivePollReceipt, recoverReceivedInteractivePollReceipts } from "../src/telegramPollAdmission.js";
+import { adaptTelegramUpdate, EVENT_RECEIPT_CORRELATION_PREFIX } from "../src/interactiveIngress.js";
+import { readScratch, writeScratch } from "../src/scratchpad.js";
+import { IDLE_UPGRADE_FENCE_KEY } from "../src/rolloutAdmissionGate.js";
 import { BridgeEngine } from "../src/engine.js";
 import { executionLaneCoordinator } from "../src/executionLaneCoordinator.js";
 import { runCli, shutdownCliProcessesAndWait } from "../src/cli.js";
@@ -699,6 +703,60 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     expect(prompts).toEqual(["original after restart\n\naddition after restart"]);
     expect(db.pendingMsgCount("telegram:interactive", "100:7")).toBe(0);
     db.close(); rmSync(path, { force: true }); rmSync("/tmp/original-after-restart", { force: true }); rmSync("/tmp/addition-after-restart", { force: true });
+  });
+
+  it.each([false,true])("reset gate closure (after admission=%s) preserves exact pending/session authority", async (afterAdmission) => {
+    const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: "rollout-reset" });
+    const c = client(); const chatKey = "100:7", lane = JSON.stringify(["telegram:interactive",chatKey]);
+    setCursorSession(db,chatKey,"prior-session");
+    let release!: () => void, entered!: () => void;
+    const held = new Promise<void>(r=>{release=r;});const ready=new Promise<void>(r=>{entered=r;});
+    const runCli = vi.fn().mockResolvedValueOnce(cursorResult("already accepted", "prior-session")).mockResolvedValueOnce(cursorResult("successor", "successor-session"));
+    const engine = new BridgeEngine(options("cursor", { onAfterExecute: async () => { entered(); await held; } }), db,c,cliExec({runCli}));
+    const active = engine.handleMessages([message("accepted",7)]);
+    let reset: Promise<unknown> | undefined;
+    try {
+      await ready;
+      const identity = { surfaceIdentity: "telegram:interactive", chatKey };
+      const lock = db.raw.prepare("SELECT service_id,run_id,acquisition_id,admitted_run_id FROM execution_locks WHERE surface=? AND chat_key=?").get(identity.surfaceIdentity,chatKey) as {service_id:string;run_id:string;acquisition_id:string;admitted_run_id:string};
+      const notes = writeScratch(db.raw, identity, {runId:lock.admitted_run_id, serviceId:lock.service_id, laneRunId:lock.run_id, acquisitionId:lock.acquisition_id, provider:"cursor"},0,"Retain this working note.");
+      if (afterAdmission) db.enqueueMsg("telegram:interactive",chatKey,{prompt:"retained pending",chatId:100,chatType:"private",threadId:7});
+      const coordinator=executionLaneCoordinator(db,"telegram:interactive");
+      const update={update_id:17,message:{...message("/reset",7),message_id:17}};
+      const receipt=admitInteractivePolledUpdate(db,"codex",update).receipt;
+      reset=dispatchInteractivePollReceipt(db,receipt,async (accepted,onDeferred,id)=>{
+        if(!afterAdmission) db.setSetting(IDLE_UPGRADE_FENCE_KEY,"closed"); // after exact dispatch claim
+        const turn=adaptTelegramUpdate(accepted,identity.surfaceIdentity,chatKey)!;
+        const operation=engine.handleInteractiveTurn({...turn,scheduledOccurrenceKey:EVENT_RECEIPT_CORRELATION_PREFIX+id});
+        onDeferred(operation); await operation;
+      });
+      if(afterAdmission){
+        await waitForCondition(()=>coordinator.isResetting(lane));
+        db.setSetting(IDLE_UPGRADE_FENCE_KEY,"closed");
+      } else {
+        await waitForCondition(()=>coordinator.isResetting(lane)||c.sendMessage.mock.calls.some((call:any[])=>String(call[0].text).includes("update")));
+        expect(coordinator.isResetting(lane)).toBe(false);
+      }
+      release(); await active; await reset;
+      expect(db.pendingMsgCount("telegram:interactive",chatKey)).toBe(afterAdmission?1:0);
+      expect(getCursorSession(db,chatKey)).toBe("prior-session");
+      expect(readScratch(db.raw,identity)).toEqual(notes);
+      expect(c.sendMessage.mock.calls.some((call:any[])=>/update/i.test(String(call[0].text))&&/reset|not started/i.test(String(call[0].text)))).toBe(true);
+      expect(c.sendMessage.mock.calls.some((call:any[])=>String(call[0].text).includes("session reset."))).toBe(false);
+      expect(runCli).toHaveBeenCalledTimes(1);
+      expect(db.getEventReceipt(receipt.id)?.status).toBe("failed");
+      db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      const replay = vi.fn(async()=>undefined);
+      await recoverReceivedInteractivePollReceipts(db,replay);
+      expect(replay).not.toHaveBeenCalled();
+      if(afterAdmission){
+        expect(await engine.recoverPendingQueue(chatKey)).toBe(true);
+        expect(runCli).toHaveBeenCalledTimes(2);
+        expect(db.pendingMsgCount("telegram:interactive",chatKey)).toBe(0);
+        expect(getCursorSession(db,chatKey)).toBe("successor-session");
+        expect(readScratch(db.raw,identity)).toEqual(notes);
+      }
+    }finally{release();await active.catch(()=>undefined);await reset?.catch(()=>undefined);db.close();}
   });
 
   it("keeps /reset fenced through delayed finalisation before allowing a new acquisition", async () => {

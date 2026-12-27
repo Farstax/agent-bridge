@@ -187,3 +187,26 @@ checks actual direct sockets against a managed receipt fixture. Contain/Offline
 require joined started work in this abstract model. The deployed owner must
 still prove real process/launch quiescence and its existing bounded shutdown
 policy; neither this model nor socket tests prove vendor delivery after a crash.
+
+**Native reset and Discord direct ingress.** RolloutFence ResetStart/ResetFinish/
+ResetPartial model the reset path without a pre-existing cancellation. The
+existing immediate write transaction evaluates the shared receipt/legacy gate
+before `containExecution` synchronously fences and initiates cancellation. Its
+promise is joined outside that transaction. Later lane acquisition and queue/
+continuation/provider-session/scratch mutation are separately admitted; the
+existing discard transaction commits the final reset before removing queued
+attachment files. Closed gate before containment leaves the active Run alone;
+closure between already-admitted containment and final mutation truthfully
+refuses the incomplete reset, preserving pending/session/note state and never
+replaying a destructive command against the successor. `executionLaneCorrectness.test.ts`
+observes exact active/partial boundaries and a successor after reopening.
+`discordRolloutProcess.test.ts` uses the real gateway/REST path with hermetic
+transport, verifies authenticated refusal before deferred ACK and after an ACK
+or passive history-fetch race, active Stop and shutdown joining. This is not
+proof for escalation of a pre-existing augment/interrupt cancellation: that
+old `_cancelLane(...,"stop")` path performs its own attachment-cleanup and
+local cancellation transition and cannot be wrapped in another write transaction.
+Its existing open-gate behaviour remains; the closure race there, actual shared
+management mutations (provider selection, busy mode, model/effort), native
+metadata/launch quiescence, and the root transaction owner remain activation
+blockers. No new reset receipt or replay path is introduced.
