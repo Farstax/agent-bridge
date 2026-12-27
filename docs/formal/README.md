@@ -384,3 +384,13 @@ depth 21, with no violations. Removing the interactive join guard produced an
 OfflineDirectJoined counterexample (2,297 generated / 931 distinct, depth 9).
 This is a bounded assertion of the prospective rollout contract, not evidence
 that the current deployer can safely activate the gate across every writer.
+
+Native reset admission now distinguishes initiating existing synchronous
+containment under the gate from later atomic queue/session mutation; closure
+between them permits partial disposition, not another reset. The pinned TLC
+RolloutFence model checked 44,056 generated / 12,336 distinct states, depth 23,
+with no violation. Removing ResetStart's gate gives NoAdmissionUnderGate at
+18/17 generated/distinct, depth 3; removing ResetFinish's gate gives the same
+invariant at 170/102, depth 4. This model covers the reset path without an
+already-in-progress augment/interrupt cancellation escalation. That distinct
+existing path and deployment whole-writer containment still need separate proof.

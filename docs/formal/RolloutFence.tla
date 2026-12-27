@@ -2,15 +2,15 @@
 EXTENDS FiniteSets, TLC
 CONSTANT Roles, InteractiveRole
 VARIABLES fences, writers, phase, offlineTouched, accepted, gateOpen, earlyAdmission, legacy,
-          nativeReceipt, nativeSeen, earlyNativeRelease, earlyNativeClaim, direct, notification
+          nativeReceipt, nativeSeen, earlyNativeRelease, earlyNativeClaim, direct, notification, reset
 rolloutVars == <<fences, writers, phase, offlineTouched, accepted, gateOpen, earlyAdmission, legacy>>
 nativeVars == <<nativeReceipt, nativeSeen, earlyNativeRelease, earlyNativeClaim>>
-directVars == <<direct, notification>>
+directVars == <<direct, notification, reset>>
 vars == <<rolloutVars, nativeVars, directVars>>
 Init == /\ fences = {} /\ writers = Roles /\ phase = "admitting"
         /\ offlineTouched = FALSE /\ accepted = FALSE /\ gateOpen = TRUE /\ earlyAdmission = FALSE /\ legacy \in BOOLEAN
         /\ nativeReceipt = "received" /\ nativeSeen = FALSE /\ earlyNativeRelease = FALSE /\ earlyNativeClaim = FALSE
-        /\ direct = "absent" /\ notification = "absent"
+        /\ direct = "absent" /\ notification = "absent" /\ reset = "absent"
 CloseGate == /\ phase = "admitting" /\ gateOpen /\ gateOpen' = FALSE
              /\ UNCHANGED <<fences, writers, phase, offlineTouched, accepted, earlyAdmission, legacy>> /\ UNCHANGED <<nativeVars, directVars>>
 Fence(r) == /\ phase = "admitting" /\ ~gateOpen /\ r \in Roles \ fences /\ fences' = fences \cup {r}
@@ -23,7 +23,7 @@ WriterStarts(r) == /\ gateOpen /\ r \in Roles /\ (~legacy \/ r \notin fences) /\
                    /\ earlyAdmission' = (earlyAdmission \/ ~gateOpen)
                    /\ UNCHANGED <<fences, phase, offlineTouched, accepted, gateOpen, legacy>> /\ UNCHANGED <<nativeVars, directVars>>
 Contain(r) == /\ phase = "containing" /\ r \in writers /\ writers' = writers \ {r}
-              /\ (r = InteractiveRole => (direct # "started" /\ notification # "sending"))
+              /\ (r = InteractiveRole => (direct # "started" /\ notification # "sending" /\ reset # "started"))
               /\ UNCHANGED <<fences, phase, offlineTouched, accepted, gateOpen, earlyAdmission, legacy>> /\ UNCHANGED <<nativeVars, directVars>>
 ContainmentFails == /\ phase = "containing" /\ writers # {} /\ phase' = "unsafe"
                     /\ UNCHANGED <<fences, writers, offlineTouched, accepted, gateOpen, earlyAdmission, legacy>> /\ UNCHANGED <<nativeVars, directVars>>
@@ -60,20 +60,31 @@ NativeOwn == /\ gateOpen /\ nativeReceipt = "dispatching" /\ nativeReceipt' = "o
 \* that marker. Shutdown joins already-started work, even if the peer leaves.
 DirectAccept == /\ gateOpen /\ InteractiveRole \in writers /\ direct = "absent" /\ direct' = "accepted"
                 /\ earlyAdmission' = (earlyAdmission \/ ~gateOpen)
-                /\ UNCHANGED <<nativeVars, notification, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
+                /\ UNCHANGED <<nativeVars, notification, reset, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
 DirectStart == /\ gateOpen /\ InteractiveRole \in writers /\ direct = "accepted" /\ direct' = "started"
                /\ earlyAdmission' = (earlyAdmission \/ ~gateOpen)
-               /\ UNCHANGED <<nativeVars, notification, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
+               /\ UNCHANGED <<nativeVars, notification, reset, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
 DirectRefuse == /\ ~gateOpen /\ direct = "accepted" /\ direct' = "refused"
-                /\ UNCHANGED <<nativeVars, notification, rolloutVars>>
+                /\ UNCHANGED <<nativeVars, notification, reset, rolloutVars>>
 DirectFinish == /\ direct = "started" /\ direct' = "settled"
-                /\ UNCHANGED <<nativeVars, notification, rolloutVars>>
+                /\ UNCHANGED <<nativeVars, notification, reset, rolloutVars>>
 NotifyStart == /\ gateOpen /\ InteractiveRole \in writers /\ notification = "absent" /\ notification' = "sending"
                /\ earlyAdmission' = (earlyAdmission \/ ~gateOpen)
-               /\ UNCHANGED <<nativeVars, direct, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
+               /\ UNCHANGED <<nativeVars, direct, reset, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
 NotifyFinish == /\ notification = "sending" /\ notification' = "settled"
-                /\ UNCHANGED <<nativeVars, direct, rolloutVars>>
-Next == CloseGate \/ (\E r \in Roles: Fence(r) \/ WriterStarts(r) \/ Contain(r)) \/ AdmissionFails \/ Stop \/ ContainmentFails \/ Offline \/ Verify \/ Accept \/ Rollback \/ RollbackFails \/ Release \/ NativeClaim \/ NativeRefuse \/ NativeJoin \/ NativeRequeue \/ NativeOwn \/ DirectAccept \/ DirectStart \/ DirectRefuse \/ DirectFinish \/ NotifyStart \/ NotifyFinish \/ (phase \in {"aborted", "unsafe", "released"} /\ UNCHANGED vars)
+                /\ UNCHANGED <<nativeVars, direct, reset, rolloutVars>>
+\* A native reset with no existing cancellation: admission of exact local
+\* containment and later queue/session mutation are distinct. A closure
+\* between them gives partial disposition; it never restarts the reset.
+ResetStart == /\ gateOpen /\ InteractiveRole \in writers /\ reset = "absent" /\ reset' = "started"
+              /\ earlyAdmission' = (earlyAdmission \/ ~gateOpen)
+              /\ UNCHANGED <<nativeVars, direct, notification, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
+ResetFinish == /\ gateOpen /\ reset = "started" /\ reset' = "settled"
+               /\ earlyAdmission' = (earlyAdmission \/ ~gateOpen)
+               /\ UNCHANGED <<nativeVars, direct, notification, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
+ResetPartial == /\ ~gateOpen /\ reset = "started" /\ reset' = "partial"
+                /\ UNCHANGED <<nativeVars, direct, notification, rolloutVars>>
+Next == CloseGate \/ (\E r \in Roles: Fence(r) \/ WriterStarts(r) \/ Contain(r)) \/ AdmissionFails \/ Stop \/ ContainmentFails \/ Offline \/ Verify \/ Accept \/ Rollback \/ RollbackFails \/ Release \/ NativeClaim \/ NativeRefuse \/ NativeJoin \/ NativeRequeue \/ NativeOwn \/ DirectAccept \/ DirectStart \/ DirectRefuse \/ DirectFinish \/ NotifyStart \/ NotifyFinish \/ ResetStart \/ ResetFinish \/ ResetPartial \/ (phase \in {"aborted", "unsafe", "released"} /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ fences \subseteq Roles /\ writers \subseteq Roles
           /\ phase \in {"admitting", "aborted", "containing", "offline", "verifying", "healthy", "rollbackHealthy", "unsafe", "released"}
@@ -82,6 +93,7 @@ TypeOK == /\ fences \subseteq Roles /\ writers \subseteq Roles
           /\ nativeSeen \in BOOLEAN /\ earlyNativeRelease \in BOOLEAN /\ earlyNativeClaim \in BOOLEAN
           /\ direct \in {"absent", "accepted", "started", "refused", "settled"}
           /\ notification \in {"absent", "sending", "settled"}
+          /\ reset \in {"absent", "started", "settled", "partial"}
 OfflineExclusive == phase = "offline" => fences = Roles /\ writers = {}
 UnsafeRetainsFence == phase = "unsafe" => fences = Roles
 AcceptedOnlyAfterOffline == accepted => offlineTouched
@@ -90,5 +102,5 @@ GateClosedThroughVerification == phase \in {"containing","offline","verifying","
 NoNativeReleaseBeforeJoin == ~earlyNativeRelease
 NoNativeClaimUnderGate == ~earlyNativeClaim
 ReleasedNativeMarkerClear == nativeReceipt = "received" => ~nativeSeen
-OfflineDirectJoined == phase = "offline" => (direct # "started" /\ notification # "sending")
+OfflineDirectJoined == phase = "offline" => (direct # "started" /\ notification # "sending" /\ reset # "started")
 =============================================================================

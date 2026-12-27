@@ -342,10 +342,6 @@ export async function resumeCapacityHeldQueue(
   return false;
 }
 
-export function clearInteractiveFallbackState(chain: ProviderFallbackChain, chatKey: string): void {
-  chain.resetToHead(chatKey);
-}
-
 export { capacityWaitNotice } from "./providers/capacityRetryTiming.js";
 
 export function applyManualCliSwitchHandoff(db: BridgeDb, identity: ConversationIdentity, newCli: CliKind): void {
@@ -459,7 +455,6 @@ export function dispatchInteractiveTurnWithFallback(
   turn: InteractiveTurnInput,
   deps: InteractiveDispatchDeps,
 ): Promise<ExecutionOutcome> {
-  if (isResetTurn(turn)) clearInteractiveFallbackState(deps.fallbackChain, turn.chatKey);
   const { engine, routing } = interactiveRoute({ surfaceIdentity: turn.surfaceIdentity, chatKey: turn.chatKey }, deps, turn.scheduledOccurrenceKey);
   return (async (): Promise<ExecutionOutcome> => {
     const contextualTurn = await loadPassiveContext(turn, engine);
@@ -550,11 +545,6 @@ export function dispatchInteractiveWithFallback(
   const turn = adaptTelegramUpdate(update, "telegram:interactive", chatKey);
   if (!turn) return Promise.resolve("failed");
   return dispatchInteractiveTurnWithFallback(turn, { ...deps, legacyUpdate: update });
-}
-
-function isResetTurn(turn: InteractiveTurnInput): boolean {
-  const command = turn.text.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
-  return command === "/reset" || command.startsWith("/reset@");
 }
 
 export function dispatchClaimedInteractiveWithFallback(
