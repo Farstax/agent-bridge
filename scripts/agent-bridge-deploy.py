@@ -48,6 +48,7 @@ SUDO = "/usr/bin/sudo"
 JOURNALCTL = "/usr/bin/journalctl"
 ROLLOUT_CONFIG = Path("/etc/agent-bridge/rollout.conf")
 PROTECTED_APPLIANCE_ROOT = Path("/opt/agent-bridge")
+PROTECTED_CONTROL_UNIT = Path("/etc/systemd/system/agent-bridge-control-plane-agent.service")
 SENTINEL_CLEAR = "/usr/local/sbin/rollout-sentinel-clear"
 ACCEPTED_FENCE_RELEASE_FAILED = "STATE: ACCEPTED_IDLE_FENCE_RELEASE_FAILED"
 FENCE_RECOVERY_INTERVAL = "15min"
@@ -1966,12 +1967,40 @@ def validate_durable_handoff_manifest(archive: Path, commit: str, sha256: str, e
     return VERIFIED_MANIFESTS[sha256]
 
 
+def integrated_protected_owner_present() -> bool:
+    # The OSS release root itself is shared by standalone installations.
+    # Existing Platform-owned artifacts/host identity are the discriminator;
+    # any partial or dangling ownership evidence requires the real guard.
+    paths = (PROTECTED_APPLIANCE_ROOT/"PLATFORM-APPLIANCE-MANIFEST.json",
+             PROTECTED_APPLIANCE_ROOT/"src/appliance/protected-desk-runtime.py",
+             ROLLOUT_CONFIG.parent/"workspace.env",
+             ROLLOUT_CONFIG.parent/"agent-bridge.env",
+             ROLLOUT_CONFIG.parent/"appliance-credential",
+             PROTECTED_CONTROL_UNIT)
+    for path in paths:
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            parent=path.parent
+            while True:
+                try:
+                    parent.lstat()
+                    validate_root_directory(parent)
+                    break
+                except FileNotFoundError:
+                    if parent==parent.parent: raise
+                    parent=parent.parent
+    return False
+
+
 @contextmanager
 def first_adoption_guard(archive: Path, commit: str, sha256: str):
     # Outer lock precedes both OSS locks. If the narrowing observation
     # changes before acquisition, the recheck under the deploy lock refuses
     # first entry rather than silently selecting legacy.
-    if managed_rollout_owner_present(True) or not retained_prior_supports_managed_transaction():
+    if (managed_rollout_owner_present(True) or not integrated_protected_owner_present()
+            or not retained_prior_supports_managed_transaction()):
         yield None
         return
     verified=validate_durable_handoff_manifest(archive,commit,sha256,configured_value(ROLLOUT_CONFIG,"environment"))
@@ -3464,7 +3493,7 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
             with first_adoption_guard(archive,commit,sha256) as adoption_fd, handoff_deployment_lock(True,adoption_fd) as managed_owner:
                 if managed_owner is None:
                     require_existing_upgrade_current(True)
-                    if retained_prior_supports_managed_transaction():
+                    if integrated_protected_owner_present() and retained_prior_supports_managed_transaction():
                         verified=validate_durable_handoff_manifest(archive,commit,sha256,configured_value(ROLLOUT_CONFIG,"environment"))
                         if verified["_managed_transaction_api5"]:
                             fail("managed adoption blocked: retry exact handoff with verified Platform guard")
@@ -3929,7 +3958,7 @@ def run_deployment(archive: Path, approval: Path | None, owner_request: Path | N
         return _run_deployment(archive, approval, owner_request, accepted_reference)
     with exclusive_deployment_lock(production):
         require_existing_upgrade_current(production)
-        if production and retained_prior_supports_managed_transaction():
+        if production and integrated_protected_owner_present() and retained_prior_supports_managed_transaction():
             commit,sha256,_=validate_archive(archive,None,datetime.now(timezone.utc),True,
                 configured_value(ROLLOUT_CONFIG,"environment"),RELEASE_STAGE_HELPER)
             if VERIFIED_MANIFESTS[sha256]["_managed_transaction_api5"]:

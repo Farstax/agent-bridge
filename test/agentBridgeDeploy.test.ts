@@ -296,8 +296,30 @@ spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.
 root=Path(sys.argv[2]); candidate=Path(sys.argv[3]); commit=sys.argv[4]; sha=sys.argv[5]; old=Path(sys.argv[6]); oldsha=sys.argv[7]
 m.RELEASE_STAGE_HELPER=Path("scripts/release-stage.py").resolve()
 m.ROLLOUT_CONFIG=root/"rollout.conf"; m.ROLLOUT_CONFIG.write_text("environment=fixture\n")
-state={"managed":False,"prior":False,"capable":False}; acquired=[]
+# Actual absence and partial/dangling marker readback. Substitute only
+# private root locations/trust for this unprivileged fixture.
+m.PROTECTED_APPLIANCE_ROOT=root/"appliance"; m.PROTECTED_CONTROL_UNIT=root/"control.service"
+original_trust=m.validate_root_directory
+def fixture_trust(path):
+    assert path.is_dir() and not path.is_symlink()
+m.validate_root_directory=fixture_trust
+assert not m.integrated_protected_owner_present()
+m.PROTECTED_APPLIANCE_ROOT.mkdir()
+manifest=m.PROTECTED_APPLIANCE_ROOT/"PLATFORM-APPLIANCE-MANIFEST.json"
+manifest.symlink_to(root/"absent-target")
+assert m.integrated_protected_owner_present(); manifest.unlink()
+workspace=m.ROLLOUT_CONFIG.parent/"workspace.env"; workspace.write_text("malformed")
+assert m.integrated_protected_owner_present(); workspace.unlink()
+for name in ("agent-bridge.env","appliance-credential"):
+    marker=m.ROLLOUT_CONFIG.parent/name; marker.symlink_to(root/"missing")
+    assert m.integrated_protected_owner_present(); marker.unlink()
+m.PROTECTED_CONTROL_UNIT.write_text("partial")
+assert m.integrated_protected_owner_present(); m.PROTECTED_CONTROL_UNIT.unlink()
+assert not m.integrated_protected_owner_present()
+m.validate_root_directory=original_trust
+state={"managed":False,"prior":False,"capable":False,"integrated":True}; acquired=[]
 m.managed_rollout_owner_present=lambda _:state["managed"]
+m.integrated_protected_owner_present=lambda:state["integrated"]
 m.retained_prior_supports_managed_transaction=lambda:state["prior"]
 def platform_guard():
     fd=os.open(root/"outer.lock",os.O_CREAT|os.O_RDWR,0o600)
@@ -306,7 +328,9 @@ m.load_pinned_protected_desk_projection=lambda:("1"*64,{"protectedRootTransferAp
     {"acquire_installed_protected_adoption_guard":platform_guard} if state["capable"] else {})
 with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
 assert acquired==[]
-state["prior"]=True
+state["prior"]=True; state["integrated"]=False
+with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
+state["integrated"]=True
 with m.first_adoption_guard(old,"a"*40,oldsha) as fd: assert fd is None
 assert acquired==[]
 try:
@@ -349,7 +373,9 @@ m._run_deployment=lambda *_:"legacy fixture"
 os.environ.pop("AGENT_BRIDGE_DEPLOY_TEST",None)
 state["prior"]=False
 assert m.run_deployment(candidate,None)=="legacy fixture"
-state["prior"]=True
+state["prior"]=True; state["integrated"]=False
+assert m.run_deployment(candidate,None)=="legacy fixture"
+state["integrated"]=True
 assert m.run_deployment(old,None)=="legacy fixture"
 try: m.run_deployment(candidate,None)
 except RuntimeError as error: assert "existing --handoff" in str(error)

@@ -236,6 +236,7 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
     const releases = join(root, "releases"), etc = join(root, "etc"), workspace = join(root, "workspace");
     const candidate = "a".repeat(40), previous = "b".repeat(40);
     const dbPath = join(workspace, "interactive.sqlite");
+    const composedDb = join(workspace, "composed.sqlite");
     const entry = "dist/acpServer/stdio.js";
     try {
       mkdirSync(join(releases, candidate), { recursive: true });
@@ -244,6 +245,12 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
       writeFileSync(join(etc, "passwd"), "root:x:0:0:root:/root:/bin/sh\nfixture:x:" + process.getuid!() + ":" + process.getgid!() + ":fixture:" + workspace + ":/bin/sh\n");
       writeFileSync(join(etc, "group"), "root:x:0:\nfixture:x:" + process.getgid!() + ":\n");
       openDb(dbPath, { databaseRole: "interactive" }).close();
+      const composed = openDb(composedDb, { databaseRole: "interactive" });
+      try {
+        composed.setSetting("agent_bridge_installation_id", "fixture-composed");
+        composed.setSetting("agent_bridge_database_provenance", JSON.stringify({ schemaVersion: 1, source: "fresh-install",
+          installationId: "fixture-composed", role: "interactive", path: composedDb }));
+      } finally { composed.close(); }
       execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "--outDir", join(releases, candidate, "dist"),
         "--declaration", "false", "--declarationMap", "false", "--sourceMap", "false"],
       { cwd: process.cwd(), timeout: 90_000, encoding: "utf8" });
@@ -254,16 +261,21 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
         writeFileSync(join(path, "package.json"), JSON.stringify({ type: "module", version }));
         const bytes = readFileSync(join(path, entry));
         writeFileSync(join(path, "manifest.json"), JSON.stringify({
-          schema_version: 1, commit, release: { tag: "release-2026.12.27-1", compatibility_version: version },
+          schema_version: 1, commit, build_strategy: "compiled", release: { tag: "release-2026.12.27-1", compatibility_version: version },
           files: [{ path: entry, type: "file", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }],
         }));
         symlinkSync(join(process.cwd(), "node_modules"), join(path, "node_modules"));
+        cpSync("src", join(path, "src"), { recursive: true });
+        mkdirSync(join(path, "scripts"));
+        for (const name of ["rollout-agent-bridge.sh", "release-activate.py", "rollout-restore.py", "rollout-acceptance.py", "rollout-db.ts", "rollout-db-impl.ts"]) {
+          cpSync(join("scripts",name), join(path,"scripts",name));
+        }
       }
       const request = (id: number, method: string, params: object) => JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
       const wire = request(1, "initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
         + request(2, "session/new", { cwd: workspace, mcpServers: [] });
       const python = String.raw`
-import hashlib,importlib.util,json,os,pathlib,subprocess,sys,tempfile,uuid
+import hashlib,importlib.util,json,os,pathlib,subprocess,sys,tempfile,uuid,shutil,stat,pwd
 node,root,uid,gid,candidate,previous,wire,module_path=sys.argv[1:]
 spec=importlib.util.spec_from_file_location("deployer",module_path)
 owner=importlib.util.module_from_spec(spec);spec.loader.exec_module(owner)
@@ -348,6 +360,129 @@ def launch(case,commit,phase="verifying",transaction=None,use_caller=False):
         subprocess.run(["/usr/bin/systemctl","stop",unit],capture_output=True,timeout=10,check=False)
         if subprocess.run(["/usr/bin/systemctl","is-active","--quiet",unit],timeout=5,check=False).returncode==0:
             raise SystemExit("fixture unit still active")
+def composed_acceptance():
+    # This extra fixture runs the actual receipt owner, real SQLite
+    # checkpoint/backup/migrate tools, production verification callable,
+    # real nonroot systemd ACP and comparator. The compiled fixture has
+    # external dependency links: artifact verification and installed
+    # Platform/systemd inventory are the explicit synthetic boundaries.
+    with tempfile.TemporaryDirectory(prefix="bridge-composed-",dir="/run") as scratch:
+        private=pathlib.Path(scratch); private.chmod(0o755)
+        composed_root=private/"releases"; shutil.copytree(releases,composed_root,symlinks=True)
+        node_path=str(pathlib.Path(node).resolve())
+        candidate_root=composed_root/candidate; previous_root=composed_root/previous
+        # The root-owned fixture source files are copied from the exact
+        # checkout. Dependencies remain the explicitly synthetic artifact seam.
+        stage=private/"stage.py"; shutil.copyfile(pathlib.Path(module_path).with_name("release-stage.py"),stage); stage.chmod(0o500)
+        owner.RELEASE_STAGE_HELPER=stage
+        log=private/"logs"; log.mkdir(mode=0o700); backup=private/"backup"; backup.mkdir(mode=0o700)
+        config=etc/"agent-bridge/rollout.conf"; config.write_text("fixture\n"); config.chmod(0o600)
+        shutil.rmtree(receipt.parent) # only our preceding synthetic receipt directory
+        lockdir=private/"locks"; lockdir.mkdir(mode=0o700)
+        subprocess.run(["/usr/bin/mount","--bind",str(lockdir),"/run/lock"],check=True,timeout=5)
+        try:
+            owner.DEPLOY_LOCK=pathlib.Path("/run/lock/agent-bridge-deploy.lock")
+            owner.ROLLOUT_LOCK=pathlib.Path("/run/lock/agent-bridge-rollout.lock")
+            path=workspace/"composed.sqlite"; info=path.stat(); parent=path.parent.stat()
+            role={"databaseIndex":0,"role":"interactive","path":str(path),"mode":stat.S_IMODE(info.st_mode),
+                  "databaseUid":info.st_uid,"databaseGid":info.st_gid,"parentDevice":parent.st_dev,
+                  "parentInode":parent.st_ino,"parentMode":stat.S_IMODE(parent.st_mode),"parentUid":parent.st_uid,"parentGid":parent.st_gid}
+            unit="agent-bridge-bot.service"; composed_current=composed_root/"current"
+            composed_current.unlink(missing_ok=True); composed_current.symlink_to(previous)
+            profile={"config":config,"configSha256":owner.digest(config),"release_root":composed_root,"current":composed_current,
+                "units":[unit],"databases":[str(path)],"values":{"runtime_user":pwd.getpwuid(int(uid)).pw_name,
+                "node_bin":node_path,"log_dir":str(log),"backup_dir":str(backup),"release_stage_sha256":owner.digest(stage)}}
+            binding={"projectionSha256":"1"*64,"platformArtifact":"2"*64,"uid":int(uid),"gid":int(gid),
+                "environment":{"BRIDGE_PROJECT_DIR":str(workspace),"BRIDGE_ACP_WORKSPACE_ROOT":str(workspace),
+                    "DB_PATH":str(path),"NODE_BIN":node_path,"BRIDGE_CURRENT_RELEASE_DIR":str(composed_current),
+                    "AGENT_BRIDGE_INSTALLATION_ID":"fixture-composed","INTERACTIVE_CLI_CHAIN":"codex,claude","INTERACTIVE_DEFAULT_CLI":"codex"}}
+            inventory={"roles":[role],"resolvingUnits":{str(path):[unit]},"primaryByUnit":{unit:str(path)},"autonomyByUnit":{},"auxiliaryUnits":[]}
+            artifacts={commit:owner.digest(composed_root/commit/"manifest.json") for commit in (candidate,previous)}
+            def fixture_artifact(_stage,root,commit,digest):
+                release=root/commit; manifest=json.loads((release/"manifest.json").read_text())
+                assert manifest["commit"]==commit and owner.digest(release/"manifest.json")==digest==artifacts[commit]
+                entry=manifest["files"][0]; assert owner.digest(release/entry["path"])==entry["sha256"]
+                return release
+            owner.verify_immutable_retained_release=fixture_artifact
+            owner.verify_prior_helper_cohort=lambda _profile,commit,**_:artifacts[commit]
+            owner.verified_receipt_candidate=lambda _profile,record:fixture_artifact(None,composed_root,record["candidateCommit"],record["artifactSha256"])
+            owner.read_protected_desk_binding=lambda *_:binding
+            owner.read_managed_inventory=lambda *_a,**_kw:inventory
+            owner.managed_idle_readback=lambda *_a,**_kw:(0,{"roles":[{"dbPath":str(path),"fenced":False}]})
+            # Existing exact helper validates immutable file ownership for
+            # its private source. Fixture source is root-owned read-only.
+            for release in (candidate_root,previous_root):
+                for name in ("rollout-agent-bridge.sh","rollout-restore.py","rollout-acceptance.py","release-activate.py"):
+                    (release/"scripts"/name).chmod(0o555)
+                (release/"scripts").chmod(0o555); release.chmod(0o555)
+            actual_run=owner.subprocess.run; reject=[True]
+            def fixture_manager(argv,*args,**kwargs):
+                if len(argv)>2 and argv[0]=="/usr/bin/bash" and "managed_offline_database_phase" in argv[2]:
+                    # Product diagnostic output is not the fixture's JSON response.
+                    kwargs["stdout"]=sys.stderr
+                if argv[:3]==["/usr/bin/systemctl","is-active","--quiet"]:
+                    if argv[-1]==unit: return subprocess.CompletedProcess(argv,0)
+                    if argv[-1]=="agent-bridge-outward-capacity.service": return subprocess.CompletedProcess(argv,3)
+                if argv[0]==owner.SYSTEMD_RUN:
+                    argv=[argv[0],"--property=BindReadOnlyPaths="+str(etc)+":/etc",*argv[1:]]
+                    if reject[0]:
+                        argv=[("AGENT_BRIDGE_DESK_ROLLOUT_GENERATION="+"0"*64) if arg.startswith("AGENT_BRIDGE_DESK_ROLLOUT_GENERATION=") else arg for arg in argv]
+                return actual_run(argv,*args,**kwargs)
+            owner.subprocess.run=fixture_manager
+            with owner._deployment_lock_descriptor(private/"outer.lock",True) as outer_fd:
+                with owner._deployment_lock_descriptor(owner.DEPLOY_LOCK,True) as deploy_fd:
+                    with owner._deployment_lock_descriptor(owner.ROLLOUT_LOCK,True) as rollout_fd:
+                        store=owner.RolloutReceiptStore(profile,((owner.DEPLOY_LOCK,deploy_fd),(owner.ROLLOUT_LOCK,rollout_fd)))
+                        real_publish=store._publish; first_published=[]
+                        def assert_first_lock(record,first=False):
+                            if first: owner.require_held_flock(outer_fd); first_published.append(True)
+                            return real_publish(record,first)
+                        store._publish=assert_first_lock
+                        def begin(old,new):
+                            return store.begin(old,new,artifacts[new],dict(inventory,previousCommit=old,
+                                previousArtifactSha256=artifacts[old],candidateCommit=new,artifactSha256=artifacts[new],
+                                protectedDeskRuntime=binding))
+                        begin(previous,candidate)
+                        assert first_published==[True] and store.read()["phase"]=="draining"
+                        manifest=store.private_manifest(); artifact=pathlib.Path(manifest["artifactDir"]); artifact.mkdir(mode=0o700)
+                        restore_owner=owner.staging_module(candidate_root/"scripts/rollout-restore.py")
+                        assert restore_owner.contain_sqlite_writers(os.getpid(),str(artifact/"fixture-containment.json"),
+                            manifest["modeRecord"],False,"","",False,[str(path)],[str(path)])==0
+                        store.advance("contained")
+                        owner.backup_managed_transaction(store,restore_owner)
+                        owner.migrate_managed_transaction(store,restore_owner)
+                        # Synthetic prepared component/activation seam: actual
+                        # stable pointer readback and private app still run.
+                        pointer=composed_current.with_suffix(".next"); pointer.symlink_to(candidate); os.replace(pointer,composed_current)
+                        store.advance("verifying")
+                        restore_owner.unfence_sqlite_files(manifest["modeRecord"],[str(path)])
+                        boundary=owner.datetime.now(owner.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z")
+                        try: owner.accept_managed_started(store,restore_owner,boundary)
+                        except owner.RolloutReceiptError: pass
+                        else: raise AssertionError("refused private initialize accepted receipt")
+                        assert store.read()["phase"]=="verifying" and not (artifact/"acceptance-evidence.json").exists()
+                        reject[0]=False
+                        owner.accept_managed_started(store,restore_owner,boundary)
+                        assert store.read()["phase"]=="accepted" and store.read()["activeCommit"]==candidate
+                        assert json.loads((artifact/"acceptance-evidence.json").read_text())["accepted"] is True
+                        # Actual prior-only early phase, deliberately no backup.
+                        begin(candidate,previous)
+                        manifest=store.private_manifest(); artifact=pathlib.Path(manifest["artifactDir"]); artifact.mkdir(mode=0o700)
+                        restore_owner=owner.staging_module(previous_root/"scripts/rollout-restore.py")
+                        assert restore_owner.contain_sqlite_writers(os.getpid(),str(artifact/"fixture-containment.json"),
+                            manifest["modeRecord"],False,"","",False,[str(path)],[str(path)])==0
+                        store.advance("contained")
+                        owner.run_managed_offline_database_phase(store,restore_owner,"inspect_previous",previous=True)
+                        restore_owner.unfence_sqlite_files(manifest["modeRecord"],[str(path)])
+                        boundary=owner.datetime.now(owner.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z")
+                        owner.accept_managed_started(store,restore_owner,boundary,previous=True)
+                        assert store.read()["phase"]=="accepted" and store.read()["outcome"]=="rolled_back"
+                        assert store.read()["activeCommit"]==candidate and store.read()["backupManifestSha256"] is None
+                        assert json.loads((artifact/"acceptance-evidence.json").read_text())["accepted"] is True
+            owner.subprocess.run=actual_run
+        finally:
+            subprocess.run(["/usr/bin/umount","/run/lock"],check=True,timeout=5)
+    return {"case":"composed-production-acceptance","status":0,"stdout":"","stderr":""}
 try:
     chown("0:0")
     shared_transaction=str(uuid.uuid4())
@@ -356,25 +491,27 @@ try:
              launch("caller-previous-draining",previous,"draining",transaction=shared_transaction,use_caller=True),
              launch("caller-previous-contained",previous,"contained",transaction=shared_transaction,use_caller=True),
              launch("caller-previous-backed-up",previous,"backed_up",transaction=shared_transaction,use_caller=True)]
-    print(json.dumps(results+[launch("candidate",candidate),launch("previous",previous),
+    results += [launch("candidate",candidate),launch("previous",previous),
         launch("wrong-owner",candidate),launch("pipe",candidate),launch("wrong-unit",candidate),
         launch("wrong-fingerprint",candidate),launch("wrong-root",candidate),
         launch("wrong-phase",candidate,"switching"),launch("accepted-phase",candidate,"accepted"),
         launch("candidate-too-early",candidate,"contained"),
-        launch("ordinary-closed",candidate)]))
+        launch("ordinary-closed",candidate)]
+    results.append(composed_acceptance())
+    print(json.dumps(results))
 finally:
     chown(uid+":"+gid)
     if os.path.lexists("/etc/agent-bridge"):
         raise SystemExit("installed receipt parent unexpectedly appeared")
       `;
-      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-B", "-c", python,
+      const result = spawnSync("sudo", ["-n", "/usr/bin/unshare", "--mount", "--propagation", "private", "/usr/bin/python3", "-B", "-c", python,
         process.execPath, root, String(process.getuid!()), String(process.getgid!()), candidate, previous, wire, join(process.cwd(),"scripts/agent-bridge-deploy.py")],
-      { encoding: "utf8", timeout: 180_000, maxBuffer: 1024 * 1024 });
+      { encoding: "utf8", timeout: 240_000, maxBuffer: 1024 * 1024 });
       expect(result.status, JSON.stringify({ stdout: result.stdout, stderr: result.stderr, error: result.error?.message })).toBe(0);
       const observations = JSON.parse(result.stdout) as Array<{ case: string; status: number; stdout: string; stderr: string }>;
-      expect(observations).toHaveLength(16);
+      expect(observations).toHaveLength(17);
       for (const observed of observations) {
-        if (observed.case.startsWith("caller-")) {
+        if (observed.case.startsWith("caller-") || observed.case === "composed-production-acceptance") {
           expect(observed.status, JSON.stringify(observed)).toBe(0);
         } else if (["candidate", "previous", "ordinary-closed"].includes(observed.case)) {
           expect(observed.status, JSON.stringify(observed)).toBe(0);
