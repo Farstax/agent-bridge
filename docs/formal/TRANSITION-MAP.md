@@ -184,7 +184,13 @@ uses a separate process blocked on a real writer lock, nested deferred
 savepoint, reused prepared statement, and atomic receipt replacement. The
 fixture is not proof of installed writer exclusion. Full ingress/launch
 quiescence through health, durable recovery and an eligible gate-aware
-rollback floor must be proved before the old trigger owner is removed.
+rollback floor must be proved before the old trigger owner is removed. The
+transaction-owned initialize-only ACP probe does not add an admitted action or
+change any RolloutFence transition: no prompt/session methods are registered,
+and the verifying phase stays closed to the shared scalar. Actual compiled
+systemd/receipt/descriptor checks and ordinary refusal are tested in
+`test/rolloutDeskContainment.test.ts`; the private root caller and installed
+candidate/rollback proof remain separate.
 
 
 **Native receipt joined release.** RolloutFence NativeClaim/NativeRefuse/

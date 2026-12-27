@@ -210,6 +210,23 @@ current receipt. A failed barrier denies admission. Receipt content must not
 contain credentials, paths, prompt text or other customer information.
 No new receipt writer, deployment or trigger removal is enabled by this change.
 
+The private protected-release ACP readiness probe is narrower than a normal
+Desk launch: only an exact verifying receipt fingerprint and transaction-named
+system service cgroup, a non-root process with anonymous root-owned read-only
+stdin, and the verified immutable current candidate or retained rollback root
+can initialize while the receipt is closed. It constructs the same normal
+startup owners and initialize response but registers no other ACP methods and
+does not run provider API-key verification. This is not an admission override:
+SQL/native admission and ordinary Desk startup remain closed. There is no
+public probe command or root owner integration in this slice; the eventual
+root transaction owner must send the sole initialize frame, bound/collect
+the unit, and verify its response, actual active release and health before
+publishing acceptance. The retained rollback release must support this
+contract before enabling the owner. This verifying contract requires a real
+completed backup digest. If an abort precedes the backup, the root owner must
+prove the previous state and its applicable readiness by an explicitly defined
+pre-mutation recovery path; never fabricate backup evidence to invoke this probe.
+
 The existing SQLite triggers remain until both active and retained rollback
 artifacts are independently verified gate-aware. Never remove old guards
 before checking that floor. The eventual deployer must also stop/contain ALL
