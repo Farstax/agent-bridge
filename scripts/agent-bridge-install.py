@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -41,6 +42,8 @@ COMPONENT_ENV_ALLOWLIST = (
     "AGENT_BRIDGE_AGY_HARNESS_LINK",
 )
 ROLLOUT_CONFIG = Path("/etc/agent-bridge/rollout.conf")
+DEPLOY_LOCK = Path("/run/lock/agent-bridge-deploy.lock")
+ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
 CLEANUP_SERVICE = "agent-bridge-tmp-cleanup.service"
 CLEANUP_TIMER = "agent-bridge-tmp-cleanup.timer"
 DEFAULT_AGENT_BRIDGE_SKILLS = (
@@ -807,6 +810,76 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+@contextmanager
+def _exclusive_initial_installation():
+    # The two-file fresh bootstrap cannot import an installed deployer
+    # which may not exist yet. Use its exact same lock paths, order and
+    # trusted inode rules, with no public override or additional lock.
+    descriptors = []
+    owner = os.geteuid()
+    try:
+        for path in (DEPLOY_LOCK, ROLLOUT_LOCK):
+            try:
+                parent = path.parent.lstat()
+                if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner
+                        or path.parent.resolve(strict=True) != path.parent
+                        or (parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX)):
+                    fail("unsafe installation lock directory")
+                descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+            except OSError:
+                fail("unsafe installation lock path")
+            descriptors.append((path, descriptor))
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+                    or info.st_nlink != 1 or info.st_mode & 0o022):
+                fail("unsafe installation lock file")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fail("installation or rollout is already active")
+        for path, descriptor in descriptors:
+            info = path.lstat()
+            actual = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+                    or info.st_nlink != 1 or info.st_mode & 0o022
+                    or (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)):
+                fail("unsafe installation lock inode changed")
+
+        # A genuine first install may have no /etc/agent-bridge yet. Its
+        # trusted /etc parent must already exist; existing control parents
+        # must be canonical. Any managed directory name refuses legacy
+        # initialization, even accepted, incomplete or malformed.
+        parent = ROLLOUT_CONFIG.parent
+        etc = parent.parent
+        try:
+            info = etc.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022
+                    or etc.resolve(strict=True) != etc):
+                fail("unsafe rollout receipt parent")
+            try:
+                info = parent.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022
+                        or parent.resolve(strict=True) != parent):
+                    fail("unsafe rollout receipt parent")
+                try:
+                    (parent / "rollout-transaction").lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    fail("managed rollout receipt requires transaction owner")
+        except OSError:
+            fail("unsafe rollout receipt parent")
+        yield
+    finally:
+        # No child inherits either lock; this guards the live legacy
+        # initializer, not orphan-child crash recovery or managed cutover.
+        for _, descriptor in reversed(descriptors):
+            os.close(descriptor)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     if os.geteuid() != 0:
@@ -817,6 +890,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not TOKEN.fullmatch(args.environment) or args.acceptance_timeout <= 0:
         fail("invalid environment identity or acceptance timeout")
 
+    with _exclusive_initial_installation():
+        return _install_locked(args)
+
+
+def _install_locked(args: argparse.Namespace) -> int:
     node_bin = args.node_bin.absolute()
     account = validate_host(args.runtime_user, node_bin)
     selected = selected_services(os.environ)

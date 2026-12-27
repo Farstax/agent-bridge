@@ -29,7 +29,147 @@ ${body}
   return JSON.parse(execFileSync("python3", ["-c", source], { encoding: "utf8" }));
 }
 
+function installerAdmissionProbe(scenario: string) {
+  return probe(`
+import fcntl, stat, subprocess
+scenario = ${JSON.stringify(scenario)}
+with tempfile.TemporaryDirectory() as directory:
+  root = pathlib.Path(directory)
+  lock_parent = root / "run" / "lock"
+  lock_parent.mkdir(parents=True)
+  config_parent = root / "etc" / "agent-bridge"
+  config_parent.parent.mkdir()
+  if scenario != "fresh-absent-parent":
+    config_parent.mkdir()
+  module.DEPLOY_LOCK = lock_parent / "agent-bridge-deploy.lock"
+  module.ROLLOUT_LOCK = lock_parent / "agent-bridge-rollout.lock"
+  module.ROLLOUT_CONFIG = config_parent / "rollout.conf"
+  locks = [module.DEPLOY_LOCK, module.ROLLOUT_LOCK]
+  if scenario != "fresh-absent-parent":
+    for path in locks:
+      path.write_text("preserve inode")
+      path.chmod(0o600)
+  managed = config_parent / "rollout-transaction"
+  if scenario in ("accepted", "malformed", "missing"):
+    managed.mkdir()
+    if scenario != "missing":
+      (managed / "receipt.json").write_text(json.dumps({"version":1,"phase":"accepted","transactionId":"11111111-1111-1111-1111-111111111111","activeCommit":"a"*40,"acceptedAt":"2026-12-27T00:00:00.000Z"}) if scenario == "accepted" else "malformed")
+  elif scenario == "dangling":
+    managed.symlink_to(root / "absent")
+  elif scenario == "unsafe-parent":
+    config_parent.rmdir()
+    config_parent.symlink_to(root / "elsewhere")
+    (root / "elsewhere").mkdir()
+  victim = root / "unrelated"
+  victim.write_text("keep these bytes")
+  victim.chmod(0o600)
+  if scenario.startswith(("symlink-", "hardlink-")):
+    target = locks[0 if scenario.endswith("deploy") else 1]
+    target.unlink()
+    target.symlink_to(victim) if scenario.startswith("symlink-") else os.link(victim, target)
+  holder = None
+  if scenario == "busy-deploy":
+    # No rollout inode may be created while the earlier wrapper lock is busy.
+    locks[1].unlink()
+  if scenario.startswith("busy-"):
+    target = locks[0 if scenario.endswith("deploy") else 1]
+    holder = subprocess.Popen([sys.executable, "-c",
+      "import fcntl,os,sys; fd=os.open(sys.argv[1],os.O_RDWR);fcntl.flock(fd,fcntl.LOCK_EX);print('LOCKED',flush=True);sys.stdin.read()", str(target)],
+      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == "LOCKED"
+  def lock_states():
+    code = """
+import fcntl, os, sys
+for path in sys.argv[1:]:
+  try:
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+  except OSError:
+    print("absent"); continue
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("free")
+  except BlockingIOError:
+    print("held")
+  finally:
+    os.close(fd)
+"""
+    return subprocess.check_output([sys.executable, "-c", code, *map(str, locks)], text=True).splitlines()
+  reached, inherited = [], []
+  def validate_host(*args):
+    reached.extend(lock_states())
+    code = """
+import glob, json, os, sys
+seen = []
+for path in glob.glob("/proc/self/fd/*"):
+  try: target = os.readlink(path)
+  except OSError: continue
+  if target in sys.argv[1:]: seen.append(target)
+print(json.dumps(seen))
+"""
+    inherited.extend(json.loads(subprocess.check_output([sys.executable, "-c", code, *map(str, locks)], text=True)))
+    raise RuntimeError("fixture host validation boundary")
+  module.validate_host = validate_host
+  # Exercise the real CLI control flow in-process. Simulate only the first
+  # root check; lock ownership observations use this isolated actual UID.
+  uid = os.geteuid()
+  actual_geteuid = os.geteuid
+  root_check = iter([0])
+  os.geteuid = lambda: next(root_check, uid)
+  try:
+    module.main(["--release",str(root / "archive"),"--runtime-user","fixture","--node-bin",str(root / "node")])
+  except Exception as error:
+    failure = str(error)
+  finally:
+    os.geteuid = actual_geteuid
+    if holder:
+      holder.stdin.close()
+      holder.wait(timeout=5)
+  after = lock_states()
+  print(json.dumps({"reached":reached,"inherited":inherited,"failure":failure,"after":after,"victim":victim.read_text(),
+      "parentExists":config_parent.exists(),"lockContents":[p.read_text() if p.exists() else None for p in locks]}))
+`) as { reached: string[]; inherited: string[]; failure: string; after: string[]; victim: string; parentExists: boolean; lockContents: (string|null)[] };
+}
+
 describe("exact-release initial installer", () => {
+  it.each(["accepted", "malformed", "missing", "dangling", "unsafe-parent"])(
+    "refuses %s managed/unsafe configuration before initial host validation", scenario => {
+      const result = installerAdmissionProbe(scenario);
+      expect(result.reached).toEqual([]);
+      expect(result.failure).toMatch(/managed rollout receipt requires transaction owner|unsafe rollout receipt parent/);
+      expect(result.after).toEqual(["free", "free"]);
+      expect(result.lockContents).toEqual(["preserve inode", "preserve inode"]);
+    },
+  );
+
+  it.each(["busy-deploy", "busy-rollout"])("refuses %s before any initial install effect and releases other locks", scenario => {
+    const result = installerAdmissionProbe(scenario);
+    expect(result.reached).toEqual([]);
+    expect(result.failure).toMatch(/installation or rollout is already active/);
+    expect(result.after).toEqual(["free", scenario === "busy-deploy" ? "absent" : "free"]);
+    expect(result.lockContents).toEqual(["preserve inode", scenario === "busy-deploy" ? null : "preserve inode"]);
+  });
+
+  it.each(["symlink-deploy", "symlink-rollout", "hardlink-deploy", "hardlink-rollout"])(
+    "refuses unsafe %s without truncating target or reaching host validation", scenario => {
+      const result = installerAdmissionProbe(scenario);
+      expect(result.reached).toEqual([]);
+      expect(result.failure).toMatch(/unsafe installation lock/);
+      expect(result.victim).toBe("keep these bytes");
+    },
+  );
+
+  it.each(["fresh-absent-parent", "legacy-parent"])("holds both existing lock descriptions before %s host validation", scenario => {
+    const result = installerAdmissionProbe(scenario);
+    expect(result.reached).toEqual(["held", "held"]);
+    expect(result.inherited).toEqual([]);
+    expect(result.failure).toBe("fixture host validation boundary");
+    expect(result.after).toEqual(["free", "free"]);
+    if (scenario === "fresh-absent-parent") {
+      expect(result.parentExists).toBe(false);
+      expect(result.lockContents).toEqual(["", ""]);
+    } else expect(result.lockContents).toEqual(["preserve inode", "preserve inode"]);
+  });
+
   it("loads release helpers without writing bytecode into the immutable release (#1100)", () => {
     const result = probe(`
 import shutil
