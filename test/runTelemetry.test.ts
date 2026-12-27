@@ -308,7 +308,7 @@ describe("normalized provider run telemetry", () => {
         liveText: "done",
         acpSessionId: AGY_SESSION,
         stopReason: "end_turn",
-        usage: { inputTokens: 12, outputTokens: 4 },
+        usage: { totalTokens: 16, inputTokens: 12, outputTokens: 4 },
       });
       captureParsedProviderOutput("antigravity", stdout, parsed.telemetry);
 

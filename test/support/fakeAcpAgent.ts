@@ -19,8 +19,10 @@ export interface FakeAcpAgentOptions {
   permissionOn?: string;
   onClose?: () => void;
   initializeError?: Error;
-  /** Emit only the session/update usage_update notification; omit PromptResponse.usage. */
+  /** Emit only the context usage_update notification; send no token_usage. */
   usageUpdateOnly?: boolean;
+  /** Replace the default token_usage with these updates (sessionId defaults to the prompt's session). */
+  usageStream?: ReadonlyArray<{ sessionId?: string; update: acp.SessionUpdate }>;
   contextOnResume?: { used: number; size: number };
   contextOnLoad?: { used: number; size: number };
   childContextDuringPrompt?: { used: number; size: number };
@@ -80,9 +82,11 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
     return session;
   };
 
+  let tokenUsageAdvertised = false;
   const fake = acp.agent({ name: "fake-acp-agent" })
     .onRequest(acp.methods.agent.initialize, async (ctx) => {
       options.onInitialize?.(ctx.params.clientCapabilities);
+      tokenUsageAdvertised = Boolean(ctx.params.clientCapabilities?.session?.tokenUsage);
       if (options.initializeError) throw options.initializeError;
       return {
         protocolVersion: acp.PROTOCOL_VERSION,
@@ -354,6 +358,20 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         sessionId: ctx.params.sessionId,
         update: { sessionUpdate: "usage_update", used: 12, size: 100_000 },
       });
+      // Like a real agent, send token_usage only to a client that advertised session.tokenUsage.
+      if (tokenUsageAdvertised && !options.usageUpdateOnly) {
+        const stream = options.usageStream ?? [{ update: {
+          sessionUpdate: "token_usage",
+          usage: { totalTokens: 12, inputTokens: 4, outputTokens: 8, thoughtTokens: 1,
+            ...(options.cachedWriteTokens === undefined ? {} : { cachedWriteTokens: options.cachedWriteTokens }) },
+        } as acp.SessionUpdate }];
+        for (const item of stream) {
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId: item.sessionId ?? ctx.params.sessionId,
+            update: item.update,
+          });
+        }
+      }
       if (options.childContextDuringPrompt) await ctx.client.notify(acp.methods.client.session.update, {
         sessionId: "fixture-child-session",
         update: { sessionUpdate: "usage_update", ...options.childContextDuringPrompt },
@@ -436,13 +454,7 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
           cwd: process.cwd(), env: process.env, stdio: "pipe",
         });
       }
-      return options.usageUpdateOnly
-        ? { stopReason: "end_turn" }
-        : {
-          stopReason: "end_turn",
-          usage: { totalTokens: 12, inputTokens: 4, outputTokens: 8, thoughtTokens: 1,
-            ...(options.cachedWriteTokens === undefined ? {} : { cachedWriteTokens: options.cachedWriteTokens }) },
-        };
+      return { stopReason: "end_turn" };
     })
     .onNotification(acp.methods.agent.session.cancel, (ctx) => {
       sessions.get(ctx.params.sessionId)?.pending?.abort();
