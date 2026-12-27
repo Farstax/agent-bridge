@@ -11,8 +11,7 @@ import type {
   NewOutwardAcpSession,
   OutwardAcpSessionRecord,
 } from "../repositories/outwardAcpSessionRepository.js";
-import { OUTWARD_ACP_BUSY_ERROR, OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type OutwardWorkstreamControl } from "./execution.js";
-import { isRolloutAdmissionRefusal } from "../rolloutAdmissionGate.js";
+import { rethrowWorkstreamRolloutRefusal, OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type OutwardWorkstreamControl } from "./execution.js";
 import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import type { OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
@@ -196,13 +195,6 @@ function promptText(prompt: readonly acp.ContentBlock[]): string {
   });
   const text = parts.join("\n\n");
   return text || (prompt.some((block) => block.type === "image" || block.type === "resource") ? "Please review the attached files." : "");
-}
-
-function rethrowWorkstreamRolloutRefusal(error: unknown): never {
-  if (isRolloutAdmissionRefusal(error)) {
-    throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "Workspace rollout is in progress", { reason: "workspace_rollout_in_progress" });
-  }
-  throw error;
 }
 
 /**

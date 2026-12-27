@@ -1,4 +1,5 @@
 import type { BridgeDb } from "./db.js";
+import { hasLegacyRolloutFence, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
 
 export type BusyMessageMode = "augment" | "interrupt" | "queue";
 
@@ -38,6 +39,9 @@ export function setLaneBusyMessageMode(
   value: BusyMessageMode | "reset",
   fallback: BusyMessageMode,
 ): BusyMessageMode {
-  db.setSetting(busyMessageModeSettingKey(surface, chatKey), value === "reset" ? null : value);
-  return resolveLaneBusyMessageMode(db, surface, chatKey, fallback);
+  return db.runInTransaction(() => {
+    if (hasLegacyRolloutFence(db.raw)) throw new RolloutAdmissionError();
+    db.setSetting(busyMessageModeSettingKey(surface, chatKey), value === "reset" ? null : value);
+    return resolveLaneBusyMessageMode(db, surface, chatKey, fallback);
+  });
 }

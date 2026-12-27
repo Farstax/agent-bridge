@@ -667,7 +667,13 @@ async function processAdmittedInteractiveUpdate(
             const chatId = cbq.message?.chat?.id;
             const messageId = cbq.message?.message_id;
             if (chatKey) {
-              switchManualCli(db, { surfaceIdentity: surfaceIdentity, chatKey }, newCli, fallbackChain);
+              try {
+                switchManualCli(db, { surfaceIdentity: surfaceIdentity, chatKey }, newCli, fallbackChain);
+              } catch (error) {
+                if (!isRolloutAdmissionRefusal(error)) throw error;
+                await client.answerCallbackQuery({ callback_query_id: cbq.id, text: "Workspace update in progress. Check the current provider before retrying." });
+                return;
+              }
             }
             await client.answerCallbackQuery({ callback_query_id: cbq.id, text: `Switched to ${newCli}` });
             if (chatId && messageId) {

@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
 import { openDb, type BridgeDb } from "../src/db.js";
-import { IDLE_UPGRADE_FENCE_KEY } from "../src/rolloutAdmissionGate.js";
+import { IDLE_UPGRADE_FENCE_KEY, RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
 import { type as eventType } from "../src/events/types.js";
 import { getHandoffReason } from "../src/handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
@@ -814,6 +814,35 @@ describe("outward ACP Workstreams (#1101)", () => {
     expect(exec.status(session)).toMatchObject({
       selectedProvider: "claude", nextProvider: "claude", hasProviderPreference: true,
     });
+  });
+
+  it("settles the actual provider selection of an already-admitted fallback Run after receipt closure", async () => {
+    const f = fixture();
+    const session = f.repo.create({ sessionId: "settling", conversationId: "acp:settling", cwd: f.root });
+    const attempts: Attempt[] = [];
+    const exec = executor(f.db, attempts, { available: provider => provider === "claude" });
+    let closed = false;
+    f.db.raw.function("bridge_admit", { directOnly: true }, value => {
+      if (closed) throw new RolloutAdmissionError();
+      return value;
+    });
+    let release!: () => void;
+    pendingGates = [new Promise<void>(resolve => { release = resolve; })];
+    const app = agent(f, { promptExecutor: exec, workstreams: exec });
+    const prompt = connectWithAcpInitialization(acp.client({ name: "fallback-settlement" }), app, client =>
+      client.request(acp.methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: "hi" }] }));
+    try {
+      await vi.waitFor(() => expect(attempts.map(a => a.provider)).toEqual(["claude"]));
+      closed = true;
+      release();
+      await prompt;
+      expect(f.db.getLatestRunForConversation({ surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId })).toMatchObject({ status: "done", bot: "claude" });
+      expect(exec.status(session)).toMatchObject({ selectedProvider: "claude", hasProviderPreference: true });
+    } finally {
+      release();
+      pendingGates = [];
+      await prompt.catch(() => undefined);
+    }
   });
 
   it("attempts a durably selected provider despite stale runtime availability (#1489)", async () => {

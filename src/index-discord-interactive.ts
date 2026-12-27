@@ -18,7 +18,7 @@
  */
 
 import dotenv from "dotenv";
-import { rolloutAllowsNativeDispatch } from "./rolloutAdmissionGate.js";
+import { isRolloutAdmissionRefusal, rolloutAllowsNativeDispatch } from "./rolloutAdmissionGate.js";
 import { getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
 import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
@@ -411,14 +411,27 @@ async function handleInteraction(d: any): Promise<void> {
     if (customId.startsWith("queue_mode:")) {
       const value = customId.slice("queue_mode:".length);
       if (!isBusyMessageModeSelection(value)) return;
-      const effective = setLaneBusyMessageMode(db, "discord:interactive", channelId, value, busyMessageMode);
+      let effective;
+      try {
+        effective = setLaneBusyMessageMode(db, "discord:interactive", channelId, value, busyMessageMode);
+      } catch (error) {
+        if (!isRolloutAdmissionRefusal(error)) throw error;
+        await refuseInteraction(d);
+        return;
+      }
       await client.answerCallbackQuery({ interaction_id: d.id, interaction_token: d.token, type: 7,
         data: { content: queueModeText(effective), components: buildQueueModeComponents(effective) } });
       return;
     }
     const newCli = handleCliSwitchCallback(customId);
     if (!newCli) return;
-    switchManualCli(db, { surfaceIdentity: "discord:interactive", chatKey: channelId }, newCli, fallbackChain);
+    try {
+      switchManualCli(db, { surfaceIdentity: "discord:interactive", chatKey: channelId }, newCli, fallbackChain);
+    } catch (error) {
+      if (!isRolloutAdmissionRefusal(error)) throw error;
+      await refuseInteraction(d);
+      return;
+    }
 
     await client.answerCallbackQuery({
       interaction_id: d.id,
@@ -457,7 +470,13 @@ async function handleInteraction(d: any): Promise<void> {
       if (toOption) {
         const newCli = handleCliSwitchCallback(`cli:${toOption}`);
         if (newCli) {
-          switchManualCli(db, { surfaceIdentity: "discord:interactive", chatKey: channelId }, newCli, fallbackChain);
+          try {
+            switchManualCli(db, { surfaceIdentity: "discord:interactive", chatKey: channelId }, newCli, fallbackChain);
+          } catch (error) {
+            if (!isRolloutAdmissionRefusal(error)) throw error;
+            await refuseInteraction(d);
+            return;
+          }
         }
       }
       const pref = getUserCliPreference(db, { surfaceIdentity: "discord:interactive", chatKey: channelId });

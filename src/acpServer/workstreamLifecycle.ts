@@ -7,7 +7,7 @@ import type { RunContextOccupancy } from "../repositories/runRepository.js";
 import { WorkstreamChangeLog, type AutoRotateReason } from "../repositories/workstreamChangeLog.js";
 import type { BridgeDb } from "../db.js";
 import type { BotKind } from "../types.js";
-import { applyManualCliSwitchHandoff, getStoredCliPreference, setUserCliPreference, type CliKind } from "../interactiveBot.js";
+import { applyManualCliSwitchHandoff, getStoredCliPreference, setManagedCliPreference, type CliKind } from "../interactiveBot.js";
 import { acceptedContinuationObjective, ordinaryWakeBindingAuthorised, hasPendingCapacityWait, listRunContinuations, outwardSelectionRevision, outwardSelectionRevisionKey } from "../runContinuation.js";
 import { listScheduledRoutines, outwardRoutineOwnerKey } from "../scheduledRoutines.js";
 import { prepareProviderHandoff } from "../providerFallback.js";
@@ -147,7 +147,7 @@ export function selectOutwardWorkstreamProvider(db: BridgeDb, providerChain: rea
     if (stored !== target) {
       // First-use selection is not a manual handoff from another provider.
       if (!stored && !db.getLatestRunForConversation(identity)) {
-        setUserCliPreference(db, identity, target as CliKind);
+        setManagedCliPreference(db, identity, target as CliKind);
       } else {
         applyManualCliSwitchHandoff(db, identity, target as CliKind);
       }

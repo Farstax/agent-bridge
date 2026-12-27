@@ -5,6 +5,7 @@
  */
 
 import { WORKSTREAM_COLLABORATION_PREFIX, type BridgeDb } from "./db.js";
+import { hasLegacyRolloutFence, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
 import { collaborationTaskExecution } from "./workstreamCollaboration.js";
 import type { TelegramChatDestinations } from "./telegramChatDestinations.js";
 import type { TelegramUpdate } from "./types.js";
@@ -52,13 +53,25 @@ export function getUserCliPreference(db: BridgeDb, identity: ConversationIdentit
   return getStoredCliPreference(db, identity) ?? DEFAULT_CLI;
 }
 
-export function setUserCliPreference(db: BridgeDb, identity: ConversationIdentity, cli: CliKind): void {
+function writeCliPreference(db: BridgeDb, identity: ConversationIdentity, cli: CliKind, value: "?" | "bridge_admit(?)"): void {
   db.raw
     .prepare(
-      `INSERT INTO bridge_state (surface_identity, chat_id, interactive_cli_preference) VALUES (?, ?, ?)
+      `INSERT INTO bridge_state (surface_identity, chat_id, interactive_cli_preference) VALUES (?, ?, ${value})
        ON CONFLICT (surface_identity, chat_id) DO UPDATE SET interactive_cli_preference = excluded.interactive_cli_preference`
     )
     .run(identity.surfaceIdentity, identity.chatKey, cli);
+}
+
+export function setUserCliPreference(db: BridgeDb, identity: ConversationIdentity, cli: CliKind): void {
+  writeCliPreference(db, identity, cli, "?");
+}
+
+/** A new explicit selection, unlike an already-admitted Run's settlement. */
+export function setManagedCliPreference(db: BridgeDb, identity: ConversationIdentity, cli: CliKind): void {
+  db.runInTransaction(() => {
+    if (hasLegacyRolloutFence(db.raw)) throw new RolloutAdmissionError();
+    writeCliPreference(db, identity, cli, "bridge_admit(?)");
+  });
 }
 
 export function handleCliSwitchCallback(data: string): CliKind | null {
@@ -345,10 +358,13 @@ export async function resumeCapacityHeldQueue(
 export { capacityWaitNotice } from "./providers/capacityRetryTiming.js";
 
 export function applyManualCliSwitchHandoff(db: BridgeDb, identity: ConversationIdentity, newCli: CliKind): void {
-  db.raw.transaction(() => {
+  db.runInTransaction(() => {
+    // Authorize the explicit new selection before clearing its target
+    // binding or the handoff owner's process-local fallback telemetry.
+    // Handoff uses the supplied target, never the previous preference.
+    setManagedCliPreference(db, identity, newCli);
     prepareProviderHandoff(db, identity, newCli, "manual_switch");
-    setUserCliPreference(db, identity, newCli);
-  })();
+  });
 }
 
 /**

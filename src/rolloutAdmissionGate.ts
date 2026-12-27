@@ -153,5 +153,5 @@ export function registerRolloutAdmissionGate(db: Database.Database): void {
 }
 
 export function isAdmissionSetting(key: string): boolean {
-  return key.startsWith("run-continuation:v1:") || key.startsWith("outward-queue-reservation:") || key.startsWith("run-ingress:execution-started:");
+  return key.startsWith("run-continuation:v1:") || key.startsWith("outward-queue-reservation:") || key.startsWith("run-ingress:execution-started:") || key.startsWith("busy_message_mode:");
 }
