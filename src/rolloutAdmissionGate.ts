@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 
@@ -30,28 +31,30 @@ function trustedDirectory(path: string, uid: number) {
  * The caller supplies the trusted anchor only for isolated filesystem tests;
  * the deployed reader below uses fixed, root-owned paths.
  */
-export function receiptAllowsAdmission(parent: string, uid: number): boolean {
+type ReceiptObservation = "legacy" | { activeCommit: string; bytes: Buffer } | null;
+
+function readReceipt(parent: string, uid: number, launch = false): ReceiptObservation {
   let descriptor: number | undefined;
   let directoryDescriptor: number | undefined;
   try {
     try {
-      if (!trustedDirectory(parent, uid)) return false;
+      if (!trustedDirectory(parent, uid)) return null;
     } catch (error) {
-      return absent(error);
+      return absent(error) ? "legacy" : null;
     }
     const directory = join(parent, RECEIPT_DIRECTORY);
     let directoryInfo;
     try {
       directoryInfo = trustedDirectory(directory, uid);
-      if (!directoryInfo) return false;
+      if (!directoryInfo) return null;
     } catch (error) {
-      return absent(error);
+      return absent(error) ? "legacy" : null;
     }
     const receiptPath = join(directory, RECEIPT_FILE);
     descriptor = openSync(receiptPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = fstatSync(descriptor, { bigint: true });
     if (!info.isFile() || info.uid !== BigInt(uid) || (info.mode & 0o022n) !== 0n || info.nlink !== 1n ||
-        info.size <= 0n || info.size > BigInt(MAX_RECEIPT_BYTES)) return false;
+        info.size <= 0n || info.size > BigInt(MAX_RECEIPT_BYTES)) return null;
     const size = Number(info.size);
     const contents = Buffer.alloc(size + 1);
     let offset = 0;
@@ -60,34 +63,37 @@ export function receiptAllowsAdmission(parent: string, uid: number): boolean {
       if (bytes === 0) break;
       offset += bytes;
     }
-    if (offset !== size) return false;
+    if (offset !== size) return null;
     const receipt: unknown = JSON.parse(contents.subarray(0, offset).toString("utf8"));
-    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return null;
     const record = receipt as Record<string, unknown>;
     // A single accepted receipt is both the terminal record and admission
     // authority. Unknown/nonterminal phase or damaged evidence never opens it.
     if (!(record.version === 1 && record.phase === "accepted"
       && typeof record.transactionId === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(record.transactionId)
       && typeof record.activeCommit === "string" && /^[0-9a-f]{40}$/.test(record.activeCommit)
-      && typeof record.acceptedAt === "string" && Number.isFinite(Date.parse(record.acceptedAt)))) return false;
+      && typeof record.acceptedAt === "string" && Number.isFinite(Date.parse(record.acceptedAt)))) return null;
     const acceptance = [directoryInfo.dev, directoryInfo.ino, info.dev, info.ino,
       record.transactionId, record.activeCommit, record.acceptedAt].join(":");
-    if (durableAcceptance !== acceptance) {
+    const needsBarrier = durableAcceptance !== acceptance;
+    if (needsBarrier) {
       // The release owner fsyncs the immutable receipt before rename. A
       // reader may see that rename before the owner fsyncs the directory
       // (or after it is killed). Make the name durable before admitting work.
       directoryDescriptor = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
       const opened = fstatSync(directoryDescriptor, { bigint: true });
       if (!opened.isDirectory() || opened.dev !== directoryInfo.dev || opened.ino !== directoryInfo.ino
-          || opened.uid !== BigInt(uid) || (opened.mode & 0o022n) !== 0n) return false;
+          || opened.uid !== BigInt(uid) || (opened.mode & 0o022n) !== 0n) return null;
       fsyncSync(directoryDescriptor);
-      const current = lstatSync(receiptPath, { bigint: true });
-      if (current.dev !== info.dev || current.ino !== info.ino) return false;
-      durableAcceptance = acceptance;
     }
-    return true;
+    if (needsBarrier || launch) {
+      const current = lstatSync(receiptPath, { bigint: true });
+      if (current.dev !== info.dev || current.ino !== info.ino) return null;
+      if (needsBarrier) durableAcceptance = acceptance;
+    }
+    return { activeCommit: record.activeCommit, bytes: contents.subarray(0, offset) };
   } catch {
-    return false;
+    return null;
   } finally {
     try {
       if (directoryDescriptor !== undefined) closeSync(directoryDescriptor);
@@ -97,22 +103,40 @@ export function receiptAllowsAdmission(parent: string, uid: number): boolean {
   }
 }
 
-export function rolloutAllowsAdmission(): boolean {
+export function receiptAllowsAdmission(parent: string, uid: number): boolean {
+  return readReceipt(parent, uid) !== null;
+}
+
+function readCurrentReceipt(launch = false): ReceiptObservation {
   // Neither an environment variable nor a workspace DB can change this path.
   try {
     const etc = lstatSync("/etc");
-    if (!etc.isDirectory() || (etc.mode & 0o022) !== 0) return false;
+    if (!etc.isDirectory() || (etc.mode & 0o022) !== 0) return null;
     try { lstatSync(RECEIPT_PARENT); }
     catch (error) {
       // A standalone installation has no managed control directory. This
       // also permits isolated, non-root test/container filesystems. Existing
       // managed directories always require the trusted root-owned chain.
-      return absent(error);
+      return absent(error) ? "legacy" : null;
     }
-    return etc.uid === 0 && (etc.mode & 0o022) === 0 && receiptAllowsAdmission(RECEIPT_PARENT, 0);
+    return etc.uid === 0 && (etc.mode & 0o022) === 0 ? readReceipt(RECEIPT_PARENT, 0, launch) : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** A managed launcher may narrow, never grant, admission to the exact
+ * accepted generation it observed before choosing runtime inputs. Hash only
+ * for startup, not every SQLite admission. */
+export function currentRolloutGeneration(): { fingerprint: string; activeCommit: string | null } | null {
+  const receipt = readCurrentReceipt(true);
+  if (receipt === null) return null;
+  return receipt === "legacy" ? { fingerprint: "legacy", activeCommit: null }
+    : { fingerprint: createHash("sha256").update(receipt.bytes).digest("hex"), activeCommit: receipt.activeCommit };
+}
+
+export function rolloutAllowsAdmission(): boolean {
+  return readCurrentReceipt() !== null;
 }
 
 /**

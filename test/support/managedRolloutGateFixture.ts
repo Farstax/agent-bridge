@@ -53,16 +53,16 @@ Db.prototype.function = function(name, options, callback) {
   });
 };
 `);
-  function publish(phase: string) {
+  function publish(phase: string, transactionId = "11111111-1111-1111-1111-111111111111", activeCommit = "a".repeat(40)) {
     const next = join(directory, "receipt.next");
     writeFileSync(next, JSON.stringify({
-      version: 1, phase, transactionId: "11111111-1111-1111-1111-111111111111",
-      activeCommit: "a".repeat(40), acceptedAt: new Date().toISOString(),
+      version: 1, phase, transactionId,
+      activeCommit, acceptedAt: new Date().toISOString(),
     }), { mode: 0o644 });
     let fd = openSync(next, "r"); fsyncSync(fd); closeSync(fd);
     renameSync(next, receipt);
     fd = openSync(directory, "r"); fsyncSync(fd); closeSync(fd);
   }
   publish(initial);
-  return { preload, publish, closeAfterNextDispatchClaim: () => writeFileSync(closeAfterClaim, "dispatching"), closeAfterNextRunCreated: () => writeFileSync(closeAfterClaim, "run_created") };
+  return { preload, receipt, directory, publish, closeAfterNextDispatchClaim: () => writeFileSync(closeAfterClaim, "dispatching"), closeAfterNextRunCreated: () => writeFileSync(closeAfterClaim, "run_created") };
 }

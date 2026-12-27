@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
@@ -8,6 +9,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
 import { OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
@@ -137,9 +140,9 @@ function providerPermissionDecisions(path: string): Array<{ runId: string; provi
   return readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line));
 }
 
-function startOutwardAcpProcess(dbPath: string, extraEnv: NodeJS.ProcessEnv = {}, entry = "src/acpServer/stdio.ts"): RunningOutwardAcp {
+function startOutwardAcpProcess(dbPath: string, extraEnv: NodeJS.ProcessEnv = {}, entry = "src/acpServer/stdio.ts", cwd = process.cwd()): RunningOutwardAcp {
   const child = spawn(process.execPath, ["--import", "tsx", entry], {
-    cwd: process.cwd(),
+    cwd,
     env: {
       ...outwardProcessEnv(),
       CODEX_EXECUTION_MODE: undefined,
@@ -425,6 +428,125 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("refuses delayed named managed ACP launch before opening a database; allows only the matching accepted artifact/generation", async () => {
+    const root = mkdtempSync(join(tmpdir(), "outward-managed-launch-"));
+    const commit = "a".repeat(40);
+    const release = join(root, commit);
+    const guestRoot = join(root, "guest-current");
+    const preload = join(root, "managed-startup-preload.cjs");
+    const gate = managedRolloutGateFixture(root, "accepted");
+    const entry = "src/acpServer/stdio.ts";
+    const generation = () => createHash("sha256").update(readFileSync(gate.receipt)).digest("hex");
+    function installRelease(path: string) {
+      mkdirSync(path);
+      cpSync("src", join(path, "src"), { recursive: true });
+      symlinkSync(join(process.cwd(), "node_modules"), join(path, "node_modules"));
+      const version = "2026.12.20-1";
+      writeFileSync(join(path, "package.json"), JSON.stringify({ type: "module", version }));
+      const bytes = readFileSync(join(path, entry));
+      writeFileSync(join(path, "manifest.json"), JSON.stringify({
+        schema_version: 1, commit, release: { tag: "release-2026.12.20-1", compatibility_version: version },
+        files: [{ path: entry, type: "file", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }],
+      }));
+    }
+    // Simulate only systemd's fixed unit/canonical guest mount and trusted root
+    // UID in subprocess. Artifacts, realpaths, opened receipts and DB are real.
+    writeFileSync(preload, `
+const fs = require("node:fs"), mod = require("node:module");
+const actualRead = fs.readFileSync, actualStat = fs.lstatSync;
+const roots = ${JSON.stringify(root)};
+fs.readFileSync = (path, ...args) => path === "/proc/self/cgroup"
+  ? ${JSON.stringify("0::/system.slice/agent-bridge-desk-acp-11111111-1111-4111-8111-111111111111.service\n")} : actualRead(path,...args);
+fs.lstatSync = (path, ...args) => {
+  const target = path === "/opt/agent-bridge-ux" ? ${JSON.stringify(guestRoot)} : path;
+  const info = actualStat(target,...args);
+  if (typeof target === "string" && (target === "." || target.startsWith(roots+"/")))
+    Object.defineProperty(info,"uid",{value: typeof info.uid === "bigint" ? 0n : 0});
+  return info;
+};
+mod.syncBuiltinESMExports();
+`);
+    const env = (expected?: string) => ({
+      ...providerEnv(join(root, "provider.json")),
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, "--require", gate.preload, "--require", preload].filter(Boolean).join(" "),
+      AGENT_BRIDGE_DESK_ROLLOUT_GENERATION: expected,
+      BRIDGE_CURRENT_RELEASE_DIR: join(root, "current"),
+    });
+    async function refused(expected: string | undefined, path = release) {
+      // Missing database is intentional: observably distinguish refusal from
+      // production DB startup. The process must not even attempt open.
+      const server = startOutwardAcpProcess(join(root, "missing.sqlite"), env(expected), join(path, entry), path);
+      try {
+        expect(await once(server.child, "exit"), server.stderr()).toEqual([75, null]);
+        expect(server.stderr()).toContain("DESK_ACP_FAILURE=workspace_rollout_in_progress");
+        expect(server.stderr()).not.toContain("DatabaseMissingError");
+      } finally { await stopProcess(server); }
+    }
+    async function allowed(expected: string | undefined, path: string, externalIdentity: boolean, cwd = path) {
+      const dbPath = join(root, "bridge.sqlite");
+      const server = startOutwardAcpProcess(dbPath, env(expected), join(path, entry), cwd);
+      try {
+        const response = await initialize(server, 1);
+        expect(response.error).toBeUndefined();
+        expect(response.result?.agentCapabilities?._meta).toMatchObject({ "agent-bridge": { releaseIdentity: externalIdentity
+          ? { commit } : { status: "unavailable" } } });
+      } finally { await stopProcess(server); }
+    }
+    try {
+      installRelease(release);
+      symlinkSync(join(process.cwd(), "node_modules"), join(root, "node_modules"));
+      symlinkSync(release, join(root, "current"));
+      installRelease(guestRoot);
+      openDb(join(root, "bridge.sqlite"), { databaseRole: "interactive" }).close();
+      const original = generation();
+      gate.publish("verifying");
+      await refused(original);
+      gate.publish("accepted", "22222222-2222-2222-2222-222222222222");
+      await refused(original); // same commit, new accepted transaction
+      await refused("legacy");
+      await refused(undefined);
+      // The supported standalone MCP adapter starts its raw ACP child with
+      // inherited workspace cwd, even if this is a named Desk descendant.
+      const mcp = new Client({ name: "managed-descendant-test", version: "1" });
+      const transport = new StdioClientTransport({
+        command: process.execPath, args: ["--import", "tsx", join(release, "src/mcp/stdio.ts")],
+        cwd: root, stderr: "pipe",
+        env: { PATH: process.env.PATH!, HOME: authHome, NODE_ENV: "test",
+          NODE_OPTIONS: env().NODE_OPTIONS!, BRIDGE_PROJECT_DIR: root,
+          DB_PATH: join(root, "bridge.sqlite"), BRIDGE_ACP_WORKSPACE_ROOT: root },
+      });
+      try {
+        await mcp.connect(transport);
+        expect((await mcp.callTool({ name: "list_workstreams", arguments: {} })).structuredContent)
+          .toEqual({ workstreams: [], truncated: false });
+      } finally { await mcp.close(); }
+      gate.publish("accepted", "33333333-3333-3333-3333-333333333333", "b".repeat(40));
+      await refused(generation()); // matching receipt fingerprint, wrong actual release
+      gate.publish("accepted", "44444444-4444-4444-4444-444444444444");
+      const current = generation();
+      await allowed(current, release, true);
+      const alternate = join(root, "alternate", commit);
+      mkdirSync(dirname(alternate));
+      installRelease(alternate);
+      rmSync(join(root, "current"));
+      symlinkSync(alternate, join(root, "current"));
+      await refused(current, release); // same commit and receipt, wrong physical protected pointer
+      rmSync(join(root, "current"));
+      symlinkSync(release, join(root, "current"));
+      await allowed(current, guestRoot, false);
+      const previous = join(root, "guest-previous");
+      renameSync(guestRoot, previous);
+      installRelease(guestRoot);
+      await refused(current, previous); // old WorkingDirectory, new canonical flat root
+      // Even current root/commit must not authorize an unbound entrypoint.
+      writeFileSync(join(guestRoot, entry), readFileSync(join(guestRoot, entry), "utf8") + "\n// changed\n");
+      await refused(current, guestRoot);
+      rmSync(gate.directory, { recursive: true });
+      await allowed("legacy", release, true);
+      await allowed(undefined, release, true); // old named launcher during legacy floor
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 90_000);
 
   it.each(["consistent", "mismatch", "missing", "replaceable"] as const)("reports installed release identity with a %s stamp", async (stamp) => {
     const root = mkdtempSync(join(tmpdir(), "outward-release-"));
