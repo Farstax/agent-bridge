@@ -5,7 +5,7 @@ import { Readable, Writable } from "node:stream";
 import { fstatSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { currentRolloutGeneration, currentVerifyingRollout } from "../rolloutAdmissionGate.js";
+import { currentRolloutGeneration, currentPrivateProbeRollout } from "../rolloutAdmissionGate.js";
 import { readInstalledReleaseIdentity } from "../releaseIdentity.js";
 import { openProductionDb } from "../db.js";
 import { WorkstreamChangeLog } from "../repositories/workstreamChangeLog.js";
@@ -109,7 +109,7 @@ function isProtectedProbeRoot(commit: string): boolean {
 // workspace cwd. Only the fixed managed launcher starts in the loaded tree.
 const managedLaunch = expectedGeneration !== undefined || (namedDeskUnit() && cwdIsLoadedDirectory());
 const initializeOnly = expectedGeneration !== undefined && privateProbeInput();
-const verifying = initializeOnly ? currentVerifyingRollout() : null;
+const verifying = initializeOnly ? currentPrivateProbeRollout() : null;
 if (initializeOnly && (process.geteuid?.() === 0 || !verifying || expectedGeneration !== verifying.fingerprint
   || !deskCgroup().includes(`0::/system.slice/agent-bridge-desk-acp-${verifying.transactionId}.service`))) refuseManagedLaunch();
 
@@ -117,10 +117,10 @@ const generation = managedLaunch && !initializeOnly ? currentRolloutGeneration()
 if (managedLaunch && !initializeOnly && (!generation || (expectedGeneration === undefined
   ? generation.activeCommit !== null : expectedGeneration !== generation.fingerprint))) refuseManagedLaunch();
 
-// The verifying receipt names both the candidate and the retained rollback
-// target. Only the root owner's exact loaded/current target may be probed.
+// A verifying receipt permits either exact root; an earlier recovery
+// phase permits only the previous root. No ordinary admission is granted.
 const activeCommit = initializeOnly ? basename(releaseRoot) : generation?.activeCommit;
-if (verifying && (!(activeCommit === verifying.candidateCommit || activeCommit === verifying.previousCommit)
+if (verifying && (!activeCommit || !(activeCommit === verifying.candidateCommit || activeCommit === verifying.previousCommit)
   || !isProtectedProbeRoot(activeCommit))) refuseManagedLaunch();
 
 let releaseIdentity: ReturnType<typeof readInstalledReleaseIdentity> = null;

@@ -282,7 +282,7 @@ def launch(case,commit,phase="verifying",transaction=None,use_caller=False):
     transaction=transaction or str(uuid.uuid4())
     record={"version":1,"phase":phase,"transactionId":transaction,"candidateCommit":candidate,"previousCommit":previous,
         "artifactSha256":"c"*64,"roles":[{"databaseIndex":0,"role":"interactive"}],
-        "precontainmentManifestSha256":"d"*64,"backupManifestSha256":"e"*64,
+        "precontainmentManifestSha256":"d"*64,"backupManifestSha256":None if phase in ("draining","contained") else "e"*64,
         "activeCommit":None,"acceptedAt":None,"outcome":None}
     if phase=="accepted": record.update(activeCommit=commit,acceptedAt="2026-12-27T04:00:00Z",outcome="deployed")
     data=json.dumps(record).encode()
@@ -352,11 +352,15 @@ try:
     chown("0:0")
     shared_transaction=str(uuid.uuid4())
     results=[launch("caller-candidate",candidate,transaction=shared_transaction,use_caller=True),
-             launch("caller-previous",previous,transaction=shared_transaction,use_caller=True)]
+             launch("caller-previous",previous,transaction=shared_transaction,use_caller=True),
+             launch("caller-previous-draining",previous,"draining",transaction=shared_transaction,use_caller=True),
+             launch("caller-previous-contained",previous,"contained",transaction=shared_transaction,use_caller=True),
+             launch("caller-previous-backed-up",previous,"backed_up",transaction=shared_transaction,use_caller=True)]
     print(json.dumps(results+[launch("candidate",candidate),launch("previous",previous),
         launch("wrong-owner",candidate),launch("pipe",candidate),launch("wrong-unit",candidate),
         launch("wrong-fingerprint",candidate),launch("wrong-root",candidate),
         launch("wrong-phase",candidate,"switching"),launch("accepted-phase",candidate,"accepted"),
+        launch("candidate-too-early",candidate,"contained"),
         launch("ordinary-closed",candidate)]))
 finally:
     chown(uid+":"+gid)
@@ -368,9 +372,9 @@ finally:
       { encoding: "utf8", timeout: 180_000, maxBuffer: 1024 * 1024 });
       expect(result.status, JSON.stringify({ stdout: result.stdout, stderr: result.stderr, error: result.error?.message })).toBe(0);
       const observations = JSON.parse(result.stdout) as Array<{ case: string; status: number; stdout: string; stderr: string }>;
-      expect(observations).toHaveLength(12);
+      expect(observations).toHaveLength(16);
       for (const observed of observations) {
-        if (["caller-candidate","caller-previous"].includes(observed.case)) {
+        if (observed.case.startsWith("caller-")) {
           expect(observed.status, JSON.stringify(observed)).toBe(0);
         } else if (["candidate", "previous", "ordinary-closed"].includes(observed.case)) {
           expect(observed.status, JSON.stringify(observed)).toBe(0);
