@@ -187,8 +187,10 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
         await import(process.env.SPIKE_ENTRY);
       `;
       const python = String.raw`
-import json, os, subprocess, sys, tempfile
+import json, os, re, subprocess, sys, tempfile
 node, root, entry, uid, unit, guard, request, mode = sys.argv[1:]
+if not re.fullmatch(r"agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service",unit):
+    raise SystemExit("invalid fixture unit")
 # Never touch or qualify an actual installed managed workspace.
 if os.path.lexists("/etc/agent-bridge"):
     raise SystemExit("fixture requires an absent managed receipt parent")
@@ -202,24 +204,31 @@ command = ["/usr/bin/systemd-run","--quiet","--wait","--pipe","--collect",
     "--setenv=DB_PATH="+os.path.join(root,"interactive.sqlite"),
     "--setenv=AGENT_BRIDGE_INSTALLATION_ID=", "--setenv=SPIKE_UNIT="+unit,
     "--setenv=SPIKE_ENTRY="+entry, node,"--input-type=module","-e",guard]
-if mode=="pipe":
-    result=subprocess.run(command,input=request.encode(),capture_output=True,timeout=40)
-else:
-    with tempfile.TemporaryFile() as f:
-        os.fchmod(f.fileno(),0o600)
-        if mode=="runtime-owner": os.fchown(f.fileno(),int(uid),-1)
-        f.write(request.encode());f.flush();f.seek(0)
-        # Child receives a new read-only open file description, not O_RDWR.
-        fd=os.open("/proc/self/fd/"+str(f.fileno()),os.O_RDONLY|os.O_CLOEXEC)
-        try: result=subprocess.run(command,stdin=fd,capture_output=True,timeout=40)
-        finally: os.close(fd)
+try:
+    if mode=="pipe":
+        result=subprocess.run(command,input=request.encode(),capture_output=True,timeout=40)
+    else:
+        with tempfile.TemporaryFile() as f:
+            os.fchmod(f.fileno(),0o600)
+            if mode=="runtime-owner": os.fchown(f.fileno(),int(uid),-1)
+            f.write(request.encode());f.flush();f.seek(0)
+            # Child receives a new read-only open file description, not O_RDWR.
+            fd=os.open("/proc/self/fd/"+str(f.fileno()),os.O_RDONLY|os.O_CLOEXEC)
+            try: result=subprocess.run(command,stdin=fd,capture_output=True,timeout=40)
+            finally: os.close(fd)
+finally:
+    # The exact generated fixture unit may already be collected; still stop
+    # it on every failed/timed-out launch, never another unit.
+    subprocess.run(["/usr/bin/systemctl","stop",unit],capture_output=True,timeout=10,check=False)
+    if subprocess.run(["/usr/bin/systemctl","is-active","--quiet",unit],timeout=5,check=False).returncode==0:
+        raise SystemExit("fixture unit still active after stop")
 print(json.dumps({"status":result.returncode,"stdout":result.stdout.decode(),"stderr":result.stderr.decode()}))
       `;
       function launch(mode: "root-owner" | "runtime-owner" | "pipe") {
         const unit = "agent-bridge-desk-acp-" + randomUUID() + ".service";
         const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-c", python,
           process.execPath, root, entry, String(process.getuid!()), unit, guard, request, mode],
-        { encoding: "utf8", timeout: 45_000, maxBuffer: 1024 * 1024 });
+        { encoding: "utf8", timeout: 60_000, maxBuffer: 1024 * 1024 });
         expect(result.status, JSON.stringify({ stdout: result.stdout, stderr: result.stderr, error: result.error?.message })).toBe(0);
         return JSON.parse(result.stdout) as { status: number; stdout: string; stderr: string };
       }
@@ -243,4 +252,4 @@ print(json.dumps({"status":result.returncode,"stdout":result.stdout.decode(),"st
         expect(readback.raw.prepare("SELECT count(*) AS n FROM outward_acp_sessions").get()).toEqual({ n: 0 });
       } finally { readback.close(); }
     } finally { rmSync(root, { recursive: true, force: true }); }
-  }, 240_000);
+  }, 300_000);
