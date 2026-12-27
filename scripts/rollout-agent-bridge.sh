@@ -1320,7 +1320,8 @@ node_version_admitted() {
 managed_node_security_floor() {
   local node="$1" runuser_cmd="$2" runtime_user="$3" node_version
   [[ "$node" == /* && -x "$node" && ! -L "$node" ]] || return 1
-  node_version="$(run_as_runtime "$node" -p 'process.versions.node')" || return 1
+  node_version="$(run_as_runtime /usr/bin/env -i PATH=/usr/bin:/bin "$node" -p 'process.versions.node' 2>/dev/null)" || return 1
+  [[ "$node_version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ && ${#node_version} -le 32 ]] || return 1
   node_version_admitted "$node_version"
 }
 
@@ -2025,11 +2026,16 @@ fi
 (( ${#databases[@]} > 0 )) || die "fixed database allowlist must contain at least one entry"
 [[ "$node_bin" == /* && "$backup_dir" == /* && "$log_dir" == /* ]] || die "configured paths must be absolute"
 [[ -x "$node_bin" && ! -L "$node_bin" ]] || die "configured Node binary is missing or symlinked"
-node_version="$("$node_bin" -p 'process.versions.node' 9>&-)" || die "unable to read configured Node.js version"
-node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $(node_security_floors)"
 [[ "$runtime_user" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die "invalid runtime user"
 export AGENT_BRIDGE_RUNTIME_USER="$runtime_user"
-if (( test_mode == 0 )); then /usr/bin/id -u "$runtime_user" >/dev/null || die "runtime user does not exist"; fi
+[[ "$runtime_user" != root ]] || die "non-root runtime user required"
+if (( test_mode == 0 )); then
+  runtime_uid="$(/usr/bin/id -u "$runtime_user")" || die "runtime user does not exist"
+  [[ "$runtime_uid" =~ ^[1-9][0-9]*$ ]] || die "non-root runtime user required"
+fi
+node_version="$(run_as_runtime /usr/bin/env -i PATH=/usr/bin:/bin "$node_bin" -p 'process.versions.node' 9>&- 2>/dev/null)" || die "unable to read configured Node.js version"
+[[ "$node_version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ && ${#node_version} -le 32 ]] || die "configured Node version response is invalid"
+node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $(node_security_floors)"
 read_convergence_env_key() {
   local file="$1" target_key="$2" value="$3" required="$4" line mode owner expected_owner
   if [[ ! -e "$file" && ! -L "$file" ]]; then

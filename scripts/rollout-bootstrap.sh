@@ -176,10 +176,15 @@ done
 [[ -d "$project_dir" && ! -L "$project_dir" ]] || die "project directory is missing or symlinked"
 [[ "$(/usr/bin/realpath -e "$project_dir")" == "$project_dir" ]] || die "project directory is not canonical"
 [[ -x "$node_bin" && ! -L "$node_bin" ]] || die "configured Node binary is missing or symlinked"
-node_version="$("$node_bin" -p 'process.versions.node' 9>&-)" || die "unable to read configured Node.js version"
-node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $NODE_SECURITY_FLOORS"
 [[ "$runtime_user" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die "invalid runtime user"
-if (( test_mode == 0 )); then /usr/bin/id -u "$runtime_user" >/dev/null || die "runtime user does not exist"; fi
+runtime_uid="$("$id_cmd" -u "$runtime_user")" || die "runtime user does not exist"
+[[ "$runtime_user" != root && "$runtime_uid" =~ ^[1-9][0-9]*$ ]] || die "non-root runtime user required"
+run_as_runtime() {
+  "$runuser_cmd" --user "$runtime_user" -- "$@"
+}
+node_version="$(run_as_runtime /usr/bin/env -i PATH=/usr/bin:/bin "$node_bin" -p 'process.versions.node' 9>&- 2>/dev/null)" || die "unable to read configured Node.js version"
+[[ "$node_version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ && ${#node_version} -le 32 ]] || die "configured Node version response is invalid"
+node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $NODE_SECURITY_FLOORS"
 
 [[ -n "${bootstrap_roles[$new_role]:-}" ]] || die "requested role is not in the fixed bootstrap allowlist: $new_role"
 [[ "${bootstrap_roles[$new_role]}" == "$new_role_path" ]] || die "requested role/path pair is not in the fixed bootstrap allowlist: $new_role:$new_role_path"
@@ -204,8 +209,6 @@ parent_dir="$(/usr/bin/dirname "$new_role_path")"
 # — root would pass this check but the runtime user actually doing the write
 # would then get a permission error, or worse, the check would only pass if
 # the directory were writable by both, widening its permissions unnecessarily.
-runtime_uid="$("$id_cmd" -u "$runtime_user")"
-[[ "$runtime_uid" =~ ^[0-9]+$ ]] || die "cannot resolve UID for runtime user: $runtime_user"
 [[ "$(/usr/bin/stat -c %u "$parent_dir")" == "$runtime_uid" ]] || die "new-role parent directory must be owned by the runtime user ($runtime_user): $parent_dir"
 parent_mode="$(/usr/bin/stat -c %a "$parent_dir")"
 (( (8#$parent_mode & 022) == 0 )) || die "new-role parent directory must not be group/world writable: $parent_dir"
@@ -213,10 +216,6 @@ parent_mode="$(/usr/bin/stat -c %a "$parent_dir")"
 
 [[ -f "$project_dir/scripts/rollout-db.ts" ]] || die "bootstrap helper is missing from expected project checkout"
 [[ -f "$project_dir/node_modules/tsx/dist/cli.mjs" ]] || die "tsx runtime is missing"
-
-run_as_runtime() {
-  "$runuser_cmd" --user "$runtime_user" -- "$@"
-}
 
 echo "bootstrapping new-role database: role=$new_role path=$new_role_path"
 run_as_runtime "$node_bin" "$project_dir/node_modules/tsx/dist/cli.mjs" "$project_dir/scripts/rollout-db.ts" bootstrap \

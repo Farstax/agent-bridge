@@ -14,6 +14,11 @@ for arg in "$@"; do
   esac
 done
 
+if (( EUID == 0 )); then
+  echo "Run the source installer from the non-root target account; it uses sudo for host operations." >&2
+  exit 1
+fi
+
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SYSTEMD_DIR="/etc/systemd/system"
 DEFAULTS_DIR="/etc/default"
