@@ -9,8 +9,8 @@ Pinned Codex ACP adapter: `@agentclientprotocol/codex-acp@2.16.1`
 (maintained implementation; bundled in the active Agent Bridge release).
 Pinned Claude ACP adapter: `@agentclientprotocol/claude-agent-acp@0.118.1`
 (official Registry distribution; bundled in the active Agent Bridge release).
-Pinned Grok ACP distribution: `@xai-official/grok@1.0.92` (`grok agent stdio`;
-official Registry `grok-build` 1.0.92). The package bin symlink is rewritten
+Pinned Grok ACP distribution: `@xai-official/grok@1.0.116` (`grok agent stdio`;
+official Registry `grok-build` 1.0.116). The package bin symlink is rewritten
 to a relative `grok-native` link at install so release artifacts stay
 self-contained.
 Pinned Agy ACP distribution: official Registry `antigravity-acp@1.2.1`
