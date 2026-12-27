@@ -1,0 +1,176 @@
+"""Non-publishing integration spike. Run only via unshare -Ur, never host root."""
+import multiprocessing as mp
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from support.rollout_transaction_fixture import FixtureOwner, OLD, NEW, ReceiptError, FixtureFailure
+from rollout_transaction import validate
+
+
+def kill():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+def run_and_crash(owner, point):
+    owner.run(crash=lambda phase: kill() if phase == point else None)
+
+
+def assert_isolated_namespace():
+    mapping = Path("/proc/self/uid_map").read_text().split()
+    if os.geteuid() != 0 or len(mapping) != 3 or mapping[0] != "0" or mapping[1] == "0" or mapping[2] != "1":
+        raise RuntimeError("fixture requires unshare -Ur mapping only the caller's non-root UID")
+
+
+class IntegrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        assert_isolated_namespace()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ab-rollout-integration-", dir="/tmp")
+        self.owner = FixtureOwner(Path(self.tmp.name))
+        self.owner.seed()
+
+    def tearDown(self):
+        self.owner.cleanup()
+        self.tmp.cleanup()
+
+    def read(self):
+        with self.owner.store() as store:
+            return store.read()
+
+    def assert_release(self, commit, modern):
+        self.assertEqual(self.owner.active(), commit)
+        for db in self.owner.databases:
+            with sqlite3.connect(db) as connection:
+                self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                self.assertEqual(connection.execute("SELECT value FROM work WHERE id=1").fetchone(), ("retained",))
+                self.assertEqual("newer" in [r[1] for r in connection.execute("PRAGMA table_info(work)")], modern)
+
+    def crash(self, point):
+        process = mp.Process(target=run_and_crash, args=(self.owner, point))
+        process.start(); process.join(5)
+        self.assertEqual(process.exitcode, -signal.SIGKILL)
+
+    def test_receipt_inventory_binds_ordered_physical_slots_not_distinct_roles(self):
+        from uuid import uuid4
+        receipt = {"version": 1, "transactionId": str(uuid4()), "phase": "draining",
+                   "previousCommit": OLD, "candidateCommit": NEW,
+                   "artifactSha256": self.owner.archive_digest, "roles": self.owner.inventory(),
+                   "backupManifestSha256": None, "activeCommit": None, "acceptedAt": None, "outcome": None}
+        self.assertEqual(validate(receipt), receipt)
+        for roles in (list(reversed(receipt["roles"])),
+                      [receipt["roles"][0], {**receipt["roles"][1], "databaseIndex": 0}]):
+            with self.assertRaises(ReceiptError): validate({**receipt, "roles": roles})
+
+    def test_deploy_and_same_commit_noop(self):
+        self.assertEqual(self.owner.run(), "deployed")
+        self.assert_release(NEW, True)
+        receipt = self.read()
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertEqual(receipt["activeCommit"], NEW)
+        self.assertEqual([r["role"] for r in receipt["roles"]], ["interactive", "interactive"])
+        self.assertEqual([r["databaseIndex"] for r in receipt["roles"]], [0, 1])
+        self.assertEqual(self.owner.run(), "no_op")
+        self.assertEqual(self.read(), receipt)
+        self.assert_release(NEW, True)
+        self.assertTrue((self.owner.releases / OLD).is_dir())
+
+    def test_corrupt_archive_and_disk_refuse_before_receipt(self):
+        with patch("support.rollout_transaction_fixture.shutil.disk_usage", return_value=(1, 1, 0)):
+            with self.assertRaises(FixtureFailure): self.owner.run()
+        self.assertIsNone(self.read())
+        self.owner.archive.write_bytes(b"corrupt")
+        with self.assertRaises(RuntimeError): self.owner.run()
+        self.assertIsNone(self.read())
+        self.assert_release(OLD, False)
+        self.assertTrue(self.owner.service.marker.exists())
+
+    def test_busy_holder_defers_without_db_or_pointer_mutation(self):
+        self.owner.service.hold(self.owner.databases[0])
+        before = self.owner.databases[0].read_bytes()
+        self.assertEqual(self.owner.run(), "deferred_busy")
+        self.assertEqual(self.owner.active(), OLD)
+        self.assertEqual(self.owner.databases[0].read_bytes(), before)
+        self.assertEqual(self.read()["outcome"], "rolled_back")
+        self.assertIsNone(self.read()["backupManifestSha256"])
+        self.assertTrue(self.owner.service.holder.is_alive())
+        self.owner.service.release_holder()
+        self.assert_release(OLD, False)
+
+    def test_migration_failure_restores_all_physical_slots(self):
+        self.owner.fail_migration = True
+        self.assertEqual(self.owner.run(), "rolled_back")
+        self.assert_release(OLD, False)
+        self.assertEqual(self.read()["outcome"], "rolled_back")
+
+    def test_postflip_unhealthy_candidate_restores_old(self):
+        self.owner.service.unhealthy.add(NEW)
+        self.assertEqual(self.owner.run(), "rolled_back")
+        self.assert_release(OLD, False)
+        self.assertEqual(self.read()["activeCommit"], OLD)
+
+    def test_rollback_health_failure_retains_closed_receipt(self):
+        self.owner.service.unhealthy.update((OLD, NEW))
+        with self.assertRaises(FixtureFailure): self.owner.run()
+        self.assertNotEqual(self.read()["phase"], "accepted")
+        self.assertFalse(self.owner.service.marker.exists())
+        self.assert_release(OLD, False)
+        self.owner.service.unhealthy.clear()
+        self.assertEqual(self.owner.run(), "recovered")
+        self.assertEqual(self.read()["activeCommit"], OLD)
+
+    def test_owner_sigkill_after_mutation_recovers_before_staging(self):
+        self.crash("migrated")
+        self.assertEqual(self.read()["phase"], "switching")
+        self.assertEqual(self.owner.active(), OLD)
+        self.assert_release(OLD, True)
+        # A fresh invocation must recover existing receipt before considering the next artifact.
+        self.owner.archive.unlink()
+        self.assertEqual(self.owner.run(), "recovered")
+        self.assert_release(OLD, False)
+        self.assertEqual(self.read()["activeCommit"], OLD)
+
+    def test_owner_sigkill_after_pointer_flip_recovers(self):
+        self.crash("flipped")
+        self.assertEqual(self.read()["phase"], "switching")
+        self.assert_release(NEW, True)
+        self.assertEqual(self.owner.run(), "recovered")
+        self.assert_release(OLD, False)
+
+    def test_owner_sigkill_after_accept_never_restores_new_work(self):
+        self.crash("accepted")
+        self.assertEqual(self.read()["phase"], "accepted")
+        with sqlite3.connect(self.owner.databases[0]) as connection:
+            connection.execute("INSERT INTO work(id,value) VALUES(2,'after accepted')")
+        self.assertEqual(self.owner.run(), "no_op")
+        with sqlite3.connect(self.owner.databases[0]) as connection:
+            self.assertEqual(connection.execute("SELECT value FROM work WHERE id=2").fetchone(), ("after accepted",))
+
+    def test_corrupt_second_backup_refuses_before_first_restore(self):
+        self.crash("migrated")
+        receipt = self.read()
+        backup = self.owner.backup_dir(receipt) / "02-autonomy.sqlite"
+        with backup.open("ab") as stream: stream.write(b"tampered")
+        with self.assertRaises(RuntimeError): self.owner.run()
+        self.assert_release(OLD, True)
+        self.assertFalse(self.owner.service.marker.exists())
+        self.assertNotEqual(self.read()["phase"], "accepted")
+
+    def test_second_legacy_lock_contention_has_no_new_effect(self):
+        import fcntl
+        with self.owner.locks[1].open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError): self.owner.run()
+        self.assertIsNone(self.read())
+        self.assertFalse((self.owner.releases / NEW).exists())
+        self.assertTrue(self.owner.service.marker.exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
