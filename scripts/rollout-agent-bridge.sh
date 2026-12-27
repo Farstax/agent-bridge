@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1
-# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=2
+# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=3
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -1185,8 +1185,11 @@ stop_and_verify_all_services() {
 managed_stop_and_contain() (
   set -Eeuo pipefail
   umask 077
-  (( $# >= 6 )) || die "invalid fixed containment context"
-  artifact_dir="$1"; restore_exec="$2"; sqlite_fence_record="$3"; remote_mcp_unit="$4"; local unit_count="$5"; shift 5
+  (( $# >= 7 )) || die "invalid fixed containment context"
+  artifact_dir="$1"; restore_exec="$2"; sqlite_fence_record="$3"; remote_mcp_unit="$4"
+  local evidence_name="$5" unit_count="$6"; shift 6
+  [[ "$evidence_name" == containment-evidence.json || "$evidence_name" == rollback-containment-evidence.json ||
+     "$evidence_name" == rollback-restored-containment-evidence.json ]] || die "invalid fixed containment evidence"
   [[ "$unit_count" =~ ^[1-9][0-9]*$ && "$unit_count" -lt "$#" ]] || die "invalid fixed containment inventory"
   units=("${@:1:unit_count}"); shift "$unit_count"
   databases=("$@"); backup_database_inventory=("${databases[@]}")
@@ -1211,7 +1214,7 @@ managed_stop_and_contain() (
   fi
   retiring_health=0; health_relocation_source=""; health_relocation_target=""
   sqlite_fence_active=0
-  if stop_and_verify_all_services; then return 0; else return 1; fi
+  if stop_and_verify_all_services "$evidence_name"; then return 0; else return 1; fi
 )
 
 validate_sqlite_sidecars() {
@@ -1319,6 +1322,38 @@ managed_node_security_floor() {
   node_version="$(run_as_runtime "$node" -p 'process.versions.node')" || return 1
   node_version_admitted "$node_version"
 }
+
+# The complete TSV has already been validated by the actual restore helper.
+# Legacy and managed recovery share these exact descriptor replacements,
+# stale-sidecar cleanup and final path metadata/hash verification.
+restore_verified_backup_rows() {
+  local restore_failed=0 restored_count=0 index source backup uid gid mode size source_hash backup_hash
+  local parent_device parent_inode parent_uid parent_gid parent_mode
+  while IFS=$'\t' read -r index source backup uid gid mode size source_hash backup_hash parent_device parent_inode parent_uid parent_gid parent_mode; do
+    [[ "$index" == "index" ]] && continue
+    if ! "$restore_exec" --source "$source" --backup "$backup" --uid "$uid" --gid "$gid" --mode "$mode" --size "$size" --sha256 "$source_hash" --parent-device "$parent_device" --parent-inode "$parent_inode" --parent-uid "$parent_uid" --parent-gid "$parent_gid" --parent-mode "$parent_mode"; then
+      echo "descriptor-based rollback failed: $source" >&2; restore_failed=1; continue
+    fi
+    if ! /usr/bin/rm -f -- "${source}-wal" "${source}-shm" ||
+       [[ -e "${source}-wal" || -L "${source}-wal" || -e "${source}-shm" || -L "${source}-shm" ]]; then
+      echo "stale SQLite sidecar removal failed: $source" >&2; restore_failed=1; continue
+    fi
+    [[ "$(/usr/bin/sha256sum "$source" | /usr/bin/cut -d' ' -f1)" == "$source_hash" && "$(/usr/bin/stat -c %u "$source")" == "$uid" && "$(/usr/bin/stat -c %g "$source")" == "$gid" && "$(/usr/bin/stat -c %a "$source")" == "$mode" && "$(/usr/bin/stat -c %s "$source")" == "$size" ]] || { echo "restored database verification failed: $source" >&2; restore_failed=1; continue; }
+    restored_count=$((restored_count + 1))
+  done
+  (( restored_count == ${#backup_database_inventory[@]} )) || restore_failed=1
+  (( restore_failed == 0 )) || { echo "ROLLBACK INCOMPLETE; services remain stopped" >&2; return 1; }
+  echo "database rollback completed with metadata and hashes verified"
+}
+
+managed_restore_backup_rows() (
+  set -Eeuo pipefail
+  umask 077
+  (( $# >= 2 )) || die "invalid fixed restore inventory"
+  restore_exec="$1"; shift
+  backup_database_inventory=("$@")
+  restore_verified_backup_rows
+)
 
 # Definitions only when the exact verified artifact is sourced.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
@@ -2315,26 +2350,14 @@ backup_databases() {
 
 restore_backups() {
   echo "restoring pre-rollout databases from $manifest"
-  local restore_failed=0 restored_count=0 index source backup uid gid mode size source_hash backup_hash
-  local parent_device parent_inode parent_uid parent_gid parent_mode validated_manifest
+  local source validated_manifest
   local -a validation_args=(--validate-set "$manifest" --backup-dir "$backup_set")
   for source in "${backup_database_inventory[@]}"; do validation_args+=(--database "$source"); done
   # Require a verified snapshot of the complete inventory before the first
   # descriptor restore. The restore helper revalidates each actual source
   # parent and backup descriptor at the consequential replacement.
   validated_manifest="$("$restore_exec" "${validation_args[@]}")" || { echo "ROLLBACK INCOMPLETE; backup set validation failed; services remain stopped" >&2; return 1; }
-  while IFS=$'\t' read -r index source backup uid gid mode size source_hash backup_hash parent_device parent_inode parent_uid parent_gid parent_mode; do
-    [[ "$index" == "index" ]] && continue
-    if ! "$restore_exec" --source "$source" --backup "$backup" --uid "$uid" --gid "$gid" --mode "$mode" --size "$size" --sha256 "$source_hash" --parent-device "$parent_device" --parent-inode "$parent_inode" --parent-uid "$parent_uid" --parent-gid "$parent_gid" --parent-mode "$parent_mode"; then
-      echo "descriptor-based rollback failed: $source" >&2; restore_failed=1; continue
-    fi
-    /usr/bin/rm -f -- "${source}-wal" "${source}-shm"
-    [[ "$(/usr/bin/sha256sum "$source" | /usr/bin/cut -d' ' -f1)" == "$source_hash" && "$(/usr/bin/stat -c %u "$source")" == "$uid" && "$(/usr/bin/stat -c %g "$source")" == "$gid" && "$(/usr/bin/stat -c %a "$source")" == "$mode" && "$(/usr/bin/stat -c %s "$source")" == "$size" ]] || { echo "restored database verification failed: $source" >&2; restore_failed=1; continue; }
-    restored_count=$((restored_count + 1))
-  done <<< "$validated_manifest"
-  (( restored_count == ${#backup_database_inventory[@]} )) || restore_failed=1
-  (( restore_failed == 0 )) || { echo "ROLLBACK INCOMPLETE; services remain stopped" >&2; return 1; }
-  echo "database rollback completed with metadata and hashes verified"
+  restore_verified_backup_rows <<< "$validated_manifest"
 }
 
 set_private_env_key() {

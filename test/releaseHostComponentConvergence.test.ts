@@ -435,6 +435,74 @@ print(json.dumps(captured, sort_keys=True))
     expect(result.command).toContain("--preserve-environment");
   });
 
+  it("re-commits the prepared previous component when candidate commit failed before the pointer moved", () => {
+    const fixture = releaseFixture();
+    const prior = COMMIT;
+    const candidate = "b".repeat(40);
+    for (const commit of [prior, candidate]) {
+      const directory = join(fixture.root, commit);
+      const scripts = join(directory, "scripts");
+      if (commit === prior) {
+        chmodSync(directory, 0o755); chmodSync(scripts, 0o755);
+        chmodSync(join(scripts, "install-test-component.sh"), 0o644);
+        chmodSync(join(directory, "manifest.json"), 0o644);
+      } else {
+        mkdirSync(scripts, { recursive: true });
+        writeFileSync(join(scripts, "rollout-db.ts"), "export {};\n");
+        writeFileSync(join(scripts, "rollout-db-impl.ts"), "export {};\n");
+      }
+      const installer = join(scripts, "install-test-component.sh");
+      writeFileSync(installer, `#!/bin/sh
+set -eu
+printf '%s:%s\n' "$AGENT_BRIDGE_HOST_COMPONENT_PHASE" "${commit}" >> "$HOST_COMPONENT_STATE.log"
+case "$AGENT_BRIDGE_HOST_COMPONENT_PHASE" in
+  prepare) echo host_component_status=converged ;;
+  commit)
+    printf '%s' "${commit}" > "$HOST_COMPONENT_STATE"
+    [ "\${HOST_COMPONENT_COMMIT_FAIL:-}" != "${commit}" ] || exit 8
+    echo host_component_status=converged ;;
+  *) exit 9 ;;
+esac
+`);
+      const paths = ["scripts/rollout-db.ts", "scripts/rollout-db-impl.ts", "scripts/install-test-component.sh"];
+      writeFileSync(join(directory, "manifest.json"), JSON.stringify({
+        schema_version: 1, commit, build_strategy: "compiled",
+        files: paths.map(path => ({ path, ...fileEntry(join(directory, path)) })),
+        host_components: [{ id: "test-component", installer: "scripts/install-test-component.sh", phase_protocol: 1 }],
+      }));
+      for (const path of [...paths, "manifest.json"]) chmodSync(join(directory, path), 0o444);
+      chmodSync(scripts, 0o555); chmodSync(directory, 0o555);
+    }
+    writeFileSync(fixture.state, prior);
+    const program = `
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('release_activate',sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.production_mode=lambda:True
+m.validate_release_root=lambda path:path
+m.os.chown=lambda *args:None
+root,current,state=map(Path,sys.argv[2:])
+prior='${prior}'; candidate='${candidate}'
+m.prepare_release_host_components(root,root/prior,prior,current)
+m.prepare_release_host_components(root,root/candidate,candidate,current)
+os.environ['HOST_COMPONENT_COMMIT_FAIL']=candidate
+try: m.activate(root,current,candidate)
+except RuntimeError: pass
+except m.subprocess.CalledProcessError: pass
+else: raise AssertionError('candidate commit did not fail')
+assert os.readlink(current)==prior and state.read_text()==candidate
+m.require_prepared_host_components(root,prior)
+m.commit_prepared_host_components(root,root/prior,prior)
+assert os.readlink(current)==prior and state.read_text()==prior
+assert Path(str(state)+'.log').read_text().splitlines()==['prepare:'+prior,'prepare:'+candidate,'commit:'+candidate,'commit:'+prior]
+print('prepared prior re-commit only')
+`;
+    expect(execFileSync("python3", ["-c", program, ACTIVATE, fixture.root, fixture.current, fixture.state], {
+      encoding: "utf8", env: { ...process.env, HOST_COMPONENT_STATE: fixture.state },
+    })).toContain("prepared prior re-commit only");
+  });
+
   it("durably publishes the actual phased preparation receipt before reporting success", () => {
     const fixture = releaseFixture();
     chmodSync(fixture.root, 0o755);

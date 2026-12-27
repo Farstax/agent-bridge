@@ -562,16 +562,8 @@ def check_active_release_host_components(release_root: Path, current: Path) -> d
     return {"schema_version": 1, "release": target, "declared": True, "status": status, "components": results}
 
 
-def activate(release_root: Path, current: Path, expected_commit: str) -> str:
-    validate_commit(expected_commit)
-    release_root = validate_release_root(release_root)
-    if current.parent != release_root or current.name != "current":
-        fail("current pointer must be release-root/current")
-    release = release_root / expected_commit
-    validate_release(release, expected_commit, strict=production_mode())
-    previous = current_target(current, release_root)
-    if previous == expected_commit:
-        fail("same target pointer is a no-op activation; refusing POINTER_SWITCHED")
+def commit_prepared_host_components(release_root: Path, release: Path, expected_commit: str) -> None:
+    """Commit an already validated prepared cohort, without a pointer change."""
     receipt = release_root / ".host-components-prepared" / f"{expected_commit}.json"
     if production_mode() and (not receipt.is_file() or receipt.is_symlink()):
         fail("target host components were not prepared before containment")
@@ -595,6 +587,19 @@ def activate(release_root: Path, current: Path, expected_commit: str) -> str:
         completed = subprocess.run(command, check=True,
             capture_output=True, text=True, timeout=120, env=component_env)
         _parse_component_status(completed.stdout, component["id"])
+
+
+def activate(release_root: Path, current: Path, expected_commit: str) -> str:
+    validate_commit(expected_commit)
+    release_root = validate_release_root(release_root)
+    if current.parent != release_root or current.name != "current":
+        fail("current pointer must be release-root/current")
+    release = release_root / expected_commit
+    validate_release(release, expected_commit, strict=production_mode())
+    previous = current_target(current, release_root)
+    if previous == expected_commit:
+        fail("same target pointer is a no-op activation; refusing POINTER_SWITCHED")
+    commit_prepared_host_components(release_root, release, expected_commit)
 
     descriptor, temporary_name = tempfile.mkstemp(prefix=".current-", dir=release_root)
     os.close(descriptor)
