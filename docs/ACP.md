@@ -4,7 +4,7 @@ Agent Bridge uses Agent Client Protocol (ACP) v1 as the canonical inward
 provider-runtime contract for providers that have completed ACP migration.
 This is not a second agent runtime and not a proprietary wrapper around ACP.
 
-Pinned SDK: `@agentclientprotocol/sdk@2.15.0` (stable ACP v1 entry point).
+Pinned SDK: `@agentclientprotocol/sdk@2.16.1` (stable ACP v1 entry point).
 Pinned Codex ACP adapter: `@agentclientprotocol/codex-acp@2.16.1`
 (maintained implementation; bundled in the active Agent Bridge release).
 Pinned Claude ACP adapter: `@agentclientprotocol/claude-agent-acp@0.118.1`
