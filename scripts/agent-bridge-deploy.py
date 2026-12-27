@@ -1294,10 +1294,26 @@ def admit_managed_capacity(owner, previous_root: Path, candidate_root: Path,
     return result.stdout.decode("utf-8")
 
 
-def prepare_managed_host_components(owner, previous: str, candidate: str) -> None:
-    # Actual candidate artifact is already staged and verified. Verify the
-    # prior active component cohort read-only; never call its online prepare
-    # path, which could commit/repair active links before the gate closes.
+def run_managed_component_helper(owner, helper: Path, arguments: list[str]) -> dict:
+    profile = owner.profile
+    environment = managed_readback_environment(owner)
+    environment["AGENT_BRIDGE_RUNTIME_USER"] = profile["values"]["runtime_user"]
+    fds = tuple(fd for _, fd in owner.locked)
+    owner._require_lock()
+    command = ["/usr/bin/python3", str(helper), "--release-root", str(profile["release_root"]),
+               "--current", str(profile["current"]), *arguments]
+    result = subprocess.run(command, env=environment, check=False, capture_output=True, pass_fds=fds)
+    if result.returncode or not 0 < len(result.stdout) <= 16 * 1024 * 1024:
+        raise RolloutReceiptError("managed host component preparation unverified")
+    document = json.loads(result.stdout, object_pairs_hook=no_duplicate_keys)
+    if not isinstance(document, dict):
+        raise RolloutReceiptError("invalid managed host component evidence")
+    return document
+
+
+def verify_managed_prior_components(owner, previous: str, candidate: str):
+    # Exact previously prepared active cohort, read-only. No repair/commit
+    # fallback while admission is open or when abandoning an untouched drain.
     owner._require_lock()
     profile = owner.profile
     root = profile["release_root"]
@@ -1313,29 +1329,159 @@ def prepare_managed_host_components(owner, previous: str, candidate: str) -> Non
         raise RolloutReceiptError("prior host component preparation is unverified") from exc
     if previous == candidate or os.readlink(current) != previous:
         raise RolloutReceiptError("managed component preparation pointer changed")
-    environment = managed_readback_environment(owner)
-    environment["AGENT_BRIDGE_RUNTIME_USER"] = profile["values"]["runtime_user"]
-    fds = tuple(fd for _, fd in owner.locked)
-    command = ["/usr/bin/python3", str(helper), "--release-root", str(root), "--current", str(current)]
-    def run(arguments: list[str]) -> dict:
-        result = subprocess.run([*command, *arguments], env=environment, check=False, capture_output=True, pass_fds=fds)
-        if result.returncode or not 0 < len(result.stdout) <= 16 * 1024 * 1024:
-            raise RolloutReceiptError("managed host component preparation unverified")
-        document = json.loads(result.stdout, object_pairs_hook=no_duplicate_keys)
-        if not isinstance(document, dict):
-            raise RolloutReceiptError("invalid managed host component evidence")
-        return document
-    prior = run(["--check-active-host-components"])
+    prior = run_managed_component_helper(owner, helper, ["--check-active-host-components"])
     if (prior.get("release") != previous or prior.get("declared") is not True or prior.get("status") != "healthy"
             or prior.get("components") != [{"id": component, "status": "healthy"} for component in prior_ids]):
         raise RolloutReceiptError("prior host component preparation is unverified")
-    prepared = run(["--expected-commit", candidate, "--prepare-host-components"])
+    return activation
+
+
+def prepare_managed_host_components(owner, previous: str, candidate: str) -> None:
+    activation = verify_managed_prior_components(owner, previous, candidate)
+    prepared = run_managed_component_helper(owner, Path(activation.__file__),
+                                           ["--expected-commit", candidate, "--prepare-host-components"])
     if prepared.get("status") != "prepared" or not isinstance(prepared.get("components"), list):
         raise RolloutReceiptError("candidate host component preparation is unverified")
-    if owner.uid == 0 and activation.require_prepared_host_components(root, candidate) != prepared["components"]:
+    if owner.uid == 0 and activation.require_prepared_host_components(owner.profile["release_root"], candidate) != prepared["components"]:
         raise RolloutReceiptError("candidate host component preparation receipt changed")
-    if os.readlink(current) != previous:
+    if os.readlink(owner.profile["current"]) != previous:
         raise RolloutReceiptError("managed component preparation changed active pointer")
+
+
+def require_legacy_sentinel_absent(profile: dict) -> None:
+    path = Path(profile["values"]["log_dir"]) / ".rollout-in-progress"
+    try: path.lstat()
+    except FileNotFoundError: return
+    raise RolloutReceiptError("legacy rollout sentinel prevents managed admission")
+
+
+def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: float) -> tuple[int, dict]:
+    # Actual previous artifact status owner only. No acquire, release,
+    # interrupt-active or recovery command and no root descriptors in runtime.
+    profile = owner.profile
+    release = profile["release_root"] / previous
+    tsx = release / "node_modules/tsx/dist/cli.mjs"
+    tool = release / "scripts/idle-maintenance.ts"
+    for path in (tsx, tool):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222:
+            raise RolloutReceiptError("managed previous idle readback helper unavailable")
+    if os.readlink(profile["current"]) != previous:
+        raise RolloutReceiptError("managed drain previous pointer changed")
+    owner._require_lock()
+    environment = managed_readback_environment(owner)
+    runuser = "/usr/sbin/runuser"
+    if owner.uid != 0:
+        test_root = environment.get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT")
+        if not test_root:
+            raise RolloutReceiptError("managed idle readback requires root")
+        runuser = str(Path(test_root) / "bin/runuser")
+    args = [runuser, "--user", profile["values"]["runtime_user"], "--", profile["values"]["node_bin"],
+            str(tsx), str(tool), "status"]
+    if identities:
+        args.append("--owner-identity")
+    for database in profile["databases"]:
+        args.extend(("--db", database))
+    try:
+        result = subprocess.run(args, env=environment, check=False, capture_output=True, timeout=timeout)
+        if not 0 < len(result.stdout) <= TRANSACTION_MAX_BYTES:
+            raise RolloutReceiptError("managed drain status unverified")
+        value = json.loads(result.stdout, object_pairs_hook=no_duplicate_keys)
+        if not isinstance(value, dict):
+            raise RolloutReceiptError("managed drain status unverified")
+        return result.returncode, value
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise RolloutReceiptError("managed drain status unverified") from exc
+
+
+def require_legacy_fences_clear(owner, previous: str) -> None:
+    require_legacy_sentinel_absent(owner.profile)
+    status, value = managed_idle_readback(owner, previous, identities=True, timeout=10)
+    expected = [{"dbPath": database, "fenced": False} for database in owner.profile["databases"]]
+    if status != 0 or value != {"roles": expected}:
+        raise RolloutReceiptError("legacy idle fence is present or unverified")
+
+
+def require_untouched_drain(owner, receipt: dict) -> dict:
+    if (owner.read() != receipt or receipt["phase"] != "draining"
+            or receipt["backupManifestSha256"] is not None):
+        raise RolloutReceiptError("managed drain is not untouched")
+    manifest = owner.private_manifest()
+    validate_transaction_inventory(owner.profile, manifest["roles"], manifest["units"])
+    artifact = Path(manifest["artifactDir"])
+    try: parent = artifact.parent.lstat()
+    except OSError as exc:
+        raise RolloutReceiptError("managed drain evidence parent unverified") from exc
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != owner.uid
+            or parent.st_mode & 0o077 or Path(os.path.realpath(artifact.parent)) != artifact.parent):
+        raise RolloutReceiptError("managed drain evidence parent unverified")
+    # The actual stop owner durably creates this exact directory before any
+    # service or SQLite mode mutation. Absence counts only under the trusted
+    # existing parent; presence is never treated as harmless.
+    try: artifact.lstat()
+    except FileNotFoundError: pass
+    else: raise RolloutReceiptError("managed drain may have attempted containment")
+    return manifest
+
+
+def verified_receipt_candidate(profile: dict, receipt: dict) -> Path:
+    # Reuse the independently pinned stage owner's whole immutable artifact
+    # and exact archive provenance verification before sourcing its helpers.
+    stage = staging_module(RELEASE_STAGE_HELPER, profile["values"]["release_stage_sha256"])
+    root = profile["release_root"]
+    candidate = root / receipt["candidateCommit"]
+    stage.validate_existing(candidate, root, receipt["candidateCommit"], receipt["artifactSha256"])
+    return candidate
+
+
+def abandon_untouched_drain(owner, receipt: dict) -> None:
+    manifest = require_untouched_drain(owner, receipt)
+    profile = owner.profile
+    previous = receipt["previousCommit"]
+    if verify_prior_helper_cohort(profile, previous) != manifest["previousArtifactSha256"]:
+        raise RolloutReceiptError("managed drain previous artifact changed")
+    verified_receipt_candidate(profile, receipt)
+    require_legacy_fences_clear(owner, previous)
+    verify_managed_prior_components(owner, previous, receipt["candidateCommit"])
+    systemctl = "/usr/bin/systemctl"
+    if owner.uid != 0:
+        test_root = managed_readback_environment(owner).get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT")
+        if not test_root:
+            raise RolloutReceiptError("managed drain readback requires root")
+        systemctl = str(Path(test_root) / "bin/systemctl")
+    readiness_units = [*profile["units"], *(item["unit"] for item in manifest["auxiliaryUnits"] if item["enabled"])]
+    if not read_release_units_health(profile["current"], previous, readiness_units, systemctl):
+        raise RolloutReceiptError("managed untouched drain previous readiness unverified")
+    reprove_managed_effective_inventory(owner, receipt, manifest)
+    require_untouched_drain(owner, receipt)
+    owner.accept(previous, rolled_back=True)
+
+
+def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float = 1) -> None:
+    receipt = owner.read()
+    if not receipt:
+        raise RolloutReceiptError("managed drain requires closed receipt")
+    require_untouched_drain(owner, receipt)
+    if not 0 < poll_seconds <= budget_seconds <= 60:
+        raise RolloutReceiptError("invalid managed drain budget")
+    deadline = time.monotonic() + budget_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RolloutReceiptError("managed drain status unverified")
+        status, value = managed_idle_readback(owner, receipt["previousCommit"], identities=False, timeout=min(remaining,10))
+        if status == 0 and value == {"state": "idle"}:
+            return
+        if status != 75 or value != {"state": "deferred_busy"}:
+            raise RolloutReceiptError("managed drain status unverified")
+        remaining = deadline - time.monotonic()
+        if remaining <= poll_seconds:
+            time.sleep(max(0, remaining))
+            # Only an observed busy timeout and exact untouched/healthy old
+            # proof may reopen. Unknown status remains closed for recovery.
+            abandon_untouched_drain(owner, receipt)
+            raise DeploymentDeferred("provider_sessions_active")
+        time.sleep(poll_seconds)
 
 
 def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str) -> dict:
@@ -1345,6 +1491,7 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
     # helper refresh or activation.
     owner.require_no_pending()
     profile = owner.profile
+    require_legacy_sentinel_absent(profile)
     previous = os.readlink(profile["current"])
     old = owner.read()
     if old and old["activeCommit"] != previous:
@@ -1378,6 +1525,19 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
             "candidateCommit": candidate, "artifactSha256": artifact_sha256, **inventory, "preflight": preflight}
 
 
+def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict) -> None:
+    # The durable private mapping does not prove that effective systemd
+    # EnvironmentFiles or auxiliary associations stayed unchanged. Reuse the
+    # same discovery owner before consequential containment or reopening.
+    profile = owner.profile
+    root = profile["release_root"]
+    actual = read_managed_inventory(owner, root / receipt["previousCommit"], root / receipt["candidateCommit"])
+    if (any(actual[key] != manifest[key] for key in actual)
+            or digest(profile["config"]) != profile["configSha256"]
+            or os.readlink(profile["current"]) != receipt["previousCommit"]):
+        raise RolloutReceiptError("managed effective inventory changed")
+
+
 def contain_managed_transaction(owner):
     # Dormant until the real fixed owner admits and drains the existing
     # handoff. A closed receipt and its private, fsynced authority precede
@@ -1403,19 +1563,9 @@ def contain_managed_transaction(owner):
             raise RolloutReceiptError("managed containment handoff authority changed")
     if verify_prior_helper_cohort(profile, receipt["previousCommit"]) != manifest["previousArtifactSha256"]:
         raise RolloutReceiptError("managed containment previous artifact changed")
-    stage = staging_module(RELEASE_STAGE_HELPER, profile["values"]["release_stage_sha256"])
-    root = profile["release_root"]
-    candidate = root / receipt["candidateCommit"]
-    stage.validate_existing(candidate, root, receipt["candidateCommit"], receipt["artifactSha256"])
+    candidate = verified_receipt_candidate(profile, receipt)
     helper = managed_containment_source(candidate)
-    # Reuse effective discovery after drain and before the first stop. The
-    # durable private mapping is not proof that systemd EnvironmentFiles or
-    # auxiliary associations stayed unchanged during online preparation.
-    actual = read_managed_inventory(owner, root / receipt["previousCommit"], candidate)
-    if (any(actual[key] != manifest[key] for key in actual)
-            or digest(profile["config"]) != profile["configSha256"]
-            or os.readlink(profile["current"]) != receipt["previousCommit"]):
-        raise RolloutReceiptError("managed effective inventory changed before containment")
+    reprove_managed_effective_inventory(owner, receipt, manifest)
     restore = candidate / "scripts/rollout-restore.py"
     info = restore.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222 or not info.st_mode & 0o111:
@@ -1763,6 +1913,7 @@ class RolloutReceiptStore:
         if (inventory["previousCommit"]!=previous or inventory["previousArtifactSha256"]!=previous_artifact
                 or inventory["candidateCommit"]!=candidate or inventory["artifactSha256"]!=artifact):
             raise RolloutReceiptError("managed prepared artifact identity changed")
+        require_legacy_fences_clear(self,previous)
         transaction_id=str(uuid4())
         public={"version":1,"transactionId":transaction_id,"phase":"draining","previousCommit":previous,
                 "candidateCommit":candidate,"artifactSha256":artifact,"roles":[public_slot(r) for r in roles],
@@ -2134,18 +2285,18 @@ def rollout_log_dir(production: bool) -> Path:
     return Path(configured_value(ROLLOUT_CONFIG, "log_dir"))
 
 
+def read_release_units_health(current: Path, commit: str, units: list[str], systemctl: str) -> bool:
+    if not current.is_symlink() or os.readlink(current) != commit:
+        return False
+    return all(subprocess.run([systemctl, "is-active", "--quiet", unit], check=False).returncode == 0
+               for unit in units)
+
+
 def release_health_readback(commit: str) -> bool:
     """The accepted release is the current pointer and every service is active."""
     current = Path(configured_value(ROLLOUT_CONFIG, "current_pointer"))
-    if not current.is_symlink() or os.readlink(current) != commit:
-        return False
-    for line in ROLLOUT_CONFIG.read_text(encoding="utf8").splitlines():
-        if line.startswith("unit=") and subprocess.run(
-            ["/usr/bin/systemctl", "is-active", "--quiet", line.partition("=")[2]],
-            check=False,
-        ).returncode:
-            return False
-    return True
+    units = [line.partition("=")[2] for line in ROLLOUT_CONFIG.read_text(encoding="utf8").splitlines() if line.startswith("unit=")]
+    return read_release_units_health(current, commit, units, "/usr/bin/systemctl")
 
 
 def rollout_sentinel(production: bool) -> Path:
