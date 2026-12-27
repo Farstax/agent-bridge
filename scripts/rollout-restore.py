@@ -11,6 +11,7 @@ import re
 import secrets
 import signal
 import stat
+import subprocess
 import sys
 import time
 from typing import NoReturn
@@ -337,6 +338,18 @@ def restore(args: argparse.Namespace) -> None:
             raise directory_restore_error
 
 
+def read_fence_modes(handle, allowed: set[str] | None = None) -> dict[str, int]:
+    info = os.fstat(handle.fileno())
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        fail("unsafe SQLite fence mode record")
+    recorded = json.load(handle)
+    if (not isinstance(recorded, dict) or any((allowed is not None and path not in allowed)
+            or type(mode) is not int or not 0 < mode <= 0o777 for path, mode in recorded.items())):
+        fail("invalid SQLite fence mode record")
+    return recorded
+
+
 def contain_sqlite_writers(self_pid: int, evidence_path: str, fence_record: str, verify_only: bool,
                           relocation_source: str, relocation_target: str, retiring: bool,
                           original: list[str], dbs: list[str]) -> int:
@@ -368,14 +381,7 @@ def contain_sqlite_writers(self_pid: int, evidence_path: str, fence_record: str,
             recorded = {}
         else:
             with os.fdopen(fd) as handle:
-                info = os.fstat(handle.fileno())
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-                    raise RuntimeError("unsafe SQLite fence mode record")
-                recorded = json.load(handle)
-        if (not isinstance(recorded, dict) or any(path not in allowed or type(mode) is not int
-                or not 0 < mode <= 0o777 for path, mode in recorded.items())):
-            raise RuntimeError("invalid SQLite fence mode record")
+                recorded = read_fence_modes(handle, allowed)
         previous = recorded.copy()
         for db in dbs:
             if not os.path.isabs(db) or os.path.realpath(db) != db:
@@ -550,15 +556,7 @@ def unfence_sqlite_files(record: str, dbs: list[str]) -> None:
     validation_owner([record, *dbs])
     allowed = {db + suffix for db in dbs for suffix in ("", "-wal", "-shm")}
     with os.fdopen(os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as handle:
-        info = os.fstat(handle.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
-                or os.path.realpath(record) != record):
-            raise RuntimeError("unsafe SQLite fence mode record")
-        recorded = json.load(handle)
-    if (not isinstance(recorded, dict) or any(path not in allowed or type(mode) is not int
-            or not 0 < mode <= 0o777 for path, mode in recorded.items())):
-        raise RuntimeError("invalid SQLite fence mode record")
+        recorded = read_fence_modes(handle, allowed)
     opened = {}
     try:
         for path in recorded:
@@ -579,6 +577,135 @@ def unfence_sqlite_files(record: str, dbs: list[str]) -> None:
     finally:
         for fd, _ in opened.values(): os.close(fd)
 
+def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd: int, databases: list[str]) -> None:
+    """Copy the contained checkpoint's byte images; publish only a complete verified manifest."""
+    paths = [manifest, backup_set, fence_record, *databases]
+    if not databases or len(set(databases)) != len(databases) or not all(canonical(path) for path in paths):
+        fail("invalid canonical backup-set inventory")
+    owner = validation_owner(paths)
+    # Production uses only the fixed system copy command and already-owned
+    # rollout lock. The existing non-root fixture supplies its own fixed cp.
+    fixture = os.environ.get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT", "") if owner != 0 else ""
+    cp = fixture + "/bin/cp" if fixture else "/usr/bin/cp"
+    lock = fixture + "/run/lock/agent-bridge-rollout.lock" if fixture else "/run/lock/agent-bridge-rollout.lock"
+    if lock_fd < 3 or not canonical(lock):
+        fail("invalid rollout lock identity for backup")
+    acquired, named = os.fstat(lock_fd), os.lstat(lock)
+    if (not stat.S_ISREG(acquired.st_mode) or acquired.st_uid != owner or acquired.st_nlink != 1
+            or acquired.st_mode & 0o022 or not same_inode(acquired, named)):
+        fail("invalid rollout lock identity for backup")
+    if not canonical(cp) or not os.path.isfile(cp) or not os.access(cp, os.X_OK):
+        fail("fixed backup copy command is unavailable")
+    artifact_dir, backup_dir = os.path.dirname(manifest), os.path.dirname(backup_set)
+    if os.path.dirname(fence_record) != artifact_dir:
+        fail("backup manifest must share the private mode-record directory")
+    for directory in (artifact_dir, backup_dir):
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o077:
+            fail("unsafe backup evidence directory")
+    with os.fdopen(os.open(fence_record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as handle:
+        # Other current/relocation paths may be recorded; backup consumes only
+        # its original fixed database inventory, never acts on those entries.
+        recorded = read_fence_modes(handle)
+    if any(source not in recorded for source in databases):
+        fail("SQLite backup original mode unavailable")
+    if os.path.lexists(manifest):
+        fail("backup manifest destination already exists")
+    os.mkdir(backup_set, 0o700)
+    rows = ["\t".join(MANIFEST_COLUMNS)]
+    for index, source in enumerate(databases):
+        parent = os.path.dirname(source)
+        parent_info = os.lstat(parent)
+        if not stat.S_ISDIR(parent_info.st_mode) or not canonical(parent):
+            fail(f"database parent is unsafe: {parent}")
+        if any(os.path.lexists(source + suffix) for suffix in ("-wal", "-shm")):
+            fail(f"database has live WAL/SHM sidecars after service stop: {source}")
+        backup = os.path.join(backup_set, f"{index + 1:02d}-{os.path.basename(source)}")
+        if os.path.lexists(backup):
+            fail(f"backup destination already exists: {backup}")
+        mode = recorded[source]
+        source_fd = os.open(source, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        lifted = False
+        try:
+            source_info = os.fstat(source_fd)
+            if (not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1
+                    or source_info.st_mode & 0o777 or not canonical(source)):
+                fail(f"database is not a contained regular file: {source}")
+            source_handle = f"/proc/self/fd/{source_fd}"
+            # Production root reads through mode 000. Only the isolated
+            # non-root fixture needs its original read mode during the copy.
+            if owner != 0:
+                os.chmod(source_handle, mode)
+                lifted = True
+            fd = os.open(source_handle, os.O_RDONLY | os.O_CLOEXEC)
+            try: size, source_hash = digest_fd(fd)
+            finally: os.close(fd)
+            if size != source_info.st_size or not same_inode(os.lstat(source), source_info):
+                fail(f"database changed before backup: {source}")
+            # Pass the caller's already-held exact flock description to the
+            # bounded copy child, even if its transaction parent is killed.
+            result = subprocess.run([cp, "--preserve=all", "--no-dereference", "--", source, backup],
+                                    pass_fds=(lock_fd,))
+            if result.returncode != 0:
+                fail(f"backup copy failed: {source}")
+            current, parent_now = os.lstat(source), os.lstat(parent)
+            if (not canonical(source) or not same_inode(current, source_info) or current.st_nlink != 1
+                    or (current.st_mode & 0o777) != (mode if lifted else 0)
+                    or (current.st_uid, current.st_gid, current.st_size, current.st_mtime_ns)
+                    != (source_info.st_uid, source_info.st_gid, source_info.st_size, source_info.st_mtime_ns)
+                    or not same_inode(parent_now, parent_info)
+                    or (parent_now.st_uid, parent_now.st_gid, parent_now.st_mode)
+                    != (parent_info.st_uid, parent_info.st_gid, parent_info.st_mode)):
+                fail(f"database identity changed during backup: {source}")
+            if any(os.path.lexists(source + suffix) for suffix in ("-wal", "-shm")):
+                fail(f"database has live WAL/SHM sidecars during backup: {source}")
+            fd = os.open(backup, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                copied = os.fstat(fd)
+                if not stat.S_ISREG(copied.st_mode) or copied.st_nlink != 1 or not canonical(backup):
+                    fail(f"backup is not a unique regular file: {backup}")
+                os.fchmod(fd, mode)
+                backup_size, backup_hash = digest_fd(fd)
+                backup_info = os.fstat(fd)
+                if source_hash != backup_hash:
+                    fail(f"byte-exact backup verification failed: {source}")
+                if (backup_size != size or backup_info.st_size != size or backup_info.st_nlink != 1
+                        or not same_inode(os.lstat(backup), backup_info)
+                        or backup_info.st_uid != source_info.st_uid or backup_info.st_gid != source_info.st_gid
+                        or stat.S_IMODE(backup_info.st_mode) != mode):
+                    fail(f"backup metadata verification failed: {source}")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            try:
+                if lifted:
+                    os.chmod(f"/proc/self/fd/{source_fd}", 0)
+            finally:
+                os.close(source_fd)
+        rows.append("\t".join(map(str, (index, source, backup, source_info.st_uid, source_info.st_gid,
+                                   format(mode, "o"), size, source_hash, backup_hash, parent_info.st_dev,
+                                   parent_info.st_ino, parent_info.st_uid, parent_info.st_gid,
+                                   format(stat.S_IMODE(parent_info.st_mode), "o")))))
+    # The complete legacy TSV is the publication, not a header or partial
+    # row set. Preserve all byte-verified backups and names before returning.
+    temp = manifest + ".new-" + secrets.token_hex(16)
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(rows) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, manifest)
+        for directory in dict.fromkeys((backup_set, backup_dir, artifact_dir, os.path.dirname(artifact_dir))):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+    finally:
+        try: os.unlink(temp)
+        except FileNotFoundError: pass
+
+
 def main() -> int:
     try:
         if sys.argv[1:2] == ["--contain-writers"]:
@@ -593,6 +720,12 @@ def main() -> int:
             if len(args) < 2:
                 fail("invalid private SQLite unfence arguments")
             unfence_sqlite_files(args[0], args[1:])
+            return 0
+        if sys.argv[1:2] == ["--backup-set"]:
+            args = sys.argv[2:]
+            if len(args) < 5:
+                fail("invalid private SQLite backup arguments")
+            backup_databases(args[0], args[1], args[2], int(args[3]), args[4:])
             return 0
         if sys.argv[1:2] == ["--validate-set"]:
             parser = argparse.ArgumentParser()

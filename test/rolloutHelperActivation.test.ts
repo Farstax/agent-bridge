@@ -291,9 +291,34 @@ ${anchor}`));
     expect(sha256(installed)).not.toBe(previousHash);
     const log = actions(fixture);
     expect(log.match(/rollout-restore:--contain-writers /g)?.length).toBeGreaterThan(1);
+    expect(log).toContain("rollout-restore:--backup-set ");
     expect(log).toContain("rollout-restore:--unfence ");
     expect(log).not.toContain("replacement-helper-called");
     expect(log).not.toContain("leaked-private-helper-fd");
+  });
+
+  it.each(["backup", "log"])("refuses a non-private configured %s directory before stopping services", directory => {
+    const fixture = useMinimalInventory(createFixture());
+    chmodSync(directory === "backup" ? fixture.backupDir : fixture.logDir, 0o750);
+    const result = runRollout(fixture);
+    expect(result.status).not.toBe(0);
+    expect(`${result.stdout}\n${result.stderr}`).toContain("must be private");
+    expect(actions(fixture)).not.toContain("systemctl:stop");
+  });
+
+  it("refuses a verified helper inode that became non-executable before containment", () => {
+    const fixture = useMinimalInventory(createFixture());
+    prepareImmutableRelease(fixture, fixture.previousCommit);
+    const installed = join(fixture.root, "bin", "rollout-restore");
+    const activation = join(fixture.root, "bin", "release-activate");
+    const original = readFileSync(activation, "utf8");
+    const anchor = 'if [ "$validate_only" = 1 ]; then exit 0; fi';
+    expect(original).toContain(anchor);
+    executable(activation, original.replace(anchor, `if [ "$validate_only" = 1 ]; then chmod 0400 "${installed}"; exit 0; fi`));
+    const result = runRollout(fixture);
+    expect(result.status).not.toBe(0);
+    expect(`${result.stdout}\n${result.stderr}`).toContain("unsafe pinned rollout-restore helper identity");
+    expect(actions(fixture)).not.toContain("systemctl:stop ");
   });
 
   it("refuses a hardlinked installed private helper before containment", () => {

@@ -135,6 +135,20 @@ print("caller continued")
     expect(f.mode(f.first)).toBe(0);
   });
 
+  it("refuses an unfence mode record reached through a symlinked parent", () => {
+    const f = fixture();
+    expect(f.invoke().status).toBe(0);
+    const alias = join(f.root, "alias");
+    symlinkSync(f.root, alias);
+    const result = spawnSync("/usr/bin/python3", [helper, "--unfence",
+      join(alias, "sqlite-fence-modes.json"), f.first, f.second], {
+      encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: f.root },
+    });
+    expect(result.status).not.toBe(0);
+    expect(f.mode(f.first)).toBe(0);
+    expect(f.mode(f.second)).toBe(0);
+  });
+
   it.each(["unknown mode", "symlink", "hardlink"])("fails closed without fencing an earlier valid database on %s", damage => {
     const f = fixture();
     if (damage === "unknown mode") chmodSync(f.second, 0);
