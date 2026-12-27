@@ -290,7 +290,7 @@ print("exact private initialize response verified")
     const root = mkdtempSync(join(tmpdir(), "bridge-adoption-guard-"));
     const candidate = makeRelease(COMMIT, true), old = makeRelease("a".repeat(40));
     const program = String.raw`
-import importlib.util,sys,os,fcntl
+import importlib.util,sys,os,fcntl,json,hashlib
 from pathlib import Path
 spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 root=Path(sys.argv[2]); candidate=Path(sys.argv[3]); commit=sys.argv[4]; sha=sys.argv[5]; old=Path(sys.argv[6]); oldsha=sys.argv[7]
@@ -327,6 +327,33 @@ else: raise AssertionError("outer guard was not released")
 state["managed"]=True; state["capable"]=False
 with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
 assert len(acquired)==1
+# Exact prior file bytes, not a marker or layout-only assertion.
+release=root/"prior"; helper=release/"scripts/rollout-agent-bridge.sh"; helper.parent.mkdir(parents=True)
+data=Path("scripts/rollout-agent-bridge.sh").read_bytes()
+helper.write_bytes(data); helper.chmod(0o555)
+(release/"manifest.json").write_text(json.dumps({"schema_version":1,"commit":commit,
+    "files":[{"path":"scripts/rollout-agent-bridge.sh","size":len(data),"sha256":hashlib.sha256(data).hexdigest()}]}))
+(release/"manifest.json").chmod(0o444)
+assert m.retained_transaction_header(release,commit,os.geteuid()).startswith(m.MANAGED_TRANSACTION_HEADER)
+helper.chmod(0o755); helper.write_bytes(data.replace(b"TRANSACTION_API=5",b"TRANSACTION_API=4",1)); helper.chmod(0o555)
+try: m.retained_transaction_header(release,commit,os.geteuid())
+except m.RolloutReceiptError as error: assert "identity mismatch" in str(error)
+else: raise AssertionError("corrupt prior API header silently selected legacy")
+# Direct legacy entry cannot bypass eligible managed handoff. Use the
+# actual verified archive stream, substituting only root owner readback.
+@m.contextmanager
+def fixture_legacy_lock(production): yield
+m.exclusive_deployment_lock=fixture_legacy_lock
+m.require_existing_upgrade_current=lambda _:None
+m._run_deployment=lambda *_:"legacy fixture"
+os.environ.pop("AGENT_BRIDGE_DEPLOY_TEST",None)
+state["prior"]=False
+assert m.run_deployment(candidate,None)=="legacy fixture"
+state["prior"]=True
+assert m.run_deployment(old,None)=="legacy fixture"
+try: m.run_deployment(candidate,None)
+except RuntimeError as error: assert "existing --handoff" in str(error)
+else: raise AssertionError("eligible direct invocation bypassed managed handoff")
 print("verified source header and retained outer guard")
 `;
     try {
@@ -1283,7 +1310,7 @@ print("fixed prior cohort, private receipt and inherited lock verified")
     try {
       const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT, release.releaseSha,
         candidate.archive, candidate.releaseSha, systemdFixture.root, systemdFixture.dbPaths[3], systemdFixture.dbPaths[0], process.execPath, scenario], {
-        encoding: "utf8", timeout: scenario.startsWith("controller-") ? 120_000 : 45_000, env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
+        encoding: "utf8", timeout: 45_000, env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
       expect(result.stdout).toContain("fixed prior cohort, private receipt and inherited lock verified");
@@ -1295,7 +1322,7 @@ print("fixed prior cohort, private receipt and inherited lock verified")
       rmSync(root, { recursive: true, force: true }); rmSync(release.root, { recursive: true, force: true });
       rmSync(candidate.root, { recursive: true, force: true });
     }
-  }, 125_000);
+  }, 50_000);
 
   it("materializes owner authorization and continues without a manual approval file", () => {
     const fixture = createFixture();

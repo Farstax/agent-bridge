@@ -250,11 +250,7 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
     """
     manifest_bytes = None
     qualification_bytes = None
-    transaction_header = b""
     for relative, member, bundle in archive_members(archive, stage):
-        if relative == "scripts/rollout-agent-bridge.sh" and member.isfile():
-            source = bundle.extractfile(member)
-            transaction_header = source.read(256) if source else b""
         if relative in ("manifest.json", "qualification-evidence.json") and member.isfile():
             if member.size > 64 * 1024 * 1024:
                 raise RuntimeError(f"release metadata is too large: {relative}")
@@ -305,6 +301,7 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
     file_sizes: list[int] = []
     symlinks = 0
     footprint_inodes = 1
+    transaction_header = b""
     for relative, member, bundle in archive_members(archive, stage):
         parts = relative.split("/")
         for index in range(1, len(parts) + 1):
@@ -346,6 +343,8 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
             stream = bundle.extractfile(member)
             if stream is None:
                 raise RuntimeError(f"unable to read archive member: {relative}")
+            if relative == "scripts/rollout-agent-bridge.sh":
+                transaction_header = stream.peek(256)[:256]
             file_digest, size = stage.digest_stream(stream), member.size
         else:
             raise RuntimeError(f"unsupported archive member: {relative}")
@@ -1923,6 +1922,24 @@ def acquire_protected_adoption_guard() -> int:
         raise RolloutReceiptError("managed adoption blocked: verified compatible Platform and quiescent protected workload required") from None
 
 
+def retained_transaction_header(release: Path, commit: str, uid: int) -> bytes:
+    manifest = json.loads(read_trusted_bytes(release/"manifest.json",uid,64*1024*1024),
+                          object_pairs_hook=no_duplicate_keys)
+    if (not isinstance(manifest,dict) or manifest.get("commit")!=commit or manifest.get("schema_version")!=1
+            or not isinstance(manifest.get("files"),list)):
+        raise RolloutReceiptError("managed prior manifest identity unverified")
+    entries = [entry for entry in manifest["files"] if isinstance(entry,dict) and entry.get("path")=="scripts/rollout-agent-bridge.sh"]
+    if (len(entries)!=1 or entries[0].get("type","file")!="file"
+            or not receipt_matches(entries[0].get("sha256"),r"[0-9a-f]{64}")
+            or type(entries[0].get("size")) is not int):
+        raise RolloutReceiptError("managed prior helper manifest binding unavailable")
+    helper = release/"scripts/rollout-agent-bridge.sh"
+    data = read_trusted_bytes(helper,uid,1024*1024)
+    if helper.lstat().st_mode & 0o222 or len(data)!=entries[0]["size"] or hashlib.sha256(data).hexdigest()!=entries[0]["sha256"]:
+        raise RolloutReceiptError("managed prior helper identity mismatch")
+    return data[:256]
+
+
 def retained_prior_supports_managed_transaction() -> bool:
     # Eligibility readback is a narrowing observation, not authority. The
     # existing current verifier remains authoritative, and the worker repeats
@@ -1934,10 +1951,19 @@ def retained_prior_supports_managed_transaction() -> bool:
     helper = release / "scripts/rollout-agent-bridge.sh"
     validate_root_directory(helper.parent)
     validate_private_helper(helper)
-    if helper.lstat().st_mode & 0o222:
-        raise RolloutReceiptError("managed prior source is writable")
-    with helper.open("rb") as stream:
-        return stream.read(256).startswith(MANAGED_TRANSACTION_HEADER)
+    return retained_transaction_header(release,release.name,0).startswith(MANAGED_TRANSACTION_HEADER)
+
+
+def validate_durable_handoff_manifest(archive: Path, commit: str, sha256: str, environment: str) -> dict:
+    # This process may already have verified the exact root-owned archive
+    # while acquiring the outer guard. Re-bind its bytes before reuse.
+    prior=VERIFIED_MANIFESTS.get(sha256)
+    if prior is not None and prior.get("commit")==commit and secure_handoff_archive(archive,sha256,True):
+        return prior
+    validated_commit,validated_sha,_=validate_archive(archive,None,datetime.now(timezone.utc),True,environment,RELEASE_STAGE_HELPER)
+    if (validated_commit,validated_sha)!=(commit,sha256):
+        raise RolloutReceiptError("managed handoff archive identity changed")
+    return VERIFIED_MANIFESTS[sha256]
 
 
 @contextmanager
@@ -1948,11 +1974,8 @@ def first_adoption_guard(archive: Path, commit: str, sha256: str):
     if managed_rollout_owner_present(True) or not retained_prior_supports_managed_transaction():
         yield None
         return
-    verified_commit, verified_sha, _ = validate_archive(archive,None,datetime.now(timezone.utc),True,
-        configured_value(ROLLOUT_CONFIG,"environment"),RELEASE_STAGE_HELPER)
-    if (verified_commit,verified_sha)!=(commit,sha256):
-        raise RolloutReceiptError("managed adoption archive identity changed")
-    if not VERIFIED_MANIFESTS[sha256]["_managed_transaction_api5"]:
+    verified=validate_durable_handoff_manifest(archive,commit,sha256,configured_value(ROLLOUT_CONFIG,"environment"))
+    if not verified["_managed_transaction_api5"]:
         yield None
         return
     fd = acquire_protected_adoption_guard()
@@ -3442,11 +3465,8 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
                 if managed_owner is None:
                     require_existing_upgrade_current(True)
                     if retained_prior_supports_managed_transaction():
-                        verified_commit,verified_sha,_ = validate_archive(archive,None,datetime.now(timezone.utc),True,
-                            configured_value(ROLLOUT_CONFIG,"environment"),RELEASE_STAGE_HELPER)
-                        if (verified_commit,verified_sha)!=(commit,sha256):
-                            fail("deployment handoff archive identity changed")
-                        if VERIFIED_MANIFESTS[sha256]["_managed_transaction_api5"]:
+                        verified=validate_durable_handoff_manifest(archive,commit,sha256,configured_value(ROLLOUT_CONFIG,"environment"))
+                        if verified["_managed_transaction_api5"]:
                             fail("managed adoption blocked: retry exact handoff with verified Platform guard")
                     outcome = _run_deployment(archive, None, None, receipt.get("approvalReference"))
                     if not verify_handoff_readback(commit):
@@ -3458,12 +3478,8 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
                             fail("managed adoption prior compatibility changed")
                     else:
                         require_managed_handoff_target(managed_owner,commit,sha256)
-                    validated_commit,validated_sha,_ = validate_archive(
-                        archive,None,datetime.now(timezone.utc),True,
-                        managed_owner.profile["values"]["environment"],RELEASE_STAGE_HELPER)
-                    if (validated_commit,validated_sha)!=(commit,sha256):
-                        fail("managed handoff validated archive identity changed")
-                    if first and not VERIFIED_MANIFESTS[sha256]["_managed_transaction_api5"]:
+                    verified=validate_durable_handoff_manifest(archive,commit,sha256,managed_owner.profile["values"]["environment"])
+                    if first and not verified["_managed_transaction_api5"]:
                         fail("managed adoption candidate compatibility changed")
                     managed_outcome = execute_managed_transaction(managed_owner,archive,commit,sha256,adoption_fd=adoption_fd)
                     if managed_outcome == "rolled_back":
@@ -3913,6 +3929,11 @@ def run_deployment(archive: Path, approval: Path | None, owner_request: Path | N
         return _run_deployment(archive, approval, owner_request, accepted_reference)
     with exclusive_deployment_lock(production):
         require_existing_upgrade_current(production)
+        if production and retained_prior_supports_managed_transaction():
+            commit,sha256,_=validate_archive(archive,None,datetime.now(timezone.utc),True,
+                configured_value(ROLLOUT_CONFIG,"environment"),RELEASE_STAGE_HELPER)
+            if VERIFIED_MANIFESTS[sha256]["_managed_transaction_api5"]:
+                fail("managed rollout requires the existing --handoff command")
         return _run_deployment(archive, approval, owner_request, accepted_reference)
 
 
