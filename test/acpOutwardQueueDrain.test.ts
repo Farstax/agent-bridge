@@ -4,6 +4,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ResourceUpdatedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createWorkstreamMcpServer, createWorkstreamObservation, type AcpPeer } from "../src/mcp/workstreamMcp.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
+import { managedRolloutGateFixture } from "./support/managedRolloutGateFixture.js";
 import { attachProviderFailureEvidence } from "../src/providers/failureEvidence.js";
 import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 import { mkdirSync, mkdtempSync, realpathSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -1326,6 +1327,21 @@ describe("outward ACP durable queue ownership", () => {
       const created = command("create", "create-reviewer", "Security reviewer", "claude");
       expect(command("create", "create-reviewer", "Security reviewer", "claude")).toEqual(created);
       expect(sessions.list(f.root)).toHaveLength(2);
+      const gate = managedRolloutGateFixture(f.root, "verifying");
+      const runGated = (...args: string[]) => spawnSync(process.execPath, ["--require", gate.preload,
+        "--import", resolve("node_modules/tsx/dist/loader.mjs"), resolve("scripts/agent-bridge-workstream.ts"), ...args],
+      { env: { ...env, PATH: process.env.PATH }, cwd: f.root, encoding: "utf8", timeout: 10000 });
+      const directories = readdirSync(directoryRoot).sort();
+      const denied = runGated("create", "blocked-create-reviewer", "Blocked reviewer");
+      expect(denied.status, denied.stderr).toBe(1);
+      expect(denied.stderr).toContain("workspace_rollout_in_progress");
+      expect(sessions.list(f.root)).toHaveLength(2);
+      expect(readdirSync(directoryRoot).sort()).toEqual(directories);
+      expect(f.db.raw.prepare("SELECT COUNT(*) AS n FROM event_receipts WHERE event_id = ?").get("blocked-create-reviewer")).toEqual({ n: 0 });
+      const replayed = runGated("create", "create-reviewer", "Security reviewer", "claude");
+      expect(replayed.status, replayed.stderr).toBe(0);
+      expect(JSON.parse(replayed.stdout)).toEqual(created);
+      expect(readdirSync(directoryRoot).sort()).toEqual(directories);
       const specialist = sessions.get(created.sessionId)!;
       expect(specialist).toMatchObject({ title: "Security reviewer", cwd: f.root });
       expect(specialist.executionCwd).toBeTruthy();
@@ -1354,7 +1370,7 @@ describe("outward ACP durable queue ownership", () => {
       expect(() => command("create", "unauthorised-provider", "Forbidden", "grok")).toThrow(/configured/);
       expect(sessions.list(f.root, { includeArchived: true })).toHaveLength(2);
     } finally { await f.executor.shutdown(); f.cleanup(); }
-  });
+  }, 30_000);
 
   it("sets, validates and clears Workstream defaults using the authorised CLI and observed provider choices", async () => {
     const f = fixture();

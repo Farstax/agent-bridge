@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
@@ -15,6 +15,9 @@ import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessi
 
 import { createOutwardAcpAgent } from "../src/acpServer/app.js";
 import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
+import { managedRolloutGateFixture } from "./support/managedRolloutGateFixture.js";
+import { EventStore } from "../src/events/store.js";
+import { IDLE_UPGRADE_FENCE_KEY } from "../src/rolloutAdmissionGate.js";
 
 it("distinguishes unexpected prompt execution errors from invalid attachments", async () => {
   const root = mkdtempSync(join(tmpdir(), "outward-prompt-error-"));
@@ -366,6 +369,63 @@ async function waitForRunningRun(dbPath: string, conversationId: string, timeout
 }
 
 describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
+  it.each([
+    ["create", "receipt"], ["title", "receipt"],
+    ["create", "legacy"], ["title", "legacy"],
+  ] as const)("refuses new Workstream %s mutations under the %s rollout fence, preserving readback and active-lane title edits when open", async (mutation, fence) => {
+    const root = mkdtempSync(join(tmpdir(), "outward-rollout-metadata-"));
+    const dbPath = join(root, "bridge.sqlite");
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    const sessions = new OutwardAcpSessionRepository(db.raw);
+    const gate = managedRolloutGateFixture(root, "accepted");
+    const server = startOutwardAcpProcess(dbPath, {
+      ...providerEnv(join(root, "provider.json")),
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, "--require", gate.preload].filter(Boolean).join(" "),
+    });
+    const request = (id: number, method: string, params: Record<string, unknown>) => {
+      server.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      return nextResponse(server);
+    };
+    try {
+      expect((await initialize(server, 1)).error).toBeUndefined();
+      const created = await newSession(server, 2, root);
+      expect(created.error).toBeUndefined();
+      const sessionId = created.result!.sessionId!;
+      const session = sessions.get(sessionId)!;
+      const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+      const lane = db.acquireLock(identity.surfaceIdentity, identity.chatKey)!;
+      new EventStore(db, identity).admitRun("active-title", identity.chatKey, "codex", { handle: lane, ids: [] });
+      const params = { sessionId, cwd: root };
+      const rename = (id: number, title: string) => request(id, "_agent-bridge/workstreams/update", { ...params, title });
+      expect((await rename(3, "Allowed active title")).error).toBeUndefined();
+      expect(sessions.get(sessionId)?.title).toBe("Allowed active title");
+      const directoryRoot = dirname(session.executionCwd!);
+      const directories = readdirSync(directoryRoot).sort();
+
+      if (fence === "receipt") gate.publish("verifying");
+      else db.raw.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run(IDLE_UPGRADE_FENCE_KEY, "{}");
+      const refused = mutation === "create"
+        ? await newSession(server, 4, root)
+        : await rename(4, "Refused active title");
+      expect(refused.error).toMatchObject({ code: -32002, data: { reason: "workspace_rollout_in_progress" } });
+      expect(sessions.list(root).map(row => row.sessionId)).toEqual([sessionId]);
+      expect(sessions.get(sessionId)?.title).toBe("Allowed active title");
+      expect(readdirSync(directoryRoot).sort()).toEqual(directories);
+      expect((await loadSession(server, 5, sessionId, root)).response.error).toBeUndefined();
+      expect((await request(6, "_agent-bridge/workstreams/status", params)).error).toBeUndefined();
+
+      if (fence === "receipt") gate.publish("accepted");
+      else db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      expect((await rename(7, "Recovered title")).error).toBeUndefined();
+      expect(sessions.get(sessionId)?.title).toBe("Recovered title");
+      expect(db.ownsLock(lane)).toBe(true);
+    } finally {
+      await stopProcess(server);
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["consistent", "mismatch", "missing", "replaceable"] as const)("reports installed release identity with a %s stamp", async (stamp) => {
     const root = mkdtempSync(join(tmpdir(), "outward-release-"));
     const current = join(root, "current");
