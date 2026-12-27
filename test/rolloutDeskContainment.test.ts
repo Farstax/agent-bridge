@@ -371,3 +371,130 @@ finally:
       } finally { db.close(); }
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 300_000);
+
+// Existing detached handoff worker, not another deployment launcher. The
+// worker and child are temporary fixture code; actual systemd KillMode, unit
+// naming, cgroup and the existing handoff predicate are the subject.
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "does not retire or restart an exact handoff worker while its real runtime-descendant cgroup is populated", () => {
+    const root = mkdtempSync(join("/tmp", "bridge-handoff-worker-"));
+    const commit = createHash("sha1").update(root).digest("hex");
+    const artifact = createHash("sha256").update(root).digest("hex");
+    const unit = `agent-bridge-deploy-${BigInt("0x" + createHash("sha256").update(commit + artifact).digest("hex").slice(0, 20))}.service`;
+    const python = String.raw`
+import hashlib, importlib.util, os, pathlib, pwd, subprocess, sys, time
+root=pathlib.Path(sys.argv[1]); module_path=pathlib.Path(sys.argv[2]); runtime_uid=int(sys.argv[3])
+if root.resolve()!=root or root.parent!=pathlib.Path("/tmp") or not root.name.startswith("bridge-handoff-worker-"):
+    raise SystemExit("unsafe fixture root")
+spec=importlib.util.spec_from_file_location("agent_bridge_deploy",module_path)
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+commit=hashlib.sha1(str(root).encode()).hexdigest()
+artifact=hashlib.sha256(str(root).encode()).hexdigest()
+unit=m.handoff_unit(commit,artifact)
+group=pathlib.Path("/sys/fs/cgroup/system.slice")/unit
+runtime_user=pwd.getpwuid(runtime_uid).pw_name
+if runtime_uid==0:
+    raise SystemExit("fixture requires an actual nonroot runtime account")
+def systemctl(*args):
+    return subprocess.run(["/usr/bin/systemctl",*args],capture_output=True,text=True,timeout=8)
+def listed():
+    result=systemctl("list-units","--all","--type=service","--plain","--no-legend","--no-pager",unit)
+    if result.returncode: raise RuntimeError("fixture unit inventory failed")
+    return bool(result.stdout.strip())
+if listed() or group.exists():
+    raise SystemExit("fixture unit already exists")
+# Authorize only this exact fixture cleanup after positive manager absence.
+(root/"fixture-unit-owned").write_text(unit)
+child_source=r"""
+import pathlib, os, signal, sys, time
+root=pathlib.Path(sys.argv[1])
+def terminate(*_):
+    (root/"child-terminating").touch()
+    deadline=time.monotonic()+3.8
+    while not (root/"finish").exists() and time.monotonic()<deadline:
+        time.sleep(0.01)
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM,terminate)
+(root/"child.pid").write_text(str(os.getpid()))
+while True: time.sleep(0.05)
+"""
+worker=root/"worker.py"
+worker_source=f"""
+import importlib.util, os, pathlib, subprocess, sys
+root=pathlib.Path({str(root)!r})
+spec=importlib.util.spec_from_file_location("agent_bridge_deploy",{str(module_path)!r})
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+unit=os.environ[m.DEPLOY_UNIT_ENV]
+assert unit=={unit!r} and m.current_cgroup_has_unit(unit)
+with m._deployment_lock_descriptor(root/"deploy.lock",False):
+    with m._deployment_lock_descriptor(root/"rollout.lock",False):
+        child=subprocess.Popen(["/usr/sbin/runuser","--user",{runtime_user!r},"--",sys.executable,"-c",{child_source!r},str(root)],close_fds=True)
+        (root/"main.pid").write_text(str(os.getpid()))
+        child.wait()
+"""
+worker.write_text(worker_source); worker.chmod(0o700)
+archive=root/"fixture-archive"; archive.touch()
+cmd=m.detached_command(archive,None,None,unit,script=worker)
+assert "--property=KillMode=control-group" in cmd and "--wait" in cmd
+cmd.remove("--wait")  # Existing accepted handoff launch removes only --wait.
+# Fixture-only lifetime bound even if the test harness itself dies.
+idx=cmd.index("/usr/bin/python3")
+cmd[idx:idx]=["--property=RuntimeMaxSec=15s","--property=TimeoutStopSec=5s"]
+def wait(predicate,what,seconds=5):
+    deadline=time.monotonic()+seconds
+    while not predicate():
+        if time.monotonic()>deadline: raise AssertionError(what)
+        time.sleep(0.01)
+def populated():
+    try: return "populated 1" in (group/"cgroup.events").read_text().splitlines()
+    except FileNotFoundError: return False
+try:
+    subprocess.run(cmd,check=True,capture_output=True,text=True,timeout=8)
+    wait(lambda:(root/"main.pid").exists() and (root/"child.pid").exists(),"worker fixture not ready")
+    owner=int((root/"main.pid").read_text()); child=int((root/"child.pid").read_text())
+    assert systemctl("show",unit,"--property=MainPID","--value").stdout.strip()==str(owner)
+    assert systemctl("show",unit,"--property=ControlGroup","--value").stdout.strip()=="/system.slice/"+unit
+    assert "/system.slice/"+unit in pathlib.Path(f"/proc/{child}/cgroup").read_text()
+    assert populated()
+    # Kill only the actual main process, allowing systemd's real group
+    # teardown to begin. The unprivileged child inherited no lock descriptors.
+    os.kill(owner,9)
+    wait(lambda:(root/"child-terminating").exists(),"did not observe real child during teardown")
+    with m._deployment_lock_descriptor(root/"deploy.lock",False,blocking=False):
+        with m._deployment_lock_descriptor(root/"rollout.lock",False,blocking=False):
+            assert populated(),"old cgroup already vanished before successor check"
+            state=systemctl("show",unit,"--property=ActiveState","--value").stdout.strip()
+            busy=m.handoff_unit_is_active(unit,True)
+            assert populated(),"old child exited during predicate check"
+            print(f"real prior worker state={state} populated=1 locks_free=true predicate_busy={busy}",flush=True)
+            assert busy,"existing exact handoff predicate permits successor/retirement while prior cgroup populated"
+finally:
+    (root/"finish").touch()
+    systemctl("stop",unit)
+    wait(lambda:not populated(),"fixture cgroup did not empty")
+    wait(lambda:not listed(),"fixture unit did not collect")
+    collected=systemctl("show",unit,"--property=LoadState","--property=ActiveState","--property=ControlGroup","--property=MainPID","--property=ControlPID")
+    print(f"real collected worker show_exit={collected.returncode} properties={collected.stdout.splitlines()}",flush=True)
+    assert not m.handoff_unit_is_active(unit,True),"collected empty worker was not quiescent"
+print("exact handoff worker quiescence verified")
+`;
+    try {
+      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-c", python, root,
+        join(process.cwd(), "scripts/agent-bridge-deploy.py"), String(process.getuid!())],
+      { encoding: "utf8", timeout: 25_000 });
+      if (result.stdout) console.info(result.stdout.trim());
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("populated=1 locks_free=true predicate_busy=True");
+      expect(result.stdout).toContain("exact handoff worker quiescence verified");
+    } finally {
+      // Even if the Python harness times out, clean only the exact unit
+      // derived from our fixture path and positively claimed after absence.
+      const claim = join(root, "fixture-unit-owned");
+      if (existsSync(claim) && /^agent-bridge-deploy-[1-9][0-9]*\.service$/.test(unit)
+        && readFileSync(claim, "utf8") === unit) {
+        spawnSync("sudo", ["-n", "/usr/bin/systemctl", "stop", unit], { stdio: "ignore", timeout: 8_000 });
+      }
+      execFileSync("sudo", ["-n", "/usr/bin/rm", "-rf", "--", root], { stdio: "ignore" });
+    }
+  }, 30_000,
+);

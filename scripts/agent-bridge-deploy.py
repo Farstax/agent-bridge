@@ -34,6 +34,7 @@ REPOSITORY_OWNER_IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 DEPLOY_UNIT = re.compile(r"^agent-bridge-deploy-[1-9][0-9]*\.service$")
 DEPLOY_UNIT_ENV = "AGENT_BRIDGE_DEPLOY_UNIT"
 ROLLOUT_SAFETY_RESERVE_ENV = "AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES"
+DEPLOY_CGROUP_PARENT = Path("/sys/fs/cgroup/system.slice")
 DEPLOY_LOCK = Path("/run/lock/agent-bridge-deploy.lock")
 ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
 RELEASE_STAGE_HELPER = Path("/usr/local/libexec/agent-bridge-release-stage")
@@ -1598,7 +1599,63 @@ def retired_handoff_root(production: bool) -> Path:
 def handoff_unit_is_active(unit: str, production: bool) -> bool:
     if not production:
         return os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE") == unit
-    return subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", unit], check=False).returncode == 0
+    # is-active is false during deactivation even while a runtime descendant
+    # may still write. A free deployment lock alone is not quiescence.
+    if not DEPLOY_UNIT.fullmatch(unit):
+        return True
+    properties = ("LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "ControlGroup")
+    try:
+        result = subprocess.run(["/usr/bin/systemctl", "show", "--no-pager", unit,
+                                 *("--property=" + key for key in properties)],
+                                capture_output=True, text=True, check=False, timeout=5)
+        if result.returncode:
+            return True
+        rows = [line.split("=", 1) for line in result.stdout.splitlines()]
+        if any(len(row) != 2 for row in rows) or len(rows) != len(properties):
+            return True
+        state = dict(rows)
+        if set(state) != set(properties):
+            return True
+        if (state["LoadState"] not in ("loaded", "not-found")
+                or (state["ActiveState"], state["SubState"]) not in (("inactive", "dead"), ("inactive", "exited"), ("failed", "dead"), ("failed", "failed"))
+                or state["MainPID"] != "0" or state["ControlPID"] != "0"
+                or state["ControlGroup"] not in ("", "/system.slice/" + unit)):
+            return True
+        # systemd may clear ControlGroup before a populated subtree is gone.
+        # Always inspect the canonical exact group, never a manager-selected
+        # arbitrary path. Absence is evidence only under the trusted parent.
+        parent = DEPLOY_CGROUP_PARENT.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+            return True
+        group = DEPLOY_CGROUP_PARENT / unit
+        try:
+            info = group.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            return True
+        events = group / "cgroup.events"
+        info = events.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            return True
+        populated = [line for line in events.read_text(encoding="ascii").splitlines()
+                     if line.split()[:1] == ["populated"]]
+        return populated != ["populated 0"]
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return True
+
+
+def verified_handoff_unit(directory: Path, receipt: dict) -> str:
+    commit, sha256 = receipt.get("targetCommit"), receipt.get("archiveSha256")
+    if (not isinstance(commit, str) or not isinstance(sha256, str)
+            or handoff_identity(commit, sha256) != directory.name):
+        fail("verified handoff receipt identity mismatch")
+    return handoff_unit(commit, sha256)
+
+
+def require_verified_handoff_quiescence(directory: Path, receipt: dict, production: bool) -> None:
+    if handoff_unit_is_active(verified_handoff_unit(directory, receipt), production):
+        fail("prior verified handoff worker quiescence is unverified")
 
 
 def assert_terminally_failed_handoff_retireable(
@@ -1864,6 +1921,7 @@ def accept_handoff(
             except (OSError, ValueError, json.JSONDecodeError):
                 fail("existing deployment handoff cannot be safely inventoried")
             if other_status == "verified":
+                require_verified_handoff_quiescence(other, other_receipt, production)
                 continue
             if other_status == "recovering":
                 fail("another accepted release is recovering its idle fence automatically; wait for it to be verified")
@@ -1881,6 +1939,15 @@ def accept_handoff(
             # or receipt persistence then fails.
             for other, other_receipt in failed_others:
                 retire_terminally_failed_handoff(other, other_receipt, production, superseded_by=identity)
+        unit = handoff_unit(commit, sha256)
+        # Check the old worker before reporting current health or touching its
+        # archive. A missing/unreadable unit proof is not a new accepted receipt.
+        if handoff_unit_is_active(unit, production):
+            previous = json.loads(secure_file(own_result, production)) if own_result.exists() else {}
+            if (previous.get("targetCommit") == commit and previous.get("archiveSha256") == sha256
+                    and previous.get("status") in ("accepted", "activating", "deferred")):
+                return f"accepted {commit} {sha256} unit={unit} pending"
+            fail("deployment handoff worker quiescence is unverified")
         staging_root = Path(configured_value(config, "release_root")) if config else Path(
             os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT") or tempfile.gettempdir())
         admit_staging(archive, commit, sha256, staging_root, production, directory)
@@ -1922,7 +1989,6 @@ def accept_handoff(
         if owner_request:
             owner_copy = directory / "owner-request.json"
             persist_handoff_file(owner_copy, secure_file(owner_request, production))
-        unit = handoff_unit(commit, sha256)
         if production and verify_handoff_readback(commit):
             update_handoff_result(directory, "verified", commit, sha256)
             retire_superseded_failures()
@@ -1941,13 +2007,6 @@ def accept_handoff(
                     clean_verified_archive(release_copy)
                     retire_superseded_failures()
                     return f"verified {commit} {sha256} unit={unit}"
-        # Avoid concurrent duplicate systemd workers. A completed or failed
-        # unit can be retried by the exact same authorised request.
-        state = subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", unit],
-                               check=False).returncode if production else 1
-        if state == 0:
-            retire_superseded_failures()
-            return f"accepted {commit} {sha256} unit={unit} pending"
         update_handoff_result(directory, "accepted", commit, sha256, approval_reference=approval_reference)
         retire_superseded_failures()
         command = detached_command(release_copy, approved_copy, owner_copy, unit)
@@ -1966,56 +2025,59 @@ def resume_pending_handoff() -> str:
     if not root.exists():
         return "none"
     secure_handoff_directory(root, production)
-    pending = []
-    recovering = []
-    for directory in root.iterdir():
-        if not directory.is_dir() or directory.is_symlink():
-            continue
-        try:
-            secure_handoff_directory(directory, production)
-            commit, sha256 = directory.name.split("-", 1)
-            if handoff_identity(commit, sha256) != directory.name:
-                continue
-            result = json.loads(secure_file(directory / "result.json", production))
-            if result.get("targetCommit") != commit or result.get("archiveSha256") != sha256:
-                fail("pending handoff identity does not match receipt")
-            if result.get("status") == "failed":
-                fail("unresolved manual deployment requires a recovery decision")
-            if result.get("status") in ("accepted", "activating", "deferred"):
-                pending.append(directory)
-            elif result.get("status") == "recovering":
-                recovering.append(directory)
-            elif result.get("status") != "verified":
-                fail("pending handoff has an unknown terminal status")
-        except (OSError, ValueError, json.JSONDecodeError):
-            fail("pending handoff cannot be safely inventoried")
-    if len(pending) + len(recovering) > 1:
-        fail("multiple unresolved handoff targets require a bounded recovery audit")
-    if recovering:
-        # Backstop for a lost recovery timer, for example after a reboot.
-        commit, sha256 = recovering[0].name.split("-", 1)
-        with exclusive_deployment_lock(production):
-            return attempt_fence_recovery(recovering[0], commit, sha256, production)
-    if not pending:
-        return "none"
-    directory = pending[0]
-    commit, sha256 = directory.name.split("-", 1)
-    archive = directory / "release.tar.gz"
-    if not secure_handoff_archive(archive, sha256, production):
-        fail("accepted handoff archive is missing or has changed")
-    unit = handoff_unit(commit, sha256)
-    # The root-owned receipt records authority accepted before the original
-    # request expired. Retry the SAME bytes; do not re-authorize, advance its
-    # target, or make the owner repeat their approval after a temporary refusal.
     with exclusive_deployment_lock(production):
+        pending = []
+        recovering = []
+        verified = []
+        for directory in root.iterdir():
+            if not directory.is_dir() or directory.is_symlink():
+                continue
+            try:
+                secure_handoff_directory(directory, production)
+                commit, sha256 = directory.name.split("-", 1)
+                if handoff_identity(commit, sha256) != directory.name:
+                    continue
+                result = json.loads(secure_file(directory / "result.json", production))
+                if result.get("targetCommit") != commit or result.get("archiveSha256") != sha256:
+                    fail("pending handoff identity does not match receipt")
+                if result.get("status") == "failed":
+                    fail("unresolved manual deployment requires a recovery decision")
+                if result.get("status") in ("accepted", "activating", "deferred"):
+                    pending.append(directory)
+                elif result.get("status") == "recovering":
+                    recovering.append(directory)
+                elif result.get("status") == "verified":
+                    verified.append((directory, result))
+                else:
+                    fail("pending handoff has an unknown terminal status")
+            except (OSError, ValueError, json.JSONDecodeError):
+                fail("pending handoff cannot be safely inventoried")
+        if len(pending) + len(recovering) > 1:
+            fail("multiple unresolved handoff targets require a bounded recovery audit")
+        if pending:
+            for directory, result in verified:
+                require_verified_handoff_quiescence(directory, result, production)
+        if recovering:
+            # Backstop for a lost recovery timer, for example after a reboot.
+            commit, sha256 = recovering[0].name.split("-", 1)
+            return attempt_fence_recovery(recovering[0], commit, sha256, production)
+        if not pending:
+            return "none"
+        directory = pending[0]
+        commit, sha256 = directory.name.split("-", 1)
+        archive = directory / "release.tar.gz"
+        if not secure_handoff_archive(archive, sha256, production):
+            fail("accepted handoff archive is missing or has changed")
+        unit = handoff_unit(commit, sha256)
+        # The root-owned receipt records authority accepted before the original
+        # request expired. Retry the SAME bytes; do not re-authorize, advance its
+        # target, or make the owner repeat their approval after a temporary refusal.
+        if handoff_unit_is_active(unit, production):
+            return f"accepted {commit} {sha256} unit={unit} pending"
         if production and verify_handoff_readback(commit):
             update_handoff_result(directory, "verified", commit, sha256)
             clean_verified_archive(archive)
             return f"verified {commit} {sha256} unit={unit}"
-        if production and subprocess.run(
-            ["/usr/bin/systemctl", "is-active", "--quiet", unit], check=False
-        ).returncode == 0:
-            return f"accepted {commit} {sha256} unit={unit} pending"
         update_handoff_result(directory, "accepted", commit, sha256)
         command = detached_command(archive, None, None, unit)
         command.remove("--wait")
@@ -2024,7 +2086,7 @@ def resume_pending_handoff() -> str:
         if outcome.returncode:
             update_handoff_result(directory, "deferred", commit, sha256, "worker_launch_failed")
             fail("pending handoff worker could not be restarted")
-    return f"accepted {commit} {sha256} unit={unit} pending"
+        return f"accepted {commit} {sha256} unit={unit} pending"
 
 
 def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, owner_request: Path | None) -> str:
@@ -2166,6 +2228,24 @@ def attempt_fence_recovery(directory: Path, commit: str, sha256: str, production
     try:
         if progress.pop("unreadable", False):
             raise FenceRecoveryRefused("error")
+        unit = handoff_unit(commit, sha256)
+        # The executing handoff may immediately repair its own accepted
+        # fence. An external timer/backstop must wait for the prior exact
+        # worker (including runtime descendants) to be quiescent.
+        self_worker = os.environ.get(DEPLOY_UNIT_ENV) == unit and current_cgroup_has_unit(unit)
+        if not self_worker and handoff_unit_is_active(unit, production):
+            raise FenceRecoveryRefused("readback_pending")
+        # Legacy history may contain a different verified receipt whose unit
+        # has not yet exited. Use only known, durable handoff identities, not
+        # a new process inventory or a second timer-specific recovery owner.
+        for prior in directory.parent.iterdir():
+            if prior == directory or prior.is_symlink() or not prior.is_dir():
+                continue
+            secure_handoff_directory(prior, production)
+            prior_receipt = json.loads(secure_file(prior / "result.json", production))
+            if prior_receipt.get("status") == "verified" and handoff_unit_is_active(
+                    verified_handoff_unit(prior, prior_receipt), production):
+                raise FenceRecoveryRefused("readback_pending")
         sentinel = rollout_sentinel(production)
         if not progress["sentinelRemoved"]:
             artifact, record = accepted_fence_evidence(commit, sentinel, production)
