@@ -526,6 +526,14 @@ mod.syncBuiltinESMExports();
       gate.publish("accepted", "44444444-4444-4444-4444-444444444444");
       const current = generation();
       await allowed(current, release, true);
+      const alternate = join(root, "alternate", commit);
+      mkdirSync(dirname(alternate));
+      installRelease(alternate);
+      rmSync(join(root, "current"));
+      symlinkSync(alternate, join(root, "current"));
+      await refused(current, release); // same commit and receipt, wrong physical protected pointer
+      rmSync(join(root, "current"));
+      symlinkSync(release, join(root, "current"));
       await allowed(current, guestRoot, false);
       const previous = join(root, "guest-previous");
       renameSync(guestRoot, previous);
