@@ -233,6 +233,16 @@ conversation can resume it, and the input message is retired (not requeued)
 since the provider already consumed it. This is a distinct path from Bridge's
 own `/stop`, which kills the child process instead.
 
+## Per-turn token usage
+
+ACP SDK 2.16 removed `PromptResponse.usage`. Bridge advertises
+`session.tokenUsage` and sums the turn's live `token_usage` updates across the
+root session and its subagent sessions. If an agent sends none, it falls back
+to the change in the root session's `usage_update.cumulativeUsage` (running
+totals are subtracted, never added; a lower value is a reset and yields
+unknown). With neither source, usage is unknown, never zero.
+`usage_update.used/size` stays separate context-window occupancy.
+
 ## Replay and delivery
 
 `session/load` may replay historical `session/update` events. Replay is

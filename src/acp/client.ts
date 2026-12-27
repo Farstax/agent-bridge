@@ -5,7 +5,6 @@ import type {
   ContentBlock,
   InitializeResponse,
   NewSessionResponse,
-  PromptResponse,
   QuotaStatusResponse,
   RequestPermissionRequest,
   RequestPermissionResponse,
@@ -17,6 +16,7 @@ import type {
 import { Readable, Writable } from "node:stream";
 import type { AcpSetupTiming } from "../types.js";
 import { bridgeInitializeRequest } from "./capabilities.js";
+import { turnUsageFrom } from "./tokenUsage.js";
 import { mapAcpPermissionRequest } from "./permissions.js";
 import { AcpReplayGate, liveDeliveryMessages, liveDeliveryText, type AcpObservedUpdate } from "./replay.js";
 import { createLogicalPreviewTextStream, reconstructLogicalMessages, renderLogicalMessages } from "./logicalMessages.js";
@@ -208,7 +208,7 @@ export interface AcpTurnResult {
   readonly configOptions: readonly AcpSessionConfigOptionSnapshot[];
   /** Non-required user selections that disappeared from the live agent catalog. */
   readonly staleSessionConfig: readonly AcpStaleSessionConfigValue[];
-  /** Actual turn/prompt token consumption, only when the agent supplies PromptResponse.usage. */
+  /** Actual turn token consumption from `token_usage`/`cumulativeUsage` updates; undefined (never zero) when the agent supplied none. */
   readonly usage?: Usage;
   /** Last current-session occupancy received before requesting the prompt. */
   readonly contextUsageAtStart?: AcpContextUsage;
@@ -486,11 +486,6 @@ function assertPromptCapabilities(blocks: readonly ContentBlock[], init: Initial
       + `(negotiated promptCapabilities: ${JSON.stringify(caps ?? {})})`,
     );
   }
-}
-
-/** Actual turn consumption comes only from PromptResponse.usage; usage_update never fabricates it. */
-function usageFrom(response: PromptResponse): Usage | undefined {
-  return response.usage ?? undefined;
 }
 
 type TimestampedAcpUpdate = AcpObservedUpdate & { readonly contextObservedAtMs?: number };
@@ -850,7 +845,7 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       updates,
       configOptions: latestConfigOptions,
       staleSessionConfig: applied.stale,
-      usage: usageFrom(promptResponse),
+      usage: turnUsageFrom(updates, acpSessionId, promptStartIndex, sessionMode === "fresh"),
       contextUsageAtStart,
       contextUsage: contextAtEnd?.usage ?? contextUsageAtStart,
       contextObservedAtMs: contextAtEnd?.observedAtMs,

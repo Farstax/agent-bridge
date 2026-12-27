@@ -509,7 +509,8 @@ function telemetryFromAcpTurn(providerId: string, result: AcpTurnResult): RunTel
     // Reuse the existing cadence witness refusal, since changed native
     // instructions can be delayed after a restart/resume.
     ...(result.nativePromptUsed ? { executionContractReusable: false as const } : {}),
-    ...(usage ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens } : {}),
+    ...(usage?.inputTokens != null ? { inputTokens: usage.inputTokens } : {}),
+    ...(usage?.outputTokens != null ? { outputTokens: usage.outputTokens } : {}),
     ...(usage?.thoughtTokens != null ? { reasoningTokens: usage.thoughtTokens } : {}),
     ...(usage?.cachedReadTokens != null ? { cachedInputTokens: usage.cachedReadTokens } : {}),
     ...(cacheWrites != null && Number.isSafeInteger(cacheWrites) && cacheWrites >= 0

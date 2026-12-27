@@ -56,10 +56,11 @@ acp.agent({ name: "fake-second-acp-provider" })
           content: { type: "text", text: `permission decision:${selectedId}` },
         },
       });
-      return {
-        stopReason: "end_turn",
-        usage: { inputTokens: 5, outputTokens: 2 },
-      };
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId: ctx.params.sessionId,
+        update: { sessionUpdate: "token_usage", usage: { totalTokens: 7, inputTokens: 5, outputTokens: 2 } },
+      });
+      return { stopReason: "end_turn" };
     }
     await ctx.client.notify(acp.methods.client.session.update, {
       sessionId: "fixture-child-session",
@@ -78,9 +79,10 @@ acp.agent({ name: "fake-second-acp-provider" })
         content: { type: "text", text: answerText },
       },
     });
-    return {
-      stopReason: "end_turn",
-      usage: { inputTokens: 7, outputTokens: 3 },
-    };
+    await ctx.client.notify(acp.methods.client.session.update, {
+      sessionId: ctx.params.sessionId,
+      update: { sessionUpdate: "token_usage", usage: { totalTokens: 10, inputTokens: 7, outputTokens: 3 } },
+    });
+    return { stopReason: "end_turn" };
   })
   .connect(stream);
