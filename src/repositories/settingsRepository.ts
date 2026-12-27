@@ -1,3 +1,4 @@
+import { isAdmissionSetting } from "../rolloutAdmissionGate.js";
 import Database from "better-sqlite3";
 import {
   acpProviderDefaultSettingKey,
@@ -36,7 +37,7 @@ export class SettingsRepository {
   private writeRaw(key: string, value: string | null): void {
     this.db
       .prepare(
-        `INSERT INTO settings (key, value) VALUES (?, ?)
+        `INSERT INTO settings (key, value) VALUES (${isAdmissionSetting(key) ? "bridge_admit(?)" : "?"}, ?)
          ON CONFLICT (key) DO UPDATE SET value = excluded.value`
       )
       .run(key, value);

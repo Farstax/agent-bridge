@@ -1,3 +1,4 @@
+import { rolloutAllowsAdmission, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
 /**
  * PURPOSE: Minimal durable schedule state for explicitly authorised companion routines.
  * The scheduler only determines when one stored instruction is due and claims each
@@ -344,7 +345,7 @@ export function claimScheduledRoutineOccurrence(
   kind: ScheduledOccurrenceKind = "scheduled",
 ): boolean {
   const claimedAt = new Date().toISOString();
-  const result = db.raw.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)")
+  const result = db.raw.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (bridge_admit(?), ?)")
     .run(scheduledOccurrenceKey(id, intendedAt, kind), encodeScheduledOccurrenceEvidence(claimedAt));
   return result.changes === 1;
 }
@@ -472,8 +473,11 @@ function claimPendingManualTrigger(db: BridgeDb, id: string): string | null {
   return db.runInTransaction(() => {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(triggerKey(id)) as { value: string } | undefined;
     if (!row) return null;
+    // Claim and consume in the same transaction; a rollout refusal leaves
+    // the manual request durable and eligible after reopening.
+    const claimed = claimScheduledRoutineOccurrence(db, id, row.value, "manual");
     db.raw.prepare("DELETE FROM settings WHERE key = ?").run(triggerKey(id));
-    return row.value;
+    return claimed ? row.value : null;
   });
 }
 
@@ -492,23 +496,22 @@ export async function scanScheduledRoutines(
   }
   await Promise.all([...byWorkstream.values()].map(async (workstream) => {
     for (const routine of workstream) {
-      if (shouldStop()) return;
+      if (shouldStop() || !rolloutAllowsAdmission()) return;
       const triggeredAt = claimPendingManualTrigger(db, routine.id);
       if (triggeredAt) {
-        if (claimScheduledRoutineOccurrence(db, routine.id, triggeredAt, "manual")) {
-          const key = scheduledOccurrenceKey(routine.id, triggeredAt, "manual");
-          try {
-            const outcome = await dispatch(routine, triggeredAt, key);
-            if (outcome === "deferred") {
-              releaseDeferredScheduledOccurrence(db, routine, key, triggeredAt);
-            } else if (outcome === "failed" || outcome === "fenced") {
-              markScheduledOccurrenceFailed(db, key, `dispatch_${outcome}`);
-            }
-          } catch (error) {
-            markScheduledOccurrenceFailed(db, key, error instanceof Error ? error.message : String(error));
-            console.warn(`[scheduled-routine] manual dispatch failed id=${routine.id}`, error);
-            continue;
+        const key = scheduledOccurrenceKey(routine.id, triggeredAt, "manual");
+        try {
+          const outcome = await dispatch(routine, triggeredAt, key);
+          if (outcome === "deferred") {
+            releaseDeferredScheduledOccurrence(db, routine, key, triggeredAt);
+          } else if (outcome === "failed" || outcome === "fenced") {
+            markScheduledOccurrenceFailed(db, key, `dispatch_${outcome}`);
           }
+        } catch (error) {
+          if (error instanceof RolloutAdmissionError) releaseDeferredScheduledOccurrence(db, routine, key, triggeredAt);
+          else markScheduledOccurrenceFailed(db, key, error instanceof Error ? error.message : String(error));
+          console.warn(`[scheduled-routine] manual dispatch failed id=${routine.id}`, error);
+          continue;
         }
       }
       if (shouldStop()) return;
@@ -526,7 +529,8 @@ export async function scanScheduledRoutines(
           markScheduledOccurrenceFailed(db, occurrenceKey, `dispatch_${outcome}`);
         }
       } catch (error) {
-        markScheduledOccurrenceFailed(db, occurrenceKey, error instanceof Error ? error.message : String(error));
+        if (error instanceof RolloutAdmissionError) releaseDeferredScheduledOccurrence(db, routine, occurrenceKey);
+        else markScheduledOccurrenceFailed(db, occurrenceKey, error instanceof Error ? error.message : String(error));
         console.warn(`[scheduled-routine] dispatch failed id=${routine.id}`, error);
       }
    }

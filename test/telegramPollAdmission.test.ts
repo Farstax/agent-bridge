@@ -85,3 +85,80 @@ describe("interactive Telegram poll receipt boundary (#1221)", () => {
     }
   });
 });
+
+import { BridgeEngine } from "../src/engine.js";
+import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
+import { adaptTelegramUpdate, EVENT_RECEIPT_CORRELATION_PREFIX } from "../src/interactiveIngress.js";
+import { dispatchInteractivePollReceipt } from "../src/telegramPollAdmission.js";
+import { RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
+
+it.each([0, 1])("retains an accepted update before Run admission (%i earlier lane writes) and permits one later same-process admission", async (allowBeforeClose) => {
+  const db = openDb(":memory:");
+  const invocation = vi.fn(async () => ({ text: "answer", sessionId: "fixture-session", stopReason: "end_turn" }));
+  const client = {
+    capabilities: TELEGRAM_SURFACE_CAPABILITIES,
+    sendMessage: vi.fn(async () => ({ message_id: 1 })), sendChatAction: vi.fn(async () => ({})),
+    editMessageText: vi.fn(async () => ({})),
+  } as any;
+  const engine = new BridgeEngine({
+    surfaceIdentity: "telegram:interactive", kind: "codex",
+    botConfig: { command: "codex", modelPreference: [] }, allowedUserIds: new Set(["42"]),
+    executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+  }, db, client, { runProviderInvocation: invocation });
+  try {
+    let remaining = Infinity;
+    db.raw.function("bridge_admit", { directOnly: true }, value => {
+      if (remaining-- <= 0) throw new RolloutAdmissionError();
+      return value;
+    });
+    const update = makeUpdate(71);
+    const { receipt } = admitInteractivePolledUpdate(db, pollKind, update);
+    let work: Promise<unknown> | undefined;
+    const dispatch = async (closeAfterClaim: boolean) => {
+      work = undefined;
+      await dispatchInteractivePollReceipt(db, db.getEventReceipt(receipt.id)!, async (stored, defer, id) => {
+        remaining = closeAfterClaim ? allowBeforeClose : Infinity;
+        const turn = adaptTelegramUpdate(stored, "telegram:interactive", "100")!;
+        turn.scheduledOccurrenceKey = EVENT_RECEIPT_CORRELATION_PREFIX + id;
+        work = engine.handleInteractiveTurn(turn);
+        defer(work);
+      });
+      await work;
+    };
+    await dispatch(true);
+    expect(invocation).not.toHaveBeenCalled();
+    expect(db.getEventReceipt(receipt.id)).toMatchObject({
+      status: "received", run_id: null, payload_json: JSON.stringify(update),
+      error_class: "workspace_rollout_in_progress",
+    });
+    expect(db.getLastUpdateId(pollKind)).toBe(71);
+    expect(db.hasChatLock("100")).toBe(false);
+    remaining = Infinity;
+    await dispatch(false);
+    await dispatch(false);
+    expect(invocation).toHaveBeenCalledTimes(1);
+    expect(db.getEventReceipt(receipt.id)?.status).toBe("completed");
+  } finally { db.close(); }
+});
+
+it("never releases dispatch ownership that already belongs to a grouped queue or a linked Run", () => {
+  const db = openDb(":memory:");
+  try {
+    const first = admitInteractivePolledUpdate(db, pollKind, makeUpdate(81)).receipt;
+    const second = admitInteractivePolledUpdate(db, pollKind, makeUpdate(82)).receipt;
+    for (const row of [first, second]) expect(db.claimEventReceiptDispatch(row.id)).toBe(true);
+    db.enqueueMsg("telegram:interactive", "100", {
+      prompt: "album", chatId: 100, chatType: "private",
+      scheduledOccurrenceKey: EVENT_RECEIPT_CORRELATION_PREFIX + [first.id, second.id].join(","),
+    });
+    expect(db.releaseUnadmittedNativeDispatch("telegram:interactive", [first.id, second.id])).toBe(false);
+    expect(db.getEventReceipt(first.id)?.status).toBe("dispatching");
+    expect(db.getEventReceipt(second.id)?.status).toBe("dispatching");
+    const third = admitInteractivePolledUpdate(db, pollKind, makeUpdate(83)).receipt;
+    db.claimEventReceiptDispatch(third.id);
+    db.insertRun("already-started", { surfaceIdentity: "telegram:interactive", chatKey: "100" }, "codex");
+    db.linkEventReceiptRun(third.id, "already-started");
+    expect(db.releaseUnadmittedNativeDispatch("telegram:interactive", [third.id])).toBe(false);
+    expect(db.getEventReceipt(third.id)?.run_id).toBe("already-started");
+  } finally { db.close(); }
+});

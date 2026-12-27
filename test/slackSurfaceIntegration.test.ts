@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.js";
+import { RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
 import { BridgeEngine } from "../src/engine.js";
 import { ProviderFallbackChain } from "../src/providerFallback.js";
 import { dispatchInteractiveTurnWithFallback } from "../src/interactiveBot.js";
@@ -79,6 +80,33 @@ describe("slack surface through the existing engine (#943)", () => {
     expect(seen[0].status).toBe("run_created");
     expect(seen[0].run_id).toBeTruthy();
     expect(db.getEventReceiptByIdempotencyKey("slack:T1:A1:EvPre")?.status).toBe("completed");
+  });
+
+  it("keeps an acknowledged, claimed Slack receipt recoverable when rollout closes before Run admission", async () => {
+    const h = harness();
+    let closed = false;
+    db.raw.function("bridge_admit", { directOnly: true }, value => {
+      if (closed) throw new RolloutAdmissionError();
+      return value;
+    });
+    const claim = db.claimEventReceiptDispatch.bind(db);
+    vi.spyOn(db, "claimEventReceiptDispatch").mockImplementationOnce(id => {
+      const result = claim(id);
+      closed = true;
+      return result;
+    });
+    const ack = await deliver(h, body(dm("hello"), "EvRollout"));
+    expect(ack).toHaveBeenCalledTimes(1);
+    const receipt = db.getEventReceiptByIdempotencyKey("slack:T1:A1:EvRollout")!;
+    expect(receipt).toMatchObject({ status: "received", run_id: null, error_class: "workspace_rollout_in_progress" });
+    expect(receipt.payload_json).toContain("hello");
+    expect(h.runCli).not.toHaveBeenCalled();
+    expect(h.notices).toEqual([]);
+    closed = false;
+    await h.runtime.recoverReceipts();
+    await h.runtime.recoverReceipts();
+    expect(h.runCli).toHaveBeenCalledTimes(1);
+    expect(db.getEventReceipt(receipt.id)?.status).toBe("completed");
   });
 
   it("scrubs the stored message text once the receipt settles", async () => {

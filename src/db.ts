@@ -1,3 +1,4 @@
+import { registerRolloutAdmissionGate } from "./rolloutAdmissionGate.js";
 import { deleteQueuedAttachments } from "./fileDownload.js";
 /**
  * PURPOSE: SQLite database storage interface and migration definitions for Agent Bridge state.
@@ -275,6 +276,7 @@ export class BridgeDb {
   constructor(raw: Database.Database, lockOptions: {
     serviceId: string; runId: string; leaseMs: number; clock?: () => number; ownerProcess?: string;
   } = { serviceId: "diagnostic", runId: randomUUID(), leaseMs: 90_000 }) {
+    registerRolloutAdmissionGate(raw);
     this.raw = raw;
     this.sessions = new SessionRepository(raw);
     this.acpSessions = new AcpSessionRepository(raw);
@@ -788,6 +790,10 @@ export class BridgeDb {
     return this.eventReceipts.claimDispatch(id);
   }
 
+  releaseUnadmittedNativeDispatch(surface: string, ids: readonly number[]): boolean {
+    return this.eventReceipts.releaseUnadmittedNativeDispatch(surface, ids);
+  }
+
   cancelCollaborationQuestions(scope: "originRunId" | "taskId", id: string | number): void {
     this.eventReceipts.cancelCollaborationQuestions(scope, id);
   }
@@ -1020,7 +1026,7 @@ export class BridgeDb {
     return Number(this.raw
       .prepare(
         `INSERT INTO pending_messages (surface, chat_key, prompt, chat_id, thread_id, chat_type, user_id, attachments_json, scheduled_occurrence_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (bridge_admit(?), ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(surface, chatKey, msg.prompt, msg.chatId, msg.threadId ?? null, msg.chatType, msg.userId ?? null, JSON.stringify(msg.attachments ?? []), msg.scheduledOccurrenceKey ?? null).lastInsertRowid);
   }
@@ -1312,7 +1318,7 @@ export class BridgeDb {
       `).get(surface, chatKey) as any;
       if (!row) return null;
       const changed = this.raw.prepare(`
-        UPDATE pending_messages SET state = 'claimed', claim_run_id = ?, claim_acquisition_id = ?, claimed_at = ?
+        UPDATE pending_messages SET state = 'claimed', claim_run_id = bridge_admit(?), claim_acquisition_id = ?, claimed_at = ?
         WHERE id = ? AND (state = 'queued' OR steered_run_id IS NOT NULL)
       `).run(handle.runId, handle.acquisitionId, new Date().toISOString(), row.id).changes;
       if (changed !== 1) return null;
@@ -1357,7 +1363,7 @@ export class BridgeDb {
       if (rows.length === 0) return [];
       const claimedAt = new Date().toISOString();
       const claim = this.raw.prepare(`
-        UPDATE pending_messages SET state = 'claimed', claim_run_id = ?, claim_acquisition_id = ?, claimed_at = ?
+        UPDATE pending_messages SET state = 'claimed', claim_run_id = bridge_admit(?), claim_acquisition_id = ?, claimed_at = ?
         WHERE id = ? AND state = 'queued'
       `);
       for (const row of rows) {

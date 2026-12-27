@@ -48,7 +48,7 @@ export class LockRepository {
     const acquisitionId = owner ? `${owner}/${randomUUID()}` : randomUUID();
     const { changes } = this.db.prepare(`
       INSERT INTO execution_locks (surface, chat_key, service_id, run_id, acquisition_id, acquired_at, lease_expires_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      VALUES (bridge_admit(?), ?, ?, ?, ?, ?, ?)
       ON CONFLICT (surface, chat_key) DO NOTHING
     `).run(surface, chatKey, this.options.serviceId, this.options.runId, acquisitionId,
       new Date(now).toISOString(), new Date(now + this.options.leaseMs).toISOString());

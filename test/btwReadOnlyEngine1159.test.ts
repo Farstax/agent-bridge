@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { openDb } from "../src/db.js";
+import { RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
+import { BTW_PENDING_OCCURRENCE_KEY, openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import type { BotKind } from "../src/types.js";
@@ -95,6 +96,28 @@ describe("isolated read-only /btw invocation (#1159)", () => {
     } finally {
       db.close();
     }
+  });
+
+it("retains a claimed side question when the deployment admission closes before provider capacity claim", async () => {
+    const db = openDb(":memory:");
+    const invocation = vi.fn(async () => ({ text: "read answer", sessionId: "side", stopReason: "end_turn" }));
+    const sendMessage = vi.fn(async () => ({}));
+    const engine = new BridgeEngine({
+      surfaceIdentity: "test:btw", kind: "codex",
+      botConfig: { command: "codex", modelPreference: [] }, allowedUserIds: new Set(["42"]),
+      executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+      maxConcurrentExecutions: 1, executionCapacityDb: db,
+    }, db, { capabilities: TELEGRAM_SURFACE_CAPABILITIES, sendMessage } as any, { runProviderInvocation: invocation });
+    try {
+      const lane = db.acquireLock("test:btw", "42")!;
+      const id = db.enqueueMsg("test:btw", "42", { prompt: "inspect", chatId: 42, chatType: "private", scheduledOccurrenceKey: BTW_PENDING_OCCURRENCE_KEY });
+      const message = db.claimNextPendingMsg(lane)!;
+      db.raw.function("bridge_admit", { directOnly: true }, (_value) => { throw new RolloutAdmissionError(); });
+      expect(await engine.executeClaimedMessage({ ...message, laneHandle: lane })).toBe("deferred");
+      expect(invocation).not.toHaveBeenCalled();
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(db.ownsPendingClaim(lane, id)).toBe(true);
+    } finally { db.close(); }
   });
 
   it("does not admit a surface-neutral side Run after service shutdown", async () => {

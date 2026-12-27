@@ -186,3 +186,44 @@ Related operational documentation:
 
 - `docs/SAFE-RESTART.md`
 - `docs/GUARDED-ROLLOUT.md`
+
+### Managed deployment receipt compatibility (not a deploy command)
+
+Gate-aware Bridge builds read `/etc/agent-bridge/rollout-transaction/receipt.json`
+at consequential admission, with no environment or workspace override.
+The managed control directory and dedicated receipt directory must be
+root-owned, non-symlinks and not group/other-writable; the latter should be
+0755 and its root-owned regular receipt 0644, bounded to 16 KiB. The deployment
+owner creates and fsyncs this dedicated directory before first use and never
+removes it. Absence of a managed receipt directory before first use permits
+legacy/standalone operation; once it exists, a missing/malformed/inaccessible,
+symlinked, untrusted or unknown/nonterminal receipt denies admission.
+The accepted wire shape is version 1, phase "accepted", transactionId UUID,
+activeCommit full lower-case 40-hex commit and acceptedAt timestamp. The
+root owner must prove actual active release/verified recovery before publishing
+this terminal receipt by atomic replacement and fsync. Receipt content must not
+contain credentials, paths, prompt text or other customer information.
+No new receipt writer, deployment or trigger removal is enabled by this change.
+
+The existing SQLite triggers remain until both active and retained rollback
+artifacts are independently verified gate-aware. Never remove old guards
+before checking that floor. The eventual deployer must also stop/contain ALL
+writers (including transient Desk ACP), close external mutating ingress and
+new launch through verification, and recover interrupted transactions with
+the same durable receipt. A successful Core gate test does not establish those
+launcher, health, rollback, or installed topology guarantees. A stopped or
+nonterminal transaction is not a safe point to restore while admitted work can
+write; no rollback after acceptance may silently discard newly accepted work.
+
+Activation is also blocked on native ingress recovery: Core can retain a
+Telegram or Slack receipt whose exact pre-Run admission transaction was refused,
+including its original payload and poll offset. A linked Run or correlated
+queue/album is not released or replayed. The same process can admit the retained
+receipt once after its original dispatch has settled, but the native service
+startup/recovery and existing poll/probe loop must still be connected to this
+condition. A deferred receipt must not be redispatched while its previous local
+dispatch is unwinding. Native bots must not crash on a closed gate during
+preaccept startup or send recovery notices before acceptance; an offline
+read-only health check is not evidence that the native units are running.
+Do not activate the new receipt until that existing-owner integration is
+implemented and observed, including reopening after an aborted bounded drain.

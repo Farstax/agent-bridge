@@ -50,7 +50,7 @@ export class RunRepository {
     this.db
       .prepare(
         `INSERT INTO bridge_runs (run_id, surface_identity, chat_id, bot, status, started_at)
-         VALUES (?, ?, ?, ?, 'running', ?)`
+         VALUES (bridge_admit(?), ?, ?, ?, 'running', ?)`
       )
       .run(runId, identity.surfaceIdentity, identity.chatKey, bot, startedAt);
   }

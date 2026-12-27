@@ -1,3 +1,4 @@
+import { rolloutAllowsAdmission, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
 import { listRunContinuations, parseRunContinuation as parse, RUN_CONTINUATION_PREFIX, type RunContinuation, type RolloutProvenance } from "./repositories/runContinuationRecord.js";
 export { listRunContinuations, type RunContinuation, type RunContinuationState, type RolloutProvenance } from "./repositories/runContinuationRecord.js";
 import { outwardEventSession, recordWorkstreamStateChange } from "./workstreamChangeProjection.js";
@@ -20,13 +21,17 @@ import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type Capacit
 export { RUN_CONTINUATION_PREFIX };
 export const OUTWARD_RUN_ACCEPTED_TURN_PREFIX = "outward-run-accepted-turn:v1:";
 
-function writeContinuation(db: BridgeDb, continuation: RunContinuation, create = false): void {
+function writeContinuation(db: BridgeDb, continuation: RunContinuation, create?: "owned" | "legacy"): void {
   const session = outwardEventSession(db, continuation.surfaceIdentity, continuation.chatKey);
   const matches = session?.sessionId === (continuation.outward?.sessionId ?? continuation.outwardSessionId);
   recordWorkstreamStateChange(db, matches ? session : null, () => {
     const value = JSON.stringify(continuation);
-    if (create) db.raw.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(key(continuation.id), value);
-    else db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(value, key(continuation.id));
+    if (create) db.raw.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES (?, ${create === "owned" ? "?" : "bridge_admit(?)"})`).run(key(continuation.id), value);
+    else {
+      // Requeue/terminal settlement can drain; a claim/link grants new authority.
+      const admitted = continuation.state === "claimed";
+      db.raw.prepare(`UPDATE settings SET value = ${admitted ? "bridge_admit(?)" : "?"} WHERE key = ?`).run(value, key(continuation.id));
+    }
   });
 }
 const DEFAULT_SCAN_MS = 5_000;
@@ -163,15 +168,15 @@ export function requestRunContinuation(
     ? dueMs + MAX_LIFETIME_MS
     : nowMs + (input.capacityWait ? MAX_CAPACITY_LIFETIME_MS : MAX_LIFETIME_MS)).toISOString();
   const id = bounded(input.continuationId ?? originRunId, "continuation id", 240);
-  const originRun = db.getRun(originRunId);
-  if (originRun) {
-    if (originRun.status !== "running" && !(input.capacityWait && originRun.status === "failed")) throw new Error("originating Run is no longer active");
-    if (originRun.surface_identity !== surfaceIdentity) throw new Error("originating Run surface mismatch");
-    if (originRun.chat_id !== chatKey) throw new Error("originating Run conversation mismatch");
-    if (originRun.bot !== provider) throw new Error("originating Run provider mismatch");
-  }
-
   return db.runInTransaction(() => {
+    const originRun = db.getRun(originRunId);
+    if (originRun) {
+      if (originRun.status !== "running" && !(input.capacityWait && originRun.status === "failed")) throw new Error("originating Run is no longer active");
+      if (originRun.surface_identity !== surfaceIdentity) throw new Error("originating Run surface mismatch");
+      if (originRun.chat_id !== chatKey) throw new Error("originating Run conversation mismatch");
+      if (originRun.bot !== provider) throw new Error("originating Run provider mismatch");
+    }
+
     const existingRow = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
     const existing = existingRow ? parse(existingRow.value) : null;
     if (existing?.state === "claimed" && !(input.capacityWait && existing.capacityWait)) throw new Error("continuation already claimed for this Run");
@@ -220,7 +225,7 @@ export function requestRunContinuation(
     };
     const persisted = parse(JSON.stringify(continuation));
     if (!persisted) throw new Error("continuation delivery coordinates are invalid");
-    writeContinuation(db, persisted, true);
+    writeContinuation(db, persisted, originRun ? "owned" : "legacy");
     return persisted;
   });
 }
@@ -259,7 +264,7 @@ export function claimCapacityWaitNotice(db: BridgeDb, id: string): boolean {
     const row = db.raw.prepare("SELECT value FROM settings WHERE key = ?").get(key(id)) as { value: string } | undefined;
     const current = row ? parse(row.value) : null;
     if (!current?.capacityWait || current.capacityNoticeSent) return false;
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?")
+    db.raw.prepare("UPDATE settings SET value = bridge_admit(?) WHERE key = ?")
       .run(JSON.stringify({ ...current, capacityNoticeSent: true }), key(id));
     return true;
   });
@@ -581,6 +586,7 @@ export function claimDueRunContinuation(
   nowMs = Date.now(),
   options?: ClaimRunContinuationOptions,
 ): RunContinuation | null {
+  if (!rolloutAllowsAdmission()) return null;
   // Inspection alone must not compete for the WAL writer lock. Plan under a
   // read snapshot, then recompute the same decision inside the existing
   // immediate transaction before applying any transition.
@@ -1241,6 +1247,7 @@ export async function scanRunContinuations(
   nowMs = Date.now(),
   options?: ClaimRunContinuationOptions & { onCapacityExpired?: (continuation: RunContinuation) => Promise<void> | void },
 ): Promise<void> {
+  if (!rolloutAllowsAdmission()) return;
   reconcileRunContinuations(db, surfaceIdentity, nowMs);
   const byWorkstream = new Map<string, RunContinuation[]>();
   for (const candidate of listRunContinuations(db, surfaceIdentity)) {
@@ -1345,7 +1352,7 @@ export async function scanRunContinuations(
         failure = error;
         console.error(`[run-continuation] dispatch failed id=${claimed.id}`, error);
       }
-      if (options?.shouldStop?.()) {
+      if (options?.shouldStop?.() || failure instanceof RolloutAdmissionError) {
         if (claimed.capacityWait) requeueClaimedCapacityWait(db, claimed.id, Date.now(), claimed.claimToken);
         else requeueClaimedOrdinaryWake(db, claimed.id, claimed.claimToken, Date.now());
         continue;

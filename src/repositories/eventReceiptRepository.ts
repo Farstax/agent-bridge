@@ -1,3 +1,4 @@
+import { eventReceiptIds, EVENT_RECEIPT_CORRELATION_PREFIX } from "../interactiveIngress.js";
 import Database from "better-sqlite3";
 import type { EventReceipt } from "../db.js";
 
@@ -41,11 +42,16 @@ export class EventReceiptRepository {
    * is the first (a retry of an already admitted event must not redispatch).
    */
   admitReceipt(input: Parameters<EventReceiptRepository["createReceipt"]>[0]): { receipt: EventReceipt; created: boolean } {
+    // Existing collaboration/goal settlement may create a pending wake. This
+    // is retained intent, never dispatch authority: the exact claim is gated
+    // below. New autonomous goals are independently guarded on their INSERT.
+    const retainedWake = (input.source === "workstream-collaboration" && input.event_kind === "resume")
+      || (input.source === "autonomous" && input.event_kind === "goal_wake");
     return this.db.transaction(() => {
       const inserted = this.db.prepare(
         `INSERT INTO event_receipts
            (event_id, source, event_kind, idempotency_key, received_at, occurred_at, payload_json, authority_scope)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (${retainedWake ? "?" : "bridge_admit(?)"}, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(idempotency_key) DO NOTHING
          RETURNING *`
       ).get(
@@ -60,8 +66,32 @@ export class EventReceiptRepository {
   /** Exactly one caller wins the right to dispatch a receipt. */
   claimDispatch(id: number): boolean {
     return this.db.prepare(
-      `UPDATE event_receipts SET status = 'dispatching' WHERE id = ? AND status = 'received'`
+      `UPDATE event_receipts SET status = bridge_admit('dispatching') WHERE id = ? AND status = 'received'`
     ).run(id).changes === 1;
+  }
+
+  /** Only the live dispatch owner calls this after a proven rolled-back,
+   * pre-Run admission (not crash recovery or a generic execution error).
+   * Keep the entire native album/turn's receipt cohort or change none.
+   */
+  releaseUnadmittedNativeDispatch(surface: string, ids: readonly number[]): boolean {
+    if (!ids.length || new Set(ids).size !== ids.length) return false;
+    return this.db.transaction(() => {
+      const eligible = this.db.prepare(`SELECT id FROM event_receipts
+        WHERE id = ? AND authority_scope = ? AND source IN ('telegram','slack')
+          AND status = 'dispatching' AND run_id IS NULL`);
+      if (!ids.every(id => eligible.get(id, surface))) return false;
+      const pending = this.db.prepare(`SELECT scheduled_occurrence_key AS key FROM pending_messages
+        WHERE scheduled_occurrence_key LIKE ?`).all(EVENT_RECEIPT_CORRELATION_PREFIX + "%") as Array<{ key: string }>;
+      if (pending.some(row => eventReceiptIds(row.key).some(id => ids.includes(id)))) return false;
+      const release = this.db.prepare(`UPDATE event_receipts SET status = 'received',
+        error_class = 'workspace_rollout_in_progress' WHERE id = ? AND authority_scope = ?
+        AND status = 'dispatching' AND run_id IS NULL`);
+      for (const id of ids) {
+        if (release.run(id, surface).changes !== 1) throw new Error("native receipt dispatch ownership lost");
+      }
+      return true;
+    }).immediate();
   }
 
   /** Terminal transition for an in-flight receipt, with or without a Run. */
@@ -180,7 +210,7 @@ export class EventReceiptRepository {
     this.db.prepare(
       `UPDATE event_receipts
          SET run_id = ?,
-             status = CASE WHEN status IN ('received', 'dispatching') THEN 'run_created' ELSE status END
+             status = CASE WHEN status IN ('received', 'dispatching') THEN bridge_admit('run_created') ELSE status END
        WHERE id = ? AND run_id IS NULL AND status IN ('received', 'dispatching', 'completed')`
     ).run(runId, id);
   }

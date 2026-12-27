@@ -137,7 +137,7 @@ export function createAutonomousGoal(db: BridgeDb, input: {
   }
   db.runInTransaction(() => {
     db.raw.prepare(`INSERT INTO autonomous_goals
-      (goal_id, prompt, constraints_json, bot, max_cycles, evidence_json) VALUES (?, ?, ?, ?, ?, ?)`)
+      (goal_id, prompt, constraints_json, bot, max_cycles, evidence_json) VALUES (bridge_admit(?), ?, ?, ?, ?, ?)`)
       .run(input.goalId, input.prompt, JSON.stringify(input.constraints), input.bot, input.maxCycles, JSON.stringify((input.initialEvidence ?? []).slice(-8)));
     scheduleWake(db, input.goalId, { key: `${input.goalId}:wake:0`, reason: "initial" });
   });
@@ -217,7 +217,7 @@ export function createAutonomousGoalIfNoneActive(db: BridgeDb, input: {
     }
     const route = input.supervisorRoute ? boundedSupervisorRoute(input.supervisorRoute) : null;
     db.raw.prepare(`INSERT INTO autonomous_goals
-      (goal_id, prompt, constraints_json, bot, max_cycles, evidence_json) VALUES (?, ?, ?, ?, ?, ?)`)
+      (goal_id, prompt, constraints_json, bot, max_cycles, evidence_json) VALUES (bridge_admit(?), ?, ?, ?, ?, ?)`)
       .run(input.goalId, input.prompt, JSON.stringify(input.constraints), input.bot, input.maxCycles, JSON.stringify((input.initialEvidence ?? []).slice(-8)));
     scheduleWake(db, input.goalId, { key: `${input.goalId}:wake:0`, reason: "initial", predecessorGoalId: input.predecessorGoalId });
     if (route) {

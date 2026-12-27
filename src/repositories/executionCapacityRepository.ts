@@ -80,7 +80,7 @@ export class ExecutionCapacityRepository {
       this.db.prepare(`
         INSERT INTO execution_capacity_claims
           (claim_id, service_id, run_id, acquisition_id, execution_id, acquired_at, lease_expires_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (bridge_admit(?), ?, ?, ?, ?, ?, ?)
       `).run(
         claim.claimId, claim.serviceId, claim.runId, claim.acquisitionId, claim.executionId,
         acquiredAt, new Date(now + this.options.leaseMs).toISOString(),
