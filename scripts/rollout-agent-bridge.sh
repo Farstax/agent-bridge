@@ -2423,36 +2423,112 @@ sqlite_fence_active=0
 contain_sqlite_writers() {
   local evidence="$artifact_dir/${1%.json}-sqlite-writers.json" verify_only="${2:-0}"
   (( verify_only == 1 )) || sqlite_fence_active=1
-  /usr/bin/python3 - "$$" "$evidence" "$sqlite_fence_record" "$verify_only" "${databases[@]}" <<'PY'
-import json, os, signal, sys, time
-self_pid, evidence_path, fence_record, verify_only, dbs = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "1", sys.argv[5:]
-targets = {}
-for db in dbs:
-    real = os.path.realpath(db)
-    owner = os.stat(real).st_uid if os.path.exists(real) else None
-    for suffix in ("", "-wal", "-shm"):
-        targets[real + suffix] = owner
-# Fence first, scan second. A point-in-time holder scan cannot exclude a process
-# that opens the database afterwards, so every managed file is set to mode 000
-# before any scan: nothing but the owner-run rollout database tool (which lifts
-# and restores the fence per invocation) or root can open it from here on. The
-# original modes are recorded once; the scan below then only has to deal with
-# handles that were already open.
+  # Both the original and current inventory remain authorized during recovery;
+  # include the exact configured relocation target before its tool can fence it.
+  /usr/bin/python3 - "$$" "$evidence" "$sqlite_fence_record" "$verify_only" "$health_relocation_source" "$health_relocation_target" "$retiring_health" "${backup_database_inventory[@]}" -- "${databases[@]}" <<'PY'
+import json, os, secrets, signal, stat, sys, time
+self_pid, evidence_path, fence_record, verify_only = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+relocation_source, relocation_target, retiring = sys.argv[5:8]
+separator = sys.argv.index("--", 8)
+original, dbs = sys.argv[8:separator], sys.argv[separator + 1:]
+if retiring == "1":
+    relocation_target = ""
+if relocation_target and relocation_target not in dbs:
+    dbs += [relocation_target]
+suffixes = ("", "-wal", "-shm")
+allowed = {db + suffix for db in original + dbs for suffix in suffixes}
+targets, opened = {}, {}
+directory_fd = os.open(os.path.dirname(fence_record), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+record_name = os.path.basename(fence_record)
 try:
-    with open(fence_record) as handle:
-        recorded = json.load(handle)
-except FileNotFoundError:
-    recorded = {}
-for path in targets:
+    directory_info = os.fstat(directory_fd)
+    if (os.path.realpath(os.path.dirname(fence_record)) != os.path.dirname(fence_record)
+            or directory_info.st_uid != os.geteuid() or stat.S_IMODE(directory_info.st_mode) != 0o700):
+        raise RuntimeError("unsafe SQLite fence evidence directory")
     try:
-        mode = os.lstat(path).st_mode & 0o777
+        fd = os.open(record_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd)
     except FileNotFoundError:
-        continue
-    if mode and path not in recorded:
-        recorded[path] = mode
-    os.chmod(path, 0)
-with open(fence_record, "w") as handle:
-    json.dump(recorded, handle)
+        recorded = {}
+    else:
+        with os.fdopen(fd) as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise RuntimeError("unsafe SQLite fence mode record")
+            recorded = json.load(handle)
+    if (not isinstance(recorded, dict) or any(path not in allowed or type(mode) is not int
+            or not 0 < mode <= 0o777 for path, mode in recorded.items())):
+        raise RuntimeError("invalid SQLite fence mode record")
+    previous = recorded.copy()
+    for db in dbs:
+        if not os.path.isabs(db) or os.path.realpath(db) != db:
+            raise RuntimeError("noncanonical SQLite fence database")
+        owner = None
+        for suffix in suffixes:
+            path = db + suffix
+            try:
+                fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                if not suffix and db != relocation_target:
+                    raise RuntimeError("missing SQLite fence database")
+                targets[path] = owner
+                continue
+            info = os.fstat(fd)
+            opened[path] = (fd, info)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.realpath(path) != path:
+                raise RuntimeError("unsafe SQLite fence file")
+            if db == relocation_target and db not in previous:
+                raise RuntimeError("unexpected occupied health relocation target")
+            if not suffix:
+                owner = info.st_uid
+            targets[path] = owner
+            mode = info.st_mode & 0o777
+            if path not in recorded:
+                if mode == 0:
+                    raise RuntimeError("SQLite fence original mode unavailable")
+                recorded[path] = mode
+    # Preserve existing original modes. An absent sidecar created by the
+    # trusted offline tool is normalized to its main file's mode (the existing
+    # unfence contract), so record that planned mode BEFORE the tool can
+    # create and chmod the sidecar to zero. The authorized absent relocation
+    # target takes the same source-derived normalization.
+    if relocation_target:
+        if relocation_source not in recorded:
+            raise RuntimeError("health relocation source mode unavailable")
+        for suffix in suffixes:
+            recorded.setdefault(relocation_target + suffix, recorded[relocation_source])
+    for db in dbs:
+        for suffix in suffixes[1:]:
+            recorded.setdefault(db + suffix, recorded[db])
+    if recorded != previous:
+        name = ".sqlite-fence-" + secrets.token_hex(16)
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
+            with os.fdopen(fd, "w") as handle:
+                json.dump(recorded, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(name, record_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        finally:
+            try: os.unlink(name, dir_fd=directory_fd)
+            except FileNotFoundError: pass
+    # Even if a previous invocation died after replace and before fsync,
+    # establish the publication barrier before the first mode side effect.
+    os.fsync(directory_fd)
+    parent_fd = os.open(os.path.dirname(os.path.dirname(fence_record)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try: os.fsync(parent_fd)
+    finally: os.close(parent_fd)
+    for path, (fd, captured) in opened.items():
+        current = os.lstat(path)
+        if (current.st_dev, current.st_ino, current.st_mode, current.st_nlink) != (captured.st_dev, captured.st_ino, captured.st_mode, 1):
+            raise RuntimeError("SQLite fence file replaced before chmod")
+        os.chmod(f"/proc/self/fd/{fd}", 0)
+        current = os.lstat(path)
+        if (current.st_dev, current.st_ino, current.st_mode & 0o777, current.st_nlink) != (captured.st_dev, captured.st_ino, 0, 1):
+            raise RuntimeError("SQLite fence file replaced during chmod")
+finally:
+    for fd, _ in opened.values(): os.close(fd)
+    os.close(directory_fd)
 def ppid(pid):
     try:
         raw = open(f"/proc/{pid}/stat").read()
@@ -2559,20 +2635,47 @@ PY
 # immediately before services are allowed to start again. Restored database
 # files already carry their original mode, which this rewrites unchanged.
 unfence_sqlite_files() {
-  sqlite_fence_active=0
-  [[ -f "$sqlite_fence_record" ]] || return 0
-  /usr/bin/python3 - "$sqlite_fence_record" <<'PY' || return 1
-import json, os, sys
-recorded = json.load(open(sys.argv[1]))
-for path, mode in recorded.items():
-    if os.path.lexists(path):
-        os.chmod(path, mode)
-    # Sidecars created while fenced (e.g. by a migration) take the main file's mode.
-    base = path.removesuffix("-wal").removesuffix("-shm")
-    for suffix in ("-wal", "-shm"):
-        if path == base and os.path.lexists(base + suffix) and (os.lstat(base + suffix).st_mode & 0o777) == 0:
-            os.chmod(base + suffix, mode)
+  if [[ ! -e "$sqlite_fence_record" && ! -L "$sqlite_fence_record" ]]; then
+    (( sqlite_fence_active == 0 )) || return 1
+    return 0
+  fi
+  local -a mode_inventory=("${backup_database_inventory[@]}" "${databases[@]}")
+  if [[ -n "$health_relocation_target" && "$retiring_health" != 1 ]]; then mode_inventory+=("$health_relocation_target"); fi
+  /usr/bin/python3 - "$sqlite_fence_record" "${mode_inventory[@]}" <<'PY' || return 1
+import json, os, stat, sys
+record, dbs = sys.argv[1], sys.argv[2:]
+allowed = {db + suffix for db in dbs for suffix in ("", "-wal", "-shm")}
+with os.fdopen(os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as handle:
+    info = os.fstat(handle.fileno())
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or os.path.realpath(record) != record):
+        raise RuntimeError("unsafe SQLite fence mode record")
+    recorded = json.load(handle)
+if (not isinstance(recorded, dict) or any(path not in allowed or type(mode) is not int
+        or not 0 < mode <= 0o777 for path, mode in recorded.items())):
+    raise RuntimeError("invalid SQLite fence mode record")
+opened = {}
+try:
+    for path in recorded:
+        try: fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError: continue
+        info = os.fstat(fd)
+        opened[path] = (fd, info)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.realpath(path) != path:
+            raise RuntimeError("unsafe SQLite unfence file")
+    for path, (fd, captured) in opened.items():
+        current = os.lstat(path)
+        if (current.st_dev, current.st_ino, current.st_mode, current.st_nlink) != (captured.st_dev, captured.st_ino, captured.st_mode, 1):
+            raise RuntimeError("SQLite unfence file replaced before chmod")
+        os.chmod(f"/proc/self/fd/{fd}", recorded[path])
+        current = os.lstat(path)
+        if (current.st_dev, current.st_ino, current.st_mode & 0o777, current.st_nlink) != (captured.st_dev, captured.st_ino, recorded[path], 1):
+            raise RuntimeError("SQLite unfence file replaced during chmod")
+finally:
+    for fd, _ in opened.values(): os.close(fd)
 PY
+  sqlite_fence_active=0
 }
 
 stop_and_verify_all_services() {
@@ -3400,17 +3503,8 @@ fi
 if [[ -n "$health_relocation_source" ]] && (( retiring_health == 0 )); then
   echo "relocating legacy health database source=$health_relocation_source target=$health_relocation_target"
   run_db_tool relocate --from "$health_relocation_source" --to "$health_relocation_target"
-  # The relocated copy inherits the fence; record the source's original mode for it.
-  /usr/bin/python3 - "$sqlite_fence_record" "$health_relocation_source" "$health_relocation_target" <<'PY' || die "SQLite fence record could not be extended to the relocated database"
-import json, sys
-record, source, target = sys.argv[1:]
-data = json.load(open(record))
-if source not in data:
-    sys.exit("relocated database has no recorded fence mode: " + source)
-data[target] = data[source]
-with open(record, "w") as handle:
-    json.dump(data, handle)
-PY
+  # The containment owner already durably recorded the authorized target's
+  # source-derived modes and included it in the post-tool writer scan.
   for database_index in "${!databases[@]}"; do
     [[ "${databases[$database_index]}" == "$health_relocation_source" ]] && databases[$database_index]="$health_relocation_target"
   done
