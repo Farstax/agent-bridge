@@ -1009,6 +1009,30 @@ def validate_transaction_inventory(profile: dict, roles: list[dict], units: list
             raise RolloutReceiptError("physical rollout database metadata changed")
 
 
+def validate_managed_associations(inventory: dict, profile: dict) -> None:
+    # One private mapping from effective discovery to precontainment/recovery.
+    roles = {role["path"]: role["role"] for role in inventory["roles"]}
+    units = profile["units"]
+    primary, autonomy, resolving, auxiliary = (inventory[key] for key in
+        ("primaryByUnit", "autonomyByUnit", "resolvingUnits", "auxiliaryUnits"))
+    if (not all(isinstance(value, dict) for value in (primary, autonomy, resolving))
+            or set(primary) != set(units) or not set(autonomy) <= set(units)
+            or set(resolving) != set(roles)
+            or any(not isinstance(path, str) or path not in roles for path in primary.values())
+            or any(not isinstance(path, str) or path not in roles or roles[path] != "interactive"
+                   or primary[unit] == path for unit, path in autonomy.items())
+            or any(resolving[path] != [unit for unit in units if primary[unit] == path or autonomy.get(unit) == path]
+                   or not resolving[path] for path in roles)):
+        raise RolloutReceiptError("invalid managed database associations")
+    if (not isinstance(auxiliary, list) or len(auxiliary) > 1
+            or any(not isinstance(item, dict) or set(item) != {"unit", "parent", "enabled"}
+                   or item["unit"] != "agent-bridge-remote-mcp.service"
+                   or not isinstance(item["parent"], str) or item["parent"] not in primary
+                   or roles[primary[item["parent"]]] != "interactive" or type(item["enabled"]) is not bool
+                   for item in auxiliary)):
+        raise RolloutReceiptError("invalid managed auxiliary writer")
+
+
 def verify_prior_helper_cohort(profile: dict, previous: str) -> str:
     # The bootstrap staging helper is independently pinned, not refreshed from
     # release source. Release-owned helpers must match *both* config pins and
@@ -1069,6 +1093,15 @@ def managed_inventory_source(release: Path) -> Path:
         header = stream.read(256)
     if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n"):
         raise RolloutReceiptError("managed rollout inventory compatibility floor unavailable")
+    return helper
+
+
+def managed_containment_source(release: Path) -> Path:
+    helper = managed_inventory_source(release)
+    with helper.open("rb") as stream:
+        header = stream.read(256)
+    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=1\n"):
+        raise RolloutReceiptError("managed transaction compatibility floor unavailable")
     return helper
 
 
@@ -1148,8 +1181,10 @@ def read_managed_inventory(owner, previous_root: Path, candidate_root: Path) -> 
     # The same unit may resolve a primary and a secondary interactive DB.
     # The protected launcher must use the actual primary, not infer by role,
     # order or filename from the physical inventory.
-    return {"roles": roles, "resolvingUnits": resolved, "primaryByUnit": primary_by_unit,
-            "autonomyByUnit": autonomy_by_unit, "auxiliaryUnits": auxiliary}
+    inventory = {"roles": roles, "resolvingUnits": resolved, "primaryByUnit": primary_by_unit,
+                 "autonomyByUnit": autonomy_by_unit, "auxiliaryUnits": auxiliary}
+    validate_managed_associations(inventory, profile)
+    return inventory
 
 
 def read_managed_db_preflight(owner, candidate_root: Path, inventory: dict) -> dict:
@@ -1266,6 +1301,7 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
                            RELEASE_STAGE_HELPER, owner.uid == 0,
                            lock_fds=tuple(fd for _, fd in owner.locked))
     candidate_root = profile["release_root"] / candidate
+    managed_containment_source(candidate_root)
     inventory = read_managed_inventory(owner, previous_root, candidate_root)
     preflight = read_managed_db_preflight(owner, candidate_root, inventory)
     # Final disk admission must wait for actual component preparation, which
@@ -1274,7 +1310,116 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
                                                        preflight["growth"], "host")
     if digest(profile["config"]) != profile["configSha256"] or os.readlink(profile["current"]) != previous:
         raise RolloutReceiptError("managed rollout profile changed during preparation")
-    return {"previousCommit": previous, "previousArtifactSha256": previous_artifact, **inventory, "preflight": preflight}
+    return {"previousCommit": previous, "previousArtifactSha256": previous_artifact,
+            "candidateCommit": candidate, "artifactSha256": artifact_sha256, **inventory, "preflight": preflight}
+
+
+def contain_managed_transaction(owner):
+    # Dormant until the real fixed owner admits and drains the existing
+    # handoff. A closed receipt and its private, fsynced authority precede
+    # every stop or mode change. Never source the mutable installed cohort.
+    receipt = owner.read()
+    if not receipt or receipt["phase"] != "draining":
+        raise RolloutReceiptError("managed containment requires draining receipt")
+    manifest = owner.private_manifest()
+    profile = owner.profile
+    validate_transaction_inventory(profile, manifest["roles"], profile["units"])
+    if os.readlink(profile["current"]) != receipt["previousCommit"]:
+        raise RolloutReceiptError("managed containment previous pointer changed")
+    if owner.uid == 0:
+        unit = manifest["ownerUnit"]
+        if os.environ.get(DEPLOY_UNIT_ENV) != unit or not current_cgroup_has_unit(unit):
+            raise RolloutReceiptError("managed containment requires exact handoff worker")
+        directory = HANDOFF_ROOT / manifest["handoffId"]
+        secure_handoff_directory(directory, True, create=False)
+        handoff = json.loads(secure_file(directory / "result.json", True))
+        if (handoff.get("targetCommit") != receipt["candidateCommit"]
+                or handoff.get("archiveSha256") != receipt["artifactSha256"]
+                or handoff.get("status") != "activating"):
+            raise RolloutReceiptError("managed containment handoff authority changed")
+    if verify_prior_helper_cohort(profile, receipt["previousCommit"]) != manifest["previousArtifactSha256"]:
+        raise RolloutReceiptError("managed containment previous artifact changed")
+    stage = staging_module(RELEASE_STAGE_HELPER, profile["values"]["release_stage_sha256"])
+    root = profile["release_root"]
+    candidate = root / receipt["candidateCommit"]
+    stage.validate_existing(candidate, root, receipt["candidateCommit"], receipt["artifactSha256"])
+    helper = managed_containment_source(candidate)
+    # Reuse effective discovery after drain and before the first stop. The
+    # durable private mapping is not proof that systemd EnvironmentFiles or
+    # auxiliary associations stayed unchanged during online preparation.
+    actual = read_managed_inventory(owner, root / receipt["previousCommit"], candidate)
+    if (any(actual[key] != manifest[key] for key in actual)
+            or digest(profile["config"]) != profile["configSha256"]
+            or os.readlink(profile["current"]) != receipt["previousCommit"]):
+        raise RolloutReceiptError("managed effective inventory changed before containment")
+    restore = candidate / "scripts/rollout-restore.py"
+    info = restore.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222 or not info.st_mode & 0o111:
+        raise RolloutReceiptError("invalid immutable SQLite containment helper")
+    # Execute the exact validated source bytes, not a stale timestamp pyc;
+    # keep this module for the same held-lock, offline backup operation.
+    restore_owner = staging_module(restore)
+    artifact = Path(manifest["artifactDir"])
+    info = artifact.parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o077:
+        raise RolloutReceiptError("unsafe private containment evidence parent")
+    artifact.mkdir(mode=0o700)
+    fsync_directory(artifact.parent)
+    auxiliary = manifest["auxiliaryUnits"]
+    # Keep both root-owner locks with consequential shell/helper processes
+    # on owner death; these functions never launch provider/runtime work.
+    owner._require_lock()
+    result = subprocess.run([
+        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_stop_and_contain "$@"',
+        "bash", str(helper), str(artifact), str(restore), manifest["modeRecord"],
+        auxiliary[0]["unit"] if auxiliary else "", str(len(profile["units"])),
+        *profile["units"], *profile["databases"],
+    ], env=managed_readback_environment(owner), check=False, timeout=120,
+        pass_fds=tuple(fd for _, fd in owner.locked))
+    if result.returncode:
+        raise RolloutReceiptError("managed service and SQLite containment unverified")
+    owner.advance("contained")
+    return restore_owner
+
+
+def backup_managed_transaction(owner, restore_owner) -> None:
+    # Caller is the same fixed owner after the existing offline checkpoint.
+    # Reuse the verified candidate restore module, not a new byte-copy owner.
+    receipt = owner.read()
+    if not receipt or receipt["phase"] != "contained":
+        raise RolloutReceiptError("managed backup requires contained receipt")
+    manifest = owner.private_manifest()
+    profile = owner.profile
+    if Path(restore_owner.__file__) != profile["release_root"] / receipt["candidateCommit"] / "scripts/rollout-restore.py":
+        raise RolloutReceiptError("managed backup helper identity changed")
+    validate_transaction_inventory(profile, manifest["roles"], profile["units"], recovery=True)
+    databases = profile["databases"]
+    allowed = {path + suffix for path in databases for suffix in ("", "-wal", "-shm")}
+    with os.fdopen(os.open(manifest["modeRecord"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as handle:
+        recorded = restore_owner.read_fence_modes(handle, allowed)
+    if any(recorded.get(role["path"]) != role["mode"] for role in manifest["roles"]):
+        raise RolloutReceiptError("managed precontainment modes changed")
+    owner._require_lock()
+    restore_owner.backup_databases(manifest["backupManifest"], manifest["backupSet"], manifest["modeRecord"],
+                                   owner.locked[1][1], databases)
+    # The actual helper verifies byte hashes, source identity and backup
+    # metadata, then fsyncs the complete TSV. Bind its rows to the earlier
+    # precontainment authority (rather than rehashing all payloads again).
+    path = Path(manifest["backupManifest"])
+    data = secure_file(path, owner.uid == 0)
+    lines = data.decode("utf-8").splitlines()
+    if not lines or lines[0].split("\t") != restore_owner.MANIFEST_COLUMNS or len(lines) != len(databases) + 1:
+        raise RolloutReceiptError("managed backup manifest inventory changed")
+    for line, role in zip(lines[1:], manifest["roles"]):
+        row = dict(zip(restore_owner.MANIFEST_COLUMNS, line.split("\t")))
+        expected = {"index":str(role["databaseIndex"]), "source":role["path"], "uid":str(role["databaseUid"]),
+                    "gid":str(role["databaseGid"]), "mode":format(role["mode"],"o"),
+                    "parent_device":str(role["parentDevice"]), "parent_inode":str(role["parentInode"]),
+                    "parent_uid":str(role["parentUid"]), "parent_gid":str(role["parentGid"]),
+                    "parent_mode":format(role["parentMode"],"o")}
+        if any(row.get(key) != value for key,value in expected.items()):
+            raise RolloutReceiptError("managed backup metadata differs from precontainment inventory")
+    owner.advance("backed_up", hashlib.sha256(data).hexdigest())
 
 
 TRANSACTION_MAX_BYTES=16384
@@ -1298,8 +1443,19 @@ def valid_role(r):
         and os.path.normpath(r["path"])==r["path"]
         and all(type(r[k]) is int and r[k]>=0 for k in TRANSACTION_ROLE_FIELDS-{"role","path"})
         and 0<r["mode"]<=0o7777 and r["parentMode"]<=0o7777)
-def validate_precontainment_manifest(manifest,receipt):
-    if (not isinstance(manifest,dict) or set(manifest)!={"version","transactionId","roles","units","configSha256","previousArtifactSha256"}
+def transaction_private_paths(profile: dict, receipt: dict) -> dict:
+    name = "transaction-" + receipt["transactionId"]
+    artifact_dir = Path(profile["values"]["log_dir"]) / name
+    return {"handoffId": handoff_identity(receipt["candidateCommit"], receipt["artifactSha256"]),
+            "ownerUnit": handoff_unit(receipt["candidateCommit"], receipt["artifactSha256"]),
+            "artifactDir": str(artifact_dir), "modeRecord": str(artifact_dir / "sqlite-fence-modes.json"),
+            "backupManifest": str(artifact_dir / "backup-manifest.tsv"),
+            "backupSet": str(Path(profile["values"]["backup_dir"]) / name)}
+
+def validate_precontainment_manifest(manifest,receipt,profile):
+    paths = transaction_private_paths(profile, receipt)
+    if (not isinstance(manifest,dict) or set(manifest)!={"version","transactionId","roles","units","configSha256","previousArtifactSha256",
+            "primaryByUnit","autonomyByUnit","resolvingUnits","auxiliaryUnits"} | set(paths)
         or type(manifest["version"]) is not int or manifest["version"]!=1
         or manifest["transactionId"]!=receipt["transactionId"]
         or not all(receipt_matches(manifest[key],r"[0-9a-f]{64}") for key in ("configSha256","previousArtifactSha256"))
@@ -1310,6 +1466,9 @@ def validate_precontainment_manifest(manifest,receipt):
         or not all(receipt_matches(unit,r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service") for unit in manifest["units"])
         or len(set(manifest["units"]))!=len(manifest["units"])):
         raise RolloutReceiptError("invalid private precontainment inventory")
+    if any(manifest[key] != value for key, value in paths.items()):
+        raise RolloutReceiptError("private transaction path or handoff binding mismatch")
+    validate_managed_associations(manifest, profile)
     return manifest
 def validate_rollout_receipt(r):
     if not isinstance(r,dict) or set(r)!=TRANSACTION_FIELDS or type(r["version"]) is not int or r["version"]!=1:
@@ -1446,7 +1605,7 @@ class RolloutReceiptStore:
                 data=handle.read(TRANSACTION_MAX_BYTES+1)
                 if len(data)!=info.st_size or hashlib.sha256(data).hexdigest()!=r["precontainmentManifestSha256"]:
                     raise RolloutReceiptError("private manifest digest mismatch")
-            manifest=validate_precontainment_manifest(json.loads(data,object_pairs_hook=no_duplicate_keys),r)
+            manifest=validate_precontainment_manifest(json.loads(data,object_pairs_hook=no_duplicate_keys),r,self.profile)
             if manifest["configSha256"]!=self.profile["configSha256"] or digest(self.profile["config"])!=manifest["configSha256"]:
                 raise RolloutReceiptError("private rollout configuration changed")
             validate_transaction_inventory(self.profile,manifest["roles"],manifest["units"],recovery=True)
@@ -1462,18 +1621,23 @@ class RolloutReceiptStore:
         return "restore_backups" if r["phase"] in ("switching","verifying") else "restart_old"
     def require_no_pending(self):
         if self.recovery(): raise RolloutReceiptError("interrupted rollout must recover before helper refresh")
-    def begin(self,previous,candidate,artifact,roles):
+    def begin(self,previous,candidate,artifact,inventory):
         self.require_no_pending()
         old=self.read()
         if old and old["activeCommit"]!=previous: raise RolloutReceiptError("previous commit mismatch")
         if previous==candidate: raise RolloutReceiptError("same commit is a no-op")
+        roles=inventory["roles"]
         if not isinstance(roles,list) or not roles or not all(valid_role(r) for r in roles):
             raise RolloutReceiptError("invalid private roles")
         units=self.profile["units"]
         validate_transaction_inventory(self.profile,roles,units)
+        validate_managed_associations(inventory,self.profile)
         if not self.profile["current"].is_symlink() or os.readlink(self.profile["current"])!=previous:
             raise RolloutReceiptError("previous release is not the current pointer")
         previous_artifact=verify_prior_helper_cohort(self.profile,previous)
+        if (inventory["previousCommit"]!=previous or inventory["previousArtifactSha256"]!=previous_artifact
+                or inventory["candidateCommit"]!=candidate or inventory["artifactSha256"]!=artifact):
+            raise RolloutReceiptError("managed prepared artifact identity changed")
         transaction_id=str(uuid4())
         public={"version":1,"transactionId":transaction_id,"phase":"draining","previousCommit":previous,
                 "candidateCommit":candidate,"artifactSha256":artifact,"roles":[public_slot(r) for r in roles],
@@ -1481,7 +1645,9 @@ class RolloutReceiptStore:
                 "activeCommit":None,"acceptedAt":None,"outcome":None}
         validate_rollout_receipt(public)
         manifest=validate_precontainment_manifest({"version":1,"transactionId":transaction_id,"roles":roles,"units":units,
-            "configSha256":self.profile["configSha256"],"previousArtifactSha256":previous_artifact},public)
+            "configSha256":self.profile["configSha256"],"previousArtifactSha256":previous_artifact,
+            **{key:inventory[key] for key in ("primaryByUnit","autonomyByUnit","resolvingUnits","auxiliaryUnits")},
+            **transaction_private_paths(self.profile,public)},public,self.profile)
         public["precontainmentManifestSha256"]=self._write_private(manifest)
         return self._publish(public,first=old is None)
     def advance(self,phase,manifest=None):
