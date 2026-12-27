@@ -59,6 +59,9 @@ def digest_stream(stream: BinaryIO) -> str:
 # The deployer passes the verified archive size so a source that grows after
 # verification cannot write more than the admitted snapshot (#1100).
 SNAPSHOT_LIMIT_SUPPORTED = True
+# Managed deployment must explicitly bootstrap/pin this stage helper before
+# relying on the successful stage return as a durability barrier.
+DURABLE_STAGING_SUPPORTED = True
 
 
 def snapshot_stream(source: BinaryIO, snapshot: BinaryIO, max_bytes: int | None = None) -> str:
@@ -110,10 +113,34 @@ def load_provenance(path: Path, expected_commit: str, expected_archive_sha256: s
     return value
 
 
+def sync_path(path: Path, *, directory: bool = False) -> None:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    if directory:
+        flags |= os.O_DIRECTORY
+    descriptor = os.open(path, flags)
+    try:
+        mode = os.fstat(descriptor).st_mode
+        if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
+            fail("staged durability path has unexpected file type")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def sync_stage_names(release_root: Path) -> None:
+    # The first install may have created the release root and ancestors.
+    # Persist actual directory names bottom-up, including on retry after
+    # a partially successful creation. No filesystem-wide data sync.
+    actual = release_root.resolve(strict=True)
+    for directory in (actual, *actual.parents):
+        sync_path(directory, directory=True)
+
+
 def publish_provenance(release_root: Path, expected_commit: str, archive_sha256: str) -> None:
     target = provenance_path(release_root, expected_commit)
     if target.exists() or target.is_symlink():
         load_provenance(target, expected_commit, archive_sha256)
+        sync_path(target)
         return
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{expected_commit}.provenance-", dir=release_root)
     os.close(descriptor)
@@ -127,10 +154,12 @@ def publish_provenance(release_root: Path, expected_commit: str, archive_sha256:
         os.chmod(temporary, 0o444)
         if production_mode():
             os.chown(temporary, 0, 0)
+        sync_path(temporary)
         try:
             os.link(temporary, target)
         except FileExistsError:
             load_provenance(target, expected_commit, archive_sha256)
+            sync_path(target)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -156,6 +185,11 @@ def load_manifest(root: Path) -> dict:
     return manifest
 
 
+def raise_walk_error(error: OSError) -> None:
+    # os.walk otherwise silently omits directories on enumeration failure.
+    raise error
+
+
 def verify_manifest(root: Path, manifest: dict) -> None:
     expected: dict[str, dict] = {}
     for entry in manifest["files"]:
@@ -168,7 +202,7 @@ def verify_manifest(root: Path, manifest: dict) -> None:
         expected[path] = entry
 
     actual: set[str] = set()
-    for current, directories, files in os.walk(root, followlinks=False):
+    for current, directories, files in os.walk(root, followlinks=False, onerror=raise_walk_error):
         current_path = Path(current)
         directories[:] = sorted(directories)
         files = sorted(files)
@@ -243,24 +277,33 @@ def extract_archive(archive: BinaryIO, destination: Path) -> None:
 
 
 def make_immutable(root: Path) -> None:
-    for current, directories, files in os.walk(root, topdown=False, followlinks=False):
+    for current, _, files in os.walk(root, topdown=False, followlinks=False, onerror=raise_walk_error):
+        directory = Path(current)
         for name in files:
-            path = Path(current) / name
+            path = directory / name
             if path.is_symlink():
                 continue
             mode = path.stat().st_mode
             os.chmod(path, 0o555 if mode & stat.S_IXUSR else 0o444)
             if production_mode():
                 os.chown(path, 0, 0)
-        for name in directories:
-            path = Path(current) / name
-            if not path.is_symlink():
-                os.chmod(path, 0o555)
-                if production_mode():
-                    os.chown(path, 0, 0)
-    os.chmod(root, 0o555)
-    if production_mode():
-        os.chown(root, 0, 0)
+            sync_path(path)
+        os.chmod(directory, 0o555)
+        if production_mode():
+            os.chown(directory, 0, 0)
+        # Includes symlink/hardlink names and all completed child entries.
+        sync_path(directory, directory=True)
+
+
+def discard_temporary(root: Path) -> None:
+    # An EIO halfway through the immutable walk may leave read-only
+    # directories. Only undo modes in the unpublished temporary tree,
+    # never a retained verification target or a published release.
+    if root.is_symlink() or not root.is_dir():
+        fail("unsafe staging temporary directory")
+    for current, _, _ in os.walk(root, followlinks=False):
+        os.chmod(current, 0o700)
+    shutil.rmtree(root)
 
 
 def validate_release_root(release_root: Path) -> Path:
@@ -276,19 +319,35 @@ def validate_release_root(release_root: Path) -> Path:
     return release_root
 
 
-def validate_existing(release: Path, release_root: Path, expected_commit: str, archive_sha256: str) -> str:
+def validate_existing(release: Path, release_root: Path, expected_commit: str, archive_sha256: str,
+                      *, durable: bool = False) -> str:
     if release.is_symlink() or not release.is_dir():
         fail(f"existing release path is not a directory: {release}")
     manifest = load_manifest(release)
     if manifest["commit"] != expected_commit:
         fail("existing release commit does not match expected commit")
     verify_manifest(release, manifest)
-    for current, directories, files in os.walk(release, followlinks=False):
-        for name in directories + files:
-            path = Path(current) / name
-            if not path.is_symlink() and path.stat().st_mode & 0o222:
+    provenance = provenance_path(release_root, expected_commit)
+    load_provenance(provenance, expected_commit, archive_sha256)
+    for current, _, files in os.walk(release, topdown=False, followlinks=False, onerror=raise_walk_error if durable else None):
+        directory = Path(current)
+        for name in files:
+            path = directory / name
+            if path.is_symlink():
+                continue
+            if path.stat().st_mode & 0o222:
                 fail("existing release is writable")
-    load_provenance(provenance_path(release_root, expected_commit), expected_commit, archive_sha256)
+            if durable:
+                sync_path(path)
+        if (directory != release or durable) and directory.stat().st_mode & 0o222:
+            fail("existing release is writable")
+        if durable:
+            sync_path(directory, directory=True)
+    # Ordinary prior-artifact readback is still read-only. Only the
+    # actual stage return upgrades a cached verified payload to durable.
+    if durable:
+        sync_path(provenance)
+        sync_stage_names(release_root)
     return f"already staged {expected_commit}"
 
 
@@ -313,7 +372,7 @@ def stage(archive: Path, release_root: Path, expected_commit: str, expected_arch
 
             release = release_root / expected_commit
             if release.exists() or release.is_symlink():
-                return validate_existing(release, release_root, expected_commit, archive_sha256)
+                return validate_existing(release, release_root, expected_commit, archive_sha256, durable=True)
 
             temporary = Path(tempfile.mkdtemp(prefix=f".staging-{expected_commit}-", dir=release_root))
             previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -333,13 +392,20 @@ def stage(archive: Path, release_root: Path, expected_commit: str, expected_arch
                 try:
                     os.rename(temporary, release)
                 except FileExistsError:
-                    shutil.rmtree(temporary)
-                    return validate_existing(release, release_root, expected_commit, archive_sha256)
+                    discard_temporary(temporary)
+                    return validate_existing(release, release_root, expected_commit, archive_sha256, durable=True)
                 publish_provenance(release_root, expected_commit, archive_sha256)
+                # Both the immutable tree rename and provenance link (and
+                # removal of its temporary name) must be durable before
+                # the release owner can rely on successful staging.
+                sync_stage_names(release_root)
                 return f"staged {expected_commit}"
             except BaseException:
                 if temporary.exists():
-                    shutil.rmtree(temporary)
+                    try:
+                        discard_temporary(temporary)
+                    except Exception as cleanup_error:
+                        print(f"release-stage: unable to clean unpublished temporary tree: {cleanup_error}", file=sys.stderr)
                 raise
             finally:
                 signal.signal(signal.SIGTERM, previous_sigterm)
