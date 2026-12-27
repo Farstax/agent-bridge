@@ -197,14 +197,14 @@ with tempfile.TemporaryDirectory() as directory:
     // Component installers need the rollout's runtime account and the admitted node.
     const environment = source.slice(source.lastIndexOf("activate.validate_release(staged", prepare), prepare);
     expect(source).toContain('validate_runtime_temp_root(Path("/run"), account)');
-    // Only the admitted node is exposed to root, never its (user-owned) directory.
+    // The snapshot is passed to the nonroot component boundary, never through root PATH.
     expect(source).not.toContain("node_bin.parent");
     expect(source).toContain('copy_node_binary(node_bin, node_dir / "node")');
     expect(source).toContain("component_installer_environment(node_dir, args.runtime_user, os.environ)");
     expect(environment).toContain("with component_environment_context(component_environment):");
   });
 
-  it("uses only a fixed system PATH after the private Node shim", () => {
+  it("keeps the runtime Node snapshot outside privileged component PATH", () => {
     const result = probe(`
 import pathlib, shutil, tempfile
 with tempfile.TemporaryDirectory() as directory:
@@ -214,12 +214,14 @@ with tempfile.TemporaryDirectory() as directory:
   (malicious / "curl").write_text("#!/bin/sh\\nexit 99\\n")
   (malicious / "curl").chmod(0o755)
   os.environ["PATH"] = str(malicious)
-  path = module.component_installer_path(node_dir)
+  environment = module.component_installer_environment(node_dir, "agentbridge")
+  path = environment["PATH"]
   curl = shutil.which("curl", path=path)
-  print(json.dumps({"path": path, "curl": curl, "malicious": str(malicious / "curl")}))
-`) as { path: string; curl: string; malicious: string };
+  print(json.dumps({"path": path, "curl": curl, "malicious": str(malicious / "curl"), "node_dir":str(node_dir)}))
+`) as { path: string; curl: string; malicious: string; node_dir: string };
     expect(result.curl).not.toBe(result.malicious);
     expect(result.path).not.toContain("caller-tools");
+    expect(result.path).not.toContain(result.node_dir);
   });
 
   it("validates the runtime-accessible root temporary directory and snapshots Node", () => {
@@ -266,6 +268,23 @@ with tempfile.TemporaryDirectory() as directory:
     expect(result.calls.flat().join(" ")).not.toContain(result.node);
   });
 
+  it("refuses an account resolving to UID zero before host runtime checks", () => {
+    const result = probe(`
+import types, pathlib
+module.pwd.getpwnam = lambda name: types.SimpleNamespace(pw_uid=0)
+calls=[]
+module.subprocess.run = lambda *args, **kwargs: calls.append(args)
+try:
+  module.validate_host("fixture-user", pathlib.Path("/usr/bin/true"))
+except RuntimeError as error:
+  print(json.dumps({"reason":str(error),"calls":len(calls)}))
+else:
+  raise AssertionError("unexpected account admission")
+`) as {reason:string;calls:number};
+    expect(result.reason).toContain("non-root account");
+    expect(result.calls).toBe(0);
+  });
+
   it("does not require prlimit for host validation", () => {
     const result = probe(`
 import pathlib, pwd, types
@@ -300,7 +319,7 @@ with tempfile.TemporaryDirectory() as directory:
   source = {"PATH": "/caller/tools", "BASH_ENV": str(bash_env), "NODE_OPTIONS": "--require=" + str(preload),
             "LD_PRELOAD": str(root / "library.so"), "AGENT_BRIDGE_RUNTIME_USER": "agentbridge"}
   environment = module.component_installer_environment(node_dir, "agentbridge", source)
-  run = subprocess.run(["/bin/bash", "-c", "node -e ''"], env=environment, check=False)
+  run = subprocess.run(["/bin/bash", "-c", "true"], env=environment, check=False)
   print(json.dumps({"status": run.returncode, "marker": marker.exists(), "path": environment["PATH"],
                     "user": environment["AGENT_BRIDGE_RUNTIME_USER"], "keys": sorted(environment)}))
 `) as { status: number; marker: boolean; path: string; user: string; keys: string[] };

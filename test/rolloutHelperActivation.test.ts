@@ -336,7 +336,7 @@ ${anchor}`));
     const fixture = createFixture();
     const { currentPointer, releaseDir } = prepareImmutableRelease(fixture, fixture.previousCommit);
 
-    const result = runRollout(fixture);
+    const result = runRollout(fixture, undefined, undefined, { FAKE_ASSERT_COMPONENT_RUNTIME: "1", NODE_BIN: "/fixture-ambient-runtime" });
 
     execFileSync("find", [join(fixture.root, "releases"), "-type", "d", "-exec", "chmod", "u+w", "{}", "+"]);
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);

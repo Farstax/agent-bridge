@@ -176,7 +176,7 @@ exec "${process.execPath}" "$@"
     const { currentPointer } = prepareImmutableRelease(fixture, fixture.previousCommit);
     const before = fixture.dbPaths.map(sha256);
 
-    const result = runRollout(fixture, "migrate");
+    const result = runRollout(fixture, "migrate", undefined, { FAKE_ASSERT_COMPONENT_RUNTIME: "1", NODE_BIN: "/fixture-ambient-runtime" });
 
     execFileSync("find", [join(fixture.root, "releases"), "-type", "d", "-exec", "chmod", "u+w", "{}", "+"]);
     const output = `${result.stdout}\n${result.stderr}`;

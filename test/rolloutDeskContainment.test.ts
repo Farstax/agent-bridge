@@ -731,3 +731,39 @@ with tempfile.TemporaryDirectory(prefix="bridge-recovery-test-", dir="/run") as 
     expect(result.stdout).toContain("verified isolated recovery runtime and exact artifact");
   },40_000,
 );
+
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "keeps runtime tools scoped to the actual nonroot component child", () => {
+    const script=String.raw`
+import importlib.util,json,os,pathlib,pwd,sys,tempfile
+repo=pathlib.Path(sys.argv[1]); account=pwd.getpwuid(int(sys.argv[2])); assert account.pw_uid!=0
+spec=importlib.util.spec_from_file_location("activate",repo/"scripts/release-activate.py")
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory(prefix="component-context-",dir="/run") as directory:
+    root=pathlib.Path(directory); root.chmod(0o755)
+    runtime=root/"runtime"; runtime.mkdir(); os.chown(runtime,account.pw_uid,account.pw_gid)
+    node=runtime/"node"; marker=runtime/"runtime-uid"
+    node.write_text("#!/bin/bash\nid -u > "+str(marker)+"\n")
+    node.chmod(0o755); os.chown(node,account.pw_uid,account.pw_gid)
+    release=root/"release"; release.mkdir()
+    root_marker=root/"root-observed"
+    root_script=release/"root.sh"
+    root_script.write_text("#!/bin/bash\nset -e\n[[ -z $NODE_BIN && \":$PATH:\" != *\":"+str(runtime)+":\"* ]]\n[[ -z $NODE_OPTIONS ]]\nprintf '%s' \"$EUID\" > "+str(root_marker)+"\necho host_component_status=no_op\n")
+    cursor=release/"cursor.sh"
+    cursor.write_text("#!/bin/bash\nset -eu\n[[ \"$EUID\" != 0 && \"$NODE_BIN\" == "+str(node)+" ]]\nnode\necho host_component_status=no_op\n")
+    (release/"manifest.json").write_text(json.dumps({"host_components":[{"id":"fixture","installer":"root.sh"},{"id":"cursor-acp","installer":"cursor.sh"}]}))
+    os.environ["NODE_BIN"]=str(node); os.environ["PATH"]=str(runtime)+":"+os.environ["PATH"]
+    os.environ["NODE_OPTIONS"]="fixture-only"
+    os.environ["AGENT_BRIDGE_RUNTIME_USER"]=account.pw_name
+    result=m.converge_release_host_components(release)
+    assert result["status"]=="no_op" and root_marker.read_text()=="0" and marker.read_text().strip()==str(account.pw_uid)
+    try: m._cursor_component_environment(os.environ.copy(),"root")
+    except RuntimeError: pass
+    else: raise AssertionError("root accepted as runtime component owner")
+    print("isolated root and runtime component contexts verified")
+`;
+    const result=spawnSync("sudo",["-n","/usr/bin/python3","-I","-c",script,process.cwd(),String(process.getuid!())],{encoding:"utf8",timeout:20_000});
+    expect(result.status,result.stdout+result.stderr).toBe(0);
+    expect(result.stdout).toContain("isolated root and runtime component contexts verified");
+  },30_000,
+);

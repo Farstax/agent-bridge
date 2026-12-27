@@ -204,16 +204,33 @@ def _parse_component_health(stdout: str, component_id: str) -> None:
         fail(f"host component {component_id} installer returned invalid health status")
 
 
+def _root_component_environment(environment: dict[str, str]) -> dict[str, str]:
+    component_environment = environment.copy()
+    component_environment["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    for key in ("NODE_BIN", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV",
+                "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME"):
+        component_environment.pop(key, None)
+    return component_environment
+
+
 def _cursor_component_environment(environment: dict[str, str], runtime_user: str) -> dict[str, str]:
     try:
-        runtime_home = pwd.getpwnam(runtime_user).pw_dir
+        account = pwd.getpwnam(runtime_user)
     except KeyError:
         fail("Cursor ACP runtime user does not exist")
-    if not os.path.isabs(runtime_home):
-        fail("Cursor ACP runtime user's home is unavailable")
-    component_environment = environment.copy()
+    if account.pw_uid == 0 or not os.path.isabs(account.pw_dir):
+        fail("Cursor ACP requires a non-root runtime user and home")
+    component_environment = _root_component_environment(environment)
     component_environment["AGENT_BRIDGE_CURSOR_ACP_USER"] = runtime_user
-    component_environment["HOME"] = runtime_home
+    component_environment["HOME"] = account.pw_dir
+    # Old retained Cursor installers use the node command from PATH. Keep
+    # the configured runtime Node available only in this runuser child.
+    component_environment["PATH"] = "/usr/local/bin:" + component_environment["PATH"]
+    node_bin = environment.get("NODE_BIN", "")
+    if os.path.isabs(node_bin):
+        component_environment["NODE_BIN"] = node_bin
+        if Path(node_bin).name == "node":
+            component_environment["PATH"] = str(Path(node_bin).parent) + ":" + component_environment["PATH"]
     return component_environment
 
 
@@ -248,7 +265,7 @@ def converge_release_host_components(release: Path) -> dict:
     component_environment["AGENT_BRIDGE_STT_ROOT"] = DEFAULT_STT_ROOT
     runtime_user = _runtime_user() if any(component["id"] == "cursor-acp" for component in components) else ""
     for component in components:
-        installer_environment = component_environment
+        installer_environment = _root_component_environment(component_environment)
         if component["id"] == "cursor-acp":
             installer_environment = _cursor_component_environment(component_environment, runtime_user)
         installer = release / component["installer"]
@@ -374,9 +391,9 @@ def prepare_release_host_components(
     runtime_user = _runtime_user() if any(component["id"] == "cursor-acp" for component in components) else ""
     results: list[str] = []
     for component in components:
-        component_env = environment.copy()
+        component_env = _root_component_environment(environment)
         if component["id"] == "cursor-acp":
-            component_env = _cursor_component_environment(component_env, runtime_user)
+            component_env = _cursor_component_environment(environment, runtime_user)
         command = ["/bin/bash", str(release / component["installer"])]
         if component["id"] == "cursor-acp":
             command = ["/usr/sbin/runuser", "--preserve-environment", "--user", runtime_user, "--", *command]
@@ -504,11 +521,11 @@ def check_active_release_host_components(release_root: Path, current: Path) -> d
     results: list[dict[str, str]] = []
     try:
       for component in components:
-        component_env = environment.copy()
+        component_env = _root_component_environment(environment)
         command = ["/bin/bash", str(release / component["installer"])]
         if component["id"] == "cursor-acp":
             try:
-                component_env = _cursor_component_environment(component_env, runtime_user)
+                component_env = _cursor_component_environment(environment, runtime_user)
             except Exception:
                 results.append({"id": component["id"], "status": "unverifiable"})
                 continue
@@ -578,9 +595,9 @@ def commit_prepared_host_components(release_root: Path, release: Path, expected_
     for component in components:
         if not production_mode():
             continue
-        component_env = environment.copy()
+        component_env = _root_component_environment(environment)
         if component["id"] == "cursor-acp":
-            component_env = _cursor_component_environment(component_env, runtime_user)
+            component_env = _cursor_component_environment(environment, runtime_user)
         command = ["/bin/bash", str(release / component["installer"])]
         if component["id"] == "cursor-acp":
             command = ["/usr/sbin/runuser", "--preserve-environment", "--user", runtime_user, "--", *command]

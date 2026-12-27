@@ -135,6 +135,36 @@ describe("active release host-component convergence", () => {
     expect(readFileSync(`${fixture.state}.stt-root`, "utf8").trim()).toBe(CANONICAL_STT_ROOT);
   });
 
+  it("isolates component PATH from the caller-selected runtime", () => {
+    const fixture = releaseFixture();
+    const runtime = join(fixture.root,"runtime-tools");
+    mkdirSync(runtime);
+    writeFileSync(join(runtime,"node"),"#!/bin/sh\nexit 99\n",{mode:0o755});
+    const before=readlinkSync(fixture.current);
+    const program=`
+import importlib.util, json, os, sys
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("activate",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+production=iter((False,True))
+m.production_mode=lambda: next(production)
+real=m.subprocess.run; calls=[]
+def traced(command,**kwargs):
+    calls.append(kwargs.get("env",{}))
+    return real(command,**kwargs)
+m.subprocess.run=traced
+result=m.converge_active_release_host_components(Path(sys.argv[2]),Path(sys.argv[3]))
+print(json.dumps({"result":result,"path":calls[-1]["PATH"],"runtime":calls[-1].get("NODE_BIN")}))
+`;
+    const output=JSON.parse(execFileSync("python3",["-c",program,ACTIVATE,fixture.root,fixture.current],{
+      encoding:"utf8",env:{...process.env,HOST_COMPONENT_STATE:fixture.state,PATH:`${runtime}:${process.env.PATH}`,NODE_BIN:join(runtime,"node")},
+    }));
+    expect(output.result.status).toBe("converged");
+    expect(output.path).not.toContain(runtime);
+    expect(output.runtime).toBeNull();
+    expect(readlinkSync(fixture.current)).toBe(before);
+  });
+
   it("resolves Cursor ACP's runtime user from the live bot unit outside rollout", () => {
     const fixture = releaseFixture({ componentId: "cursor-acp" });
     chmodSync(fixture.root, 0o755);
@@ -147,7 +177,7 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 m.production_mode = lambda: True
 m.validate_release_root = lambda path: path
 m.validate_release = lambda *args, **kwargs: None
-m.pwd.getpwnam = lambda user: SimpleNamespace(pw_dir='/home/live-bot-user')
+m.pwd.getpwnam = lambda user: SimpleNamespace(pw_dir='/home/live-bot-user',pw_uid=1000)
 calls = []
 def fake_run(command, **kwargs):
     calls.append(command)
@@ -409,7 +439,7 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 m.production_mode = lambda: True
 m.validate_release_root = lambda path: path
 m.validate_release = lambda *args, **kwargs: None
-m.pwd.getpwnam = lambda user: SimpleNamespace(pw_dir='/home/rollout-test')
+m.pwd.getpwnam = lambda user: SimpleNamespace(pw_dir='/home/rollout-test',pw_uid=1000)
 m.os.chown = lambda *args: None
 captured = {}
 def fake_run(command, **kwargs):
