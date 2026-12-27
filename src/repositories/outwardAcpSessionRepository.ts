@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { hasLegacyRolloutFence, RolloutAdmissionError } from "../rolloutAdmissionGate.js";
 
 export interface OutwardAcpSessionRecord {
   sessionId: string;
@@ -50,10 +51,11 @@ export class OutwardAcpSessionRepository {
 
   create(session: NewOutwardAcpSession): OutwardAcpSessionRecord {
     this.db.transaction(() => {
+      if (hasLegacyRolloutFence(this.db)) throw new RolloutAdmissionError();
       if (session.maxActive !== undefined && this.list(session.cwd).length >= session.maxActive) throw new Error("Workstream creation limit reached");
       this.db.prepare(`
         INSERT INTO outward_acp_sessions (session_id, conversation_id, cwd, execution_cwd, title)
-        VALUES (?, ?, ?, ?, ?)
+        VALUES (bridge_admit(?), ?, ?, ?, ?)
       `).run(session.sessionId, session.conversationId, session.cwd, session.executionCwd ?? null, session.title ?? null);
     }).immediate();
 
@@ -89,9 +91,10 @@ export class OutwardAcpSessionRepository {
   }
 
   update(sessionId: string, change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null {
-    this.db.transaction(() => {
+    const write = this.db.transaction(() => {
       if (change.title !== undefined) {
-        this.db.prepare("UPDATE outward_acp_sessions SET title = ? WHERE session_id = ?").run(change.title, sessionId);
+        if (hasLegacyRolloutFence(this.db)) throw new RolloutAdmissionError();
+        this.db.prepare("UPDATE outward_acp_sessions SET title = bridge_admit(?) WHERE session_id = ?").run(change.title, sessionId);
       }
       if (change.archived !== undefined) {
         this.db.prepare(`
@@ -100,7 +103,9 @@ export class OutwardAcpSessionRepository {
           WHERE session_id = ?
         `).run(change.archived ? 1 : 0, sessionId);
       }
-    })();
+    });
+    if (change.title !== undefined) write.immediate();
+    else write();
     return this.get(sessionId);
   }
 }

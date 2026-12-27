@@ -198,6 +198,13 @@ function promptText(prompt: readonly acp.ContentBlock[]): string {
   return text || (prompt.some((block) => block.type === "image" || block.type === "resource") ? "Please review the attached files." : "");
 }
 
+function rethrowWorkstreamRolloutRefusal(error: unknown): never {
+  if (isRolloutAdmissionRefusal(error)) {
+    throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "Workspace rollout is in progress", { reason: "workspace_rollout_in_progress" });
+  }
+  throw error;
+}
+
 /**
  * Workspace-local outward ACP agent surface. Lifecycle methods are registered
  * only when their durable/runtime owners are supplied; unsupported methods
@@ -328,8 +335,13 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         if (title === undefined && archived === undefined) {
           throw acp.RequestError.invalidParams({ field: "params" }, "nothing to update");
         }
-        const updated = control.updateWorkstream({ get: id => sessions.get!(id), update: (id, change) => sessions.update!(id, change) }, session, { title, archived });
-        return { workstream: workstreamView(updated!) };
+        try {
+          const updated = control.updateWorkstream({ get: id => sessions.get!(id), update: (id, change) => sessions.update!(id, change) }, session, { title, archived });
+          return { workstream: workstreamView(updated!) };
+        } catch (error) {
+          if (archived !== undefined) throw error;
+          return rethrowWorkstreamRolloutRefusal(error);
+        }
       })
       .onRequest(WORKSTREAM_METHODS.status, objectParams, (ctx) => {
         const session = getKnown(ctx.params);
@@ -373,10 +385,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           try {
             await control.manageSchedule!(session, kind, stringParam(ctx.params, "id"), stringParam(ctx.params, "action", 32));
           } catch (error) {
-            if (isRolloutAdmissionRefusal(error)) {
-              throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "Workspace rollout is in progress", { reason: "workspace_rollout_in_progress" });
-            }
-            throw error;
+            rethrowWorkstreamRolloutRefusal(error);
           }
           return { accepted: true };
         });
@@ -433,7 +442,11 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
     assertConservativeSessionParams(ctx.params);
     const cwd = authorizeWorkspacePath(ctx.params.cwd, workspaceRoot);
     const title = titleParam({ title: ctx.params._meta?.["agent-bridge/title"] });
-    return { sessionId: createOutwardWorkstream(sessions, cwd, options.maxWorkstreams, title) };
+    try {
+      return { sessionId: createOutwardWorkstream(sessions, cwd, options.maxWorkstreams, title) };
+    } catch (error) {
+      return rethrowWorkstreamRolloutRefusal(error);
+    }
   });
 
   if (supportsLoad) {
