@@ -2673,9 +2673,9 @@ restore_previous_release_and_start() {
   local current_recovery_target
   current_recovery_target="$(/usr/bin/readlink -- "$current_pointer")" || { echo "current release pointer cannot be read during recovery" >&2; recontain_after_recovery_failure; return 1; }
   if [[ "$current_recovery_target" == "$previous_pointer_target" ]]; then
-    "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --converge-active-host-components || { recontain_after_recovery_failure; return 1; }
+    NODE_BIN="$node_bin" "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --converge-active-host-components || { recontain_after_recovery_failure; return 1; }
   elif [[ "$current_recovery_target" == "$expected_commit" ]]; then
-    "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$previous_pointer_target" || { recontain_after_recovery_failure; return 1; }
+    NODE_BIN="$node_bin" "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$previous_pointer_target" || { recontain_after_recovery_failure; return 1; }
   else
     echo "current release pointer mismatch during recovery: expected active target $expected_commit or previous target $previous_pointer_target, got $current_recovery_target" >&2
     recontain_after_recovery_failure
@@ -3550,14 +3550,14 @@ if (( release_mode == 1 )); then
   prune_immutable_release_retention
   admit_host_preparation
   record_phase HOST_PREPARATION_ADMITTED
-  "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$expected_commit" --prepare-host-components > "$artifact_dir/host-components-target-prepared.json"
+  NODE_BIN="$node_bin" "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$expected_commit" --prepare-host-components > "$artifact_dir/host-components-target-prepared.json"
   hash_evidence_file "$artifact_dir/host-components-target-prepared.json"
   # A legacy previous release predates prepare/commit and must never be
   # invoked with invented phase semantics; admit_host_preparation already
   # reserved its conservative rollback allocation above, and rollback
   # reactivates it through the pre-existing full-converge path instead.
   if previous_release_host_components_are_phased; then
-    "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$previous_pointer_target" --prepare-host-components > "$artifact_dir/host-components-previous-prepared.json"
+    NODE_BIN="$node_bin" "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$previous_pointer_target" --prepare-host-components > "$artifact_dir/host-components-previous-prepared.json"
   else
     printf '{"status":"legacy_rollback_reserved"}\n' > "$artifact_dir/host-components-previous-prepared.json"
   fi
@@ -3757,7 +3757,7 @@ hash_evidence_file "$artifact_dir/validation-evidence.json"
 if (( release_mode == 1 )); then
   converge_standalone_native_actors
   echo "activating immutable release commit=$expected_commit previous=$previous_pointer_target"
-  "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$expected_commit"
+  NODE_BIN="$node_bin" "$activation_cmd" --release-root "$release_root" --current "$current_pointer" --expected-commit "$expected_commit"
   [[ "$(/usr/bin/readlink -- "$current_pointer")" == "$expected_commit" ]] || die "active release pointer did not switch to expected commit"
   pointer_switched=1
   printf '{\n  "previousCommit": "%s",\n  "activeCommit": "%s",\n  "pointer": "%s",\n  "transitionAt": "%s"\n}\n' \

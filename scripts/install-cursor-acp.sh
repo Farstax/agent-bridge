@@ -14,6 +14,7 @@ phase="${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-converge}"
 # account so root never follows or writes through user-controlled paths.
 RUNTIME_USER="${AGENT_BRIDGE_CURSOR_ACP_USER:-}"
 [[ "${RUNTIME_USER}" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || fail "AGENT_BRIDGE_CURSOR_ACP_USER is required"
+(( EUID != 0 )) || fail "Cursor ACP requires a non-root runtime user"
 [[ "$(id -un)" == "${RUNTIME_USER}" ]] || fail "must run as ${RUNTIME_USER}"
 RUNTIME_HOME="${HOME:-}"
 [[ "${RUNTIME_HOME}" == /* && -d "${RUNTIME_HOME}" && ! -L "${RUNTIME_HOME}" ]] || fail "runtime user home is unavailable"
@@ -25,13 +26,15 @@ case "$(uname -s):$(uname -m)" in
   Darwin:x86_64) PLATFORM="darwin-x86_64" ;;
   *) fail "unsupported platform: $(uname -s) $(uname -m)" ;;
 esac
-for command in node curl tar mktemp install sha256sum readlink df find cp rm; do command -v "${command}" >/dev/null || fail "missing ${command}"; done
+NODE_BIN="${NODE_BIN:-$(command -v node || true)}"
+[[ -n "$NODE_BIN" && -x "$NODE_BIN" ]] || fail "missing Node runtime"
+for command in curl tar mktemp install sha256sum readlink df find cp rm; do command -v "${command}" >/dev/null || fail "missing ${command}"; done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELEASE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REGISTRY_MODULE="${RELEASE_DIR}/dist/providers/acpRegistry.js"
 [[ -f "${REGISTRY_MODULE}" ]] || fail "compiled ACP registry is unavailable"
-ROW="$(node --input-type=module - "${REGISTRY_MODULE}" "${PLATFORM}" <<'NODE'
+ROW="$("$NODE_BIN" --input-type=module - "${REGISTRY_MODULE}" "${PLATFORM}" <<'NODE'
 import { pathToFileURL } from "node:url";
 const [modulePath, platform] = process.argv.slice(2);
 const { getLockedAcpRegistryEntry } = await import(pathToFileURL(modulePath).href);

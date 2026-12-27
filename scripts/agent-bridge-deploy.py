@@ -1321,6 +1321,7 @@ def run_managed_component_helper(owner, helper: Path, arguments: list[str]) -> d
     profile = owner.profile
     environment = managed_readback_environment(owner)
     environment["AGENT_BRIDGE_RUNTIME_USER"] = profile["values"]["runtime_user"]
+    environment["NODE_BIN"] = profile["values"]["node_bin"]
     fds = tuple(fd for _, fd in owner.locked)
     owner._require_lock()
     command = ["/usr/bin/python3", str(helper), "--release-root", str(profile["release_root"]),
@@ -1799,6 +1800,7 @@ def migrate_and_start_managed_candidate(owner, restore_owner) -> str:
     owner._require_lock()
     environment = managed_readback_environment(owner)
     environment["AGENT_BRIDGE_RUNTIME_USER"] = profile["values"]["runtime_user"]
+    environment["NODE_BIN"] = profile["values"]["node_bin"]
     try:
         result = subprocess.run([
             "/usr/bin/python3", str(activation), "--release-root", str(root),
@@ -1866,6 +1868,7 @@ if os.readlink(current)!=previous:
 """
     environment = managed_readback_environment(owner)
     environment["AGENT_BRIDGE_RUNTIME_USER"] = profile["values"]["runtime_user"]
+    environment["NODE_BIN"] = profile["values"]["node_bin"]
     owner._require_lock()
     try:
         result = subprocess.run(["/usr/bin/python3", "-I", "-c", program, str(helper),

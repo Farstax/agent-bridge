@@ -425,6 +425,8 @@ def validate_host(runtime_user: str, node_bin: Path) -> pwd.struct_passwd:
         account = pwd.getpwnam(runtime_user)
     except KeyError:
         fail(f"runtime user does not exist: {runtime_user}")
+    if account.pw_uid == 0:
+        fail("runtime user must be an existing non-root account")
     if not node_bin.is_absolute() or node_bin.is_symlink() or not node_bin.is_file() or not os.access(node_bin, os.X_OK):
         fail("node binary must be an absolute executable regular non-symlink file")
     sudo_check = subprocess.run(
@@ -464,11 +466,6 @@ def validate_runtime_temp_root(path: Path, account: pwd.struct_passwd) -> Path:
     return path
 
 
-def component_installer_path(node_dir: Path) -> str:
-    """Expose the pinned Node copy and trusted system tools only."""
-    return f"{node_dir}:{TRUSTED_COMPONENT_PATH}"
-
-
 def component_installer_environment(
     node_dir: Path,
     runtime_user: str,
@@ -480,7 +477,8 @@ def component_installer_environment(
         "HOME": "/root",
         "LANG": "C",
         "LC_ALL": "C",
-        "PATH": component_installer_path(node_dir),
+        "PATH": TRUSTED_COMPONENT_PATH,
+        "NODE_BIN": str(node_dir / "node"),
         "AGENT_BRIDGE_RUNTIME_USER": runtime_user,
     }
     for key in COMPONENT_ENV_ALLOWLIST:
@@ -919,16 +917,18 @@ def _install_locked(args: argparse.Namespace) -> int:
     node_dir: Path | None = None
     try:
         # Snapshot and qualify the selected Node before writing config or
-        # staging any release bytes. Both validation and later root component
-        # execution use this same root-owned copy.
+        # staging any release bytes. Validation and later nonroot runtime
+        # operations use this same copy outside the root component PATH.
         runtime_tmp_root = validate_runtime_temp_root(Path("/run"), account)
         node_dir = Path(tempfile.mkdtemp(prefix="agent-bridge-install-node-", dir=runtime_tmp_root))
         pinned_node = copy_node_binary(node_bin, node_dir / "node")
         os.chmod(node_dir, 0o755)
         pinned_version = subprocess.run(
             ["/usr/sbin/runuser", "--user", args.runtime_user, "--", str(pinned_node), "-p", "process.versions.node"],
-            check=True, capture_output=True, text=True,
+            check=True, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"},
         ).stdout.strip()
+        if len(pinned_version) > 32 or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", pinned_version):
+            fail("copied Node version response is invalid")
         if not node_version_admitted(pinned_version):
             fail(f"copied Node.js {pinned_version} is unsupported or has known vulnerabilities")
         component_environment = component_installer_environment(node_dir, args.runtime_user, os.environ)

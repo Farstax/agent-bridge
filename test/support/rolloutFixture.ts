@@ -203,6 +203,13 @@ while [ "$#" -gt 0 ]; do
     *) echo "unknown release activation argument: $1" >&2; exit 2 ;;
   esac
 done
+if [[ "\${FAKE_ASSERT_COMPONENT_RUNTIME:-}" == 1 ]]; then
+  if [[ "$validate_only" == 1 ]]; then
+    [[ "\${NODE_BIN:-}" == /fixture-ambient-runtime ]] || exit 93
+  else
+    [[ "\${NODE_BIN:-}" == "${process.execPath}" ]] || exit 94
+  fi
+fi
 if [ "$validate_only" = 1 ]; then exit 0; fi
 if [ "$prepare_components" = 1 ]; then
   if [ -n "\${FAKE_PREPARE_GROW_WAL_BYTES:-}" ]; then /usr/bin/truncate -s "\${FAKE_PREPARE_GROW_WAL_BYTES}" "\${FAKE_PREPARE_GROW_DB}-wal"; fi
