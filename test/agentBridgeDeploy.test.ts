@@ -1046,9 +1046,69 @@ else:
   });
 
   it("uses the validated staging helper for the production staging invocation", () => {
-    const source = readFileSync(DEPLOYER, "utf8");
-    expect(source).toContain('"/usr/bin/python3", str(stage_helper)');
-    expect(source).not.toContain('str(staging_helper)');
+    const probe = String.raw`
+import importlib.util, sys
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("agent_bridge_deploy",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+archive=Path("/fixture/archive.tar.gz"); release=Path("/fixture/releases")
+commit="a"*40; artifact="b"*64; stage=m.RELEASE_STAGE_HELPER
+calls=[]; validated=[]
+# Only external privileged IO boundaries are stubbed. The real production
+# _run_deployment must choose the same validated helper and call the shared
+# stage owner; a test of stage_verified_archive alone could miss caller drift.
+m.os.geteuid=lambda:0
+for key in list(m.os.environ):
+    if key.startswith(("AGENT_BRIDGE_DEPLOY_TEST","AGENT_BRIDGE_RELEASE_STAGE_TEST")):
+        del m.os.environ[key]
+m.os.environ.pop("AGENT_BRIDGE_DEPLOY_VALIDATE_ONLY",None)
+m.validate_private_file=lambda path,executable: None
+m.validate_private_helper=lambda path: validated.append(path)
+m.verify_runtime_sudo=lambda config: None
+m.configured_value=lambda config,key: {"environment":"fixture","release_root":str(release)}[key]
+def validate(path,approval,now,production,environment,helper):
+    assert path==archive and approval is None and production and environment=="fixture"
+    assert helper==stage and helper in validated
+    calls.append("validated")
+    return commit,artifact,None
+m.validate_archive=validate
+def admission(*args):
+    assert args==(archive,commit,artifact,release,True)
+    calls.append("admitted")
+def bound(helper,path,sha,production):
+    assert (helper,path,sha,production)==(stage,archive,artifact,True)
+    calls.append("bound")
+    return ["--max-archive-bytes","123"]
+def run(command,**options):
+    assert calls==["validated","admitted","bound"]
+    assert command==["/usr/bin/python3",str(stage),"--archive",str(archive),
+        "--release-root",str(release),"--expected-commit",commit,"--archive-sha256",artifact,
+        "--max-archive-bytes","123"]
+    assert options=={"check":True,"env":None,"pass_fds":()}
+    calls.append("stage")
+m.admit_staging=admission; m.snapshot_limit_args=bound; m.subprocess.run=run
+def refresh(root,config):
+    assert root==release/commit and calls[-1]=="stage"
+    calls.append("refresh")
+m.refresh_privileged_helpers=refresh
+class Worker:
+    stdout=[]
+    def __enter__(self): return self
+    def __exit__(self,*_): pass
+    def wait(self): return 0
+def rollout(command,**options):
+    assert command==["/usr/local/sbin/rollout-agent-bridge","--expected-commit",commit]
+    assert options["env"]["AGENT_BRIDGE_DEPLOYER_MODE"]=="1"
+    calls.append("rollout")
+    return Worker()
+m.subprocess.Popen=rollout
+assert m._run_deployment(archive,None)==f"deployed {commit} {artifact}"
+assert calls==["validated","admitted","bound","stage","refresh","rollout"]
+print("verified production staging command")
+`;
+    const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER)], { encoding: "utf8" });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("verified production staging command");
   });
 
   it("runs the one-command fixture deployment without an external evidence file", () => {
