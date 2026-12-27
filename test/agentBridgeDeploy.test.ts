@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
@@ -170,6 +170,72 @@ describe("single-input deployer contract", () => {
       if(existsSync(root)) execFileSync("chmod",["-R","u+w",root]);
       rmSync(root,{recursive:true,force:true});rmSync(release.root,{recursive:true,force:true});
     }
+  });
+
+  it("proves actual inherited exclusive rollout lock ownership without acquiring it", () => {
+    const root=mkdtempSync(join(tmpdir(),"rollout-inherited-proof-"));
+    const files=["deploy","rollout","shared","free"].map(name=>join(root,name));
+    const fds:number[]=[];
+    try {
+      for(const file of files) fds.push(openSync(file,constants.O_RDWR|constants.O_CREAT|constants.O_NOFOLLOW,0o600));
+      for(const index of [0,1,2]) {
+        const mode=index===2?"--shared":"--exclusive";
+        const result=spawnSync("/usr/bin/flock",[mode,"--nonblock","3"],{stdio:["ignore","ignore","ignore",fds[index]]});
+        expect(result.status).toBe(0);
+      }
+      fds.push(openSync(files[0],constants.O_RDWR));
+      const program=String.raw`
+import importlib.util,sys,os,pathlib
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+m.DEPLOY_LOCK=pathlib.Path(sys.argv[2]);m.ROLLOUT_LOCK=pathlib.Path(sys.argv[3])
+pair=((m.DEPLOY_LOCK,3),(m.ROLLOUT_LOCK,4));parent=m.DEPLOY_LOCK.parent
+m.require_rollout_lock_identity(parent,pair,os.getuid())
+for fd in (3,4): m.require_held_flock(fd)
+def refused(action):
+    try: action()
+    except m.RolloutReceiptError: pass
+    else: raise AssertionError("unverified inherited lock accepted")
+for fd in (5,6,7): refused(lambda:m.require_held_flock(fd))
+refused(lambda:m.require_rollout_lock_identity(parent,((m.DEPLOY_LOCK,4),(m.ROLLOUT_LOCK,3)),os.getuid()))
+read=pathlib.Path.read_text
+try:
+    def missing(path,*args,**kwargs):
+        if str(path)=="/proc/self/fdinfo/3": raise FileNotFoundError()
+        return read(path,*args,**kwargs)
+    pathlib.Path.read_text=missing
+    refused(lambda:m.require_held_flock(3))
+finally: pathlib.Path.read_text=read
+print("verified inherited exclusive OFDs")
+`;
+      const result=spawnSync("/bin/bash",["-c",'exec /usr/bin/python3 -I -c "$1" "$2" "$3" "$4"',"bash",program,resolve(DEPLOYER),files[0],files[1]],{
+        stdio:["ignore","pipe","pipe",...fds],encoding:"utf8",timeout:5000});
+      expect(result.status,result.stdout+result.stderr).toBe(0);
+      expect(result.stdout).toContain("verified inherited exclusive OFDs");
+    } finally {
+      for(const fd of fds) closeSync(fd);
+      rmSync(root,{recursive:true,force:true});
+    }
+  });
+
+  it("refuses any legacy rollout sentinel including a dangling alias", () => {
+    const root=mkdtempSync(join(tmpdir(),"rollout-sentinel-proof-"));
+    const program=String.raw`
+import importlib.util,sys,pathlib
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+path=pathlib.Path(sys.argv[2])/".rollout-in-progress"
+m.require_sentinel_absent(path)
+def refused():
+    try: m.require_sentinel_absent(path)
+    except m.RolloutReceiptError: pass
+    else: raise AssertionError("legacy sentinel admitted")
+path.write_text("pending"); refused(); path.unlink()
+path.symlink_to(path.parent/"absent"); refused(); path.unlink()
+m.require_sentinel_absent(path)
+`;
+    try {
+      const result=spawnSync("/usr/bin/python3",["-I","-c",program,resolve(DEPLOYER),root],{encoding:"utf8",timeout:5000});
+      expect(result.status,result.stdout+result.stderr).toBe(0);
+    } finally { rmSync(root,{recursive:true,force:true}); }
   });
 
   it("executes current staging source bytes even when a timestamp-valid pyc exists", () => {

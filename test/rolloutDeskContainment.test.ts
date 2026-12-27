@@ -821,3 +821,115 @@ with tempfile.TemporaryDirectory(prefix="existing-current-test-",dir="/run") as 
     expect(result.stdout).toContain("existing current and exact root deployment lock verified");
   },25_000,
 );
+
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "reads the exact protected release across physical root transfer using inherited locks", () => {
+    const script=String.raw`
+import hashlib,importlib.util,io,json,os,pathlib,pwd,shutil,subprocess,sys,tarfile,tempfile,uuid
+repo=pathlib.Path(sys.argv[1]); account=pwd.getpwuid(int(sys.argv[2]))
+spec=importlib.util.spec_from_file_location("deployer",repo/"scripts/agent-bridge-deploy.py")
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory(prefix="protected-transfer-test-",dir="/run") as directory:
+    root=pathlib.Path(directory); assert os.geteuid()==0 and account.pw_uid!=0
+    m.DEPLOY_LOCK=root/"deploy.lock"; m.ROLLOUT_LOCK=root/"rollout.lock"; m.ROLLOUT_CONFIG=root/"rollout.conf"
+    m.RELEASE_STAGE_HELPER=root/"stage"; m.RELEASE_ACTIVATE_HELPER=root/"activation"
+    for path,source in [(m.RELEASE_STAGE_HELPER,"release-stage.py"),(m.RELEASE_ACTIVATE_HELPER,"release-activate.py")]:
+        shutil.copyfile(repo/"scripts"/source,path); path.chmod(0o555)
+    pair=[os.open(path,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600) for path in (m.DEPLOY_LOCK,m.ROLLOUT_LOCK)]
+    for fd in pair: subprocess.run(["/usr/bin/flock","--exclusive","--nonblock",str(fd)],pass_fds=(fd,),check=True)
+    releases=root/"agent-bridge"/"releases"; releases.mkdir(parents=True)
+    other=root/"agent-bridge.previous"/"releases"
+    current=releases/"current"; prior="a"*40; candidate="b"*40
+    stage=m.staging_module(m.RELEASE_STAGE_HELPER)
+    def staged(commit):
+        files={"package-lock.json":b"lock","dist/main.js":commit.encode()}
+        entries=[{"path":p,"size":len(b),"sha256":hashlib.sha256(b).hexdigest()} for p,b in files.items()]
+        files["manifest.json"]=json.dumps({"schema_version":1,"commit":commit,"tree":"c"*40,"files":entries,
+            "package_lock_sha256":hashlib.sha256(files["package-lock.json"]).hexdigest()}).encode()
+        archive=root/(commit+".tar.gz")
+        with tarfile.open(archive,"w:gz") as bundle:
+            for name,data in files.items():
+                info=tarfile.TarInfo(name); info.size=len(data); info.mode=0o644; bundle.addfile(info,io.BytesIO(data))
+        sha=m.digest(archive); stage.stage(archive,releases,commit,sha)
+        return sha
+    prior_sha=staged(prior); candidate_sha=staged(candidate)
+    current.symlink_to(prior)
+    config={"release_root":str(releases),"current_pointer":str(current),"release_stage_sha256":m.digest(m.RELEASE_STAGE_HELPER),
+        "activation_helper_sha256":m.digest(m.RELEASE_ACTIVATE_HELPER),"environment":"fixture","log_dir":str(root/"logs")}
+    logs=root/"logs"; logs.mkdir(mode=0o700); sentinel=logs/".rollout-in-progress"
+    def set_config(managed):
+        values=dict(config)
+        if managed:
+            values.update({"runtime_user":account.pw_name,"node_bin":str(pathlib.Path("/usr/bin/true").resolve(strict=True)),"backup_dir":str(root/"backups"),
+                "log_dir":str(root/"logs"),"unit":"agent-bridge-bot.service","database":str(root/"data.db")})
+            for key in ("release_root","node_bin","backup_dir","log_dir","database"):
+                assert os.path.realpath(values[key])==values[key],f"noncanonical fixture {key}"
+            for _,_,pin in m.HELPER_REFRESH_MAP: values.setdefault(pin,"d"*64)
+        else: values["project_dir"]=str(root/"legacy")
+        m.ROLLOUT_CONFIG.write_text("".join(f"{k}={v}\n" for k,v in values.items())); m.ROLLOUT_CONFIG.chmod(0o600)
+    # Actual separate Python invocation with the pair inherited from the
+    # external flock owner, not a mocked lock or a reacquiring reader.
+    child="""
+import importlib.util,json,pathlib,sys
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+root=pathlib.Path(sys.argv[2]);m.DEPLOY_LOCK=root/"deploy.lock";m.ROLLOUT_LOCK=root/"rollout.lock";m.ROLLOUT_CONFIG=root/"rollout.conf"
+m.RELEASE_STAGE_HELPER=root/"stage";m.RELEASE_ACTIVATE_HELPER=root/"activation"
+result=m.read_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv[4]));print(json.dumps(result))
+"""
+    def read(fds=pair,success=True):
+        before=m.ROLLOUT_CONFIG.read_bytes()
+        result=subprocess.run([sys.executable,"-I","-c",child,str(repo/"scripts/agent-bridge-deploy.py"),str(root),*map(str,fds)],
+            pass_fds=tuple(fds),capture_output=True,text=True,timeout=10)
+        assert m.ROLLOUT_CONFIG.read_bytes()==before
+        if success:
+            assert result.returncode==0,result.stderr
+            return json.loads(result.stdout)
+        assert result.returncode!=0 and not result.stdout,result.stdout+result.stderr
+    receipt=root/"rollout-transaction"/"receipt.json"
+    set_config(False)
+    baseline=read(); assert baseline["activeCommit"]==prior and baseline["archiveSha256"]==prior_sha and baseline["mode"]=="legacy"
+    assert all(set(baseline[key])=={"device","inode"} and all(isinstance(value,str) and value.isdecimal() for value in baseline[key].values())
+        for key in ("releaseRootIdentity","currentIdentity","activeReleaseIdentity"))
+    data=releases/prior/"dist/main.js"; original=data.read_bytes(); data.chmod(0o644); data.write_bytes(b"tampered"); data.chmod(0o444)
+    read(success=False); data.chmod(0o644); data.write_bytes(original); data.chmod(0o444)
+    assert read()==baseline
+    assert not receipt.parent.exists()
+    sentinel.write_text("pending"); read(success=False); sentinel.unlink()
+    sentinel.symlink_to(logs/"absent"); read(success=False); sentinel.unlink()
+    logs.rmdir(); read(success=False); logs.mkdir(mode=0o700)
+    other.parent.mkdir(); missing=root/"temporarily-missing"; releases.rename(missing); read(success=False); missing.rename(other)
+    assert read()==dict(baseline,releaseRoot=str(other))
+    releases.mkdir(); read(success=False); releases.rmdir()
+    other.rename(releases); other.parent.rmdir()
+    other.parent.symlink_to(releases.parent); read(success=False); other.parent.unlink()
+    fd=os.open(m.DEPLOY_LOCK,os.O_RDWR)
+    try: read([fd,pair[1]],False); read(list(reversed(pair)),False)
+    finally: os.close(fd)
+    set_config(True); receipt.parent.mkdir(); read(success=False)
+    record={"version":1,"transactionId":str(uuid.uuid4()),"phase":"accepted","previousCommit":prior,"candidateCommit":candidate,
+       "artifactSha256":candidate_sha,"roles":[{"databaseIndex":0,"role":"interactive"}],"precontainmentManifestSha256":"e"*64,
+       "backupManifestSha256":"f"*64,"activeCommit":candidate,"acceptedAt":"2026-12-27T00:00:00+00:00","outcome":"deployed"}
+    def publish(value):
+        receipt.write_text(json.dumps(value)); receipt.chmod(0o644)
+    publish(record); read(success=False)
+    current.unlink(); current.symlink_to(candidate)
+    accepted=read(); assert accepted["activeCommit"]==candidate and accepted["archiveSha256"]==candidate_sha and accepted["mode"]=="accepted"
+    sentinel.write_text("legacy pending"); read(success=False); sentinel.unlink()
+    publish(dict(record,artifactSha256="0"*64)); read(success=False)
+    publish(dict(record,phase="verifying",activeCommit=None,acceptedAt=None,outcome=None))
+    pending=receipt.read_bytes(); read(success=False); assert receipt.read_bytes()==pending
+    publish(dict(record,outcome="rolled_back",activeCommit=prior)); current.unlink(); current.symlink_to(prior)
+    accepted=read(); assert accepted["activeCommit"]==prior and accepted["archiveSha256"]==prior_sha and accepted["mode"]=="accepted"
+    other.parent.mkdir(); releases.rename(other)
+    assert read()==dict(accepted,releaseRoot=str(other))
+    releases.mkdir(); read(success=False); releases.rmdir()
+    other.rename(releases)
+    assert not (root/"rollout-transaction-private").exists()
+    for fd in pair: os.close(fd)
+    print("exact inherited protected transfer identity verified")
+`;
+    const result=spawnSync("sudo",["-n","/usr/bin/python3","-I","-c",script,process.cwd(),String(process.getuid!())],{encoding:"utf8",timeout:35_000});
+    expect(result.status,result.stdout+result.stderr).toBe(0);
+    expect(result.stdout).toContain("exact inherited protected transfer identity verified");
+  },45_000,
+);

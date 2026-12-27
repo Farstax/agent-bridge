@@ -921,12 +921,12 @@ def _deployment_lock_descriptor(path: Path, production: bool, *, blocking: bool 
         os.close(descriptor)
 
 
-def _require_legacy_rollout_owner(production: bool) -> None:
+def managed_rollout_owner_present(production: bool) -> bool:
     # No existing legacy path publishes this directory. Once the receipt owner
     # exists (even accepted), legacy refresh/recovery cannot own new mutations.
     config = ROLLOUT_CONFIG if production else os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG")
     if config is None:
-        return
+        return False
     parent = Path(config).parent
     info = parent.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022 or (production and info.st_uid != 0):
@@ -934,8 +934,13 @@ def _require_legacy_rollout_owner(production: bool) -> None:
     try:
         (parent / "rollout-transaction").lstat()
     except FileNotFoundError:
-        return
-    fail("managed rollout receipt requires transaction owner")
+        return False
+    return True
+
+
+def _require_legacy_rollout_owner(production: bool) -> None:
+    if managed_rollout_owner_present(production):
+        fail("managed rollout receipt requires transaction owner")
 
 
 @contextmanager
@@ -949,7 +954,7 @@ def exclusive_deployment_lock(production: bool):
 # Dormant managed transaction foundation. The only production owner is the
 # installed root deployer; no command/flag invokes this path yet. Pending
 # receipts must be inspected against the exact old cohort before any refresh.
-def read_transaction_profile(config: Path) -> dict:
+def read_transaction_configuration(config: Path) -> dict:
     validate_private_file(config, False)
     content = config.read_bytes()
     lines = content.decode("utf-8").splitlines()
@@ -989,7 +994,7 @@ def read_transaction_profile(config: Path) -> dict:
             raise RolloutReceiptError("noncanonical fixed rollout path")
     release_root=Path(values["release_root"])
     current=Path(values["current_pointer"])
-    if current!=release_root/"current" or not release_root.is_dir() or not current.is_symlink():
+    if current!=release_root/"current":
         raise RolloutReceiptError("invalid fixed release layout")
     if not USERNAME.fullmatch(values["runtime_user"]) or not TOKEN.fullmatch(values["environment"]):
         raise RolloutReceiptError("invalid fixed rollout identity")
@@ -1006,6 +1011,13 @@ def read_transaction_profile(config: Path) -> dict:
             raise RolloutReceiptError("managed runtime account must exist and be nonroot")
     return {"config":config,"configSha256":hashlib.sha256(content).hexdigest(),"values":values,
             "units":units,"databases":databases,"release_root":release_root,"current":current}
+
+
+def read_transaction_profile(config: Path) -> dict:
+    profile = read_transaction_configuration(config)
+    if not profile["release_root"].is_dir() or not profile["current"].is_symlink():
+        raise RolloutReceiptError("invalid fixed release layout")
+    return profile
 
 
 def validate_transaction_inventory(profile: dict, roles: list[dict], units: list[str], recovery: bool = False) -> None:
@@ -1063,12 +1075,7 @@ def verify_prior_helper_cohort(profile: dict, previous: str) -> str:
         raise RolloutReceiptError("managed durable staging compatibility floor unavailable")
     root=stage.validate_release_root(profile["release_root"])
     prior=root/previous
-    provenance=stage.provenance_path(root,previous)
-    validate_private_file(provenance,False)
-    value=json.loads(provenance.read_text(encoding="utf-8"))
-    artifact=value.get("archive_sha256") if isinstance(value,dict) else None
-    if not isinstance(artifact,str) or not SHA256.fullmatch(artifact):
-        raise RolloutReceiptError("previous release provenance unavailable")
+    artifact = retained_provenance_digest(stage, root, previous)
     stage.validate_existing(prior,root,previous,artifact)
     for relative, installed, pin in HELPER_REFRESH_MAP:
         path=Path(installed)
@@ -1378,11 +1385,14 @@ def prepare_managed_host_components(owner, previous: str, candidate: str) -> Non
         raise RolloutReceiptError("managed component preparation changed active pointer")
 
 
-def require_legacy_sentinel_absent(profile: dict) -> None:
-    path = Path(profile["values"]["log_dir"]) / ".rollout-in-progress"
+def require_sentinel_absent(path: Path) -> None:
     try: path.lstat()
     except FileNotFoundError: return
     raise RolloutReceiptError("legacy rollout sentinel prevents managed admission")
+
+
+def require_legacy_sentinel_absent(profile: dict) -> None:
+    require_sentinel_absent(Path(profile["values"]["log_dir"]) / ".rollout-in-progress")
 
 
 def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: float) -> tuple[int, dict]:
@@ -2022,6 +2032,37 @@ def no_duplicate_keys(pairs):
         result[key]=value
     return result
 
+def require_rollout_lock_identity(parent: Path, locked: tuple, uid: int) -> None:
+    if tuple(path for path, _ in locked) != (DEPLOY_LOCK, ROLLOUT_LOCK):
+        raise RolloutReceiptError("both exact rollout locks required in order")
+    if not transaction_trusted(parent.lstat(), uid, stat.S_ISDIR):
+        raise RolloutReceiptError("unsafe receipt parent")
+    for path, fd in locked:
+        info = path.lstat()
+        actual = os.fstat(fd)
+        if (not transaction_trusted(info, uid, stat.S_ISREG) or info.st_nlink != 1
+                or (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)):
+            raise RolloutReceiptError("rollout lock inode changed")
+
+
+def require_held_flock(fd: int) -> None:
+    # fdinfo describes locks on this open file description, not simply the
+    # inode. The original flock subprocess may have exited (PID 0).
+    try:
+        info = os.fstat(fd)
+        lines = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="ascii").splitlines()
+        locks = [line.split() for line in lines if line.startswith("lock:")]
+        if len(locks) == 1:
+            item = locks[0]
+            if len(item) == 9 and item[2:5] == ["FLOCK", "ADVISORY", "WRITE"] and item[7:] == ["0", "EOF"]:
+                major, minor, inode = item[6].split(":")
+                if (int(major, 16), int(minor, 16), int(inode)) == (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino):
+                    return
+    except (OSError, ValueError):
+        pass
+    raise RolloutReceiptError("inherited exclusive rollout lock is unverified")
+
+
 class RolloutReceiptStore:
     def __init__(self, profile, locked):
         self.profile=profile
@@ -2032,13 +2073,7 @@ class RolloutReceiptStore:
         self.locked=tuple(locked)
         self.uid=os.geteuid()
     def _require_lock(self):
-        if tuple(path for path,_ in self.locked)!=(DEPLOY_LOCK,ROLLOUT_LOCK):
-            raise RolloutReceiptError("both exact rollout locks required in order")
-        if not transaction_trusted(self.parent.lstat(),self.uid,stat.S_ISDIR): raise RolloutReceiptError("unsafe receipt parent")
-        for path,fd in self.locked:
-            info=path.lstat(); actual=os.fstat(fd)
-            if not transaction_trusted(info,self.uid,stat.S_ISREG) or info.st_nlink!=1 or (info.st_dev,info.st_ino)!=(actual.st_dev,actual.st_ino):
-                raise RolloutReceiptError("rollout lock inode changed")
+        require_rollout_lock_identity(self.parent, self.locked, self.uid)
     def read(self):
         self._require_lock()
         try: info=self.directory.lstat()
@@ -2888,21 +2923,24 @@ def trusted_recovery_node() -> Path:
     return select_trusted_node((Path("/usr/local/bin/node"), Path("/usr/bin/node")))
 
 
-def verified_recovery_release(commit: str, archive_sha256: str) -> Path:
+def retained_provenance_digest(stage, root: Path, commit: str) -> str:
+    provenance = stage.provenance_path(root, commit)
+    validate_private_file(provenance, False)
+    value = json.loads(provenance.read_text(encoding="utf-8"), object_pairs_hook=no_duplicate_keys)
+    artifact = value.get("archive_sha256") if isinstance(value, dict) else None
+    if not isinstance(artifact, str) or not SHA256.fullmatch(artifact):
+        raise RolloutReceiptError("retained release provenance unavailable")
+    return artifact
+
+
+def verify_immutable_retained_release(stage, root: Path, commit: str, archive_sha256: str) -> Path:
     if not SHA.fullmatch(commit) or not SHA256.fullmatch(archive_sha256):
         fail("accepted release identity is invalid")
-    validate_root_directory(ROLLOUT_CONFIG.parent)
-    validate_private_file(ROLLOUT_CONFIG, False)
-    root = Path(configured_value(ROLLOUT_CONFIG, "release_root"))
     release = root / commit
     validate_root_directory(release)
     if release.stat().st_mode & 0o222:
         fail("accepted release is writable")
-    validate_root_directory(RELEASE_STAGE_HELPER.parent)
-    validate_private_helper(RELEASE_STAGE_HELPER)
-    stage = staging_module(RELEASE_STAGE_HELPER, configured_value(ROLLOUT_CONFIG, "release_stage_sha256"))
-    provenance = stage.provenance_path(root, commit)
-    validate_private_file(provenance, False)
+    validate_private_file(stage.provenance_path(root, commit), False)
     # The stage verifier binds exact contents, modes and archive provenance.
     # Require source ownership as well, before trusting manifest or imports.
     def walk_error(error):
@@ -2917,6 +2955,16 @@ def verified_recovery_release(commit: str, archive_sha256: str) -> Path:
                 fail("accepted release alias leaves immutable root")
     stage.validate_existing(release, root, commit, archive_sha256)
     return release
+
+
+def verified_recovery_release(commit: str, archive_sha256: str) -> Path:
+    validate_root_directory(ROLLOUT_CONFIG.parent)
+    validate_private_file(ROLLOUT_CONFIG, False)
+    root = Path(configured_value(ROLLOUT_CONFIG, "release_root"))
+    validate_root_directory(RELEASE_STAGE_HELPER.parent)
+    validate_private_helper(RELEASE_STAGE_HELPER)
+    stage = staging_module(RELEASE_STAGE_HELPER, configured_value(ROLLOUT_CONFIG, "release_stage_sha256"))
+    return verify_immutable_retained_release(stage, root, commit, archive_sha256)
 
 
 def run_fence_recovery_helper(commit: str, archive_sha256: str, record: Path) -> str | None:
@@ -3088,6 +3136,83 @@ def stage_verified_archive(archive: Path, commit: str, archive_sha256: str, rele
     ], check=True, env=environment, pass_fds=lock_fds)
 
 
+def existing_current_target(root: Path, current: Path, activation, production: bool) -> str:
+    target = activation.current_target(current, root)
+    if target is None or current.lstat().st_uid != (0 if production else os.getuid()):
+        fail("current release pointer is unavailable")
+    activation.validate_commit(target)
+    if production:
+        validate_root_directory(root / target)
+    return target
+
+
+def read_protected_rollout_transfer(deploy_fd: int, rollout_fd: int) -> dict:
+    """Private root caller only, with the existing ordered exclusive OFDs.
+    No lock acquisition, repair, transfer, receipt publication or recovery.
+    """
+    if os.geteuid() != 0:
+        fail("protected rollout transfer readback requires root")
+    reject_root_test_overrides()
+    validate_root_directory(ROLLOUT_CONFIG.parent)
+    locked = ((DEPLOY_LOCK, deploy_fd), (ROLLOUT_LOCK, rollout_fd))
+    require_rollout_lock_identity(ROLLOUT_CONFIG.parent, locked, 0)
+    for _, fd in locked:
+        require_held_flock(fd)
+    validate_private_file(ROLLOUT_CONFIG, False)
+    logical_value = configured_value(ROLLOUT_CONFIG, "release_root")
+    current_value = configured_value(ROLLOUT_CONFIG, "current_pointer")
+    logical = Path(logical_value)
+    if (not logical.is_absolute() or ".." in logical.parts or logical.name != "releases"
+            or str(logical) != logical_value or current_value != str(logical / "current")):
+        fail("invalid protected release layout")
+    previous_root = logical.parent.with_name(logical.parent.name + ".previous") / logical.name
+    sentinel = rollout_sentinel(True)
+    validate_root_directory(sentinel.parent)
+    if any(sentinel.parent.is_relative_to(root.parent) for root in (logical, previous_root)):
+        fail("protected transfer log directory must remain outside the appliance roots")
+    require_sentinel_absent(sentinel)
+    record = None
+    if managed_rollout_owner_present(True):
+        profile = read_transaction_configuration(ROLLOUT_CONFIG)
+        record = RolloutReceiptStore(profile, locked).read()
+        if not record or record["phase"] != "accepted":
+            fail("protected transfer requires accepted rollout")
+    roots = []
+    for root in (logical, previous_root):
+        try:
+            validate_root_directory(root)
+        except FileNotFoundError:
+            continue
+        roots.append(root)
+    if len(roots) != 1:
+        fail("protected transfer release root is missing or ambiguous")
+    root = roots[0]
+    current = root / "current"
+    for helper in (RELEASE_ACTIVATE_HELPER, RELEASE_STAGE_HELPER):
+        validate_root_directory(helper.parent)
+        validate_private_helper(helper)
+    activation = staging_module(RELEASE_ACTIVATE_HELPER, configured_value(ROLLOUT_CONFIG, "activation_helper_sha256"))
+    stage = staging_module(RELEASE_STAGE_HELPER, configured_value(ROLLOUT_CONFIG, "release_stage_sha256"))
+    target = existing_current_target(root, current, activation, True)
+    if record and record["activeCommit"] != target:
+        fail("accepted rollout differs from active release")
+    artifact = retained_provenance_digest(stage, root, target)
+    if record and record["outcome"] == "deployed" and record["artifactSha256"] != artifact:
+        fail("accepted rollout differs from active archive")
+    def identity(path):
+        info = path.lstat()
+        return {"device": str(info.st_dev), "inode": str(info.st_ino)}
+    release = root / target
+    paths = (root, current, release)
+    identities = [identity(path) for path in paths]
+    verify_immutable_retained_release(stage, root, target, artifact)
+    if identities != [identity(path) for path in paths] or existing_current_target(root, current, activation, True) != target:
+        fail("protected transfer active identity changed")
+    return {"mode": "accepted" if record else "legacy", "activeCommit": target,
+            "archiveSha256": artifact, "releaseRoot": str(root),
+            "releaseRootIdentity": identities[0], "currentIdentity": identities[1],
+            "activeReleaseIdentity": identities[2]}
+
 def require_existing_upgrade_current(production: bool) -> None:
     """Under the existing deployment lock, refuse upgrade effects without a current release."""
     if production:
@@ -3117,13 +3242,8 @@ def require_existing_upgrade_current(production: bool) -> None:
         if production:
             validate_root_directory(root)
         activation = staging_module(helper, configured_value(config, "activation_helper_sha256"))
-        target = activation.current_target(current, root)
-        if target is None or current.lstat().st_uid != (0 if production else os.getuid()):
-            fail("current release pointer is unavailable")
-        activation.validate_commit(target)
+        target = existing_current_target(root, current, activation, production)
         release = root / target
-        if production:
-            validate_root_directory(release)
         # The active release requires its established identity and immutable
         # layout; the candidate's full strict content validation remains with
         # the existing staging and rollout owners.
