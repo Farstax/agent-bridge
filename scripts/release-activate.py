@@ -640,6 +640,26 @@ def activate(release_root: Path, current: Path, expected_commit: str) -> str:
     return f"activated {expected_commit} (previous none)"
 
 
+def require_legacy_active_convergence(parent: Path = Path("/etc/agent-bridge"), uid: int = 0) -> None:
+    # The managed root transaction is the only owner of component mutation
+    # once its canonical receipt directory exists. Do not interpret phase
+    # contents, follow dangling aliases, or grant an FD-based bypass.
+    def trusted_directory(path: Path) -> None:
+        info=path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid!=uid or info.st_mode & 0o022:
+            fail("unsafe managed rollout receipt parent")
+    trusted_directory(parent.parent)
+    try:
+        trusted_directory(parent)
+    except FileNotFoundError:
+        return
+    try:
+        (parent/"rollout-transaction").lstat()
+    except FileNotFoundError:
+        return
+    fail("managed rollout owner requires component convergence through the transaction owner")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--release-root", type=Path, required=True)
@@ -655,6 +675,8 @@ def main() -> int:
     if args.converge_active_host_components:
         if args.expected_commit or args.validate_only:
             fail("active host-component convergence does not accept activation arguments")
+        if os.geteuid() == 0 or production_mode():
+            require_legacy_active_convergence()
         print(json.dumps(converge_active_release_host_components(args.release_root, args.current), sort_keys=True))
         return 0
     if args.check_active_host_components:

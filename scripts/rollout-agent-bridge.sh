@@ -1303,7 +1303,9 @@ managed_offline_database_phase() (
     run_db_tool checkpoint --evidence - "${db_args[@]}" > "$artifact_dir/checkpoint-evidence.json" || return 1
     clear_stale_sqlite_sidecars
   elif [[ "$phase" == migrate ]]; then
-    run_db_tool prune --evidence - "${db_args[@]}" > "$artifact_dir/acp-telemetry-retention-evidence.json" || return 1
+    # Telemetry retention is ordinary online maintenance, not a condition
+    # of DB acceptance. The existing scheduled cleanup owns configured
+    # interactive retention; do not extend the closed window to prune.
     run_db_tool migrate --evidence - "${db_args[@]}" > "$artifact_dir/migration-evidence.json" || return 1
     run_db_tool reconcile --reason interrupted_by_controlled_rollout --evidence - "${db_args[@]}" > "$artifact_dir/reconciliation-evidence.json" || return 1
     run_db_tool validate --evidence - "${db_args[@]}" > "$artifact_dir/validation-evidence.json" || return 1

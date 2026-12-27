@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -102,6 +102,42 @@ print(json.dumps(result, sort_keys=True))
 }
 
 describe("active release host-component convergence", () => {
+  it("direct CLI keeps legacy convergence but refuses any managed receipt owner before component effects", () => {
+    const fixture = releaseFixture();
+    const program = String.raw`
+import importlib.util,sys,os
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("activate",sys.argv[1]); m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+root=Path(sys.argv[2]); parent=root/"etc"; parent.mkdir(mode=0o700)
+gate=m.require_legacy_active_convergence; uid=os.getuid()
+# Exercise the production CLI branch with only the root identity/location
+# substituted for this isolated unprivileged fixture.
+m.require_legacy_active_convergence=lambda:gate(parent,uid)
+m.os.geteuid=lambda:0
+sys.argv=[sys.argv[1],"--release-root",str(root),"--current",sys.argv[3],"--converge-active-host-components"]
+calls=iter((False,True)); m.production_mode=lambda:next(calls)
+assert m.main()==0
+state=Path(os.environ["HOST_COMPONENT_STATE"]); assert state.is_file(); state.unlink()
+marker=parent/"rollout-transaction"
+for state_kind in ("directory","dangling"):
+    if state_kind=="directory": marker.mkdir()
+    else: marker.symlink_to(root/"missing")
+    try:
+        m.main()
+    except RuntimeError as error: assert "managed rollout owner requires component convergence" in str(error)
+    else: raise AssertionError("direct managed convergence permitted")
+    assert not state.exists()
+    if state_kind=="directory": marker.rmdir()
+    else: marker.unlink()
+print("direct managed convergence refused before effect")
+`;
+    const result=spawnSync("python3",["-B","-c",program,ACTIVATE,fixture.root,fixture.current],{
+      encoding:"utf8",env:{...process.env,HOST_COMPONENT_STATE:fixture.state},timeout:10_000,
+    });
+    expect(result.status,result.stdout+result.stderr).toBe(0);
+    expect(result.stdout).toContain("direct managed convergence refused before effect");
+  },15_000);
+
   it("repairs once, preserves the active release pointer, then becomes a component no-op", () => {
     const fixture = releaseFixture();
     const before = readlinkSync(fixture.current);

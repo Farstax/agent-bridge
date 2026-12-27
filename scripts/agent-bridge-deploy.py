@@ -1738,7 +1738,7 @@ def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boun
     # Preserve actual tool evidence for later acceptance, without retaining
     # another lifecycle ledger. The backup manifest has its own digest.
     names = {"checkpoint": ("stopped-evidence", "checkpoint-evidence"),
-             "migrate": ("acp-telemetry-retention-evidence","migration-evidence","reconciliation-evidence","validation-evidence"),
+             "migrate": ("migration-evidence","reconciliation-evidence","validation-evidence"),
              "inspect_previous": ("recovery-stopped-evidence",), "post_start": ("post-start-evidence",)}[phase]
     directory = Path(manifest["artifactDir"])
     for name in names:
@@ -1767,7 +1767,7 @@ def migrate_managed_transaction(owner, restore_owner) -> None:
     if digest(Path(manifest["backupManifest"])) != receipt["backupManifestSha256"]:
         raise RolloutReceiptError("managed migration backup manifest changed")
     # The complete backup is already durable. Record restore-required before
-    # the first backup-protected prune/migration, not after it succeeds.
+    # the first backup-protected migration, not after it succeeds.
     owner.advance("switching")
     run_managed_offline_database_phase(owner, restore_owner, "migrate")
 

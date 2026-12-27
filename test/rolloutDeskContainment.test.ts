@@ -465,6 +465,11 @@ def composed_acceptance():
                         owner.accept_managed_started(store,restore_owner,boundary)
                         assert store.read()["phase"]=="accepted" and store.read()["activeCommit"]==candidate
                         assert json.loads((artifact/"acceptance-evidence.json").read_text())["accepted"] is True
+                        direct=subprocess.run(["/usr/bin/unshare","--mount","--propagation","private","/usr/bin/bash","-c",
+                            'set -e; /usr/bin/mount --bind "$1" /etc; shift; exec /usr/bin/python3 "$@"',"bash",str(etc),
+                            str(candidate_root/"scripts/release-activate.py"),"--release-root",str(composed_root),
+                            "--current",str(composed_current),"--converge-active-host-components"],capture_output=True,text=True,timeout=10)
+                        assert direct.returncode!=0 and "managed rollout owner requires component convergence" in direct.stderr
                         # Actual prior-only early phase, deliberately no backup.
                         begin(candidate,previous)
                         manifest=store.private_manifest(); artifact=pathlib.Path(manifest["artifactDir"]); artifact.mkdir(mode=0o700)

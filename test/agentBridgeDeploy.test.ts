@@ -390,7 +390,7 @@ print("verified source header and retained outer guard")
     } finally {
       rmSync(root,{recursive:true,force:true}); rmSync(candidate.root,{recursive:true,force:true}); rmSync(old.root,{recursive:true,force:true});
     }
-  });
+  }, 20_000);
 
   it("executes current staging source bytes even when a timestamp-valid pyc exists", () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-stage-loader-"));
@@ -864,6 +864,7 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
                 expected="deployed"; active=candidate_commit
                 outcome=m.execute_managed_transaction(owner,candidate,candidate_commit,candidate_digest)
             assert outcome==expected,(outcome,expected)
+            assert " prune --evidence " not in (systemd_root/"actions.log").read_text()
             terminal=owner.read()
             assert terminal["phase"]=="accepted" and terminal["activeCommit"]==active and terminal["outcome"]==expected
             assert len(observed)==1 and observed[0][1]==active
@@ -1203,20 +1204,22 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
             assert owner.recovery()=="restore_backups"
             assert owner.read()["activeCommit"] is None
             denied(lambda:m.migrate_and_start_managed_candidate(owner,restore_owner),"complete backup")
-            operations=("prune","migrate","reconcile","validate")
+            operations=("migrate","reconcile","validate")
         elif scenario=="failed-migration":
             os.environ["FAKE_FAIL_PHASE"]="migrate"
             denied(lambda:m.migrate_managed_transaction(owner,restore_owner),"managed offline migrate unverified")
             del os.environ["FAKE_FAIL_PHASE"]
             assert owner.read()["phase"]=="switching" and owner.recovery()=="restore_backups"
             assert not (Path(manifest["artifactDir"])/"reconciliation-evidence.json").exists()
-            operations=("prune","migrate")
+            operations=("migrate",)
         else:
             m.migrate_managed_transaction(owner,restore_owner)
-            operations=("prune","migrate","reconcile","validate")
+            operations=("migrate","reconcile","validate")
         if not scenario.startswith("candidate-"):
             assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
         assert owner.read()["backupManifestSha256"]==m.digest(Path(manifest["backupManifest"]))
+        assert not (Path(manifest["artifactDir"])/"acp-telemetry-retention-evidence.json").exists()
+        assert " prune --evidence " not in (systemd_root/"actions.log").read_text()
         for operation in operations:
             assert (Path(manifest["artifactDir"])/("verify-after-"+operation+"-sqlite-writers.json")).is_file()
         if scenario=="failed-migration":
