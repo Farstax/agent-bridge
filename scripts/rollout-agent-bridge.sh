@@ -1,4 +1,543 @@
 #!/usr/bin/env bash
+# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1
+die() {
+  echo "rollout-agent-bridge: $*" >&2
+  exit 1
+}
+
+is_allowed_unit() {
+  # Keep the existing compiled allowlist contract consumed by appliance
+  # adoption, but declare it locally so sourcing has no global side effect.
+  local -a ALLOWED_UNITS
+  readonly -a ALLOWED_UNITS=(
+  agent-bridge-discord-interactive.service
+  agent-bridge-slack-interactive.service
+  # Legacy unified-bot unit. Existing hosted deployments may retain this unit
+  # name while their lifecycle owner adopts the next-start definition into the
+  # release-pointer contract; fresh installs use agent-bridge-interactive.service.
+  agent-bridge-bot.service
+  # Legacy input only: removed from the target cohort when the release no longer carries it.
+  agent-bridge-health.service
+  agent-bridge-interactive.service
+  agent-bridge-outward-capacity.service
+  )
+  local candidate="$1" allowed
+  for allowed in "${ALLOWED_UNITS[@]}"; do [[ "$candidate" == "$allowed" ]] && return 0; done
+  return 1
+}
+
+validate_secure_path() {
+  local path="$1" kind="$2" mode owner canonical
+  if [[ "$kind" == directory ]]; then [[ -d "$path" && ! -L "$path" ]] || die "$path must be a non-symlink directory"
+  else [[ -f "$path" && ! -L "$path" ]] || die "$path must be a non-symlink regular file"
+  fi
+  canonical="$(/usr/bin/realpath -e "$path")"
+  [[ "$canonical" == "$path" ]] || die "$path is not canonical"
+  owner="$(/usr/bin/stat -c %u "$path")"
+  [[ "$owner" == "$secure_owner_uid" ]] || die "$path has unsafe ownership"
+  mode="$(/usr/bin/stat -c %a "$path")"
+  if [[ "${3:-}" == private ]]; then
+    (( (8#$mode & 077) == 0 )) || die "$path must be private"
+  else
+    (( (8#$mode & 022) == 0 )) || die "$path must not be group/world writable"
+  fi
+}
+
+# Stable Platform contract: provider-api-keys-encrypted-v1
+provider_api_keys_drop_in_is_supported() {
+  local drop_in="$1" line header=0
+  local -A seen=()
+  validate_secure_path "$drop_in" file
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
+    if [[ "$line" == '[Service]' ]]; then
+      (( header == 0 )) || return 1
+      header=1
+      continue
+    fi
+    (( header == 1 )) || return 1
+    case "$line" in
+      LoadCredentialEncrypted=) ;;
+      LoadCredentialEncrypted=CODEX_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-codex.cred) ;;
+      LoadCredentialEncrypted=ANTHROPIC_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-claude.cred) ;;
+      LoadCredentialEncrypted=GEMINI_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-antigravity.cred) ;;
+      LoadCredentialEncrypted=XAI_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-grok.cred) ;;
+      LoadCredentialEncrypted=CURSOR_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-cursor.cred) ;;
+      LoadCredentialEncrypted=OPENROUTER_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-opencode.cred) ;;
+      EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/codex.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/claude.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/antigravity.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/grok.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/cursor.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/opencode.env) ;;
+      *) return 1 ;;
+    esac
+    [[ -z "${seen[$line]:-}" ]] || return 1
+    seen[$line]=1
+  done < "$drop_in"
+  (( header == 1 ))
+}
+
+environment_files_are_supported() {
+  local actual="$1" base="$2" provider_files
+  provider_files="/var/lib/agent-bridge/provider-api-keys/codex.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/claude.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/antigravity.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/grok.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/cursor.env (ignore_errors=yes)"
+  local provider_files_opencode="$provider_files"$'\n'"/var/lib/agent-bridge/provider-api-keys/opencode.env (ignore_errors=yes)"
+  local actor_files="$defaults_dir/agent-bridge-native-actors (ignore_errors=yes)"
+  local unit="${3:-}" drop_in line expected_provider_files=""
+  if [[ "$unit" == agent-bridge-bot.service || "$unit" == agent-bridge-outward-capacity.service ]]; then
+    drop_in="$systemd_unit_dir/$unit.d/provider-api-keys.conf"
+    if [[ -e "$drop_in" || -L "$drop_in" ]]; then
+      provider_api_keys_drop_in_is_supported "$drop_in" || return 1
+      while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == EnvironmentFile=* ]]; then
+          expected_provider_files+=$'\n'"${line#EnvironmentFile=-} (ignore_errors=yes)"
+        fi
+      done < "$drop_in"
+      [[ "$actual" == "$base$expected_provider_files" || "$actual" == "$base"$'\n'"$actor_files$expected_provider_files" ]]
+      return $?
+    fi
+  fi
+  [[ "$actual" == "$base" || "$actual" == "$base"$'\n'"$provider_files" ||
+     "$actual" == "$base"$'\n'"$provider_files_opencode" ||
+     "$actual" == "$base"$'\n'"$actor_files" || "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files" ||
+     "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files_opencode" ]]
+}
+
+# The notification and provider drop-ins are owned by the Platform appliance
+# configuration; the provider file's effective EnvironmentFiles are checked
+# above. Platform's digitalOceanProvider.ts also emits the optional SOUL
+# drop-in. Keep its content pinned here so config drift fails closed rather
+# than allowing an arbitrary systemd override.
+drop_in_paths_are_supported() {
+  local unit="$1" actual="$2" expected
+  [[ -z "$actual" ]] && return 0
+  if [[ "$unit" == agent-bridge-outward-capacity.service ]]; then
+    [[ "$actual" == "$systemd_unit_dir/$unit.d/provider-api-keys.conf" ]] || return 1
+    provider_api_keys_drop_in_is_supported "$actual"
+    return $?
+  fi
+  [[ "$unit" == "agent-bridge-bot.service" ]] || return 1
+  provider_api_keys_drop_in_is_supported "$systemd_unit_dir/$unit.d/provider-api-keys.conf" || return 1
+  expected="$systemd_unit_dir/agent-bridge-bot.service.d/owner-notification.conf $systemd_unit_dir/agent-bridge-bot.service.d/provider-api-keys.conf"
+  if [[ "$actual" == "$systemd_unit_dir/agent-bridge-bot.service.d/agent-bridge-soul.conf $expected" ]]; then
+    local soul_drop_in="$systemd_unit_dir/agent-bridge-bot.service.d/agent-bridge-soul.conf"
+    local expected_soul_drop_in
+    expected_soul_drop_in=$'[Unit]\n# Managed by Agent Bridge Platform prompt configuration v1.\n[Service]\nEnvironment=AGENT_BRIDGE_SOUL_PATH=/etc/agent-bridge/prompt/SOUL.md\nEnvironment=AGENT_BRIDGE_SOUL_MODE=full'
+    validate_secure_path "$soul_drop_in" file
+    [[ "$(/usr/bin/cat "$soul_drop_in")" == "$expected_soul_drop_in" ]]
+    return $?
+  fi
+  [[ "$actual" == "$expected" ]]
+}
+
+read_env_key() {
+  local file="$1" target_key="$2" line value="$3"
+  [[ -e "$file" ]] || { resolved_env_value="$value"; return 0; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    if [[ "$line" == "$target_key="* ]]; then
+      value="${line#*=}"
+      [[ -n "$value" && "$value" != *[[:space:]\"\'\\\$]* ]] || die "unsupported or empty $target_key in $file"
+    fi
+  done < "$file"
+  resolved_env_value="$value"
+}
+
+discover_rollout_inventory() {
+  declare -gA selected_units=()
+  for unit in "${units[@]}"; do
+    is_allowed_unit "$unit" || die "unit is not in the compiled allowlist: $unit"
+    [[ -z "${selected_units[$unit]:-}" ]] || die "duplicate selected unit: $unit"
+    selected_units[$unit]=1
+  done
+  if (( release_mode == 1 ))   && [[ -n "${selected_units[agent-bridge-health.service]:-}" ]]   && [[ ! -f "$release_dir/systemd/agent-bridge-health.service" ]]; then
+    retiring_health=1
+    health_load_state="$("$systemctl_cmd" show agent-bridge-health.service --property=LoadState --value 2>/dev/null || true)"
+    if [[ "$health_load_state" == "not-found" ]]; then
+      health_already_retired=1
+      target_units=()
+      for unit in "${units[@]}"; do [[ "$unit" == "agent-bridge-health.service" ]] || target_units+=("$unit"); done
+      units=("${target_units[@]}")
+      rollback_units=("${target_units[@]}")
+      unset 'selected_units[agent-bridge-health.service]'
+      echo "retired health unit is already absent; reconciling stale rollout inventory"
+    fi
+  fi
+  # Inventory can be cleaned while systemd still has the canonical retired unit
+  # loaded (#1002). Adopt that proven unit into the existing retirement path.
+  # Leave it out of rollback_units so recovery cannot resurrect the crash loop.
+  if (( release_mode == 1 && retiring_health == 0 )) \
+    && [[ -z "${selected_units[agent-bridge-health.service]:-}" ]] \
+    && [[ ! -f "$release_dir/systemd/agent-bridge-health.service" ]] \
+    && [[ -e "$retired_health_unit" || -L "$retired_health_unit" ]]; then
+    [[ -f "$retired_health_unit" && ! -L "$retired_health_unit" ]] || die "orphaned health unit is not a regular Agent Bridge unit file: $retired_health_unit"
+    health_load_state="$("$systemctl_cmd" show agent-bridge-health.service --property=LoadState --value 2>/dev/null || true)"
+    case "$health_load_state" in
+      not-found)
+        echo "orphaned health unit file is present but not loaded; leaving it untouched"
+        ;;
+      loaded)
+        health_fragment_path="$("$systemctl_cmd" show agent-bridge-health.service --property=FragmentPath --value 2>/dev/null || true)"
+        health_drop_in_paths="$("$systemctl_cmd" show agent-bridge-health.service --property=DropInPaths --value 2>/dev/null || true)"
+        [[ "$health_fragment_path" == "$retired_health_unit" ]] || die "orphaned health unit FragmentPath is not the canonical Agent Bridge unit"
+        [[ -z "$health_drop_in_paths" ]] || die "orphaned health unit has unexpected systemd drop-ins"
+        /usr/bin/grep -F -x -q "User=${runtime_user}" "$retired_health_unit" || die "orphaned health unit owner does not match the rollout runtime user"
+        /usr/bin/grep -E -q '^ExecStart=.*src/index-health\.ts' "$retired_health_unit" || die "orphaned health unit ExecStart is not the retired Agent Bridge health service"
+        selected_units[agent-bridge-health.service]=1
+        units+=("agent-bridge-health.service")
+        retiring_health=1
+        orphan_health_adopted=1
+        echo "adopting orphaned canonical health unit absent from rollout inventory"
+        ;;
+      *)
+        die "orphaned health unit is in an unrecognized load state: ${health_load_state:-unreadable}"
+        ;;
+    esac
+  fi
+
+  shared_env="$defaults_dir/agent-bridge-shared"
+  if [[ -e "$shared_env" ]]; then validate_secure_path "$shared_env" file; fi
+  release_env="$defaults_dir/agent-bridge-release"
+  validate_secure_path "$release_env" file
+  systemd_inventory_dir="$1"
+  /usr/bin/mkdir --mode=0700 -- "$systemd_inventory_dir"
+  for inventory_unit in "${units[@]}"; do
+    safe_unit="${inventory_unit%.service}"
+    "$systemctl_cmd" cat "$inventory_unit" > "$systemd_inventory_dir/${safe_unit}.cat" || die "systemd unit cannot be captured: $inventory_unit"
+    "$systemctl_cmd" show "$inventory_unit" --property=FragmentPath --value > "$systemd_inventory_dir/${safe_unit}.fragment-path" || die "systemd FragmentPath cannot be captured: $inventory_unit"
+    "$systemctl_cmd" show "$inventory_unit" --property=DropInPaths --value > "$systemd_inventory_dir/${safe_unit}.drop-in-paths" || die "systemd DropInPaths cannot be captured: $inventory_unit"
+    "$systemctl_cmd" show "$inventory_unit" --property=EnvironmentFiles --value > "$systemd_inventory_dir/${safe_unit}.environment-files" || die "systemd EnvironmentFiles cannot be captured: $inventory_unit"
+    expected_fragment_path="$systemd_unit_dir/$inventory_unit"
+    actual_fragment_path="$(/usr/bin/cat "$systemd_inventory_dir/${safe_unit}.fragment-path")"
+    [[ "$actual_fragment_path" == "$expected_fragment_path" ]] || die "FragmentPath mismatch for $inventory_unit"
+    actual_drop_in_paths="$(/usr/bin/cat "$systemd_inventory_dir/${safe_unit}.drop-in-paths")"
+    drop_in_paths_are_supported "$inventory_unit" "$actual_drop_in_paths" || die "unexpected systemd drop-in for $inventory_unit"
+  done
+  {
+    for inventory_file in "$systemd_inventory_dir"/*; do
+      /usr/bin/sha256sum "$inventory_file"
+    done
+  } > "$systemd_inventory_dir/sha256sums"
+  /usr/bin/chmod 0600 "$systemd_inventory_dir"/*
+
+  declare -gA discovered_databases=()
+  declare -gA unit_databases=()
+  declare -gA unit_roles=()
+  for unit in "${units[@]}"; do
+    unit_env="$defaults_dir/${unit%.service}"
+    validate_secure_path "$unit_env" file
+    expected_environment_files="$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$unit_env (ignore_errors=no)"
+    actual_environment_files="$("$systemctl_cmd" show "$unit" --property=EnvironmentFiles --value)"
+    environment_files_are_supported "$actual_environment_files" "$expected_environment_files" "$unit" || die "effective EnvironmentFiles mismatch for $unit"
+    db_key=DB_PATH
+    [[ "$unit" == "agent-bridge-health.service" ]] && db_key=HEALTH_DB_PATH
+    explicit_environment="$("$systemctl_cmd" show "$unit" --property=Environment --value)"
+    [[ " $explicit_environment " != *" $db_key="* ]] || die "explicit systemd $db_key override is unsupported for $unit"
+    if (( release_mode == 1 )); then
+      [[ " $explicit_environment " != *" BRIDGE_CURRENT_RELEASE_DIR="* ]] || die "explicit systemd BRIDGE_CURRENT_RELEASE_DIR override is unsupported for $unit"
+      resolved_env_value=""
+      read_env_key "$shared_env" BRIDGE_CURRENT_RELEASE_DIR ""
+      read_env_key "$release_env" BRIDGE_CURRENT_RELEASE_DIR "$resolved_env_value"
+      inherited_release_pointer="$resolved_env_value"
+      read_env_key "$unit_env" BRIDGE_CURRENT_RELEASE_DIR "$inherited_release_pointer"
+      [[ "$resolved_env_value" == "$current_pointer" ]] || die "active release pointer mismatch for $unit"
+    fi
+    resolved_env_value=""
+    read_env_key "$shared_env" "$db_key" ""
+    read_env_key "$release_env" "$db_key" "$resolved_env_value"
+    inherited_value="$resolved_env_value"
+    read_env_key "$unit_env" "$db_key" "$inherited_value"
+    discovered="$resolved_env_value"
+    [[ "$discovered" == /* ]] || die "$unit would use a missing, relative, or defaulted $db_key"
+    if [[ "$unit" == "agent-bridge-health.service" && ! -f "$discovered" && -n "$legacy_health_database" ]]; then
+      [[ ! -e "$discovered" && ! -L "$discovered" ]] || die "health database target is occupied by a non-regular path: $discovered"
+      [[ "$legacy_health_database" == /* && -f "$legacy_health_database" && ! -L "$legacy_health_database" ]] || die "legacy health database is missing or symlinked: $legacy_health_database"
+      health_relocation_source="$legacy_health_database"
+      health_relocation_target="$discovered"
+      discovered="$legacy_health_database"
+    fi
+    [[ -f "$discovered" && ! -L "$discovered" ]] || die "missing database or symlinked database for $unit: $discovered"
+    canonical="$(/usr/bin/realpath -e "$discovered")"
+    [[ "$canonical" == "$discovered" ]] || die "database path for $unit is not canonical: $discovered"
+    unit_databases[$unit]="$canonical"
+    case "$unit" in
+      agent-bridge-health.service) unit_roles[$unit]=health ;;
+      agent-bridge-discord-interactive.service|agent-bridge-slack-interactive.service)
+        # New shared surface installations use the interactive role. Retired
+        # standalone role DBs are not copied into the shared database.
+        case "$canonical" in
+          */interactive/bridge.sqlite|*/interactive.sqlite) unit_roles[$unit]=interactive ;;
+          *) [[ "$unit" == "agent-bridge-discord-interactive.service" ]] && unit_roles[$unit]=discord || unit_roles[$unit]=slack ;;
+        esac ;;
+
+      agent-bridge-outward-capacity.service|agent-bridge-bot.service|agent-bridge-interactive.service) unit_roles[$unit]=interactive ;;
+      *) unit_roles[$unit]=shared ;;
+    esac
+    discovered_databases[$canonical]=1
+  done
+  # Operator-enrolled remote MCP is an auxiliary writer of the existing interactive
+  # database. Keep it outside the fixed database inventory but inside containment.
+  remote_mcp_unit=agent-bridge-remote-mcp.service
+  remote_mcp_installed=0
+  remote_mcp_enabled=0
+  remote_mcp_fragment="$systemd_unit_dir/$remote_mcp_unit"
+  if [[ -e "$remote_mcp_fragment" || -L "$remote_mcp_fragment" ]]; then
+    (( release_mode == 1 )) || die "remote MCP requires guarded release rollout"
+    validate_secure_path "$remote_mcp_fragment" file
+    remote_mcp_parent="$("$systemctl_cmd" show "$remote_mcp_unit" --property=PartOf --value)"
+    case "$remote_mcp_parent" in
+      agent-bridge-interactive.service|agent-bridge-discord-interactive.service|agent-bridge-slack-interactive.service) ;;
+      *) die "remote MCP has unsupported parent" ;;
+    esac
+    [[ "${selected_units[$remote_mcp_parent]:-}" == 1 && "${unit_roles[$remote_mcp_parent]:-}" == interactive ]] ||
+      die "remote MCP must share a selected standalone interactive database"
+    remote_mcp_template="$active_release_dir/systemd/$remote_mcp_unit"
+    [[ -f "$remote_mcp_template" ]] || remote_mcp_template="$release_dir/systemd/$remote_mcp_unit"
+    [[ -f "$remote_mcp_template" ]] || die "remote MCP template unavailable"
+    expected_remote_mcp="$(/usr/bin/sed -e "s|BRIDGE_MCP_PARENT_UNIT|$remote_mcp_parent|g" -e "s|BRIDGE_MCP_PARENT_DEFAULTS|${remote_mcp_parent%.service}|g" -e "s|BRIDGE_MCP_CURRENT_POINTER|$current_pointer|g" -e "s|BRIDGE_USER|$runtime_user|g" "$remote_mcp_template")"
+    [[ "$(< "$remote_mcp_fragment")" == "$expected_remote_mcp" ]] || die "remote MCP unit differs from supported template"
+    [[ "$("$systemctl_cmd" show "$remote_mcp_unit" --property=FragmentPath --value)" == "$remote_mcp_fragment" &&
+       -z "$("$systemctl_cmd" show "$remote_mcp_unit" --property=DropInPaths --value)" &&
+       "$("$systemctl_cmd" show "$remote_mcp_unit" --property=User --value)" == "$runtime_user" ]] || die "remote MCP systemd ownership or overrides mismatch"
+    remote_mcp_env="$defaults_dir/agent-bridge-remote-mcp"
+    validate_secure_path "$remote_mcp_env" file
+    expected_remote_env="$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$defaults_dir/${remote_mcp_parent%.service} (ignore_errors=no)"$'\n'"$remote_mcp_env (ignore_errors=no)"
+    [[ "$("$systemctl_cmd" show "$remote_mcp_unit" --property=EnvironmentFiles --value)" == "$expected_remote_env" ]] ||
+      die "remote MCP EnvironmentFiles mismatch"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      case "$line" in
+        ''|\#*|BRIDGE_MCP_HTTP_CONFIG=/*|BRIDGE_ACP_WORKSPACE_ROOT=/*) ;;
+        *) die "unsupported remote MCP defaults assignment" ;;
+      esac
+    done < "$remote_mcp_env"
+    for key in BRIDGE_MCP_HTTP_CONFIG BRIDGE_ACP_WORKSPACE_ROOT; do
+      read_env_key "$remote_mcp_env" "$key" ""
+      [[ "$resolved_env_value" == /* ]] || die "remote MCP requires explicit $key"
+    done
+    remote_mcp_installed=1
+    if "$systemctl_cmd" is-enabled --quiet "$remote_mcp_unit"; then remote_mcp_enabled=1; fi
+  fi
+  # The outward worker shares its interactive owner's DB; its service identity
+  # cannot introduce another database or independently change its schema role.
+  if [[ -n "${selected_units[agent-bridge-outward-capacity.service]:-}" ]]; then
+    capacity_owner=""
+    if [[ -n "${selected_units[agent-bridge-interactive.service]:-}" ]]; then
+      capacity_owner="agent-bridge-interactive.service"
+    elif [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]]; then
+      capacity_owner="agent-bridge-bot.service"
+    fi
+    [[ -n "$capacity_owner" &&
+       "${unit_databases[agent-bridge-outward-capacity.service]}" == "${unit_databases[$capacity_owner]}" ]] ||
+      die "outward worker must share the selected interactive database"
+  fi
+  if (( retiring_health == 1 && health_already_retired == 0 )); then
+    retired_health_database="${unit_databases[agent-bridge-health.service]:-}"
+    [[ -n "$retired_health_database" ]] || die "legacy health unit has no resolved database"
+    retired_health_database_present=1
+  fi
+  if (( orphan_health_adopted == 1 )); then
+    [[ -n "$retired_health_database" ]] || die "orphaned health unit has no resolved database"
+    for adopted_unit in "${!unit_databases[@]}"; do
+      [[ "$adopted_unit" == "agent-bridge-health.service" ]] && continue
+      [[ "${unit_databases[$adopted_unit]}" != "$retired_health_database" ]] || die "orphaned health database is still selected by an active unit: $retired_health_database"
+    done
+    health_database_allowlisted=0
+    for database in "${databases[@]}"; do
+      [[ "$database" == "$retired_health_database" ]] && health_database_allowlisted=1
+    done
+    if (( health_database_allowlisted == 0 )); then
+      databases+=("$retired_health_database")
+      echo "orphaned health database was absent from rollout inventory; backing it up before retirement path=$retired_health_database"
+    fi
+  fi
+
+  # The interactive service may own a second production database for the
+  # autonomy runtime (issue #498). Resolve it from the same validated
+  # EnvironmentFile chain as its primary DB_PATH, but never require it to
+  # already exist: a freshly provisioned host may have the env var configured
+  # before the file has been bootstrapped. autonomy_bootstrap_path stays empty
+  # whenever the key is unset (requirement 6: single-DB behavior is an exact
+  # no-op) or the file already exists (it then flows through as an ordinary
+  # already-present database).
+  declare -gA unit_autonomy_databases=()
+  autonomy_bootstrap_path=""
+  autonomy_unit=""
+  if [[ -n "${selected_units[agent-bridge-interactive.service]:-}" ]]; then
+    autonomy_unit="agent-bridge-interactive.service"
+  elif [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]]; then
+    autonomy_unit="agent-bridge-bot.service"
+  fi
+  if [[ -n "$autonomy_unit" ]]; then
+    autonomy_unit_env="$defaults_dir/${autonomy_unit%.service}"
+    autonomy_key=AGENT_BRIDGE_AUTONOMY_DB_PATH
+    autonomy_explicit_environment="$("$systemctl_cmd" show "$autonomy_unit" --property=Environment --value)"
+    [[ " $autonomy_explicit_environment " != *" $autonomy_key="* ]] || die "explicit systemd $autonomy_key override is unsupported for $autonomy_unit"
+    resolved_env_value=""
+    read_env_key "$shared_env" "$autonomy_key" ""
+    read_env_key "$release_env" "$autonomy_key" "$resolved_env_value"
+    autonomy_inherited_value="$resolved_env_value"
+    read_env_key "$autonomy_unit_env" "$autonomy_key" "$autonomy_inherited_value"
+    autonomy_candidate="$resolved_env_value"
+    if [[ -n "$autonomy_candidate" ]]; then
+      [[ "$autonomy_candidate" == /* && "$autonomy_candidate" != *[[:space:]]* ]] || die "$autonomy_unit would use an invalid $autonomy_key"
+      if [[ -e "$autonomy_candidate" || -L "$autonomy_candidate" ]]; then
+        [[ -f "$autonomy_candidate" && ! -L "$autonomy_candidate" ]] || die "missing database or symlinked database for $autonomy_unit autonomy path: $autonomy_candidate"
+        autonomy_canonical="$(/usr/bin/realpath -e "$autonomy_candidate")"
+        [[ "$autonomy_canonical" == "$autonomy_candidate" ]] || die "autonomy database path for $autonomy_unit is not canonical: $autonomy_candidate"
+        [[ -z "${discovered_databases[$autonomy_canonical]:-}" ]] || die "autonomy database duplicates another managed database: $autonomy_canonical"
+        unit_autonomy_databases[$autonomy_unit]="$autonomy_canonical"
+        discovered_databases[$autonomy_canonical]=1
+      else
+        [[ -z "${discovered_databases[$autonomy_candidate]:-}" ]] || die "autonomy database duplicates another managed database: $autonomy_candidate"
+        autonomy_bootstrap_path="$autonomy_candidate"
+        unit_autonomy_databases[$autonomy_unit]="$autonomy_bootstrap_path"
+        discovered_databases[$autonomy_bootstrap_path]=1
+      fi
+    fi
+  fi
+
+  if (( health_already_retired == 1 )); then
+    target_databases=()
+    for database in "${databases[@]}"; do
+      if [[ -z "${discovered_databases[$database]:-}" ]] && [[ "$database" == "$legacy_health_database" || "$database" == */health/health.sqlite || "$database" == */.data-health/health.sqlite ]]; then
+        [[ -z "$retired_health_config_database" ]] || die "multiple stale health database inventory entries remain after retired health unit disappeared"
+        retired_health_config_database="$database"
+        echo "removing retired health database from active rollout inventory path=$database"
+        continue
+      fi
+      target_databases+=("$database")
+    done
+    databases=("${target_databases[@]}")
+
+    stale_health_candidates=()
+    [[ -z "$retired_health_config_database" ]] || stale_health_candidates+=("$retired_health_config_database")
+    if [[ -n "$legacy_health_database" && "$legacy_health_database" != "$retired_health_config_database" ]]; then
+      stale_health_candidates+=("$legacy_health_database")
+    fi
+    for database in "${stale_health_candidates[@]}"; do
+      [[ "$database" == /* && "$database" != *[[:space:]]* ]] || die "retired health database path is invalid: $database"
+      if [[ -e "$database" || -L "$database" ]]; then
+        [[ -f "$database" && ! -L "$database" ]] || die "retired health database is unsafe: $database"
+        canonical="$(/usr/bin/realpath -e "$database")"
+        [[ "$canonical" == "$database" ]] || die "retired health database path is not canonical: $database"
+        [[ -z "${discovered_databases[$canonical]:-}" ]] || die "retired health database is still selected by an active unit: $canonical"
+        if (( retired_health_database_present == 1 )) && [[ "$retired_health_database" != "$canonical" ]]; then
+          die "multiple surviving retired health databases require manual review"
+        fi
+        retired_health_database="$canonical"
+        retired_health_database_present=1
+      elif [[ -z "$retired_health_database" ]]; then
+        retired_health_database="$database"
+      fi
+    done
+
+    if (( retired_health_database_present == 1 )); then
+      databases+=("$retired_health_database")
+      unit_databases[agent-bridge-health.service]="$retired_health_database"
+      unit_roles[agent-bridge-health.service]=health
+      discovered_databases[$retired_health_database]=1
+      echo "retired health database remains; backing it up before retirement path=$retired_health_database"
+    elif [[ -n "$retired_health_database" ]]; then
+      echo "retired health database is already absent; removing stale inventory path=$retired_health_database"
+    fi
+  fi
+
+  declare -gA canonical_databases=()
+  for database_index in "${!databases[@]}"; do
+    database="${databases[$database_index]}"
+    [[ "$database" == /* && "$database" != *[[:space:]]* ]] || die "database allowlist entries must be canonical absolute paths without whitespace"
+    if [[ -n "$health_relocation_target" && "$database" == "$health_relocation_target" ]]; then
+      [[ -n "$health_relocation_source" ]] || die "health relocation source is unavailable"
+      databases[$database_index]="$health_relocation_source"
+      database="$health_relocation_source"
+    fi
+    if [[ -n "$autonomy_bootstrap_path" && "$database" == "$autonomy_bootstrap_path" ]]; then
+      # Not yet on disk — accept it into the allowlist bijection without an
+      # existence check, but keep it out of the databases[] array that
+      # preflight inspect/backup/build_db_args iterate until the sanctioned
+      # bootstrap call (after containment) actually creates it.
+      [[ -z "${canonical_databases[$database]:-}" ]] || die "duplicate database allowlist entry: $database"
+      canonical_databases[$database]=1
+      unset 'databases[database_index]'
+      continue
+    fi
+    [[ -f "$database" && ! -L "$database" ]] || die "missing database or symlinked database: $database"
+    canonical="$(/usr/bin/realpath -e "$database")"
+    [[ "$canonical" == "$database" ]] || die "database path is not canonical: $database"
+    [[ -z "${canonical_databases[$canonical]:-}" ]] || die "duplicate database allowlist entry: $database"
+    canonical_databases[$canonical]=1
+  done
+  (( ${#canonical_databases[@]} == ${#discovered_databases[@]} )) || die "configured and discovered database inventory counts differ"
+  for database in "${!canonical_databases[@]}"; do [[ -n "${discovered_databases[$database]:-}" ]] || die "extra configured database not selected by any unit: $database"; done
+  for database in "${!discovered_databases[@]}"; do [[ -n "${canonical_databases[$database]:-}" ]] || die "discovered database missing from root allowlist: $database"; done
+  backup_database_inventory=("${databases[@]}")
+  recovery_db_args=()
+  for database in "${backup_database_inventory[@]}"; do recovery_db_args+=(--db "$database"); done
+  for unit in "${!unit_databases[@]}"; do recovery_db_args+=(--resolving-unit "${unit_databases[$unit]}=$unit"); done
+  for unit in "${!unit_databases[@]}"; do recovery_db_args+=(--database-role "${unit_databases[$unit]}=${unit_roles[$unit]}"); done
+
+  if [[ -n "$autonomy_bootstrap_path" ]]; then
+    autonomy_parent_dir="$(/usr/bin/dirname -- "$autonomy_bootstrap_path")"
+    [[ -d "$autonomy_parent_dir" && ! -L "$autonomy_parent_dir" && "$(/usr/bin/realpath -e "$autonomy_parent_dir")" == "$autonomy_parent_dir" ]] \
+      || die "$autonomy_unit autonomy database parent directory is missing or unsafe: $autonomy_parent_dir"
+  fi
+
+}
+
+# The fixed root deployer calls only this readback function after verifying
+# both immutable artifacts. The same discovery owner is used by the legacy
+# executable below; sourcing the file itself must not perform any effects.
+managed_rollout_inventory() (
+  set -Eeuo pipefail
+  umask 077
+  (( $# >= 8 )) || die "invalid fixed inventory context"
+  current_pointer="$1"; active_release_dir="$2"; release_dir="$3"
+  runtime_user="$4"; inventory_dir="$5"; unit_count="$6"; shift 6
+  [[ "$unit_count" =~ ^[1-9][0-9]*$ && "$unit_count" -lt "$#" ]] || die "invalid fixed inventory context"
+  units=("${@:1:unit_count}"); shift "$unit_count"
+  databases=("$@")
+  secure_owner_uid="$EUID"
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_TEST_ROOT:-}" ]]; then
+    (( EUID != 0 )) || die "test root is forbidden during root execution"
+    systemctl_cmd="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/bin/systemctl"
+    defaults_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/etc/default"
+    systemd_unit_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/systemd"
+  else
+    (( EUID == 0 )) || die "must run as root"
+    defaults_dir="/etc/default"
+    systemctl_cmd="/usr/bin/systemctl"
+    systemd_unit_dir="/etc/systemd/system"
+  fi
+  release_mode=1
+  retiring_health=0; health_already_retired=0; orphan_health_adopted=0
+  legacy_health_database=""; retired_health_database=""; retired_health_config_database=""
+  retired_health_database_present=0; health_relocation_source=""; health_relocation_target=""
+  retired_health_unit="$systemd_unit_dir/agent-bridge-health.service"
+  rollback_units=("${units[@]}")
+  [[ -L "$current_pointer" && "$(/usr/bin/realpath -e "$current_pointer")" == "$active_release_dir" ]] ||
+    die "active release pointer changed before fixed inventory readback"
+  # Legacy health relocation/adoption is not a compatible managed profile.
+  for unit in "${units[@]}"; do
+    [[ "$unit" != agent-bridge-health.service ]] || die "compatibility floor requires retired health cleanup"
+  done
+  [[ ! -e "$retired_health_unit" && ! -L "$retired_health_unit" ]] || die "compatibility floor requires retired health cleanup"
+  discover_rollout_inventory "$inventory_dir" >&2
+  [[ -z "$autonomy_bootstrap_path" ]] || die "compatibility floor requires autonomy database bootstrap"
+  # Content-free in the public receipt: these actual paths and unit mappings
+  # remain private to the root owner. NUL framing avoids shell/JSON escaping.
+  for database in "${databases[@]}"; do
+    for unit in "${units[@]}"; do
+      if [[ "${unit_databases[$unit]:-}" == "$database" ]]; then
+        printf 'db\0%s\0%s\0%s\0' "$database" "$unit" "${unit_roles[$unit]}"
+      fi
+      if [[ "${unit_autonomy_databases[$unit]:-}" == "$database" ]]; then
+        printf 'autonomy\0%s\0%s\0interactive\0' "$database" "$unit"
+      fi
+    done
+  done
+  if (( remote_mcp_installed == 1 )); then
+    printf 'aux\0%s\0%s\0%s\0' "$remote_mcp_unit" "$remote_mcp_parent" "$remote_mcp_enabled"
+  fi
+)
+
+# Definitions only when the exact verified artifact is sourced.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 set -Eeuo pipefail
 
 if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
@@ -13,26 +552,8 @@ umask 077
 # with its root-owned inventory at:
 #   /etc/agent-bridge/rollout.conf
 
-readonly -a ALLOWED_UNITS=(
-  agent-bridge-discord-interactive.service
-  agent-bridge-slack-interactive.service
-  # Legacy unified-bot unit. Existing hosted deployments may retain this unit
-  # name while their lifecycle owner adopts the next-start definition into the
-  # release-pointer contract; fresh installs use agent-bridge-interactive.service.
-  agent-bridge-bot.service
-  # Legacy input only: removed from the target cohort when the release no longer carries it.
-  agent-bridge-health.service
-  agent-bridge-interactive.service
-  agent-bridge-outward-capacity.service
-)
 readonly CLEANUP_SERVICE_UNIT="agent-bridge-tmp-cleanup.service"
 readonly CLEANUP_TIMER_UNIT="agent-bridge-tmp-cleanup.timer"
-
-is_allowed_unit() {
-  local candidate="$1" allowed
-  for allowed in "${ALLOWED_UNITS[@]}"; do [[ "$candidate" == "$allowed" ]] && return 0; done
-  return 1
-}
 
 # Security floors per supported Node.js line (October 2026 security releases).
 NODE_SECURITY_FLOORS="24.22.1 26.12.1"
@@ -50,10 +571,6 @@ node_version_admitted() {
   return 1
 }
 
-die() {
-  echo "rollout-agent-bridge: $*" >&2
-  exit 1
-}
 
 expected_commit=""
 authorization_file=""
@@ -330,104 +847,6 @@ read_convergence_env_key() {
 secure_owner_uid="$EUID"
 if (( test_mode == 0 )); then secure_owner_uid=0; fi
 
-validate_secure_path() {
-  local path="$1" kind="$2" mode owner canonical
-  if [[ "$kind" == directory ]]; then [[ -d "$path" && ! -L "$path" ]] || die "$path must be a non-symlink directory"
-  else [[ -f "$path" && ! -L "$path" ]] || die "$path must be a non-symlink regular file"
-  fi
-  canonical="$(/usr/bin/realpath -e "$path")"
-  [[ "$canonical" == "$path" ]] || die "$path is not canonical"
-  owner="$(/usr/bin/stat -c %u "$path")"
-  [[ "$owner" == "$secure_owner_uid" ]] || die "$path has unsafe ownership"
-  mode="$(/usr/bin/stat -c %a "$path")"
-  if [[ "${3:-}" == private ]]; then
-    (( (8#$mode & 077) == 0 )) || die "$path must be private"
-  else
-    (( (8#$mode & 022) == 0 )) || die "$path must not be group/world writable"
-  fi
-}
-
-# Stable Platform contract: provider-api-keys-encrypted-v1
-provider_api_keys_drop_in_is_supported() {
-  local drop_in="$1" line header=0
-  local -A seen=()
-  validate_secure_path "$drop_in" file
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ "$line" =~ ^[[:space:]]*$ || "$line" =~ ^[[:space:]]*# ]] && continue
-    if [[ "$line" == '[Service]' ]]; then
-      (( header == 0 )) || return 1
-      header=1
-      continue
-    fi
-    (( header == 1 )) || return 1
-    case "$line" in
-      LoadCredentialEncrypted=) ;;
-      LoadCredentialEncrypted=CODEX_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-codex.cred) ;;
-      LoadCredentialEncrypted=ANTHROPIC_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-claude.cred) ;;
-      LoadCredentialEncrypted=GEMINI_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-antigravity.cred) ;;
-      LoadCredentialEncrypted=XAI_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-grok.cred) ;;
-      LoadCredentialEncrypted=CURSOR_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-cursor.cred) ;;
-      LoadCredentialEncrypted=OPENROUTER_API_KEY:/var/lib/agent-bridge/credentials/provider-api-key-opencode.cred) ;;
-      EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/codex.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/claude.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/antigravity.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/grok.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/cursor.env|EnvironmentFile=-/var/lib/agent-bridge/provider-api-keys/opencode.env) ;;
-      *) return 1 ;;
-    esac
-    [[ -z "${seen[$line]:-}" ]] || return 1
-    seen[$line]=1
-  done < "$drop_in"
-  (( header == 1 ))
-}
-
-environment_files_are_supported() {
-  local actual="$1" base="$2" provider_files
-  provider_files="/var/lib/agent-bridge/provider-api-keys/codex.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/claude.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/antigravity.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/grok.env (ignore_errors=yes)"$'\n'"/var/lib/agent-bridge/provider-api-keys/cursor.env (ignore_errors=yes)"
-  local provider_files_opencode="$provider_files"$'\n'"/var/lib/agent-bridge/provider-api-keys/opencode.env (ignore_errors=yes)"
-  local actor_files="$defaults_dir/agent-bridge-native-actors (ignore_errors=yes)"
-  local unit="${3:-}" drop_in line expected_provider_files=""
-  if [[ "$unit" == agent-bridge-bot.service || "$unit" == agent-bridge-outward-capacity.service ]]; then
-    drop_in="$systemd_unit_dir/$unit.d/provider-api-keys.conf"
-    if [[ -e "$drop_in" || -L "$drop_in" ]]; then
-      provider_api_keys_drop_in_is_supported "$drop_in" || return 1
-      while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ "$line" == EnvironmentFile=* ]]; then
-          expected_provider_files+=$'\n'"${line#EnvironmentFile=-} (ignore_errors=yes)"
-        fi
-      done < "$drop_in"
-      [[ "$actual" == "$base$expected_provider_files" || "$actual" == "$base"$'\n'"$actor_files$expected_provider_files" ]]
-      return $?
-    fi
-  fi
-  [[ "$actual" == "$base" || "$actual" == "$base"$'\n'"$provider_files" ||
-     "$actual" == "$base"$'\n'"$provider_files_opencode" ||
-     "$actual" == "$base"$'\n'"$actor_files" || "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files" ||
-     "$actual" == "$base"$'\n'"$actor_files"$'\n'"$provider_files_opencode" ]]
-}
-
-# The notification and provider drop-ins are owned by the Platform appliance
-# configuration; the provider file's effective EnvironmentFiles are checked
-# above. Platform's digitalOceanProvider.ts also emits the optional SOUL
-# drop-in. Keep its content pinned here so config drift fails closed rather
-# than allowing an arbitrary systemd override.
-drop_in_paths_are_supported() {
-  local unit="$1" actual="$2" expected
-  [[ -z "$actual" ]] && return 0
-  if [[ "$unit" == agent-bridge-outward-capacity.service ]]; then
-    [[ "$actual" == "$systemd_unit_dir/$unit.d/provider-api-keys.conf" ]] || return 1
-    provider_api_keys_drop_in_is_supported "$actual"
-    return $?
-  fi
-  [[ "$unit" == "agent-bridge-bot.service" ]] || return 1
-  provider_api_keys_drop_in_is_supported "$systemd_unit_dir/$unit.d/provider-api-keys.conf" || return 1
-  expected="$systemd_unit_dir/agent-bridge-bot.service.d/owner-notification.conf $systemd_unit_dir/agent-bridge-bot.service.d/provider-api-keys.conf"
-  if [[ "$actual" == "$systemd_unit_dir/agent-bridge-bot.service.d/agent-bridge-soul.conf $expected" ]]; then
-    local soul_drop_in="$systemd_unit_dir/agent-bridge-bot.service.d/agent-bridge-soul.conf"
-    local expected_soul_drop_in
-    expected_soul_drop_in=$'[Unit]\n# Managed by Agent Bridge Platform prompt configuration v1.\n[Service]\nEnvironment=AGENT_BRIDGE_SOUL_PATH=/etc/agent-bridge/prompt/SOUL.md\nEnvironment=AGENT_BRIDGE_SOUL_MODE=full'
-    validate_secure_path "$soul_drop_in" file
-    [[ "$(/usr/bin/cat "$soul_drop_in")" == "$expected_soul_drop_in" ]]
-    return $?
-  fi
-  [[ "$actual" == "$expected" ]]
-}
 
 
 converge_deployer_autonomy_config() {
@@ -695,355 +1114,7 @@ if (( test_mode == 0 || release_mode == 1 )); then
 fi
 [[ -z "$rollout_restore_sha256" || "$restore_installed_hash" == "$rollout_restore_sha256" ]] || die "pinned rollout-restore SHA-256 mismatch"
 
-declare -A selected_units=()
-for unit in "${units[@]}"; do
-  is_allowed_unit "$unit" || die "unit is not in the compiled allowlist: $unit"
-  [[ -z "${selected_units[$unit]:-}" ]] || die "duplicate selected unit: $unit"
-  selected_units[$unit]=1
-done
-if (( release_mode == 1 ))   && [[ -n "${selected_units[agent-bridge-health.service]:-}" ]]   && [[ ! -f "$release_dir/systemd/agent-bridge-health.service" ]]; then
-  retiring_health=1
-  health_load_state="$("$systemctl_cmd" show agent-bridge-health.service --property=LoadState --value 2>/dev/null || true)"
-  if [[ "$health_load_state" == "not-found" ]]; then
-    health_already_retired=1
-    target_units=()
-    for unit in "${units[@]}"; do [[ "$unit" == "agent-bridge-health.service" ]] || target_units+=("$unit"); done
-    units=("${target_units[@]}")
-    rollback_units=("${target_units[@]}")
-    unset 'selected_units[agent-bridge-health.service]'
-    echo "retired health unit is already absent; reconciling stale rollout inventory"
-  fi
-fi
-# Inventory can be cleaned while systemd still has the canonical retired unit
-# loaded (#1002). Adopt that proven unit into the existing retirement path.
-# Leave it out of rollback_units so recovery cannot resurrect the crash loop.
-if (( release_mode == 1 && retiring_health == 0 )) \
-  && [[ -z "${selected_units[agent-bridge-health.service]:-}" ]] \
-  && [[ ! -f "$release_dir/systemd/agent-bridge-health.service" ]] \
-  && [[ -e "$retired_health_unit" || -L "$retired_health_unit" ]]; then
-  [[ -f "$retired_health_unit" && ! -L "$retired_health_unit" ]] || die "orphaned health unit is not a regular Agent Bridge unit file: $retired_health_unit"
-  health_load_state="$("$systemctl_cmd" show agent-bridge-health.service --property=LoadState --value 2>/dev/null || true)"
-  case "$health_load_state" in
-    not-found)
-      echo "orphaned health unit file is present but not loaded; leaving it untouched"
-      ;;
-    loaded)
-      health_fragment_path="$("$systemctl_cmd" show agent-bridge-health.service --property=FragmentPath --value 2>/dev/null || true)"
-      health_drop_in_paths="$("$systemctl_cmd" show agent-bridge-health.service --property=DropInPaths --value 2>/dev/null || true)"
-      [[ "$health_fragment_path" == "$retired_health_unit" ]] || die "orphaned health unit FragmentPath is not the canonical Agent Bridge unit"
-      [[ -z "$health_drop_in_paths" ]] || die "orphaned health unit has unexpected systemd drop-ins"
-      /usr/bin/grep -F -x -q "User=${runtime_user}" "$retired_health_unit" || die "orphaned health unit owner does not match the rollout runtime user"
-      /usr/bin/grep -E -q '^ExecStart=.*src/index-health\.ts' "$retired_health_unit" || die "orphaned health unit ExecStart is not the retired Agent Bridge health service"
-      selected_units[agent-bridge-health.service]=1
-      units+=("agent-bridge-health.service")
-      retiring_health=1
-      orphan_health_adopted=1
-      echo "adopting orphaned canonical health unit absent from rollout inventory"
-      ;;
-    *)
-      die "orphaned health unit is in an unrecognized load state: ${health_load_state:-unreadable}"
-      ;;
-  esac
-fi
-
-shared_env="$defaults_dir/agent-bridge-shared"
-if [[ -e "$shared_env" ]]; then validate_secure_path "$shared_env" file; fi
-release_env="$defaults_dir/agent-bridge-release"
-validate_secure_path "$release_env" file
-systemd_inventory_dir="$log_dir/systemd-inventory-${expected_commit}-$$"
-/usr/bin/mkdir --mode=0700 -- "$systemd_inventory_dir"
-for inventory_unit in "${units[@]}"; do
-  safe_unit="${inventory_unit%.service}"
-  "$systemctl_cmd" cat "$inventory_unit" > "$systemd_inventory_dir/${safe_unit}.cat" || die "systemd unit cannot be captured: $inventory_unit"
-  "$systemctl_cmd" show "$inventory_unit" --property=FragmentPath --value > "$systemd_inventory_dir/${safe_unit}.fragment-path" || die "systemd FragmentPath cannot be captured: $inventory_unit"
-  "$systemctl_cmd" show "$inventory_unit" --property=DropInPaths --value > "$systemd_inventory_dir/${safe_unit}.drop-in-paths" || die "systemd DropInPaths cannot be captured: $inventory_unit"
-  "$systemctl_cmd" show "$inventory_unit" --property=EnvironmentFiles --value > "$systemd_inventory_dir/${safe_unit}.environment-files" || die "systemd EnvironmentFiles cannot be captured: $inventory_unit"
-  expected_fragment_path="$systemd_unit_dir/$inventory_unit"
-  actual_fragment_path="$(/usr/bin/cat "$systemd_inventory_dir/${safe_unit}.fragment-path")"
-  [[ "$actual_fragment_path" == "$expected_fragment_path" ]] || die "FragmentPath mismatch for $inventory_unit"
-  actual_drop_in_paths="$(/usr/bin/cat "$systemd_inventory_dir/${safe_unit}.drop-in-paths")"
-  drop_in_paths_are_supported "$inventory_unit" "$actual_drop_in_paths" || die "unexpected systemd drop-in for $inventory_unit"
-done
-{
-  for inventory_file in "$systemd_inventory_dir"/*; do
-    /usr/bin/sha256sum "$inventory_file"
-  done
-} > "$systemd_inventory_dir/sha256sums"
-/usr/bin/chmod 0600 "$systemd_inventory_dir"/*
-read_env_key() {
-  local file="$1" target_key="$2" line value="$3"
-  [[ -e "$file" ]] || { resolved_env_value="$value"; return 0; }
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
-    if [[ "$line" == "$target_key="* ]]; then
-      value="${line#*=}"
-      [[ -n "$value" && "$value" != *[[:space:]\"\'\\\$]* ]] || die "unsupported or empty $target_key in $file"
-    fi
-  done < "$file"
-  resolved_env_value="$value"
-}
-
-declare -A discovered_databases=()
-declare -A unit_databases=()
-declare -A unit_roles=()
-for unit in "${units[@]}"; do
-  unit_env="$defaults_dir/${unit%.service}"
-  validate_secure_path "$unit_env" file
-  expected_environment_files="$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$unit_env (ignore_errors=no)"
-  actual_environment_files="$("$systemctl_cmd" show "$unit" --property=EnvironmentFiles --value)"
-  environment_files_are_supported "$actual_environment_files" "$expected_environment_files" "$unit" || die "effective EnvironmentFiles mismatch for $unit"
-  db_key=DB_PATH
-  [[ "$unit" == "agent-bridge-health.service" ]] && db_key=HEALTH_DB_PATH
-  explicit_environment="$("$systemctl_cmd" show "$unit" --property=Environment --value)"
-  [[ " $explicit_environment " != *" $db_key="* ]] || die "explicit systemd $db_key override is unsupported for $unit"
-  if (( release_mode == 1 )); then
-    [[ " $explicit_environment " != *" BRIDGE_CURRENT_RELEASE_DIR="* ]] || die "explicit systemd BRIDGE_CURRENT_RELEASE_DIR override is unsupported for $unit"
-    resolved_env_value=""
-    read_env_key "$shared_env" BRIDGE_CURRENT_RELEASE_DIR ""
-    read_env_key "$release_env" BRIDGE_CURRENT_RELEASE_DIR "$resolved_env_value"
-    inherited_release_pointer="$resolved_env_value"
-    read_env_key "$unit_env" BRIDGE_CURRENT_RELEASE_DIR "$inherited_release_pointer"
-    [[ "$resolved_env_value" == "$current_pointer" ]] || die "active release pointer mismatch for $unit"
-  fi
-  resolved_env_value=""
-  read_env_key "$shared_env" "$db_key" ""
-  read_env_key "$release_env" "$db_key" "$resolved_env_value"
-  inherited_value="$resolved_env_value"
-  read_env_key "$unit_env" "$db_key" "$inherited_value"
-  discovered="$resolved_env_value"
-  [[ "$discovered" == /* ]] || die "$unit would use a missing, relative, or defaulted $db_key"
-  if [[ "$unit" == "agent-bridge-health.service" && ! -f "$discovered" && -n "$legacy_health_database" ]]; then
-    [[ ! -e "$discovered" && ! -L "$discovered" ]] || die "health database target is occupied by a non-regular path: $discovered"
-    [[ "$legacy_health_database" == /* && -f "$legacy_health_database" && ! -L "$legacy_health_database" ]] || die "legacy health database is missing or symlinked: $legacy_health_database"
-    health_relocation_source="$legacy_health_database"
-    health_relocation_target="$discovered"
-    discovered="$legacy_health_database"
-  fi
-  [[ -f "$discovered" && ! -L "$discovered" ]] || die "missing database or symlinked database for $unit: $discovered"
-  canonical="$(/usr/bin/realpath -e "$discovered")"
-  [[ "$canonical" == "$discovered" ]] || die "database path for $unit is not canonical: $discovered"
-  unit_databases[$unit]="$canonical"
-  case "$unit" in
-    agent-bridge-health.service) unit_roles[$unit]=health ;;
-    agent-bridge-discord-interactive.service|agent-bridge-slack-interactive.service)
-      # New shared surface installations use the interactive role. Retired
-      # standalone role DBs are not copied into the shared database.
-      case "$canonical" in
-        */interactive/bridge.sqlite|*/interactive.sqlite) unit_roles[$unit]=interactive ;;
-        *) [[ "$unit" == "agent-bridge-discord-interactive.service" ]] && unit_roles[$unit]=discord || unit_roles[$unit]=slack ;;
-      esac ;;
-
-    agent-bridge-bot.service|agent-bridge-interactive.service|agent-bridge-outward-capacity.service) unit_roles[$unit]=interactive ;;
-    *) unit_roles[$unit]=shared ;;
-  esac
-  discovered_databases[$canonical]=1
-done
-# Operator-enrolled remote MCP is an auxiliary writer of the existing interactive
-# database. Keep it outside the fixed database inventory but inside containment.
-remote_mcp_unit=agent-bridge-remote-mcp.service
-remote_mcp_installed=0
-remote_mcp_enabled=0
-remote_mcp_fragment="$systemd_unit_dir/$remote_mcp_unit"
-if [[ -e "$remote_mcp_fragment" || -L "$remote_mcp_fragment" ]]; then
-  (( release_mode == 1 )) || die "remote MCP requires guarded release rollout"
-  validate_secure_path "$remote_mcp_fragment" file
-  remote_mcp_parent="$("$systemctl_cmd" show "$remote_mcp_unit" --property=PartOf --value)"
-  case "$remote_mcp_parent" in
-    agent-bridge-interactive.service|agent-bridge-discord-interactive.service|agent-bridge-slack-interactive.service) ;;
-    *) die "remote MCP has unsupported parent" ;;
-  esac
-  [[ "${selected_units[$remote_mcp_parent]:-}" == 1 && "${unit_roles[$remote_mcp_parent]:-}" == interactive ]] ||
-    die "remote MCP must share a selected standalone interactive database"
-  remote_mcp_template="$active_release_dir/systemd/$remote_mcp_unit"
-  [[ -f "$remote_mcp_template" ]] || remote_mcp_template="$release_dir/systemd/$remote_mcp_unit"
-  [[ -f "$remote_mcp_template" ]] || die "remote MCP template unavailable"
-  expected_remote_mcp="$(/usr/bin/sed -e "s|BRIDGE_MCP_PARENT_UNIT|$remote_mcp_parent|g" -e "s|BRIDGE_MCP_PARENT_DEFAULTS|${remote_mcp_parent%.service}|g" -e "s|BRIDGE_MCP_CURRENT_POINTER|$current_pointer|g" -e "s|BRIDGE_USER|$runtime_user|g" "$remote_mcp_template")"
-  [[ "$(< "$remote_mcp_fragment")" == "$expected_remote_mcp" ]] || die "remote MCP unit differs from supported template"
-  [[ "$("$systemctl_cmd" show "$remote_mcp_unit" --property=FragmentPath --value)" == "$remote_mcp_fragment" &&
-     -z "$("$systemctl_cmd" show "$remote_mcp_unit" --property=DropInPaths --value)" &&
-     "$("$systemctl_cmd" show "$remote_mcp_unit" --property=User --value)" == "$runtime_user" ]] || die "remote MCP systemd ownership or overrides mismatch"
-  remote_mcp_env="$defaults_dir/agent-bridge-remote-mcp"
-  validate_secure_path "$remote_mcp_env" file
-  expected_remote_env="$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$defaults_dir/${remote_mcp_parent%.service} (ignore_errors=no)"$'\n'"$remote_mcp_env (ignore_errors=no)"
-  [[ "$("$systemctl_cmd" show "$remote_mcp_unit" --property=EnvironmentFiles --value)" == "$expected_remote_env" ]] ||
-    die "remote MCP EnvironmentFiles mismatch"
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    case "$line" in
-      ''|\#*|BRIDGE_MCP_HTTP_CONFIG=/*|BRIDGE_ACP_WORKSPACE_ROOT=/*) ;;
-      *) die "unsupported remote MCP defaults assignment" ;;
-    esac
-  done < "$remote_mcp_env"
-  for key in BRIDGE_MCP_HTTP_CONFIG BRIDGE_ACP_WORKSPACE_ROOT; do
-    read_env_key "$remote_mcp_env" "$key" ""
-    [[ "$resolved_env_value" == /* ]] || die "remote MCP requires explicit $key"
-  done
-  remote_mcp_installed=1
-  if "$systemctl_cmd" is-enabled --quiet "$remote_mcp_unit"; then remote_mcp_enabled=1; fi
-fi
-# The outward worker shares its interactive owner's DB; its service identity
-# cannot introduce another database or independently change its schema role.
-if [[ -n "${selected_units[agent-bridge-outward-capacity.service]:-}" ]]; then
-  capacity_owner=""
-  if [[ -n "${selected_units[agent-bridge-interactive.service]:-}" ]]; then
-    capacity_owner="agent-bridge-interactive.service"
-  elif [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]]; then
-    capacity_owner="agent-bridge-bot.service"
-  fi
-  [[ -n "$capacity_owner" &&
-     "${unit_databases[agent-bridge-outward-capacity.service]}" == "${unit_databases[$capacity_owner]}" ]] ||
-    die "outward worker must share the selected interactive database"
-fi
-if (( retiring_health == 1 && health_already_retired == 0 )); then
-  retired_health_database="${unit_databases[agent-bridge-health.service]:-}"
-  [[ -n "$retired_health_database" ]] || die "legacy health unit has no resolved database"
-  retired_health_database_present=1
-fi
-if (( orphan_health_adopted == 1 )); then
-  [[ -n "$retired_health_database" ]] || die "orphaned health unit has no resolved database"
-  for adopted_unit in "${!unit_databases[@]}"; do
-    [[ "$adopted_unit" == "agent-bridge-health.service" ]] && continue
-    [[ "${unit_databases[$adopted_unit]}" != "$retired_health_database" ]] || die "orphaned health database is still selected by an active unit: $retired_health_database"
-  done
-  health_database_allowlisted=0
-  for database in "${databases[@]}"; do
-    [[ "$database" == "$retired_health_database" ]] && health_database_allowlisted=1
-  done
-  if (( health_database_allowlisted == 0 )); then
-    databases+=("$retired_health_database")
-    echo "orphaned health database was absent from rollout inventory; backing it up before retirement path=$retired_health_database"
-  fi
-fi
-
-# The interactive service may own a second production database for the
-# autonomy runtime (issue #498). Resolve it from the same validated
-# EnvironmentFile chain as its primary DB_PATH, but never require it to
-# already exist: a freshly provisioned host may have the env var configured
-# before the file has been bootstrapped. autonomy_bootstrap_path stays empty
-# whenever the key is unset (requirement 6: single-DB behavior is an exact
-# no-op) or the file already exists (it then flows through as an ordinary
-# already-present database).
-declare -A unit_autonomy_databases=()
-autonomy_bootstrap_path=""
-autonomy_unit=""
-if [[ -n "${selected_units[agent-bridge-interactive.service]:-}" ]]; then
-  autonomy_unit="agent-bridge-interactive.service"
-elif [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]]; then
-  autonomy_unit="agent-bridge-bot.service"
-fi
-if [[ -n "$autonomy_unit" ]]; then
-  autonomy_unit_env="$defaults_dir/${autonomy_unit%.service}"
-  autonomy_key=AGENT_BRIDGE_AUTONOMY_DB_PATH
-  autonomy_explicit_environment="$("$systemctl_cmd" show "$autonomy_unit" --property=Environment --value)"
-  [[ " $autonomy_explicit_environment " != *" $autonomy_key="* ]] || die "explicit systemd $autonomy_key override is unsupported for $autonomy_unit"
-  resolved_env_value=""
-  read_env_key "$shared_env" "$autonomy_key" ""
-  read_env_key "$release_env" "$autonomy_key" "$resolved_env_value"
-  autonomy_inherited_value="$resolved_env_value"
-  read_env_key "$autonomy_unit_env" "$autonomy_key" "$autonomy_inherited_value"
-  autonomy_candidate="$resolved_env_value"
-  if [[ -n "$autonomy_candidate" ]]; then
-    [[ "$autonomy_candidate" == /* && "$autonomy_candidate" != *[[:space:]]* ]] || die "$autonomy_unit would use an invalid $autonomy_key"
-    if [[ -e "$autonomy_candidate" || -L "$autonomy_candidate" ]]; then
-      [[ -f "$autonomy_candidate" && ! -L "$autonomy_candidate" ]] || die "missing database or symlinked database for $autonomy_unit autonomy path: $autonomy_candidate"
-      autonomy_canonical="$(/usr/bin/realpath -e "$autonomy_candidate")"
-      [[ "$autonomy_canonical" == "$autonomy_candidate" ]] || die "autonomy database path for $autonomy_unit is not canonical: $autonomy_candidate"
-      [[ -z "${discovered_databases[$autonomy_canonical]:-}" ]] || die "autonomy database duplicates another managed database: $autonomy_canonical"
-      unit_autonomy_databases[$autonomy_unit]="$autonomy_canonical"
-      discovered_databases[$autonomy_canonical]=1
-    else
-      [[ -z "${discovered_databases[$autonomy_candidate]:-}" ]] || die "autonomy database duplicates another managed database: $autonomy_candidate"
-      autonomy_bootstrap_path="$autonomy_candidate"
-      unit_autonomy_databases[$autonomy_unit]="$autonomy_bootstrap_path"
-      discovered_databases[$autonomy_bootstrap_path]=1
-    fi
-  fi
-fi
-
-if (( health_already_retired == 1 )); then
-  target_databases=()
-  for database in "${databases[@]}"; do
-    if [[ -z "${discovered_databases[$database]:-}" ]] && [[ "$database" == "$legacy_health_database" || "$database" == */health/health.sqlite || "$database" == */.data-health/health.sqlite ]]; then
-      [[ -z "$retired_health_config_database" ]] || die "multiple stale health database inventory entries remain after retired health unit disappeared"
-      retired_health_config_database="$database"
-      echo "removing retired health database from active rollout inventory path=$database"
-      continue
-    fi
-    target_databases+=("$database")
-  done
-  databases=("${target_databases[@]}")
-
-  stale_health_candidates=()
-  [[ -z "$retired_health_config_database" ]] || stale_health_candidates+=("$retired_health_config_database")
-  if [[ -n "$legacy_health_database" && "$legacy_health_database" != "$retired_health_config_database" ]]; then
-    stale_health_candidates+=("$legacy_health_database")
-  fi
-  for database in "${stale_health_candidates[@]}"; do
-    [[ "$database" == /* && "$database" != *[[:space:]]* ]] || die "retired health database path is invalid: $database"
-    if [[ -e "$database" || -L "$database" ]]; then
-      [[ -f "$database" && ! -L "$database" ]] || die "retired health database is unsafe: $database"
-      canonical="$(/usr/bin/realpath -e "$database")"
-      [[ "$canonical" == "$database" ]] || die "retired health database path is not canonical: $database"
-      [[ -z "${discovered_databases[$canonical]:-}" ]] || die "retired health database is still selected by an active unit: $canonical"
-      if (( retired_health_database_present == 1 )) && [[ "$retired_health_database" != "$canonical" ]]; then
-        die "multiple surviving retired health databases require manual review"
-      fi
-      retired_health_database="$canonical"
-      retired_health_database_present=1
-    elif [[ -z "$retired_health_database" ]]; then
-      retired_health_database="$database"
-    fi
-  done
-
-  if (( retired_health_database_present == 1 )); then
-    databases+=("$retired_health_database")
-    unit_databases[agent-bridge-health.service]="$retired_health_database"
-    unit_roles[agent-bridge-health.service]=health
-    discovered_databases[$retired_health_database]=1
-    echo "retired health database remains; backing it up before retirement path=$retired_health_database"
-  elif [[ -n "$retired_health_database" ]]; then
-    echo "retired health database is already absent; removing stale inventory path=$retired_health_database"
-  fi
-fi
-
-declare -A canonical_databases=()
-for database_index in "${!databases[@]}"; do
-  database="${databases[$database_index]}"
-  [[ "$database" == /* && "$database" != *[[:space:]]* ]] || die "database allowlist entries must be canonical absolute paths without whitespace"
-  if [[ -n "$health_relocation_target" && "$database" == "$health_relocation_target" ]]; then
-    [[ -n "$health_relocation_source" ]] || die "health relocation source is unavailable"
-    databases[$database_index]="$health_relocation_source"
-    database="$health_relocation_source"
-  fi
-  if [[ -n "$autonomy_bootstrap_path" && "$database" == "$autonomy_bootstrap_path" ]]; then
-    # Not yet on disk — accept it into the allowlist bijection without an
-    # existence check, but keep it out of the databases[] array that
-    # preflight inspect/backup/build_db_args iterate until the sanctioned
-    # bootstrap call (after containment) actually creates it.
-    [[ -z "${canonical_databases[$database]:-}" ]] || die "duplicate database allowlist entry: $database"
-    canonical_databases[$database]=1
-    unset 'databases[database_index]'
-    continue
-  fi
-  [[ -f "$database" && ! -L "$database" ]] || die "missing database or symlinked database: $database"
-  canonical="$(/usr/bin/realpath -e "$database")"
-  [[ "$canonical" == "$database" ]] || die "database path is not canonical: $database"
-  [[ -z "${canonical_databases[$canonical]:-}" ]] || die "duplicate database allowlist entry: $database"
-  canonical_databases[$canonical]=1
-done
-(( ${#canonical_databases[@]} == ${#discovered_databases[@]} )) || die "configured and discovered database inventory counts differ"
-for database in "${!canonical_databases[@]}"; do [[ -n "${discovered_databases[$database]:-}" ]] || die "extra configured database not selected by any unit: $database"; done
-for database in "${!discovered_databases[@]}"; do [[ -n "${canonical_databases[$database]:-}" ]] || die "discovered database missing from root allowlist: $database"; done
-backup_database_inventory=("${databases[@]}")
-recovery_db_args=()
-for database in "${backup_database_inventory[@]}"; do recovery_db_args+=(--db "$database"); done
-for unit in "${!unit_databases[@]}"; do recovery_db_args+=(--resolving-unit "${unit_databases[$unit]}=$unit"); done
-for unit in "${!unit_databases[@]}"; do recovery_db_args+=(--database-role "${unit_databases[$unit]}=${unit_roles[$unit]}"); done
-
-if [[ -n "$autonomy_bootstrap_path" ]]; then
-  autonomy_parent_dir="$(/usr/bin/dirname -- "$autonomy_bootstrap_path")"
-  [[ -d "$autonomy_parent_dir" && ! -L "$autonomy_parent_dir" && "$(/usr/bin/realpath -e "$autonomy_parent_dir")" == "$autonomy_parent_dir" ]] \
-    || die "$autonomy_unit autonomy database parent directory is missing or unsafe: $autonomy_parent_dir"
-fi
+discover_rollout_inventory "$log_dir/systemd-inventory-${expected_commit}-$$"
 
 run_as_runtime() {
   "$runuser_cmd" --user "$runtime_user" -- "$@" {restore_fd}<&-

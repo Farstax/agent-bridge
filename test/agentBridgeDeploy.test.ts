@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import { afterEach } from "vitest";
-import { cleanupRoots, createFixture, helperPath } from "./support/rolloutFixture";
+import { cleanupRoots, createFixture, helperPath, useLegacyBotInventory } from "./support/rolloutFixture";
 
 const DEPLOYER = "scripts/agent-bridge-deploy.py";
 const COMMIT = "1".repeat(40);
@@ -135,8 +135,84 @@ else: raise AssertionError("loader executed source not matching the required pin
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("retains both owner locks through a surviving real staging subprocess after the parent is killed", () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-stage-lock-owner-"));
+    const release = makeRelease();
+    const probe = String.raw`
+import importlib.util, os, sys, subprocess, time
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("agent_bridge_deploy",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+root=Path(sys.argv[2]); archive=Path(sys.argv[3]); commit=sys.argv[4]
+locks=[root/"agent-bridge-deploy.lock",root/"agent-bridge-rollout.lock"]
+release_root=root/"releases"; release_root.mkdir()
+entered=root/"stage-entered"; resume=root/"stage-resume"
+helper=root/"release-stage.py"
+source=Path("scripts/release-stage.py").read_text()
+gate=f"""
+    import time
+    Path({str(entered)!r}).write_text(str(os.getpid()))
+    deadline=time.monotonic()+8
+    while not Path({str(resume)!r}).exists():
+        if time.monotonic()>deadline: raise RuntimeError("fixture stage wait timed out")
+        time.sleep(0.02)
+"""
+helper.write_text(source.replace('if __name__ == "__main__":','if __name__ == "__main__":'+gate,1))
+owner_code=r"""
+import importlib.util, sys
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("agent_bridge_deploy",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+archive,release_root,helper,deploy,rollout=map(Path,sys.argv[2:])
+commit,sha,_=m.validate_archive(archive,None,m.datetime.now(m.timezone.utc),False,stage_helper=helper)
+with m._deployment_lock_descriptor(deploy,False) as deploy_fd:
+    with m._deployment_lock_descriptor(rollout,False) as rollout_fd:
+        m.stage_verified_archive(archive,commit,sha,release_root,helper,False,lock_fds=(deploy_fd,rollout_fd))
+"""
+owner=subprocess.Popen([sys.executable,"-c",owner_code,sys.argv[1],str(archive),str(release_root),str(helper),*[str(path) for path in locks]],stdout=subprocess.DEVNULL)
+def wait_for(predicate,what):
+    deadline=time.monotonic()+6
+    while not predicate():
+        if time.monotonic()>deadline: raise AssertionError(what)
+        time.sleep(0.02)
+try:
+    wait_for(entered.exists,"actual stage child did not start")
+    owner.kill(); owner.wait(timeout=5)
+    for path in locks:
+        try:
+            with m._deployment_lock_descriptor(path,False,blocking=False): pass
+        except BlockingIOError: pass
+        else: raise AssertionError("surviving stage child lost owner lock: "+path.name)
+finally:
+    if owner.poll() is None: owner.kill(); owner.wait(timeout=5)
+    resume.touch()
+    wait_for(lambda:(release_root/f".{commit}.staging-provenance.json").is_file(),"actual stage child did not finish")
+    def both_unlocked():
+        try:
+            with m._deployment_lock_descriptor(locks[0],False,blocking=False):
+                with m._deployment_lock_descriptor(locks[1],False,blocking=False): return True
+        except BlockingIOError: return False
+    wait_for(both_unlocked,"stage child did not release owner locks")
+print("real stage child retained both owner locks")
+`;
+    try {
+      const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT], {
+        encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("real stage child retained both owner locks");
+    } finally {
+      const staged = join(root, "releases", COMMIT);
+      if (existsSync(staged)) execFileSync("chmod", ["-R", "u+w", staged]);
+      rmSync(root, { recursive: true, force: true }); rmSync(release.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   it("binds the private receipt to the exact prior artifact, helper cohort, profile and both existing lock descriptors", () => {
     const release = makeRelease(COMMIT, true);
+    const candidate = makeRelease("a".repeat(40), true);
+    const systemdFixture = createFixture();
+    useLegacyBotInventory(systemdFixture);
     const root = mkdtempSync(join(tmpdir(), "bridge-owner-foundation-"));
     const probe = String.raw`
 import importlib.util, os, sys, json, stat, shutil, hashlib, subprocess
@@ -144,6 +220,9 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("agent_bridge_deploy", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 root=Path(sys.argv[2]); archive=Path(sys.argv[3]); previous=sys.argv[4]; archive_sha=sys.argv[5]
+candidate=Path(sys.argv[6]); candidate_sha=sys.argv[7]; systemd_root=Path(sys.argv[8])
+os.environ["AGENT_BRIDGE_ROLLOUT_TEST_ROOT"]=str(systemd_root)
+
 # The fixture uses the caller's own UID in place of installed root ownership.
 # Real files, prior-stage verification, hashes, locks and receipt operations.
 def fixture_private_file(path, executable):
@@ -154,7 +233,7 @@ m.validate_private_file=fixture_private_file
 etc=root/"etc"; etc.mkdir(mode=0o700)
 releases=root/"releases"; releases.mkdir()
 backup=root/"backup"; backup.mkdir()
-logs=root/"logs"; logs.mkdir()
+logs=root/"logs"; logs.mkdir(mode=0o700)
 data=root/"data"; data.mkdir(mode=0o750)
 locks=root/"run"; locks.mkdir()
 m.DEPLOY_LOCK=locks/"agent-bridge-deploy.lock"; m.ROLLOUT_LOCK=locks/"agent-bridge-rollout.lock"
@@ -167,9 +246,12 @@ stage.stage(archive,releases,previous,archive_sha,archive.stat().st_size)
 m.HELPER_REFRESH_MAP=tuple((relative,str(root/Path(installed).name),pin) for relative,installed,pin in m.HELPER_REFRESH_MAP)
 for relative,installed,pin in m.HELPER_REFRESH_MAP:
     shutil.copy2(releases/previous/relative,installed); Path(installed).chmod(0o700)
-dbs=[data/"interactive.sqlite",data/"autonomy.sqlite"]
-for db in dbs: db.write_bytes(b"fixture"); db.chmod(0o600)
+dbs=[Path(sys.argv[9]),Path(sys.argv[10])]
 units=["agent-bridge-bot.service","agent-bridge-outward-capacity.service"]
+defaults=systemd_root/"etc/default"
+(defaults/"agent-bridge-release").write_text(f"BRIDGE_CURRENT_RELEASE_DIR={releases/'current'}\n")
+(defaults/"agent-bridge-bot").write_text(f"DB_PATH={dbs[0]}\nAGENT_BRIDGE_AUTONOMY_DB_PATH={dbs[1]}\n")
+(defaults/"agent-bridge-outward-capacity").write_text(f"DB_PATH={dbs[0]}\n")
 values={"release_root":str(releases),"current_pointer":str(releases/"current"),
         "environment":"fixture","runtime_user":"agentbridge","node_bin":str(Path(sys.executable).resolve()),
         "backup_dir":str(backup),"log_dir":str(logs),"release_stage_sha256":m.digest(m.RELEASE_STAGE_HELPER)}
@@ -221,8 +303,37 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         denied(wrong.read,"both exact rollout locks required")
         denied(lambda:owner.begin(previous,"a"*40,"b"*64,list(reversed(roles))),"physical rollout inventory differs")
         assert owner.read() is None
+        # Actual existing archive-stream validation, staging and the shared
+        # shell readback; no receipt, pointer, DB or helper effects.
+        candidate_commit,candidate_digest,_=m.validate_archive(candidate,None,m.datetime.now(m.timezone.utc),False,stage_helper=m.RELEASE_STAGE_HELPER)
+        assert candidate_commit=="a"*40 and candidate_digest==candidate_sha
+        # A pre-floor shell is never sourced (it would execute top-level).
+        old_release=root/"pre-floor"; old_scripts=old_release/"scripts"; old_scripts.mkdir(parents=True)
+        old_helper=old_scripts/"rollout-agent-bridge.sh"
+        old_helper.write_text(f"#!/usr/bin/env bash\ntouch {root/'unsafe-source-effect'}\n")
+        old_helper.chmod(0o555); old_scripts.chmod(0o555); old_release.chmod(0o555)
+        try:
+            denied(lambda:m.managed_inventory_source(old_release),"compatibility floor")
+            assert not (root/"unsafe-source-effect").exists()
+        finally:
+            old_release.chmod(0o755); old_scripts.chmod(0o755); old_helper.chmod(0o755)
+        os.environ["FAKE_ENVIRONMENT_FILES_MODE"]="extra"
+        denied(lambda:m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest),"effective inventory readback refused")
+        del os.environ["FAKE_ENVIRONMENT_FILES_MODE"]
+        assert owner.read() is None and os.readlink(releases/"current")==previous
+        prepared=m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest)
+        assert prepared["previousCommit"]==previous and prepared["roles"]==roles
+        assert prepared["resolvingUnits"]=={str(dbs[0]):units,str(dbs[1]):[units[0]]}
+        assert prepared["primaryByUnit"]=={unit:str(dbs[0]) for unit in units}
+        assert prepared["autonomyByUnit"]=={units[0]:str(dbs[1])}
+        assert prepared["auxiliaryUnits"]==[]
+        assert owner.read() is None and os.readlink(releases/"current")==previous
+        assert (releases/candidate_commit/"manifest.json").is_file()
+        assert m.digest(m.ROLLOUT_CONFIG)==profile["configSha256"] and helper.read_bytes()==original
+        assert "systemctl:stop" not in (systemd_root/"actions.log").read_text()
         receipt=owner.begin(previous,"a"*40,"b"*64,roles)
         assert receipt["phase"]=="draining"
+        denied(lambda:m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest),"interrupted rollout must recover")
         assert receipt["roles"]==[{"databaseIndex":0,"role":"interactive"},{"databaseIndex":1,"role":"interactive"}]
         assert owner.path.stat().st_mode&0o777==0o644
         manifest=owner.private_manifest()
@@ -263,15 +374,19 @@ with m._deployment_lock_descriptor(m.ROLLOUT_LOCK,False,blocking=False): pass
 print("fixed prior cohort, private receipt and inherited lock verified")
 `;
     try {
-      const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT, release.releaseSha], {
+      const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT, release.releaseSha,
+        candidate.archive, candidate.releaseSha, systemdFixture.root, systemdFixture.dbPaths[3], systemdFixture.dbPaths[0]], {
         encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
       expect(result.stdout).toContain("fixed prior cohort, private receipt and inherited lock verified");
     } finally {
-      const staged = join(root, "releases", COMMIT);
-      if (existsSync(staged)) execFileSync("chmod", ["-R", "u+w", staged]);
+      for (const commit of [COMMIT, "a".repeat(40)]) {
+        const staged = join(root, "releases", commit);
+        if (existsSync(staged)) execFileSync("chmod", ["-R", "u+w", staged]);
+      }
       rmSync(root, { recursive: true, force: true }); rmSync(release.root, { recursive: true, force: true });
+      rmSync(candidate.root, { recursive: true, force: true });
     }
   }, 15_000);
 
@@ -931,9 +1046,69 @@ else:
   });
 
   it("uses the validated staging helper for the production staging invocation", () => {
-    const source = readFileSync(DEPLOYER, "utf8");
-    expect(source).toContain('"/usr/bin/python3", str(stage_helper)');
-    expect(source).not.toContain('str(staging_helper)');
+    const probe = String.raw`
+import importlib.util, sys
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("agent_bridge_deploy",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+archive=Path("/fixture/archive.tar.gz"); release=Path("/fixture/releases")
+commit="a"*40; artifact="b"*64; stage=m.RELEASE_STAGE_HELPER
+calls=[]; validated=[]
+# Only external privileged IO boundaries are stubbed. The real production
+# _run_deployment must choose the same validated helper and call the shared
+# stage owner; a test of stage_verified_archive alone could miss caller drift.
+m.os.geteuid=lambda:0
+for key in list(m.os.environ):
+    if key.startswith(("AGENT_BRIDGE_DEPLOY_TEST","AGENT_BRIDGE_RELEASE_STAGE_TEST")):
+        del m.os.environ[key]
+m.os.environ.pop("AGENT_BRIDGE_DEPLOY_VALIDATE_ONLY",None)
+m.validate_private_file=lambda path,executable: None
+m.validate_private_helper=lambda path: validated.append(path)
+m.verify_runtime_sudo=lambda config: None
+m.configured_value=lambda config,key: {"environment":"fixture","release_root":str(release)}[key]
+def validate(path,approval,now,production,environment,helper):
+    assert path==archive and approval is None and production and environment=="fixture"
+    assert helper==stage and helper in validated
+    calls.append("validated")
+    return commit,artifact,None
+m.validate_archive=validate
+def admission(*args):
+    assert args==(archive,commit,artifact,release,True)
+    calls.append("admitted")
+def bound(helper,path,sha,production):
+    assert (helper,path,sha,production)==(stage,archive,artifact,True)
+    calls.append("bound")
+    return ["--max-archive-bytes","123"]
+def run(command,**options):
+    assert calls==["validated","admitted","bound"]
+    assert command==["/usr/bin/python3",str(stage),"--archive",str(archive),
+        "--release-root",str(release),"--expected-commit",commit,"--archive-sha256",artifact,
+        "--max-archive-bytes","123"]
+    assert options=={"check":True,"env":None,"pass_fds":()}
+    calls.append("stage")
+m.admit_staging=admission; m.snapshot_limit_args=bound; m.subprocess.run=run
+def refresh(root,config):
+    assert root==release/commit and calls[-1]=="stage"
+    calls.append("refresh")
+m.refresh_privileged_helpers=refresh
+class Worker:
+    stdout=[]
+    def __enter__(self): return self
+    def __exit__(self,*_): pass
+    def wait(self): return 0
+def rollout(command,**options):
+    assert command==["/usr/local/sbin/rollout-agent-bridge","--expected-commit",commit]
+    assert options["env"]["AGENT_BRIDGE_DEPLOYER_MODE"]=="1"
+    calls.append("rollout")
+    return Worker()
+m.subprocess.Popen=rollout
+assert m._run_deployment(archive,None)==f"deployed {commit} {artifact}"
+assert calls==["validated","admitted","bound","stage","refresh","rollout"]
+print("verified production staging command")
+`;
+    const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER)], { encoding: "utf8" });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("verified production staging command");
   });
 
   it("runs the one-command fixture deployment without an external evidence file", () => {

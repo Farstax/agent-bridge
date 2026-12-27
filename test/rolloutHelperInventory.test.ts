@@ -33,6 +33,71 @@ import {
 afterEach(cleanupRoots);
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
+  it("can be sourced for trusted inventory readback without performing any rollout effect", () => {
+    const fixture = createFixture();
+    const result = spawnSync("bash", ["-c", String.raw`
+set +e +u
+umask 022
+trap ':' EXIT
+before_options="$-"; before_trap="$(trap -p EXIT)"
+source "$1"
+[[ "$-" == "$before_options" && "$(umask)" == 0022 && "$(trap -p EXIT)" == "$before_trap" ]] || exit 2
+declare -F managed_rollout_inventory >/dev/null || exit 3
+printf 'sourced only'
+`, "bash", helperPath, "not-a-rollout"], { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root } });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toBe("sourced only");
+    expect(actions(fixture)).toBe("");
+    expect(existsSync(fixture.lockFile)).toBe(false);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+    // Existing Platform legacy adoption verifies these actual source contracts.
+    // The local readonly declaration and equivalent role alternative ordering
+    // preserve its legacy recognition without a source-time assignment.
+    const source = readFileSync(helperPath, "utf8");
+    expect(source).toMatch(/readonly -a ALLOWED_UNITS=\([\s\S]*?\n\s*agent-bridge-bot\.service(?:\s|$)/);
+    expect(source).toMatch(/agent-bridge-bot\.service\|agent-bridge-interactive\.service\)\s+unit_roles\[\$unit\]=interactive/);
+  });
+
+  it("reads exact shared physical slots and autonomy association without starting, stopping or bootstrapping", () => {
+    const fixture = createFixture();
+    const { currentPointer, releaseDir } = prepareImmutableRelease(fixture, fixture.previousCommit);
+    useLegacyBotInventory(fixture);
+    const bot = "agent-bridge-bot.service";
+    const capacity = "agent-bridge-outward-capacity.service";
+    const primary = fixture.dbPaths[3];
+    const autonomy = fixture.dbPaths[0];
+    writeFileSync(join(fixture.envDir, "agent-bridge-bot"), `DB_PATH=${primary}\nAGENT_BRIDGE_AUTONOMY_DB_PATH=${autonomy}\n`, { mode: 0o600 });
+    const units = [bot, capacity];
+    const beforeConfig = readFileSync(fixture.configFile);
+    const beforeDbs = [sha256(primary), sha256(autonomy)];
+    const inventory = (databases: string[], env: Record<string, string> = {}) =>
+      spawnSync("bash", ["-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_inventory "$@"',
+        "bash", helperPath, currentPointer, join(dirname(currentPointer), fixture.previousCommit), releaseDir,
+        "rollout-test", join(fixture.logDir, "managed-readback"), String(units.length), ...units, ...databases],
+        { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root, ...env } });
+    const observed = inventory([primary, autonomy]);
+    expect(observed.status, observed.stdout + observed.stderr).toBe(0);
+    expect(observed.stdout.split("\0").slice(0, -1)).toEqual([
+      "db", primary, bot, "interactive", "db", primary, capacity, "interactive",
+      "autonomy", autonomy, bot, "interactive",
+    ]);
+    rmSync(join(fixture.logDir, "managed-readback"), { recursive: true, force: true });
+    expect(inventory([primary, autonomy], { FAKE_ENVIRONMENT_FILES_MODE: "extra" }).status).not.toBe(0);
+    rmSync(join(fixture.logDir, "managed-readback"), { recursive: true, force: true });
+    expect(inventory([primary]).status).not.toBe(0);
+    rmSync(join(fixture.logDir, "managed-readback"), { recursive: true, force: true });
+    const missing = join(fixture.root, "databases", "missing-autonomy.sqlite");
+    writeFileSync(join(fixture.envDir, "agent-bridge-bot"), `DB_PATH=${primary}\nAGENT_BRIDGE_AUTONOMY_DB_PATH=${missing}\n`, { mode: 0o600 });
+    const refused = inventory([primary, missing]);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toMatch(/compatibility floor.*autonomy/i);
+    expect(existsSync(missing)).toBe(false);
+    expect(readFileSync(fixture.configFile)).toEqual(beforeConfig);
+    expect([sha256(primary), sha256(autonomy)]).toEqual(beforeDbs);
+    expect(actions(fixture)).not.toMatch(/systemctl:(stop|start|reset-failed|daemon-reload|enable|disable)|runuser:/);
+    expect(existsSync(fixture.lockFile)).toBe(false);
+  });
+
   it.each(["missing", "extra", "reordered"])("rejects %s EnvironmentFiles inventory before stopping services", (mode) => {
     const fixture = createFixture();
     prepareImmutableRelease(fixture, fixture.previousCommit);
