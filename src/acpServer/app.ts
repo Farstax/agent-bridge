@@ -11,7 +11,8 @@ import type {
   NewOutwardAcpSession,
   OutwardAcpSessionRecord,
 } from "../repositories/outwardAcpSessionRepository.js";
-import { OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type OutwardWorkstreamControl } from "./execution.js";
+import { OUTWARD_ACP_BUSY_ERROR, OUTWARD_ACP_EXECUTION_ERROR, type OutwardAcpPromptExecutor, type OutwardWorkstreamControl } from "./execution.js";
+import { isRolloutAdmissionRefusal } from "../rolloutAdmissionGate.js";
 import { type AcpCommands } from "./commands.js";
 import { OutwardAttachmentValidationError, stageOutwardAcpAttachments } from "./attachments.js";
 import type { OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
@@ -369,7 +370,14 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
           const session = getKnown(ctx.params);
           const kind = stringParam(ctx.params, "kind", 32);
           if (kind !== "continuation" && kind !== "routine") throw acp.RequestError.invalidParams({ field: "kind" }, "unknown schedule kind");
-          await control.manageSchedule!(session, kind, stringParam(ctx.params, "id"), stringParam(ctx.params, "action", 32));
+          try {
+            await control.manageSchedule!(session, kind, stringParam(ctx.params, "id"), stringParam(ctx.params, "action", 32));
+          } catch (error) {
+            if (isRolloutAdmissionRefusal(error)) {
+              throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "Workspace rollout is in progress", { reason: "workspace_rollout_in_progress" });
+            }
+            throw error;
+          }
           return { accepted: true };
         });
     }

@@ -128,8 +128,11 @@ export function rolloutAllowsAdmission(): boolean {
  * A malformed marker is still present. The SQL scalar and trigger decide each
  * consequential write, including a race after this read. */
 export function rolloutAllowsNativeDispatch(db: Database.Database): boolean {
-  return rolloutAllowsAdmission() &&
-    !db.prepare("SELECT 1 FROM settings WHERE key = ?").get(IDLE_UPGRADE_FENCE_KEY);
+  return rolloutAllowsAdmission() && !hasLegacyRolloutFence(db);
+}
+
+export function hasLegacyRolloutFence(db: Database.Database): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM settings WHERE key = ?").get(IDLE_UPGRADE_FENCE_KEY));
 }
 
 export class RolloutAdmissionError extends Error {

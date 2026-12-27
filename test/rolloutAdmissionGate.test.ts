@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { openDb, type BridgeDb } from "../src/db.js";
 import { requestRunContinuation, claimDueRunContinuation, listRunContinuations, scanRunContinuations } from "../src/runContinuation.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
-import { createScheduledRoutine, requestScheduledRoutineRun, scanScheduledRoutines } from "../src/scheduledRoutines.js";
+import { createScheduledRoutine, listScheduledRoutines, requestScheduledRoutineRun, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { createAutonomousGoal } from "../src/autonomousGoalRuntime.js";
 import { managedRolloutGateFixture } from "./support/managedRolloutGateFixture.js";
 
@@ -300,4 +300,83 @@ it("reads accepted managed receipts through the actual fixed-path runtime with b
     'import { rolloutAllowsAdmission } from "./src/rolloutAdmissionGate.ts"; process.exitCode = rolloutAllowsAdmission() ? 0 : 1;'],
   { stdio: ["ignore", "ignore", "inherit"] });
   expect(await once(child, "exit")).toEqual([0, null]);
+});
+
+it("refuses a routine creator that was waiting for the writer when the receipt closed", async () => {
+  const directory = join(dir, "rollout-transaction");
+  mkdirSync(directory, { mode: 0o755 });
+  publish(dir, accepted);
+  const child = spawn(process.execPath, ["--import", "tsx", "-e", `
+    import {openDb} from "./src/db.ts";
+    import {receiptAllowsAdmission, RolloutAdmissionError} from "./src/rolloutAdmissionGate.ts";
+    import {createScheduledRoutine} from "./src/scheduledRoutines.ts";
+    const db = openDb(process.argv[1]);
+    db.raw.function("bridge_admit", {directOnly:true}, value => {
+      if (!receiptAllowsAdmission(process.argv[2], process.getuid())) throw new RolloutAdmissionError();
+      return value;
+    });
+    process.on("message", id => {
+      process.send("attempting");
+      try {
+        createScheduledRoutine(db, { id, name: "Report", instruction: "Report.", kind: "companion",
+          surfaceIdentity: "telegram:interactive", chatKey: "42", ownerKey: "owner:fixture",
+          timezone: "UTC", enabled: true, createdAt: "2026-12-27T00:00:00.000Z",
+          schedule: { type: "weekly", weekdays: [1], time: "08:00" }, delivery: { chatId: 42, chatType: "private" } });
+        process.send("created");
+      } catch (error) { process.send(error.message); }
+    });
+    process.send("ready");
+  `, join(dir, "fixture.sqlite"), dir], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const exited = once(child, "exit");
+  try {
+    expect((await once(child, "message"))[0]).toBe("ready");
+    db.raw.exec("BEGIN IMMEDIATE");
+    child.send("blocked");
+    expect((await once(child, "message"))[0]).toBe("attempting");
+    publish(dir, { ...accepted, phase: "verifying" });
+    const result = once(child, "message");
+    db.raw.exec("COMMIT");
+    expect((await result)[0]).toBe("workspace_rollout_in_progress");
+    expect(db.getSetting("scheduled-routine:v1:blocked")).toBeNull();
+    publish(dir, accepted);
+    child.send("reopened");
+    expect((await once(child, "message"))[0]).toBe("attempting");
+    expect((await once(child, "message"))[0]).toBe("created");
+    expect(db.getSetting("scheduled-routine:v1:reopened")).not.toBeNull();
+  } finally {
+    if (db.raw.inTransaction) db.raw.exec("ROLLBACK");
+    child.kill();
+    await exited;
+  }
+});
+
+it("keeps legacy routine readback available under a malformed receipt in a nested deferred transaction", () => {
+  const directory = join(dir, "rollout-transaction");
+  mkdirSync(directory, { mode: 0o755 });
+  publish(dir, accepted);
+  const legacy = {
+    id: "legacy", name: "Report", instruction: "Report.", kind: "companion" as const,
+    surfaceIdentity: "telegram:interactive", chatKey: "42", ownerKey: "owner:fixture",
+    timezone: "UTC", enabled: true, createdAt: "2026-12-27T00:00:00.000Z",
+    schedule: { type: "weekly" as const, weekdays: [1], time: "08:00" },
+  };
+  const key = "scheduled-routine:v1:legacy";
+  const raw = JSON.stringify(legacy);
+  db.raw.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run(key, raw);
+  db.raw.function("bridge_admit", { directOnly: true }, value => {
+    if (!receiptAllowsAdmission(dir, uid)) throw new RolloutAdmissionError();
+    return value;
+  });
+  db.raw.transaction(() => {
+    expect(db.getSetting(key)).toBe(raw);
+    publish(dir, "{invalid");
+    expect(listScheduledRoutines(db, legacy.surfaceIdentity)[0].delivery).toEqual({ chatId: 42, chatType: "private" });
+    expect(db.getSetting(key)).toBe(raw);
+    expect(() => createScheduledRoutine(db, { ...legacy, id: "blocked" })).toThrow("workspace_rollout_in_progress");
+    expect(db.getSetting("scheduled-routine:v1:blocked")).toBeNull();
+  }).deferred();
+  expect(db.getSetting(key)).toBe(raw);
+  publish(dir, accepted);
+  expect(listScheduledRoutines(db, legacy.surfaceIdentity)[0].delivery).toEqual({ chatId: 42, chatType: "private" });
+  expect(JSON.parse(db.getSetting(key)!).delivery).toEqual({ chatId: 42, chatType: "private" });
 });

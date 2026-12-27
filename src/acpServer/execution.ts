@@ -58,7 +58,7 @@ import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBind
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 export { OUTWARD_ACP_SURFACE } from "./recovery.js";
 export const OUTWARD_ACP_EXECUTION_ERROR = -32001;
-const OUTWARD_ACP_BUSY_ERROR = -32002;
+export const OUTWARD_ACP_BUSY_ERROR = -32002;
 const REMOTE_STOP_WAIT_MS = 5_000;
 const QUEUE_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const RETAINED_ATTACHMENT_MARKER = QUEUED_ATTACHMENT_MARKER;
