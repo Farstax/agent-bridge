@@ -1645,12 +1645,16 @@ def handoff_unit_is_active(unit: str, production: bool) -> bool:
         return True
 
 
-def require_verified_handoff_quiescence(directory: Path, receipt: dict, production: bool) -> None:
+def verified_handoff_unit(directory: Path, receipt: dict) -> str:
     commit, sha256 = receipt.get("targetCommit"), receipt.get("archiveSha256")
     if (not isinstance(commit, str) or not isinstance(sha256, str)
             or handoff_identity(commit, sha256) != directory.name):
         fail("verified handoff receipt identity mismatch")
-    if handoff_unit_is_active(handoff_unit(commit, sha256), production):
+    return handoff_unit(commit, sha256)
+
+
+def require_verified_handoff_quiescence(directory: Path, receipt: dict, production: bool) -> None:
+    if handoff_unit_is_active(verified_handoff_unit(directory, receipt), production):
         fail("prior verified handoff worker quiescence is unverified")
 
 
@@ -2050,7 +2054,7 @@ def resume_pending_handoff() -> str:
                 fail("pending handoff cannot be safely inventoried")
         if len(pending) + len(recovering) > 1:
             fail("multiple unresolved handoff targets require a bounded recovery audit")
-        if pending or recovering:
+        if pending:
             for directory, result in verified:
                 require_verified_handoff_quiescence(directory, result, production)
         if recovering:
@@ -2224,6 +2228,24 @@ def attempt_fence_recovery(directory: Path, commit: str, sha256: str, production
     try:
         if progress.pop("unreadable", False):
             raise FenceRecoveryRefused("error")
+        unit = handoff_unit(commit, sha256)
+        # The executing handoff may immediately repair its own accepted
+        # fence. An external timer/backstop must wait for the prior exact
+        # worker (including runtime descendants) to be quiescent.
+        self_worker = os.environ.get(DEPLOY_UNIT_ENV) == unit and current_cgroup_has_unit(unit)
+        if not self_worker and handoff_unit_is_active(unit, production):
+            raise FenceRecoveryRefused("readback_pending")
+        # Legacy history may contain a different verified receipt whose unit
+        # has not yet exited. Use only known, durable handoff identities, not
+        # a new process inventory or a second timer-specific recovery owner.
+        for prior in directory.parent.iterdir():
+            if prior == directory or prior.is_symlink() or not prior.is_dir():
+                continue
+            secure_handoff_directory(prior, production)
+            prior_receipt = json.loads(secure_file(prior / "result.json", production))
+            if prior_receipt.get("status") == "verified" and handoff_unit_is_active(
+                    verified_handoff_unit(prior, prior_receipt), production):
+                raise FenceRecoveryRefused("readback_pending")
         sentinel = rollout_sentinel(production)
         if not progress["sentinelRemoved"]:
             artifact, record = accepted_fence_evidence(commit, sentinel, production)

@@ -724,6 +724,55 @@ describe("accepted idle fence release self-heal", () => {
     ]);
   });
 
+  it("does not release a recovering fence while its prior exact worker remains unquiescent", () => {
+    run([
+      "helper.extend(['busy_exhausted', None])",
+      "assert worker().startswith('recovering ')",
+      "unit=module.handoff_unit(commit,sha256)",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE']=unit",
+      "os.environ[module.DEPLOY_UNIT_ENV]=unit",
+      "module.current_cgroup_has_unit=lambda actual:False",
+      "assert module.resume_pending_handoff()==f'recovering {commit} {sha256} detail=readback_pending attempts=2'",
+      "assert module.recover_accepted_handoff(identity)==f'recovering {commit} {sha256} detail=readback_pending attempts=3'",
+      "assert receipt()['status']=='recovering' and receipt()['recoveryAttempts']==3",
+      "assert len(helper_calls)==1 and not cleared and sentinel.exists() and durable.exists()",
+      "assert len(timers())==3",
+      "os.environ.pop('AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE')",
+      "assert module.recover_accepted_handoff(identity)==f'verified {commit} {sha256} detail=fence_recovered attempts=4'",
+      "assert len(helper_calls)==2 and len(cleared)==1 and not durable.exists()",
+    ]);
+  });
+
+  it("defers both external recovery entries while a prior different verified worker is not quiescent", () => {
+    run([
+      "helper.extend(['busy_exhausted',None])",
+      "assert worker().startswith('recovering ')",
+      "prior_commit='b'*40; prior_sha='d'*64",
+      "prior=root/'handoffs'/module.handoff_identity(prior_commit,prior_sha)",
+      "prior.mkdir(mode=0o700)",
+      "module.update_handoff_result(prior,'verified',prior_commit,prior_sha)",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE']=module.handoff_unit(prior_commit,prior_sha)",
+      "assert module.recover_accepted_handoff(identity)==f'recovering {commit} {sha256} detail=readback_pending attempts=2'",
+      "assert module.resume_pending_handoff()==f'recovering {commit} {sha256} detail=readback_pending attempts=3'",
+      "assert len(helper_calls)==1 and not cleared and sentinel.exists() and durable.exists()",
+      "assert len(timers())==3 and receipt()['status']=='recovering'",
+      "os.environ.pop('AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE')",
+      "assert module.resume_pending_handoff()==f'verified {commit} {sha256} detail=fence_recovered attempts=4'",
+    ]);
+  });
+
+  it("preserves immediate fence recovery by the exact executing handoff worker", () => {
+    run([
+      "unit=module.handoff_unit(commit,sha256)",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE']=unit",
+      "os.environ[module.DEPLOY_UNIT_ENV]=unit",
+      "module.current_cgroup_has_unit=lambda actual:actual==unit",
+      "helper.append(None)",
+      "assert worker()==f'verified {commit} {sha256} detail=fence_recovered attempts=1'",
+      "assert len(helper_calls)==1 and len(cleared)==1 and not timers() and not durable.exists()",
+    ]);
+  });
+
   it("re-attempts a recovering receipt from --resume-pending", () => {
     run([
       "helper.extend(['busy_exhausted', None])",
