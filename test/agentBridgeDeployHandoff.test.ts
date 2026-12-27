@@ -597,7 +597,8 @@ describe("accepted idle fence release self-heal", () => {
     "module.release_health_readback = lambda c: health['ok']",
     "helper = []",
     "helper_calls = []",
-    "def fake_helper(c, record):",
+    "def fake_helper(c, archive_sha, record):",
+    "    assert archive_sha == sha256",
     "    helper_calls.append(record)",
     "    return helper.pop(0)",
     "real_helper, real_clear = module.run_fence_recovery_helper, module.clear_rollout_sentinel",
@@ -832,13 +833,32 @@ describe("accepted idle fence release self-heal", () => {
     ]);
   });
 
+  it("does not launch recovery when accepted release provenance is unavailable", () => {
+    run([
+      "conf = root / 'rollout.conf'",
+      "conf.write_text(f'release_root={root}/releases\\nnode_bin={root}/runtime-node\\nlog_dir={logs}\\n')",
+      "module.ROLLOUT_CONFIG = conf",
+      "module.run_fence_recovery_helper = real_helper",
+      "before = len(calls)",
+      "assert worker() == 'raised: fence_recovery_action_required reason=error'",
+      "assert not any(str(root / 'runtime-node') in c for c in calls[before:])",
+      "assert sentinel.exists() and not cleared and durable.exists()",
+    ]);
+  });
+
   it("invokes the release's recover-accepted helper and the guarded sentinel clear, trusting only stable markers", () => {
     run([
       "conf = root / 'rollout.conf'",
       "conf.write_text(f'release_root={root}/releases\\nnode_bin=/usr/bin/node\\nlog_dir={logs}\\n')",
       "module.ROLLOUT_CONFIG = conf",
+      "module.verified_recovery_release = lambda c, sha: root / 'releases' / c",
+      "module.trusted_recovery_node = lambda: pathlib.Path('/usr/bin/node')",
+      "module.validate_private_file = lambda *args: None",
+      "module.staging_module = lambda p: types.SimpleNamespace(node_version_admitted=lambda version: version == '24.22.1')",
       "results = []",
       "def fake_run(argv, **kwargs):",
+      "    if argv[-2:] == ['-p', 'process.versions.node']: return types.SimpleNamespace(stdout='24.22.1')",
+      "    if 'recover-accepted' in argv: assert kwargs['env'] == {'PATH': '/usr/local/bin:/usr/bin:/bin'}",
       "    calls.append(argv)",
       "    return results.pop(0)",
       "module.subprocess.run = fake_run",
@@ -855,7 +875,7 @@ describe("accepted idle fence release self-heal", () => {
       "]",
       "for result, expected in cases:",
       "    results.append(result)",
-      "    assert real_helper(commit, artifact / 'idle-fence-owner.json') == expected, (result, expected)",
+      "    assert real_helper(commit, sha256, artifact / 'idle-fence-owner.json') == expected, (result, expected)",
       "argv = calls[-1]",
       "assert argv[0] == '/usr/bin/node' and argv[1] == f'{root}/releases/{commit}/node_modules/tsx/dist/cli.mjs'",
       "assert argv[2:] == [f'{root}/releases/{commit}/scripts/idle-maintenance.ts', 'recover-accepted', '--identity', str(artifact / 'idle-fence-owner.json'), '--containment-verified']",

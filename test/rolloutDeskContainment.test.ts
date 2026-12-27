@@ -670,3 +670,64 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
     }
   },
 );
+
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "qualifies accepted recovery runtime selection against an isolated immutable artifact", () => {
+    const script = String.raw`
+import hashlib, importlib.util, io, json, os, pathlib, shutil, stat, sys, tarfile, tempfile
+repo=pathlib.Path(sys.argv[1])
+spec=importlib.util.spec_from_file_location("deployer", repo/"scripts/agent-bridge-deploy.py")
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory(prefix="bridge-recovery-test-", dir="/run") as directory:
+    root=pathlib.Path(directory)
+    # The test runner's explicitly installed fixture executable is copied
+    # solely into this private test directory, never onto a system PATH.
+    node=root/"node"; shutil.copyfile(sys.argv[2],node); node.chmod(0o555)
+    alias=root/"node-alias"; alias.symlink_to(node)
+    stage_path=root/"release-stage"; shutil.copyfile(repo/"scripts/release-stage.py",stage_path); stage_path.chmod(0o555)
+    stage=m.staging_module(stage_path)
+    releases=root/"releases"; releases.mkdir(mode=0o755)
+    commit="a"*40
+    marker=root/"observed"
+    files={"package-lock.json":b"lock", "scripts/agent-bridge-install.py":(repo/"scripts/agent-bridge-install.py").read_bytes(),
+           "scripts/idle-maintenance.ts":b"", "node_modules/tsx/dist/cli.mjs":(
+               "import fs from 'node:fs'; if(process.getuid()!==0 || process.env.VERSION_TEST_SECRET)process.exit(7);"+
+               "fs.writeFileSync("+json.dumps(str(marker))+",'observed'); console.error('idle_fence_recovered attempts=1 elapsed_ms=1');").encode()}
+    entries=[{"path":p,"size":len(b),"sha256":hashlib.sha256(b).hexdigest()} for p,b in files.items()]
+    files["manifest.json"]=json.dumps({"schema_version":1,"commit":commit,"tree":"b"*40,"files":entries,
+       "package_lock_sha256":hashlib.sha256(files["package-lock.json"]).hexdigest()}).encode()
+    archive=root/"release.tar.gz"
+    with tarfile.open(archive,"w:gz") as bundle:
+        for name, data in files.items():
+            info=tarfile.TarInfo(name); info.size=len(data); info.mode=0o644; bundle.addfile(info,io.BytesIO(data))
+    sha=m.digest(archive); stage.stage(archive,releases,commit,sha)
+    m.ROLLOUT_CONFIG=root/"rollout.conf"; m.RELEASE_STAGE_HELPER=stage_path
+    m.ROLLOUT_CONFIG.write_text("release_root="+str(releases)+"\nnode_bin="+str(root/"runtime-node")+"\nrelease_stage_sha256="+m.digest(stage_path)+"\n")
+    m.ROLLOUT_CONFIG.chmod(0o600)
+    absent=root/"absent"
+    m.trusted_recovery_node=lambda: m.select_trusted_node((absent,alias))
+    primary=root/"primary"; primary.symlink_to(root/"missing-target")
+    try:
+        m.select_trusted_node((primary,alias))
+        raise AssertionError("present unverified primary fell through")
+    except FileNotFoundError:
+        pass
+    primary.unlink()
+    assert m.select_trusted_node((primary,alias)) == node
+
+    record=root/"record"; record.write_text("fixture"); record.chmod(0o600)
+    os.environ["VERSION_TEST_SECRET"]="test-only"
+    assert m.run_fence_recovery_helper(commit,"0"*64,record)=="error" and not marker.exists()
+    node.chmod(0o775)
+    assert m.run_fence_recovery_helper(commit,sha,record)=="error" and not marker.exists()
+    node.chmod(0o555)
+    assert m.run_fence_recovery_helper(commit,sha,record) is None and marker.read_text()=="observed"
+    marker.unlink()
+    assert m.run_fence_recovery_helper(commit,sha,record) is None and marker.exists()
+    print("verified isolated recovery runtime and exact artifact")
+`;
+    const result=spawnSync("sudo",["-n","/usr/bin/python3","-I","-c",script,process.cwd(),process.execPath],{encoding:"utf8",timeout:30_000});
+    expect(result.status,result.stdout+result.stderr).toBe(0);
+    expect(result.stdout).toContain("verified isolated recovery runtime and exact artifact");
+  },40_000,
+);
