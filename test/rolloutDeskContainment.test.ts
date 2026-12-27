@@ -692,7 +692,7 @@ with tempfile.TemporaryDirectory(prefix="bridge-recovery-test-", dir="/run") as 
     files={"package-lock.json":b"lock", "scripts/agent-bridge-install.py":(repo/"scripts/agent-bridge-install.py").read_bytes(),
            "scripts/idle-maintenance.ts":b"", "node_modules/tsx/dist/cli.mjs":(
                "import fs from 'node:fs'; if(process.getuid()!==0 || process.env.VERSION_TEST_SECRET)process.exit(7);"+
-               "fs.writeFileSync("+json.dumps(str(marker))+",'observed'); console.error('idle_fence_recovered');").encode()}
+               "fs.writeFileSync("+json.dumps(str(marker))+",'observed'); console.error('idle_fence_recovered attempts=1 elapsed_ms=1');").encode()}
     entries=[{"path":p,"size":len(b),"sha256":hashlib.sha256(b).hexdigest()} for p,b in files.items()]
     files["manifest.json"]=json.dumps({"schema_version":1,"commit":commit,"tree":"b"*40,"files":entries,
        "package_lock_sha256":hashlib.sha256(files["package-lock.json"]).hexdigest()}).encode()
