@@ -1,3 +1,4 @@
+import { rolloutAllowsNativeDispatch, isRolloutAdmissionRefusal } from "./rolloutAdmissionGate.js";
 /**
  * A polled Telegram update becomes durable before its getUpdates offset
  * advances. Reuse existing event receipts and the existing poll checkpoint;
@@ -46,7 +47,8 @@ export async function dispatchInteractivePollReceipt(
   receipt: Pick<EventReceipt, "id" | "payload_json">,
   processUpdate: (update: TelegramUpdate, onDeferred: (operation: Promise<unknown>) => void, receiptId: number) => Promise<void>,
 ): Promise<void> {
-  if (!db.claimEventReceiptDispatch(receipt.id)) return;
+  try { if (!db.claimEventReceiptDispatch(receipt.id)) return; }
+  catch (error) { if (isRolloutAdmissionRefusal(error)) return; throw error; }
   let handedOff = false;
   const finish = (status: "completed" | "failed" | "cancelled", errorClass?: string) => {
     db.finishEventReceipt(receipt.id, {
@@ -77,5 +79,21 @@ export async function dispatchInteractivePollReceipt(
   } catch (error) {
     console.error("[interactive] Telegram receipt processing failed", error);
     if (!handedOff) finish("failed", "telegram_processing_failed");
+  }
+}
+
+
+/** The existing poll loop owns received receipt recovery, at startup and
+ * after an aborted maintenance drain. A claimed/linked receipt is never
+ * replayed; a known-unadmitted receipt becomes received only after its
+ * original local dispatch is fully joined. */
+export async function recoverReceivedInteractivePollReceipts(
+  db: BridgeDb,
+  processUpdate: Parameters<typeof dispatchInteractivePollReceipt>[2],
+): Promise<void> {
+  if (!rolloutAllowsNativeDispatch(db.raw)) return;
+  for (const receipt of db.listEventReceipts(INTERACTIVE_POLL_RECEIPT_SOURCE, ["received"])) {
+    if (!rolloutAllowsNativeDispatch(db.raw)) return;
+    await dispatchInteractivePollReceipt(db, receipt, processUpdate);
   }
 }

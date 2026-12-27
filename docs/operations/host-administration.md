@@ -215,15 +215,31 @@ launcher, health, rollback, or installed topology guarantees. A stopped or
 nonterminal transaction is not a safe point to restore while admitted work can
 write; no rollback after acceptance may silently discard newly accepted work.
 
-Activation is also blocked on native ingress recovery: Core can retain a
-Telegram or Slack receipt whose exact pre-Run admission transaction was refused,
-including its original payload and poll offset. A linked Run or correlated
-queue/album is not released or replayed. The same process can admit the retained
-receipt once after its original dispatch has settled, but the native service
-startup/recovery and existing poll/probe loop must still be connected to this
-condition. A deferred receipt must not be redispatched while its previous local
-dispatch is unwinding. Native bots must not crash on a closed gate during
-preaccept startup or send recovery notices before acceptance; an offline
-read-only health check is not evidence that the native units are running.
-Do not activate the new receipt until that existing-owner integration is
-implemented and observed, including reopening after an aborted bounded drain.
+The Telegram interactive poll and standalone Slack receipt owners now pause
+new native admission while the file receipt or legacy role marker is closed.
+The exact existing SQLite claim remains authoritative if a closure races the
+read. A known-unadmitted receipt is published as received only after its
+original media-buffer dispatch, lane and attachment cleanup have joined and
+its matching local seen marker has been cleared. Linked Runs, grouped queue
+receipts and uncertain dispatches are not released or replayed. Telegram
+reuses its poll loop; Slack does initial interrupted-receipt reconciliation
+once, then re-drives only received receipts through its existing database
+probe. Closed Slack envelopes are not acknowledged, so Slack may retry.
+A connected Socket Mode transport is not evidence that admission is open.
+The legacy marker-presence read and exact trigger-deferral classifier are
+one-cycle compatibility only; remove them alongside trigger retirement,
+never before the active and retained rollback compatibility floor is proved.
+
+Hermetic actual entrypoints exercise closed startup, reopening without a
+restart, pre-Run refusal, and joined re-drive; they do not establish installed
+topology or whole-writer health. In particular Discord gateway ingress has a
+different (non-receipt) admission boundary; interactive startup can resume an
+autonomous Episode before its native poll loop and can start authenticated Run
+ingress and owner-notification sockets. Autonomous operator/worker execution,
+transient Desk ACP, outward workers, maintenance and release-owned host
+components still require explicit activation/containment/rollback proof.
+No preaccept health check may claim that writers or all external mutating
+ingress are fenced merely because native receipt recovery is paused. Offline
+read-only health is not evidence that native units are running. A root-owned
+receipt writer/recovery and whole-writer/launch closure remain required
+before activating the managed deployment receipt.

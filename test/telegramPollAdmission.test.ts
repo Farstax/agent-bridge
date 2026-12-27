@@ -89,8 +89,9 @@ describe("interactive Telegram poll receipt boundary (#1221)", () => {
 import { BridgeEngine } from "../src/engine.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import { adaptTelegramUpdate, EVENT_RECEIPT_CORRELATION_PREFIX } from "../src/interactiveIngress.js";
-import { dispatchInteractivePollReceipt } from "../src/telegramPollAdmission.js";
-import { RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
+import { dispatchInteractivePollReceipt, recoverReceivedInteractivePollReceipts } from "../src/telegramPollAdmission.js";
+import { IDLE_UPGRADE_FENCE_KEY, RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
+import { tryAdmitIdleUpgrade, releaseIdleUpgrade } from "../src/idleUpgradeAdmission.js";
 
 it.each([0, 1])("retains an accepted update before Run admission (%i earlier lane writes) and permits one later same-process admission", async (allowBeforeClose) => {
   const db = openDb(":memory:");
@@ -141,6 +142,54 @@ it.each([0, 1])("retains an accepted update before Run admission (%i earlier lan
   } finally { db.close(); }
 });
 
+it("cannot expose a deferred native receipt before its original local admission has joined", async () => {
+  const db = openDb(":memory:");
+  const invocation = vi.fn(async () => ({ text: "answer", sessionId: "joined-session", stopReason: "end_turn" }));
+  const engine = new BridgeEngine({
+    surfaceIdentity: "telegram:interactive", kind: "codex",
+    botConfig: { command: "codex", modelPreference: [] }, allowedUserIds: new Set(["42"]),
+    executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+  }, db, {
+    capabilities: TELEGRAM_SURFACE_CAPABILITIES, sendMessage: vi.fn(async () => ({ message_id: 1 })),
+    sendChatAction: vi.fn(async () => ({})), editMessageText: vi.fn(async () => ({})),
+  } as any, { runProviderInvocation: invocation });
+  try {
+    const { receipt } = admitInteractivePolledUpdate(db, pollKind, makeUpdate(91));
+    let remaining = Infinity;
+    db.raw.function("bridge_admit", { directOnly: true }, value => {
+      if (remaining-- <= 0) throw new RolloutAdmissionError();
+      return value;
+    });
+    const dispatch = async (close: boolean) => {
+      let work: Promise<unknown> | undefined;
+      await dispatchInteractivePollReceipt(db, db.getEventReceipt(receipt.id)!, async (stored, defer, id) => {
+        remaining = close ? 1 : Infinity; // close after the lane claim, before Run admission
+        const turn = adaptTelegramUpdate(stored, "telegram:interactive", "100")!;
+        turn.scheduledOccurrenceKey = EVENT_RECEIPT_CORRELATION_PREFIX + id;
+        work = engine.handleInteractiveTurn(turn);
+        defer(work);
+      });
+      await work;
+    };
+    const release = db.releaseUnadmittedNativeDispatch.bind(db);
+    let competing: Promise<void> | undefined, lockAtRelease: boolean | undefined;
+    vi.spyOn(db, "releaseUnadmittedNativeDispatch").mockImplementationOnce((surface, ids) => {
+      lockAtRelease = db.hasChatLock("100");
+      const changed = release(surface, ids);
+      remaining = Infinity;
+      // Simulate a poll/probe that immediately observes reopening and the
+      // released receipt, before the original dispatch's outer callbacks run.
+      if (changed) competing = dispatch(false);
+      return changed;
+    });
+    await dispatch(true);
+    await competing;
+    expect(lockAtRelease).toBe(false);
+    expect(invocation).toHaveBeenCalledTimes(1);
+    expect(db.getEventReceipt(receipt.id)?.status).toBe("completed");
+  } finally { db.close(); }
+});
+
 it("never releases dispatch ownership that already belongs to a grouped queue or a linked Run", () => {
   const db = openDb(":memory:");
   try {
@@ -161,4 +210,36 @@ it("never releases dispatch ownership that already belongs to a grouped queue or
     expect(db.releaseUnadmittedNativeDispatch("telegram:interactive", [third.id])).toBe(false);
     expect(db.getEventReceipt(third.id)?.run_id).toBe("already-started");
   } finally { db.close(); }
+});
+
+
+it("keeps native received work closed until the legacy fence is released, including an exact trigger race", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "native-dual-fence-"));
+  const path = join(dir, "bridge.sqlite");
+  const db = openDb(path);
+  try {
+    const { receipt } = admitInteractivePolledUpdate(db, pollKind, makeUpdate(101));
+    const dispatch = vi.fn(async () => undefined);
+    // An unreadable/malformed marker is presence, not permission to resume.
+    db.setSetting(IDLE_UPGRADE_FENCE_KEY, "malformed");
+    await recoverReceivedInteractivePollReceipts(db, dispatch);
+    expect(dispatch).not.toHaveBeenCalled();
+    db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+    const fence = tryAdmitIdleUpgrade(path);
+    expect(fence.state).toBe("admitted");
+    if (fence.state !== "admitted") throw new Error("fixture did not admit idle maintenance");
+    await recoverReceivedInteractivePollReceipts(db, dispatch);
+    expect(dispatch).not.toHaveBeenCalled();
+    // Bypass only the early scan hint to exercise a claim racing closure.
+    await expect(dispatchInteractivePollReceipt(db, receipt, dispatch)).resolves.toBeUndefined();
+    expect(db.getEventReceipt(receipt.id)?.status).toBe("received");
+    expect(releaseIdleUpgrade(path, fence.fence.token)).toBe(true);
+    // A different SQLite trigger failure is not a maintenance deferral.
+    db.raw.exec(`CREATE TRIGGER fixture_unrelated BEFORE UPDATE ON event_receipts BEGIN SELECT RAISE(ABORT, 'unrelated refusal'); END`);
+    await expect(dispatchInteractivePollReceipt(db, receipt, dispatch)).rejects.toThrow("unrelated refusal");
+    db.raw.exec("DROP TRIGGER fixture_unrelated");
+    await recoverReceivedInteractivePollReceipts(db, dispatch);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(db.getEventReceipt(receipt.id)?.status).toBe("completed");
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });

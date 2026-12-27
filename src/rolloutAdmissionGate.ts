@@ -2,6 +2,9 @@ import type Database from "better-sqlite3";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 
+/** Temporary dual-fence compatibility. Remove this marker read and legacy
+ * classifier with the old trigger owner after the proven rollback floor. */
+export const IDLE_UPGRADE_FENCE_KEY = "agent-bridge:idle-maintenance:v1";
 const RECEIPT_PARENT = "/etc/agent-bridge";
 const RECEIPT_DIRECTORY = "rollout-transaction";
 const RECEIPT_FILE = "receipt.json";
@@ -91,8 +94,23 @@ export function rolloutAllowsAdmission(): boolean {
  * A check before the write could race the deployer's BEGIN IMMEDIATE idle
  * observation. No receipt cache or persistent trigger is introduced here.
  */
+/** A scan/launch hint, not admission authority. Keep the original legacy
+ * marker closed until its existing exact-token release during compatibility.
+ * A malformed marker is still present. The SQL scalar and trigger decide each
+ * consequential write, including a race after this read. */
+export function rolloutAllowsNativeDispatch(db: Database.Database): boolean {
+  return rolloutAllowsAdmission() &&
+    !db.prepare("SELECT 1 FROM settings WHERE key = ?").get(IDLE_UPGRADE_FENCE_KEY);
+}
+
 export class RolloutAdmissionError extends Error {
   constructor() { super("workspace_rollout_in_progress"); }
+}
+
+export function isRolloutAdmissionRefusal(error: unknown): boolean {
+  return error instanceof RolloutAdmissionError || (error instanceof Error
+    && "code" in error && error.code === "SQLITE_CONSTRAINT_TRIGGER"
+    && error.message === "agent_bridge_idle_maintenance_deferred_busy");
 }
 
 export function registerRolloutAdmissionGate(db: Database.Database): void {

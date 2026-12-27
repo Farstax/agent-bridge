@@ -1,3 +1,4 @@
+import { rolloutAllowsNativeDispatch, isRolloutAdmissionRefusal } from "./rolloutAdmissionGate.js";
 /**
  * PURPOSE: Entry point for the unified Telegram runtime.
  * One interactive Telegram bot polls for messages and supports provider switching.
@@ -68,7 +69,7 @@ import {
 } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
 import { recoveryCopySurfaceIdentity } from "./db/recoveryCopyIsolation.js";
-import { admitInteractivePolledUpdate, dispatchInteractivePollReceipt, INTERACTIVE_POLL_RECEIPT_SOURCE } from "./telegramPollAdmission.js";
+import { admitInteractivePolledUpdate, dispatchInteractivePollReceipt, recoverReceivedInteractivePollReceipts, INTERACTIVE_POLL_RECEIPT_SOURCE } from "./telegramPollAdmission.js";
 
 loadInteractiveEnvFile();
 
@@ -743,9 +744,6 @@ async function processAdmittedInteractiveUpdate(
 // A committed receipt never needs Telegram to redeliver it after restart.
 // Re-drive only never-started receipts; do not auto-resubmit a potentially
 // running/side-effecting dispatch after uncertain delivery.
-for (const receipt of db.listEventReceipts(INTERACTIVE_POLL_RECEIPT_SOURCE, ["received"])) {
-  await dispatchInteractivePollReceipt(db, receipt, processAdmittedInteractiveUpdate);
-}
 const uncertainPollReceipts = db.listEventReceipts(INTERACTIVE_POLL_RECEIPT_SOURCE, ["dispatching", "run_created"]);
 if (uncertainPollReceipts.length > 0) {
   console.warn(`[interactive] ${uncertainPollReceipts.length} interrupted Telegram receipt(s) need authoritative Run/queue reconciliation; refusing duplicate automatic execution`);
@@ -754,11 +752,21 @@ if (uncertainPollReceipts.length > 0) {
 for (;;) {
   if (shutdownPromise) return;
   try {
+    // No offset acknowledgement or new dispatch while the durable gate is
+    // closed. The existing poll cadence resumes never-started receipts once
+    // it opens; no separate recovery timer or scheduler.
+    if (!rolloutAllowsNativeDispatch(db.raw)) {
+      await new Promise(r => setTimeout(r, 5000));
+      continue;
+    }
+    await recoverReceivedInteractivePollReceipts(db, processAdmittedInteractiveUpdate);
+    if (!rolloutAllowsNativeDispatch(db.raw)) continue;
     const updates = await client.getUpdates({ offset: offset + 1, timeout: 30, allowed_updates: ["message", "callback_query"] }, { onShutdown: shutdownInteractive });
     if (shutdownPromise) return;
 
     for (const update of (updates.result as TelegramUpdate[]) ?? []) {
       if (shutdownPromise) return;
+      if (!rolloutAllowsNativeDispatch(db.raw)) break;
       const updateId = update.update_id;
       if (!isAuthorizedInteractiveUpdate(update, allowedUserIds)) {
         // An unauthorized/no-actor update has no effect to recover; preserving
@@ -780,7 +788,7 @@ for (;;) {
     }
   } catch (err) {
     if (shutdownPromise) return;
-    console.error("[interactive] poll error", err);
+    if (!isRolloutAdmissionRefusal(err)) console.error("[interactive] poll error", err);
     await new Promise(r => setTimeout(r, 5000));
   }
 }
