@@ -263,6 +263,7 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
     if [ "\${1:-}" = agent-bridge-tmp-cleanup.timer ]; then rm -f "${fixture.root}/cleanup-timer-enabled"; fi
     exit 0
     ;;
+  list-units) : ;; # No managed transient Desk units in ordinary rollout fixtures.
   stop)
     if [ "\${1:-}" = agent-bridge-tmp-cleanup.timer ]; then rm -f "${fixture.root}/cleanup-timer-active"; exit 0; fi
     count=0
