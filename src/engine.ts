@@ -696,45 +696,65 @@ export class BridgeEngine {
           const kind = this.kind;
           let resetHandle: ExecutionLaneHandle | null = null;
           let resetAdmitted = false;
+          const existing = this.laneCoordinator.getCancellation(executionLane);
           const unconfirmed = setTimeout(() => {
             void this.sendText(initialChatId, { text: "Reset requested. The running provider has not confirmed that it ended yet. The reset is not complete.", message_thread_id: initialThreadId }).catch(() => undefined);
           }, STOP_CONFIRMATION_MS);
           try {
-            // Preserve existing cancellation escalation behaviour. If Stop is
-            // already pending, joining it has no new reset effect. A rollout
-            // refusal before escalation does not touch its cancellation state.
-            const existing = this.laneCoordinator.getCancellation(executionLane);
             if (existing) {
-              if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
-              resetAdmitted = existing.mode !== "stop";
-              await this._cancelLane(chatKey, "stop").promise;
-            }
-            // Existing immediate writer ownership serializes this admission
-            // with the rollout's idle observation. containExecution fences and
-            // starts abort synchronously before it awaits process settlement.
-            // Never return or await its promise inside the SQLite transaction.
-            const start: { containment?: Promise<ExecutionLaneHandle | null> } = {};
-            try {
-              this.db.runInTransaction(() => {
+              const mode = existing.mode;
+              // Linearize the existing Stop escalation before any local
+              // cancellation or queue retirement. Its own discard transaction
+              // and postcommit file cleanup must not run inside this writer.
+              const current = () => this.laneCoordinator.getCancellation(executionLane) === existing && existing.mode === mode;
+              const admitted = this.db.runInTransaction(() => {
                 if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
-                start.containment = this.laneCoordinator.containExecution(executionLane);
-                resetAdmitted = true;
+                return current();
               });
-            } catch (error) {
-              // Even if a later transaction failure is reported, join any
-              // cancellation already initiated; never repeat it on refusal.
-              if (start.containment) resetHandle = await start.containment;
-              throw error;
+              if (!admitted || !current()) {
+                await this.sendText(initialChatId, { text: "Reset cannot proceed because the running cancellation changed. Check the current state before retrying.", message_thread_id: initialThreadId });
+                return "fenced";
+              }
+              // No await between the committed admission and exact escalation.
+              // Joining an already-requested Stop introduces no new effect.
+              if (mode === "stop") await existing.promise;
+              else {
+                resetAdmitted = true;
+                await this._cancelLane(chatKey, "stop").promise;
+              }
+              // Its owner already joined containment. Never contain again:
+              // another Run may acquire the lane as that operation finishes.
+            } else {
+              // Existing immediate writer ownership serializes this admission
+              // with the rollout's idle observation. containExecution fences and
+              // starts abort synchronously before it awaits process settlement.
+              // Never return or await its promise inside the SQLite transaction.
+              const start: { containment?: Promise<ExecutionLaneHandle | null> } = {};
+              try {
+                this.db.runInTransaction(() => {
+                  if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
+                  start.containment = this.laneCoordinator.containExecution(executionLane);
+                  resetAdmitted = true;
+                });
+              } catch (error) {
+                // Even if a later transaction failure is reported, join any
+                // cancellation already initiated; never repeat it on refusal.
+                if (start.containment) resetHandle = await start.containment;
+                throw error;
+              }
+              resetHandle = await start.containment!;
             }
-            resetHandle = await start.containment!;
             if (!resetHandle || !this.db.ownsLock(resetHandle)) {
               resetHandle = this.db.runInTransaction(() => {
                 if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
+                if (existing && this.laneCoordinator.hasCancellation(executionLane)) return null;
                 return this.db.acquireLock(this.surfaceIdentity, chatKey);
               });
             }
             if (!resetHandle || this.db.listRunningRuns(this.surfaceIdentity).some((run) => run.chat_id === chatKey)) {
-              await this.sendText(initialChatId, { text: "Reset cannot proceed until the running execution confirms Stop.", message_thread_id: initialThreadId });
+              await this.sendText(initialChatId, { text: existing && resetAdmitted
+                ? "Reset cannot proceed with the current execution. Running or queued work may have stopped or been cleared; the session and notes were not reset. Check the current state before retrying."
+                : "Reset cannot proceed until the running execution confirms Stop.", message_thread_id: initialThreadId });
               return "fenced";
             }
             // Queue retirement, session, continuation and note clearing are
@@ -758,12 +778,14 @@ export class BridgeEngine {
           } catch (error) {
             if (!isRolloutAdmissionRefusal(error)) throw error;
             await this.sendText(initialChatId, { text: resetAdmitted
-              ? "Workspace update in progress. Reset did not complete; running work may have stopped. Check the current state before retrying."
+              ? existing
+                ? "Workspace update in progress. Reset did not complete; running or queued work may have stopped or been cleared. The session and notes were not reset. Check the current state before retrying."
+                : "Workspace update in progress. Reset did not complete; running work may have stopped. Check the current state before retrying."
               : "Workspace update in progress. Reset was not started; try again after the update.", message_thread_id: initialThreadId });
             return "failed";
           } finally {
             clearTimeout(unconfirmed);
-            if (resetAdmitted && !this.laneCoordinator.hasCancellation(executionLane)) {
+            if (!existing && resetAdmitted && !this.laneCoordinator.hasCancellation(executionLane)) {
               this.laneCoordinator.clearAborted(executionLane);
               this.laneCoordinator.clearResetting(executionLane);
             }

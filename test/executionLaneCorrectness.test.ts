@@ -759,6 +759,116 @@ describe("execution lane correctness", { timeout: 30_000 }, () => {
     }finally{release();await active.catch(()=>undefined);await reset?.catch(()=>undefined);db.close();}
   });
 
+  it.each(["before", "commit-failure", "after", "open"] as const)("reset existing interrupt: %s escalation admission", async (closure) => {
+    const db=openDb(":memory:",{serviceId:"telegram:interactive",runId:"reset-escalation"});
+    const c=client(), chatKey="100:7", surface="telegram:interactive", lane=JSON.stringify([surface,chatKey]);
+    const attachmentDir=mkdtempSync(join(tmpdir(),"bridge-uploads-reset-")), attachment=join(attachmentDir,"retained.txt");
+    writeFileSync(attachment,"fixture");setCursorSession(db,chatKey,"prior-session");
+    let release!:()=>void, entered!:()=>void;
+    const held=new Promise<void>(r=>{release=r;});const ready=new Promise<void>(r=>{entered=r;});
+    let boundary=false;
+    const transaction=db.runInTransaction.bind(db);
+    const close=()=>db.setSetting(IDLE_UPGRADE_FENCE_KEY,"closed");
+    const runCli=vi.fn().mockResolvedValueOnce(cursorResult("first","prior-session")).mockResolvedValue(cursorResult("successor","successor-session"));
+    const engine=new BridgeEngine(options("cursor",{
+      onAfterExecute:async (prompt:string)=>{if(prompt==="first"){entered();await held;}},
+      onCommand:async (command:string)=>{
+        if(command==="/reset"&&closure!=="open"){
+          vi.spyOn(db,"runInTransaction").mockImplementationOnce(<T>(operation:()=>T):T=>{
+            boundary=true;
+            if(closure==="before")close();
+            const result=transaction(operation);
+            if(closure==="after")close();
+            if(closure==="commit-failure")throw new Error("fixture failed writer completion");
+            return result;
+          });
+        }
+        return null;
+      },
+    }),db,c,cliExec({runCli}));
+    const first=engine.handleMessages([message("first",7)]);
+    let interrupted:Promise<unknown>|undefined, reset:Promise<unknown>|undefined;
+    try{
+      await ready;
+      const identity={surfaceIdentity:surface,chatKey};
+      const lock=db.raw.prepare("SELECT service_id,run_id,acquisition_id,admitted_run_id FROM execution_locks WHERE surface=? AND chat_key=?").get(surface,chatKey) as {service_id:string;run_id:string;acquisition_id:string;admitted_run_id:string};
+      const notes=writeScratch(db.raw,identity,{runId:lock.admitted_run_id,serviceId:lock.service_id,laneRunId:lock.run_id,acquisitionId:lock.acquisition_id,provider:"cursor"},0,"Retain prior notes.");
+      interrupted=engine.handleMessages([message("replacement",7)]);
+      const coordinator=executionLaneCoordinator(db,surface);
+      await waitForCondition(()=>coordinator.getCancellation(lane)?.mode==="interrupt");
+      const existing=coordinator.getCancellation(lane)!;
+      const queued=db.enqueueMsg(surface,chatKey,{prompt:"accepted attachment",chatId:100,chatType:"private",threadId:7,attachments:[attachment]});
+      const update={update_id:18,message:{...message("/reset",7),message_id:18}};
+      const receipt=admitInteractivePolledUpdate(db,"codex",update).receipt;
+      reset=dispatchInteractivePollReceipt(db,receipt,async (accepted,onDeferred,id)=>{
+        const turn=adaptTelegramUpdate(accepted,surface,chatKey)!;
+        const operation=engine.handleInteractiveTurn({...turn,scheduledOccurrenceKey:EVENT_RECEIPT_CORRELATION_PREFIX+id});
+        onDeferred(operation);await operation;
+      });
+      await waitForCondition(()=>boundary||existing.mode==="stop");
+      if(closure==="before"||closure==="commit-failure"){
+        expect(existing.mode).toBe("interrupt");
+        expect(coordinator.getCancellation(lane)).toBe(existing);
+        expect(existsSync(attachment)).toBe(true);
+        expect(db.raw.prepare("SELECT 1 FROM pending_messages WHERE id=?").get(queued)).toBeTruthy();
+        await reset;
+        expect(db.getEventReceipt(receipt.id)?.status).toBe("failed");
+        db.raw.prepare("DELETE FROM settings WHERE key=?").run(IDLE_UPGRADE_FENCE_KEY);
+      } else {
+        expect(existing.mode).toBe("stop");
+        expect(existsSync(attachment)).toBe(false);
+        expect(db.raw.prepare("SELECT 1 FROM pending_messages WHERE id=?").get(queued)).toBeUndefined();
+      }
+      release();await first;await interrupted;await reset;
+      if(closure==="after"){
+        expect(getCursorSession(db,chatKey)).toBe("prior-session");expect(readScratch(db.raw,identity)).toEqual(notes);
+        expect(c.sendMessage.mock.calls.some((call:any[])=>/reset did not complete/i.test(String(call[0].text))&&/queued work/i.test(String(call[0].text))&&/notes/i.test(String(call[0].text)))).toBe(true);
+        expect(db.getEventReceipt(receipt.id)?.status).toBe("failed");
+        db.raw.prepare("DELETE FROM settings WHERE key=?").run(IDLE_UPGRADE_FENCE_KEY);
+      } else if(closure==="open"){
+        expect(getCursorSession(db,chatKey)).toBeNull();expect(readScratch(db.raw,identity)).toBeNull();
+        expect(db.getEventReceipt(receipt.id)?.status).toBe("completed");
+      } else expect(getCursorSession(db,chatKey)).toBe("successor-session");
+      const replay=vi.fn(async()=>undefined);await recoverReceivedInteractivePollReceipts(db,replay);expect(replay).not.toHaveBeenCalled();
+      expect(runCli.mock.calls.length).toBe(closure==="before"||closure==="commit-failure"?3:1);
+    }finally{
+      release();await first.catch(()=>undefined);await interrupted?.catch(()=>undefined);await reset?.catch(()=>undefined);
+      db.close();rmSync(attachmentDir,{recursive:true,force:true});
+    }
+  });
+
+  it("reset joining an interrupt never initiates containment of an exact successor acquired after the join", async()=>{
+    const db=openDb(":memory:",{serviceId:"telegram:interactive",runId:"reset-successor"});
+    const c=client(),surface="telegram:interactive",chatKey="100:7",lane=JSON.stringify([surface,chatKey]);
+    let release!:()=>void,entered!:()=>void;
+    const held=new Promise<void>(r=>{release=r;});const ready=new Promise<void>(r=>{entered=r;});
+    const engine=new BridgeEngine(options("cursor",{onAfterExecute:async()=>{entered();await held;}}),db,c,cliExec({runCli:vi.fn().mockResolvedValue(cursorResult("old","old"))}));
+    const first=engine.handleMessages([message("first",7)]);let interrupting:Promise<unknown>|undefined, reset:Promise<unknown>|undefined;
+    let successorHandle:ReturnType<typeof db.acquireLock>=null, successorToken:string|undefined;
+    try{
+      await ready;interrupting=engine.handleMessages([message("replacement",7)]);
+      const coordinator=executionLaneCoordinator(db,surface);
+      await waitForCondition(()=>coordinator.getCancellation(lane)?.mode==="interrupt");
+      const existing=coordinator.getCancellation(lane)!;
+      // This competing exact acquisition is scheduled before Reset's join
+      // continuation. It must never become the target of another containment.
+      const successor=existing.promise.then(()=>{
+        successorHandle=db.acquireLock(surface,chatKey);expect(successorHandle).not.toBeNull();
+        successorToken=cli.beginExecutionLifecycle(lane,successorHandle!);
+      });
+      reset=engine.handleMessages([message("/reset",7)]);
+      await waitForCondition(()=>existing.mode==="stop");release();await first;await interrupting;await successor;
+      await waitForCondition(()=>coordinator.isAborted(lane)||c.sendMessage.mock.calls.some((call:any[])=>/reset cannot proceed/i.test(String(call[0].text))));
+      expect(coordinator.isAborted(lane)).toBe(false);
+      expect(cli.getActiveLaneHandle(lane)).toEqual(successorHandle);
+      expect(db.ownsLock(successorHandle!)).toBe(true);
+      await reset;
+    }finally{
+      release();if(successorToken)cli.completeExecutionLifecycle(lane,successorToken);if(successorHandle)db.unlock(successorHandle);
+      await first.catch(()=>undefined);await interrupting?.catch(()=>undefined);await reset?.catch(()=>undefined);db.close();
+    }
+  });
+
   it("keeps /reset fenced through delayed finalisation before allowing a new acquisition", async () => {
     const db = openDb(":memory:", { serviceId: "telegram:interactive", runId: "same-process" });
     const c = client();

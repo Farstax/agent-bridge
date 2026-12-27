@@ -73,9 +73,10 @@ NotifyStart == /\ gateOpen /\ InteractiveRole \in writers /\ notification = "abs
                /\ UNCHANGED <<nativeVars, direct, reset, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
 NotifyFinish == /\ notification = "sending" /\ notification' = "settled"
                 /\ UNCHANGED <<nativeVars, direct, reset, rolloutVars>>
-\* A native reset with no existing cancellation: admission of exact local
-\* containment and later queue/session mutation are distinct. A closure
-\* between them gives partial disposition; it never restarts the reset.
+\* Native reset: admission of local containment or an exact existing Stop
+\* escalation and later session mutation are distinct. A closure between
+\* them permits partial disposition, never another reset. Exact local
+\* cancellation identity and attachment effects are implementation tests.
 ResetStart == /\ gateOpen /\ InteractiveRole \in writers /\ reset = "absent" /\ reset' = "started"
               /\ earlyAdmission' = (earlyAdmission \/ ~gateOpen)
               /\ UNCHANGED <<nativeVars, direct, notification, fences, writers, phase, offlineTouched, accepted, gateOpen, legacy>>
