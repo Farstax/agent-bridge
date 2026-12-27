@@ -7,7 +7,7 @@ export const OUTWARD_USER_TURN_COLLABORATION_PREFIX = "outward-user-turn-collabo
 
 /** Presentation-only provenance of an independently accepted agent prompt. */
 export interface CollaborationPromptOrigin {
-  kind: "delegated" | "resumption" | "mcp";
+  kind: "delegated" | "resumption" | "mcp" | "routine";
   sessionId?: string;
   title: string | null;
 }
@@ -320,10 +320,10 @@ export class ConversationRepository {
   }
 
   private projectCollaborationOrigin(chatKey: string, saved: string): CollaborationPromptOrigin | undefined {
-    let evidence: AcceptedCollaborationTurn | { kind: "mcp"; title: string | null };
+    let evidence: AcceptedCollaborationTurn | { kind: "mcp"; title: string | null } | { kind: "routine"; title: string | null };
     try { evidence = JSON.parse(saved) as typeof evidence; } catch { return undefined; }
-    if (evidence?.kind === "mcp") return typeof evidence.title === "string" || evidence.title === null
-      ? { kind: "mcp", title: evidence.title } : undefined;
+    if (evidence?.kind === "mcp" || evidence?.kind === "routine") return typeof evidence.title === "string" || evidence.title === null
+      ? { kind: evidence.kind, title: evidence.title } : undefined;
     if (!evidence || !["delegated", "resumption"].includes(evidence.kind) ||
         !Number.isSafeInteger(evidence.receiptId) || evidence.receiptId < 1 ||
         ![evidence.sourceSessionId, evidence.sourceChatKey, evidence.destinationSessionId, evidence.workspace].every(v => typeof v === "string" && v.length > 0)) return undefined;

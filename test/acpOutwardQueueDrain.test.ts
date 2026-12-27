@@ -24,7 +24,7 @@ import { rotateOutwardProviderSession, withIdleOutwardWorkstreamLane } from "../
 import { setUserCliPreference } from "../src/interactiveBot.js";
 import { outwardCapacityCompletionProven, resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
-import { claimScheduledRoutineOccurrence, createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines, updateScheduledRoutine, deleteScheduledRoutine } from "../src/scheduledRoutines.js";
+import { claimScheduledRoutineOccurrence, createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines, updateScheduledRoutine, deleteScheduledRoutine, requestScheduledRoutineRun } from "../src/scheduledRoutines.js";
 import { parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
@@ -2102,12 +2102,25 @@ describe("outward ACP durable queue ownership", () => {
         busyMessages: true, requestId: "B", attachments, attachmentMetadata,
       })));
       await f.executor.execute(base(f.session, "C queued", { busyMessages: true, requestId: "C" }));
-      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(2);
+      const due = "2026-08-30T08:00:00.000Z";
+      const routine = createScheduledRoutine(f.db, {
+        id: "restart-routine", name: "Restart check", instruction: "Check after recovery.", kind: "companion",
+        surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
+        ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
+        schedule: { type: "once", localDateTime: "2026-08-30T08:00" },
+        enabled: false, createdAt: "2026-08-30T00:00:00.000Z",
+        delivery: { chatId: f.session.sessionId, chatType: "acp" },
+      });
+      requestScheduledRoutineRun(f.db, routine.id, routine.surfaceIdentity, routine.chatKey, routine.ownerKey, due);
+      await scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE,
+        async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
+      deleteScheduledRoutine(f.db, routine.id, routine.surfaceIdentity, routine.chatKey, routine.ownerKey);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(3);
       const stopping = f.executor.shutdown();
       release();
       await stopping;
       await first.catch(() => undefined);
-      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(2);
+      expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(3);
 
       recovered = new BridgeOutwardAcpPromptExecutor({
         db: f.db, providerChain: ["codex"], lookupSession: (id) => new OutwardAcpSessionRepository(f.db.raw).get(id),
@@ -2123,11 +2136,12 @@ describe("outward ACP durable queue ownership", () => {
         }, recoverPendingQueue: (chatKey) => core.recoverPendingQueue(chatKey) }),
       });
       await core.recoverPendingQueue(f.session.conversationId);
-      expect(restarted).toEqual(["B queued", "C queued"]);
-      expect(f.db.getConvHistoryPage(f.session.conversationId, 50, undefined, OUTWARD_ACP_SURFACE).turns.filter(turn => turn.role === "user").map(turn => [turn.operationId, turn.attachments])).toEqual([
-        [undefined, undefined],
-        ["B", [{ name: "resume.txt", mimeType: "text/plain", size: Buffer.byteLength("retained queued bytes") }]],
-        ["C", undefined],
+      expect(restarted).toEqual(["B queued", "C queued", expect.stringContaining("Check after recovery.")]);
+      expect(f.db.getConvHistoryPage(f.session.conversationId, 50, undefined, OUTWARD_ACP_SURFACE).turns.filter(turn => turn.role === "user").map(turn => [turn.operationId, turn.attachments, turn.collaborationOrigin])).toEqual([
+        [undefined, undefined, undefined],
+        ["B", [{ name: "resume.txt", mimeType: "text/plain", size: Buffer.byteLength("retained queued bytes") }], undefined],
+        ["C", undefined, undefined],
+        [undefined, undefined, { kind: "routine", title: "Restart check" }],
       ]);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
     } finally { release(); await f.executor.shutdown(); if (recovered!) await recovered.shutdown(); f.cleanup(); }
@@ -2253,8 +2267,12 @@ describe("outward ACP durable queue ownership", () => {
     } finally { f.cleanup(); }
   });
 
-  it("admits a claimed ACP routine once, waits behind the existing lane and links its real Run", async () => {
+  it.each(["scheduled", "manual"] as const)("admits a %s ACP routine once and projects its original provenance live and after settlement", async kind => {
     const f = fixture();
+    let observer: StdioRpc | undefined;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let draining: Promise<void> | undefined;
     try {
       const due = "2026-08-30T08:00:00.000Z";
       const routine = createScheduledRoutine(f.db, {
@@ -2262,11 +2280,12 @@ describe("outward ACP durable queue ownership", () => {
         surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId,
         ownerKey: outwardRoutineOwnerKey(f.session.sessionId), timezone: "UTC",
         schedule: { type: "once", localDateTime: "2026-08-30T08:00" },
-        enabled: true, createdAt: "2026-08-30T00:00:00.000Z",
+        enabled: kind === "scheduled", createdAt: "2026-08-30T00:00:00.000Z",
         delivery: { chatId: f.session.sessionId, chatType: "acp" },
       });
       const lane = f.db.acquireLock(OUTWARD_ACP_SURFACE, f.session.conversationId)!;
       setLaneBusyMessageMode(f.db, OUTWARD_ACP_SURFACE, f.session.conversationId, "interrupt", "queue");
+      if (kind === "manual") requestScheduledRoutineRun(f.db, routine.id, routine.surfaceIdentity, routine.chatKey, routine.ownerKey, due);
       const scan = () => scanScheduledRoutines(f.db, OUTWARD_ACP_SURFACE,
         async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
       await scan();
@@ -2274,19 +2293,58 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(1);
       expect(f.ran).toEqual([]);
       expect(f.db.ownsLock(lane)).toBe(true);
+      // Rename after the accepted occurrence was queued. Its name and prompt
+      // must describe the actual submitted instruction, not mutable routine state.
+      updateScheduledRoutine(f.db, routine.id, routine.surfaceIdentity, routine.chatKey, routine.ownerKey, { name: "Renamed later" });
+      observer = new StdioRpc(join(f.root, "bridge.sqlite"), f.root, f.root);
+      const initialized = await observer.initialize();
+      expect(initialized.error, observer.stderr).toBeUndefined();
+      const params = { sessionId: f.session.sessionId, cwd: f.root };
+      const history = async () => (await observer!.request("_agent-bridge/workstreams/history_page", params)).result.messages;
+      const prompt = ["[Scheduled routine: Morning check]",
+        `This instruction was explicitly authorised earlier and was scheduled for ${due}.`,
+        "Carry out the stored instruction now using the current conversation context.",
+        "Do not create, edit, disable, or delete scheduled routines from this triggered Run.",
+        "", "Check the build."].join("\n");
+      f.hold(blocked);
       f.db.unlock(lane);
-      await f.executor.drainAllQueued();
+      draining = f.executor.drainAllQueued();
+      await waitFor(() => f.ran.length === 1);
+      expect(f.ran).toEqual([prompt]);
+      const live = await observer.request("_agent-bridge/workstreams/status", params);
+      expect(live.error, observer.stderr).toBeUndefined();
+      expect(live.result.status.state).toBe("running");
+      const expected = { role: "user", text: prompt, collaborationOrigin: { kind: "routine", title: "Morning check" } };
+      expect.soft(await history()).toEqual([expect.objectContaining(expected)]);
+      expect.soft(f.db.getConvHistoryPage(f.session.conversationId, 50, undefined, OUTWARD_ACP_SURFACE).turns)
+        .toEqual([expect.objectContaining(expected)]);
+      release();
+      await draining;
       await scan();
       await f.executor.drainAllQueued();
-      expect(f.ran).toHaveLength(1);
-      expect(f.ran[0]).toContain("Check the build.");
-      const key = scheduledOccurrenceKey(routine.id, due);
+      expect(f.ran).toEqual([prompt]);
+      const key = scheduledOccurrenceKey(routine.id, due, kind);
       const evidence = parseScheduledOccurrenceEvidence(f.db.getSetting(key));
       expect(evidence).toMatchObject({ status: "completed", runId: expect.any(String) });
       expect(f.db.getRun(evidence!.runId!)?.chat_id).toBe(f.session.conversationId);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
-    } finally { f.cleanup(); }
-  });
+      expect.soft((await history()).filter((message: { role: string }) => message.role === "user")).toEqual([expect.objectContaining(expected)]);
+      // A real ordinary ACP prompt with exactly the same text has no routine origin.
+      const human = await observer.request("session/prompt", { sessionId: f.session.sessionId, prompt: [{ type: "text", text: prompt }] });
+      expect(human.result?.stopReason).toBe("end_turn");
+      const final = (await history()).filter((message: { role: string }) => message.role === "user");
+      expect.soft(final).toHaveLength(2);
+      expect.soft(final[0]).toMatchObject(expected);
+      expect(final[1]).toMatchObject({ role: "user", text: prompt });
+      expect(final[1]).not.toHaveProperty("collaborationOrigin");
+    } finally {
+      release();
+      await draining;
+      await observer?.close();
+      await f.executor.shutdown();
+      f.cleanup();
+    }
+  }, 60_000);
 
   it("retains a due routine on a free lane until a host execution slot is released", async () => {
     const f = fixture(undefined, 2);

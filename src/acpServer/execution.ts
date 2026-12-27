@@ -39,7 +39,7 @@ import { withIdleOutwardWorkstreamLane, selectedOutwardWorkstreamProvider, selec
 import { OUTWARD_USER_TURN_OPERATION_PREFIX, OUTWARD_USER_TURN_ATTACHMENTS_PREFIX } from "../repositories/conversationRepository.js";
 import { projectOutwardAttachmentMetadata, type OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
-import { SCHEDULED_OCCURRENCE_PREFIX, linkScheduledOccurrenceRun, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
+import { SCHEDULED_OCCURRENCE_PREFIX, encodeScheduledOccurrenceEvidence, linkScheduledOccurrenceRun, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../scheduledRunCorrelation.js";
 import { createSurfaceNeutralProviderRouter, type SurfaceNeutralProviderRouter } from "../surfaceNeutralProviderRouter.js";
 import { fetchCodexCapacityResetAt } from "../codexUsage.js";
 import { sanitizeProviderFailureText } from "../providers/providerFailureDetail.js";
@@ -49,7 +49,7 @@ import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
 import { recordWorkstreamStateChange, workstreamRunState, type WorkstreamState } from "../workstreamChangeProjection.js";
 import { queuedHistoryRevisions } from "../repositories/workstreamHistoryRevision.js";
-import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedPromptMetadata, recordOutwardMcpTurn } from "./queuedDisplay.js";
+import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedPromptMetadata, recordOutwardPromptOrigin } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { cleanupExpiredDeskArtifacts, discardDeskRunArtifacts, stagedDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, continuationRequiresInspection, type RunContinuation } from "../runContinuation.js";
@@ -1249,7 +1249,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           db.setSetting(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + runId, String(turnId));
           const queuedMetadata = queued ? readQueuedPromptMetadata(db, queued.key) : undefined;
           if (collaborationKey) recordOutwardCollaborationTurn(db, collaborationKey, turnId);
-          else recordOutwardMcpTurn(db, turnId, queuedMetadata ? queuedMetadata.mcpOrigin : input.mcpOrigin);
+          else if (routineKey) recordOutwardPromptOrigin(db, turnId, "routine", parseScheduledOccurrenceEvidence(db.getSetting(routineKey))?.routineTitle ?? null);
+          else recordOutwardPromptOrigin(db, turnId, "mcp", queuedMetadata ? queuedMetadata.mcpOrigin : input.mcpOrigin);
           // Commit display metadata with this exact accepted user turn, not a
           // later filesystem read. Resumed Runs never append the user again.
           const attachmentMetadata = queuedMetadata ? queuedMetadata.attachments : projectOutwardAttachmentMetadata(input.attachmentMetadata);
@@ -1922,7 +1923,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             const acceptedKey = injected.scheduledOccurrenceKey;
             if (acceptedKey) {
               const turnId = turnIds[index]!;
-              recordOutwardMcpTurn(db, turnId, readQueuedPromptMetadata(db, acceptedKey).mcpOrigin);
+              recordOutwardPromptOrigin(db, turnId, "mcp", readQueuedPromptMetadata(db, acceptedKey).mcpOrigin);
               recordOutwardUserOperation(db, session, turnId, acceptedKey);
             }
           });
@@ -2086,7 +2087,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         prompt: turn.text, chatId: sessionId, chatType: "acp", scheduledOccurrenceKey: key,
       }, MAX_QUEUE_DEPTH, queueReceiptKey(key), queueRunLinkKey(key), queueReservationKey(key), "",
       policy.blocked === "stop" ? policy.blocked : undefined);
-      if (admission.kind === "queued" && this.supportsOrdinaryContinuations) db.setSetting(ordinaryConsentKey(key), "1");
+      if (admission.kind === "queued") {
+        // Snapshot the verified routine name with the occurrence, not its mutable definition or prompt text.
+        db.setSetting(key, encodeScheduledOccurrenceEvidence(evidence.claimedAt, evidence.runId, evidence.status, evidence.error, routine.name));
+        if (this.supportsOrdinaryContinuations) db.setSetting(ordinaryConsentKey(key), "1");
+      }
       return admission.kind === "queued" || admission.kind === "existing" || (admission.kind === "run" && admission.status === "running")
         ? "queued" : "failed";
     });

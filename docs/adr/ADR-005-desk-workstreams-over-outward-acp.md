@@ -104,6 +104,14 @@ collision prefix) and decoded byte size. Entries preserve order, including
 duplicate names. No file body, URI, path or thumbnail is stored in this metadata;
 provider-facing transcript text and staging/retirement remain unchanged.
 Historical messages without this evidence omit the field rather than infer it.
+Scheduled and manual routine occurrences admitted on outward ACP carry
+`collaborationOrigin: { kind: "routine", title }` in their accepted user-turn
+projection. The name is captured with the verified queued occurrence and
+persisted with the accepted turn, so later edits, deletion or restart cannot
+change its provenance. A previously queued occurrence without a name snapshot
+uses `title: null`; already admitted historical messages remain unchanged.
+Provider-facing instruction text is unchanged and no origin is inferred from
+literal prompt content.
 
 ## Schedules (opt-in capability)
 
