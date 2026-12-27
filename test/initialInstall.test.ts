@@ -32,6 +32,10 @@ ${body}
 function installerAdmissionProbe(scenario: string) {
   return probe(`
 import fcntl, stat, subprocess
+# The root installer intentionally rejects test overrides. These two CI
+# harness variables are inherited by Vitest, not part of installation input.
+os.environ.pop("AGENT_BRIDGE_TEST_SHARD", None)
+os.environ.pop("AGENT_BRIDGE_TEST_REPORT", None)
 scenario = ${JSON.stringify(scenario)}
 with tempfile.TemporaryDirectory() as directory:
   root = pathlib.Path(directory)
