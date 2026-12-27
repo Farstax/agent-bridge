@@ -119,7 +119,7 @@ describe("single-input deployer contract", () => {
     }
   });
 
-  it.each(["missing-root","missing-current","malformed-target","external-target","wrong-manifest","valid"])("requires the existing current release before upgrade or handoff (%s)", (state) => {
+  it.each(["missing-root","missing-current","malformed-target","external-target","wrong-manifest","duplicate-root","duplicate-current","valid"])("requires the existing current release before upgrade or handoff (%s)", (state) => {
     const release=makeRelease();
     const root=mkdtempSync(join(tmpdir(),"bridge-current-preflight-"));
     try {
@@ -136,7 +136,8 @@ describe("single-input deployer contract", () => {
         else if(state==="external-target") symlinkSync(previous,current);
         else symlinkSync(prior,current);
       }
-      writeFileSync(config,`release_root=${releaseRoot}\ncurrent_pointer=${current}\nactivation_helper_sha256=${sha256(readFileSync("scripts/release-activate.py"))}\n`,{mode:0o600});
+      const duplicate=state==="duplicate-root"?`release_root=${releaseRoot}\n`:state==="duplicate-current"?`current_pointer=${current}\n`:state==="valid"?"unit=one\nunit=two\ndatabase=/fixture/one\ndatabase=/fixture/two\n":"";
+      writeFileSync(config,`release_root=${releaseRoot}\ncurrent_pointer=${current}\nactivation_helper_sha256=${sha256(readFileSync("scripts/release-activate.py"))}\n`+duplicate,{mode:0o600});
       const request=makeOwnerRequest(release.root);
       const env={...process.env,AGENT_BRIDGE_DEPLOY_TEST:"1",AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT:releaseRoot,
         AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG:config,AGENT_BRIDGE_DEPLOY_TEST_LOCK_FILE:join(root,"lock"),

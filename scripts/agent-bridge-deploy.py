@@ -628,11 +628,16 @@ def materialize_owner_approval(owner_request: dict, commit: str, release_sha256:
 
 
 def configured_value(config: Path, name: str) -> str:
+    found = None
     for line in config.read_text(encoding="utf-8").splitlines():
         key, separator, value = line.partition("=")
         if separator and key == name:
-            return value
-    fail(f"private rollout configuration is missing {name}")
+            if found is not None:
+                fail(f"private rollout configuration duplicates {name}")
+            found = value
+    if found is None:
+        fail(f"private rollout configuration is missing {name}")
+    return found
 
 
 def verify_runtime_sudo(config: Path) -> None:
