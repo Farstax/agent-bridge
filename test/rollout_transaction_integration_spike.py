@@ -20,6 +20,20 @@ def run_and_crash(owner, point):
     owner.run(crash=lambda phase: kill() if phase == point else None)
 
 
+def crash_inside_restore(owner):
+    # Kill the *owning* process after the real descriptor helper disables the
+    # parent; helper is inline, so it cannot survive the killed lock owner.
+    original = os.fchmod
+    parent = owner.databases[0].parent.stat()
+    def fchmod(fd, mode):
+        original(fd, mode)
+        current = os.fstat(fd)
+        if (current.st_dev, current.st_ino) == (parent.st_dev, parent.st_ino) and mode == (parent.st_mode & 0o7777 & ~0o222):
+            kill()
+    with patch("support.rollout_transaction_fixture.restore.os.fchmod", fchmod):
+        owner.run()
+
+
 def assert_isolated_namespace():
     mapping = Path("/proc/self/uid_map").read_text().split()
     if os.geteuid() != 0 or len(mapping) != 3 or mapping[0] != "0" or mapping[1] == "0" or mapping[2] != "1":
@@ -115,6 +129,18 @@ class IntegrationTests(unittest.TestCase):
         self.assert_release(OLD, False)
         self.assertEqual(self.read()["activeCommit"], OLD)
 
+    def test_owner_sigkill_inside_descriptor_restore_recovers_parent_mode_and_cohort(self):
+        self.crash("migrated")
+        process = mp.Process(target=crash_inside_restore, args=(self.owner,))
+        process.start(); process.join(5)
+        self.assertEqual(process.exitcode, -signal.SIGKILL)
+        self.assertEqual(self.owner.databases[0].parent.stat().st_mode & 0o7777, 0o500)
+        self.assertEqual(self.read()["phase"], "switching")
+        self.assertFalse(self.owner.service.marker.exists())
+        self.assertEqual(self.owner.run(), "recovered")
+        self.assertEqual(self.owner.databases[0].parent.stat().st_mode & 0o7777, 0o700)
+        self.assert_release(OLD, False)
+
     def test_rollback_health_failure_retains_closed_receipt(self):
         self.owner.service.unhealthy.update((OLD, NEW))
         with self.assertRaises(FixtureFailure): self.owner.run()
@@ -167,6 +193,10 @@ class IntegrationTests(unittest.TestCase):
         with self.owner.locks[1].open("w") as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(BlockingIOError): self.owner.run()
+            # Partial acquisition released the first existing lock even while
+            # the second is still held by the other owner.
+            with self.owner.locks[0].open("r+") as first:
+                fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertIsNone(self.read())
         self.assertFalse((self.owner.releases / NEW).exists())
         self.assertTrue(self.owner.service.marker.exists())
