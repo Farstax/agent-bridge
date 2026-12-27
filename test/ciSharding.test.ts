@@ -93,23 +93,25 @@ describe("sharded hosted PR CI (#1318, #1531)", () => {
   it("keeps the required Test & Typecheck check as an always-run fan-in of every qualification job", () => {
     const gate = jobBlock("test");
     expect(gate).toContain("name: Test & Typecheck");
-    expect(gate).toContain("needs: [test-shard, nspawn-qualification, static]");
+    expect(gate).toContain("needs: [test-shard, nspawn-qualification, static, archive-smoke]");
     expect(gate).toMatch(/if: always\(\) && \(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft == false\)/);
     expect(gate).toContain("NEEDS_JSON: ${{ toJSON(needs) }}");
     expect(ci).toContain("cancel-in-progress: true");
   });
 
   it("passes the gate only when every qualification job succeeded", () => {
-    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: "success" }, static: { result: "success" } }).status).toBe(0);
+    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: "success" }, static: { result: "success" }, "archive-smoke": { result: "success" } }).status).toBe(0);
   });
 
   it.each(["failure", "cancelled", "skipped"])("fails the gate closed when a qualification job is %s", (bad) => {
-    expect(runGate({ "test-shard": { result: bad }, "nspawn-qualification": { result: "success" }, static: { result: "success" } }).status).not.toBe(0);
-    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: "success" }, static: { result: bad } }).status).not.toBe(0);
-    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: bad }, static: { result: "success" } }).status).not.toBe(0);
+    expect(runGate({ "test-shard": { result: bad }, "nspawn-qualification": { result: "success" }, static: { result: "success" }, "archive-smoke": { result: "success" } }).status).not.toBe(0);
+    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: "success" }, static: { result: bad }, "archive-smoke": { result: "success" } }).status).not.toBe(0);
+    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: "success" }, static: { result: "success" }, "archive-smoke": { result: bad } }).status).not.toBe(0);
+    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: bad }, static: { result: "success" }, "archive-smoke": { result: "success" } }).status).not.toBe(0);
   });
 
   it("fails the gate closed when an expected job is missing", () => {
+    expect(runGate({ "test-shard": { result: "success" }, "nspawn-qualification": { result: "success" }, static: { result: "success" } }).status).not.toBe(0);
     expect(runGate({ "test-shard": { result: "success" }, static: { result: "success" } }).status).not.toBe(0);
     expect(runGate({ static: { result: "success" } }).status).not.toBe(0);
     expect(runGate({}).status).not.toBe(0);

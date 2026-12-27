@@ -112,7 +112,7 @@ describe("release artifact exact-tree PR qualification reuse", () => {
     expect(workflow).toContain("RUN_NSPAWN_QUALIFICATION=1 npm test -- --run test/recoveryCopyIsolation.test.ts");
     expect(workflow).toContain("(github.event_name != 'push' || steps.reuse.outputs.reuse != 'true')");
     expect(workflow).toContain("(github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')");
-    expect(workflow).toContain("if: github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true'");
+    expect(workflow).toContain("!inputs.smoke_only && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true')");
     expect(workflow).toContain("npm run qualify:local");
     expect(workflow).toContain("npm run build");
     expect(workflow).toContain("scripts/releaseManifest.mjs");
