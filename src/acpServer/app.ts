@@ -55,6 +55,8 @@ export interface OutwardAcpSessionStore {
 }
 
 export interface OutwardAcpAgentOptions {
+  /** Private transaction probe only: construct the normal initialize response, then register no other methods. */
+  initializeOnly?: boolean;
   releaseIdentity?: OutwardReleaseIdentity;
   /** Only advertise when the transport admits the encoded Desk envelope. */
   attachmentEnvelope?: boolean;
@@ -229,7 +231,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
     }),
     agentInfo: { ...BRIDGE_ACP_AGENT_INFO },
   }));
-  if (!sessions) return app;
+  if (options.initializeOnly || !sessions) return app;
 
   if (supportsWorkstreams) {
     const control = workstreams!;

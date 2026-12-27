@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -222,3 +222,152 @@ exec sudo -n /usr/bin/systemctl "$@"
     }
   }, 30_000,
 );
+
+
+// Real private root transaction transport in the disposable hosted runtime.
+// Overlay only this unit's /etc from a synthetic root-owned tree; do not create
+// or replace the host's fixed receipt path. No preload, mocked UID/cgroup,
+// provider keys, live prompt, or production root launcher is involved.
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "proves real compiled private verifying initialize and ordinary closed admission", async () => {
+    const { openDb } = await import("../src/db.js");
+    const { PROTOCOL_VERSION } = await import("@agentclientprotocol/sdk/unstable");
+    const root = mkdtempSync(join("/tmp", "bridge-private-initialize-"));
+    const releases = join(root, "releases"), etc = join(root, "etc"), workspace = join(root, "workspace");
+    const candidate = "a".repeat(40), previous = "b".repeat(40);
+    const dbPath = join(workspace, "interactive.sqlite");
+    const entry = "dist/acpServer/stdio.js";
+    try {
+      mkdirSync(join(releases, candidate), { recursive: true });
+      mkdirSync(join(etc, "agent-bridge/rollout-transaction"), { recursive: true, mode: 0o755 });
+      mkdirSync(workspace);
+      writeFileSync(join(etc, "passwd"), "root:x:0:0:root:/root:/bin/sh\nfixture:x:" + process.getuid!() + ":" + process.getgid!() + ":fixture:" + workspace + ":/bin/sh\n");
+      writeFileSync(join(etc, "group"), "root:x:0:\nfixture:x:" + process.getgid!() + ":\n");
+      openDb(dbPath, { databaseRole: "interactive" }).close();
+      execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "--outDir", join(releases, candidate, "dist"),
+        "--declaration", "false", "--declarationMap", "false", "--sourceMap", "false"],
+      { cwd: process.cwd(), timeout: 90_000, encoding: "utf8" });
+      cpSync(join(releases, candidate), join(releases, previous), { recursive: true });
+      for (const commit of [candidate, previous]) {
+        const path = join(releases, commit);
+        const version = "2026.12.27-1";
+        writeFileSync(join(path, "package.json"), JSON.stringify({ type: "module", version }));
+        const bytes = readFileSync(join(path, entry));
+        writeFileSync(join(path, "manifest.json"), JSON.stringify({
+          schema_version: 1, commit, release: { tag: "release-2026.12.27-1", compatibility_version: version },
+          files: [{ path: entry, type: "file", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }],
+        }));
+        symlinkSync(join(process.cwd(), "node_modules"), join(path, "node_modules"));
+      }
+      const request = (id: number, method: string, params: object) => JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+      const wire = request(1, "initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
+        + request(2, "session/new", { cwd: workspace, mcpServers: [] });
+      const python = String.raw`
+import hashlib,json,os,pathlib,subprocess,sys,tempfile,uuid
+node,root,uid,gid,candidate,previous,wire=sys.argv[1:]
+if os.path.lexists("/etc/agent-bridge"):
+    raise SystemExit("fixture requires absent installed receipt parent")
+root=pathlib.Path(root)
+if root.resolve()!=root or root.parent!=pathlib.Path("/tmp") or not root.name.startswith("bridge-private-initialize-"):
+    raise SystemExit("unsafe fixture root")
+releases=root/"releases"; etc=root/"etc"; workspace=root/"workspace"
+current=releases/"current"; receipt=etc/"agent-bridge/rollout-transaction/receipt.json"
+# Root owns actual fixture artifact and receipt chain; never follow dependencies'
+# symlink when changing ownership. Parent restores only these two test trees.
+def chown(owner):
+    subprocess.run(["/usr/bin/chown","-R","--no-dereference",owner,str(releases),str(etc)],check=True,timeout=20)
+def launch(case,commit,phase="verifying"):
+    transaction=str(uuid.uuid4())
+    record={"version":1,"phase":phase,"transactionId":transaction,"candidateCommit":candidate,"previousCommit":previous,
+        "artifactSha256":"c"*64,"roles":[{"databaseIndex":0,"role":"interactive"}],
+        "precontainmentManifestSha256":"d"*64,"backupManifestSha256":"e"*64,
+        "activeCommit":None,"acceptedAt":None,"outcome":None}
+    if phase=="accepted": record.update(activeCommit=commit,acceptedAt="2026-12-27T04:00:00Z",outcome="deployed")
+    data=json.dumps(record).encode()
+    temp=receipt.with_suffix(".next")
+    with open(temp,"wb") as stream:
+        os.fchmod(stream.fileno(),0o644);stream.write(data);stream.flush();os.fsync(stream.fileno())
+    os.replace(temp,receipt)
+    fd=os.open(receipt.parent,os.O_RDONLY|os.O_DIRECTORY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+    current.unlink(missing_ok=True)
+    current.symlink_to(previous if case=="wrong-root" else commit)
+    fingerprint=hashlib.sha256(data).hexdigest() if case!="wrong-fingerprint" else "0"*64
+    unit="agent-bridge-desk-acp-"+(str(uuid.uuid4()) if case=="wrong-unit" else transaction)+".service"
+    release=releases/commit
+    ordinary=case=="ordinary-closed"
+    positive=case in ("candidate","previous")
+    command=["/usr/bin/systemd-run","--quiet","--wait","--pipe","--collect",
+        "--uid="+uid,"--unit="+unit,"--working-directory="+str(workspace if ordinary else release),
+        "--property=RuntimeMaxSec=30s","--property=TimeoutStopSec=5s",
+        "--property=PrivateNetwork=yes","--property=BindReadOnlyPaths="+str(etc)+":/etc",
+        "--property=UnsetEnvironment=CODEX_API_KEY OPENAI_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN GEMINI_API_KEY GOOGLE_API_KEY XAI_API_KEY GROK_CODE_XAI_API_KEY CURSOR_API_KEY CURSOR_AUTH_TOKEN OPENROUTER_API_KEY CREDENTIALS_DIRECTORY TELEGRAM_BOT_TOKEN_INTERACTIVE TELEGRAM_BOT_TOKEN_WORKER DISCORD_BOT_TOKEN SLACK_BOT_TOKEN SLACK_APP_TOKEN NODE_OPTIONS"+(" AGENT_BRIDGE_DESK_ROLLOUT_GENERATION" if ordinary else ""),
+        "--setenv=NODE_ENV=production","--setenv=HOME="+str(workspace),
+        "--setenv=BRIDGE_PROJECT_DIR="+str(workspace),"--setenv=BRIDGE_ACP_WORKSPACE_ROOT="+str(workspace),
+        "--setenv=DB_PATH="+str(workspace/("interactive.sqlite" if positive or ordinary else "missing.sqlite")),
+        "--setenv=BRIDGE_CURRENT_RELEASE_DIR="+str(current),"--setenv=AGENT_BRIDGE_INSTALLATION_ID="]
+    if not ordinary: command+=["--setenv=AGENT_BRIDGE_DESK_ROLLOUT_GENERATION="+fingerprint]
+    command += [node,str(release/"dist/acpServer/stdio.js")]
+    try:
+        if case=="pipe" or ordinary:
+            result=subprocess.run(command,input=wire.encode(),capture_output=True,timeout=40)
+        else:
+            with tempfile.TemporaryFile() as f:
+                os.fchmod(f.fileno(),0o600)
+                if case=="wrong-owner": os.fchown(f.fileno(),int(uid),int(gid))
+                f.write(wire.encode());f.flush();f.seek(0)
+                fd=os.open("/proc/self/fd/"+str(f.fileno()),os.O_RDONLY|os.O_CLOEXEC)
+                try: result=subprocess.run(command,stdin=fd,capture_output=True,timeout=40)
+                finally: os.close(fd)
+        return {"case":case,"status":result.returncode,"stdout":result.stdout.decode(),"stderr":result.stderr.decode()}
+    finally:
+        subprocess.run(["/usr/bin/systemctl","stop",unit],capture_output=True,timeout=10,check=False)
+        if subprocess.run(["/usr/bin/systemctl","is-active","--quiet",unit],timeout=5,check=False).returncode==0:
+            raise SystemExit("fixture unit still active")
+try:
+    chown("0:0")
+    print(json.dumps([launch("candidate",candidate),launch("previous",previous),
+        launch("wrong-owner",candidate),launch("pipe",candidate),launch("wrong-unit",candidate),
+        launch("wrong-fingerprint",candidate),launch("wrong-root",candidate),
+        launch("wrong-phase",candidate,"switching"),launch("accepted-phase",candidate,"accepted"),
+        launch("ordinary-closed",candidate)]))
+finally:
+    chown(uid+":"+gid)
+    if os.path.lexists("/etc/agent-bridge"):
+        raise SystemExit("installed receipt parent unexpectedly appeared")
+      `;
+      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-c", python,
+        process.execPath, root, String(process.getuid!()), String(process.getgid!()), candidate, previous, wire],
+      { encoding: "utf8", timeout: 180_000, maxBuffer: 1024 * 1024 });
+      expect(result.status, JSON.stringify({ stdout: result.stdout, stderr: result.stderr, error: result.error?.message })).toBe(0);
+      const observations = JSON.parse(result.stdout) as Array<{ case: string; status: number; stdout: string; stderr: string }>;
+      expect(observations).toHaveLength(10);
+      for (const observed of observations) {
+        if (["candidate", "previous", "ordinary-closed"].includes(observed.case)) {
+          expect(observed.status, JSON.stringify(observed)).toBe(0);
+          const frames = observed.stdout.trim().split("\n").map(line => JSON.parse(line));
+          expect(frames.find(row => row.id === 1)).toMatchObject({ result: {
+            protocolVersion: PROTOCOL_VERSION, agentInfo: { name: "agent-bridge" }, agentCapabilities: { loadSession: true },
+          } });
+          if (observed.case === "ordinary-closed") {
+            expect(frames.find(row => row.id === 2)).toMatchObject({ error: { code: -32002, data: { reason: "workspace_rollout_in_progress" } } });
+          } else {
+            expect(frames.find(row => row.id === 1).result.agentCapabilities._meta["agent-bridge"].releaseIdentity)
+              .toMatchObject({ commit: observed.case === "candidate" ? candidate : previous });
+            expect(frames.find(row => row.id === 2)).toMatchObject({ error: { code: -32601 } });
+          }
+        } else {
+          expect(observed.status, JSON.stringify(observed)).toBe(75);
+          expect(observed.stderr).toContain("DESK_ACP_FAILURE=workspace_rollout_in_progress");
+          expect(observed.stderr).not.toContain("DatabaseMissingError");
+          expect(observed.stdout).toBe("");
+        }
+      }
+      const db = openDb(dbPath, { databaseRole: "interactive" });
+      try {
+        expect(db.raw.prepare("SELECT count(*) AS n FROM bridge_runs").get()).toEqual({ n: 0 });
+        expect(db.raw.prepare("SELECT count(*) AS n FROM outward_acp_sessions").get()).toEqual({ n: 0 });
+      } finally { db.close(); }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 300_000);

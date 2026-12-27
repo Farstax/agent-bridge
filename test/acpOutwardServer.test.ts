@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
@@ -428,6 +428,126 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+
+  it("permits only root-private initialize while an exact verifying transaction remains closed", () => {
+    const root = mkdtempSync(join(tmpdir(), "outward-verifying-probe-"));
+    const candidate = "a".repeat(40), previous = "b".repeat(40);
+    const transactionId = "11111111-1111-4111-8111-111111111111";
+    const unit = "agent-bridge-desk-acp-" + transactionId + ".service";
+    const gate = managedRolloutGateFixture(root);
+    const entry = "src/acpServer/stdio.ts", pointer = join(root, "current");
+    const preload = join(root, "private-probe-preload.cjs");
+    const dbPath = join(root, "bridge.sqlite"), authMarker = join(root, "provider-invoked");
+    const provider = join(root, "fake-provider");
+    const request = (id: number, method: string, params: object) => JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+    const initializeRequest = request(1, "initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} });
+    const forbidden = request(2, "session/new", { cwd: root, mcpServers: [] })
+      + request(3, "session/prompt", { sessionId: "never-created", prompt: [{ type: "text", text: "never execute" }] });
+    const record = {
+      version: 1, phase: "verifying", transactionId, candidateCommit: candidate, previousCommit: previous,
+      artifactSha256: "c".repeat(64), roles: [{ databaseIndex: 0, role: "interactive" }],
+      precontainmentManifestSha256: "d".repeat(64), backupManifestSha256: "e".repeat(64),
+      activeCommit: null, acceptedAt: null, outcome: null,
+    };
+    const publish = (value: object) => {
+      const bytes = JSON.stringify(value);
+      writeFileSync(gate.receipt + ".next", bytes, { mode: 0o644 });
+      renameSync(gate.receipt + ".next", gate.receipt);
+      return createHash("sha256").update(bytes).digest("hex");
+    };
+    const install = (commit: string) => {
+      const path = join(root, commit);
+      mkdirSync(path);
+      cpSync("src", join(path, "src"), { recursive: true });
+      symlinkSync(join(process.cwd(), "node_modules"), join(path, "node_modules"));
+      const version = "2026.12.27-1";
+      writeFileSync(join(path, "package.json"), JSON.stringify({ type: "module", version }));
+      const bytes = readFileSync(join(path, entry));
+      writeFileSync(join(path, "manifest.json"), JSON.stringify({
+        schema_version: 1, commit, release: { tag: "release-2026.12.27-1", compatibility_version: version },
+        files: [{ path: entry, type: "file", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }],
+      }));
+    };
+    function setCurrent(commit: string) {
+      rmSync(pointer, { force: true });
+      symlinkSync(commit, pointer);
+    }
+    function launch(commit: string, generation: string | undefined, options: { owner?: number; group?: string; source?: "pipe" | "linked" | "writable"; db?: string } = {}) {
+      // Local deterministic fixture simulates only UID and cgroup ownership.
+      // The actual descriptor kind/link count/access flags, release bytes,
+      // SQLite, trusted receipt parsing and ACP responses are real.
+      writeFileSync(preload, `
+const fs=require("node:fs"), mod=require("node:module");
+const read=fs.readFileSync, ls=fs.lstatSync, fstat=fs.fstatSync;
+function own(s,uid){ Object.defineProperty(s,"uid",{value:typeof s.uid==="bigint"?BigInt(uid):uid}); return s; }
+fs.readFileSync=(path,...args)=>path==="/proc/self/cgroup"?${JSON.stringify(options.group ?? "0::/system.slice/" + unit + "\n")}:read(path,...args);
+fs.lstatSync=(path,...args)=>{ const s=ls(path,...args); return typeof path==="string" && (path==="." || path===${JSON.stringify(root)} || path.startsWith(${JSON.stringify(root + "/")}))?own(s,0):s; };
+fs.fstatSync=(fd,...args)=>fd===0?own(fstat(fd,...args),${options.owner ?? 0}):fstat(fd,...args);
+mod.syncBuiltinESMExports();`);
+      const input = join(root, "input");
+      writeFileSync(input, initializeRequest + forbidden, { mode: 0o600 });
+      const fd = openSync(input, options.source === "writable" ? "r+" : "r");
+      if (options.source !== "linked") unlinkSync(input);
+      try {
+        return spawnSync(process.execPath, ["--import", "tsx", join(root, commit, entry)], {
+          cwd: join(root, commit), encoding: "utf8", timeout: 15_000,
+          stdio: [options.source === "pipe" ? "pipe" : fd, "pipe", "pipe"],
+          input: options.source === "pipe" ? initializeRequest + forbidden : undefined,
+          env: { PATH: process.env.PATH!, HOME: root, NODE_ENV: "production", DB_PATH: options.db ?? dbPath,
+            BRIDGE_PROJECT_DIR: root, BRIDGE_ACP_WORKSPACE_ROOT: root, BRIDGE_CURRENT_RELEASE_DIR: pointer,
+            AGENT_BRIDGE_DESK_ROLLOUT_GENERATION: generation,
+            NODE_OPTIONS: "--require " + gate.preload + " --require " + preload,
+            CODEX_API_KEY: "fixture-not-a-real-key", CODEX_ACP_COMMAND: provider, INTERACTIVE_CLI_CHAIN: "codex" },
+        });
+      } finally { closeSync(fd); rmSync(input, { force: true }); }
+    }
+    try {
+      install(candidate); install(previous);
+      writeFileSync(provider, '#!/bin/sh\nprintf invoked > "' + authMarker + '"\nexit 1\n', { mode: 0o700 });
+      openDb(dbPath, { databaseRole: "interactive" }).close();
+      const fingerprint = publish(record);
+      for (const commit of [candidate, previous]) {
+        setCurrent(commit);
+        const result = launch(commit, fingerprint);
+        expect(result.status, result.stderr || result.error?.message).toBe(0);
+        const responses = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+        expect(responses.find(row => row.id === 1)).toMatchObject({ result: { protocolVersion: acp.PROTOCOL_VERSION,
+          agentInfo: { name: "agent-bridge" }, agentCapabilities: { loadSession: true,
+            _meta: { "agent-bridge": { releaseIdentity: { commit } } } } } });
+        expect(responses.find(row => row.id === 2)).toMatchObject({ error: { code: -32601 } });
+        expect(responses.find(row => row.id === 3)).toMatchObject({ error: { code: -32601 } });
+      }
+      expect(existsSync(authMarker)).toBe(false);
+      const missing = join(root, "must-not-open.sqlite");
+      setCurrent(candidate);
+      const negatives = [
+        launch(candidate, fingerprint, { owner: 1234, db: missing }),
+        launch(candidate, fingerprint, { source: "pipe", db: missing }),
+        launch(candidate, fingerprint, { source: "linked", db: missing }),
+        launch(candidate, fingerprint, { source: "writable", db: missing }),
+        launch(candidate, fingerprint, { group: "0::/user.slice/" + unit + "\n", db: missing }),
+        launch(candidate, "0".repeat(64), { db: missing }),
+        launch(candidate, undefined, { db: missing }),
+      ];
+      setCurrent(previous);
+      negatives.push(launch(candidate, fingerprint, { db: missing }));
+      negatives.push(launch(previous, publish({ ...record, roles: [] }), { db: missing }));
+      negatives.push(launch(previous, publish({ ...record, phase: "switching" }), { db: missing }));
+      negatives.push(launch(previous, publish({ ...record, phase: "accepted", activeCommit: previous, acceptedAt: new Date().toISOString(), outcome: "rolled_back" }), { db: missing }));
+      for (const result of negatives) {
+        expect(result.status, result.stderr || result.error?.message).toBe(75);
+        expect(result.stderr).toContain("DESK_ACP_FAILURE=workspace_rollout_in_progress");
+        expect(result.stderr).not.toContain("DatabaseMissingError");
+        expect(result.stdout).toBe("");
+      }
+      const readback = new Database(dbPath, { readonly: true, fileMustExist: true });
+      try {
+        expect(readback.prepare("SELECT count(*) AS n FROM bridge_runs").get()).toEqual({ n: 0 });
+        expect(readback.prepare("SELECT count(*) AS n FROM outward_acp_sessions").get()).toEqual({ n: 0 });
+      } finally { readback.close(); }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 60_000);
 
   it("refuses delayed named managed ACP launch before opening a database; allows only the matching accepted artifact/generation", async () => {
     const root = mkdtempSync(join(tmpdir(), "outward-managed-launch-"));

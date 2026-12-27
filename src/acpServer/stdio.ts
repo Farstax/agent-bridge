@@ -2,10 +2,10 @@
 
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { Readable, Writable } from "node:stream";
-import { lstatSync, readFileSync, realpathSync, statSync, type BigIntStats } from "node:fs";
-import { basename, dirname } from "node:path";
+import { fstatSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { currentRolloutGeneration } from "../rolloutAdmissionGate.js";
+import { currentRolloutGeneration, currentVerifyingRollout } from "../rolloutAdmissionGate.js";
 import { readInstalledReleaseIdentity } from "../releaseIdentity.js";
 import { openProductionDb } from "../db.js";
 import { WorkstreamChangeLog } from "../repositories/workstreamChangeLog.js";
@@ -47,11 +47,12 @@ const releaseRoot = dirname(dirname(dirname(entryPath)));
 const expectedGeneration = process.env.AGENT_BRIDGE_DESK_ROLLOUT_GENERATION;
 // This launch-only narrowing value must never propagate to provider children.
 delete process.env.AGENT_BRIDGE_DESK_ROLLOUT_GENERATION;
+function deskCgroup(): string[] {
+  try { return readFileSync("/proc/self/cgroup", "utf8").split("\n"); } catch { return []; }
+}
 function namedDeskUnit(): boolean {
-  try {
-    return readFileSync("/proc/self/cgroup", "utf8").split("\n").some(line =>
-      /\/agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service(?:\/|$)/.test(line));
-  } catch { return false; }
+  return deskCgroup().some(line =>
+    /\/agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service(?:\/|$)/.test(line));
 }
 function refuseManagedLaunch(): never {
   console.error("DESK_ACP_FAILURE=workspace_rollout_in_progress");
@@ -78,24 +79,61 @@ function isActualManagedRoot(commit: string): boolean {
   } catch { return false; }
 }
 
+// The root transaction owner supplies exactly one finite ACP request via an
+// unlinked, root-owned, read-only regular stdin. Neither an env value nor a
+// lookalike cgroup grants this evidence. Ordinary Desk uses a live pipe.
+function privateProbeInput(): boolean {
+  try {
+    const info = fstatSync(0, { bigint: true });
+    const flags = /^flags:\s*([0-7]+)$/m.exec(readFileSync("/proc/self/fdinfo/0", "utf8"));
+    return info.isFile() && info.uid === 0n && info.nlink === 0n && (info.mode & 0o7777n) === 0o600n
+      && info.size > 0n && info.size <= 16_384n
+      && Boolean(flags && (Number.parseInt(flags[1], 8) & 3) === 0); // Linux O_ACCMODE / O_RDONLY
+  } catch { return false; }
+}
+
+function isProtectedProbeRoot(commit: string): boolean {
+  try {
+    const parent = dirname(releaseRoot);
+    const pointer = join(parent, "current");
+    const directory = lstatSync(parent);
+    const link = lstatSync(pointer);
+    return basename(releaseRoot) === commit && cwdIsLoadedDirectory()
+      && directory.isDirectory() && directory.uid === 0 && (directory.mode & 0o022) === 0
+      && process.env.BRIDGE_CURRENT_RELEASE_DIR === pointer && link.isSymbolicLink() && link.uid === 0
+      && readlinkSync(pointer) === commit && sameLoadedDirectory(statSync(pointer, { bigint: true }));
+  } catch { return false; }
+}
+
 // A raw MCP descendant can share the service cgroup while running from its
 // workspace cwd. Only the fixed managed launcher starts in the loaded tree.
 const managedLaunch = expectedGeneration !== undefined || (namedDeskUnit() && cwdIsLoadedDirectory());
-const generation = managedLaunch ? currentRolloutGeneration() : null;
-if (managedLaunch && (!generation || (expectedGeneration === undefined
+const initializeOnly = expectedGeneration !== undefined && privateProbeInput();
+const verifying = initializeOnly ? currentVerifyingRollout() : null;
+if (initializeOnly && (process.geteuid?.() === 0 || !verifying || expectedGeneration !== verifying.fingerprint
+  || !deskCgroup().includes(`0::/system.slice/agent-bridge-desk-acp-${verifying.transactionId}.service`))) refuseManagedLaunch();
+
+const generation = managedLaunch && !initializeOnly ? currentRolloutGeneration() : null;
+if (managedLaunch && !initializeOnly && (!generation || (expectedGeneration === undefined
   ? generation.activeCommit !== null : expectedGeneration !== generation.fingerprint))) refuseManagedLaunch();
+
+// The verifying receipt names both the candidate and the retained rollback
+// target. Only the root owner's exact loaded/current target may be probed.
+const activeCommit = initializeOnly ? basename(releaseRoot) : generation?.activeCommit;
+if (verifying && (!(activeCommit === verifying.candidateCommit || activeCommit === verifying.previousCommit)
+  || !isProtectedProbeRoot(activeCommit))) refuseManagedLaunch();
 
 let releaseIdentity: ReturnType<typeof readInstalledReleaseIdentity> = null;
 try {
   if (realpathSync(entryPath) === entryPath) {
-    const identity = readInstalledReleaseIdentity(releaseRoot, generation?.activeCommit ? entryPath : undefined);
-    if (generation?.activeCommit && (!identity || identity.commit !== generation.activeCommit ||
-      !isActualManagedRoot(generation.activeCommit))) refuseManagedLaunch();
+    const identity = readInstalledReleaseIdentity(releaseRoot, activeCommit ? entryPath : undefined);
+    if (activeCommit && (!identity || identity.commit !== activeCommit ||
+      (!initializeOnly && !isActualManagedRoot(activeCommit)))) refuseManagedLaunch();
     // Do not report guest flat-path identity as immutable external evidence.
     if (identity && basename(releaseRoot) === identity.commit) releaseIdentity = identity;
-  } else if (generation?.activeCommit) refuseManagedLaunch();
+  } else if (activeCommit) refuseManagedLaunch();
 } catch {
-  if (generation?.activeCommit) refuseManagedLaunch();
+  if (activeCommit) refuseManagedLaunch();
   // A removed or unresolvable release tree cannot provide a trustworthy stamp.
 }
 
@@ -149,7 +187,8 @@ try {
   // Establish the same bounded API-key evidence interactive routing uses, so
   // canonical provider availability is accurate for key-authenticated hosts.
   try {
-    await prepareInteractiveCliAuth(process.env);
+    // The release owner is proving local ACP readiness, not provider auth.
+    if (!initializeOnly) await prepareInteractiveCliAuth(process.env);
   } catch (error) {
     console.error("[outward-acp] provider API-key verification failed", error);
   }
@@ -175,7 +214,7 @@ try {
     }),
   });
   const events = new WorkstreamChangeLog(db.raw);
-  const connection = createOutwardAcpAgent({ releaseIdentity, workstreamEvents: events.poll.bind(events), attachmentEnvelope: true, sessions, artifactDb: db, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
+  const connection = createOutwardAcpAgent({ initializeOnly, releaseIdentity, workstreamEvents: events.poll.bind(events), attachmentEnvelope: true, sessions, artifactDb: db, promptExecutor, workstreams: promptExecutor, commands, workspaceRoot, ...(process.env.AGENT_BRIDGE_INSTALLATION_ID ? { maxWorkstreams: MANAGED_WORKSTREAM_LIMIT } : {}) }).connect(stream);
   await connection.closed;
 } finally {
   try {
