@@ -98,7 +98,7 @@ After the first successful installation, use only the guarded deployer:
 sudo agent-bridge-deploy --release agent-bridge-<next-commit>.tar.gz
 ```
 
-The initial installer refuses to overwrite an existing active pointer, so it cannot become an accidental second upgrade path.
+The initial installer refuses to overwrite an existing active pointer, so it cannot become an accidental second upgrade path. It acquires the existing deploy lock and then the rollout mutation lock before host validation and throughout installation or ordinary failure cleanup. A genuinely absent control directory remains valid for first installation; once the managed rollout receipt directory exists, the initializer refuses regardless of the receipt's contents. The locks coordinate this live legacy installer; they are not a recovery guarantee for orphaned subprocesses after abrupt termination.
 
 ### One-time native actor authority transition (#1350)
 
