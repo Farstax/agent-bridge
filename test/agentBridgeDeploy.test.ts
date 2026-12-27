@@ -2440,6 +2440,103 @@ exec "${installedRollout}" "$@"
     }));
   }, 15_000);
 
+  it("allows standard Ubuntu 0775 root:syslog /var/log only as a non-leaf ancestor of the rollout log directory", () => {
+    const program = String.raw`
+import grp, importlib.util, os, stat, sys, types
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("deployer", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+def fake_stat(mode, uid=0, gid=0):
+    return types.SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid)
+
+syslog_gid = 102
+other_gid = 200
+orig_lstat = Path.lstat
+orig_getgrnam = grp.getgrnam
+entries = {}
+group_present = True
+
+def patched_lstat(self, *args, **kwargs):
+    if self in entries:
+        return entries[self]
+    return orig_lstat(self, *args, **kwargs)
+
+def patched_getgrnam(name):
+    if name == "syslog":
+        if not group_present:
+            raise KeyError("syslog")
+        return types.SimpleNamespace(gr_gid=syslog_gid)
+    return orig_getgrnam(name)
+
+Path.lstat = patched_lstat
+grp.getgrnam = patched_getgrnam
+
+def reset():
+    entries.clear()
+    entries[Path("/")] = fake_stat(stat.S_IFDIR | 0o755, 0, 0)
+    entries[Path("/var")] = fake_stat(stat.S_IFDIR | 0o755, 0, 0)
+    entries[Path("/var/log")] = fake_stat(stat.S_IFDIR | 0o775, 0, syslog_gid)
+    entries[Path("/var/log/agent-bridge-rollouts")] = fake_stat(stat.S_IFDIR | 0o700, 0, 0)
+    entries[Path("/var/log/agent-bridge")] = fake_stat(stat.S_IFDIR | 0o755, 0, 0)
+    entries[Path("/var/log/agent-bridge/rollouts")] = fake_stat(stat.S_IFDIR | 0o700, 0, 0)
+
+def expect_reject(fn, path):
+    try:
+        fn(path)
+    except RuntimeError as error:
+        assert "private runtime directory is not root-controlled" in str(error), error
+        return
+    raise AssertionError(f"expected refusal for {path}")
+
+try:
+    reset()
+    # Both live and installer log paths pass with 0775 root:syslog /var/log.
+    m.validate_rollout_log_directory(Path("/var/log/agent-bridge-rollouts"))
+    m.validate_rollout_log_directory(Path("/var/log/agent-bridge/rollouts"))
+    # Strict validator remains unchanged for all other callers.
+    expect_reject(m.validate_root_directory, Path("/var/log/agent-bridge-rollouts"))
+    # /var/log itself as log_dir with 0775 is refused.
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log"))
+    # World-writable /var/log is refused.
+    entries[Path("/var/log")] = fake_stat(stat.S_IFDIR | 0o777, 0, syslog_gid)
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log/agent-bridge-rollouts"))
+    # Non-syslog group with group-write is refused.
+    entries[Path("/var/log")] = fake_stat(stat.S_IFDIR | 0o775, 0, other_gid)
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log/agent-bridge-rollouts"))
+    # Non-root owner on /var/log is refused.
+    entries[Path("/var/log")] = fake_stat(stat.S_IFDIR | 0o775, 1000, syslog_gid)
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log/agent-bridge-rollouts"))
+    # Symlink /var/log is refused.
+    entries[Path("/var/log")] = fake_stat(stat.S_IFLNK | 0o777, 0, syslog_gid)
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log/agent-bridge-rollouts"))
+    # Missing syslog group fails closed.
+    reset()
+    group_present = False
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log/agent-bridge-rollouts"))
+    group_present = True
+    # Group-writable /var or nested parent or leaf is refused even if root:syslog.
+    reset()
+    entries[Path("/var")] = fake_stat(stat.S_IFDIR | 0o775, 0, syslog_gid)
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log/agent-bridge-rollouts"))
+    reset()
+    entries[Path("/var/log/agent-bridge")] = fake_stat(stat.S_IFDIR | 0o775, 0, syslog_gid)
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log/agent-bridge/rollouts"))
+    reset()
+    entries[Path("/var/log/agent-bridge-rollouts")] = fake_stat(stat.S_IFDIR | 0o770, 0, syslog_gid)
+    expect_reject(m.validate_rollout_log_directory, Path("/var/log/agent-bridge-rollouts"))
+finally:
+    Path.lstat = orig_lstat
+    grp.getgrnam = orig_getgrnam
+print("OK")
+`;
+    const result = spawnSync("python3", ["-c", program, DEPLOYER], { encoding: "utf8" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout.trim()).toBe("OK");
+  });
+
   it("exposes exactly the two operator inputs and rejects the old multi-file flags", () => {
     const help = spawnSync("python3", [DEPLOYER, "--help"], { encoding: "utf8" });
     expect(help.status).toBe(0);

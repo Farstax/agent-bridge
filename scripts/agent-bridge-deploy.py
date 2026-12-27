@@ -3596,6 +3596,28 @@ def validate_root_directory(path: Path) -> None:
             fail("private runtime directory is not root-controlled")
 
 
+def validate_rollout_log_directory(path: Path) -> None:
+    # Standard Ubuntu keeps /var/log at 0775 root:syslog. Allow only that exact
+    # non-leaf ancestor while keeping the log directory itself and every other
+    # ancestor strictly root-controlled.
+    if not path.is_absolute() or ".." in path.parts:
+        fail("private runtime path must be absolute and canonical")
+    for directory in (*reversed(path.parents), path):
+        metadata = directory.lstat()
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != 0:
+            fail("private runtime directory is not root-controlled")
+        if metadata.st_mode & 0o022:
+            if directory != Path("/var/log") or directory == path or metadata.st_mode & 0o002:
+                fail("private runtime directory is not root-controlled")
+            import grp
+            try:
+                syslog_gid = grp.getgrnam("syslog").gr_gid
+            except KeyError:
+                fail("private runtime directory is not root-controlled")
+            if metadata.st_gid != syslog_gid:
+                fail("private runtime directory is not root-controlled")
+
+
 def trusted_node_target(source: Path) -> Path:
     validate_root_directory(source.parent)
     candidate = source
@@ -3875,7 +3897,7 @@ def read_quiescent_protected_rollout_transfer(deploy_fd: int, rollout_fd: int) -
         fail("invalid protected release layout")
     previous_root = logical.parent.with_name(logical.parent.name + ".previous") / logical.name
     sentinel = rollout_sentinel(True)
-    validate_root_directory(sentinel.parent)
+    validate_rollout_log_directory(sentinel.parent)
     if any(sentinel.parent.is_relative_to(root.parent) for root in (logical, previous_root)):
         fail("protected transfer log directory must remain outside the appliance roots")
     require_sentinel_absent(sentinel)
