@@ -95,16 +95,17 @@ describe("durable independent OSS deployer handoff (#1347)", () => {
       "secure_file=module.secure_file; module.secure_file=lambda path,production:secure_file(path,False)",
       "secure_archive=module.secure_handoff_archive; module.secure_handoff_archive=lambda path,sha,production:secure_archive(path,sha,False)",
       "lock=module.exclusive_deployment_lock; module.exclusive_deployment_lock=lambda production:lock(False)",
-      "busy=[True]; health_calls=[]",
+      "busy=[True]; health_calls=[]; current_checks=[]",
+      "module.require_existing_upgrade_current=lambda production: current_checks.append(production)",
       "module.handoff_unit_is_active=lambda actual,production: busy[0] if actual==unit and production else (_ for _ in ()).throw(AssertionError('unexpected unit'))",
       "module.verify_handoff_readback=lambda *args: health_calls.append(args) or True",
       "assert 'pending' in module.accept_handoff(archive,None,None)",
       "assert 'pending' in module.resume_pending_handoff()",
-      "assert copied.exists() and len(calls)==1 and not health_calls",
+      "assert copied.exists() and len(calls)==1 and not health_calls and not current_checks",
       "assert json.loads((directory/'result.json').read_text())['status']=='activating'",
       "busy[0]=False",
       "assert module.resume_pending_handoff().startswith('verified ')",
-      "assert not copied.exists() and len(calls)==1 and health_calls==[(commit,)]",
+      "assert not copied.exists() and len(calls)==1 and health_calls==[(commit,)] and current_checks==[True]",
       "print('existing pending preserved')",
     ].join("\n"));
     expect(result.status, result.stderr).toBe(0);
@@ -498,6 +499,53 @@ describe("terminally failed handoff retirement", () => {
 });
 
 describe("handoff staging disk admission (#1100)", () => {
+  it("does not accept or copy a handoff when the existing current is unavailable", () => {
+    const result=probe([
+      "releases=root/'releases'; releases.mkdir()",
+      "config=root/'rollout.conf'; helper=pathlib.Path(module.__file__).with_name('release-activate.py')",
+      "config.write_text(f'release_root={releases}\\ncurrent_pointer={releases}/current\\nactivation_helper_sha256={module.digest(helper)}\\n')",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT']=str(releases)",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG']=str(config)",
+      "try: module.accept_handoff(archive,None,None)",
+      "except RuntimeError as error: assert 'upgrade requires an existing verified current release' in str(error), error",
+      "else: raise AssertionError('handoff accepted without current')",
+      "assert not (root/'handoffs').exists() and calls==[]",
+    ].join("\n"));
+    expect(result.status,result.stdout+result.stderr).toBe(0);
+  });
+
+  it("rechecks existing current under deployment ownership when the accepted worker begins", () => {
+    const result=probe([
+      "releases=root/'releases'; releases.mkdir()",
+      "prior='b'*40; previous=releases/prior; previous.mkdir()",
+      "(previous/'manifest.json').write_text(json.dumps({'schema_version':1,'commit':prior}))",
+      "(previous/'manifest.json').chmod(0o444); previous.chmod(0o555)",
+      "current=releases/'current'; current.symlink_to(prior)",
+      "config=root/'rollout.conf'",
+      "helper=pathlib.Path(module.__file__).with_name('release-activate.py')",
+      "config.write_text(f'release_root={releases}\\ncurrent_pointer={current}\\nactivation_helper_sha256={module.digest(helper)}\\n')",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT']=str(releases)",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG']=str(config)",
+      "try:",
+      "    module.accept_handoff(archive,None,None)",
+      "    identity=module.handoff_identity(commit,sha256); directory=root/'handoffs'/identity; durable=directory/'release.tar.gz'",
+      "    assert durable.exists()",
+      "    current.unlink(); before=len(calls)",
+      "    try: module.resume_pending_handoff()",
+      "    except RuntimeError as error: assert 'upgrade requires an existing verified current release' in str(error), error",
+      "    else: raise AssertionError('accepted worker relaunched without current')",
+      "    assert durable.exists() and len(calls)==before",
+      "    assert json.loads((directory/'result.json').read_text())['status']=='accepted'",
+      "    try: module.finish_handoff_worker(identity,durable,None,None)",
+      "    except RuntimeError as error: assert 'upgrade requires an existing verified current release' in str(error), error",
+      "    else: raise AssertionError('accepted worker started without a current release')",
+      "    assert durable.exists() and len(calls)==before, calls[before:]",
+      "    assert json.loads((directory/'result.json').read_text())['status']=='failed'",
+      "finally: previous.chmod(0o755)",
+    ].join("\n"));
+    expect(result.status,result.stdout+result.stderr).toBe(0);
+  });
+
   it("refuses before writing the durable archive copy when staging would not fit", () => {
     const result = probe([
       "os.environ['AGENT_BRIDGE_DEPLOY_TEST_AVAILABLE_BYTES'] = str(268435456)",

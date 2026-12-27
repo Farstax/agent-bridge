@@ -39,6 +39,7 @@ DEPLOY_CGROUP_PARENT = Path("/sys/fs/cgroup/system.slice")
 DEPLOY_LOCK = Path("/run/lock/agent-bridge-deploy.lock")
 ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
 RELEASE_STAGE_HELPER = Path("/usr/local/libexec/agent-bridge-release-stage")
+RELEASE_ACTIVATE_HELPER = Path("/usr/local/libexec/agent-bridge-release-activate")
 HANDOFF_ROOT = Path("/etc/agent-bridge/deploy-requests")
 RETIRED_HANDOFF_ROOT = Path("/var/lib/agent-bridge-retired-handoffs")
 SYSTEMD_RUN = "/usr/bin/systemd-run"
@@ -627,11 +628,16 @@ def materialize_owner_approval(owner_request: dict, commit: str, release_sha256:
 
 
 def configured_value(config: Path, name: str) -> str:
+    found = None
     for line in config.read_text(encoding="utf-8").splitlines():
         key, separator, value = line.partition("=")
         if separator and key == name:
-            return value
-    fail(f"private rollout configuration is missing {name}")
+            if found is not None:
+                fail(f"private rollout configuration duplicates {name}")
+            found = value
+    if found is None:
+        fail(f"private rollout configuration is missing {name}")
+    return found
 
 
 def verify_runtime_sudo(config: Path) -> None:
@@ -2551,7 +2557,7 @@ def accept_handoff(
 ) -> str:
     reject_root_test_overrides()
     production = os.geteuid() == 0 or os.environ.get("AGENT_BRIDGE_DEPLOY_TEST") != "1"
-    config = Path("/etc/agent-bridge/rollout.conf") if production else None
+    config = ROLLOUT_CONFIG if production else None
     stage_helper = RELEASE_STAGE_HELPER if production else Path(
         os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_STAGE_HELPER", Path(__file__).with_name("release-stage.py")))
     if production:
@@ -2616,6 +2622,7 @@ def accept_handoff(
                     and previous.get("status") in ("accepted", "activating", "deferred")):
                 return f"accepted {commit} {sha256} unit={unit} pending"
             fail("deployment handoff worker quiescence is unverified")
+        require_existing_upgrade_current(production)
         staging_root = Path(configured_value(config, "release_root")) if config else Path(
             os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT") or tempfile.gettempdir())
         admit_staging(archive, commit, sha256, staging_root, production, directory)
@@ -2742,6 +2749,7 @@ def resume_pending_handoff() -> str:
         # target, or make the owner repeat their approval after a temporary refusal.
         if handoff_unit_is_active(unit, production):
             return f"accepted {commit} {sha256} unit={unit} pending"
+        require_existing_upgrade_current(production)
         if production and verify_handoff_readback(commit):
             update_handoff_result(directory, "verified", commit, sha256)
             clean_verified_archive(archive)
@@ -3080,18 +3088,63 @@ def stage_verified_archive(archive: Path, commit: str, archive_sha256: str, rele
     ], check=True, env=environment, pass_fds=lock_fds)
 
 
+def require_existing_upgrade_current(production: bool) -> None:
+    """Under the existing deployment lock, refuse upgrade effects without a current release."""
+    if production:
+        config = ROLLOUT_CONFIG
+        helper = RELEASE_ACTIVATE_HELPER
+    else:
+        test_config = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG")
+        if not test_config:
+            return  # Existing archive-only and source fixture mode.
+        config = Path(test_config)
+        # Only the existing explicit release-layout fixture represents a
+        # managed immutable current; older source-only fixtures test staging.
+        if not any(line.startswith(("release_root=", "current_pointer=")) for line in config.read_text().splitlines()):
+            return
+        test_root = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_HELPER_ROOT")
+        helper = (Path(test_root) / RELEASE_ACTIVATE_HELPER.relative_to("/")) if test_root else Path(__file__).with_name("release-activate.py")
+    try:
+        if production:
+            validate_root_directory(config.parent)
+            validate_private_file(config, False)
+            validate_root_directory(helper.parent)
+            validate_private_helper(helper)
+        root = Path(configured_value(config, "release_root"))
+        current = Path(configured_value(config, "current_pointer"))
+        if current != root / "current" or not root.is_absolute() or root.resolve(strict=True) != root:
+            fail("invalid existing release layout")
+        if production:
+            validate_root_directory(root)
+        activation = staging_module(helper, configured_value(config, "activation_helper_sha256"))
+        target = activation.current_target(current, root)
+        if target is None or current.lstat().st_uid != (0 if production else os.getuid()):
+            fail("current release pointer is unavailable")
+        activation.validate_commit(target)
+        release = root / target
+        if production:
+            validate_root_directory(release)
+        # The active release requires its established identity and immutable
+        # layout; the candidate's full strict content validation remains with
+        # the existing staging and rollout owners.
+        activation.validate_release(release, target, strict=False)
+    except (OSError, RuntimeError, ValueError, AttributeError) as error:
+        fail(f"upgrade requires an existing verified current release: {error}")
+
+
 def run_deployment(archive: Path, approval: Path | None, owner_request: Path | None = None, accepted_reference: str | None = None) -> str:
     production = os.geteuid() == 0 or os.environ.get("AGENT_BRIDGE_DEPLOY_TEST") != "1"
     if not mutating_deployment(production):
         return _run_deployment(archive, approval, owner_request, accepted_reference)
     with exclusive_deployment_lock(production):
+        require_existing_upgrade_current(production)
         return _run_deployment(archive, approval, owner_request, accepted_reference)
 
 
 def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | None = None, accepted_reference: str | None = None) -> str:
     reject_root_test_overrides()
     production = os.geteuid() == 0 or os.environ.get("AGENT_BRIDGE_DEPLOY_TEST") != "1"
-    config = Path("/etc/agent-bridge/rollout.conf") if production else None
+    config = ROLLOUT_CONFIG if production else None
     stage_helper = RELEASE_STAGE_HELPER if production else Path(os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_STAGE_HELPER", Path(__file__).with_name("release-stage.py")))
     if production:
         assert config is not None
@@ -3099,7 +3152,7 @@ def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | 
         for private_file in (
             stage_helper,
             Path("/usr/local/sbin/rollout-agent-bridge"),
-            Path("/usr/local/libexec/agent-bridge-release-activate"),
+            RELEASE_ACTIVATE_HELPER,
             Path("/usr/local/libexec/agent-bridge-rollout-restore"),
             Path("/usr/local/libexec/agent-bridge-rollout-authorization.py"),
             Path("/usr/local/libexec/agent-bridge-rollout-acceptance.py"),
