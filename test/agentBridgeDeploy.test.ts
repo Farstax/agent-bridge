@@ -238,6 +238,26 @@ m.require_sentinel_absent(path)
     } finally { rmSync(root,{recursive:true,force:true}); }
   });
 
+  it("accepts an explicit empty inherited provider lock only at the opt-in scalar read", () => {
+    const root=mkdtempSync(join(tmpdir(),"desk-inherited-scalar-"));
+    const source=join(root,"shared");
+    const run=(key:string,optional:string)=>spawnSync("/usr/bin/bash",["-c",
+      'set -Eeuo pipefail; source "$1"; read_env_key "$2" "$3" "fallback" "$4"; printf "[%s]" "$resolved_env_value"',
+      "bash",resolve("scripts/rollout-agent-bridge.sh"),source,key,optional],{encoding:"utf8"});
+    try {
+      writeFileSync(source,"BRIDGE_PROVIDER_LOCK=\nDB_PATH=\n");
+      expect(run("BRIDGE_PROVIDER_LOCK","allow-empty").status).toBe(0);
+      expect(run("BRIDGE_PROVIDER_LOCK","allow-empty").stdout).toBe("[]");
+      expect(run("DB_PATH","").status).not.toBe(0);
+      expect(run("DB_PATH","allow-empty").status).not.toBe(0);
+      expect(run("BRIDGE_PROVIDER_LOCK","").status).not.toBe(0);
+      writeFileSync(source,"BRIDGE_PROVIDER_LOCK=invalid lock\n");
+      expect(run("BRIDGE_PROVIDER_LOCK","allow-empty").status).not.toBe(0);
+      writeFileSync(source,"BRIDGE_PROVIDER_LOCK=claude\n");
+      expect(run("BRIDGE_PROVIDER_LOCK","allow-empty").stdout).toBe("[claude]");
+    } finally { rmSync(root,{recursive:true,force:true}); }
+  });
+
   it("requires the private single initialize answer to match exact installed identity and capabilities", () => {
     const root=mkdtempSync(join(tmpdir(),"private-initialize-proof-"));
     const program=String.raw`
@@ -446,6 +466,7 @@ def denied(operation,message):
     else: raise AssertionError("expected refusal: "+message)
 profile=m.read_transaction_profile(m.ROLLOUT_CONFIG)
 def fixture_desk_binding(owner, release, inventory):
+    assert release==releases/candidate_commit,"protected Desk binding must use the verified candidate scalar owner"
     return {"projectionSha256":"1"*64,"platformArtifact":"2"*64,"uid":os.getuid(),"gid":os.getgid(),
         "environment":{"BRIDGE_PROJECT_DIR":str(data),"BRIDGE_ACP_WORKSPACE_ROOT":str(data),"DB_PATH":str(dbs[0]),
           "NODE_BIN":owner.profile["values"]["node_bin"],"BRIDGE_CURRENT_RELEASE_DIR":str(releases/"current"),

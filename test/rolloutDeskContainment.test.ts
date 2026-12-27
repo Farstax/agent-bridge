@@ -1007,13 +1007,19 @@ with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run")
     release=root/"release"; helper=release/"scripts/rollout-agent-bridge.sh"; helper.parent.mkdir(parents=True)
     shutil.copyfile(repo/"scripts/rollout-agent-bridge.sh",helper); helper.chmod(0o555)
     helper.parent.chmod(0o555); release.chmod(0o555)
+    old_release=root/"prior"; old_helper=old_release/"scripts/rollout-agent-bridge.sh"; old_helper.parent.mkdir(parents=True)
+    old_source=helper.read_text()
+    start=old_source.index("      # Only the private Desk input projection")
+    end=old_source.index("      [[ -n \"$value\"",start)
+    old_helper.write_text(old_source[:start]+old_source[end:])
+    old_helper.chmod(0o555); old_helper.parent.chmod(0o555); old_release.chmod(0o555)
     project=root/"workspace"; project.mkdir(); db=root/"bridge.sqlite"; db.touch()
     current=root/"releases/current"; node=str(pathlib.Path("/usr/bin/true").resolve(strict=True))
     inputs={key:str(root/(key+".env")) for key in ("workspaceEnv","sharedEnv","interactiveEnv","releaseEnv","hostBotEnv")}
     for path in inputs.values(): pathlib.Path(path).touch()
     pathlib.Path(inputs["sharedEnv"]).write_text("AGENT_BRIDGE_INSTALLATION_ID=fixture-installation\n"+
         "AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS=2\nAGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH="+str(db)+"\n"+
-        "BRIDGE_EXECUTION_MODE=shared-value\nCODEX_API_KEY=synthetic-ignored\n")
+        "BRIDGE_EXECUTION_MODE=shared-value\nBRIDGE_PROVIDER_LOCK=\nCODEX_API_KEY=synthetic-ignored\n")
     pathlib.Path(inputs["releaseEnv"]).write_text("BRIDGE_CURRENT_RELEASE_DIR="+str(current)+"\n")
     selected={"BRIDGE_PROJECT_DIR":str(project),"BRIDGE_ACP_WORKSPACE_ROOT":str(project),"DB_PATH":str(db),"NODE_BIN":node,
         "INTERACTIVE_CLI_CHAIN":"codex,claude","INTERACTIVE_DEFAULT_CLI":"codex","BRIDGE_EXECUTION_MODE":"selected-value",
@@ -1043,6 +1049,9 @@ with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run")
     with m._deployment_lock_descriptor(m.DEPLOY_LOCK,True) as deploy_fd:
         with m._deployment_lock_descriptor(m.ROLLOUT_LOCK,True) as rollout_fd:
             owner=m.RolloutReceiptStore(profile,((m.DEPLOY_LOCK,deploy_fd),(m.ROLLOUT_LOCK,rollout_fd)))
+            try: m.read_protected_desk_binding(owner,old_release,inventory)
+            except RuntimeError as error: assert "inherited runtime unverified" in str(error),error
+            else: raise AssertionError("prior parser unexpectedly accepts new empty-lock convention")
             binding=m.read_protected_desk_binding(owner,release,inventory)
             assert binding["projectionSha256"]==pin and binding["platformArtifact"]=="b"*64
             assert binding["uid"]==account.pw_uid and binding["gid"]==account.pw_gid

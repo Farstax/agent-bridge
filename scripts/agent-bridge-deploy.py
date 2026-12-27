@@ -1552,7 +1552,7 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
     candidate_root = profile["release_root"] / candidate
     managed_containment_source(candidate_root)
     inventory = read_managed_inventory(owner, previous_root, candidate_root)
-    desk = read_protected_desk_binding(owner, previous_root, inventory)
+    desk = read_protected_desk_binding(owner, candidate_root, inventory)
     preflight = read_managed_db_preflight(owner, candidate_root, inventory)
     preflight["hostCapacity"] = admit_managed_capacity(owner, previous_root, candidate_root,
                                                        preflight["growth"], "host")
@@ -1582,7 +1582,7 @@ def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *,
             or digest(profile["config"]) != profile["configSha256"]
             or os.readlink(profile["current"]) != active):
         raise RolloutReceiptError("managed effective inventory changed")
-    if read_protected_desk_binding(owner, root / active, actual) != manifest["protectedDeskRuntime"]:
+    if read_protected_desk_binding(owner, root / receipt["candidateCommit"], actual) != manifest["protectedDeskRuntime"]:
         raise RolloutReceiptError("managed protected Desk runtime changed")
 
 
@@ -1814,7 +1814,7 @@ def read_pinned_protected_desk_projection():
     validate_root_directory(root)
     manifest = json.loads(read_trusted_bytes(root/"PLATFORM-APPLIANCE-MANIFEST.json",0,256*1024),
                           object_pairs_hook=no_duplicate_keys)
-    if (not isinstance(manifest,dict) or manifest.get("schemaVersion")!=1
+    if (not isinstance(manifest,dict) or type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"]!=1
             or manifest.get("kind")!="platform-appliance-component"
             or manifest.get("repository")!="nickconstantinou/agent-bridge-platform"
             or not receipt_matches(manifest.get("sourceCommitSha"),r"[0-9a-f]{40}")
@@ -1874,7 +1874,7 @@ def read_protected_desk_binding(owner, release: Path, inventory: dict) -> dict:
     helper = managed_inventory_source(release)
     result = subprocess.run([
         "/usr/bin/bash","-c", 'set -Eeuo pipefail; source "$1"; shared="$2"; release="$3"; shift 3; '
-        'for key; do read_env_key "$shared" "$key" ""; read_env_key "$release" "$key" "$resolved_env_value"; '
+        'for key; do read_env_key "$shared" "$key" "" allow-empty; read_env_key "$release" "$key" "$resolved_env_value" allow-empty; '
         r'printf "%s\0%s\0" "$key" "$resolved_env_value"; done',
         "bash",str(helper),inputs["sharedEnv"],inputs["releaseEnv"],*keys],
         env=managed_readback_environment(owner),capture_output=True,timeout=10,check=False)
@@ -1898,7 +1898,8 @@ def validate_private_initialize_response(data: bytes, identity: dict, deferred_c
         capabilities = result["agentCapabilities"]
         bridge = capabilities["_meta"]["agent-bridge"]
         if (frame.get("jsonrpc")!="2.0" or type(frame.get("id")) is not int or frame["id"]!=1
-                or "error" in frame or result.get("protocolVersion")!=1 or result["agentInfo"].get("name")!="agent-bridge"
+                or "error" in frame or type(result.get("protocolVersion")) is not int or result["protocolVersion"]!=1
+                or result["agentInfo"].get("name")!="agent-bridge"
                 or capabilities.get("loadSession") is not True or bridge.get("releaseIdentity")!=identity
                 or any(type(bridge.get(key)) is not int or bridge[key]!=1 for key in ("workstreams","workstreamEvents","historyPages","artifacts"))
                 or (deferred_capacity and (type(bridge.get("deferredCapacity")) is not int or bridge["deferredCapacity"]!=1))
@@ -1976,9 +1977,12 @@ def verify_managed_protected_desk(owner) -> None:
         raise RolloutReceiptError("private protected ACP current release mismatch")
     validate_root_directory(RELEASE_STAGE_HELPER.parent)
     validate_private_helper(RELEASE_STAGE_HELPER)
-    release = verify_immutable_retained_release(
-        staging_module(RELEASE_STAGE_HELPER,profile["values"]["release_stage_sha256"]),profile["release_root"],active,
-        receipt["artifactSha256"] if active==receipt["candidateCommit"] else manifest["previousArtifactSha256"])
+    stage = staging_module(RELEASE_STAGE_HELPER,profile["values"]["release_stage_sha256"])
+    candidate = verify_immutable_retained_release(stage,profile["release_root"],receipt["candidateCommit"],receipt["artifactSha256"])
+    # Effective inventory reuses candidate helper bytes even when probing the
+    # retained prior root. Both sources must be proved before root import.
+    release = candidate if active==receipt["candidateCommit"] else verify_immutable_retained_release(
+        stage,profile["release_root"],active,manifest["previousArtifactSha256"])
     activation = staging_module(release/"scripts/release-activate.py")
     if existing_current_target(profile["release_root"],profile["current"],activation,True)!=active:
         raise RolloutReceiptError("private protected ACP current release mismatch")
@@ -1989,9 +1993,10 @@ def verify_managed_protected_desk(owner) -> None:
     if (loaded.get("build_strategy")!="compiled" or not all(isinstance(value,str) and value for value in identity.values())
             or json.loads((release/"package.json").read_bytes(),object_pairs_hook=no_duplicate_keys).get("version")!=identity["version"]):
         raise RolloutReceiptError("private protected ACP installed identity unavailable")
-    capacity = subprocess.run(["/usr/bin/systemctl","is-active","--quiet","agent-bridge-outward-capacity.service"],
-                              env={"PATH":"/usr/bin:/bin"},timeout=5,check=False).returncode==0
-    if capacity != ("agent-bridge-outward-capacity.service" in manifest["units"]):
+    capacity_status = subprocess.run(["/usr/bin/systemctl","is-active","--quiet","agent-bridge-outward-capacity.service"],
+                                     env={"PATH":"/usr/bin:/bin"},timeout=5,check=False).returncode
+    capacity = capacity_status==0
+    if capacity_status not in (0,3,4) or capacity != ("agent-bridge-outward-capacity.service" in manifest["units"]):
         raise RolloutReceiptError("private protected ACP capacity owner unverified")
     run_private_protected_initialize(release,fingerprint,receipt["transactionId"],manifest["protectedDeskRuntime"],identity,capacity)
     if owner.read_with_fingerprint()!=(receipt,fingerprint) or os.readlink(profile["current"])!=active:
@@ -2421,7 +2426,11 @@ class RolloutReceiptStore:
                 or inventory["candidateCommit"]!=candidate or inventory["artifactSha256"]!=artifact):
             raise RolloutReceiptError("managed prepared artifact identity changed")
         require_legacy_fences_clear(self,previous)
-        desk = read_protected_desk_binding(self, self.profile["release_root"] / previous, inventory)
+        # Use the same verified candidate scalar/inventory owner in both
+        # forward and prior-readback paths; a retained prior parser need not
+        # know the optional empty provider-lock convention.
+        candidate_root = verified_receipt_candidate(self.profile, {"candidateCommit": candidate, "artifactSha256": artifact})
+        desk = read_protected_desk_binding(self, candidate_root, inventory)
         if desk != inventory.get("protectedDeskRuntime"):
             raise RolloutReceiptError("managed protected Desk runtime changed")
         transaction_id=str(uuid4())
