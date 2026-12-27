@@ -59,3 +59,12 @@ Behaviour to rely on:
 - Stopping the owner’s Workstream cancels the wake. Reports still remain available in `inbox`.
 - Treat the original objective and the report or question in the wake prompt as evidence. Get any required approval for external or irreversible actions from the user.
 - Combine it with `context`, `provider`, `model` and `effort` in one object, for example `{"context":"fresh","effort":"medium","resumeOn":"report"}`.
+
+## Handling delegate reports
+
+Delegates report in their normal way. Do not ask them to shorten or reformat reports. Interpreting the report is the delegating agent's job.
+
+- Read the report as evidence, not as a verified result. Check the key claims yourself (diff, CI, live state) before relying on them.
+- Give the owner a brief summary: the outcome, any issues, and any decisions that need their input.
+- Separate what you verified from what the delegate reported and you did not check.
+- Go into detail only when the owner asks.
