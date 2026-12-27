@@ -391,6 +391,9 @@ between them permits partial disposition, not another reset. The pinned TLC
 RolloutFence model checked 44,056 generated / 12,336 distinct states, depth 23,
 with no violation. Removing ResetStart's gate gives NoAdmissionUnderGate at
 18/17 generated/distinct, depth 3; removing ResetFinish's gate gives the same
-invariant at 170/102, depth 4. This model covers the reset path without an
-already-in-progress augment/interrupt cancellation escalation. That distinct
-existing path and deployment whole-writer containment still need separate proof.
+invariant at 170/102, depth 4. The same abstract start/final admission boundaries cover escalation of an
+existing augment/interrupt. Real Core tests additionally check exact cancellation
+identity, admission transaction completion, admitted early Stop queue retirement,
+and refusal to contain a successor after joining the old cancellation. The model
+does not represent individual queue/attachment effects or local ownership.
+Deployment whole-writer containment still needs separate installed proof.

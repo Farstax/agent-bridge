@@ -189,24 +189,29 @@ still prove real process/launch quiescence and its existing bounded shutdown
 policy; neither this model nor socket tests prove vendor delivery after a crash.
 
 **Native reset and Discord direct ingress.** RolloutFence ResetStart/ResetFinish/
-ResetPartial model the reset path without a pre-existing cancellation. The
-existing immediate write transaction evaluates the shared receipt/legacy gate
-before `containExecution` synchronously fences and initiates cancellation. Its
-promise is joined outside that transaction. Later lane acquisition and queue/
-continuation/provider-session/scratch mutation are separately admitted; the
-existing discard transaction commits the final reset before removing queued
-attachment files. Closed gate before containment leaves the active Run alone;
-closure between already-admitted containment and final mutation truthfully
-refuses the incomplete reset, preserving pending/session/note state and never
-replaying a destructive command against the successor. `executionLaneCorrectness.test.ts`
-observes exact active/partial boundaries and a successor after reopening.
-`discordRolloutProcess.test.ts` uses the real gateway/REST path with hermetic
-transport, verifies authenticated refusal before deferred ACK and after an ACK
-or passive history-fetch race, active Stop and shutdown joining. This is not
-proof for escalation of a pre-existing augment/interrupt cancellation: that
-old `_cancelLane(...,"stop")` path performs its own attachment-cleanup and
-local cancellation transition and cannot be wrapped in another write transaction.
-Its existing open-gate behaviour remains; the closure race there, actual shared
-management mutations (provider selection, busy mode, model/effort), native
-metadata/launch quiescence, and the root transaction owner remain activation
-blockers. No new reset receipt or replay path is introduced.
+ResetPartial model separate local cancellation admission and final reset.
+With no existing cancellation, the immediate write transaction evaluates the
+shared receipt/legacy gate before synchronous containment, and joins its
+promise outside the transaction. With an existing augment/interrupt, the same
+writer checks the gate and exact current cancellation record/mode, commits,
+then synchronously invokes the existing Stop escalation before yielding.
+Its own discard transaction and postcommit attachment cleanup remain outside
+the admission transaction. Already-requested Stop is joined without a new
+escalation. After either existing cancellation joins, Reset never initiates
+another containment; it only tries a fresh gated lane acquisition. Later
+queue/continuation/provider-session/scratch mutation is separately admitted
+under exact ownership. Closure before escalation leaves that cancellation and
+its accepted pending work intact. Closure after admitted escalation allows
+the original Stop's retirement, reports partial disposition truthfully, and
+does not clear session/notes or replay the reset. Closure after no-existing-
+cancellation containment instead preserves pending/session/note state.
+The model abstracts both admission boundaries; it does not model exact
+local cancellation record identity or individual attachment operations.
+`executionLaneCorrectness.test.ts` exercises these implementation-specific
+boundaries, writer-completion failure, explicit Stop, a retained successor
+and successful open-gate escalation. `discordRolloutProcess.test.ts` verifies
+authenticated direct ingress refusal before deferred ACK and after an ACK or
+passive history-fetch race, active Stop and shutdown joining through the
+real gateway/REST path with hermetic transport. Shared management mutations,
+native metadata/launch quiescence and the root transaction owner have separate
+activation proof requirements. No new reset receipt or replay path is introduced.
