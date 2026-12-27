@@ -521,3 +521,79 @@ printf '24.22.1\n'
     expect(result.status, result.stdout + result.stderr).toBe(0);
     expect(readFileSync(evidence, "utf8").trim()).toBe(String(process.getuid!()));
   }, 15_000);
+// The actual shared descriptor restore owner needs root to exercise the
+// parent-write-disable and mode-000 source contract. Never run this fixture
+// against host database paths or units; the dedicated hosted gate has sudo.
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "restores the exact validated cohort and refuses failed restore or stale-sidecar cleanup", () => {
+    const root = mkdtempSync(join("/tmp", "bridge-managed-restore-"));
+    const python = String.raw`
+import hashlib, importlib.util, os, pathlib, shutil, sqlite3, stat, subprocess, sys
+root=pathlib.Path(sys.argv[1]); shell=pathlib.Path(sys.argv[2]); helper=pathlib.Path(sys.argv[3]); uid=int(sys.argv[4]); gid=int(sys.argv[5])
+if root.resolve()!=root or root.parent!=pathlib.Path("/tmp") or not root.name.startswith("bridge-managed-restore-") or uid==0:
+    raise SystemExit("unsafe restore fixture")
+spec=importlib.util.spec_from_file_location("rollout_restore",helper)
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+source_dir=root/"db"; source_dir.mkdir(mode=0o750); os.chown(source_dir,uid,gid)
+backup_dir=root/"backups"; backup_dir.mkdir(mode=0o700)
+backup_set=backup_dir/"set"; backup_set.mkdir(mode=0o700)
+artifact=root/"artifact"; artifact.mkdir(mode=0o700)
+source=source_dir/"retained.sqlite"
+conn=sqlite3.connect(source); conn.execute("create table retained(value text)"); conn.execute("insert into retained values ('original')"); conn.commit(); conn.close()
+os.chown(source,uid,gid); source.chmod(0o640)
+original=source.read_bytes(); digest=hashlib.sha256(original).hexdigest()
+backup=backup_set/"01-retained.sqlite"; shutil.copyfile(source,backup); os.chown(backup,uid,gid); backup.chmod(0o640)
+parent=source_dir.stat()
+manifest=artifact/"backup-manifest.tsv"
+manifest.write_text("\t".join(m.MANIFEST_COLUMNS)+"\n"+"\t".join(map(str,[0,source,backup,uid,gid,"640",len(original),digest,digest,parent.st_dev,parent.st_ino,uid,gid,"750"]))+"\n")
+manifest.chmod(0o600)
+manifest_sha=hashlib.sha256(manifest.read_bytes()).hexdigest()
+conn=sqlite3.connect(source); conn.execute("update retained set value='migrated'"); conn.commit(); conn.close()
+changed=source.read_bytes(); assert changed!=original
+source.chmod(0)
+wal=pathlib.Path(str(source)+"-wal"); shm=pathlib.Path(str(source)+"-shm")
+wal.write_bytes(b"stale fixture WAL"); shm.write_bytes(b"stale fixture SHM")
+source_dir.chmod(0o550)
+try: m.validate_backup_set(str(manifest),str(backup_set),[str(source)],recover_parent_modes_with_manifest_sha256="0"*64)
+except RuntimeError: pass
+else: raise AssertionError("wrong receipt digest was accepted")
+assert stat.S_IMODE(source_dir.stat().st_mode)==0o550 and source.read_bytes()==changed
+validated=m.validate_backup_set(str(manifest),str(backup_set),[str(source)],recover_parent_modes_with_manifest_sha256=manifest_sha)
+assert stat.S_IMODE(source_dir.stat().st_mode)==0o750
+def restore(extra=None):
+    env={"PATH":"/usr/bin:/bin","LC_ALL":"C",**(extra or {})}
+    return subprocess.run(["/usr/bin/bash","-c",'source "$1"; shift; managed_restore_backup_rows "$@"',"bash",str(shell),str(helper),str(source)],input=validated+"\n",text=True,capture_output=True,env=env,timeout=15)
+failed=restore({"AGENT_BRIDGE_RESTORE_TEST_MODE":"1","AGENT_BRIDGE_RESTORE_TEST_FAIL_STAGE":"after-write-disable"})
+assert failed.returncode!=0 and source.read_bytes()==changed and wal.exists() and shm.exists()
+assert stat.S_IMODE(source_dir.stat().st_mode)==0o750
+# Simulate an invalid sidecar appearing after the contained readback. Its
+# failed deletion cannot be mistaken for complete restoration.
+wal.unlink(); wal.mkdir()
+failed=restore()
+assert failed.returncode!=0 and "stale SQLite sidecar removal failed" in failed.stderr
+assert wal.is_dir()
+wal.rmdir(); wal.write_bytes(b"remaining stale fixture WAL")
+result=restore()
+assert result.returncode==0,(result.stdout,result.stderr)
+assert source.read_bytes()==original and not wal.exists() and not shm.exists()
+metadata=source.stat()
+assert (metadata.st_uid,metadata.st_gid,stat.S_IMODE(metadata.st_mode))==(uid,gid,0o640)
+assert stat.S_IMODE(source_dir.stat().st_mode)==0o750
+conn=sqlite3.connect(source.as_uri()+"?mode=ro&immutable=1",uri=True)
+assert conn.execute("select value from retained").fetchone()==("original",)
+conn.close()
+print("actual descriptor restore and stale-sidecar refusal verified")
+`;
+    try {
+      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-B", "-c", python, root,
+        join(process.cwd(), "scripts/rollout-agent-bridge.sh"), join(process.cwd(), "scripts/rollout-restore.py"),
+        String(process.getuid!()), String(process.getgid!())], { encoding: "utf8", timeout: 25_000 });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("actual descriptor restore and stale-sidecar refusal verified");
+      console.info(result.stdout.trim());
+    } finally {
+      spawnSync("sudo", ["-n", "/usr/bin/python3", "-c",
+        "import pathlib,shutil,sys;p=pathlib.Path(sys.argv[1]);assert p.parent==pathlib.Path('/tmp') and p.name.startswith('bridge-managed-restore-') and p.resolve()==p;shutil.rmtree(p)",
+        root], { stdio: "ignore", timeout: 8_000 });
+    }
+  }, 35_000);

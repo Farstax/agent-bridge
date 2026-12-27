@@ -680,6 +680,87 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert owner.read()["backupManifestSha256"]==m.digest(Path(manifest["backupManifest"]))
         for operation in operations:
             assert (Path(manifest["artifactDir"])/("verify-after-"+operation+"-sqlite-writers.json")).is_file()
+        if scenario=="failed-migration":
+            # Actual subprocess signal/timeout at the shared stop owner
+            # boundary. A real worker exits; continuing here is fixture-only.
+            actual_run=m.subprocess.run
+            for interruption in ("signal","timeout"):
+                def interrupt_containment(argv,*args,**kwargs):
+                    if len(argv)>2 and "managed_stop_and_contain" in str(argv[2]):
+                        if interruption=="signal":
+                            result=actual_run(["/usr/bin/bash","-c","kill -TERM $$"],*args,**kwargs)
+                            assert result.returncode==-15
+                            return result
+                        return actual_run(["/usr/bin/python3","-c","import time; time.sleep(1)"],*args,**{**kwargs,"timeout":0.05})
+                    return actual_run(argv,*args,**kwargs)
+                m.subprocess.run=interrupt_containment
+                prior_stops=int((systemd_root/"stop-count").read_text())
+                try: m.restore_managed_transaction(owner)
+                except SystemExit as error: assert "outcome uncertain; closed receipt retained" in str(error)
+                else: raise AssertionError("interrupted containment did not exit the owner")
+                finally: m.subprocess.run=actual_run
+                assert int((systemd_root/"stop-count").read_text())==prior_stops
+                assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
+                assert not (Path(manifest["artifactDir"])/"rollback-containment-evidence.json").exists()
+            def refused_containment(argv,*args,**kwargs):
+                if len(argv)>2 and "managed_stop_and_contain" in str(argv[2]):
+                    return actual_run(["/usr/bin/bash","-c","exit 7"],*args,**kwargs)
+                return actual_run(argv,*args,**kwargs)
+            m.subprocess.run=refused_containment
+            try: denied(lambda:m.restore_managed_transaction(owner),"managed service and SQLite containment unverified")
+            finally: m.subprocess.run=actual_run
+            assert owner.read()["phase"]=="switching"
+            # Exercise real recovery containment and whole-set validator before
+            # any descriptor replacement or prepared component rollback.
+            manifest_path=Path(manifest["backupManifest"]); authentic=manifest_path.read_bytes()
+            manifest_path.write_bytes(authentic+b"wrong receipt binding")
+            denied(lambda:m.restore_managed_transaction(owner),"backup manifest SHA-256 mismatch")
+            assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
+            assert (Path(manifest["artifactDir"])/"rollback-containment-evidence.json").is_file()
+            assert not (Path(manifest["artifactDir"])/"rollback-restored-containment-evidence.json").exists()
+            manifest_path.write_bytes(authentic)
+            backup_path=Path(manifest["backupSet"])/("01-"+dbs[0].name)
+            backup_bytes=backup_path.read_bytes()
+            backup_path.write_bytes(b"x"+backup_bytes[1:])
+            denied(lambda:m.restore_managed_transaction(owner),"backup size or SHA-256 mismatch")
+            assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
+            assert all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
+            backup_path.write_bytes(backup_bytes)
+            # Actual process termination at the descriptor-shell boundary.
+            # This fixture continues only after catching the owner exit to
+            # assert state; a real fixed worker exits and its successor waits.
+            actual_run=m.subprocess.run
+            def signal_restore(argv,*args,**kwargs):
+                if len(argv)>2 and "managed_restore_backup_rows" in str(argv[2]):
+                    result=actual_run(["/usr/bin/bash","-c","kill -TERM $$"],*args,**kwargs)
+                    assert result.returncode==-15
+                    return result
+                return actual_run(argv,*args,**kwargs)
+            m.subprocess.run=signal_restore
+            prior_stops=int((systemd_root/"stop-count").read_text())
+            try: m.restore_managed_transaction(owner)
+            except SystemExit as error: assert "outcome uncertain; closed receipt retained" in str(error)
+            else: raise AssertionError("signalled restore did not terminate the owner")
+            finally: m.subprocess.run=actual_run
+            assert int((systemd_root/"stop-count").read_text())==prior_stops+1
+            assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
+            assert not (Path(manifest["artifactDir"])/"rollback-restored-containment-evidence.json").exists()
+            # Actual rootless descriptor operation predictably refuses its
+            # root-only authority. Normal completed nonzero still recontains.
+            denied(lambda:m.restore_managed_transaction(owner),"managed descriptor restore unverified")
+            assert (Path(manifest["artifactDir"])/"rollback-restored-containment-evidence.json").is_file()
+            assert all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
+            # Actual private prior-component helper exits generic nonzero
+            # on an invalid retained prepared receipt, with pointer untouched.
+            prior_bytes=prior_prepared.read_bytes()
+            prior_prepared.chmod(0o600); prior_prepared.write_text(json.dumps({"schema_version":1,"commit":"0"*40,"components":[]})); prior_prepared.chmod(0o400)
+            try:
+                try: m.rollback_managed_prepared_pointer(owner,owner.read(),releases/candidate_commit)
+                except SystemExit as error: assert "outcome uncertain; closed receipt retained" in str(error)
+                else: raise AssertionError("generic component failure did not terminate the owner")
+                assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
+            finally:
+                prior_prepared.chmod(0o600); prior_prepared.write_bytes(prior_bytes); prior_prepared.chmod(0o400)
         # Restore fixture modes through existing owner for temporary cleanup.
         restore=releases/candidate_commit/"scripts/rollout-restore.py"
         subprocess.run([str(restore),"--unfence",manifest["modeRecord"],*map(str,dbs)],check=True)

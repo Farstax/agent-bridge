@@ -1102,7 +1102,7 @@ def managed_containment_source(release: Path) -> Path:
     helper = managed_inventory_source(release)
     with helper.open("rb") as stream:
         header = stream.read(256)
-    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=2\n"):
+    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=3\n"):
         raise RolloutReceiptError("managed transaction compatibility floor unavailable")
     return helper
 
@@ -1538,18 +1538,8 @@ def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict) ->
         raise RolloutReceiptError("managed effective inventory changed")
 
 
-def contain_managed_transaction(owner):
-    # Dormant until the real fixed owner admits and drains the existing
-    # handoff. A closed receipt and its private, fsynced authority precede
-    # every stop or mode change. Never source the mutable installed cohort.
-    receipt = owner.read()
-    if not receipt or receipt["phase"] != "draining":
-        raise RolloutReceiptError("managed containment requires draining receipt")
-    manifest = owner.private_manifest()
+def verified_managed_containment_helpers(owner, receipt: dict, manifest: dict):
     profile = owner.profile
-    validate_transaction_inventory(profile, manifest["roles"], profile["units"])
-    if os.readlink(profile["current"]) != receipt["previousCommit"]:
-        raise RolloutReceiptError("managed containment previous pointer changed")
     if owner.uid == 0:
         unit = manifest["ownerUnit"]
         if os.environ.get(DEPLOY_UNIT_ENV) != unit or not current_cgroup_has_unit(unit):
@@ -1565,7 +1555,6 @@ def contain_managed_transaction(owner):
         raise RolloutReceiptError("managed containment previous artifact changed")
     candidate = verified_receipt_candidate(profile, receipt)
     helper = managed_containment_source(candidate)
-    reprove_managed_effective_inventory(owner, receipt, manifest)
     restore = candidate / "scripts/rollout-restore.py"
     info = restore.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222 or not info.st_mode & 0o111:
@@ -1573,25 +1562,58 @@ def contain_managed_transaction(owner):
     # Execute the exact validated source bytes, not a stale timestamp pyc;
     # keep this module for the same held-lock, offline backup operation.
     restore_owner = staging_module(restore)
+    return helper, restore_owner
+
+
+def run_managed_containment(owner, manifest: dict, helper: Path, restore_owner, evidence: str) -> None:
+    profile = owner.profile
+    artifact = Path(manifest["artifactDir"])
+    info = artifact.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner.uid
+            or stat.S_IMODE(info.st_mode) != 0o700 or Path(os.path.realpath(artifact)) != artifact):
+        raise RolloutReceiptError("unsafe private containment evidence directory")
+    auxiliary = manifest["auxiliaryUnits"]
+    # Keep both root-owner locks with consequential shell/helper processes
+    # on owner death; these functions never launch provider/runtime work.
+    owner._require_lock()
+    try:
+        result = subprocess.run([
+            "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_stop_and_contain "$@"',
+            "bash", str(helper), str(artifact), str(restore_owner.__file__), manifest["modeRecord"],
+            auxiliary[0]["unit"] if auxiliary else "", evidence, str(len(profile["units"])),
+            *profile["units"], *profile["databases"],
+        ], env=managed_readback_environment(owner), check=False, timeout=120,
+            pass_fds=tuple(fd for _, fd in owner.locked))
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit("managed containment outcome uncertain; closed receipt retained for successor")
+    if result.returncode < 0 or result.returncode >= 128:
+        # The bounded stop shell may have left a root child in its exact
+        # worker cgroup. Only a quiescent successor can resolve this receipt.
+        raise SystemExit("managed containment outcome uncertain; closed receipt retained for successor")
+    if result.returncode:
+        raise RolloutReceiptError("managed service and SQLite containment unverified")
+
+def contain_managed_transaction(owner):
+    # Dormant until the real fixed owner admits and drains the existing
+    # handoff. A closed receipt and its private, fsynced authority precede
+    # every stop or mode change. Never source the mutable installed cohort.
+    receipt = owner.read()
+    if not receipt or receipt["phase"] != "draining":
+        raise RolloutReceiptError("managed containment requires draining receipt")
+    manifest = owner.private_manifest()
+    profile = owner.profile
+    validate_transaction_inventory(profile, manifest["roles"], profile["units"])
+    if os.readlink(profile["current"]) != receipt["previousCommit"]:
+        raise RolloutReceiptError("managed containment previous pointer changed")
+    helper, restore_owner = verified_managed_containment_helpers(owner, receipt, manifest)
+    reprove_managed_effective_inventory(owner, receipt, manifest)
     artifact = Path(manifest["artifactDir"])
     info = artifact.parent.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o077:
         raise RolloutReceiptError("unsafe private containment evidence parent")
     artifact.mkdir(mode=0o700)
     fsync_directory(artifact.parent)
-    auxiliary = manifest["auxiliaryUnits"]
-    # Keep both root-owner locks with consequential shell/helper processes
-    # on owner death; these functions never launch provider/runtime work.
-    owner._require_lock()
-    result = subprocess.run([
-        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_stop_and_contain "$@"',
-        "bash", str(helper), str(artifact), str(restore), manifest["modeRecord"],
-        auxiliary[0]["unit"] if auxiliary else "", str(len(profile["units"])),
-        *profile["units"], *profile["databases"],
-    ], env=managed_readback_environment(owner), check=False, timeout=120,
-        pass_fds=tuple(fd for _, fd in owner.locked))
-    if result.returncode:
-        raise RolloutReceiptError("managed service and SQLite containment unverified")
+    run_managed_containment(owner, manifest, helper, restore_owner, "containment-evidence.json")
     owner.advance("contained")
     return restore_owner
 
@@ -1656,6 +1678,16 @@ def migrate_managed_transaction(owner, restore_owner) -> None:
     run_managed_offline_database_phase(owner, restore_owner, "migrate")
 
 
+def require_managed_original_modes(owner, manifest: dict, restore_owner) -> None:
+    profile = owner.profile
+    databases = profile["databases"]
+    allowed = {path + suffix for path in databases for suffix in ("", "-wal", "-shm")}
+    with os.fdopen(os.open(manifest["modeRecord"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as handle:
+        recorded = restore_owner.read_fence_modes(handle, allowed)
+    if any(recorded.get(role["path"]) != role["mode"] for role in manifest["roles"]):
+        raise RolloutReceiptError("managed precontainment modes changed")
+
+
 def backup_managed_transaction(owner, restore_owner) -> None:
     # The same fixed owner checkpoints offline before copying. Reuse the
     # verified candidate restore module, not a new byte-copy owner.
@@ -1668,11 +1700,7 @@ def backup_managed_transaction(owner, restore_owner) -> None:
         raise RolloutReceiptError("managed backup helper identity changed")
     validate_transaction_inventory(profile, manifest["roles"], profile["units"], recovery=True)
     databases = profile["databases"]
-    allowed = {path + suffix for path in databases for suffix in ("", "-wal", "-shm")}
-    with os.fdopen(os.open(manifest["modeRecord"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as handle:
-        recorded = restore_owner.read_fence_modes(handle, allowed)
-    if any(recorded.get(role["path"]) != role["mode"] for role in manifest["roles"]):
-        raise RolloutReceiptError("managed precontainment modes changed")
+    require_managed_original_modes(owner, manifest, restore_owner)
     checkpoint_managed_transaction(owner, restore_owner)
     owner._require_lock()
     restore_owner.backup_databases(manifest["backupManifest"], manifest["backupSet"], manifest["modeRecord"],
@@ -1695,6 +1723,87 @@ def backup_managed_transaction(owner, restore_owner) -> None:
         if any(row.get(key) != value for key,value in expected.items()):
             raise RolloutReceiptError("managed backup metadata differs from precontainment inventory")
     owner.advance("backed_up", hashlib.sha256(data).hexdigest())
+
+
+def rollback_managed_prepared_pointer(owner, receipt: dict, candidate: Path) -> None:
+    profile = owner.profile
+    helper = candidate / "scripts/release-activate.py"
+    info = helper.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222:
+        raise RolloutReceiptError("invalid immutable rollback component helper")
+    # The actual private helper is loaded from the verified candidate source.
+    # Same-pointer recovery re-commits only the prior prepared cohort; the
+    # existing activate owner handles the distinct pointer case as before.
+    program = """import os, runpy, sys
+from pathlib import Path
+helper, root, current = map(Path,sys.argv[1:4])
+previous,candidate = sys.argv[4:]
+m = runpy.run_path(str(helper),run_name="release_activate_private")
+m["require_prepared_host_components"](root,previous)
+target=os.readlink(current)
+if target==previous:
+    m["commit_prepared_host_components"](root,root/previous,previous)
+elif target==candidate:
+    m["activate"](root,current,previous)
+else:
+    raise RuntimeError("unverified rollback pointer")
+if os.readlink(current)!=previous:
+    raise RuntimeError("previous pointer not restored")
+"""
+    environment = managed_readback_environment(owner)
+    environment["AGENT_BRIDGE_RUNTIME_USER"] = profile["values"]["runtime_user"]
+    owner._require_lock()
+    try:
+        result = subprocess.run(["/usr/bin/python3", "-I", "-c", program, str(helper),
+                                 str(profile["release_root"]), str(profile["current"]),
+                                 receipt["previousCommit"], receipt["candidateCommit"]],
+                                env=environment, check=False, pass_fds=tuple(fd for _, fd in owner.locked))
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit("managed component rollback outcome uncertain; closed receipt retained for successor")
+    if result.returncode:
+        # Like candidate activation, generic failure can hide a terminated or
+        # timed-out installer with surviving descendants. Restore may retry
+        # only from the existing quiescent successor worker.
+        raise SystemExit("managed component rollback outcome uncertain; closed receipt retained for successor")
+    if os.readlink(profile["current"]) != receipt["previousCommit"]:
+        raise RolloutReceiptError("managed prepared component rollback unverified")
+
+
+def restore_managed_transaction(owner) -> None:
+    receipt = owner.read()
+    if not receipt or receipt["phase"] not in ("switching", "verifying"):
+        raise RolloutReceiptError("managed restore requires pending restore-required receipt")
+    manifest = owner.private_manifest()
+    profile = owner.profile
+    if os.readlink(profile["current"]) not in (receipt["previousCommit"],receipt["candidateCommit"]):
+        raise RolloutReceiptError("managed restore pointer unverified")
+    helper, restore_owner = verified_managed_containment_helpers(owner, receipt, manifest)
+    require_managed_original_modes(owner, manifest, restore_owner)
+    # A prior process or partially started cohort cannot share a writer
+    # boundary with restoration. Reprove actual complete containment first.
+    run_managed_containment(owner, manifest, helper, restore_owner, "rollback-containment-evidence.json")
+    validated = restore_owner.validate_backup_set(
+        manifest["backupManifest"], manifest["backupSet"], profile["databases"],
+        recover_parent_modes_with_manifest_sha256=receipt["backupManifestSha256"])
+    owner._require_lock()
+    try:
+        result = subprocess.run([
+            "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_restore_backup_rows "$@"',
+            "bash", str(helper), str(restore_owner.__file__), *profile["databases"],
+        ], input=validated + "\n", text=True, env=managed_readback_environment(owner), check=False,
+            pass_fds=tuple(fd for _, fd in owner.locked))
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit("managed restore outcome uncertain; closed receipt retained for successor")
+    if result.returncode < 0 or result.returncode >= 128:
+        # A killed shell may leave its exact descriptor child. The existing
+        # detached successor must first prove this worker cgroup quiescent.
+        raise SystemExit("managed restore outcome uncertain; closed receipt retained for successor")
+    # A completed partial/failed descriptor restore may have restored original
+    # file modes. Independently recontain before any pointer recovery or exit.
+    run_managed_containment(owner, manifest, helper, restore_owner, "rollback-restored-containment-evidence.json")
+    if result.returncode:
+        raise RolloutReceiptError("managed descriptor restore unverified")
+    rollback_managed_prepared_pointer(owner, receipt, profile["release_root"] / receipt["candidateCommit"])
 
 
 TRANSACTION_MAX_BYTES=16384
