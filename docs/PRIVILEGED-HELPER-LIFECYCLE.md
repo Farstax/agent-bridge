@@ -13,6 +13,16 @@ This boundary is deliberate. The installed `release-stage` helper validates and 
 
 A source change to either bootstrap trust anchor requires an explicit bootstrap installation of that file before relying on the new behavior. Do not describe a changed `release-stage.py` as deployed merely because the file exists in a newly published release.
 
+The stage helper advertising `DURABLE_STAGING_SUPPORTED` returns successful
+staging only after the verified immutable payload files, nested directory
+entries, provenance inode, release name and actual ancestor directory names
+have received targeted filesystem durability barriers. Cached staging is
+revalidated and synchronised before successful reuse; ordinary prior-release
+readback remains verification-only. An incomplete tree without matching
+provenance still refuses. This is a capability of the explicitly bootstrapped
+and pinned helper, not a reason to self-update it, and not a claim that an
+installed filesystem has been power-loss qualified.
+
 ## Release-converged helpers
 
 After the bootstrap `release-stage` helper has validated the archive and staged it into an immutable commit-addressed release directory, `agent-bridge-deploy` converges these five installed helpers to the exact staged release bytes:
