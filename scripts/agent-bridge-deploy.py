@@ -2354,16 +2354,18 @@ def handoff_unit_is_active(unit: str, production: bool) -> bool:
         return True
 
 
-def verified_handoff_unit(directory: Path, receipt: dict) -> str:
+def handoff_result_unit(directory: Path, receipt: dict) -> str:
+    if not isinstance(receipt, dict):
+        fail("deployment handoff receipt must be an object")
     commit, sha256 = receipt.get("targetCommit"), receipt.get("archiveSha256")
     if (not isinstance(commit, str) or not isinstance(sha256, str)
             or handoff_identity(commit, sha256) != directory.name):
-        fail("verified handoff receipt identity mismatch")
+        fail("deployment handoff receipt identity mismatch")
     return handoff_unit(commit, sha256)
 
 
 def require_verified_handoff_quiescence(directory: Path, receipt: dict, production: bool) -> None:
-    if handoff_unit_is_active(verified_handoff_unit(directory, receipt), production):
+    if handoff_unit_is_active(handoff_result_unit(directory, receipt), production):
         fail("prior verified handoff worker quiescence is unverified")
 
 
@@ -2420,10 +2422,7 @@ def retire_failed_handoff() -> str:
         for directory in root.iterdir():
             if not directory.is_dir() or directory.is_symlink():
                 continue
-            try:
-                receipt = json.loads(secure_file(directory / "result.json", production))
-            except (OSError, ValueError, json.JSONDecodeError):
-                fail("existing deployment handoff cannot be safely inventoried")
+            receipt = read_handoff_result(directory, production)
             status = receipt.get("status")
             if status == "verified":
                 continue
@@ -2463,12 +2462,41 @@ def secure_handoff_directory(root: Path, production: bool, create: bool = True) 
         if production and (metadata.st_uid != 0 or metadata.st_mode & 0o022):
             fail("deployment handoff parent must be root-owned and not group/world writable")
         return
-    root.mkdir(mode=0o700, exist_ok=True)
+    if create:
+        root.mkdir(mode=0o700, exist_ok=True)
     metadata = root.stat()
     if not stat.S_ISDIR(metadata.st_mode) or (metadata.st_mode & 0o077):
         fail("deployment handoff directory must be private")
     if production and metadata.st_uid != 0:
         fail("deployment handoff directory must be root-owned")
+
+
+def read_handoff_result(directory: Path, production: bool) -> dict:
+    secure_handoff_directory(directory, production, create=False)
+    try:
+        receipt = json.loads(secure_file(directory / "result.json", production), object_pairs_hook=no_duplicate_keys)
+        handoff_result_unit(directory, receipt)
+        return receipt
+    except (OSError, ValueError, TypeError) as error:
+        raise RuntimeError("existing deployment handoff cannot be safely inventoried") from error
+
+
+def require_quiescent_handoffs(production: bool) -> None:
+    # Existing spool and known target units only. No inventory creation,
+    # settlement, retirement, scheduler or new receipt authority.
+    root = handoff_root(production)
+    if production:
+        validate_root_directory(root.parent)
+    secure_handoff_directory(root, production, create=False)
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return
+    for directory in root.iterdir():
+        receipt = read_handoff_result(directory, production)
+        if receipt.get("status") != "verified":
+            fail("protected transfer requires resolved deployment handoffs")
+        require_verified_handoff_quiescence(directory, receipt, production)
 
 
 def secure_handoff_archive(path: Path, expected_sha256: str, production: bool) -> bool:
@@ -2624,11 +2652,8 @@ def accept_handoff(
         for other in root.iterdir() if root.exists() else ():
             if other.name == identity or other.is_symlink() or not other.is_dir():
                 continue
-            try:
-                other_receipt = json.loads(secure_file(other / "result.json", production))
-                other_status = other_receipt.get("status")
-            except (OSError, ValueError, json.JSONDecodeError):
-                fail("existing deployment handoff cannot be safely inventoried")
+            other_receipt = read_handoff_result(other, production)
+            other_status = other_receipt.get("status")
             if other_status == "verified":
                 require_verified_handoff_quiescence(other, other_receipt, production)
                 continue
@@ -2742,26 +2767,17 @@ def resume_pending_handoff() -> str:
         for directory in root.iterdir():
             if not directory.is_dir() or directory.is_symlink():
                 continue
-            try:
-                secure_handoff_directory(directory, production)
-                commit, sha256 = directory.name.split("-", 1)
-                if handoff_identity(commit, sha256) != directory.name:
-                    continue
-                result = json.loads(secure_file(directory / "result.json", production))
-                if result.get("targetCommit") != commit or result.get("archiveSha256") != sha256:
-                    fail("pending handoff identity does not match receipt")
-                if result.get("status") == "failed":
-                    fail("unresolved manual deployment requires a recovery decision")
-                if result.get("status") in ("accepted", "activating", "deferred"):
-                    pending.append(directory)
-                elif result.get("status") == "recovering":
-                    recovering.append(directory)
-                elif result.get("status") == "verified":
-                    verified.append((directory, result))
-                else:
-                    fail("pending handoff has an unknown terminal status")
-            except (OSError, ValueError, json.JSONDecodeError):
-                fail("pending handoff cannot be safely inventoried")
+            result = read_handoff_result(directory, production)
+            if result.get("status") == "failed":
+                fail("unresolved manual deployment requires a recovery decision")
+            if result.get("status") in ("accepted", "activating", "deferred"):
+                pending.append(directory)
+            elif result.get("status") == "recovering":
+                recovering.append(directory)
+            elif result.get("status") == "verified":
+                verified.append((directory, result))
+            else:
+                fail("pending handoff has an unknown terminal status")
         if len(pending) + len(recovering) > 1:
             fail("multiple unresolved handoff targets require a bounded recovery audit")
         if pending:
@@ -3050,10 +3066,9 @@ def attempt_fence_recovery(directory: Path, commit: str, sha256: str, production
         for prior in directory.parent.iterdir():
             if prior == directory or prior.is_symlink() or not prior.is_dir():
                 continue
-            secure_handoff_directory(prior, production)
-            prior_receipt = json.loads(secure_file(prior / "result.json", production))
+            prior_receipt = read_handoff_result(prior, production)
             if prior_receipt.get("status") == "verified" and handoff_unit_is_active(
-                    verified_handoff_unit(prior, prior_receipt), production):
+                    handoff_result_unit(prior, prior_receipt), production):
                 raise FenceRecoveryRefused("readback_pending")
         sentinel = rollout_sentinel(production)
         if not progress["sentinelRemoved"]:
@@ -3146,7 +3161,7 @@ def existing_current_target(root: Path, current: Path, activation, production: b
     return target
 
 
-def read_protected_rollout_transfer(deploy_fd: int, rollout_fd: int) -> dict:
+def read_quiescent_protected_rollout_transfer(deploy_fd: int, rollout_fd: int) -> dict:
     """Private root caller only, with the existing ordered exclusive OFDs.
     No lock acquisition, repair, transfer, receipt publication or recovery.
     """
@@ -3171,6 +3186,7 @@ def read_protected_rollout_transfer(deploy_fd: int, rollout_fd: int) -> dict:
     if any(sentinel.parent.is_relative_to(root.parent) for root in (logical, previous_root)):
         fail("protected transfer log directory must remain outside the appliance roots")
     require_sentinel_absent(sentinel)
+    require_quiescent_handoffs(True)
     record = None
     if managed_rollout_owner_present(True):
         profile = read_transaction_configuration(ROLLOUT_CONFIG)

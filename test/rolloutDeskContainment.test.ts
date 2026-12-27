@@ -382,7 +382,7 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
     const artifact = createHash("sha256").update(root).digest("hex");
     const unit = `agent-bridge-deploy-${BigInt("0x" + createHash("sha256").update(commit + artifact).digest("hex").slice(0, 20))}.service`;
     const python = String.raw`
-import hashlib, importlib.util, os, pathlib, pwd, subprocess, sys, time
+import hashlib, importlib.util, os, pathlib, pwd, subprocess, sys, tempfile, time
 root=pathlib.Path(sys.argv[1]); module_path=pathlib.Path(sys.argv[2]); runtime_uid=int(sys.argv[3])
 if root.resolve()!=root or root.parent!=pathlib.Path("/tmp") or not root.name.startswith("bridge-handoff-worker-"):
     raise SystemExit("unsafe fixture root")
@@ -448,6 +448,13 @@ def wait(predicate,what,seconds=5):
 def populated():
     try: return "populated 1" in (group/"cgroup.events").read_text().splitlines()
     except FileNotFoundError: return False
+# Prepare the actual root-private spool before starting the teardown clock.
+spool=tempfile.TemporaryDirectory(prefix="bridge-handoff-transfer-",dir="/run")
+m.HANDOFF_ROOT=pathlib.Path(spool.name)/"requests"
+m.secure_handoff_directory(m.HANDOFF_ROOT,True)
+request=m.HANDOFF_ROOT/m.handoff_identity(commit,artifact); request.mkdir(mode=0o700)
+m.update_handoff_result(request,"verified",commit,artifact)
+before=(request/"result.json").read_bytes()
 try:
     subprocess.run(cmd,check=True,capture_output=True,text=True,timeout=8)
     wait(lambda:(root/"main.pid").exists() and (root/"child.pid").exists(),"worker fixture not ready")
@@ -468,6 +475,13 @@ try:
             assert populated(),"old child exited during predicate check"
             print(f"real prior worker state={state} populated=1 locks_free=true predicate_busy={busy}",flush=True)
             assert busy,"existing exact handoff predicate permits successor/retirement while prior cgroup populated"
+            # A known verified identity cannot allow a transfer merely
+            # because the exact lock pair is free.
+            try: m.require_quiescent_handoffs(True)
+            except RuntimeError as error: assert "quiescence" in str(error),error
+            else: raise AssertionError("transfer allowed while verified worker remained populated")
+            assert populated(),"old child exited during transfer guard"
+            assert (request/"result.json").read_bytes()==before
 finally:
     (root/"finish").touch()
     systemctl("stop",unit)
@@ -476,6 +490,11 @@ finally:
     collected=systemctl("show",unit,"--property=LoadState","--property=ActiveState","--property=ControlGroup","--property=MainPID","--property=ControlPID")
     print(f"real collected worker show_exit={collected.returncode} properties={collected.stdout.splitlines()}",flush=True)
     assert not m.handoff_unit_is_active(unit,True),"collected empty worker was not quiescent"
+    with m._deployment_lock_descriptor(root/"deploy.lock",False,blocking=False):
+        with m._deployment_lock_descriptor(root/"rollout.lock",False,blocking=False):
+            m.require_quiescent_handoffs(True)
+            assert (request/"result.json").read_bytes()==before
+    spool.cleanup()
 print("exact handoff worker quiescence verified")
 `;
     try {
@@ -873,8 +892,9 @@ with tempfile.TemporaryDirectory(prefix="protected-transfer-test-",dir="/run") a
 import importlib.util,json,pathlib,sys
 spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 root=pathlib.Path(sys.argv[2]);m.DEPLOY_LOCK=root/"deploy.lock";m.ROLLOUT_LOCK=root/"rollout.lock";m.ROLLOUT_CONFIG=root/"rollout.conf"
-m.RELEASE_STAGE_HELPER=root/"stage";m.RELEASE_ACTIVATE_HELPER=root/"activation"
-result=m.read_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv[4]));print(json.dumps(result))
+m.RELEASE_STAGE_HELPER=root/"stage";m.RELEASE_ACTIVATE_HELPER=root/"activation";m.HANDOFF_ROOT=root/"handoffs"
+assert not hasattr(m,"read_protected_rollout_transfer"),"incomplete compatibility floor remains callable"
+result=m.read_quiescent_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv[4]));print(json.dumps(result))
 """
     def read(fds=pair,success=True):
         before=m.ROLLOUT_CONFIG.read_bytes()
@@ -893,7 +913,17 @@ result=m.read_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv[4]));prin
     data=releases/prior/"dist/main.js"; original=data.read_bytes(); data.chmod(0o644); data.write_bytes(b"tampered"); data.chmod(0o444)
     read(success=False); data.chmod(0o644); data.write_bytes(original); data.chmod(0o444)
     assert read()==baseline
-    assert not receipt.parent.exists()
+    assert not receipt.parent.exists() and not (root/"handoffs").exists()
+    m.HANDOFF_ROOT=root/"handoffs"
+    m.secure_handoff_directory(m.HANDOFF_ROOT,True)
+    request=m.HANDOFF_ROOT/m.handoff_identity(prior,prior_sha); request.mkdir(mode=0o700)
+    m.update_handoff_result(request,"accepted",prior,prior_sha)
+    pending_handoff=(request/"result.json").read_bytes(); read(success=False)
+    assert (request/"result.json").read_bytes()==pending_handoff
+    m.update_handoff_result(request,"failed",prior,prior_sha); read(success=False)
+    m.update_handoff_result(request,"verified",prior,prior_sha)
+    legacy_handoff=(request/"result.json").read_bytes()
+    assert read()==baseline and (request/"result.json").read_bytes()==legacy_handoff
     sentinel.write_text("pending"); read(success=False); sentinel.unlink()
     sentinel.symlink_to(logs/"absent"); read(success=False); sentinel.unlink()
     logs.rmdir(); read(success=False); logs.mkdir(mode=0o700)
@@ -924,7 +954,7 @@ result=m.read_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv[4]));prin
     assert read()==dict(accepted,releaseRoot=str(other))
     releases.mkdir(); read(success=False); releases.rmdir()
     other.rename(releases)
-    assert not (root/"rollout-transaction-private").exists()
+    assert not (root/"rollout-transaction-private").exists() and (request/"result.json").read_bytes()==legacy_handoff
     for fd in pair: os.close(fd)
     print("exact inherited protected transfer identity verified")
 `;

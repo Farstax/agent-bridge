@@ -40,6 +40,43 @@ function probe(program: string) {
 }
 
 describe("durable independent OSS deployer handoff (#1347)", () => {
+  it("permits protected transfer only for absent or verified quiet handoffs without modifying the spool", () => {
+    const result=probe([
+      "spool=root/'handoffs'",
+      "module.require_quiescent_handoffs(False); assert not spool.exists()",
+      "module.secure_handoff_directory(spool,False)",
+      "directory=spool/module.handoff_identity(commit,sha256); directory.mkdir(mode=0o700)",
+      "unit=module.handoff_unit(commit,sha256); path=directory/'result.json'",
+      "def refuse():",
+      "    try: module.require_quiescent_handoffs(False)",
+      "    except RuntimeError: pass",
+      "    else: raise AssertionError('unresolved handoff admitted')",
+      "refuse()",
+      "for status in ('accepted','activating','deferred','recovering','failed'):",
+      "    module.update_handoff_result(directory,status,commit,sha256)",
+      "    before=path.read_bytes(); refuse(); assert path.read_bytes()==before and not calls",
+      "module.update_handoff_result(directory,'verified',commit,sha256)",
+      "before=path.read_bytes(); os.environ['AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE']=unit",
+      "refuse(); assert path.read_bytes()==before and not calls",
+      "os.environ.pop('AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE')",
+      "mkdir=pathlib.Path.mkdir",
+      "def forbidden_mkdir(*args,**kwargs): raise AssertionError('readback attempted directory creation')",
+      "pathlib.Path.mkdir=forbidden_mkdir",
+      "try: module.require_quiescent_handoffs(False)",
+      "finally: pathlib.Path.mkdir=mkdir",
+      "assert path.read_bytes()==before and not calls",
+      "bad=json.loads(before); bad['targetCommit']='b'*40; path.write_text(json.dumps(bad)); refuse()",
+      "path.write_bytes(b'{malformed'); refuse(); path.write_bytes(before)",
+      'path.write_bytes(before.replace(b\'"status": "verified"\',b\'"status": "failed", "status": "verified"\')); refuse(); path.write_bytes(before)',
+      "unknown=spool/'unexpected'; unknown.write_text('not an owner'); refuse(); unknown.unlink()",
+      "unknown.symlink_to(directory); refuse(); unknown.unlink()",
+      "module.require_quiescent_handoffs(False); assert path.read_bytes()==before and not calls",
+      "print('protected handoff quiescence verified')",
+    ].join("\n"));
+    expect(result.status,result.stderr).toBe(0);
+    expect(result.stdout).toContain("protected handoff quiescence verified");
+  });
+
   it("requires exact manager and canonical cgroup quiescence before permitting a handoff successor", () => {
     const result = probe([
       "unit = module.handoff_unit(commit, sha256)",
