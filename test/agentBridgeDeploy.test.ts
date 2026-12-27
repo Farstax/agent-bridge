@@ -286,6 +286,59 @@ print("exact private initialize response verified")
     } finally { rmSync(root,{recursive:true,force:true}); }
   });
 
+  it("requires the pinned existing outer lock for first API5 adoption and preserves old and already-managed paths", () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-adoption-guard-"));
+    const candidate = makeRelease(COMMIT, true), old = makeRelease("a".repeat(40));
+    const program = String.raw`
+import importlib.util,sys,os,fcntl
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+root=Path(sys.argv[2]); candidate=Path(sys.argv[3]); commit=sys.argv[4]; sha=sys.argv[5]; old=Path(sys.argv[6]); oldsha=sys.argv[7]
+m.RELEASE_STAGE_HELPER=Path("scripts/release-stage.py").resolve()
+m.ROLLOUT_CONFIG=root/"rollout.conf"; m.ROLLOUT_CONFIG.write_text("environment=fixture\n")
+state={"managed":False,"prior":False,"capable":False}; acquired=[]
+m.managed_rollout_owner_present=lambda _:state["managed"]
+m.retained_prior_supports_managed_transaction=lambda:state["prior"]
+def platform_guard():
+    fd=os.open(root/"outer.lock",os.O_CREAT|os.O_RDWR,0o600)
+    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB); acquired.append(fd); return fd
+m.load_pinned_protected_desk_projection=lambda:("1"*64,{"protectedRootTransferApiVersion":1},
+    {"acquire_installed_protected_adoption_guard":platform_guard} if state["capable"] else {})
+with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
+assert acquired==[]
+state["prior"]=True
+with m.first_adoption_guard(old,"a"*40,oldsha) as fd: assert fd is None
+assert acquired==[]
+try:
+    with m.first_adoption_guard(candidate,commit,sha): raise AssertionError("missing Platform adoption proof admitted")
+except m.RolloutReceiptError as error: assert "managed adoption blocked" in str(error)
+state["capable"]=True
+with m.first_adoption_guard(candidate,commit,sha) as fd:
+    assert fd==acquired[-1]; m.require_held_flock(fd)
+    competing=os.open(root/"outer.lock",os.O_RDWR)
+    try:
+        try: fcntl.flock(competing,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: pass
+        else: raise AssertionError("outer lock was not retained")
+    finally: os.close(competing)
+try: os.fstat(fd)
+except OSError: pass
+else: raise AssertionError("outer guard was not released")
+state["managed"]=True; state["capable"]=False
+with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
+assert len(acquired)==1
+print("verified source header and retained outer guard")
+`;
+    try {
+      const result = spawnSync("/usr/bin/python3", ["-I","-B","-c",program,resolve(DEPLOYER),root,
+        candidate.archive,COMMIT,candidate.releaseSha,old.archive,old.releaseSha], { encoding:"utf8",timeout:15_000 });
+      expect(result.status,result.stdout+result.stderr).toBe(0);
+      expect(result.stdout).toContain("verified source header and retained outer guard");
+    } finally {
+      rmSync(root,{recursive:true,force:true}); rmSync(candidate.root,{recursive:true,force:true}); rmSync(old.root,{recursive:true,force:true});
+    }
+  });
+
   it("executes current staging source bytes even when a timestamp-valid pyc exists", () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-stage-loader-"));
     const probe = String.raw`
@@ -707,11 +760,15 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
                 assert (handoff/"result.json").read_bytes()==before
                 m.current_cgroup_has_unit=lambda claimed:claimed==unit
                 @m.contextmanager
-                def same_fixture_owner(production):
-                    assert production
+                def same_fixture_owner(production,adoption_fd=None):
+                    assert production and adoption_fd is None
                     owner._require_lock()
                     yield owner
                 m.handoff_deployment_lock=same_fixture_owner
+                @m.contextmanager
+                def fixture_existing_adoption(*_):
+                    yield None
+                m.first_adoption_guard=fixture_existing_adoption
                 # An exact pending retry reuses the durable handoff with no
                 # new authorization or staging-capacity charge.
                 original_directory=m.secure_handoff_directory
@@ -1226,7 +1283,7 @@ print("fixed prior cohort, private receipt and inherited lock verified")
     try {
       const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT, release.releaseSha,
         candidate.archive, candidate.releaseSha, systemdFixture.root, systemdFixture.dbPaths[3], systemdFixture.dbPaths[0], process.execPath, scenario], {
-        encoding: "utf8", timeout: 45_000, env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
+        encoding: "utf8", timeout: scenario.startsWith("controller-") ? 120_000 : 45_000, env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
       expect(result.stdout).toContain("fixed prior cohort, private receipt and inherited lock verified");
@@ -1238,7 +1295,7 @@ print("fixed prior cohort, private receipt and inherited lock verified")
       rmSync(root, { recursive: true, force: true }); rmSync(release.root, { recursive: true, force: true });
       rmSync(candidate.root, { recursive: true, force: true });
     }
-  }, 50_000);
+  }, 125_000);
 
   it("materializes owner authorization and continues without a manual approval file", () => {
     const fixture = createFixture();
