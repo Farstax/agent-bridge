@@ -17,7 +17,9 @@ import { claimDueRunContinuation, listRunContinuations, ordinaryWakeBindingAutho
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
 import { AcpCommands, type AcpCommandOptions, type AcpCommandResult } from "../src/acpServer/commands.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
-import { setUserCliPreference } from "../src/interactiveBot.js";
+import { busyMessageModeSettingKey } from "../src/busyMessageMode.js";
+import { IDLE_UPGRADE_FENCE_KEY, RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
+import { getStoredCliPreference, setUserCliPreference } from "../src/interactiveBot.js";
 import type { BotKind, BridgeConfig } from "../src/types.js";
 
 const roots: string[] = [];
@@ -102,6 +104,56 @@ function setup(options: { chain?: BotKind[]; btw?: boolean; gate?: Promise<void>
 }
 
 describe("outward ACP commands", () => {
+  it.each(["receipt after lane acquisition", "legacy marker"])("refuses actual initialized ACP management writes under %s and retries after reopen", async gate => {
+    const { root, db, repo, exec, app, run, prompts } = setup();
+    const session = repo.get("s1")!;
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: session.conversationId };
+    const modeKey = busyMessageModeSettingKey(identity.surfaceIdentity, identity.chatKey);
+    const selectProvider = (provider: string) => connectWithAcpInitialization(acp.client({ name: "management-test" }), app, (agent) =>
+      agent.request(WORKSTREAM_METHODS.selectProvider, { sessionId: session.sessionId, cwd: root, provider }));
+    const refuse = { code: -32002, data: { reason: "workspace_rollout_in_progress" } };
+    await run({ command: "queue_mode", select: "queue" });
+    expect(db.getSetting(modeKey)).toBe("queue");
+
+    let closed = true;
+    if (gate === "receipt after lane acquisition") {
+      // An ACP idle lane was admitted before closure. The subsequent explicit
+      // preference write must independently refuse, not rely only on the lane.
+      db.raw.function("bridge_admit", { directOnly: true }, value => {
+        if (closed && value !== OUTWARD_ACP_SURFACE) throw new RolloutAdmissionError();
+        return value;
+      });
+    } else db.setSetting(IDLE_UPGRADE_FENCE_KEY, "closed");
+    await expect(selectProvider("claude")).rejects.toMatchObject(refuse);
+    expect(getStoredCliPreference(db, identity)).toBeNull();
+    expect(outwardSelectionRevision(db, identity.chatKey)).toBe(0);
+    await expect(run({ command: "queue_mode", select: "interrupt" })).rejects.toMatchObject(refuse);
+    await expect(run({ command: "queue_mode", select: "reset" })).rejects.toMatchObject(refuse);
+    expect(db.getSetting(modeKey)).toBe("queue");
+    expect((await run({ command: "queue_mode" })).text).toContain("queue");
+
+    // A retry while closed on an existing preference must preserve the native
+    // binding and its generation as well as the preference itself.
+    setUserCliPreference(db, identity, "codex");
+    persistProviderSession(db, identity, "claude", "target-session");
+    await expect(run({ command: "cli", select: "provider:claude" })).rejects.toMatchObject(refuse);
+    expect(getStoredCliPreference(db, identity)).toBe("codex");
+    expect(lookupProviderSession(db, identity, "claude")).toBe("target-session");
+    expect(getHandoffReason(db, identity.surfaceIdentity, identity.chatKey, "claude")).toBeNull();
+    expect(outwardSelectionRevision(db, identity.chatKey)).toBe(0);
+    expect(exec.status(session).selectedProvider).toBe("codex");
+    expect(prompts).toEqual([]);
+    closed = false;
+    db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+    await selectProvider("claude");
+    expect(exec.status(session).selectedProvider).toBe("claude");
+    expect(outwardSelectionRevision(db, identity.chatKey)).toBe(1);
+    expect(lookupProviderSession(db, identity, "claude")).toBeNull();
+    await run({ command: "queue_mode", select: "reset" });
+    expect(db.getSetting(modeKey)).toBeNull();
+  });
+
+
   const providerChoices = (model: string, alternative: string, effort: string) => [
     { id: "model", type: "select", category: "model", currentValue: model,
       options: [{ value: model, name: model }, { value: alternative, name: alternative }] },

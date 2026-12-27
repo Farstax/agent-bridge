@@ -215,7 +215,15 @@ export function createSlackCliCommandHandler(deps: {
         await deps.notify(channel, turn.threadId, `Unknown or unavailable CLI "${requested.slice(0, 40)}". ${buildCliStatusText(getUserCliPreference(deps.db, identity), available)}`);
         return true;
       }
-      switchManualCli(deps.db, identity, target, deps.fallbackChain);
+      try {
+        switchManualCli(deps.db, identity, target, deps.fallbackChain);
+      } catch (error) {
+        if (!isRolloutAdmissionRefusal(error)) throw error;
+        await deps.notify(channel, turn.threadId, "Workspace update in progress. Check the current provider before retrying.");
+        // The command was handled with a refusal, not a successful switch.
+        // Complete its ingress receipt rather than replaying it.
+        return true;
+      }
     }
     await deps.notify(channel, turn.threadId, buildCliStatusText(getUserCliPreference(deps.db, identity), available));
     return true;

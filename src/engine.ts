@@ -3196,7 +3196,14 @@ export class BridgeEngine {
       const threadId = callbackQuery.message?.message_thread_id;
       if (!chatId || !messageId || !isBusyMessageModeSelection(value)) return;
       const chatKey = providedChatKey ?? topicChatKey(chatId, chatType, threadId);
-      const effective = setLaneBusyMessageMode(this.db, this.surfaceIdentity, chatKey, value, this.opts.busyMessageMode ?? "augment");
+      let effective;
+      try {
+        effective = setLaneBusyMessageMode(this.db, this.surfaceIdentity, chatKey, value, this.opts.busyMessageMode ?? "augment");
+      } catch (error) {
+        if (!isRolloutAdmissionRefusal(error)) throw error;
+        await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id, text: "Workspace update in progress. Busy-message mode was not changed." });
+        return;
+      }
       await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id, text: `Busy-message mode: ${effective}` });
       await this.client.editMessageText({
         chat_id: chatId,

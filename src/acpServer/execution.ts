@@ -1,4 +1,4 @@
-import { RolloutAdmissionError } from "../rolloutAdmissionGate.js";
+import { isRolloutAdmissionRefusal, RolloutAdmissionError } from "../rolloutAdmissionGate.js";
 import type { RunContextOccupancy } from "../repositories/runRepository.js";
 /**
  * Architecture invariant (#1169): one Bridge Core execution policy for
@@ -59,6 +59,14 @@ import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 export { OUTWARD_ACP_SURFACE } from "./recovery.js";
 export const OUTWARD_ACP_EXECUTION_ERROR = -32001;
 export const OUTWARD_ACP_BUSY_ERROR = -32002;
+
+export function rethrowWorkstreamRolloutRefusal(error: unknown): never {
+  if (isRolloutAdmissionRefusal(error)) {
+    throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "Workspace rollout is in progress", { reason: "workspace_rollout_in_progress" });
+  }
+  throw error;
+}
+
 const REMOTE_STOP_WAIT_MS = 5_000;
 const QUEUE_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const RETAINED_ATTACHMENT_MARKER = QUEUED_ATTACHMENT_MARKER;
@@ -551,7 +559,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   }
 
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus {
-    selectOutwardWorkstreamProvider(this.options.db, this.options.providerChain, session, provider);
+    try {
+      selectOutwardWorkstreamProvider(this.options.db, this.options.providerChain, session, provider);
+    } catch (error) {
+      rethrowWorkstreamRolloutRefusal(error);
+    }
     return this.status(session);
   }
 

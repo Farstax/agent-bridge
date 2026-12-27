@@ -4,10 +4,70 @@ import {
   applyManualCliSwitchHandoff,
   getUserCliPreference,
   setUserCliPreference,
+  switchManualCli,
 } from "../src/interactiveBot.js";
 import { isHandoffRequired } from "../src/handoffState.js";
+import { IDLE_UPGRADE_FENCE_KEY, RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
+import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
+import { clearRunTelemetry, consumePendingRunFallback, finalizeRunTelemetry, notePendingRunFallback } from "../src/runTelemetry.js";
 
 describe("manual CLI switch handoff", () => {
+  it.each(["receipt", "legacy marker"])("refuses an explicit switch under %s without clearing session, preference, handoff or fallback provenance", gate => {
+    const db = openDb(":memory:");
+    const identity = { surfaceIdentity: "telegram:interactive", chatKey: "managed-switch-" + gate };
+    const owned = { ...identity, chatKey: "owned-fallback-" + gate };
+    const inherited = { fromProvider: "codex" as const, toProvider: "claude" as const, fromModel: null, toModel: null, attempt: 1 };
+    const activeChain = { setActiveCli: vi.fn() };
+    try {
+      persistProviderSession(db, identity, "claude", "target-session");
+      db.setSession(identity, "claude", "compat-target-session");
+      setUserCliPreference(db, identity, "codex");
+      db.insertRun("owned", owned, "codex");
+      notePendingRunFallback(identity.chatKey, inherited);
+      let closed = true;
+      if (gate === "receipt") {
+        db.raw.function("bridge_admit", { directOnly: true }, value => {
+          expect(db.raw.inTransaction).toBe(true);
+          if (closed) throw new RolloutAdmissionError();
+          return value;
+        });
+      } else {
+        db.setSetting(IDLE_UPGRADE_FENCE_KEY, "malformed-fence-is-closed");
+      }
+      expect(() => switchManualCli(db, identity, "claude", activeChain)).toThrow("workspace_rollout_in_progress");
+      expect(lookupProviderSession(db, identity, "claude")).toBe("target-session");
+      expect(db.getSession(identity, "claude")).toBe("compat-target-session");
+      expect(getUserCliPreference(db, identity)).toBe("codex");
+      expect(isHandoffRequired(db, identity.surfaceIdentity, identity.chatKey, "claude")).toBe(false);
+      expect(activeChain.setActiveCli).not.toHaveBeenCalled();
+      consumePendingRunFallback("verify-fallback-" + gate, identity.chatKey, "claude");
+      expect(finalizeRunTelemetry("verify-fallback-" + gate, "claude").fallback).toEqual(inherited);
+
+      // An admitted fallback may settle its resulting provider selection while
+      // the gate is closed. The management fence must not block this writer.
+      db.runInTransaction(() => {
+        setUserCliPreference(db, owned, "claude");
+        expect(db.updateRunCompleted("owned", "settled", null)).toBe(true);
+      });
+      expect(getUserCliPreference(db, owned)).toBe("claude");
+      expect(db.getRun("owned")?.status).toBe("done");
+
+      closed = false;
+      db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      switchManualCli(db, identity, "claude", activeChain);
+      expect(lookupProviderSession(db, identity, "claude")).toBeNull();
+      expect(db.getSession(identity, "claude")).toBeNull();
+      expect(getUserCliPreference(db, identity)).toBe("claude");
+      expect(isHandoffRequired(db, identity.surfaceIdentity, identity.chatKey, "claude")).toBe(true);
+      expect(activeChain.setActiveCli).toHaveBeenCalledExactlyOnceWith(identity.chatKey, "claude");
+    } finally {
+      clearRunTelemetry("verify-fallback-" + gate);
+      notePendingRunFallback(identity.chatKey, null);
+      db.close();
+    }
+  });
+
+
   it("atomically prepares handoff and persists the new preference", () => {
     const db = openDb(":memory:");
     try {

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
 import { BridgeEngine } from "../src/engine.js";
+import { IDLE_UPGRADE_FENCE_KEY, RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
 import { busyMessageModeSettingKey } from "../src/busyMessageMode.js";
 import { runCli as realRunCli, shutdownCliProcessesAndWait } from "../src/cli.js";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
@@ -25,6 +26,40 @@ async function waitForFile(path: string): Promise<void> {
 }
 
 describe("queue mode callback acceptance", () => {
+  it.each(["receipt", "legacy marker"])("declines busy-mode set and null reset truthfully under %s without touching the existing value", async gate => {
+    const db = openDb(":memory:"); const c = client(); const runCli = vi.fn(); const subject = engine(db, c, runCli);
+    try {
+      await subject.handleCallback(callback("queue_mode:queue"));
+      const key = busyMessageModeSettingKey("telegram:interactive", "100:7");
+      expect(db.getSetting(key)).toBe("queue");
+      c.answerCallbackQuery.mockClear();
+      c.editMessageText.mockClear();
+      c.sendMessage.mockClear();
+      let closed = true;
+      if (gate === "receipt") db.raw.function("bridge_admit", { directOnly: true }, value => {
+        expect(db.raw.inTransaction).toBe(true);
+        if (closed) throw new RolloutAdmissionError();
+        return value;
+      });
+      else db.setSetting(IDLE_UPGRADE_FENCE_KEY, "closed");
+      for (const mode of ["interrupt", "reset"]) {
+        await subject.handleCallback(callback("queue_mode:" + mode));
+        expect(db.getSetting(key)).toBe("queue");
+        expect(c.answerCallbackQuery).toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringMatching(/update in progress/i) }));
+        expect(c.editMessageText).not.toHaveBeenCalled();
+        expect(c.sendMessage).not.toHaveBeenCalled();
+      }
+      expect(runCli).not.toHaveBeenCalled();
+      closed = false;
+      db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      await subject.handleCallback(callback("queue_mode:interrupt"));
+      expect(db.getSetting(key)).toBe("interrupt");
+      await subject.handleCallback(callback("queue_mode:reset"));
+      expect(db.getSetting(key)).toBeNull();
+    } finally { db.close(); }
+  });
+
+
   it.each(["augment", "interrupt", "queue"])("persists an authorised %s selection and reset at the callback boundary", async (mode) => {
     const db = openDb(":memory:"); const c = client(); const runCli = vi.fn(); const subject = engine(db, c, runCli);
     await subject.handleCallback(callback(`queue_mode:${mode}`));

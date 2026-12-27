@@ -13,6 +13,7 @@ it("Discord refuses closed and preadmission-racing input without stopping an act
   const historyHeld = join(root, "history-held"), historyRelease = join(root, "history-release");
   const started = join(root, "provider-started"), release = join(root, "provider-release");
   const shutdownHeld = join(root,"shutdown-held"), shutdownRelease = join(root,"shutdown-release");
+  const managementArm=join(root,"management-arm"), managementHeld=join(root,"management-held"), managementRelease=join(root,"management-release");
   const gate = managedRolloutGateFixture(root);
   const preload = join(root, "discord-wire.cjs");
   writeFileSync(input, ""); writeFileSync(output, "");
@@ -31,6 +32,22 @@ class Wire {
  close(){clearInterval(this.timer);this.readyState=3;this.emit("close",{code:1000,reason:"fixture"});}
 }
 global.WebSocket=Wire;
+// Hold the exact actual SQL scalar after the gateway precheck but before
+// it reads the receipt. Test-only timing barrier, not a runtime override.
+const Db=require("node:module").createRequire(${JSON.stringify(join(process.cwd(),"package.json"))})("better-sqlite3");
+const register=Db.prototype.function;
+const arm=${JSON.stringify(managementArm)}, held=${JSON.stringify(managementHeld)}, releaseManagement=${JSON.stringify(managementRelease)};
+Db.prototype.function=function(name,options,callback){
+ if(name!=="bridge_admit"||typeof callback!=="function")return register.apply(this,arguments);
+ return register.call(this,name,options,function(value){
+  if(fs.existsSync(arm)&&fs.readFileSync(arm,"utf8")===value){
+   fs.unlinkSync(arm);fs.writeFileSync(held,"held");
+   const deadline=Date.now()+10000;
+   while(!fs.existsSync(releaseManagement)&&Date.now()<deadline)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
+  }
+  return callback(value);
+ });
+};
 global.fetch=async(url,options)=>{
  const path=new URL(String(url)).pathname+new URL(String(url)).search;
  const method=options?.method||"GET", body=options?.body?JSON.parse(options.body):null;
@@ -72,6 +89,30 @@ global.fetch=async(url,options)=>{
     slash("closed-foreign","start","99");message("closed-message","closed ordinary");
     await waitFor(()=>notices().some(text=>/updat|rollout/i.test(text)),"closed ordinary refusal");
     expect(callback("closed-foreign")).toBeUndefined(); expect(rows()).toEqual([]);
+    const setting=(key:string):unknown=>{const db=new Database(dbPath,{readonly:true});try{return db.prepare("SELECT value FROM settings WHERE key=?").pluck().get(key);}finally{db.close();}};
+    const preference=():unknown=>{const db=new Database(dbPath,{readonly:true});try{return db.prepare("SELECT interactive_cli_preference FROM bridge_state WHERE surface_identity=? AND chat_id=?").pluck().get("discord:interactive","100");}finally{db.close();}};
+    const beforePreference=preference();
+    const beforeBusy=setting("busy_message_mode:discord:interactive:100");
+    // Each authorized interaction passes the accepted gateway hint, then
+    // closure is published while its actual management SQL is pending.
+    const cases=[
+      {id:"busy-race",scalar:"busy_message_mode:discord:interactive:100",type:3,data:{custom_id:"queue_mode:interrupt"}},
+      {id:"cli-button-race",scalar:"claude",type:3,data:{custom_id:"cli:claude"}},
+      {id:"cli-slash-race",scalar:"claude",type:2,data:{name:"cli",options:[{name:"to",value:"claude"}]}},
+    ];
+    for(const c of cases){
+      gate.publish("accepted");rmSync(managementHeld,{force:true});rmSync(managementRelease,{force:true});
+      writeFileSync(managementArm,c.scalar);
+      push("INTERACTION_CREATE",{type:c.type,id:c.id,token:"fixture",channel_id:"100",user:{id:"42",username:"fixture"},data:c.data});
+      await waitFor(()=>existsSync(managementHeld),"management write arrived after gateway hint");
+      gate.publish("verifying");writeFileSync(managementRelease,"release");
+      await waitFor(()=>!!callback(c.id),"typed management refusal acknowledged");
+      expect(callback(c.id)?.body).toMatchObject({type:4,data:{flags:64,content:expect.stringMatching(/updat|rollout/i)}});
+      expect(preference()).toBe(beforePreference);
+      expect(setting("busy_message_mode:discord:interactive:100")).toBe(beforeBusy);
+      expect(setting("handoff_required:discord:interactive:100:claude")).toBeUndefined();
+      expect(rows()).toEqual([]);
+    }
     gate.publish("accepted");
     message("ordinary-race","ordinary before close");await waitFor(()=>existsSync(historyHeld),"ordinary pre-dispatch await");
     gate.publish("verifying");writeFileSync(historyRelease,"release");

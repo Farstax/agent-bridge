@@ -294,6 +294,35 @@ describe("slack surface through the existing engine (#943)", () => {
     expect(db.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs").get()).toEqual({ n: 0 });
   });
 
+  it("reports an admitted Slack CLI switch refused at its management write without claiming success or ambiguity", async () => {
+    const h = harness();
+    const chain = new ProviderFallbackChain(["codex", "grok"], db, SURFACE, () => true);
+    const sent: string[] = [];
+    const handler = createSlackCliCommandHandler({
+      db, surfaceIdentity: SURFACE, fallbackChain: chain,
+      available: () => new Set(["grok", "codex"]) as any, hasEngine: () => true,
+      notify: async (_c, _t, text) => { sent.push(text); },
+    });
+    const runtime = createSlackReceiptRuntime({
+      db, context: ctx, authorityScope: SURFACE, handleCommand: handler,
+      dispatch: async () => { throw new Error("must not execute"); }, notify: async (_c, _t, text) => { sent.push(text); },
+    });
+    // Close at the actual preference write after the native receipt was
+    // admitted and claimed, not at an adapter preflight.
+    db.raw.function("bridge_admit", { directOnly: true }, value => {
+      if (value === "grok") throw new RolloutAdmissionError();
+      return value;
+    });
+    const ack = vi.fn(async () => undefined);
+    await runtime.handleEnvelope({ ack, body: body(dm("!cli grok"), "EvCliRefused") });
+    expect(ack).toHaveBeenCalledOnce();
+    expect(sent).toEqual([expect.stringMatching(/update in progress/i)]);
+    expect(db.listEventReceipts("slack", ["completed"])).toHaveLength(1);
+    expect(db.raw.prepare("SELECT interactive_cli_preference AS pref FROM bridge_state WHERE surface_identity = ?").all(SURFACE))
+      .not.toContainEqual({ pref: "grok" });
+    expect(h.runCli).not.toHaveBeenCalled();
+  });
+
   it("does not finish a receipt as completed when dispatch returns failed without a successful Run", async () => {
     const h = harness();
     const runtime = createSlackReceiptRuntime({

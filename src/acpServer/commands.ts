@@ -9,7 +9,7 @@ import { formatSensorReports } from "../sensors/telegram.js";
 import { supportsReadOnlyBtw } from "../providers/registry.js";
 import { OutwardAcpSessionRepository, type OutwardAcpSessionRecord } from "../repositories/outwardAcpSessionRepository.js";
 import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
-import { OUTWARD_ACP_SURFACE, type OutwardStopResult, type OutwardWorkstreamControl } from "./execution.js";
+import { rethrowWorkstreamRolloutRefusal, OUTWARD_ACP_SURFACE, type OutwardStopResult, type OutwardWorkstreamControl } from "./execution.js";
 import { outwardSelectionRevision } from "../runContinuation.js";
 import { clearQueuedDisplay } from "./queuedDisplay.js";
 import { assertOutwardSessionRotatable, rotateOutwardProviderSession } from "./workstreamLifecycle.js";
@@ -361,7 +361,11 @@ export class AcpCommands {
       if (!isBusyMessageModeSelection(value)) {
         throw acp.RequestError.invalidParams({ field: "select" }, "unsupported busy-message mode");
       }
-      setLaneBusyMessageMode(db, OUTWARD_ACP_SURFACE, session.conversationId, value, "queue");
+      try {
+        setLaneBusyMessageMode(db, OUTWARD_ACP_SURFACE, session.conversationId, value, "queue");
+      } catch (error) {
+        rethrowWorkstreamRolloutRefusal(error);
+      }
     }
     const active = resolveLaneBusyMessageMode(db, OUTWARD_ACP_SURFACE, session.conversationId, "queue");
     return {
