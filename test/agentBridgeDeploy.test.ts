@@ -217,6 +217,27 @@ print("verified inherited exclusive OFDs")
     }
   });
 
+  it("refuses any legacy rollout sentinel including a dangling alias", () => {
+    const root=mkdtempSync(join(tmpdir(),"rollout-sentinel-proof-"));
+    const program=String.raw`
+import importlib.util,sys,pathlib
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+path=pathlib.Path(sys.argv[2])/".rollout-in-progress"
+m.require_sentinel_absent(path)
+def refused():
+    try: m.require_sentinel_absent(path)
+    except m.RolloutReceiptError: pass
+    else: raise AssertionError("legacy sentinel admitted")
+path.write_text("pending"); refused(); path.unlink()
+path.symlink_to(path.parent/"absent"); refused(); path.unlink()
+m.require_sentinel_absent(path)
+`;
+    try {
+      const result=spawnSync("/usr/bin/python3",["-I","-c",program,resolve(DEPLOYER),root],{encoding:"utf8",timeout:5000});
+      expect(result.status,result.stdout+result.stderr).toBe(0);
+    } finally { rmSync(root,{recursive:true,force:true}); }
+  });
+
   it("executes current staging source bytes even when a timestamp-valid pyc exists", () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-stage-loader-"));
     const probe = String.raw`

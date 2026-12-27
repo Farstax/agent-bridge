@@ -855,7 +855,8 @@ with tempfile.TemporaryDirectory(prefix="protected-transfer-test-",dir="/run") a
     prior_sha=staged(prior); candidate_sha=staged(candidate)
     current.symlink_to(prior)
     config={"release_root":str(releases),"current_pointer":str(current),"release_stage_sha256":m.digest(m.RELEASE_STAGE_HELPER),
-        "activation_helper_sha256":m.digest(m.RELEASE_ACTIVATE_HELPER),"environment":"fixture"}
+        "activation_helper_sha256":m.digest(m.RELEASE_ACTIVATE_HELPER),"environment":"fixture","log_dir":str(root/"logs")}
+    logs=root/"logs"; logs.mkdir(mode=0o700); sentinel=logs/".rollout-in-progress"
     def set_config(managed):
         values=dict(config)
         if managed:
@@ -891,6 +892,9 @@ result=m.read_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv[4]));prin
     read(success=False); data.chmod(0o644); data.write_bytes(original); data.chmod(0o444)
     assert read()==baseline
     assert not receipt.parent.exists()
+    sentinel.write_text("pending"); read(success=False); sentinel.unlink()
+    sentinel.symlink_to(logs/"absent"); read(success=False); sentinel.unlink()
+    logs.rmdir(); read(success=False); logs.mkdir(mode=0o700)
     other.parent.mkdir(); missing=root/"temporarily-missing"; releases.rename(missing); read(success=False); missing.rename(other)
     assert read()==dict(baseline,releaseRoot=str(other))
     releases.mkdir(); read(success=False); releases.rmdir()
@@ -908,6 +912,7 @@ result=m.read_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv[4]));prin
     publish(record); read(success=False)
     current.unlink(); current.symlink_to(candidate)
     accepted=read(); assert accepted["activeCommit"]==candidate and accepted["archiveSha256"]==candidate_sha and accepted["mode"]=="accepted"
+    sentinel.write_text("legacy pending"); read(success=False); sentinel.unlink()
     publish(dict(record,artifactSha256="0"*64)); read(success=False)
     publish(dict(record,phase="verifying",activeCommit=None,acceptedAt=None,outcome=None))
     pending=receipt.read_bytes(); read(success=False); assert receipt.read_bytes()==pending

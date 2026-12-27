@@ -1385,11 +1385,14 @@ def prepare_managed_host_components(owner, previous: str, candidate: str) -> Non
         raise RolloutReceiptError("managed component preparation changed active pointer")
 
 
-def require_legacy_sentinel_absent(profile: dict) -> None:
-    path = Path(profile["values"]["log_dir"]) / ".rollout-in-progress"
+def require_sentinel_absent(path: Path) -> None:
     try: path.lstat()
     except FileNotFoundError: return
     raise RolloutReceiptError("legacy rollout sentinel prevents managed admission")
+
+
+def require_legacy_sentinel_absent(profile: dict) -> None:
+    require_sentinel_absent(Path(profile["values"]["log_dir"]) / ".rollout-in-progress")
 
 
 def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: float) -> tuple[int, dict]:
@@ -3162,6 +3165,12 @@ def read_protected_rollout_transfer(deploy_fd: int, rollout_fd: int) -> dict:
     if (not logical.is_absolute() or ".." in logical.parts or logical.name != "releases"
             or str(logical) != logical_value or current_value != str(logical / "current")):
         fail("invalid protected release layout")
+    previous_root = logical.parent.with_name(logical.parent.name + ".previous") / logical.name
+    sentinel = rollout_sentinel(True)
+    validate_root_directory(sentinel.parent)
+    if any(sentinel.parent.is_relative_to(root.parent) for root in (logical, previous_root)):
+        fail("protected transfer log directory must remain outside the appliance roots")
+    require_sentinel_absent(sentinel)
     record = None
     if managed_rollout_owner_present(True):
         profile = read_transaction_configuration(ROLLOUT_CONFIG)
@@ -3169,7 +3178,7 @@ def read_protected_rollout_transfer(deploy_fd: int, rollout_fd: int) -> dict:
         if not record or record["phase"] != "accepted":
             fail("protected transfer requires accepted rollout")
     roots = []
-    for root in (logical, logical.parent.with_name(logical.parent.name + ".previous") / logical.name):
+    for root in (logical, previous_root):
         try:
             validate_root_directory(root)
         except FileNotFoundError:
