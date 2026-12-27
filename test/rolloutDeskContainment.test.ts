@@ -263,8 +263,10 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
       const wire = request(1, "initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} })
         + request(2, "session/new", { cwd: workspace, mcpServers: [] });
       const python = String.raw`
-import hashlib,json,os,pathlib,subprocess,sys,tempfile,uuid
-node,root,uid,gid,candidate,previous,wire=sys.argv[1:]
+import hashlib,importlib.util,json,os,pathlib,subprocess,sys,tempfile,uuid
+node,root,uid,gid,candidate,previous,wire,module_path=sys.argv[1:]
+spec=importlib.util.spec_from_file_location("deployer",module_path)
+owner=importlib.util.module_from_spec(spec);spec.loader.exec_module(owner)
 if os.path.lexists("/etc/agent-bridge"):
     raise SystemExit("fixture requires absent installed receipt parent")
 root=pathlib.Path(root)
@@ -276,8 +278,8 @@ current=releases/"current"; receipt=etc/"agent-bridge/rollout-transaction/receip
 # symlink when changing ownership. Parent restores only these two test trees.
 def chown(owner):
     subprocess.run(["/usr/bin/chown","-R","--no-dereference",owner,str(releases),str(etc)],check=True,timeout=20)
-def launch(case,commit,phase="verifying"):
-    transaction=str(uuid.uuid4())
+def launch(case,commit,phase="verifying",transaction=None,use_caller=False):
+    transaction=transaction or str(uuid.uuid4())
     record={"version":1,"phase":phase,"transactionId":transaction,"candidateCommit":candidate,"previousCommit":previous,
         "artifactSha256":"c"*64,"roles":[{"databaseIndex":0,"role":"interactive"}],
         "precontainmentManifestSha256":"d"*64,"backupManifestSha256":"e"*64,
@@ -309,6 +311,27 @@ def launch(case,commit,phase="verifying"):
         "--setenv=BRIDGE_CURRENT_RELEASE_DIR="+str(current),"--setenv=AGENT_BRIDGE_INSTALLATION_ID="]
     if not ordinary: command+=["--setenv=AGENT_BRIDGE_DESK_ROLLOUT_GENERATION="+fingerprint]
     command += [node,str(release/"dist/acpServer/stdio.js")]
+    if use_caller:
+        # Reuse the actual new production launch/response/collection owner;
+        # the only harness addition is the existing isolated /etc overlay.
+        actual_run=owner.subprocess.run
+        def isolated_run(argv,*args,**kwargs):
+            if argv[0]==owner.SYSTEMD_RUN:
+                assert "AGENT_BRIDGE_DESK_ROLLOUT_GENERATION="+fingerprint in argv
+                assert "-i" in argv and "--property=PrivateNetwork=yes" in argv
+                assert "pass_fds" not in kwargs and all("API_KEY=" not in part for part in argv)
+                argv=[argv[0],"--property=BindReadOnlyPaths="+str(etc)+":/etc",*argv[1:]]
+            return actual_run(argv,*args,**kwargs)
+        owner.subprocess.run=isolated_run
+        binding={"uid":int(uid),"gid":int(gid),"environment":{"BRIDGE_PROJECT_DIR":str(workspace),
+            "BRIDGE_ACP_WORKSPACE_ROOT":str(workspace),"DB_PATH":str(workspace/"interactive.sqlite"),
+            "NODE_BIN":node,"BRIDGE_CURRENT_RELEASE_DIR":str(current),"AGENT_BRIDGE_INSTALLATION_ID":""}}
+        try:
+            owner.run_private_protected_initialize(release,fingerprint,transaction,binding,
+                {"commit":commit,"tag":"release-2026.12.27-1","version":"2026.12.27-1"},False)
+        finally: owner.subprocess.run=actual_run
+        assert not owner.known_transient_unit_is_active(unit)
+        return {"case":case,"status":0,"stdout":"","stderr":""}
     try:
         if case=="pipe" or ordinary:
             result=subprocess.run(command,input=wire.encode(),capture_output=True,timeout=40)
@@ -327,7 +350,10 @@ def launch(case,commit,phase="verifying"):
             raise SystemExit("fixture unit still active")
 try:
     chown("0:0")
-    print(json.dumps([launch("candidate",candidate),launch("previous",previous),
+    shared_transaction=str(uuid.uuid4())
+    results=[launch("caller-candidate",candidate,transaction=shared_transaction,use_caller=True),
+             launch("caller-previous",previous,transaction=shared_transaction,use_caller=True)]
+    print(json.dumps(results+[launch("candidate",candidate),launch("previous",previous),
         launch("wrong-owner",candidate),launch("pipe",candidate),launch("wrong-unit",candidate),
         launch("wrong-fingerprint",candidate),launch("wrong-root",candidate),
         launch("wrong-phase",candidate,"switching"),launch("accepted-phase",candidate,"accepted"),
@@ -337,14 +363,16 @@ finally:
     if os.path.lexists("/etc/agent-bridge"):
         raise SystemExit("installed receipt parent unexpectedly appeared")
       `;
-      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-c", python,
-        process.execPath, root, String(process.getuid!()), String(process.getgid!()), candidate, previous, wire],
+      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-B", "-c", python,
+        process.execPath, root, String(process.getuid!()), String(process.getgid!()), candidate, previous, wire, join(process.cwd(),"scripts/agent-bridge-deploy.py")],
       { encoding: "utf8", timeout: 180_000, maxBuffer: 1024 * 1024 });
       expect(result.status, JSON.stringify({ stdout: result.stdout, stderr: result.stderr, error: result.error?.message })).toBe(0);
       const observations = JSON.parse(result.stdout) as Array<{ case: string; status: number; stdout: string; stderr: string }>;
-      expect(observations).toHaveLength(10);
+      expect(observations).toHaveLength(12);
       for (const observed of observations) {
-        if (["candidate", "previous", "ordinary-closed"].includes(observed.case)) {
+        if (["caller-candidate","caller-previous"].includes(observed.case)) {
+          expect(observed.status, JSON.stringify(observed)).toBe(0);
+        } else if (["candidate", "previous", "ordinary-closed"].includes(observed.case)) {
           expect(observed.status, JSON.stringify(observed)).toBe(0);
           const frames = observed.stdout.trim().split("\n").map(line => JSON.parse(line));
           expect(frames.find(row => row.id === 1)).toMatchObject({ result: {
@@ -962,4 +990,89 @@ result=m.read_quiescent_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv
     expect(result.status,result.stdout+result.stderr).toBe(0);
     expect(result.stdout).toContain("exact inherited protected transfer identity verified");
   },45_000,
+);
+
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "executes exact pinned private projection bytes and binds effective nonsecret runtime inputs", () => {
+    const script=String.raw`
+import hashlib,importlib.util,json,os,pathlib,pwd,shutil,subprocess,sys,tempfile,types
+repo=pathlib.Path(sys.argv[1]); account=pwd.getpwuid(int(sys.argv[2]))
+spec=importlib.util.spec_from_file_location("deployer",repo/"scripts/agent-bridge-deploy.py")
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run") as directory:
+    root=pathlib.Path(directory); assert os.geteuid()==0 and account.pw_uid>0
+    m.PROTECTED_APPLIANCE_ROOT=root/"appliance"
+    source=m.PROTECTED_APPLIANCE_ROOT/"src/appliance/protected-desk-runtime.py"; source.parent.mkdir(parents=True)
+    manifest=m.PROTECTED_APPLIANCE_ROOT/"PLATFORM-APPLIANCE-MANIFEST.json"
+    release=root/"release"; helper=release/"scripts/rollout-agent-bridge.sh"; helper.parent.mkdir(parents=True)
+    shutil.copyfile(repo/"scripts/rollout-agent-bridge.sh",helper); helper.chmod(0o555)
+    helper.parent.chmod(0o555); release.chmod(0o555)
+    old_release=root/"prior"; old_helper=old_release/"scripts/rollout-agent-bridge.sh"; old_helper.parent.mkdir(parents=True)
+    old_source=helper.read_text()
+    start=old_source.index("      # Only the private Desk input projection")
+    end=old_source.index("      [[ -n \"$value\"",start)
+    old_helper.write_text(old_source[:start]+old_source[end:])
+    old_helper.chmod(0o555); old_helper.parent.chmod(0o555); old_release.chmod(0o555)
+    project=root/"workspace"; project.mkdir(); db=root/"bridge.sqlite"; db.touch()
+    current=root/"releases/current"; node=str(pathlib.Path("/usr/bin/true").resolve(strict=True))
+    inputs={key:str(root/(key+".env")) for key in ("workspaceEnv","sharedEnv","interactiveEnv","releaseEnv","hostBotEnv")}
+    for path in inputs.values(): pathlib.Path(path).touch()
+    pathlib.Path(inputs["sharedEnv"]).write_text("AGENT_BRIDGE_INSTALLATION_ID=fixture-installation\n"+
+        "AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS=2\nAGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH="+str(db)+"\n"+
+        "BRIDGE_EXECUTION_MODE=shared-value\nBRIDGE_PROVIDER_LOCK=\nCODEX_API_KEY=synthetic-ignored\n")
+    pathlib.Path(inputs["releaseEnv"]).write_text("BRIDGE_CURRENT_RELEASE_DIR="+str(current)+"\n")
+    selected={"BRIDGE_PROJECT_DIR":str(project),"BRIDGE_ACP_WORKSPACE_ROOT":str(project),"DB_PATH":str(db),"NODE_BIN":node,
+        "INTERACTIVE_CLI_CHAIN":"codex,claude","INTERACTIVE_DEFAULT_CLI":"codex","BRIDGE_EXECUTION_MODE":"selected-value",
+        "CODEX_API_KEY":"synthetic-not-exported"}
+    def install_projection(selection):
+        # Synthetic producer output, not a second Platform resolver. Verify
+        # the exact generated fixed entry and manifest trust boundary here.
+        data=("PROTECTED_DESK_RUNTIME_INPUTS="+repr(inputs)+"\ndef resolve_installed_protected_desk_runtime():\n    return "+repr(selection)+"\n").encode()
+        source.write_bytes(data); source.chmod(0o600)
+        pin=hashlib.sha256(data).hexdigest()
+        manifest.write_text(json.dumps({"schemaVersion":1,"kind":"platform-appliance-component",
+            "repository":"fixture/appliance","sourceCommitSha":"a"*40,
+            "artifactId":"b"*64,"archiveSha256":"b"*64,"protectedDeskRuntimeProjectionSha256":pin}))
+        manifest.chmod(0o600)
+        return pin,data
+    pin,data=install_projection(selected)
+    m.DEPLOY_LOCK=root/"deploy.lock"; m.ROLLOUT_LOCK=root/"rollout.lock"
+    profile={"config":root/"rollout.conf","current":current,"databases":[str(db)],
+        "values":{"runtime_user":account.pw_name,"node_bin":node}}
+    inventory={"primaryByUnit":{"agent-bridge-bot.service":str(db)}}
+    actual_run=m.subprocess.run
+    def fixture_run(argv,*args,**kwargs):
+        if argv[:3]==["/usr/bin/systemctl","show","agent-bridge-bot.service"]:
+            return types.SimpleNamespace(returncode=0,stdout="User="+account.pw_name+"\nGroup=\n")
+        return actual_run(argv,*args,**kwargs)
+    m.subprocess.run=fixture_run
+    with m._deployment_lock_descriptor(m.DEPLOY_LOCK,True) as deploy_fd:
+        with m._deployment_lock_descriptor(m.ROLLOUT_LOCK,True) as rollout_fd:
+            owner=m.RolloutReceiptStore(profile,((m.DEPLOY_LOCK,deploy_fd),(m.ROLLOUT_LOCK,rollout_fd)))
+            try: m.read_protected_desk_binding(owner,old_release,inventory)
+            except RuntimeError as error: assert "inherited runtime unverified" in str(error),error
+            else: raise AssertionError("prior parser unexpectedly accepts new empty-lock convention")
+            binding=m.read_protected_desk_binding(owner,release,inventory)
+            assert binding["projectionSha256"]==pin and binding["platformArtifact"]=="b"*64
+            assert binding["uid"]==account.pw_uid and binding["gid"]==account.pw_gid
+            env=binding["environment"]
+            assert env["BRIDGE_EXECUTION_MODE"]=="selected-value" and env["AGENT_BRIDGE_INSTALLATION_ID"]=="fixture-installation"
+            assert env["AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS"]=="2" and env["AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH"]==str(db)
+            assert env["BRIDGE_CURRENT_RELEASE_DIR"]==str(current) and "CODEX_API_KEY" not in env and "synthetic" not in json.dumps(binding)
+            def refuse():
+                try: m.read_protected_desk_binding(owner,release,inventory)
+                except RuntimeError: pass
+                else: raise AssertionError("unverified protected projection admitted")
+            source.write_bytes(data+b"# changed"); refuse(); source.write_bytes(data)
+            source.chmod(0o644); refuse(); source.chmod(0o600)
+            install_projection(dict(selected,DB_PATH=str(root/"other.sqlite"))); refuse()
+            install_projection(selected)
+            assert m.read_protected_desk_binding(owner,release,inventory)==binding
+    m.subprocess.run=actual_run
+    print("pinned protected projection and exact inherited runtime verified")
+`;
+    const result=spawnSync("sudo",["-n","/usr/bin/python3","-I","-B","-c",script,process.cwd(),String(process.getuid!())],{encoding:"utf8",timeout:25_000});
+    expect(result.status,result.stdout+result.stderr).toBe(0);
+    expect(result.stdout).toContain("pinned protected projection and exact inherited runtime verified");
+  },35_000,
 );

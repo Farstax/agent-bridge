@@ -238,6 +238,54 @@ m.require_sentinel_absent(path)
     } finally { rmSync(root,{recursive:true,force:true}); }
   });
 
+  it("accepts an explicit empty inherited provider lock only at the opt-in scalar read", () => {
+    const root=mkdtempSync(join(tmpdir(),"desk-inherited-scalar-"));
+    const source=join(root,"shared");
+    const run=(key:string,optional:string)=>spawnSync("/usr/bin/bash",["-c",
+      'set -Eeuo pipefail; source "$1"; read_env_key "$2" "$3" "fallback" "$4"; printf "[%s]" "$resolved_env_value"',
+      "bash",resolve("scripts/rollout-agent-bridge.sh"),source,key,optional],{encoding:"utf8"});
+    try {
+      writeFileSync(source,"BRIDGE_PROVIDER_LOCK=\nDB_PATH=\n");
+      expect(run("BRIDGE_PROVIDER_LOCK","allow-empty").status).toBe(0);
+      expect(run("BRIDGE_PROVIDER_LOCK","allow-empty").stdout).toBe("[]");
+      expect(run("DB_PATH","").status).not.toBe(0);
+      expect(run("DB_PATH","allow-empty").status).not.toBe(0);
+      expect(run("BRIDGE_PROVIDER_LOCK","").status).not.toBe(0);
+      writeFileSync(source,"BRIDGE_PROVIDER_LOCK=invalid lock\n");
+      expect(run("BRIDGE_PROVIDER_LOCK","allow-empty").status).not.toBe(0);
+      writeFileSync(source,"BRIDGE_PROVIDER_LOCK=claude\n");
+      expect(run("BRIDGE_PROVIDER_LOCK","allow-empty").stdout).toBe("[claude]");
+    } finally { rmSync(root,{recursive:true,force:true}); }
+  });
+
+  it("requires the private single initialize answer to match exact installed identity and capabilities", () => {
+    const root=mkdtempSync(join(tmpdir(),"private-initialize-proof-"));
+    const program=String.raw`
+import importlib.util,sys,json
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+identity={"tag":"release-2026.12.27-1","version":"2026.12.27-1","commit":"a"*40}
+bridge={"releaseIdentity":identity,"workstreams":1,"workstreamEvents":1,"historyPages":1,"artifacts":1,"deferredCapacity":1}
+result={"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"agent-bridge"},
+    "agentCapabilities":{"loadSession":True,"_meta":{"agent-bridge":bridge}}}}
+def wire(value): return (json.dumps(value)+"\n").encode()
+m.validate_private_initialize_response(wire(result),identity,True)
+def refused(data,expected=identity,capacity=True):
+    try: m.validate_private_initialize_response(data,expected,capacity)
+    except RuntimeError: pass
+    else: raise AssertionError("invalid initialize readback admitted")
+refused(wire(result)+wire(result)); refused(wire(result),dict(identity,commit="b"*40))
+refused(wire(dict(result,id=2))); refused(wire(result),capacity=False)
+bridge.pop("workstreamEvents"); refused(wire(result))
+refused(b"not JSON\n"); refused(b"x"*16385)
+print("exact private initialize response verified")
+`;
+    try {
+      const result=spawnSync("/usr/bin/python3",["-I","-B","-c",program,resolve(DEPLOYER)],{encoding:"utf8",timeout:5000});
+      expect(result.status,result.stdout+result.stderr).toBe(0);
+      expect(result.stdout).toContain("exact private initialize response verified");
+    } finally { rmSync(root,{recursive:true,force:true}); }
+  });
+
   it("executes current staging source bytes even when a timestamp-valid pyc exists", () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-stage-loader-"));
     const probe = String.raw`
@@ -417,6 +465,13 @@ def denied(operation,message):
         assert message in str(error),(str(error),message)
     else: raise AssertionError("expected refusal: "+message)
 profile=m.read_transaction_profile(m.ROLLOUT_CONFIG)
+def fixture_desk_binding(owner, release, inventory):
+    assert release==releases/candidate_commit,"protected Desk binding must use the verified candidate scalar owner"
+    return {"projectionSha256":"1"*64,"platformArtifact":"2"*64,"uid":os.getuid(),"gid":os.getgid(),
+        "environment":{"BRIDGE_PROJECT_DIR":str(data),"BRIDGE_ACP_WORKSPACE_ROOT":str(data),"DB_PATH":str(dbs[0]),
+          "NODE_BIN":owner.profile["values"]["node_bin"],"BRIDGE_CURRENT_RELEASE_DIR":str(releases/"current"),
+          "AGENT_BRIDGE_INSTALLATION_ID":"fixture-installation","INTERACTIVE_CLI_CHAIN":"codex,claude","INTERACTIVE_DEFAULT_CLI":"codex"}}
+m.read_protected_desk_binding=fixture_desk_binding
 original_runtime=values["runtime_user"]; values["runtime_user"]="root"; write_config()
 denied(lambda:m.read_transaction_profile(m.ROLLOUT_CONFIG),"managed runtime account must exist and be nonroot")
 values["runtime_user"]=original_runtime; write_config()
@@ -603,6 +658,8 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         manifest=owner.private_manifest()
         assert manifest["previousArtifactSha256"]==archive_sha and manifest["units"]==units
         assert manifest["primaryByUnit"]==prepared["primaryByUnit"] and manifest["autonomyByUnit"]==prepared["autonomyByUnit"]
+        assert manifest["protectedDeskRuntime"]==prepared["protectedDeskRuntime"]
+        assert hashlib.sha256(owner.path.read_bytes()).hexdigest()==owner.read_with_fingerprint()[1]
         assert manifest["resolvingUnits"]==prepared["resolvingUnits"] and manifest["auxiliaryUnits"]==[]
         assert manifest["handoffId"]==m.handoff_identity(candidate_commit,candidate_digest)
         assert manifest["ownerUnit"]==m.handoff_unit(candidate_commit,candidate_digest)
@@ -719,7 +776,7 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         private=owner.private_directory/(receipt["transactionId"]+".json")
         assert private.stat().st_mode&0o777==0o600 and private.parent.stat().st_mode&0o777==0o700
         assert hashlib.sha256(private.read_bytes()).hexdigest()==receipt["precontainmentManifestSha256"]
-        assert str(root) not in owner.path.read_text()
+        assert str(root) not in owner.path.read_text() and "fixture-installation" not in owner.path.read_text()
         original_private=private.read_bytes()
         verify=m.verify_prior_helper_cohort
         m.verify_prior_helper_cohort=lambda *_: (_ for _ in ()).throw(AssertionError("cohort read after private refusal"))

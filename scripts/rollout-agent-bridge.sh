@@ -127,12 +127,17 @@ drop_in_paths_are_supported() {
 }
 
 read_env_key() {
-  local file="$1" target_key="$2" line value="$3"
+  local file="$1" target_key="$2" line value="$3" optional_empty="${4:-}"
   [[ -e "$file" ]] || { resolved_env_value="$value"; return 0; }
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
     if [[ "$line" == "$target_key="* ]]; then
       value="${line#*=}"
+      # Only the private Desk input projection opts into the normal empty
+      # provider lock (no lock). Other required/invalid scalars stay strict.
+      if [[ -z "$value" && "$target_key" == BRIDGE_PROVIDER_LOCK && "$optional_empty" == allow-empty ]]; then
+        continue
+      fi
       [[ -n "$value" && "$value" != *[[:space:]\"\'\\\$]* ]] || die "unsupported or empty $target_key in $file"
     fi
   done < "$file"

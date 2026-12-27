@@ -47,6 +47,7 @@ RUNUSER = "/usr/sbin/runuser"
 SUDO = "/usr/bin/sudo"
 JOURNALCTL = "/usr/bin/journalctl"
 ROLLOUT_CONFIG = Path("/etc/agent-bridge/rollout.conf")
+PROTECTED_APPLIANCE_ROOT = Path("/opt/agent-bridge")
 SENTINEL_CLEAR = "/usr/local/sbin/rollout-sentinel-clear"
 ACCEPTED_FENCE_RELEASE_FAILED = "STATE: ACCEPTED_IDLE_FENCE_RELEASE_FAILED"
 FENCE_RECOVERY_INTERVAL = "15min"
@@ -1551,6 +1552,7 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
     candidate_root = profile["release_root"] / candidate
     managed_containment_source(candidate_root)
     inventory = read_managed_inventory(owner, previous_root, candidate_root)
+    desk = read_protected_desk_binding(owner, candidate_root, inventory)
     preflight = read_managed_db_preflight(owner, candidate_root, inventory)
     preflight["hostCapacity"] = admit_managed_capacity(owner, previous_root, candidate_root,
                                                        preflight["growth"], "host")
@@ -1562,7 +1564,7 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
     if digest(profile["config"]) != profile["configSha256"] or os.readlink(profile["current"]) != previous:
         raise RolloutReceiptError("managed rollout profile changed during preparation")
     return {"previousCommit": previous, "previousArtifactSha256": previous_artifact,
-            "candidateCommit": candidate, "artifactSha256": artifact_sha256, **inventory, "preflight": preflight}
+            "candidateCommit": candidate, "artifactSha256": artifact_sha256, **inventory, "protectedDeskRuntime": desk, "preflight": preflight}
 
 
 def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *, active_commit: str | None = None) -> None:
@@ -1580,6 +1582,8 @@ def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *,
             or digest(profile["config"]) != profile["configSha256"]
             or os.readlink(profile["current"]) != active):
         raise RolloutReceiptError("managed effective inventory changed")
+    if read_protected_desk_binding(owner, root / receipt["candidateCommit"], actual) != manifest["protectedDeskRuntime"]:
+        raise RolloutReceiptError("managed protected Desk runtime changed")
 
 
 def verified_managed_containment_helpers(owner, receipt: dict, manifest: dict):
@@ -1767,6 +1771,237 @@ def backup_managed_transaction(owner, restore_owner) -> None:
         if any(row.get(key) != value for key,value in expected.items()):
             raise RolloutReceiptError("managed backup metadata differs from precontainment inventory")
     owner.advance("backed_up", hashlib.sha256(data).hexdigest())
+
+
+# Only nonsecret effective inputs needed by the real initialize-only app.
+# Provider commands, credentials, tokens, arbitrary EnvironmentFiles and
+# presentation context are intentionally not part of this qualification.
+PROTECTED_DESK_INHERITED = (
+    "AGENT_BRIDGE_INSTALLATION_ID", "AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS",
+    "AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH", "BRIDGE_EXECUTION_MODE",
+    "BRIDGE_PROVIDER_LOCK", "BRIDGE_CURRENT_RELEASE_DIR",
+)
+PROTECTED_DESK_REQUIRED = frozenset((
+    "BRIDGE_PROJECT_DIR", "BRIDGE_ACP_WORKSPACE_ROOT", "DB_PATH", "NODE_BIN",
+    "INTERACTIVE_CLI_CHAIN", "INTERACTIVE_DEFAULT_CLI",
+    "AGENT_BRIDGE_INSTALLATION_ID", "BRIDGE_CURRENT_RELEASE_DIR",
+))
+
+
+def validate_protected_desk_binding(binding, profile, inventory):
+    if (not isinstance(binding, dict) or set(binding) != {"projectionSha256","platformArtifact","uid","gid","environment"}
+            or not all(receipt_matches(binding[key],r"[0-9a-f]{64}") for key in ("projectionSha256","platformArtifact"))
+            or any(type(binding[key]) is not int or binding[key] <= 0 for key in ("uid","gid"))):
+        raise RolloutReceiptError("invalid protected Desk binding")
+    env = binding["environment"]
+    if (not isinstance(env,dict) or not PROTECTED_DESK_REQUIRED <= set(env)
+            or not set(env) <= PROTECTED_DESK_REQUIRED | set(PROTECTED_DESK_INHERITED)
+            or any(not isinstance(value,str) or len(value)>4096 or any(char in value for char in ("\0","\r","\n")) for value in env.values())
+            or not all(env[key] for key in PROTECTED_DESK_REQUIRED)
+            or env["BRIDGE_PROJECT_DIR"] != env["BRIDGE_ACP_WORKSPACE_ROOT"]
+            or env["DB_PATH"] != inventory["primaryByUnit"].get("agent-bridge-bot.service")
+            or env["NODE_BIN"] != profile["values"]["node_bin"]
+            or env["BRIDGE_CURRENT_RELEASE_DIR"] != str(profile["current"])):
+        raise RolloutReceiptError("protected Desk runtime differs from managed profile")
+    coordinator = env.get("AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH")
+    if coordinator and coordinator not in profile["databases"]:
+        raise RolloutReceiptError("protected Desk coordinator outside managed inventory")
+    return binding
+
+
+def read_pinned_protected_desk_projection():
+    root = PROTECTED_APPLIANCE_ROOT
+    validate_root_directory(root)
+    manifest = json.loads(read_trusted_bytes(root/"PLATFORM-APPLIANCE-MANIFEST.json",0,256*1024),
+                          object_pairs_hook=no_duplicate_keys)
+    if (not isinstance(manifest,dict) or type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"]!=1
+            or manifest.get("kind")!="platform-appliance-component"
+            or not isinstance(manifest.get("repository"),str) or not REPOSITORY_IDENTIFIER.fullmatch(manifest["repository"])
+            or not receipt_matches(manifest.get("sourceCommitSha"),r"[0-9a-f]{40}")
+            or not receipt_matches(manifest.get("artifactId"),r"[0-9a-f]{64}")
+            or manifest.get("archiveSha256")!=manifest["artifactId"]
+            or not receipt_matches(manifest.get("protectedDeskRuntimeProjectionSha256"),r"[0-9a-f]{64}")):
+        raise RolloutReceiptError("protected Desk appliance projection pin unavailable")
+    source = root/"src/appliance/protected-desk-runtime.py"
+    validate_root_directory(source.parent)
+    data = read_trusted_bytes(source,0,64*1024,private=True)
+    pin = manifest["protectedDeskRuntimeProjectionSha256"]
+    if hashlib.sha256(data).hexdigest()!=pin:
+        raise RolloutReceiptError("protected Desk appliance projection pin mismatch")
+    scope = {}
+    try:
+        exec(compile(data,str(source),"exec"),scope)
+        resolver = scope["resolve_installed_protected_desk_runtime"]
+        inputs = scope["PROTECTED_DESK_RUNTIME_INPUTS"]
+        # Trust only fixed sources from the verified Platform projection.
+        for key in ("workspaceEnv","sharedEnv","interactiveEnv","releaseEnv","hostBotEnv"):
+            path = Path(inputs[key])
+            validate_root_directory(path.parent)
+            try: path.lstat()
+            except FileNotFoundError:
+                if key in ("releaseEnv","hostBotEnv"): raise
+            else: validate_private_file(path,False)
+        selected = resolver()
+        if not isinstance(selected,dict):
+            raise ValueError()
+    except (Exception,SystemExit):
+        raise RolloutReceiptError("protected Desk projection refused") from None
+    return pin,manifest["artifactId"],inputs,selected
+
+
+def read_protected_desk_binding(owner, release: Path, inventory: dict) -> dict:
+    if owner.uid != 0:
+        raise RolloutReceiptError("protected Desk projection requires root")
+    owner._require_lock()
+    pin, artifact, inputs, selected = read_pinned_protected_desk_projection()
+    profile = owner.profile
+    account = pwd.getpwnam(profile["values"]["runtime_user"])
+    result = subprocess.run(["/usr/bin/systemctl","show","agent-bridge-bot.service","--property=User","--property=Group"],
+                            capture_output=True,text=True,timeout=5,check=False,env=managed_readback_environment(owner))
+    rows = result.stdout.splitlines()
+    properties = dict(row.split("=",1) for row in rows if "=" in row)
+    if (result.returncode or len(rows)!=2 or set(properties)!={"User","Group"}
+            or properties["User"]!=account.pw_name or account.pw_uid<=0 or account.pw_gid<=0):
+        raise RolloutReceiptError("protected Desk runtime owner changed")
+    if properties["Group"]:
+        import grp
+        if grp.getgrnam(properties["Group"]).gr_gid != account.pw_gid:
+            raise RolloutReceiptError("protected Desk runtime group changed")
+    # Source the single existing verification owner for inherited scalar
+    # EnvironmentFile values. The installed selection overrides them, exactly
+    # as the normal protected launcher appends its private runtime file.
+    keys = [key for key in PROTECTED_DESK_INHERITED if key not in selected]
+    helper = managed_inventory_source(release)
+    result = subprocess.run([
+        "/usr/bin/bash","-c", 'set -Eeuo pipefail; source "$1"; shared="$2"; release="$3"; shift 3; '
+        'for key; do read_env_key "$shared" "$key" "" allow-empty; read_env_key "$release" "$key" "$resolved_env_value" allow-empty; '
+        r'printf "%s\0%s\0" "$key" "$resolved_env_value"; done',
+        "bash",str(helper),inputs["sharedEnv"],inputs["releaseEnv"],*keys],
+        env=managed_readback_environment(owner),capture_output=True,timeout=10,check=False)
+    if result.returncode or len(result.stdout)>TRANSACTION_MAX_BYTES:
+        raise RolloutReceiptError("protected Desk inherited runtime unverified")
+    fields = result.stdout.decode("utf-8").split("\0")
+    if fields[-1]!="" or fields[:-1:2]!=keys or len(fields)!=2*len(keys)+1:
+        raise RolloutReceiptError("protected Desk inherited runtime unverified")
+    env = {key:value for key,value in zip(fields[:-1:2],fields[1:-1:2]) if value}
+    env.update({key:value for key,value in selected.items() if key in PROTECTED_DESK_REQUIRED | set(PROTECTED_DESK_INHERITED)})
+    binding = {"projectionSha256":pin,"platformArtifact":artifact,"uid":account.pw_uid,"gid":account.pw_gid,"environment":env}
+    return validate_protected_desk_binding(binding,profile,inventory)
+
+
+def validate_private_initialize_response(data: bytes, identity: dict, deferred_capacity: bool) -> None:
+    try:
+        if not 0<len(data)<=16384 or len(data.splitlines())!=1:
+            raise ValueError()
+        frame = json.loads(data,object_pairs_hook=no_duplicate_keys)
+        result = frame["result"]
+        capabilities = result["agentCapabilities"]
+        bridge = capabilities["_meta"]["agent-bridge"]
+        if (frame.get("jsonrpc")!="2.0" or type(frame.get("id")) is not int or frame["id"]!=1
+                or "error" in frame or type(result.get("protocolVersion")) is not int or result["protocolVersion"]!=1
+                or result["agentInfo"].get("name")!="agent-bridge"
+                or capabilities.get("loadSession") is not True or bridge.get("releaseIdentity")!=identity
+                or any(type(bridge.get(key)) is not int or bridge[key]!=1 for key in ("workstreams","workstreamEvents","historyPages","artifacts"))
+                or (deferred_capacity and (type(bridge.get("deferredCapacity")) is not int or bridge["deferredCapacity"]!=1))
+                or (not deferred_capacity and "deferredCapacity" in bridge)):
+            raise ValueError()
+    except (KeyError,TypeError,ValueError,AttributeError,RolloutReceiptError):
+        raise RolloutReceiptError("private protected ACP initialize unverified") from None
+
+
+def run_private_protected_initialize(release: Path, fingerprint: str, transaction_id: str, binding: dict,
+                                     identity: dict, deferred_capacity: bool) -> None:
+    # The root caller already proved the fixed profile, current artifact and
+    # receipt. One finite, root-owned anonymous read-only stdin grants only
+    # initialize on the exact transaction-named nonroot transient unit.
+    if (os.geteuid()!=0 or binding["uid"]<=0 or binding["gid"]<=0
+            or not receipt_matches(fingerprint,r"[0-9a-f]{64}")
+            or not receipt_matches(transaction_id,r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")):
+        raise RolloutReceiptError("invalid protected ACP transaction unit")
+    unit = "agent-bridge-desk-acp-"+transaction_id+".service"
+    if known_transient_unit_is_active(unit):
+        raise RolloutReceiptError("private protected ACP unit is not collected")
+    values = binding["environment"]
+    account = pwd.getpwuid(binding["uid"])
+    env = {**values,"PATH":"/usr/bin:/bin","HOME":account.pw_dir,"NODE_ENV":"production",
+           "AGENT_BRIDGE_DESK_ROLLOUT_GENERATION":fingerprint}
+    if deferred_capacity:
+        env["BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED"]="1"
+    command = [SYSTEMD_RUN,"--quiet","--wait","--pipe","--collect",
+               f"--uid={binding['uid']}",f"--gid={binding['gid']}",f"--unit={unit}",
+               f"--working-directory={release}","--property=RuntimeMaxSec=30s","--property=TimeoutStopSec=5s",
+               "--property=PrivateNetwork=yes","/usr/bin/env","-i",*(f"{key}={value}" for key,value in sorted(env.items())),
+               values["NODE_BIN"],str(release/"dist/acpServer/stdio.js")]
+    request = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}\n'
+    try:
+        with tempfile.TemporaryFile() as request_file, tempfile.TemporaryFile() as output:
+            os.fchmod(request_file.fileno(),0o600)
+            request_file.write(request); request_file.flush(); request_file.seek(0)
+            fd = os.open(f"/proc/self/fd/{request_file.fileno()}",os.O_RDONLY|os.O_CLOEXEC)
+            try:
+                result = subprocess.run(command,stdin=fd,stdout=output,stderr=subprocess.DEVNULL,
+                                        env={"PATH":"/usr/bin:/bin"},timeout=40,check=False)
+            finally: os.close(fd)
+            if result.returncode:
+                raise RolloutReceiptError("private protected ACP initialize failed")
+            output.seek(0)
+            validate_private_initialize_response(output.read(16385),identity,deferred_capacity)
+    except (OSError,subprocess.SubprocessError):
+        raise RolloutReceiptError("private protected ACP initialize failed") from None
+    finally:
+        if known_transient_unit_is_active(unit):
+            try:
+                subprocess.run(["/usr/bin/systemctl","stop",unit],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                               env={"PATH":"/usr/bin:/bin"},timeout=10,check=False)
+            except subprocess.SubprocessError:
+                pass
+            deadline = time.monotonic()+5
+            while known_transient_unit_is_active(unit):
+                if time.monotonic()>=deadline:
+                    raise RolloutReceiptError("private protected ACP unit collection unverified")
+                time.sleep(0.1)
+
+
+def verify_managed_protected_desk(owner) -> None:
+    if owner.uid!=0:
+        raise RolloutReceiptError("private protected ACP requires root")
+    owner._require_lock()
+    for _,fd in owner.locked: require_held_flock(fd)
+    receipt,fingerprint = owner.read_with_fingerprint()
+    if not receipt or receipt["phase"]!="verifying":
+        raise RolloutReceiptError("private protected ACP requires verifying receipt")
+    manifest = owner.private_manifest()
+    profile = owner.profile
+    active = os.readlink(profile["current"])
+    if active not in (receipt["previousCommit"],receipt["candidateCommit"]):
+        raise RolloutReceiptError("private protected ACP current release mismatch")
+    validate_root_directory(RELEASE_STAGE_HELPER.parent)
+    validate_private_helper(RELEASE_STAGE_HELPER)
+    stage = staging_module(RELEASE_STAGE_HELPER,profile["values"]["release_stage_sha256"])
+    candidate = verify_immutable_retained_release(stage,profile["release_root"],receipt["candidateCommit"],receipt["artifactSha256"])
+    # Effective inventory reuses candidate helper bytes even when probing the
+    # retained prior root. Both sources must be proved before root import.
+    release = candidate if active==receipt["candidateCommit"] else verify_immutable_retained_release(
+        stage,profile["release_root"],active,manifest["previousArtifactSha256"])
+    activation = staging_module(release/"scripts/release-activate.py")
+    if existing_current_target(profile["release_root"],profile["current"],activation,True)!=active:
+        raise RolloutReceiptError("private protected ACP current release mismatch")
+    reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=active)
+    loaded = json.loads((release/"manifest.json").read_bytes(),object_pairs_hook=no_duplicate_keys)
+    metadata = loaded.get("release") or {}
+    identity = {"commit":active,"tag":metadata.get("tag"),"version":metadata.get("compatibility_version")}
+    if (loaded.get("build_strategy")!="compiled" or not all(isinstance(value,str) and value for value in identity.values())
+            or json.loads((release/"package.json").read_bytes(),object_pairs_hook=no_duplicate_keys).get("version")!=identity["version"]):
+        raise RolloutReceiptError("private protected ACP installed identity unavailable")
+    capacity_status = subprocess.run(["/usr/bin/systemctl","is-active","--quiet","agent-bridge-outward-capacity.service"],
+                                     env={"PATH":"/usr/bin:/bin"},timeout=5,check=False).returncode
+    capacity = capacity_status==0
+    if capacity_status not in (0,3,4) or capacity != ("agent-bridge-outward-capacity.service" in manifest["units"]):
+        raise RolloutReceiptError("private protected ACP capacity owner unverified")
+    run_private_protected_initialize(release,fingerprint,receipt["transactionId"],manifest["protectedDeskRuntime"],identity,capacity)
+    if owner.read_with_fingerprint()!=(receipt,fingerprint) or os.readlink(profile["current"])!=active:
+        raise RolloutReceiptError("private protected ACP authority changed")
+    reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=active)
 
 
 def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper: Path, restore_owner,
@@ -1972,7 +2207,7 @@ def transaction_private_paths(profile: dict, receipt: dict) -> dict:
 def validate_precontainment_manifest(manifest,receipt,profile):
     paths = transaction_private_paths(profile, receipt)
     if (not isinstance(manifest,dict) or set(manifest)!={"version","transactionId","roles","units","configSha256","previousArtifactSha256",
-            "primaryByUnit","autonomyByUnit","resolvingUnits","auxiliaryUnits"} | set(paths)
+            "primaryByUnit","autonomyByUnit","resolvingUnits","auxiliaryUnits","protectedDeskRuntime"} | set(paths)
         or type(manifest["version"]) is not int or manifest["version"]!=1
         or manifest["transactionId"]!=receipt["transactionId"]
         or not all(receipt_matches(manifest[key],r"[0-9a-f]{64}") for key in ("configSha256","previousArtifactSha256"))
@@ -1986,6 +2221,7 @@ def validate_precontainment_manifest(manifest,receipt,profile):
     if any(manifest[key] != value for key, value in paths.items()):
         raise RolloutReceiptError("private transaction path or handoff binding mismatch")
     validate_managed_associations(manifest, profile)
+    validate_protected_desk_binding(manifest["protectedDeskRuntime"], profile, manifest)
     return manifest
 def validate_rollout_receipt(r):
     if not isinstance(r,dict) or set(r)!=TRANSACTION_FIELDS or type(r["version"]) is not int or r["version"]!=1:
@@ -2063,6 +2299,19 @@ def require_held_flock(fd: int) -> None:
     raise RolloutReceiptError("inherited exclusive rollout lock is unverified")
 
 
+def read_trusted_bytes(path: Path, uid: int, limit: int, *, private: bool = False) -> bytes:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not transaction_trusted(info, uid, stat.S_ISREG) or info.st_nlink != 1
+                or not 0 < info.st_size <= limit or (private and stat.S_IMODE(info.st_mode) != 0o600)):
+            raise RolloutReceiptError("unsafe trusted file")
+        data = handle.read(limit + 1)
+        current = path.lstat()
+        if len(data) != info.st_size or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise RolloutReceiptError("unstable trusted file")
+    return data
+
+
 class RolloutReceiptStore:
     def __init__(self, profile, locked):
         self.profile=profile
@@ -2075,19 +2324,15 @@ class RolloutReceiptStore:
     def _require_lock(self):
         require_rollout_lock_identity(self.parent, self.locked, self.uid)
     def read(self):
+        return self.read_with_fingerprint()[0]
+    def read_with_fingerprint(self):
         self._require_lock()
         try: info=self.directory.lstat()
-        except FileNotFoundError: return None
+        except FileNotFoundError: return None, None
         if not transaction_trusted(info,self.uid,stat.S_ISDIR): raise RolloutReceiptError("unsafe receipt directory")
         try:
-            fd=os.open(self.path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
-            with os.fdopen(fd,"rb") as handle:
-                info=os.fstat(handle.fileno())
-                if not transaction_trusted(info,self.uid,stat.S_ISREG) or info.st_nlink!=1 or not 0<info.st_size<=TRANSACTION_MAX_BYTES:
-                    raise RolloutReceiptError("unsafe receipt file")
-                data=handle.read(TRANSACTION_MAX_BYTES+1)
-                if len(data)!=info.st_size: raise RolloutReceiptError("unstable receipt file")
-            return validate_rollout_receipt(json.loads(data,object_pairs_hook=no_duplicate_keys))
+            data = read_trusted_bytes(self.path, self.uid, TRANSACTION_MAX_BYTES)
+            return validate_rollout_receipt(json.loads(data,object_pairs_hook=no_duplicate_keys)), hashlib.sha256(data).hexdigest()
         except (OSError,ValueError,TypeError) as exc:
             raise RolloutReceiptError("unreadable receipt") from exc
     def _publish(self,r,first=False):
@@ -2181,6 +2426,13 @@ class RolloutReceiptStore:
                 or inventory["candidateCommit"]!=candidate or inventory["artifactSha256"]!=artifact):
             raise RolloutReceiptError("managed prepared artifact identity changed")
         require_legacy_fences_clear(self,previous)
+        # Use the same verified candidate scalar/inventory owner in both
+        # forward and prior-readback paths; a retained prior parser need not
+        # know the optional empty provider-lock convention.
+        candidate_root = verified_receipt_candidate(self.profile, {"candidateCommit": candidate, "artifactSha256": artifact})
+        desk = read_protected_desk_binding(self, candidate_root, inventory)
+        if desk != inventory.get("protectedDeskRuntime"):
+            raise RolloutReceiptError("managed protected Desk runtime changed")
         transaction_id=str(uuid4())
         public={"version":1,"transactionId":transaction_id,"phase":"draining","previousCommit":previous,
                 "candidateCommit":candidate,"artifactSha256":artifact,"roles":[public_slot(r) for r in roles],
@@ -2189,6 +2441,7 @@ class RolloutReceiptStore:
         validate_rollout_receipt(public)
         manifest=validate_precontainment_manifest({"version":1,"transactionId":transaction_id,"roles":roles,"units":units,
             "configSha256":self.profile["configSha256"],"previousArtifactSha256":previous_artifact,
+            "protectedDeskRuntime": desk,
             **{key:inventory[key] for key in ("primaryByUnit","autonomyByUnit","resolvingUnits","auxiliaryUnits")},
             **transaction_private_paths(self.profile,public)},public,self.profile)
         public["precontainmentManifestSha256"]=self._write_private(manifest)
@@ -2308,10 +2561,12 @@ def retired_handoff_root(production: bool) -> Path:
 def handoff_unit_is_active(unit: str, production: bool) -> bool:
     if not production:
         return os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_UNIT_ACTIVE") == unit
-    # is-active is false during deactivation even while a runtime descendant
-    # may still write. A free deployment lock alone is not quiescence.
-    if not DEPLOY_UNIT.fullmatch(unit):
-        return True
+    return not DEPLOY_UNIT.fullmatch(unit) or known_transient_unit_is_active(unit)
+
+
+def known_transient_unit_is_active(unit: str) -> bool:
+    # Caller supplies an exact locally derived unit identity. is-active is
+    # false during deactivation even while a descendant may still write.
     properties = ("LoadState", "ActiveState", "SubState", "MainPID", "ControlPID", "ControlGroup")
     try:
         result = subprocess.run(["/usr/bin/systemctl", "show", "--no-pager", unit,
