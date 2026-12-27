@@ -767,3 +767,57 @@ with tempfile.TemporaryDirectory(prefix="component-context-",dir="/run") as dire
     expect(result.stdout).toContain("isolated root and runtime component contexts verified");
   },30_000,
 );
+
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "requires existing current under the actual root deployment lock before upgrade effects", () => {
+    const script=String.raw`
+import fcntl,importlib.util,json,os,pathlib,shutil,sys,tempfile
+repo=pathlib.Path(sys.argv[1])
+spec=importlib.util.spec_from_file_location("deployer",repo/"scripts/agent-bridge-deploy.py")
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory(prefix="existing-current-test-",dir="/run") as directory:
+    root=pathlib.Path(directory); assert os.geteuid()==0
+    m.DEPLOY_LOCK=root/"deploy.lock"; m.ROLLOUT_CONFIG=root/"rollout.conf"
+    m.RELEASE_ACTIVATE_HELPER=root/"activation"; m.RELEASE_STAGE_HELPER=root/"stage"
+    m.HANDOFF_ROOT=root/"handoffs"
+    for path,source in [(m.RELEASE_ACTIVATE_HELPER,"release-activate.py"),(m.RELEASE_STAGE_HELPER,"release-stage.py")]:
+        shutil.copyfile(repo/"scripts"/source,path); path.chmod(0o555)
+    releases=root/"releases"; current=releases/"current"; prior="a"*40
+    previous=releases/prior
+    m.ROLLOUT_CONFIG.write_text("release_root="+str(releases)+"\ncurrent_pointer="+str(current)+
+        "\nactivation_helper_sha256="+m.digest(m.RELEASE_ACTIVATE_HELPER)+"\nenvironment=fixture\n")
+    m.ROLLOUT_CONFIG.chmod(0o600)
+    fixture_archive=root/"archive"; fixture_archive.write_bytes(b"fixture")
+    effects=[]
+    def staged(*args):
+        # This is the real existing lock owner, with only deployment effects
+        # replaced by a marker. The same inode excludes another opener.
+        fd=os.open(m.DEPLOY_LOCK,os.O_RDWR)
+        try:
+            try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError: pass
+            else: raise AssertionError("preflight ran outside deployment lock")
+        finally: os.close(fd)
+        effects.append("stage");return "fixture"
+    m._run_deployment=staged
+    m.validate_archive=lambda *a: ("b"*40,"c"*64,None)
+    def refuse(operation):
+        try: operation()
+        except RuntimeError as error: assert "upgrade requires an existing verified current release" in str(error),error
+        else: raise AssertionError("invalid current admitted")
+    refuse(lambda:m.run_deployment(fixture_archive,None)); assert not releases.exists() and not effects
+    releases.mkdir(); previous.mkdir()
+    (previous/"manifest.json").write_text(json.dumps({"schema_version":1,"commit":prior}))
+    (previous/"manifest.json").chmod(0o444); previous.chmod(0o555)
+    refuse(lambda:m.accept_handoff(fixture_archive,None,None)); assert not m.HANDOFF_ROOT.exists() and not effects
+    current.symlink_to(previous)
+    refuse(lambda:m.run_deployment(fixture_archive,None)); assert not effects
+    current.unlink(); current.symlink_to(prior)
+    assert m.run_deployment(fixture_archive,None)=="fixture" and effects==["stage"]
+    print("existing current and exact root deployment lock verified")
+`;
+    const result=spawnSync("sudo",["-n","/usr/bin/python3","-I","-c",script,process.cwd()],{encoding:"utf8",timeout:15_000});
+    expect(result.status,result.stdout+result.stderr).toBe(0);
+    expect(result.stdout).toContain("existing current and exact root deployment lock verified");
+  },25_000,
+);

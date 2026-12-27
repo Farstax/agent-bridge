@@ -119,6 +119,58 @@ describe("single-input deployer contract", () => {
     }
   });
 
+  it.each(["missing-root","missing-current","malformed-target","external-target","wrong-manifest","valid"])("requires the existing current release before upgrade or handoff (%s)", (state) => {
+    const release=makeRelease();
+    const root=mkdtempSync(join(tmpdir(),"bridge-current-preflight-"));
+    try {
+      const releaseRoot=join(root,"releases"), current=join(releaseRoot,"current"), prior="b".repeat(40);
+      const authorizationRoot=join(root,"authorization"), handoffRoot=join(root,"handoffs"), config=join(root,"rollout.conf");
+      mkdirSync(authorizationRoot);
+      if(state!=="missing-root") mkdirSync(releaseRoot);
+      if(state!=="missing-root" && state!=="missing-current") {
+        const previous=join(releaseRoot,prior);
+        mkdirSync(previous);
+        writeFileSync(join(previous,"manifest.json"),JSON.stringify({schema_version:1,commit:state==="wrong-manifest"?"c".repeat(40):prior}));
+        chmodSync(join(previous,"manifest.json"),0o444); chmodSync(previous,0o555);
+        if(state==="malformed-target") symlinkSync("not-a-release",current);
+        else if(state==="external-target") symlinkSync(previous,current);
+        else symlinkSync(prior,current);
+      }
+      writeFileSync(config,`release_root=${releaseRoot}\ncurrent_pointer=${current}\nactivation_helper_sha256=${sha256(readFileSync("scripts/release-activate.py"))}\n`,{mode:0o600});
+      const request=makeOwnerRequest(release.root);
+      const env={...process.env,AGENT_BRIDGE_DEPLOY_TEST:"1",AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT:releaseRoot,
+        AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG:config,AGENT_BRIDGE_DEPLOY_TEST_LOCK_FILE:join(root,"lock"),
+        AGENT_BRIDGE_DEPLOY_TEST_AUTHORIZATION_DIR:authorizationRoot,AGENT_BRIDGE_DEPLOY_TEST_HANDOFF_ROOT:handoffRoot};
+      if(state==="valid") {
+        const result=spawnSync("python3",[DEPLOYER,"--release",release.archive,"--owner-request",request],{encoding:"utf8",env});
+        expect(result.status,result.stdout+result.stderr).toBe(0);
+        expect(existsSync(join(releaseRoot,COMMIT,"runtime.js"))).toBe(true);
+      } else {
+        const installed=join(root,"installed"), helper=join(installed,"usr/local/libexec/agent-bridge-release-activate");
+        mkdirSync(dirname(helper),{recursive:true}); copyFileSync("scripts/release-activate.py",helper);
+        const helperBefore=readFileSync(helper);
+        const invalidEnv={...env,AGENT_BRIDGE_DEPLOY_TEST_HELPER_ROOT:installed};
+        if(state==="missing-current") {
+          const validation=spawnSync("python3",[DEPLOYER,"--release",release.archive,"--validate-only"],{encoding:"utf8",env:invalidEnv});
+          expect(validation.status,validation.stdout+validation.stderr).toBe(0);
+        }
+        for(const extra of [[],["--handoff"]]) {
+          const result=spawnSync("python3",[DEPLOYER,"--release",release.archive,"--owner-request",request,...extra],{encoding:"utf8",env:invalidEnv});
+          expect(result.status,result.stdout+result.stderr).not.toBe(0);
+          expect(result.stderr).toContain("upgrade requires an existing verified current release");
+          expect(existsSync(join(releaseRoot,COMMIT))).toBe(false);
+          expect(existsSync(handoffRoot)).toBe(false);
+          expect(readdirSync(authorizationRoot)).toEqual([]);
+          expect(readFileSync(helper)).toEqual(helperBefore);
+        }
+        if(state==="missing-root") expect(existsSync(releaseRoot)).toBe(false);
+      }
+    } finally {
+      if(existsSync(root)) execFileSync("chmod",["-R","u+w",root]);
+      rmSync(root,{recursive:true,force:true});rmSync(release.root,{recursive:true,force:true});
+    }
+  });
+
   it("executes current staging source bytes even when a timestamp-valid pyc exists", () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-stage-loader-"));
     const probe = String.raw`
@@ -1553,6 +1605,7 @@ module.validate_private_helper = lambda *args: None
 module.configured_value = lambda config, name: "production-content-crawler" if name == "environment" else "/tmp/release-root"
 module.verify_runtime_sudo = lambda config: (_ for _ in ()).throw(RuntimeError("passwordless sudo check failed"))
 module.exclusive_deployment_lock = lambda production: contextlib.nullcontext()
+module.require_existing_upgrade_current = lambda production: None
 module.validate_archive = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("archive staging reached"))
 try:
     module.run_deployment(Path("release.tar.gz"), Path("approval.json"))
