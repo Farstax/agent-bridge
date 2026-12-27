@@ -565,6 +565,59 @@ fi
     expect(readFileSync(fixture.stateFile, "utf8")).toBe("");
   });
 
+  it("refuses a mismatched restore helper before containment even with a matching installed pin", () => {
+    const fixture = useMinimalInventory(createFixture());
+    prepareImmutableRelease(fixture, fixture.previousCommit);
+    const installed = join(fixture.root, "bin", "rollout-restore");
+    executable(installed, "#!/bin/bash\nexit 1\n");
+    rewriteConfig(fixture, (lines) => lines.map((line) => line.startsWith("rollout_restore_sha256=")
+      ? `rollout_restore_sha256=${sha256(installed)}` : line));
+    const result = runRollout(fixture);
+    expect(result.status).not.toBe(0);
+    expect(`${result.stdout}\n${result.stderr}`).toContain("installed rollout-restore helper differs from target release");
+    expect(actions(fixture)).not.toContain("systemctl:stop");
+    expect(existsSync(join(fixture.logDir, ".rollout-in-progress"))).toBe(false);
+  });
+
+  it.each(["corrupt later backup", "missing later role", "changed later parent", "valid set"])("preflights the whole restore set before any database restore: %s", (damage) => {
+    const fixture = createFixture();
+    const selected = [units[0], units[1]];
+    rewriteConfig(fixture, (lines) => [
+      ...lines.filter((line) => !line.startsWith("unit=") && !line.startsWith("database=")),
+      ...selected.map((unit) => `unit=${unit}`),
+      ...fixture.dbPaths.slice(0, 2).map((db) => `database=${db}`),
+    ]);
+    writeFileSync(fixture.stateFile, `${selected.join("\n")}\n`);
+    const before = sha256(fixture.dbPaths[0]);
+    const runner = join(fixture.root, "bin", "runuser");
+    const original = readFileSync(runner, "utf8");
+    const anchor = '  if [ -n "${FAKE_CORRUPT_DB:-}" ]; then';
+    expect(original).toContain(anchor);
+    const mutation = damage === "corrupt later backup"
+      ? `backup="$(find "${fixture.backupDir}" -name '02-${basename(fixture.dbPaths[1])}' -type f -print -quit)"; [ -n "$backup" ]; printf corrupt > "$backup"`
+      : damage === "missing later role"
+        ? `manifest="$(cat "${fixture.logDir}/latest")/backup-manifest.tsv"; sed -i '$d' "$manifest"`
+        : damage === "changed later parent"
+          ? `manifest="$(cat "${fixture.logDir}/latest")/backup-manifest.tsv"; sed -i '$s/[^\t]*$/777/' "$manifest"`
+          : ":";
+    executable(runner, original.replace(anchor, `  ${mutation}\n${anchor}`));
+
+    const result = runRollout(fixture, "migrate", undefined, damage === "valid set" ? { FAKE_RESTORE_FAIL: "1" } : {});
+    const output = `${result.stdout}\n${result.stderr}`;
+    expect(result.status).not.toBe(0);
+    expect(output).toContain("RESTORE_INCOMPLETE");
+    if (damage === "valid set") {
+      expect(actions(fixture).match(/rollout-restore:--source /g)).toHaveLength(2);
+    } else {
+      const expected = damage === "corrupt later backup" ? "backup size or SHA-256 mismatch"
+        : damage === "missing later role" ? "incomplete backup manifest" : "parent directory metadata mismatch";
+      expect(output).toContain(expected);
+      expect(actions(fixture)).not.toContain("rollout-restore:--source");
+    }
+    expect(sha256(fixture.dbPaths[0])).not.toBe(before);
+    expect(readFileSync(fixture.stateFile, "utf8")).toBe("");
+  });
+
   it("restores byte content and original ownership, mode, and size", () => {
     const fixture = useMinimalInventory(createFixture());
     chmodSync(fixture.dbPaths[0], 0o640);

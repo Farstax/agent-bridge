@@ -168,6 +168,8 @@ echo "release-stage:$*" >> "${fixture.actionLog}"
   executable(join(bin, "rollout-restore"), `#!/usr/bin/env bash
 set -euo pipefail
 echo "rollout-restore:$*" >> "${fixture.actionLog}"
+# Read-only preflight reuses the isolated non-root rollout fixture boundary.
+if [ "\${1:-}" = --validate-set ]; then exec "${restoreHelperPath}" "$@"; fi
 if [ "\${FAKE_RESTORE_FAIL:-}" = 1 ]; then
   echo "simulated descriptor-based rollback failure" >&2
   exit 1
@@ -898,6 +900,8 @@ export function prepareImmutableRelease(fixture: Fixture, activeCommit = fixture
     if (entries.length > 0) {
       execFileSync("cp", ["-a", ...entries.map((entry) => join(fixture.project, entry)), directory]);
     }
+    // The instrumented installed helper represents this exact fixture release.
+    copyFileSync(join(fixture.root, "bin", "rollout-restore"), join(directory, "scripts", "rollout-restore.py"));
     writeFileSync(join(directory, "manifest.json"), JSON.stringify({
       schema_version: 1,
       commit,
