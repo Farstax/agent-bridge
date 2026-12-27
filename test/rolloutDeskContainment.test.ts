@@ -860,8 +860,10 @@ with tempfile.TemporaryDirectory(prefix="protected-transfer-test-",dir="/run") a
     def set_config(managed):
         values=dict(config)
         if managed:
-            values.update({"runtime_user":account.pw_name,"node_bin":"/usr/bin/true","backup_dir":str(root/"backups"),
+            values.update({"runtime_user":account.pw_name,"node_bin":str(pathlib.Path("/usr/bin/true").resolve(strict=True)),"backup_dir":str(root/"backups"),
                 "log_dir":str(root/"logs"),"unit":"agent-bridge-bot.service","database":str(root/"data.db")})
+            for key in ("release_root","node_bin","backup_dir","log_dir","database"):
+                assert os.path.realpath(values[key])==values[key],f"noncanonical fixture {key}"
             for _,_,pin in m.HELPER_REFRESH_MAP: values.setdefault(pin,"d"*64)
         else: values["project_dir"]=str(root/"legacy")
         m.ROLLOUT_CONFIG.write_text("".join(f"{k}={v}\n" for k,v in values.items())); m.ROLLOUT_CONFIG.chmod(0o600)
