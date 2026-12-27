@@ -941,7 +941,7 @@ def managed_rollout_owner_present(production: bool) -> bool:
 
 def _require_legacy_rollout_owner(production: bool) -> None:
     if managed_rollout_owner_present(production):
-        fail("managed rollout receipt requires transaction owner")
+        fail("managed rollout receipt requires transaction owner; use --handoff or --resume-pending")
 
 
 @contextmanager
@@ -952,9 +952,9 @@ def exclusive_deployment_lock(production: bool):
         yield
 
 
-# Dormant managed transaction foundation. The only production owner is the
-# installed root deployer; no command/flag invokes this path yet. Pending
-# receipts must be inspected against the exact old cohort before any refresh.
+# Receipt-bound transaction foundation. The only production owner is the
+# existing installed detached root deployer; no separate command or flag.
+# First adoption remains blocked until its Platform authority is provable.
 def read_transaction_configuration(config: Path) -> dict:
     validate_private_file(config, False)
     content = config.read_bytes()
@@ -1541,7 +1541,7 @@ def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float
 
 def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str) -> dict:
     # The existing request/authorization owner must already have validated
-    # this archive. This dormant online preparation shares artifact and
+    # this archive. Online preparation shares artifact and
     # component preparation/readback; no receipt publication, DB effects,
     # helper refresh or activation.
     owner.require_no_pending()
@@ -1660,8 +1660,8 @@ def run_managed_containment(owner, manifest: dict, helper: Path, restore_owner, 
         raise RolloutReceiptError("managed service and SQLite containment unverified")
 
 def contain_managed_transaction(owner):
-    # Dormant until the real fixed owner admits and drains the existing
-    # handoff. A closed receipt and its private, fsynced authority precede
+    # Called only after the fixed owner drains the existing handoff.
+    # A closed receipt and its private, fsynced authority precede
     # every stop or mode change. Never source the mutable installed cohort.
     receipt = owner.read()
     if not receipt or receipt["phase"] != "draining":
@@ -2051,7 +2051,7 @@ def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper
     return subprocess.run([
         "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_candidate_start "$@"',
         "bash", str(helper), phase, manifest["artifactDir"], str(root / receipt["previousCommit" if previous else "candidateCommit"]),
-        str(root / receipt["candidateCommit" if previous else "previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
+        str(root / receipt["previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
         str(restore_owner.__file__), manifest["modeRecord"],
         auxiliary[0]["unit"] if auxiliary else "", "1" if auxiliary and auxiliary[0]["enabled"] else "0",
         *map(str, fds), str(len(profile["units"])), *profile["units"], *profile["databases"],
@@ -2300,6 +2300,11 @@ def recover_managed_transaction(owner) -> None:
     try:
         accept_managed_started(owner, restore_owner, boundary, previous=True)
     except Exception:
+        # Publication may have succeeded before the final durability
+        # barrier failed. Never contain a visible terminal generation.
+        latest = owner.read()
+        if latest and latest["phase"] == "accepted":
+            raise
         # A prior verification failure cannot reopen admission or leave a
         # partially verified cohort running without containment.
         run_managed_containment(owner, manifest, helper, restore_owner, "prior-start-failure-containment-evidence.json")
@@ -3105,13 +3110,7 @@ def accept_handoff(
         validate_private_helper(stage_helper)
     environment = configured_value(config, "environment") if config else os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_ENVIRONMENT")
     now = datetime.now(timezone.utc)
-    commit, sha256, approval_document = validate_archive(archive, approval, now, production, environment, stage_helper)
-    owner_document = parse_owner_request(owner_request, commit, now, production) if owner_request else None
-    approval_reference = (
-        owner_document["reference"] if owner_document else
-        approval_document["approval_reference"] if approval_document else
-        "control-plane-pinned-release"
-    )
+    commit, sha256, _ = validate_archive(archive, None, now, production, environment, stage_helper)
     identity = handoff_identity(commit, sha256)
     root = handoff_root(production)
     with handoff_deployment_lock(production) as managed_owner:
@@ -3160,6 +3159,34 @@ def accept_handoff(
                     and previous.get("status") in ("accepted", "activating", "deferred")):
                 return f"accepted {commit} {sha256} unit={unit} pending"
             fail("deployment handoff worker quiescence is unverified")
+        if managed_owner is not None and managed_owner.read()["phase"] != "accepted":
+            # This exact request already has durable authority and its staged
+            # artifact. Do not renew approval, charge staging, copy archives
+            # or retire other requests to resume an interrupted transaction.
+            if failed_others:
+                fail("another failed handoff requires resolution before recovery")
+            prior = read_handoff_result(directory, production)
+            if prior.get("status") not in ("accepted", "activating", "deferred", "failed"):
+                fail("managed pending handoff authority unavailable")
+            release_copy = directory / "release.tar.gz"
+            if not secure_handoff_archive(release_copy, sha256, production):
+                fail("accepted handoff archive is missing or has changed")
+            update_handoff_result(directory, "accepted", commit, sha256)
+            command = detached_command(release_copy, None, None, unit)
+            command.remove("--wait")
+            command.append("--handoff-id=" + identity)
+            outcome = subprocess.run(command, check=False)
+            if outcome.returncode:
+                update_handoff_result(directory, "deferred", commit, sha256, "worker_launch_failed")
+                fail("deployment handoff worker could not be restarted")
+            return f"accepted {commit} {sha256} unit={unit} pending"
+        approval_document = parse_approval(approval, commit, sha256, now, production, environment) if approval else None
+        owner_document = parse_owner_request(owner_request, commit, now, production) if owner_request else None
+        approval_reference = (
+            owner_document["reference"] if owner_document else
+            approval_document["approval_reference"] if approval_document else
+            "control-plane-pinned-release"
+        )
         if managed_owner is None:
             require_existing_upgrade_current(production)
         staging_root = Path(configured_value(config, "release_root")) if config else Path(

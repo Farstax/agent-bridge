@@ -384,7 +384,7 @@ print("real stage child retained both owner locks")
     }
   }, 20_000);
 
-  it.each(["success", "failed-migration", "drain", "candidate-start", "candidate-smoke-failure", "candidate-start-signalled", "candidate-activation-failure", "controller-success", "controller-early-recovery"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
+  it.each(["success", "failed-migration", "drain", "candidate-start", "candidate-smoke-failure", "candidate-start-signalled", "candidate-activation-failure", "controller-success", "controller-early-recovery", "controller-accepted-write-uncertain"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
     const release = makeRelease(COMMIT, true);
     const candidate = makeRelease("a".repeat(40), true);
     const systemdFixture = createFixture();
@@ -677,7 +677,7 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
                 actual=os.readlink(releases/"current")
                 observed.append((r["phase"],actual,r["backupManifestSha256"]))
             m.verify_managed_protected_desk=fixture_probe
-            if scenario=="controller-early-recovery":
+            if scenario in ("controller-early-recovery","controller-accepted-write-uncertain"):
                 # Real interruption boundary: durable closed receipt and
                 # actual initial service/SQLite containment, no backup yet.
                 owner.begin(previous,candidate_commit,candidate_digest,prepared)
@@ -712,8 +712,42 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
                     owner._require_lock()
                     yield owner
                 m.handoff_deployment_lock=same_fixture_owner
+                # An exact pending retry reuses the durable handoff with no
+                # new authorization or staging-capacity charge.
+                original_directory=m.secure_handoff_directory
+                m.secure_handoff_directory=lambda path,production,create=True:original_directory(path,False,create)
+                m.handoff_unit_is_active=lambda *_:False
+                original_run=m.subprocess.run
+                def observed_launch(argv,*args,**kwargs):
+                    if argv[0]==m.SYSTEMD_RUN:
+                        assert str(archive) in argv and "--approval" not in argv and "--owner-request" not in argv
+                        return subprocess.CompletedProcess(argv,0)
+                    return original_run(argv,*args,**kwargs)
+                m.subprocess.run=observed_launch
+                original_staging=m.admit_staging
+                m.admit_staging=lambda *_a,**_kw:(_ for _ in ()).throw(AssertionError("new staging charge during recovery"))
+                try:
+                    before_archive=archive.stat().st_ino
+                    assert " pending" in m.accept_handoff(candidate,root/"unused-approval",None)
+                    assert archive.stat().st_ino==before_archive
+                finally:
+                    m.subprocess.run=original_run
+                    m.admit_staging=original_staging
                 m._run_deployment=lambda *_a,**_kw:(_ for _ in ()).throw(AssertionError("legacy refresh during managed recovery"))
-                denied(lambda:m.finish_handoff_worker(identity,archive,None,None),"managed deployment rolled back")
+                if scenario=="controller-accepted-write-uncertain":
+                    original_publish=owner._publish
+                    terminal_stops=[]
+                    def publish_then_fail(value,first=False):
+                        result=original_publish(value,first)
+                        if value["phase"]=="accepted":
+                            terminal_stops.append((systemd_root/"stop-count").read_bytes())
+                            raise OSError("fixture terminal durability uncertainty")
+                        return result
+                    owner._publish=publish_then_fail
+                    denied(lambda:m.finish_handoff_worker(identity,archive,None,None),"fixture terminal durability uncertainty")
+                    assert terminal_stops==[(systemd_root/"stop-count").read_bytes()]
+                else:
+                    denied(lambda:m.finish_handoff_worker(identity,archive,None,None),"managed deployment rolled back")
                 assert json.loads((handoff/"result.json").read_bytes())["status"]=="failed" and archive.is_file()
                 outcome="rolled_back"
             else:
