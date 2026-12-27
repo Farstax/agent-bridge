@@ -1950,7 +1950,7 @@ describe("BridgeEngine", () => {
       db.putAcpSessionBinding({
         surfaceIdentity: "test",
         conversationId: topicKey,
-        providerId: "agy@cli:1.6.1",
+        providerId: "agy@cli:1.6.4",
         acpSessionId: staleId,
         runId: null,
       });
@@ -1974,8 +1974,8 @@ describe("BridgeEngine", () => {
 
       await engine.handleMessages([makePrivateTopicMessage("resume topic", 7)]);
       expect(runProviderInvocation.mock.calls[0][4].sessionId).toBe(staleId);
-      expect(db.getAcpSessionBinding({ surfaceIdentity: "test", chatKey: topicKey }, "agy@cli:1.6.1")?.acpSessionId).toBe(replacementId);
-      expect(db.getAcpSessionBinding({ surfaceIdentity: "test", chatKey: "100" }, "agy@cli:1.6.1")).toBeNull();
+      expect(db.getAcpSessionBinding({ surfaceIdentity: "test", chatKey: topicKey }, "agy@cli:1.6.4")?.acpSessionId).toBe(replacementId);
+      expect(db.getAcpSessionBinding({ surfaceIdentity: "test", chatKey: "100" }, "agy@cli:1.6.4")).toBeNull();
       expect(client.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
         chat_id: 100,
         message_thread_id: "7",

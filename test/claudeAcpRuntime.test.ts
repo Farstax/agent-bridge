@@ -88,7 +88,7 @@ describe("Claude ACP provider", () => {
       const fixture = fileURLToPath(new URL("./support/fakeAcpAgent.ts", import.meta.url));
       const command = join(home, "fake-agy");
       writeFileSync(command, `#!/bin/sh
-if [ "$1" = "--version" ]; then echo "agy 1.6.1"; exit 0; fi
+if [ "$1" = "--version" ]; then echo "agy 1.6.4"; exit 0; fi
 exec "${process.execPath}" --import tsx "${fixture}"
 `, { mode: 0o700 });
       const result = await runAcpProviderTurn(provider, request({ prompt: provider === "agy" ? "AGY_INTERIM_FIXTURE" : "CLAUDE_INTERIM_FIXTURE" }), process.cwd(), {

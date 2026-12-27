@@ -29,14 +29,14 @@ function request(overrides: Partial<ProviderInvocationRequest> = {}): ProviderIn
 }
 
 describe("Agy ACP provider", () => {
-  it("locks the official Google 1.6.1 archive and launches agy acp in the generic ACP runtime", () => {
+  it("locks the official Google 1.6.4 archive and launches agy acp in the generic ACP runtime", () => {
     expect(getLockedAcpRegistryEntry("agy")).toEqual(expect.objectContaining({
       id: "antigravity-acp",
-      version: "1.6.1",
+      version: "1.6.4",
       distribution: { binary: expect.objectContaining({
         "linux-x86_64": {
-          archive: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.1/agy_cli_linux_x64.tar.gz",
-          sha256: "773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b",
+          archive: "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.4/agy_cli_linux_x64.tar.gz",
+          sha256: "67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0",
           cmd: "./agy", args: ["acp"],
         },
       }) },
@@ -45,7 +45,7 @@ describe("Agy ACP provider", () => {
     expect(resolveProviderRuntime("agy", { AGY_ACP_COMMAND: "/opt/agy/agy" })).toEqual(expect.objectContaining({
       providerId: "agy", transport: "acp-stdio", executable: "/opt/agy/agy",
       args: ["acp"], versionArgs: ["--version"],
-      runtimeIdentity: expect.stringMatching(/^acp:antigravity-acp@1\.6\.1:[a-f0-9]{64}$/),
+      runtimeIdentity: expect.stringMatching(/^acp:antigravity-acp@1\.6\.4:[a-f0-9]{64}$/),
       toolFree: true, provisionalAnswers: true,
     }));
     const invocation = buildCliInvocation({
@@ -63,19 +63,19 @@ describe("Agy ACP provider", () => {
       expect(command).toBe("agy");
       expect(args).toEqual(["--version"]);
       options = received as { timeout?: number };
-      return "agy 1.6.1";
-    }) as never)).toContain("1.6.1");
+      return "agy 1.6.4";
+    }) as never)).toContain("1.6.4");
     expect(options?.timeout).toBe(AGY_ACP_VERSION_TIMEOUT_MS);
-    expect(() => assertAgyAcpVersion("agy", "1.6.1", () => "agy 1.2.1"))
-      .toThrow(/expects 1\.6\.1, observed 1\.2\.1/);
-    expect(() => assertAgyAcpVersion("agy", "1.6.1", () => "unknown"))
+    expect(() => assertAgyAcpVersion("agy", "1.6.4", () => "agy 1.2.1"))
+      .toThrow(/expects 1\.6\.4, observed 1\.2\.1/);
+    expect(() => assertAgyAcpVersion("agy", "1.6.4", () => "unknown"))
       .toThrow(/observed unknown/);
-    expect(() => assertAgyAcpVersion("agy", "1.6.1", () => { throw new Error("not installed"); }))
+    expect(() => assertAgyAcpVersion("agy", "1.6.4", () => { throw new Error("not installed"); }))
       .toThrow(/could not be version-verified: not installed/);
-    expect(() => assertAgyAcpVersion("agy", "1.6.1", () => "agy version 1.6.1")).not.toThrow();
-    expect(() => assertAgyAcpVersion("agy", "1.6.1", () => "agy v1.6.1")).not.toThrow();
-    for (const displayed of ["agy 1.6.1.1", "agy 1.6.10", "agy 11.6.1", "agy 1.6.1-rc1"]) {
-      expect(() => assertAgyAcpVersion("agy", "1.6.1", () => displayed)).toThrow(/version mismatch|observed unknown/);
+    expect(() => assertAgyAcpVersion("agy", "1.6.4", () => "agy version 1.6.4")).not.toThrow();
+    expect(() => assertAgyAcpVersion("agy", "1.6.4", () => "agy v1.6.4")).not.toThrow();
+    for (const displayed of ["agy 1.6.4.1", "agy 1.6.40", "agy 11.6.4", "agy 1.6.4-rc1"]) {
+      expect(() => assertAgyAcpVersion("agy", "1.6.4", () => displayed)).toThrow(/version mismatch|observed unknown/);
     }
   });
 
