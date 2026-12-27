@@ -1,9 +1,9 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
-import { actions, cleanupRoots, createFixture, prepareImmutableRelease, runRollout, useMinimalInventory } from "./support/rolloutFixture.js";
+import { actions, cleanupRoots, createFixture, prepareImmutableRelease, runRollout, useMinimalInventory, helperPath } from "./support/rolloutFixture.js";
 
 afterEach(cleanupRoots);
 
@@ -36,6 +36,83 @@ function budget(fixture: ReturnType<typeof createFixture>, extra: { host?: numbe
 }
 
 describe("rollout disk admission", { timeout: 30_000 }, () => {
+  it("reuses the two existing capacity decisions privately without recording legacy phases or touching DB/service state", () => {
+    const fixture = useMinimalInventory(createFixture());
+    const { currentPointer, releaseDir } = prepareImmutableRelease(fixture, fixture.previousCommit);
+    const previous = join(dirname(currentPointer), fixture.previousCommit);
+    const database = fixture.dbPaths[0];
+    const main = statSync(database).size;
+    const walBytes = 4096;
+    writeFileSync(`${database}-wal`, Buffer.alloc(walBytes));
+    const reserve = 1_048_576;
+    const host = 2_048_000;
+    const invoke = (mode: "host" | "final", available: number, hostBytes = host) =>
+      spawnSync("bash", ["-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_capacity "$@"',
+        "bash", helperPath, mode, currentPointer, previous, releaseDir, "rollout-test",
+        fixture.backupDir, fixture.logDir, database, "copy"],
+        { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root,
+          AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES: String(available), AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_BYTES: String(hostBytes),
+          AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES: String(reserve) } });
+    const online = invoke("host", host + reserve);
+    expect(online.status, online.stdout + online.stderr).toBe(0);
+    expect(online.stdout).toContain(`required=${host + reserve}`);
+    expect(online.stdout).not.toContain("database_backup");
+    expect(invoke("host", host + reserve - 1).status).not.toBe(0);
+    // Final check follows host preparation, so its updated host requirement
+    // is now zero. One reserve, actual checkpoint/growth/backup/restore budget.
+    const finalRequired = reserve + walBytes + 3 * (main + walBytes) + evidenceBytes + 2 * 1_048_576;
+    const final = invoke("final", finalRequired, 0);
+    expect(final.status, final.stdout + final.stderr).toBe(0);
+    expect(final.stdout).toContain(`required=${finalRequired}`);
+    expect(final.stdout).toContain(`migration_growth=${main + walBytes}`);
+    expect(final.stdout).not.toContain("host_component=");
+    expect(invoke("final", finalRequired - 1, 0).status).not.toBe(0);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+    expect(readdirSync(fixture.backupDir)).toEqual([]);
+    expect(statSync(database).size).toBe(main);
+    expect(statSync(`${database}-wal`).size).toBe(walBytes);
+    expect(actions(fixture)).toBe("");
+  });
+
+
+  it("reserves actual target and previous phased component requirements before preparation and refuses a legacy rollback floor", () => {
+    const fixture = useMinimalInventory(createFixture());
+    const { currentPointer, releaseDir } = prepareImmutableRelease(fixture, fixture.previousCommit);
+    const previous = join(dirname(currentPointer), fixture.previousCommit);
+    const hostRoot = join(fixture.root, "host-components");
+    const home = join(fixture.root, "runtime-home");
+    mkdirSync(hostRoot); mkdirSync(home);
+    const configure = (root: string, bytes: number, phased: boolean) => {
+      const script = join(root, "scripts", "fixture-cursor.sh");
+      const packagePath = join(root, "package.json");
+      chmodSync(root, 0o755); chmodSync(dirname(script), 0o755); chmodSync(packagePath, 0o644);
+      writeFileSync(script, `#!/usr/bin/env bash\n[[ "$1" == --print-required-bytes ]] || exit 2\nprintf '%s\\n' ${bytes}\n`, { mode: 0o555 });
+      writeFileSync(packagePath, JSON.stringify({ agentBridge: { hostComponents: [{ id: "cursor-acp", installer: "scripts/fixture-cursor.sh", ...(phased ? { phase_protocol: 1 } : {}) }] } }));
+      chmodSync(packagePath, 0o444); chmodSync(dirname(script), 0o555); chmodSync(root, 0o555);
+    };
+    configure(previous, 10_000, true); configure(releaseDir, 20_000, true);
+    const reserve = 1_048_576;
+    const invoke = (available: number) => spawnSync("bash", ["-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_capacity "$@"',
+      "bash", helperPath, "host", currentPointer, previous, releaseDir, "rollout-test", fixture.backupDir, fixture.logDir, fixture.dbPaths[0], "copy"],
+      { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root,
+        AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES: String(available), AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES: String(reserve),
+        AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_ROOT: hostRoot, AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME: home } });
+    const result = invoke(reserve + 30_000);
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("host_component_target_cursor-acp=20000,host_component_previous_cursor-acp=10000");
+    expect(result.stdout).toContain(home);
+    expect(actions(fixture)).toMatch(/runuser:.*--print-required-bytes/);
+    expect(invoke(reserve + 29_999).status).not.toBe(0);
+    const before = actions(fixture);
+    chmodSync(join(previous, "scripts", "fixture-cursor.sh"), 0o644);
+    configure(previous, 10_000, false);
+    const refused = invoke(reserve + 30_000);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain("compatibility floor requires phased previous host components");
+    expect(actions(fixture)).toBe(before);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+    expect(readdirSync(fixture.backupDir)).toEqual([]);
+  });
 
   it("rescues a disk refusal once through fenced offline compaction before the backup", () => {
     const fixture = useMinimalInventory(createFixture());

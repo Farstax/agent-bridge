@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import { afterEach } from "vitest";
@@ -28,8 +28,15 @@ function makeRelease(commit = COMMIT, includeRolloutHelpers = false): { archive:
     "scripts/rollout-agent-bridge.sh", "scripts/release-activate.py",
     "scripts/rollout-restore.py", "scripts/rollout-authorization.py", "scripts/rollout-acceptance.py",
   ] : [];
-  if (helpers.length) mkdirSync(join(root, "scripts"));
-  for (const path of helpers) copyFileSync(path, join(root, path));
+  if (helpers.length) {
+    helpers.push("scripts/rollout-db.ts", "scripts/rollout-db-impl.ts", "node_modules/tsx/dist/cli.mjs");
+    for (const path of helpers) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      copyFileSync(path, join(root, path));
+    }
+    writeFileSync(join(root, "package.json"), JSON.stringify({ agentBridge: { hostComponents: [] } }));
+    helpers.push("package.json");
+  }
   const manifest = {
     schema_version: 1,
     commit,
@@ -253,7 +260,7 @@ defaults=systemd_root/"etc/default"
 (defaults/"agent-bridge-bot").write_text(f"DB_PATH={dbs[0]}\nAGENT_BRIDGE_AUTONOMY_DB_PATH={dbs[1]}\n")
 (defaults/"agent-bridge-outward-capacity").write_text(f"DB_PATH={dbs[0]}\n")
 values={"release_root":str(releases),"current_pointer":str(releases/"current"),
-        "environment":"fixture","runtime_user":"agentbridge","node_bin":str(Path(sys.executable).resolve()),
+        "environment":"fixture","runtime_user":"agentbridge","node_bin":str(Path(sys.argv[11]).resolve()),
         "backup_dir":str(backup),"log_dir":str(logs),"release_stage_sha256":m.digest(m.RELEASE_STAGE_HELPER)}
 values.update({pin:m.digest(Path(installed)) for _,installed,pin in m.HELPER_REFRESH_MAP})
 def write_config():
@@ -327,6 +334,23 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert prepared["primaryByUnit"]=={unit:str(dbs[0]) for unit in units}
         assert prepared["autonomyByUnit"]=={units[0]:str(dbs[1])}
         assert prepared["auxiliaryUnits"]==[]
+        assert prepared["preflight"]["inspect"]["mode"]=="inspect"
+        assert [row["path"] for row in prepared["preflight"]["inspect"]["databases"]]==[str(db) for db in dbs]
+        assert prepared["preflight"]["growth"]=={str(db):"copy" for db in dbs}
+        assert prepared["preflight"]["hostCapacity"]==""
+        # Zero declared components in this fixture. Final capacity is a
+        # distinct boundary; a proven shortfall is safe deferral before drain.
+        os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]="1"
+        try:
+            m.admit_managed_capacity(owner,releases/previous,releases/candidate_commit,prepared["preflight"]["growth"],"final")
+        except m.DeploymentDeferred as error: assert error.reason=="disk_headroom_insufficient"
+        else: raise AssertionError("unadmitted final capacity did not defer")
+        del os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]
+        final=m.admit_managed_capacity(owner,releases/previous,releases/candidate_commit,prepared["preflight"]["growth"],"final")
+        assert "migration_growth=" in final and "database_backup=" in final
+        assert owner.read() is None
+        private_actions=(systemd_root/"actions.log").read_text()
+        assert " inspect --evidence -" in private_actions and " growth --evidence -" in private_actions
         assert owner.read() is None and os.readlink(releases/"current")==previous
         assert (releases/candidate_commit/"manifest.json").is_file()
         assert m.digest(m.ROLLOUT_CONFIG)==profile["configSha256"] and helper.read_bytes()==original
@@ -375,7 +399,7 @@ print("fixed prior cohort, private receipt and inherited lock verified")
 `;
     try {
       const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release.archive, COMMIT, release.releaseSha,
-        candidate.archive, candidate.releaseSha, systemdFixture.root, systemdFixture.dbPaths[3], systemdFixture.dbPaths[0]], {
+        candidate.archive, candidate.releaseSha, systemdFixture.root, systemdFixture.dbPaths[3], systemdFixture.dbPaths[0], process.execPath], {
         encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
       });
       expect(result.status, result.stdout + result.stderr).toBe(0);
