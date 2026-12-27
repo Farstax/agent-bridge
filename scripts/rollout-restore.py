@@ -1,15 +1,18 @@
 #!/usr/bin/python3
-"""Descriptor-only database restore primitive for rollout-agent-bridge."""
+"""Private offline SQLite containment and restore primitives for rollout-agent-bridge."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import secrets
+import signal
 import stat
 import sys
+import time
 from typing import NoReturn
 
 
@@ -334,8 +337,263 @@ def restore(args: argparse.Namespace) -> None:
             raise directory_restore_error
 
 
+def contain_sqlite_writers(self_pid: int, evidence_path: str, fence_record: str, verify_only: bool,
+                          relocation_source: str, relocation_target: str, retiring: bool,
+                          original: list[str], dbs: list[str]) -> int:
+    """Fence the fixed offline inventory, then scan its existing writer paths."""
+    paths = [evidence_path, fence_record, *original, *dbs, *filter(None, (relocation_source, relocation_target))]
+    if not dbs or self_pid <= 1 or not all(canonical(path) for path in paths):
+        fail("invalid canonical SQLite containment inventory")
+    if os.path.dirname(evidence_path) != os.path.dirname(fence_record):
+        fail("SQLite containment evidence must share the private mode-record directory")
+    validation_owner(paths)
+    dbs = list(dbs)
+    if retiring:
+        relocation_target = ""
+    if relocation_target and relocation_target not in dbs:
+        dbs += [relocation_target]
+    suffixes = ("", "-wal", "-shm")
+    allowed = {db + suffix for db in original + dbs for suffix in suffixes}
+    targets, opened = {}, {}
+    directory_fd = os.open(os.path.dirname(fence_record), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    record_name = os.path.basename(fence_record)
+    try:
+        directory_info = os.fstat(directory_fd)
+        if (os.path.realpath(os.path.dirname(fence_record)) != os.path.dirname(fence_record)
+                or directory_info.st_uid != os.geteuid() or stat.S_IMODE(directory_info.st_mode) != 0o700):
+            raise RuntimeError("unsafe SQLite fence evidence directory")
+        try:
+            fd = os.open(record_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd)
+        except FileNotFoundError:
+            recorded = {}
+        else:
+            with os.fdopen(fd) as handle:
+                info = os.fstat(handle.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                    raise RuntimeError("unsafe SQLite fence mode record")
+                recorded = json.load(handle)
+        if (not isinstance(recorded, dict) or any(path not in allowed or type(mode) is not int
+                or not 0 < mode <= 0o777 for path, mode in recorded.items())):
+            raise RuntimeError("invalid SQLite fence mode record")
+        previous = recorded.copy()
+        for db in dbs:
+            if not os.path.isabs(db) or os.path.realpath(db) != db:
+                raise RuntimeError("noncanonical SQLite fence database")
+            owner = None
+            for suffix in suffixes:
+                path = db + suffix
+                try:
+                    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    if not suffix and db != relocation_target:
+                        raise RuntimeError("missing SQLite fence database")
+                    targets[path] = owner
+                    continue
+                info = os.fstat(fd)
+                opened[path] = (fd, info)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.realpath(path) != path:
+                    raise RuntimeError("unsafe SQLite fence file")
+                if db == relocation_target and db not in previous:
+                    raise RuntimeError("unexpected occupied health relocation target")
+                if not suffix:
+                    owner = info.st_uid
+                targets[path] = owner
+                mode = info.st_mode & 0o777
+                if path not in recorded:
+                    if mode == 0:
+                        raise RuntimeError("SQLite fence original mode unavailable")
+                    recorded[path] = mode
+        # Preserve existing original modes. An absent sidecar created by the
+        # trusted offline tool is normalized to its main file's mode (the existing
+        # unfence contract), so record that planned mode BEFORE the tool can
+        # create and chmod the sidecar to zero. The authorized absent relocation
+        # target takes the same source-derived normalization.
+        if relocation_target:
+            if relocation_source not in recorded:
+                raise RuntimeError("health relocation source mode unavailable")
+            for suffix in suffixes:
+                recorded.setdefault(relocation_target + suffix, recorded[relocation_source])
+        for db in dbs:
+            for suffix in suffixes[1:]:
+                recorded.setdefault(db + suffix, recorded[db])
+        if recorded != previous:
+            name = ".sqlite-fence-" + secrets.token_hex(16)
+            try:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
+                with os.fdopen(fd, "w") as handle:
+                    json.dump(recorded, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(name, record_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            finally:
+                try: os.unlink(name, dir_fd=directory_fd)
+                except FileNotFoundError: pass
+        # Even if a previous invocation died after replace and before fsync,
+        # establish the publication barrier before the first mode side effect.
+        os.fsync(directory_fd)
+        parent_fd = os.open(os.path.dirname(os.path.dirname(fence_record)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try: os.fsync(parent_fd)
+        finally: os.close(parent_fd)
+        for path, (fd, captured) in opened.items():
+            current = os.lstat(path)
+            if (current.st_dev, current.st_ino, current.st_mode, current.st_nlink) != (captured.st_dev, captured.st_ino, captured.st_mode, 1):
+                raise RuntimeError("SQLite fence file replaced before chmod")
+            os.chmod(f"/proc/self/fd/{fd}", 0)
+            current = os.lstat(path)
+            if (current.st_dev, current.st_ino, current.st_mode & 0o777, current.st_nlink) != (captured.st_dev, captured.st_ino, 0, 1):
+                raise RuntimeError("SQLite fence file replaced during chmod")
+    finally:
+        for fd, _ in opened.values(): os.close(fd)
+        os.close(directory_fd)
+    def ppid(pid):
+        try:
+            raw = open(f"/proc/{pid}/stat").read()
+            return int(raw[raw.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError):
+            return 0
+    def ours(pid):
+        seen = 0
+        while pid > 1 and seen < 64:
+            if pid == self_pid:
+                return True
+            pid, seen = ppid(pid), seen + 1
+        return False
+    # Never interrupt the caller chain, but do not assume its database handles are
+    # quiescent: a caller with an open connection can write during offline work.
+    ancestors, walk, seen = set(), self_pid, 0
+    while walk > 1 and seen < 64:
+        ancestors.add(walk)
+        walk, seen = ppid(walk), seen + 1
+    def holders():
+        found, unreadable = {}, []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == os.getpid() or pid == self_pid or (pid not in ancestors and ours(pid)):
+                continue
+            try:
+                for fd in os.listdir(f"/proc/{pid}/fd"):
+                    try:
+                        link = os.readlink(f"/proc/{pid}/fd/{fd}").removesuffix(" (deleted)")
+                    except OSError:
+                        continue
+                    if link in targets:
+                        found[pid] = (targets[link], link, pid in ancestors)
+            except PermissionError:
+                if os.geteuid() == 0:
+                    unreadable.append(pid)
+            except OSError:
+                continue
+        return found, unreadable
+    evidence = {"terminated": [], "result": "contained"}
+    def finish(code):
+        with open(evidence_path, "w") as handle:
+            json.dump(evidence, handle)
+        return code
+    if verify_only:
+        # Re-check after a database tool lifted the fence for its own run: any
+        # holder now opened the database inside that window, so offline work is
+        # no longer exclusive. Never signal here; the failure path re-contains.
+        found, unreadable = holders()
+        if unreadable or found:
+            evidence["result"] = "late_writer"; evidence["pids"] = sorted(found); return finish(1)
+        return finish(0)
+    for attempt in range(3):
+        found, unreadable = holders()
+        if unreadable:
+            evidence["result"] = "unreadable_process_table"; return finish(1)
+        if not found:
+            return finish(0)
+        for pid, (owner, link, caller) in found.items():
+            if caller:
+                evidence["result"] = "caller_database_handle"; evidence["pid"] = pid; return finish(1)
+        for pid, (owner, link, caller) in found.items():
+            try:
+                uid = os.stat(f"/proc/{pid}").st_uid
+            except OSError:
+                continue
+            if owner is None or uid != owner:
+                evidence["result"] = "foreign_writer"; evidence["pid"] = pid; return finish(1)
+            if not any(item["pid"] == pid for item in evidence["terminated"]):
+                evidence["terminated"].append({"pid": pid, "file": link})
+            try: os.kill(pid, signal.SIGTERM)
+            except OSError: pass
+        deadline = time.time() + 3
+        while time.time() < deadline and holders()[0]:
+            time.sleep(0.2)
+        found, unreadable = holders()
+        if unreadable:
+            evidence["result"] = "unreadable_process_table"; return finish(1)
+        for pid, (owner, link, caller) in found.items():
+            if caller:
+                evidence["result"] = "caller_database_handle"; evidence["pid"] = pid; return finish(1)
+            try:
+                uid = os.stat(f"/proc/{pid}").st_uid
+            except OSError:
+                continue
+            if owner is None or uid != owner:
+                evidence["result"] = "foreign_writer"; evidence["pid"] = pid; return finish(1)
+            try: os.kill(pid, signal.SIGKILL)
+            except OSError: pass
+        time.sleep(0.3)
+    found, _ = holders()
+    evidence["result"] = "uncontained_writer"
+    evidence["pids"] = sorted(found)
+    return finish(1)
+
+def unfence_sqlite_files(record: str, dbs: list[str]) -> None:
+    """Restore the existing recorded modes through exact current descriptors."""
+    if not dbs or not all(canonical(path) for path in [record, *dbs]):
+        fail("invalid canonical SQLite unfence inventory")
+    validation_owner([record, *dbs])
+    allowed = {db + suffix for db in dbs for suffix in ("", "-wal", "-shm")}
+    with os.fdopen(os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or os.path.realpath(record) != record):
+            raise RuntimeError("unsafe SQLite fence mode record")
+        recorded = json.load(handle)
+    if (not isinstance(recorded, dict) or any(path not in allowed or type(mode) is not int
+            or not 0 < mode <= 0o777 for path, mode in recorded.items())):
+        raise RuntimeError("invalid SQLite fence mode record")
+    opened = {}
+    try:
+        for path in recorded:
+            try: fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError: continue
+            info = os.fstat(fd)
+            opened[path] = (fd, info)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.realpath(path) != path:
+                raise RuntimeError("unsafe SQLite unfence file")
+        for path, (fd, captured) in opened.items():
+            current = os.lstat(path)
+            if (current.st_dev, current.st_ino, current.st_mode, current.st_nlink) != (captured.st_dev, captured.st_ino, captured.st_mode, 1):
+                raise RuntimeError("SQLite unfence file replaced before chmod")
+            os.chmod(f"/proc/self/fd/{fd}", recorded[path])
+            current = os.lstat(path)
+            if (current.st_dev, current.st_ino, current.st_mode & 0o777, current.st_nlink) != (captured.st_dev, captured.st_ino, recorded[path], 1):
+                raise RuntimeError("SQLite unfence file replaced during chmod")
+    finally:
+        for fd, _ in opened.values(): os.close(fd)
+
 def main() -> int:
     try:
+        if sys.argv[1:2] == ["--contain-writers"]:
+            args = sys.argv[2:]
+            split = args.index("--", 7)
+            if len(args) < 10 or args[3] not in ("0", "1") or args[6] not in ("0", "1"):
+                fail("invalid private SQLite containment arguments")
+            return contain_sqlite_writers(int(args[0]), args[1], args[2], args[3] == "1",
+                                          args[4], args[5], args[6] == "1", args[7:split], args[split + 1:])
+        if sys.argv[1:2] == ["--unfence"]:
+            args = sys.argv[2:]
+            if len(args) < 2:
+                fail("invalid private SQLite unfence arguments")
+            unfence_sqlite_files(args[0], args[1:])
+            return 0
         if sys.argv[1:2] == ["--validate-set"]:
             parser = argparse.ArgumentParser()
             parser.add_argument("--validate-set", required=True)

@@ -2,15 +2,13 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
-// Exercise the exact embedded protected containment owner, including its
-// existing /proc scan, in a non-root disposable directory. Only test Python's
-// generic chmod call is interrupted; production has no test-mode bypass.
-const source = readFileSync(new URL("../scripts/rollout-agent-bridge.sh", import.meta.url), "utf8");
-const start = source.indexOf("contain_sqlite_writers() {");
-const end = source.indexOf("\nstop_and_verify_all_services() {", start);
-const owner = source.slice(start, end);
+// Exercise the actual importable private helper and its internal CLI.
+// Only test Python's generic chmod call is interrupted; production has no
+// crash injection or test-mode root bypass.
+const helper = fileURLToPath(new URL("../scripts/rollout-restore.py", import.meta.url));
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
 
@@ -39,25 +37,47 @@ os.chmod = interrupt
 `);
   const mode = (path: string) => statSync(path).mode & 0o777;
   const read = () => JSON.parse(readFileSync(record, "utf8")) as Record<string, number>;
-  const invoke = (verify = false, crash = "", relocationTarget = "", unfence = false) => spawnSync("/bin/bash", ["-c", `
-set -Eeuo pipefail
-artifact_dir="$1"
-sqlite_fence_record="$artifact_dir/sqlite-fence-modes.json"
-sqlite_fence_active=0
-databases=("$artifact_dir/first.db" "$artifact_dir/second.db")
-backup_database_inventory=("\${databases[@]}")
-health_relocation_source="$artifact_dir/first.db"
-health_relocation_target="$3"
-retiring_health=0
-${owner}
-if [[ "$4" = yes ]]; then unfence_sqlite_files; else contain_sqlite_writers test.json "$2"; fi
-`, "test-fence", root, verify ? "1" : "0", relocationTarget, unfence ? "yes" : "no"], {
-    encoding: "utf8", env: { ...process.env, PYTHONPATH: injection, CRASH: crash },
-  });
+  const invoke = (verify = false, crash = "", relocationTarget = "", unfence = false, trusted = true) =>
+    spawnSync("/usr/bin/python3", [helper, ...(unfence
+      ? ["--unfence", record, first, second, ...(relocationTarget ? [relocationTarget] : [])]
+      : ["--contain-writers", String(process.pid), join(root, "writers.json"), record,
+        verify ? "1" : "0", first, relocationTarget, "0", first, second, "--", first, second])], {
+      encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: trusted ? root : "",
+        PYTHONPATH: injection, CRASH: crash },
+    });
   return { root, first, second, record, mode, read, invoke };
 }
 
 describe("durable protected SQLite mode evidence", () => {
+  it("imports the same mode owner without exiting the transaction caller", () => {
+    const f = fixture();
+    const result = spawnSync("/usr/bin/python3", ["-c", `
+import importlib.util, os, sys
+from pathlib import Path
+helper, root, first, second, record = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("rollout_restore", helper)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+assert module.contain_sqlite_writers(os.getpid(), root + "/writers.json", record,
+    False, "", "", False, [first, second], [first, second]) == 0
+assert os.stat(first).st_mode & 0o777 == 0
+module.unfence_sqlite_files(record, [first, second])
+assert os.stat(first).st_mode & 0o777 == 0o640
+print("caller continued")
+`, helper, f.root, f.first, f.second, f.record], {
+      encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: f.root, PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("caller continued");
+  });
+
+  it.skipIf(process.getuid?.() === 0)("refuses a non-root invocation without the existing isolated fixture boundary", () => {
+    const f = fixture();
+    expect(f.invoke(false, "", "", false, false).status).not.toBe(0);
+    expect(f.mode(f.first)).toBe(0o640);
+    expect(existsSync(f.record)).toBe(false);
+  });
+
   it.each(["before", "after"])("persists all original and planned modes before a real SIGKILL %s first chmod", crash => {
     const f = fixture();
     expect(f.invoke(false, crash).status).not.toBe(0);

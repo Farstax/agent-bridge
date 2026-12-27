@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   readlinkSync,
   readFileSync,
@@ -260,6 +261,51 @@ if [ -e ${JSON.stringify(`${fixture.dbPaths[0]}-wal`)} ]; then printf '1\\n'; el
       db.close();
     }
   }, 20_000);
+
+  it("keeps the exact verified private helper after atomic installed-path replacement", () => {
+    const fixture = useMinimalInventory(createFixture());
+    prepareImmutableRelease(fixture, fixture.previousCommit);
+    const installed = join(fixture.root, "bin", "rollout-restore");
+    const replacement = installed + ".replacement";
+    const previousHash = sha256(installed);
+    executable(replacement, `#!/bin/bash
+echo replacement-helper-called >> "${fixture.actionLog}"
+echo replacement-helper-called >&2
+exit 97
+`);
+    const runner = join(fixture.root, "bin", "runuser");
+    const original = readFileSync(runner, "utf8");
+    const anchor = 'cmd=("$@")';
+    expect(original).toContain(anchor);
+    executable(runner, original.replace(anchor, `for fd in /proc/self/fd/*; do
+  target="$(readlink "$fd" || true)"
+  case "$target" in "${installed}"|"${installed} (deleted)")
+    echo leaked-private-helper-fd >> "${fixture.actionLog}"; echo leaked-private-helper-fd >&2; exit 98 ;;
+  esac
+done
+if [ "$phase" = checkpoint ] && [ -e "${replacement}" ]; then /usr/bin/mv -T "${replacement}" "${installed}"; fi
+${anchor}`));
+    const result = runRollout(fixture);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(existsSync(replacement)).toBe(false);
+    expect(sha256(installed)).not.toBe(previousHash);
+    const log = actions(fixture);
+    expect(log.match(/rollout-restore:--contain-writers /g)?.length).toBeGreaterThan(1);
+    expect(log).toContain("rollout-restore:--unfence ");
+    expect(log).not.toContain("replacement-helper-called");
+    expect(log).not.toContain("leaked-private-helper-fd");
+  });
+
+  it("refuses a hardlinked installed private helper before containment", () => {
+    const fixture = useMinimalInventory(createFixture());
+    prepareImmutableRelease(fixture, fixture.previousCommit);
+    const installed = join(fixture.root, "bin", "rollout-restore");
+    linkSync(installed, installed + ".alias");
+    const result = runRollout(fixture);
+    expect(result.status).not.toBe(0);
+    expect(`${result.stdout}\n${result.stderr}`).toContain("unsafe pinned rollout-restore helper identity");
+    expect(actions(fixture)).not.toContain("systemctl:stop ");
+  });
 
   it("activates the immutable release, records evidence and installs its cleanup timer", () => {
     const fixture = createFixture();

@@ -626,14 +626,25 @@ fi
 # The whole-set preflight is part of the release-matched restore helper. The
 # public deployer refreshes this exact cohort; a direct privileged invocation
 # must also refuse a mixed helper cohort before any containment.
+validate_secure_path "$restore_cmd" file
+# The wrapper can atomically replace its installed helper cohort. Keep the
+# verified inode, not that mutable pathname, for all offline calls in this
+# rollout. Root-only helper bytes are never inherited by runtime-user tools.
+exec {restore_fd}<"$restore_cmd" || die "cannot pin installed rollout-restore helper"
+restore_exec="/proc/self/fd/$restore_fd"
+restore_fd_stat="$(/usr/bin/stat -Lc '%u %a %h' "$restore_exec")" || die "cannot inspect pinned rollout-restore helper"
+read -r restore_fd_uid restore_fd_mode restore_fd_links <<< "$restore_fd_stat"
+[[ -f "$restore_exec" && "$restore_fd_uid" == "$secure_owner_uid" && "$restore_fd_mode" =~ ^[0-7]{3,4}$ && "$restore_fd_links" == 1 ]] || die "unsafe pinned rollout-restore helper identity"
+(( (8#$restore_fd_mode & 022) == 0 )) || die "unsafe pinned rollout-restore helper identity"
+restore_installed_hash="$(/usr/bin/sha256sum "$restore_exec" | /usr/bin/cut -d' ' -f1)" || die "cannot hash pinned rollout-restore helper"
+[[ "$restore_installed_hash" =~ ^[0-9a-f]{64}$ ]] || die "invalid pinned rollout-restore helper digest"
 if (( test_mode == 0 || release_mode == 1 )); then
   restore_source="$project_dir/scripts/rollout-restore.py"
   validate_secure_path "$restore_source" file
-  validate_secure_path "$restore_cmd" file
   restore_source_hash="$(/usr/bin/sha256sum "$restore_source" | /usr/bin/cut -d' ' -f1)" || die "cannot hash release-matched rollout-restore helper"
-  restore_installed_hash="$(/usr/bin/sha256sum "$restore_cmd" | /usr/bin/cut -d' ' -f1)" || die "cannot hash installed rollout-restore helper"
   [[ "$restore_source_hash" =~ ^[0-9a-f]{64}$ && "$restore_installed_hash" == "$restore_source_hash" ]] || die "installed rollout-restore helper differs from target release"
 fi
+[[ -z "$rollout_restore_sha256" || "$restore_installed_hash" == "$rollout_restore_sha256" ]] || die "pinned rollout-restore SHA-256 mismatch"
 
 declare -A selected_units=()
 for unit in "${units[@]}"; do
@@ -986,7 +997,7 @@ if [[ -n "$autonomy_bootstrap_path" ]]; then
 fi
 
 run_as_runtime() {
-  "$runuser_cmd" --user "$runtime_user" -- "$@"
+  "$runuser_cmd" --user "$runtime_user" -- "$@" {restore_fd}<&-
 }
 # Converge installer-owned native authority under the existing release owner.
 # The readable actor file remains canonical across activation and rollback;
@@ -1465,10 +1476,10 @@ restore_backups() {
   # Require a verified snapshot of the complete inventory before the first
   # descriptor restore. The restore helper revalidates each actual source
   # parent and backup descriptor at the consequential replacement.
-  validated_manifest="$("$restore_cmd" "${validation_args[@]}")" || { echo "ROLLBACK INCOMPLETE; backup set validation failed; services remain stopped" >&2; return 1; }
+  validated_manifest="$("$restore_exec" "${validation_args[@]}")" || { echo "ROLLBACK INCOMPLETE; backup set validation failed; services remain stopped" >&2; return 1; }
   while IFS=$'\t' read -r index source backup uid gid mode size source_hash backup_hash parent_device parent_inode parent_uid parent_gid parent_mode; do
     [[ "$index" == "index" ]] && continue
-    if ! "$restore_cmd" --source "$source" --backup "$backup" --uid "$uid" --gid "$gid" --mode "$mode" --size "$size" --sha256 "$source_hash" --parent-device "$parent_device" --parent-inode "$parent_inode" --parent-uid "$parent_uid" --parent-gid "$parent_gid" --parent-mode "$parent_mode"; then
+    if ! "$restore_exec" --source "$source" --backup "$backup" --uid "$uid" --gid "$gid" --mode "$mode" --size "$size" --sha256 "$source_hash" --parent-device "$parent_device" --parent-inode "$parent_inode" --parent-uid "$parent_uid" --parent-gid "$parent_gid" --parent-mode "$parent_mode"; then
       echo "descriptor-based rollback failed: $source" >&2; restore_failed=1; continue
     fi
     /usr/bin/rm -f -- "${source}-wal" "${source}-shm"
@@ -2425,207 +2436,7 @@ contain_sqlite_writers() {
   (( verify_only == 1 )) || sqlite_fence_active=1
   # Both the original and current inventory remain authorized during recovery;
   # include the exact configured relocation target before its tool can fence it.
-  /usr/bin/python3 - "$$" "$evidence" "$sqlite_fence_record" "$verify_only" "$health_relocation_source" "$health_relocation_target" "$retiring_health" "${backup_database_inventory[@]}" -- "${databases[@]}" <<'PY'
-import json, os, secrets, signal, stat, sys, time
-self_pid, evidence_path, fence_record, verify_only = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "1"
-relocation_source, relocation_target, retiring = sys.argv[5:8]
-separator = sys.argv.index("--", 8)
-original, dbs = sys.argv[8:separator], sys.argv[separator + 1:]
-if retiring == "1":
-    relocation_target = ""
-if relocation_target and relocation_target not in dbs:
-    dbs += [relocation_target]
-suffixes = ("", "-wal", "-shm")
-allowed = {db + suffix for db in original + dbs for suffix in suffixes}
-targets, opened = {}, {}
-directory_fd = os.open(os.path.dirname(fence_record), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-record_name = os.path.basename(fence_record)
-try:
-    directory_info = os.fstat(directory_fd)
-    if (os.path.realpath(os.path.dirname(fence_record)) != os.path.dirname(fence_record)
-            or directory_info.st_uid != os.geteuid() or stat.S_IMODE(directory_info.st_mode) != 0o700):
-        raise RuntimeError("unsafe SQLite fence evidence directory")
-    try:
-        fd = os.open(record_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory_fd)
-    except FileNotFoundError:
-        recorded = {}
-    else:
-        with os.fdopen(fd) as handle:
-            info = os.fstat(handle.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-                raise RuntimeError("unsafe SQLite fence mode record")
-            recorded = json.load(handle)
-    if (not isinstance(recorded, dict) or any(path not in allowed or type(mode) is not int
-            or not 0 < mode <= 0o777 for path, mode in recorded.items())):
-        raise RuntimeError("invalid SQLite fence mode record")
-    previous = recorded.copy()
-    for db in dbs:
-        if not os.path.isabs(db) or os.path.realpath(db) != db:
-            raise RuntimeError("noncanonical SQLite fence database")
-        owner = None
-        for suffix in suffixes:
-            path = db + suffix
-            try:
-                fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
-            except FileNotFoundError:
-                if not suffix and db != relocation_target:
-                    raise RuntimeError("missing SQLite fence database")
-                targets[path] = owner
-                continue
-            info = os.fstat(fd)
-            opened[path] = (fd, info)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.realpath(path) != path:
-                raise RuntimeError("unsafe SQLite fence file")
-            if db == relocation_target and db not in previous:
-                raise RuntimeError("unexpected occupied health relocation target")
-            if not suffix:
-                owner = info.st_uid
-            targets[path] = owner
-            mode = info.st_mode & 0o777
-            if path not in recorded:
-                if mode == 0:
-                    raise RuntimeError("SQLite fence original mode unavailable")
-                recorded[path] = mode
-    # Preserve existing original modes. An absent sidecar created by the
-    # trusted offline tool is normalized to its main file's mode (the existing
-    # unfence contract), so record that planned mode BEFORE the tool can
-    # create and chmod the sidecar to zero. The authorized absent relocation
-    # target takes the same source-derived normalization.
-    if relocation_target:
-        if relocation_source not in recorded:
-            raise RuntimeError("health relocation source mode unavailable")
-        for suffix in suffixes:
-            recorded.setdefault(relocation_target + suffix, recorded[relocation_source])
-    for db in dbs:
-        for suffix in suffixes[1:]:
-            recorded.setdefault(db + suffix, recorded[db])
-    if recorded != previous:
-        name = ".sqlite-fence-" + secrets.token_hex(16)
-        try:
-            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory_fd)
-            with os.fdopen(fd, "w") as handle:
-                json.dump(recorded, handle)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(name, record_name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        finally:
-            try: os.unlink(name, dir_fd=directory_fd)
-            except FileNotFoundError: pass
-    # Even if a previous invocation died after replace and before fsync,
-    # establish the publication barrier before the first mode side effect.
-    os.fsync(directory_fd)
-    parent_fd = os.open(os.path.dirname(os.path.dirname(fence_record)), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try: os.fsync(parent_fd)
-    finally: os.close(parent_fd)
-    for path, (fd, captured) in opened.items():
-        current = os.lstat(path)
-        if (current.st_dev, current.st_ino, current.st_mode, current.st_nlink) != (captured.st_dev, captured.st_ino, captured.st_mode, 1):
-            raise RuntimeError("SQLite fence file replaced before chmod")
-        os.chmod(f"/proc/self/fd/{fd}", 0)
-        current = os.lstat(path)
-        if (current.st_dev, current.st_ino, current.st_mode & 0o777, current.st_nlink) != (captured.st_dev, captured.st_ino, 0, 1):
-            raise RuntimeError("SQLite fence file replaced during chmod")
-finally:
-    for fd, _ in opened.values(): os.close(fd)
-    os.close(directory_fd)
-def ppid(pid):
-    try:
-        raw = open(f"/proc/{pid}/stat").read()
-        return int(raw[raw.rindex(")") + 2:].split()[1])
-    except (OSError, ValueError):
-        return 0
-def ours(pid):
-    seen = 0
-    while pid > 1 and seen < 64:
-        if pid == self_pid:
-            return True
-        pid, seen = ppid(pid), seen + 1
-    return False
-# Never interrupt the caller chain, but do not assume its database handles are
-# quiescent: a caller with an open connection can write during offline work.
-ancestors, walk, seen = set(), self_pid, 0
-while walk > 1 and seen < 64:
-    ancestors.add(walk)
-    walk, seen = ppid(walk), seen + 1
-def holders():
-    found, unreadable = {}, []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == os.getpid() or pid == self_pid or (pid not in ancestors and ours(pid)):
-            continue
-        try:
-            for fd in os.listdir(f"/proc/{pid}/fd"):
-                try:
-                    link = os.readlink(f"/proc/{pid}/fd/{fd}").removesuffix(" (deleted)")
-                except OSError:
-                    continue
-                if link in targets:
-                    found[pid] = (targets[link], link, pid in ancestors)
-        except PermissionError:
-            if os.geteuid() == 0:
-                unreadable.append(pid)
-        except OSError:
-            continue
-    return found, unreadable
-evidence = {"terminated": [], "result": "contained"}
-def finish(code):
-    with open(evidence_path, "w") as handle:
-        json.dump(evidence, handle)
-    sys.exit(code)
-if verify_only:
-    # Re-check after a database tool lifted the fence for its own run: any
-    # holder now opened the database inside that window, so offline work is
-    # no longer exclusive. Never signal here; the failure path re-contains.
-    found, unreadable = holders()
-    if unreadable or found:
-        evidence["result"] = "late_writer"; evidence["pids"] = sorted(found); finish(1)
-    finish(0)
-for attempt in range(3):
-    found, unreadable = holders()
-    if unreadable:
-        evidence["result"] = "unreadable_process_table"; finish(1)
-    if not found:
-        finish(0)
-    for pid, (owner, link, caller) in found.items():
-        if caller:
-            evidence["result"] = "caller_database_handle"; evidence["pid"] = pid; finish(1)
-    for pid, (owner, link, caller) in found.items():
-        try:
-            uid = os.stat(f"/proc/{pid}").st_uid
-        except OSError:
-            continue
-        if owner is None or uid != owner:
-            evidence["result"] = "foreign_writer"; evidence["pid"] = pid; finish(1)
-        if not any(item["pid"] == pid for item in evidence["terminated"]):
-            evidence["terminated"].append({"pid": pid, "file": link})
-        try: os.kill(pid, signal.SIGTERM)
-        except OSError: pass
-    deadline = time.time() + 3
-    while time.time() < deadline and holders()[0]:
-        time.sleep(0.2)
-    found, unreadable = holders()
-    if unreadable:
-        evidence["result"] = "unreadable_process_table"; finish(1)
-    for pid, (owner, link, caller) in found.items():
-        if caller:
-            evidence["result"] = "caller_database_handle"; evidence["pid"] = pid; finish(1)
-        try:
-            uid = os.stat(f"/proc/{pid}").st_uid
-        except OSError:
-            continue
-        if owner is None or uid != owner:
-            evidence["result"] = "foreign_writer"; evidence["pid"] = pid; finish(1)
-        try: os.kill(pid, signal.SIGKILL)
-        except OSError: pass
-    time.sleep(0.3)
-found, _ = holders()
-evidence["result"] = "uncontained_writer"
-evidence["pids"] = sorted(found)
-finish(1)
-PY
+  "$restore_exec" --contain-writers "$$" "$evidence" "$sqlite_fence_record" "$verify_only" "$health_relocation_source" "$health_relocation_target" "$retiring_health" "${backup_database_inventory[@]}" -- "${databases[@]}"
   local status=$?
   [[ -f "$evidence" ]] && /usr/bin/sha256sum "$evidence" > "${evidence%.json}.sha256"
   return "$status"
@@ -2641,40 +2452,7 @@ unfence_sqlite_files() {
   fi
   local -a mode_inventory=("${backup_database_inventory[@]}" "${databases[@]}")
   if [[ -n "$health_relocation_target" && "$retiring_health" != 1 ]]; then mode_inventory+=("$health_relocation_target"); fi
-  /usr/bin/python3 - "$sqlite_fence_record" "${mode_inventory[@]}" <<'PY' || return 1
-import json, os, stat, sys
-record, dbs = sys.argv[1], sys.argv[2:]
-allowed = {db + suffix for db in dbs for suffix in ("", "-wal", "-shm")}
-with os.fdopen(os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)) as handle:
-    info = os.fstat(handle.fileno())
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
-            or os.path.realpath(record) != record):
-        raise RuntimeError("unsafe SQLite fence mode record")
-    recorded = json.load(handle)
-if (not isinstance(recorded, dict) or any(path not in allowed or type(mode) is not int
-        or not 0 < mode <= 0o777 for path, mode in recorded.items())):
-    raise RuntimeError("invalid SQLite fence mode record")
-opened = {}
-try:
-    for path in recorded:
-        try: fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except FileNotFoundError: continue
-        info = os.fstat(fd)
-        opened[path] = (fd, info)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or os.path.realpath(path) != path:
-            raise RuntimeError("unsafe SQLite unfence file")
-    for path, (fd, captured) in opened.items():
-        current = os.lstat(path)
-        if (current.st_dev, current.st_ino, current.st_mode, current.st_nlink) != (captured.st_dev, captured.st_ino, captured.st_mode, 1):
-            raise RuntimeError("SQLite unfence file replaced before chmod")
-        os.chmod(f"/proc/self/fd/{fd}", recorded[path])
-        current = os.lstat(path)
-        if (current.st_dev, current.st_ino, current.st_mode & 0o777, current.st_nlink) != (captured.st_dev, captured.st_ino, recorded[path], 1):
-            raise RuntimeError("SQLite unfence file replaced during chmod")
-finally:
-    for fd, _ in opened.values(): os.close(fd)
-PY
+  "$restore_exec" --unfence "$sqlite_fence_record" "${mode_inventory[@]}" || return 1
   sqlite_fence_active=0
 }
 
@@ -3219,7 +2997,7 @@ latest_tmp="$(/usr/bin/mktemp --tmpdir="$log_dir" .latest.XXXXXX)"
 printf '%s\n' "$artifact_dir" > "$latest_tmp"
 /usr/bin/chmod 0600 "$latest_tmp"
 /usr/bin/mv -T -- "$latest_tmp" "$log_dir/latest"
-exec > >(/usr/bin/tee -a "$log_file") 2>&1
+exec > >(/usr/bin/tee -a "$log_file" {restore_fd}<&-) 2>&1
 
 echo "rollout start timestamp=$timestamp expected_commit=$expected_commit"
 echo "units=${units[*]}"
