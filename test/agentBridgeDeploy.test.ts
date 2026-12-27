@@ -280,7 +280,7 @@ refused(b"not JSON\n"); refused(b"x"*16385)
 print("exact private initialize response verified")
 `;
     try {
-      const result=spawnSync("/usr/bin/python3",["-I","-c",program,resolve(DEPLOYER)],{encoding:"utf8",timeout:5000});
+      const result=spawnSync("/usr/bin/python3",["-I","-B","-c",program,resolve(DEPLOYER)],{encoding:"utf8",timeout:5000});
       expect(result.status,result.stdout+result.stderr).toBe(0);
       expect(result.stdout).toContain("exact private initialize response verified");
     } finally { rmSync(root,{recursive:true,force:true}); }

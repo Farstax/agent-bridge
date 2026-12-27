@@ -363,7 +363,7 @@ finally:
     if os.path.lexists("/etc/agent-bridge"):
         raise SystemExit("installed receipt parent unexpectedly appeared")
       `;
-      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-c", python,
+      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-B", "-c", python,
         process.execPath, root, String(process.getuid!()), String(process.getgid!()), candidate, previous, wire, join(process.cwd(),"scripts/agent-bridge-deploy.py")],
       { encoding: "utf8", timeout: 180_000, maxBuffer: 1024 * 1024 });
       expect(result.status, JSON.stringify({ stdout: result.stdout, stderr: result.stderr, error: result.error?.message })).toBe(0);
@@ -1031,7 +1031,7 @@ with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run")
         source.write_bytes(data); source.chmod(0o600)
         pin=hashlib.sha256(data).hexdigest()
         manifest.write_text(json.dumps({"schemaVersion":1,"kind":"platform-appliance-component",
-            "repository":"nickconstantinou/agent-bridge-platform","sourceCommitSha":"a"*40,
+            "repository":"fixture/appliance","sourceCommitSha":"a"*40,
             "artifactId":"b"*64,"archiveSha256":"b"*64,"protectedDeskRuntimeProjectionSha256":pin}))
         manifest.chmod(0o600)
         return pin,data
@@ -1071,7 +1071,7 @@ with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run")
     m.subprocess.run=actual_run
     print("pinned protected projection and exact inherited runtime verified")
 `;
-    const result=spawnSync("sudo",["-n","/usr/bin/python3","-I","-c",script,process.cwd(),String(process.getuid!())],{encoding:"utf8",timeout:25_000});
+    const result=spawnSync("sudo",["-n","/usr/bin/python3","-I","-B","-c",script,process.cwd(),String(process.getuid!())],{encoding:"utf8",timeout:25_000});
     expect(result.status,result.stdout+result.stderr).toBe(0);
     expect(result.stdout).toContain("pinned protected projection and exact inherited runtime verified");
   },35_000,

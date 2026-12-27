@@ -1816,7 +1816,7 @@ def read_pinned_protected_desk_projection():
                           object_pairs_hook=no_duplicate_keys)
     if (not isinstance(manifest,dict) or type(manifest.get("schemaVersion")) is not int or manifest["schemaVersion"]!=1
             or manifest.get("kind")!="platform-appliance-component"
-            or manifest.get("repository")!="nickconstantinou/agent-bridge-platform"
+            or not isinstance(manifest.get("repository"),str) or not REPOSITORY_IDENTIFIER.fullmatch(manifest["repository"])
             or not receipt_matches(manifest.get("sourceCommitSha"),r"[0-9a-f]{40}")
             or not receipt_matches(manifest.get("artifactId"),r"[0-9a-f]{64}")
             or manifest.get("archiveSha256")!=manifest["artifactId"]
