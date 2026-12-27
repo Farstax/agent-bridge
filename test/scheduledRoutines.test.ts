@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { join } from "node:path";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { openDb } from "../src/db.js";
+import { openDb, type BridgeDb } from "../src/db.js";
+import { IDLE_UPGRADE_FENCE_KEY, RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
 import { ProviderFallbackChain } from "../src/providerFallback.js";
 import { dispatchInteractiveTurnWithFallback, setUserCliPreference } from "../src/interactiveBot.js";
 import {
@@ -51,6 +52,89 @@ function weekly(overrides: Partial<ScheduledRoutine> = {}): ScheduledRoutine {
 afterEach(() => {
   vi.restoreAllMocks();
   for (const path of paths.splice(0)) try { rmSync(path); } catch { /* already removed */ }
+});
+
+describe("routine management while rollout admission is closed", () => {
+  const actions: Array<[string, (db: BridgeDb, r: ScheduledRoutine) => unknown]> = [
+    ["create", (db, r) => createScheduledRoutine(db, { ...r, id: "new" })],
+    ["update", (db, r) => updateScheduledRoutine(db, r.id, r.surfaceIdentity, r.chatKey, r.ownerKey, { name: "changed" })],
+    ["disable", (db, r) => disableScheduledRoutine(db, r.id, r.surfaceIdentity, r.chatKey, r.ownerKey)],
+    ["delete", (db, r) => deleteScheduledRoutine(db, r.id, r.surfaceIdentity, r.chatKey, r.ownerKey)],
+    ["manual trigger", (db, r) => requestScheduledRoutineRun(db, r.id, r.surfaceIdentity, r.chatKey, r.ownerKey)],
+  ];
+
+  function snapshot(db: BridgeDb) {
+    return db.raw.prepare("SELECT key, value FROM settings WHERE key LIKE 'scheduled-routine%' ORDER BY key").all();
+  }
+
+  describe.each(["receipt", "legacy marker"])("%s", (gate) => {
+    function closeGate(db: BridgeDb) {
+      if (gate === "legacy marker") {
+        db.setSetting(IDLE_UPGRADE_FENCE_KEY, "even a malformed marker is closed");
+        return () => db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      }
+      let closed = true;
+      db.raw.function("bridge_admit", { directOnly: true }, value => {
+        expect(db.raw.inTransaction).toBe(true);
+        if (closed) throw new RolloutAdmissionError();
+        return value;
+      });
+      return () => { closed = false; };
+    }
+
+    it.each(actions)("refuses %s without changing the schedule or trigger and accepts a retry after reopening", (_name, action) => {
+      const db = setup();
+      try {
+        const routine = createScheduledRoutine(db, weekly());
+        const before = snapshot(db);
+        const reopen = closeGate(db);
+        expect(() => action(db, routine)).toThrow("workspace_rollout_in_progress");
+        expect(snapshot(db)).toEqual(before);
+        reopen();
+        action(db, routine);
+        expect(snapshot(db)).not.toEqual(before);
+      } finally { db.close(); }
+    });
+
+    it("reads a legacy routine without rewriting it until admission reopens", () => {
+      const db = setup();
+      try {
+        const { delivery: _delivery, ...legacy } = weekly();
+        db.raw.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("scheduled-routine:v1:routine-1", JSON.stringify(legacy));
+        const before = snapshot(db);
+        const reopen = closeGate(db);
+        expect(listScheduledRoutines(db, "telegram:interactive", "-100:42", "owner:test")[0].delivery).toEqual(weekly().delivery);
+        expect(snapshot(db)).toEqual(before);
+        reopen();
+        expect(listScheduledRoutines(db, "telegram:interactive", "-100:42", "owner:test")[0].delivery).toEqual(weekly().delivery);
+        expect(snapshot(db)).not.toEqual(before);
+      } finally { db.close(); }
+    });
+  });
+
+  it("releases an admitted occurrence when dispatch defers after closing the receipt, without losing the one-shot", async () => {
+    const db = setup();
+    try {
+      const r = createScheduledRoutine(db, weekly({ schedule: { type: "once", localDateTime: "2026-08-31T08:00" } }));
+      let closed = false;
+      db.raw.function("bridge_admit", { directOnly: true }, value => {
+        if (closed) throw new RolloutAdmissionError();
+        return value;
+      });
+      const now = Date.parse("2026-08-31T06:00:30.000Z");
+      await scanScheduledRoutines(db, r.surfaceIdentity, async () => {
+        closed = true;
+        return "deferred";
+      }, now);
+      expect(listScheduledRoutines(db, r.surfaceIdentity)[0].enabled).toBe(true);
+      expect(db.getSetting(scheduledOccurrenceKey(r.id, "2026-08-31T06:00:00.000Z"))).toBeNull();
+      closed = false;
+      const dispatch = vi.fn(async () => "committed" as const);
+      await scanScheduledRoutines(db, r.surfaceIdentity, dispatch, now);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(listScheduledRoutines(db, r.surfaceIdentity)[0].enabled).toBe(false);
+    } finally { db.close(); }
+  });
 });
 
 describe("scheduled companion routines", () => {

@@ -1,4 +1,4 @@
-import { rolloutAllowsAdmission, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
+import { hasLegacyRolloutFence, isRolloutAdmissionRefusal, rolloutAllowsAdmission, rolloutAllowsNativeDispatch, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
 /**
  * PURPOSE: Minimal durable schedule state for explicitly authorised companion routines.
  * The scheduler only determines when one stored instruction is due and claims each
@@ -241,11 +241,21 @@ function parseRoutine(value: string): ScheduledRoutine | null {
   }
 }
 
+/** Explicit management changes are new effects. The legacy marker is checked
+ * under the writer lock; each actual mutation checks the receipt in SQL.
+ * Internal occurrence settlement/restoration does not use this owner. */
+function withRoutineManagement<T>(db: BridgeDb, operation: () => T): T {
+  return db.runInTransaction(() => {
+    if (hasLegacyRolloutFence(db.raw)) throw new RolloutAdmissionError();
+    return operation();
+  });
+}
+
 export function createScheduledRoutine(db: BridgeDb, routine: ScheduledRoutine): ScheduledRoutine {
   const normalized = parseRoutine(JSON.stringify(validateRoutine(routine)));
   if (!normalized) throw new Error("routine delivery coordinates are invalid");
-  const result = db.raw.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)")
-    .run(routineKey(normalized.id), JSON.stringify(normalized));
+  const result = withRoutineManagement(db, () => db.raw.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES (bridge_admit(?), ?)")
+    .run(routineKey(normalized.id), JSON.stringify(normalized)));
   if (result.changes !== 1) throw new Error(`scheduled routine already exists: ${normalized.id}`);
   return normalized;
 }
@@ -265,8 +275,15 @@ function normalizeStoredRoutine(db: BridgeDb, key: string, rawValue: string): Sc
   } catch {
     storedHasDelivery = false;
   }
-  if (!storedHasDelivery) {
-    db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(routine), key);
+  if (!storedHasDelivery && rolloutAllowsNativeDispatch(db.raw)) {
+    try {
+      // Legacy readback remains available during rollout without changing the
+      // stored row. Do not clobber a concurrent authorized edit.
+      withRoutineManagement(db, () => db.raw.prepare("UPDATE settings SET value = bridge_admit(?) WHERE key = ? AND value = ?")
+        .run(JSON.stringify(routine), key, rawValue));
+    } catch (error) {
+      if (!isRolloutAdmissionRefusal(error)) throw error;
+    }
   }
   return routine;
 }
@@ -306,10 +323,13 @@ function replaceRoutine(db: BridgeDb, routine: ScheduledRoutine): void {
 }
 
 export function disableScheduledRoutine(db: BridgeDb, id: string, surfaceIdentity: string, chatKey: string, ownerKey?: string): boolean {
-  const routine = listScheduledRoutines(db, surfaceIdentity, chatKey, ownerKey).find((item) => item.id === id);
-  if (!routine) return false;
-  replaceRoutine(db, { ...routine, enabled: false });
-  return true;
+  return withRoutineManagement(db, () => {
+    const routine = listScheduledRoutines(db, surfaceIdentity, chatKey, ownerKey).find((item) => item.id === id);
+    if (!routine) return false;
+    db.raw.prepare("UPDATE settings SET value = bridge_admit(?) WHERE key = ?")
+      .run(JSON.stringify(validateRoutine({ ...routine, enabled: false })), routineKey(id));
+    return true;
+  });
 }
 
 export type ScheduledRoutineUpdate = Partial<
@@ -324,18 +344,22 @@ export function updateScheduledRoutine(
   ownerKey: string,
   patch: ScheduledRoutineUpdate,
 ): ScheduledRoutine {
-  const routine = listScheduledRoutines(db, surfaceIdentity, chatKey, ownerKey).find((item) => item.id === id);
-  if (!routine) throw new Error(`routine not found in this conversation: ${id}`);
-  const normalized = parseRoutine(JSON.stringify(validateRoutine({ ...routine, ...patch })));
-  if (!normalized) throw new Error("routine delivery coordinates are invalid");
-  db.raw.prepare("UPDATE settings SET value = ? WHERE key = ?").run(JSON.stringify(normalized), routineKey(id));
-  return normalized;
+  return withRoutineManagement(db, () => {
+    const routine = listScheduledRoutines(db, surfaceIdentity, chatKey, ownerKey).find((item) => item.id === id);
+    if (!routine) throw new Error(`routine not found in this conversation: ${id}`);
+    const normalized = parseRoutine(JSON.stringify(validateRoutine({ ...routine, ...patch })));
+    if (!normalized) throw new Error("routine delivery coordinates are invalid");
+    db.raw.prepare("UPDATE settings SET value = bridge_admit(?) WHERE key = ?").run(JSON.stringify(normalized), routineKey(id));
+    return normalized;
+  });
 }
 
 export function deleteScheduledRoutine(db: BridgeDb, id: string, surfaceIdentity: string, chatKey: string, ownerKey?: string): boolean {
-  const routine = listScheduledRoutines(db, surfaceIdentity, chatKey, ownerKey).find((item) => item.id === id);
-  if (!routine) return false;
-  return db.raw.prepare("DELETE FROM settings WHERE key = ?").run(routineKey(id)).changes === 1;
+  return withRoutineManagement(db, () => {
+    const routine = listScheduledRoutines(db, surfaceIdentity, chatKey, ownerKey).find((item) => item.id === id);
+    if (!routine) return false;
+    return db.raw.prepare("DELETE FROM settings WHERE key = bridge_admit(?)").run(routineKey(id)).changes === 1;
+  });
 }
 
 export function claimScheduledRoutineOccurrence(
@@ -459,11 +483,13 @@ export function requestScheduledRoutineRun(
   ownerKey: string,
   requestedAt = new Date().toISOString(),
 ): string {
-  const routine = listScheduledRoutines(db, surfaceIdentity, chatKey, ownerKey).find((item) => item.id === id);
-  if (!routine) throw new Error(`routine not found in this conversation: ${id}`);
-  const normalizedRequestedAt = new Date(requestedAt).toISOString();
-  db.raw.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)").run(triggerKey(id), normalizedRequestedAt);
-  return normalizedRequestedAt;
+  return withRoutineManagement(db, () => {
+    const routine = listScheduledRoutines(db, surfaceIdentity, chatKey, ownerKey).find((item) => item.id === id);
+    if (!routine) throw new Error(`routine not found in this conversation: ${id}`);
+    const normalizedRequestedAt = new Date(requestedAt).toISOString();
+    db.raw.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (bridge_admit(?), ?)").run(triggerKey(id), normalizedRequestedAt);
+    return normalizedRequestedAt;
+  });
 }
 
 function claimPendingManualTrigger(db: BridgeDb, id: string): string | null {

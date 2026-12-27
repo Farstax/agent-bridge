@@ -4,6 +4,7 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.js";
+import { IDLE_UPGRADE_FENCE_KEY } from "../src/rolloutAdmissionGate.js";
 import { describeScheduledRoutineRoute, listScheduledRoutines, outwardRoutineOwnerKey } from "../src/scheduledRoutines.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 
@@ -13,7 +14,7 @@ afterEach(() => {
 });
 
 function helper(surfaceIdentity: string, args: string[], dbPath: string, extraEnv: Record<string, string> = {}): string {
-  return execFileSync(process.execPath, [join(process.cwd(), "node_modules/tsx/dist/cli.mjs"), "scripts/agent-bridge-routines.ts", ...args], {
+  return execFileSync(process.execPath, ["--import", "tsx", "scripts/agent-bridge-routines.ts", ...args], {
     cwd: process.cwd(),
     encoding: "utf8",
     env: {
@@ -114,6 +115,23 @@ describe("agent-bridge-routines route output (#947)", () => {
     expect(id).toBeTruthy();
     expect(() => helper("telegram:interactive", ["disable", id!], dbPath)).toThrow();
     expect(helper("discord:interactive", ["list"], dbPath)).toContain("active");
+  }, 30_000);
+
+  it("refuses a scoped CLI create while the legacy rollout fence exists, without hiding the read command", () => {
+    const dbPath = join(tmpdir(), `routine-route-rollout-${Date.now()}-${Math.random()}.sqlite`);
+    paths.push(dbPath);
+    const db = openDb(dbPath);
+    try {
+      db.setSetting(IDLE_UPGRADE_FENCE_KEY, "closed");
+      const create = () => helper("telegram:interactive", ["create", "--name", "Nightly", "--instruction", "Check.",
+        "--timezone", "UTC", "--weekly", "mon", "--time", "04:00"], dbPath);
+      expect(() => create()).toThrow("workspace_rollout_in_progress");
+      expect(helper("telegram:interactive", ["list"], dbPath)).toContain("No scheduled routines");
+      expect(listScheduledRoutines(db)).toEqual([]);
+      db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      expect(create()).toContain("Created scheduled routine");
+      expect(listScheduledRoutines(db)).toHaveLength(1);
+    } finally { db.close(); }
   }, 30_000);
 
   it("keeps scheduled autonomy unavailable outside the Telegram interactive surface", () => {

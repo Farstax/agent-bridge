@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { connectWithAcpInitialization } from "./support/initializedAcpClient.js";
 import { openDb, type BridgeDb } from "../src/db.js";
+import { IDLE_UPGRADE_FENCE_KEY } from "../src/rolloutAdmissionGate.js";
 import { type as eventType } from "../src/events/types.js";
 import { getHandoffReason } from "../src/handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../src/providers/sessionRuntime.js";
@@ -200,6 +201,38 @@ describe("outward ACP Workstreams (#1101)", () => {
     expect((await list()).routines.find((x) => x.id === "spent")).toMatchObject({ enabled: false, resumable: false, nextAt: null });
     await expect(manage("s1", "routine", "spent", "resume")).rejects.toMatchObject({ code: -32002 });
     await manage("s1", "routine", "spent", "run");
+  });
+
+  it("refuses a Desk routine mutation during rollout while keeping schedule readback and ordinary continuation cancellation", async () => {
+    const f = fixture();
+    const s = f.repo.create({ sessionId: "schedule", conversationId: "acp:schedule", cwd: f.root });
+    const control = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: ["codex"], enableDeferredCapacity: true, lookupSession: id => f.repo.get(id),
+      createEngine: () => { throw new Error("schedule management must not execute a provider"); },
+    });
+    const app = agent(f, { workstreams: control, promptExecutor: control });
+    createScheduledRoutine(f.db, { id: "manual", name: "Report", instruction: "Report.", kind: "companion",
+      surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: s.conversationId, ownerKey: outwardRoutineOwnerKey(s.sessionId),
+      timezone: "UTC", enabled: true, createdAt: new Date().toISOString(), schedule: { type: "weekly", weekdays: [1], time: "08:00" },
+      delivery: { chatId: s.sessionId, chatType: "acp" } });
+    f.db.insertRun("origin", { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: s.conversationId }, "codex");
+    requestRunContinuation(f.db, { originRunId: "origin", surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: s.conversationId,
+      provider: "codex", outwardSessionId: s.sessionId, afterSeconds: 600, reason: "Later check" });
+    const manage = (kind: string, id: string, action: string) => call(app, WORKSTREAM_METHODS.manageSchedule,
+      { cwd: f.root, sessionId: s.sessionId, kind, id, action });
+    const list = () => call<{ routines: Array<{ id: string; enabled: boolean }>; continuations: unknown[] }>(
+      app, WORKSTREAM_METHODS.listSchedules, { cwd: f.root });
+    f.db.setSetting(IDLE_UPGRADE_FENCE_KEY, "closed");
+    for (const action of ["pause", "resume", "run", "delete"]) {
+      await expect(manage("routine", "manual", action)).rejects.toMatchObject({ code: -32002, data: { reason: "workspace_rollout_in_progress" } });
+      expect((await list()).routines).toMatchObject([{ id: "manual", enabled: true }]);
+    }
+    await manage("continuation", "origin", "cancel");
+    expect((await list()).continuations).toEqual([]);
+    expect(f.db.getRun("origin")?.status).toBe("running");
+    f.db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+    await manage("routine", "manual", "pause");
+    expect((await list()).routines).toMatchObject([{ id: "manual", enabled: false }]);
   });
 
   it("rejects archive if a routine has been resumed since the client's pause readback", async () => {
