@@ -496,6 +496,64 @@ print("real stage child retained both owner locks")
     }
   }, 20_000);
 
+  it("uses the existing single guest lock for the shared receipt owner", () => {
+    const probe = String.raw`
+import fcntl, importlib.util, os, pathlib, subprocess, sys, tempfile, uuid
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+with tempfile.TemporaryDirectory(prefix="bridge-guest-lock-") as temp:
+    root=pathlib.Path(temp)
+    etc=root/"etc/agent-bridge"; etc.mkdir(parents=True,mode=0o700)
+    opt=root/"opt"; opt.mkdir()
+    # Fixture replaces fixed canonical paths, not a runtime override.
+    m.GUEST_BRIDGE_ENV=etc/"bridge.env"
+    m.GUEST_ROLLOUT_LOCK=opt/".agent-bridge-release-transaction.lock"
+    m.GUEST_BRIDGE_ENV.write_text("DB_PATH=/var/lib/agent-bridge/interactive.sqlite\n")
+    m.GUEST_BRIDGE_ENV.chmod(0o600)
+    lock=os.open(m.GUEST_ROLLOUT_LOCK,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    other=os.open(m.GUEST_ROLLOUT_LOCK,os.O_RDWR|os.O_NOFOLLOW)
+    try:
+        # Exactly the existing shell owner: flock subprocess acquires
+        # same inherited open file description, then exits.
+        subprocess.run(["/usr/bin/flock","-x",str(lock)],pass_fds=(lock,),check=True)
+        profile={"config":m.GUEST_BRIDGE_ENV}
+        owner=m.RolloutReceiptStore(profile,((m.GUEST_ROLLOUT_LOCK,lock),))
+        assert owner.read() is None
+        wrong=m.RolloutReceiptStore(profile,((m.GUEST_ROLLOUT_LOCK,other),))
+        try: wrong.read()
+        except m.RolloutReceiptError: pass
+        else: raise AssertionError("same inode but no inherited held OFD was accepted")
+        wrong=m.RolloutReceiptStore({"config":etc/"rollout.conf"},((m.GUEST_ROLLOUT_LOCK,lock),))
+        try: wrong.read()
+        except m.RolloutReceiptError: pass
+        else: raise AssertionError("guest lock granted protected receipt authority")
+        receipt={"version":1,"transactionId":str(uuid.uuid4()),"phase":"draining","previousCommit":"a"*40,
+          "candidateCommit":"b"*40,"artifactSha256":"c"*64,"roles":[{"databaseIndex":0,"role":"interactive"}],
+          "precontainmentManifestSha256":"d"*64,"backupManifestSha256":None,"activeCommit":None,"acceptedAt":None,"outcome":None}
+        assert owner._publish(receipt,first=True)==receipt
+        assert owner.read()==receipt
+        # A live consequential child inherits the same OFD; closing the
+        # parent's handle must not release it for the next guest worker.
+        child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],stdin=subprocess.PIPE,pass_fds=(lock,))
+        os.close(lock);lock=-1
+        try:
+            try: fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError: pass
+            else: raise AssertionError("guest lock released before child exit")
+        finally:
+            child.stdin.close();assert child.wait(timeout=5)==0
+        fcntl.flock(other,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        assert wrong.profile["config"]!=m.GUEST_BRIDGE_ENV
+        successor=m.RolloutReceiptStore(profile,((m.GUEST_ROLLOUT_LOCK,other),))
+        assert successor.read()==receipt
+    finally:
+        if lock>=0: os.close(lock)
+        os.close(other)
+`;
+    const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER)], { encoding: "utf8" });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  });
+
   it.each(["success", "failed-migration", "drain", "candidate-start", "candidate-smoke-failure", "candidate-start-signalled", "candidate-activation-failure", "controller-success", "controller-early-recovery", "controller-accepted-write-uncertain"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
     const release = makeRelease(COMMIT, true);
     const candidate = makeRelease("a".repeat(40), true);

@@ -146,9 +146,12 @@ function finishOpen(raw: Database.Database, options: OpenDbOptions): BridgeDb {
   });
 }
 
-function assertProductionInstallation(raw: Database.Database, dbPath: string, options: OpenDbOptions): void {
-  if (!options.requireInstallationIdentity && !options.installationId) return;
-  const expected = options.installationId?.trim();
+/** Read-only provenance proof used by strict startup and the contained
+ * rollout owner. This neither opens the file nor marks first boot. */
+export function assertDatabaseInstallationProvenance(
+  raw: Database.Database, dbPath: string, installationId: string | undefined, databaseRole?: string,
+): void {
+  const expected = installationId?.trim();
   if (!expected) throw new Error("agent bridge installation identity is required");
   const get = (key: string): string | null => {
     const row = raw.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value?: string | null } | undefined;
@@ -165,10 +168,16 @@ function assertProductionInstallation(raw: Database.Database, dbPath: string, op
   }
   const record = provenance as Record<string, unknown>;
   if (record.schemaVersion !== 1 || (record.source !== "fresh-install" && record.source !== "adopted-existing")
-    || record.installationId !== expected || (options.databaseRole !== undefined && record.role !== options.databaseRole) || record.path !== dbPath) {
+    || record.installationId !== expected || (databaseRole !== undefined && record.role !== databaseRole) || record.path !== dbPath) {
     throw new Error("database installation provenance is invalid");
   }
-  if (get("agent_bridge_first_boot_verified")) return;
+}
+
+function assertProductionInstallation(raw: Database.Database, dbPath: string, options: OpenDbOptions): void {
+  if (!options.requireInstallationIdentity && !options.installationId) return;
+  assertDatabaseInstallationProvenance(raw, dbPath, options.installationId, options.databaseRole);
+  const verified = raw.prepare("SELECT value FROM settings WHERE key = ?").get("agent_bridge_first_boot_verified") as { value?: string | null } | undefined;
+  if (verified?.value) return;
   const sessionCount = Number((raw.prepare(`SELECT COUNT(*) AS n FROM bridge_state
     WHERE codex_session_id IS NOT NULL OR claude_session_id IS NOT NULL
        OR antigravity_session_id IS NOT NULL OR grok_session_id IS NOT NULL

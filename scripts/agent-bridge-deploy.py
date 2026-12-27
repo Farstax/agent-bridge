@@ -38,6 +38,9 @@ ROLLOUT_SAFETY_RESERVE_ENV = "AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES"
 DEPLOY_CGROUP_PARENT = Path("/sys/fs/cgroup/system.slice")
 DEPLOY_LOCK = Path("/run/lock/agent-bridge-deploy.lock")
 ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
+# The existing isolated guest owner has one fixed lock, not a protected pair.
+GUEST_ROLLOUT_LOCK = Path("/opt/.agent-bridge-release-transaction.lock")
+GUEST_BRIDGE_ENV = Path("/etc/agent-bridge/bridge.env")
 RELEASE_STAGE_HELPER = Path("/usr/local/libexec/agent-bridge-release-stage")
 RELEASE_ACTIVATE_HELPER = Path("/usr/local/libexec/agent-bridge-release-activate")
 HANDOFF_ROOT = Path("/etc/agent-bridge/deploy-requests")
@@ -2636,9 +2639,14 @@ def no_duplicate_keys(pairs):
         result[key]=value
     return result
 
-def require_rollout_lock_identity(parent: Path, locked: tuple, uid: int) -> None:
-    if tuple(path for path, _ in locked) != (DEPLOY_LOCK, ROLLOUT_LOCK):
-        raise RolloutReceiptError("both exact rollout locks required in order")
+def require_rollout_lock_identity(parent: Path, locked: tuple, uid: int, *, guest: bool = False) -> None:
+    expected = (GUEST_ROLLOUT_LOCK,) if guest else (DEPLOY_LOCK, ROLLOUT_LOCK)
+    if tuple(path for path, _ in locked) != expected:
+        raise RolloutReceiptError("exact guest rollout lock required" if guest else "both exact rollout locks required in order")
+    if guest and (parent != GUEST_BRIDGE_ENV.parent
+            or not transaction_trusted(GUEST_ROLLOUT_LOCK.parent.lstat(), uid, stat.S_ISDIR)
+            or Path(os.path.realpath(GUEST_ROLLOUT_LOCK.parent)) != GUEST_ROLLOUT_LOCK.parent):
+        raise RolloutReceiptError("unsafe fixed guest lock parent")
     if not transaction_trusted(parent.lstat(), uid, stat.S_ISDIR):
         raise RolloutReceiptError("unsafe receipt parent")
     for path, fd in locked:
@@ -2647,6 +2655,8 @@ def require_rollout_lock_identity(parent: Path, locked: tuple, uid: int) -> None
         if (not transaction_trusted(info, uid, stat.S_ISREG) or info.st_nlink != 1
                 or (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)):
             raise RolloutReceiptError("rollout lock inode changed")
+        if guest:
+            require_held_flock(fd)
 
 
 def require_held_flock(fd: int) -> None:
@@ -2690,7 +2700,8 @@ class RolloutReceiptStore:
         self.locked=tuple(locked)
         self.uid=os.geteuid()
     def _require_lock(self):
-        require_rollout_lock_identity(self.parent, self.locked, self.uid)
+        require_rollout_lock_identity(self.parent, self.locked, self.uid,
+                                      guest=self.profile["config"] == GUEST_BRIDGE_ENV)
     def read(self):
         return self.read_with_fingerprint()[0]
     def read_with_fingerprint(self):
