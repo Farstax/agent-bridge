@@ -9,6 +9,8 @@ export interface ScheduledOccurrenceEvidence {
   runId: string | null;
   status?: "claimed" | "running" | "completed" | "failed" | "fenced";
   error?: string;
+  /** Display-only snapshot for an accepted outward ACP occurrence. */
+  routineTitle?: string;
 }
 
 export interface ParsedScheduledOccurrenceEvidence {
@@ -17,6 +19,8 @@ export interface ParsedScheduledOccurrenceEvidence {
   runId: string | null;
   status?: "claimed" | "running" | "completed" | "failed" | "fenced";
   error?: string;
+  /** Display-only snapshot for an accepted outward ACP occurrence. */
+  routineTitle?: string;
 }
 
 export function scheduledOccurrenceKey(
@@ -34,6 +38,7 @@ export function encodeScheduledOccurrenceEvidence(
   runId: string | null = null,
   status?: "claimed" | "running" | "completed" | "failed" | "fenced",
   error?: string,
+  routineTitle?: string,
 ): string {
   return JSON.stringify({
     version: 1,
@@ -41,6 +46,7 @@ export function encodeScheduledOccurrenceEvidence(
     runId,
     ...(status ? { status } : {}),
     ...(error ? { error: error.slice(0, 500) } : {}),
+    ...(routineTitle !== undefined ? { routineTitle } : {}),
   } satisfies ScheduledOccurrenceEvidence);
 }
 
@@ -58,7 +64,9 @@ export function parseScheduledOccurrenceEvidence(value: unknown): ParsedSchedule
     const status = typeof parsed.status === "string" && ["claimed", "running", "completed", "failed", "fenced"].includes(parsed.status)
       ? (parsed.status as any) : undefined;
     const error = typeof parsed.error === "string" ? parsed.error : undefined;
-    return { version: 1, claimedAt: new Date(claimedMs).toISOString(), runId, ...(status ? { status } : {}), ...(error ? { error } : {}) };
+    const routineTitle = typeof parsed.routineTitle === "string" ? parsed.routineTitle : undefined;
+    return { version: 1, claimedAt: new Date(claimedMs).toISOString(), runId, ...(status ? { status } : {}), ...(error ? { error } : {}),
+      ...(routineTitle !== undefined ? { routineTitle } : {}) };
   } catch {
     return null;
   }
@@ -80,7 +88,7 @@ export function linkScheduledOccurrenceRun(db: BridgeDb, key: string, runId: str
     const status = run?.status === "done" ? "completed" : run?.status === "failed" ? "failed" : run?.status === "cancelled" ? "fenced" : "running";
     if (evidence.runId === runId && evidence.status === status && evidence.error === run?.error) return true;
     if (evidence.runId && evidence.runId !== runId && !canReplaceLinkedRun(db, evidence.runId)) return false;
-    const next = encodeScheduledOccurrenceEvidence(evidence.claimedAt, runId, status, run?.error ?? undefined);
+    const next = encodeScheduledOccurrenceEvidence(evidence.claimedAt, runId, status, run?.error ?? undefined, evidence.routineTitle);
     return db.raw.prepare("UPDATE settings SET value = ? WHERE key = ? AND value = ?")
       .run(next, key, row.value).changes === 1;
   });
@@ -96,7 +104,7 @@ export function markScheduledOccurrenceFailed(db: BridgeDb, key: string, error: 
       const run = db.getRun(evidence.runId);
       if (run && run.status === "done") return false;
     }
-    const next = encodeScheduledOccurrenceEvidence(evidence.claimedAt, evidence.runId, "failed", error);
+    const next = encodeScheduledOccurrenceEvidence(evidence.claimedAt, evidence.runId, "failed", error, evidence.routineTitle);
     return db.raw.prepare("UPDATE settings SET value = ? WHERE key = ? AND value = ?")
       .run(next, key, row.value).changes === 1;
   });

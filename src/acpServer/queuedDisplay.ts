@@ -18,8 +18,8 @@ type DisplayRecord = {
   mcpOrigin?: string;
 };
 
-function mcpPromptOrigin(name: string): CollaborationPromptOrigin {
-  return { kind: "mcp", title: name || null };
+function promptOrigin(kind: "mcp" | "routine", title: string | null): CollaborationPromptOrigin {
+  return { kind, title: title || null };
 }
 
 /** Display evidence follows the existing queue snapshot, not a second admission record. */
@@ -34,8 +34,8 @@ export function readQueuedPromptMetadata(db: BridgeDb, correlationKey: string): 
 }
 
 /** Called within the existing accepted-turn or injected-turn transaction. */
-export function recordOutwardMcpTurn(db: BridgeDb, turnId: number, name: string | undefined): void {
-  if (name !== undefined) db.setSetting(OUTWARD_USER_TURN_COLLABORATION_PREFIX + turnId, JSON.stringify(mcpPromptOrigin(name)));
+export function recordOutwardPromptOrigin(db: BridgeDb, turnId: number, kind: "mcp" | "routine", title: string | null | undefined): void {
+  if (title !== undefined) db.setSetting(OUTWARD_USER_TURN_COLLABORATION_PREFIX + turnId, JSON.stringify(promptOrigin(kind, title)));
 }
 
 export function rememberQueuedDisplay(
@@ -97,7 +97,7 @@ export function listQueuedDisplay(db: BridgeDb, sessionId: string): Array<{
       createdAt: record.createdAt,
       state: record.state,
       admitted: true as const,
-      ...(typeof record.mcpOrigin === "string" ? { collaborationOrigin: mcpPromptOrigin(record.mcpOrigin) } : {}),
+      ...(typeof record.mcpOrigin === "string" ? { collaborationOrigin: promptOrigin("mcp", record.mcpOrigin) } : {}),
       ...(attachments ? { attachments } : {}),
     };
   });
