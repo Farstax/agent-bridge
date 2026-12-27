@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -103,6 +103,64 @@ describe("atomic current release activation", () => {
     expect(activate(root, NEW_COMMIT)).toContain(`activated ${NEW_COMMIT}`);
     expect(lstatSync(join(root, "releases", "current")).isSymbolicLink()).toBe(true);
     expect(readFileSync(join(root, "releases", "current", "manifest.json"), "utf8")).toContain(NEW_COMMIT);
+  });
+
+  it.each(["normal", "failure"])("requires durable pointer publication for forward activation and rollback (%s)", (mode) => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-pointer-durable-"));
+    const oldRelease = makeRelease(root, OLD_COMMIT);
+    const newRelease = makeRelease(root, NEW_COMMIT);
+    symlinkSync(OLD_COMMIT, join(root, "releases", "current"));
+    // Observe real fsync calls against a real temporary release directory.
+    // Inject the failure at that boundary rather than claim power-loss testing.
+    const script = [
+      "import importlib.machinery, importlib.util, sys",
+      "sys.dont_write_bytecode = True",
+      "loader = importlib.machinery.SourceFileLoader('release_activate', 'scripts/release-activate.py')",
+      "spec = importlib.util.spec_from_loader(loader.name, loader)",
+      "module = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(module)",
+      "import errno, os, pathlib, stat, sys",
+      "",
+      "release_root = pathlib.Path(sys.argv[1])",
+      "current = release_root / \"current\"",
+      "old, new, mode = sys.argv[2:]",
+      "seen = []",
+      "real_fsync = os.fsync",
+      "root_identity = os.stat(release_root)",
+      "def observe_fsync(fd):",
+      "    metadata = os.fstat(fd)",
+      "    assert stat.S_ISDIR(metadata.st_mode)",
+      "    assert (metadata.st_dev, metadata.st_ino) == (root_identity.st_dev, root_identity.st_ino)",
+      "    seen.append(os.readlink(current))",
+      "    if mode == \"failure\" and len(seen) == 1:",
+      "        raise OSError(errno.EIO, \"fixture directory fsync failure\")",
+      "    real_fsync(fd)",
+      "os.fsync = observe_fsync",
+      "if mode == \"failure\":",
+      "    try:",
+      "        module.activate(release_root, current, new)",
+      "    except OSError as error:",
+      "        assert error.errno == errno.EIO",
+      "    else:",
+      "        raise AssertionError(\"activation reported success without durable pointer publication\")",
+      "    assert os.readlink(current) == new, \"caller must treat replacement as possibly applied\"",
+      "else:",
+      "    assert module.activate(release_root, current, new).startswith(\"activated \" + new)",
+      "assert seen == [new], \"forward activation must fsync the directory after publishing current\"",
+      "# Legacy rollback invokes the same helper with the previous commit.",
+      "assert module.activate(release_root, current, old).startswith(\"activated \" + old)",
+      "assert seen == [new, old], \"rollback must fsync the directory after restoring current\"",
+      "assert os.readlink(current) == old",
+    ].join("\n");
+    try {
+      execFileSync("python3", ["-c", script, join(root, "releases"), OLD_COMMIT, NEW_COMMIT, mode], {
+        env: { ...process.env, AGENT_BRIDGE_RELEASE_ACTIVATE_TEST: "1" },
+      });
+    } finally {
+      chmodSync(oldRelease, 0o755);
+      chmodSync(newRelease, 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("fails closed without replacing an unexpected current path", () => {

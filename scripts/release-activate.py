@@ -565,7 +565,14 @@ def activate(release_root: Path, current: Path, expected_commit: str) -> str:
     temporary.unlink()
     try:
         os.symlink(expected_commit, temporary)
-        os.replace(temporary, current)
+        directory_fd = os.open(release_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.replace(temporary, current)
+            # Atomic replacement alone does not make the new name durable.
+            # A failed sync may leave current changed; the caller must recover.
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     finally:
         if temporary.is_symlink() or temporary.exists():
             temporary.unlink()
