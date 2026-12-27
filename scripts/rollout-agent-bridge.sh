@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1
-# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=3
+# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=4
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -1189,7 +1189,8 @@ managed_stop_and_contain() (
   artifact_dir="$1"; restore_exec="$2"; sqlite_fence_record="$3"; remote_mcp_unit="$4"
   local evidence_name="$5" unit_count="$6"; shift 6
   [[ "$evidence_name" == containment-evidence.json || "$evidence_name" == rollback-containment-evidence.json ||
-     "$evidence_name" == rollback-restored-containment-evidence.json ]] || die "invalid fixed containment evidence"
+     "$evidence_name" == rollback-restored-containment-evidence.json ||
+     "$evidence_name" == candidate-start-failure-containment-evidence.json ]] || die "invalid fixed containment evidence"
   [[ "$unit_count" =~ ^[1-9][0-9]*$ && "$unit_count" -lt "$#" ]] || die "invalid fixed containment inventory"
   units=("${@:1:unit_count}"); shift "$unit_count"
   databases=("$@"); backup_database_inventory=("${databases[@]}")
@@ -1353,6 +1354,415 @@ managed_restore_backup_rows() (
   restore_exec="$1"; shift
   backup_database_inventory=("$@")
   restore_verified_backup_rows
+)
+
+# Converge installer-owned native authority under the existing release owner.
+# The readable actor file remains canonical across activation and rollback;
+# only release-matched source declarations and unit fragments are restored.
+converge_standalone_native_actors() {
+  local require_noop="${1:-0}"
+  (( release_mode == 1 )) && [[ "$deployer_mode" == "1" ]] || return 0
+  [[ -d "$systemd_unit_dir" ]] || return 0
+  validate_secure_path "$defaults_dir" directory
+  validate_secure_path "$systemd_unit_dir" directory
+  /usr/bin/python3 - "$defaults_dir" "$systemd_unit_dir" "$active_release_dir" "$release_dir" "$runtime_user" "$systemctl_cmd" "$runuser_cmd" "$secure_owner_uid" "$artifact_dir" "$require_noop" "${units[@]}" <<'PY'
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+defaults, fragments, previous, target = map(Path, sys.argv[1:5])
+user, systemctl, runuser, owner = sys.argv[5:9]
+owner = int(owner)
+artifact = Path(sys.argv[9])
+require_noop = sys.argv[10] == "1"
+units = sys.argv[11:]
+adapters = {
+    "agent-bridge-interactive.service": ("TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_USER_ID"),
+    "agent-bridge-discord-interactive.service": ("DISCORD_ALLOWED_USER_IDS",),
+    "agent-bridge-slack-interactive.service": ("SLACK_ALLOWED_USER_IDS",),
+}
+worker = "agent-bridge-outward-capacity.service"
+actor_keys = {key for keys in adapters.values() for key in keys}
+source_keys = {f"BRIDGE_{name}_ACTOR_FILES" for name in ("TELEGRAM", "DISCORD", "SLACK")}
+actors_path = defaults / "agent-bridge-native-actors"
+actor_line = "EnvironmentFile=-/etc/default/agent-bridge-native-actors\n"
+# The protected host already has a canonical actor file installed by its
+# Platform owner. Retire only that existing shared declaration during the
+# guarded release transaction; never rewrite its custom bot/worker units.
+protected = "agent-bridge-bot.service" in units
+if protected:
+    adapters = {"agent-bridge-bot.service": ("TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_USER_ID")}
+    actor_keys = set(adapters["agent-bridge-bot.service"])
+if not any(unit in adapters for unit in units) or any(unit not in adapters and unit != worker for unit in units):
+    sys.exit(0)
+
+def read_owned(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or path.resolve() != path or info.st_uid != owner or info.st_mode & 0o022:
+        raise RuntimeError(f"unsafe standalone configuration path: {path}")
+    return path.read_bytes().decode("utf-8")
+
+
+# Do not overwrite locally owned fragments. A pre-feature rollback may have
+# retained the canonical actor file entry without changing the older template.
+unit_updates, prior_units = {}, {}
+for unit in ([] if protected else units):
+    old_template, new_template, fragment = previous / "systemd" / unit, target / "systemd" / unit, fragments / unit
+    if not all(path.is_file() for path in (old_template, new_template, fragment)):
+        sys.exit(0)
+    old = read_owned(old_template).replace("BRIDGE_USER", user)
+    installed = read_owned(fragment)
+    base_line = f"EnvironmentFile=/etc/default/{unit.removesuffix('.service')}\n"
+    if old.count(base_line) != 1 or actor_line in read_owned(new_template):
+        sys.exit(0)
+    converged = old if actor_line in old else old.replace(base_line, base_line + actor_line)
+    if installed not in (old, converged):
+        sys.exit(0)
+    unit_updates[fragment] = installed.replace(actor_line, "")
+    prior_units[fragment] = installed
+
+shared = defaults / "agent-bridge-shared"
+release = defaults / "agent-bridge-release"
+paths = [shared, defaults / "agent-bridge-bot"] if protected else [shared, release] + [defaults / unit.removesuffix(".service") for unit in units]
+contents = {path: read_owned(path) for path in paths if path != shared or path.exists() or path.is_symlink()}
+
+def extract(text):
+    kept, actors, sources = [], {}, {}
+    for line in text.splitlines(keepends=True):
+        key, sep, value = line.strip().partition("=")
+        key, value = key.rstrip(), value.strip()
+        if key and not key.startswith(("#", ";")):
+            if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or value.endswith("\\"):
+                raise RuntimeError("unsupported standalone EnvironmentFile syntax")
+            if value.startswith(("'", '"')):
+                shlex.split(value, comments=False)
+                if value.endswith(value[0]):
+                    value = value[1:-1]
+            if key in actor_keys:
+                if not re.fullmatch(r"[A-Za-z0-9_, \t-]*", value):
+                    raise RuntimeError("unsupported standalone native actor value")
+                actors[key] = value
+                continue
+            if key in source_keys:
+                if key in sources and sources[key] != value:
+                    raise RuntimeError("conflicting standalone actor source")
+                sources[key] = value
+                continue
+        kept.append(line)
+    return "".join(kept), actors, sources
+
+parsed = {path: extract(text) for path, text in contents.items()}
+if protected:
+    if "BRIDGE_TELEGRAM_ACTOR_FILES" not in parsed.get(shared, ("", {}, {}))[2]:
+        sys.exit(0)
+    fragment = read_owned(fragments / "agent-bridge-bot.service")
+    if "EnvironmentFile=/etc/default/agent-bridge-bot\n" not in fragment or actor_line not in fragment:
+        raise RuntimeError("protected native actor configuration is not canonical")
+declared = [value for _, _, sources in parsed.values() for value in sources.values()]
+existing = bool(declared)
+if existing:
+    if any(value != str(actors_path) for value in declared):
+        raise RuntimeError("unsupported standalone actor source")
+    canonical = read_owned(actors_path)
+    extra, actors, source_declarations = extract(canonical)
+    if stat.S_IMODE(actors_path.stat().st_mode) != 0o644 or source_declarations or any(line.strip() and not line.lstrip().startswith(("#", ";")) for line in extra.splitlines()):
+        raise RuntimeError("unsafe standalone native actor source")
+    if any(values for _, values, _ in parsed.values()):
+        raise RuntimeError("duplicate standalone native allowlist")
+else:
+    if actors_path.exists() or actors_path.is_symlink():
+        raise RuntimeError("undeclared standalone native actor source; refusing to infer authority")
+    actors = {}
+    for unit, keys in adapters.items():
+        if unit not in units:
+            continue
+        effective = {}
+        for path in (shared, release, defaults / unit.removesuffix(".service")):
+            if path in parsed:
+                effective.update(parsed[path][1])
+        actors.update({key: effective[key] for key in keys if key in effective})
+    if not actors:
+        sys.exit(0)
+    canonical = "".join(f"{key}={value}\n" for key, value in sorted(actors.items()))
+
+def append_source(text, key):
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + f"{key}={actors_path}\n"
+
+updates = {path: parsed.get(path, ("", {}, {}))[0] for path in paths}
+for unit, keys in adapters.items():
+    if unit in units:
+        role = defaults / unit.removesuffix(".service")
+        updates[role] = append_source(updates[role], "BRIDGE_" + keys[0].split("_", 1)[0] + "_ACTOR_FILES")
+
+# An older, pre-canonical runtime reads its startup allowlist through its
+# existing unit. It must read the same current file, not a historical copy.
+prior_defaults = contents if existing else updates
+if not existing:
+    for fragment, installed in prior_units.items():
+        if fragment.name in adapters and actor_line not in installed:
+            base_line = f"EnvironmentFile=/etc/default/{fragment.name.removesuffix('.service')}\n"
+            prior_units[fragment] = installed.replace(base_line, base_line + actor_line)
+
+if existing and all(contents.get(path) == text for path, text in updates.items()) and all(read_owned(path) == text for path, text in unit_updates.items()):
+    subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
+    sys.exit(0)
+
+if require_noop:
+    raise RuntimeError("managed native actor convergence requires legacy preparation")
+
+def publish(path, text, mode):
+    # The fixed directories and existing files are root-owned and validated
+    # above; never make the private configuration readable to the runtime.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(text.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), mode)
+            if os.geteuid() == 0:
+                os.fchown(stream.fileno(), owner, path.stat().st_gid if path.exists() else 0)
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+# The existing rollout artifact owns a root-only rollback cohort. Do not
+# snapshot the canonical allowlist, which must keep current revocations.
+rollback = artifact / "native-actor-rollback"
+stage = artifact / "native-actor-rollback.next"
+if rollback.exists() or stage.exists():
+    raise RuntimeError("stale standalone actor rollback evidence")
+stage.mkdir(mode=0o700)
+changed = []
+def update(path, text, mode):
+    original = (read_owned(path), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
+    if original and original[0] == text:
+        return
+    changed.append((path, original))
+    publish(path, text, mode)
+
+try:
+    for path, text in {**prior_defaults, **prior_units}.items():
+        publish(stage / path.name, text, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
+    if not existing:
+        update(actors_path, canonical, 0o644)
+    subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
+    # Publish recovery evidence before changing any release-matched configuration.
+    os.replace(stage, rollback)
+    for path, text in unit_updates.items():
+        update(path, text, stat.S_IMODE(path.stat().st_mode))
+    for path, text in updates.items():
+        update(path, text, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
+    subprocess.run([systemctl, "daemon-reload"], check=True)
+except Exception:
+    for path, original in reversed(changed):
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            publish(path, *original)
+    subprocess.run([systemctl, "daemon-reload"], check=True)
+    shutil.rmtree(stage, ignore_errors=True)
+    shutil.rmtree(rollback, ignore_errors=True)
+    raise
+print("converged standalone native actor configuration")
+PY
+}
+
+verify_runtime_assets_readable() {
+  if [[ -e "$sensor_config_path" || -L "$sensor_config_path" ]]; then
+    [[ -f "$sensor_config_path" && ! -L "$sensor_config_path" ]] || die "runtime sensor configuration is unsafe: $sensor_config_path"
+    run_as_runtime /usr/bin/test -r "$sensor_config_path" || die "runtime user cannot read sensor configuration: $sensor_config_path"
+  fi
+}
+cleanup_manifest_hash() {
+  local manifest="$1" wanted="$2"
+  /usr/bin/python3 - "$manifest" "$wanted" <<'PY'
+import json
+import sys
+
+manifest_path, wanted_path = sys.argv[1:]
+with open(manifest_path, encoding="utf-8") as handle:
+    manifest = json.load(handle)
+for entry in manifest.get("files", []):
+    if entry.get("path") == wanted_path:
+        print(entry.get("sha256", ""))
+        break
+PY
+}
+
+validate_cleanup_artifact() {
+  (( release_mode == 1 )) || die "cleanup timer installation requires immutable release mode"
+  local manifest="$project_dir/manifest.json" path expected actual
+  [[ -f "$manifest" && ! -L "$manifest" ]] || die "cleanup artifact manifest is missing"
+  for path in \
+    scripts/reap-tmp-artifacts.sh \
+    systemd/$CLEANUP_SERVICE_UNIT \
+    systemd/$CLEANUP_TIMER_UNIT; do
+    [[ -f "$project_dir/$path" && ! -L "$project_dir/$path" ]] || die "cleanup artifact is missing: $path"
+    expected="$(cleanup_manifest_hash "$manifest" "$path")"
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "cleanup artifact is not listed in the release manifest: $path"
+    actual="$(/usr/bin/sha256sum "$project_dir/$path" | /usr/bin/cut -d' ' -f1)"
+    [[ "$actual" == "$expected" ]] || die "cleanup artifact manifest hash mismatch: $path expected=$expected actual=$actual"
+  done
+  /usr/bin/grep -Fq 'BRIDGE_CURRENT_RELEASE_DIR' "$project_dir/systemd/$CLEANUP_SERVICE_UNIT" || die "cleanup service is not release-pointer bound"
+  /usr/bin/grep -Fq 'scripts/reap-tmp-artifacts.sh' "$project_dir/systemd/$CLEANUP_SERVICE_UNIT" || die "cleanup service does not invoke the packaged reaper"
+}
+
+verify_installed_cleanup_timer() {
+  "$systemctl_cmd" is-enabled --quiet "$CLEANUP_TIMER_UNIT" || die "cleanup timer is not enabled"
+  local active_state
+  active_state="$($systemctl_cmd show "$CLEANUP_TIMER_UNIT" --property=ActiveState --value)"
+  [[ "$active_state" == active ]] || die "cleanup timer is not active: $active_state"
+  schedule="$($systemctl_cmd show "$CLEANUP_TIMER_UNIT" --property=TimersCalendar --value)"
+  [[ -n "$schedule" && "$schedule" != "n/a" ]] || die "cleanup timer schedule is missing"
+  for unit in "$CLEANUP_SERVICE_UNIT" "$CLEANUP_TIMER_UNIT"; do
+    [[ -f "$systemd_dir/$unit" && ! -L "$systemd_dir/$unit" ]] || die "installed cleanup unit is unsafe: $unit"
+    if [[ "${1:-0}" == 1 ]]; then
+      # Without the legacy daemon-reload, require proof that the exact
+      # already-installed definition is the manager's current definition.
+      local fragment needs_reload dropins
+      fragment="$("$systemctl_cmd" show "$unit" --property=FragmentPath --value)" &&
+        needs_reload="$("$systemctl_cmd" show "$unit" --property=NeedDaemonReload --value)" &&
+        dropins="$("$systemctl_cmd" show "$unit" --property=DropInPaths --value)" || die "installed cleanup unit readback failed: $unit"
+      [[ "$fragment" == "$systemd_dir/$unit" && "$needs_reload" == no && -z "$dropins" ]] || die "installed cleanup unit readback unverified: $unit"
+    fi
+    local expected_hash actual_hash
+    expected_hash="$(/usr/bin/sed -e "s/BRIDGE_USER/${runtime_user}/g" "$project_dir/systemd/$unit" | /usr/bin/sha256sum | /usr/bin/cut -d' ' -f1)"
+    actual_hash="$(/usr/bin/sha256sum "$systemd_dir/$unit" | /usr/bin/cut -d' ' -f1)"
+    [[ "$expected_hash" == "$actual_hash" ]] || die "installed cleanup unit hash mismatch: $unit"
+  done
+}
+
+assert_service_active() {
+  local unit="$1" active_state sub_state
+  if ! "$systemctl_cmd" is-active --quiet "$unit"; then
+    echo "service is not active: $unit" >&2
+    return 1
+  fi
+  if "$systemctl_cmd" is-failed --quiet "$unit"; then
+    echo "service is failed: $unit" >&2
+    return 1
+  fi
+  if ! active_state="$("$systemctl_cmd" show "$unit" --property=ActiveState --value)" \
+    || ! sub_state="$("$systemctl_cmd" show "$unit" --property=SubState --value)"; then
+    echo "service state could not be read: $unit" >&2
+    return 1
+  fi
+  if [[ "$active_state" != active || "$sub_state" != running ]]; then
+    echo "service is not stably running: $unit state=$active_state/$sub_state" >&2
+    return 1
+  fi
+}
+verify_remote_mcp_after_start() {
+  (( remote_mcp_installed )) || return 0
+  if (( remote_mcp_enabled )) && [[ -f "$current_pointer/src/mcp/http.ts" ]]; then
+    "$systemctl_cmd" is-active --quiet "$remote_mcp_unit"
+  else
+    ! "$systemctl_cmd" is-active --quiet "$remote_mcp_unit"
+  fi
+}
+
+verify_legacy_outward_after_start() {
+  (( release_mode == 1 )) || return 0
+  [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]] || return 0
+  local worker="agent-bridge-outward-capacity.service"
+  if [[ -f "$current_pointer/scripts/install-outward-capacity.sh" ]]; then
+    [[ -f "$systemd_unit_dir/$worker" && ! -L "$systemd_unit_dir/$worker" ]] ||
+      { echo "legacy outward capacity unit missing after activation" >&2; return 1; }
+    "$systemctl_cmd" is-active --quiet "$worker" ||
+      { echo "legacy outward capacity worker did not start" >&2; return 1; }
+  elif "$systemctl_cmd" is-active --quiet "$worker"; then
+    echo "legacy outward capacity worker remained active after rollback" >&2
+    return 1
+  fi
+}
+
+start_and_smoke_rollout_services() {
+  unfence_sqlite_files
+  "$systemctl_cmd" start "${units[@]}"
+  for unit in "${units[@]}"; do assert_service_active "$unit"; done
+  services_started=1
+  if (( smoke_delay > 0 )); then /usr/bin/sleep "$smoke_delay"; fi
+  verify_legacy_outward_after_start || die "legacy outward capacity worker acceptance failed"
+  verify_remote_mcp_after_start || die "remote MCP service acceptance failed"
+  journal_args=()
+  for unit in "${units[@]}"; do journal_args+=(-u "$unit"); done
+  startup_errors="$("$journalctl_cmd" --since "$journal_since" --priority err --no-pager "${journal_args[@]}" 2>&1)" || die "journal smoke command failed"
+  [[ -z "$startup_errors" || "$startup_errors" == "-- No entries --" ]] || die "startup journal smoke found errors: $startup_errors"
+  for unit in "${units[@]}"; do
+    assert_service_active "$unit"
+    current_restarts="$("$systemctl_cmd" show "$unit" --property=NRestarts --value)"
+    [[ "$current_restarts" =~ ^[0-9]+$ && "$current_restarts" == "${restart_baseline[$unit]}" ]] || die "service restarted or crash-looped during smoke: $unit"
+  done
+}
+
+managed_candidate_start() (
+  set -Eeuo pipefail
+  umask 077
+  (( $# >= 14 )) || die "invalid fixed managed start context"
+  local phase="$1"; artifact_dir="$2"; release_dir="$3"; active_release_dir="$4"
+  current_pointer="$5"; runtime_user="$6"; restore_exec="$7"; sqlite_fence_record="$8"
+  remote_mcp_unit="$9"; remote_mcp_enabled="${10}"; managed_deploy_fd="${11}"; managed_rollout_fd="${12}"
+  local unit_count="${13}"; shift 13
+  [[ "$unit_count" =~ ^[1-9][0-9]*$ && "$unit_count" -lt "$#" ]] || die "invalid fixed managed start inventory"
+  units=("${@:1:unit_count}"); shift "$unit_count"
+  databases=("$@"); backup_database_inventory=("${databases[@]}")
+  declare -A selected_units=() restart_baseline=()
+  local unit
+  for unit in "${units[@]}"; do selected_units[$unit]=1; done
+  remote_mcp_installed=0
+  if [[ -n "$remote_mcp_unit" ]]; then
+    [[ "$remote_mcp_unit" == agent-bridge-remote-mcp.service && "$remote_mcp_enabled" =~ ^[01]$ ]] || die "invalid fixed auxiliary unit"
+    remote_mcp_installed=1
+  fi
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_TEST_ROOT:-}" ]]; then
+    (( EUID != 0 )) || die "test root is forbidden during root execution"
+    local test_root="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT"
+    systemctl_cmd="$test_root/bin/systemctl"; journalctl_cmd="$test_root/bin/journalctl"; runuser_cmd="$test_root/bin/runuser"
+    defaults_dir="$test_root/etc/default"; systemd_unit_dir="$test_root/systemd"; systemd_dir="$test_root/etc/systemd/system"
+    smoke_delay=0
+  else
+    (( EUID == 0 )) || die "must run as root"
+    systemctl_cmd=/usr/bin/systemctl; journalctl_cmd=/usr/bin/journalctl; runuser_cmd=/usr/sbin/runuser
+    defaults_dir=/etc/default; systemd_unit_dir=/etc/systemd/system; systemd_dir=/etc/systemd/system
+    smoke_delay=5
+  fi
+  readonly CLEANUP_SERVICE_UNIT="agent-bridge-tmp-cleanup.service"
+  readonly CLEANUP_TIMER_UNIT="agent-bridge-tmp-cleanup.timer"
+  secure_owner_uid="$EUID"; release_mode=1; deployer_mode=1
+  retiring_health=0; health_relocation_target=""; sqlite_fence_active=1
+  sensor_config_path="$(/usr/bin/realpath -m "$defaults_dir/../agent-bridge/sensors.json")"
+  # Same actor convergence owner, explicitly read-only: incompatible old
+  # declaration migration is still the legacy owner's responsibility.
+  converge_standalone_native_actors 1
+  local schedule
+  for project_dir in "$active_release_dir" "$release_dir"; do
+    validate_cleanup_artifact
+    verify_installed_cleanup_timer 1
+  done
+  verify_runtime_assets_readable
+  if [[ "$phase" == check ]]; then
+    return 0
+  fi
+  [[ "$phase" == start && "$(/usr/bin/realpath -e "$current_pointer")" == "$release_dir" ]] || die "managed start pointer unverified"
+  "$systemctl_cmd" reset-failed "${units[@]}"
+  for unit in "${units[@]}"; do
+    restart_baseline[$unit]="$("$systemctl_cmd" show "$unit" --property=NRestarts --value)"
+    [[ "${restart_baseline[$unit]}" =~ ^[0-9]+$ ]] || die "invalid NRestarts for $unit"
+  done
+  journal_since="$(/usr/bin/date -u '+%Y-%m-%d %H:%M:%S UTC')"
+  restart_boundary="$(/usr/bin/date -u '+%Y-%m-%dT%H:%M:%S.%3NZ')"
+  start_and_smoke_rollout_services >&2
+  printf '%s\n' "$restart_boundary"
 )
 
 # Definitions only when the exact verified artifact is sourced.
@@ -1921,222 +2331,6 @@ fi
 
 discover_rollout_inventory "$log_dir/systemd-inventory-${expected_commit}-$$"
 
-# Converge installer-owned native authority under the existing release owner.
-# The readable actor file remains canonical across activation and rollback;
-# only release-matched source declarations and unit fragments are restored.
-converge_standalone_native_actors() {
-  (( release_mode == 1 )) && [[ "$deployer_mode" == "1" ]] || return 0
-  [[ -d "$systemd_unit_dir" ]] || return 0
-  validate_secure_path "$defaults_dir" directory
-  validate_secure_path "$systemd_unit_dir" directory
-  /usr/bin/python3 - "$defaults_dir" "$systemd_unit_dir" "$active_release_dir" "$release_dir" "$runtime_user" "$systemctl_cmd" "$runuser_cmd" "$secure_owner_uid" "$artifact_dir" "${units[@]}" <<'PY'
-import os
-import re
-import shlex
-import shutil
-import stat
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
-
-defaults, fragments, previous, target = map(Path, sys.argv[1:5])
-user, systemctl, runuser, owner = sys.argv[5:9]
-owner = int(owner)
-artifact = Path(sys.argv[9])
-units = sys.argv[10:]
-adapters = {
-    "agent-bridge-interactive.service": ("TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_USER_ID"),
-    "agent-bridge-discord-interactive.service": ("DISCORD_ALLOWED_USER_IDS",),
-    "agent-bridge-slack-interactive.service": ("SLACK_ALLOWED_USER_IDS",),
-}
-worker = "agent-bridge-outward-capacity.service"
-actor_keys = {key for keys in adapters.values() for key in keys}
-source_keys = {f"BRIDGE_{name}_ACTOR_FILES" for name in ("TELEGRAM", "DISCORD", "SLACK")}
-actors_path = defaults / "agent-bridge-native-actors"
-actor_line = "EnvironmentFile=-/etc/default/agent-bridge-native-actors\n"
-# The protected host already has a canonical actor file installed by its
-# Platform owner. Retire only that existing shared declaration during the
-# guarded release transaction; never rewrite its custom bot/worker units.
-protected = "agent-bridge-bot.service" in units
-if protected:
-    adapters = {"agent-bridge-bot.service": ("TELEGRAM_ALLOWED_USER_IDS", "TELEGRAM_ALLOWED_USER_ID")}
-    actor_keys = set(adapters["agent-bridge-bot.service"])
-if not any(unit in adapters for unit in units) or any(unit not in adapters and unit != worker for unit in units):
-    sys.exit(0)
-
-def read_owned(path):
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or path.resolve() != path or info.st_uid != owner or info.st_mode & 0o022:
-        raise RuntimeError(f"unsafe standalone configuration path: {path}")
-    return path.read_bytes().decode("utf-8")
-
-
-# Do not overwrite locally owned fragments. A pre-feature rollback may have
-# retained the canonical actor file entry without changing the older template.
-unit_updates, prior_units = {}, {}
-for unit in ([] if protected else units):
-    old_template, new_template, fragment = previous / "systemd" / unit, target / "systemd" / unit, fragments / unit
-    if not all(path.is_file() for path in (old_template, new_template, fragment)):
-        sys.exit(0)
-    old = read_owned(old_template).replace("BRIDGE_USER", user)
-    installed = read_owned(fragment)
-    base_line = f"EnvironmentFile=/etc/default/{unit.removesuffix('.service')}\n"
-    if old.count(base_line) != 1 or actor_line in read_owned(new_template):
-        sys.exit(0)
-    converged = old if actor_line in old else old.replace(base_line, base_line + actor_line)
-    if installed not in (old, converged):
-        sys.exit(0)
-    unit_updates[fragment] = installed.replace(actor_line, "")
-    prior_units[fragment] = installed
-
-shared = defaults / "agent-bridge-shared"
-release = defaults / "agent-bridge-release"
-paths = [shared, defaults / "agent-bridge-bot"] if protected else [shared, release] + [defaults / unit.removesuffix(".service") for unit in units]
-contents = {path: read_owned(path) for path in paths if path != shared or path.exists() or path.is_symlink()}
-
-def extract(text):
-    kept, actors, sources = [], {}, {}
-    for line in text.splitlines(keepends=True):
-        key, sep, value = line.strip().partition("=")
-        key, value = key.rstrip(), value.strip()
-        if key and not key.startswith(("#", ";")):
-            if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or value.endswith("\\"):
-                raise RuntimeError("unsupported standalone EnvironmentFile syntax")
-            if value.startswith(("'", '"')):
-                shlex.split(value, comments=False)
-                if value.endswith(value[0]):
-                    value = value[1:-1]
-            if key in actor_keys:
-                if not re.fullmatch(r"[A-Za-z0-9_, \t-]*", value):
-                    raise RuntimeError("unsupported standalone native actor value")
-                actors[key] = value
-                continue
-            if key in source_keys:
-                if key in sources and sources[key] != value:
-                    raise RuntimeError("conflicting standalone actor source")
-                sources[key] = value
-                continue
-        kept.append(line)
-    return "".join(kept), actors, sources
-
-parsed = {path: extract(text) for path, text in contents.items()}
-if protected:
-    if "BRIDGE_TELEGRAM_ACTOR_FILES" not in parsed.get(shared, ("", {}, {}))[2]:
-        sys.exit(0)
-    fragment = read_owned(fragments / "agent-bridge-bot.service")
-    if "EnvironmentFile=/etc/default/agent-bridge-bot\n" not in fragment or actor_line not in fragment:
-        raise RuntimeError("protected native actor configuration is not canonical")
-declared = [value for _, _, sources in parsed.values() for value in sources.values()]
-existing = bool(declared)
-if existing:
-    if any(value != str(actors_path) for value in declared):
-        raise RuntimeError("unsupported standalone actor source")
-    canonical = read_owned(actors_path)
-    extra, actors, source_declarations = extract(canonical)
-    if stat.S_IMODE(actors_path.stat().st_mode) != 0o644 or source_declarations or any(line.strip() and not line.lstrip().startswith(("#", ";")) for line in extra.splitlines()):
-        raise RuntimeError("unsafe standalone native actor source")
-    if any(values for _, values, _ in parsed.values()):
-        raise RuntimeError("duplicate standalone native allowlist")
-else:
-    if actors_path.exists() or actors_path.is_symlink():
-        raise RuntimeError("undeclared standalone native actor source; refusing to infer authority")
-    actors = {}
-    for unit, keys in adapters.items():
-        if unit not in units:
-            continue
-        effective = {}
-        for path in (shared, release, defaults / unit.removesuffix(".service")):
-            if path in parsed:
-                effective.update(parsed[path][1])
-        actors.update({key: effective[key] for key in keys if key in effective})
-    if not actors:
-        sys.exit(0)
-    canonical = "".join(f"{key}={value}\n" for key, value in sorted(actors.items()))
-
-def append_source(text, key):
-    if text and not text.endswith("\n"):
-        text += "\n"
-    return text + f"{key}={actors_path}\n"
-
-updates = {path: parsed.get(path, ("", {}, {}))[0] for path in paths}
-for unit, keys in adapters.items():
-    if unit in units:
-        role = defaults / unit.removesuffix(".service")
-        updates[role] = append_source(updates[role], "BRIDGE_" + keys[0].split("_", 1)[0] + "_ACTOR_FILES")
-
-# An older, pre-canonical runtime reads its startup allowlist through its
-# existing unit. It must read the same current file, not a historical copy.
-prior_defaults = contents if existing else updates
-if not existing:
-    for fragment, installed in prior_units.items():
-        if fragment.name in adapters and actor_line not in installed:
-            base_line = f"EnvironmentFile=/etc/default/{fragment.name.removesuffix('.service')}\n"
-            prior_units[fragment] = installed.replace(base_line, base_line + actor_line)
-
-if existing and all(contents.get(path) == text for path, text in updates.items()) and all(read_owned(path) == text for path, text in unit_updates.items()):
-    subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
-    sys.exit(0)
-
-def publish(path, text, mode):
-    # The fixed directories and existing files are root-owned and validated
-    # above; never make the private configuration readable to the runtime.
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temp = Path(stream.name)
-        try:
-            stream.write(text.encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.fchmod(stream.fileno(), mode)
-            if os.geteuid() == 0:
-                os.fchown(stream.fileno(), owner, path.stat().st_gid if path.exists() else 0)
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
-
-
-# The existing rollout artifact owns a root-only rollback cohort. Do not
-# snapshot the canonical allowlist, which must keep current revocations.
-rollback = artifact / "native-actor-rollback"
-stage = artifact / "native-actor-rollback.next"
-if rollback.exists() or stage.exists():
-    raise RuntimeError("stale standalone actor rollback evidence")
-stage.mkdir(mode=0o700)
-changed = []
-def update(path, text, mode):
-    original = (read_owned(path), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
-    if original and original[0] == text:
-        return
-    changed.append((path, original))
-    publish(path, text, mode)
-
-try:
-    for path, text in {**prior_defaults, **prior_units}.items():
-        publish(stage / path.name, text, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
-    if not existing:
-        update(actors_path, canonical, 0o644)
-    subprocess.run([runuser, "--user", user, "--", "/usr/bin/test", "-r", str(actors_path)], check=True)
-    # Publish recovery evidence before changing any release-matched configuration.
-    os.replace(stage, rollback)
-    for path, text in unit_updates.items():
-        update(path, text, stat.S_IMODE(path.stat().st_mode))
-    for path, text in updates.items():
-        update(path, text, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
-    subprocess.run([systemctl, "daemon-reload"], check=True)
-except Exception:
-    for path, original in reversed(changed):
-        if original is None:
-            path.unlink(missing_ok=True)
-        else:
-            publish(path, *original)
-    subprocess.run([systemctl, "daemon-reload"], check=True)
-    shutil.rmtree(stage, ignore_errors=True)
-    shutil.rmtree(rollback, ignore_errors=True)
-    raise
-print("converged standalone native actor configuration")
-PY
-}
-
 restore_standalone_native_actors() {
   local rollback="$artifact_dir/native-actor-rollback" name destination
   [[ -e "$rollback" || -L "$rollback" ]] || return 0
@@ -2176,12 +2370,6 @@ converge_runtime_config_directory() {
   fi
   run_as_runtime /usr/bin/test -x "$config_dir" || die "runtime user cannot traverse configuration directory: $config_dir"
 }
-verify_runtime_assets_readable() {
-  if [[ -e "$sensor_config_path" || -L "$sensor_config_path" ]]; then
-    [[ -f "$sensor_config_path" && ! -L "$sensor_config_path" ]] || die "runtime sensor configuration is unsafe: $sensor_config_path"
-    run_as_runtime /usr/bin/test -r "$sensor_config_path" || die "runtime user cannot read sensor configuration: $sensor_config_path"
-  fi
-}
 git_check() {
   [[ "$(run_as_runtime /usr/bin/git -C "$project_dir" rev-parse --is-inside-work-tree)" == "true" ]] || die "project is not a Git worktree"
   [[ "$(run_as_runtime /usr/bin/git -C "$project_dir" branch --show-current)" == "main" ]] || die "project must be on main"
@@ -2197,40 +2385,6 @@ code_check() {
   else
     git_check
   fi
-}
-
-cleanup_manifest_hash() {
-  local manifest="$1" wanted="$2"
-  /usr/bin/python3 - "$manifest" "$wanted" <<'PY'
-import json
-import sys
-
-manifest_path, wanted_path = sys.argv[1:]
-with open(manifest_path, encoding="utf-8") as handle:
-    manifest = json.load(handle)
-for entry in manifest.get("files", []):
-    if entry.get("path") == wanted_path:
-        print(entry.get("sha256", ""))
-        break
-PY
-}
-
-validate_cleanup_artifact() {
-  (( release_mode == 1 )) || die "cleanup timer installation requires immutable release mode"
-  local manifest="$project_dir/manifest.json" path expected actual
-  [[ -f "$manifest" && ! -L "$manifest" ]] || die "cleanup artifact manifest is missing"
-  for path in \
-    scripts/reap-tmp-artifacts.sh \
-    systemd/$CLEANUP_SERVICE_UNIT \
-    systemd/$CLEANUP_TIMER_UNIT; do
-    [[ -f "$project_dir/$path" && ! -L "$project_dir/$path" ]] || die "cleanup artifact is missing: $path"
-    expected="$(cleanup_manifest_hash "$manifest" "$path")"
-    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "cleanup artifact is not listed in the release manifest: $path"
-    actual="$(/usr/bin/sha256sum "$project_dir/$path" | /usr/bin/cut -d' ' -f1)"
-    [[ "$actual" == "$expected" ]] || die "cleanup artifact manifest hash mismatch: $path expected=$expected actual=$actual"
-  done
-  /usr/bin/grep -Fq 'BRIDGE_CURRENT_RELEASE_DIR' "$project_dir/systemd/$CLEANUP_SERVICE_UNIT" || die "cleanup service is not release-pointer bound"
-  /usr/bin/grep -Fq 'scripts/reap-tmp-artifacts.sh' "$project_dir/systemd/$CLEANUP_SERVICE_UNIT" || die "cleanup service does not invoke the packaged reaper"
 }
 
 rollback_cleanup_timer() {
@@ -2294,42 +2448,12 @@ install_cleanup_timer() {
   "$systemctl_cmd" daemon-reload || die "cleanup timer daemon-reload failed"
   "$systemctl_cmd" enable "$CLEANUP_TIMER_UNIT" || die "cleanup timer enable failed"
   "$systemctl_cmd" start "$CLEANUP_TIMER_UNIT" || die "cleanup timer start failed"
-  "$systemctl_cmd" is-enabled --quiet "$CLEANUP_TIMER_UNIT" || die "cleanup timer is not enabled"
-  local active_state schedule
-  active_state="$($systemctl_cmd show "$CLEANUP_TIMER_UNIT" --property=ActiveState --value)"
-  [[ "$active_state" == active ]] || die "cleanup timer is not active: $active_state"
-  schedule="$($systemctl_cmd show "$CLEANUP_TIMER_UNIT" --property=TimersCalendar --value)"
-  [[ -n "$schedule" && "$schedule" != "n/a" ]] || die "cleanup timer schedule is missing"
-  for unit in "$CLEANUP_SERVICE_UNIT" "$CLEANUP_TIMER_UNIT"; do
-    local expected_hash actual_hash
-    expected_hash="$(/usr/bin/sed -e "s/BRIDGE_USER/${runtime_user}/g" "$project_dir/systemd/$unit" | /usr/bin/sha256sum | /usr/bin/cut -d' ' -f1)"
-    actual_hash="$(/usr/bin/sha256sum "$systemd_dir/$unit" | /usr/bin/cut -d' ' -f1)"
-    [[ "$expected_hash" == "$actual_hash" ]] || die "installed cleanup unit hash mismatch: $unit"
-  done
+  local schedule
+  verify_installed_cleanup_timer
   cleanup_timer_completed=1
   echo "cleanup timer installed and verified schedule=$schedule"
 }
 
-assert_service_active() {
-  local unit="$1" active_state sub_state
-  if ! "$systemctl_cmd" is-active --quiet "$unit"; then
-    echo "service is not active: $unit" >&2
-    return 1
-  fi
-  if "$systemctl_cmd" is-failed --quiet "$unit"; then
-    echo "service is failed: $unit" >&2
-    return 1
-  fi
-  if ! active_state="$("$systemctl_cmd" show "$unit" --property=ActiveState --value)" \
-    || ! sub_state="$("$systemctl_cmd" show "$unit" --property=SubState --value)"; then
-    echo "service state could not be read: $unit" >&2
-    return 1
-  fi
-  if [[ "$active_state" != active || "$sub_state" != running ]]; then
-    echo "service is not stably running: $unit state=$active_state/$sub_state" >&2
-    return 1
-  fi
-}
 assert_service_ready_for_rollout() {
   local unit="$1" active_state sub_state
   active_state="$($systemctl_cmd show "$unit" --property=ActiveState --value)"
@@ -2531,30 +2655,6 @@ PY
     echo "persisted converged rollout inventory for already-absent retired health service"
   fi
   record_phase HEALTH_STATE_RETIRED
-}
-
-verify_remote_mcp_after_start() {
-  (( remote_mcp_installed )) || return 0
-  if (( remote_mcp_enabled )) && [[ -f "$current_pointer/src/mcp/http.ts" ]]; then
-    "$systemctl_cmd" is-active --quiet "$remote_mcp_unit"
-  else
-    ! "$systemctl_cmd" is-active --quiet "$remote_mcp_unit"
-  fi
-}
-
-verify_legacy_outward_after_start() {
-  (( release_mode == 1 )) || return 0
-  [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]] || return 0
-  local worker="agent-bridge-outward-capacity.service"
-  if [[ -f "$current_pointer/scripts/install-outward-capacity.sh" ]]; then
-    [[ -f "$systemd_unit_dir/$worker" && ! -L "$systemd_unit_dir/$worker" ]] ||
-      { echo "legacy outward capacity unit missing after activation" >&2; return 1; }
-    "$systemctl_cmd" is-active --quiet "$worker" ||
-      { echo "legacy outward capacity worker did not start" >&2; return 1; }
-  elif "$systemctl_cmd" is-active --quiet "$worker"; then
-    echo "legacy outward capacity worker remained active after rollback" >&2
-    return 1
-  fi
 }
 
 restore_previous_release_and_start() {
@@ -3667,22 +3767,7 @@ journal_since="$(/usr/bin/date -u '+%Y-%m-%d %H:%M:%S UTC')"
 start_attempted=1
 record_phase SERVICES_STARTING
 restart_boundary="$(/usr/bin/date -u '+%Y-%m-%dT%H:%M:%S.%3NZ')"
-unfence_sqlite_files
-"$systemctl_cmd" start "${units[@]}"
-for unit in "${units[@]}"; do assert_service_active "$unit"; done
-services_started=1
-if (( smoke_delay > 0 )); then /usr/bin/sleep "$smoke_delay"; fi
-verify_legacy_outward_after_start || die "legacy outward capacity worker acceptance failed"
-verify_remote_mcp_after_start || die "remote MCP service acceptance failed"
-journal_args=()
-for unit in "${units[@]}"; do journal_args+=(-u "$unit"); done
-startup_errors="$("$journalctl_cmd" --since "$journal_since" --priority err --no-pager "${journal_args[@]}" 2>&1)" || die "journal smoke command failed"
-[[ -z "$startup_errors" || "$startup_errors" == "-- No entries --" ]] || die "startup journal smoke found errors: $startup_errors"
-for unit in "${units[@]}"; do
-  assert_service_active "$unit"
-  current_restarts="$("$systemctl_cmd" show "$unit" --property=NRestarts --value)"
-  [[ "$current_restarts" =~ ^[0-9]+$ && "$current_restarts" == "${restart_baseline[$unit]}" ]] || die "service restarted or crash-looped during smoke: $unit"
-done
+start_and_smoke_rollout_services
 run_db_tool validate --restart-boundary "$restart_boundary" --evidence - "${db_args[@]}" > "$artifact_dir/post-start-evidence.json"
 hash_evidence_file "$artifact_dir/post-start-evidence.json"
 acceptance_args=(--before "$artifact_dir/preflight-evidence.json" --after "$artifact_dir/post-start-evidence.json" --reconciliation-evidence "$artifact_dir/reconciliation-evidence.json" --output "$artifact_dir/acceptance-evidence.json")

@@ -597,3 +597,60 @@ print("actual descriptor restore and stale-sidecar refusal verified")
         root], { stdio: "ignore", timeout: 8_000 });
     }
   }, 35_000);
+
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "requires an existing nonzero UID for the fixed managed runtime profile",
+  () => {
+    const root = mkdtempSync(join("/tmp", "bridge-managed-runtime-identity-"));
+    const program = String.raw`
+import importlib.util, os, pathlib, pwd, sys, uuid
+root=pathlib.Path(sys.argv[1]); runtime_uid=int(sys.argv[3])
+assert root.resolve()==root and root.parent==pathlib.Path("/tmp") and root.name.startswith("bridge-managed-runtime-identity-")
+assert os.geteuid()==0 and runtime_uid!=0
+spec=importlib.util.spec_from_file_location("agent_bridge_deploy",sys.argv[2])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+runtime=pwd.getpwuid(runtime_uid).pw_name
+releases=root/"releases"; releases.mkdir(); previous=releases/("1"*40); previous.mkdir()
+current=releases/"current"; current.symlink_to(previous.name)
+backup=root/"backup"; backup.mkdir(); logs=root/"logs"; logs.mkdir(); db=root/"fixture.sqlite"; db.touch()
+config=root/"rollout.conf"
+values={"release_root":str(releases),"current_pointer":str(current),"environment":"fixture","runtime_user":runtime,"node_bin":str(pathlib.Path("/usr/bin/true").resolve()),"backup_dir":str(backup),"log_dir":str(logs),"release_stage_sha256":"0"*64}
+values.update({pin:"0"*64 for _,_,pin in m.HELPER_REFRESH_MAP})
+def write(user):
+    values["runtime_user"]=user
+    config.write_text("".join(f"{key}={value}"+chr(10) for key,value in values.items())+"unit=agent-bridge-interactive.service"+chr(10)+f"database={db}"+chr(10))
+    config.chmod(0o600)
+def refused(user):
+    write(user)
+    try: m.read_transaction_profile(config)
+    except m.RolloutReceiptError as error: assert "managed runtime account must exist and be nonroot" in str(error)
+    else: raise AssertionError("invalid managed runtime identity was accepted")
+write(runtime)
+assert m.read_transaction_profile(config)["values"]["runtime_user"]==runtime
+refused("root")
+absent="bridge-no-user-"+uuid.uuid4().hex[:8]
+try: pwd.getpwnam(absent)
+except KeyError: pass
+else: raise AssertionError("generated missing account already exists")
+refused(absent)
+# Test a UID-zero alias without creating or editing a real host account.
+lookup=m.pwd.getpwnam
+try:
+    m.pwd.getpwnam=lambda user: lookup("root") if user=="fixture-root-alias" else lookup(user)
+    refused("fixture-root-alias")
+finally: m.pwd.getpwnam=lookup
+print("managed profile nonzero UID accepted; root, missing and UID-zero alias refused")
+`;
+    try {
+      const result = spawnSync("sudo", ["-n", "/usr/bin/python3", "-B", "-c", program,
+        root, join(process.cwd(), "scripts/agent-bridge-deploy.py"), String(process.getuid!())],
+      { encoding: "utf8", timeout: 15_000 });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("managed profile nonzero UID accepted; root, missing and UID-zero alias refused");
+      console.info(result.stdout.trim());
+    } finally {
+      spawnSync("sudo", ["-n", "/usr/bin/python3", "-B", "-c",
+        "import pathlib,shutil,sys;p=pathlib.Path(sys.argv[1]);assert p.parent==pathlib.Path('/tmp') and p.name.startswith('bridge-managed-runtime-identity-') and p.resolve()==p;shutil.rmtree(p)",
+        root], { stdio: "ignore", timeout: 8_000 });
+    }
+  }, 25_000);
