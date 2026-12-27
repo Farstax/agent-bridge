@@ -53,7 +53,7 @@ const RELEASE_LOCKED_ACP_REGISTRY_ENTRIES: Readonly<Partial<Record<ProviderId, A
   codex: {
     id: "codex-acp",
     name: "Codex",
-    version: "2.16.1",
+    version: "2.18.0",
     description: "ACP adapter for OpenAI's coding assistant",
     repository: "https://github.com/agentclientprotocol/codex-acp",
     authors: ["OpenAI", "JetBrains s.r.o", "Zed Industries"],
@@ -61,21 +61,21 @@ const RELEASE_LOCKED_ACP_REGISTRY_ENTRIES: Readonly<Partial<Record<ProviderId, A
     license_url: "https://github.com/agentclientprotocol/codex-acp/blob/main/LICENSE",
     distribution: {
       npx: {
-        package: "@agentclientprotocol/codex-acp@2.16.1",
+        package: "@agentclientprotocol/codex-acp@2.18.0",
       },
     },
   },
   claude: {
     id: "claude-acp",
     name: "Claude Agent",
-    version: "0.118.1",
+    version: "0.120.1",
     description: "ACP adapter for the Claude Agent SDK",
     repository: "https://github.com/agentclientprotocol/claude-agent-acp",
     license: "Apache-2.0",
-    license_url: "https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.118.1/LICENSE",
+    license_url: "https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.120.1/LICENSE",
     distribution: {
       npx: {
-        package: "@agentclientprotocol/claude-agent-acp@0.118.1",
+        package: "@agentclientprotocol/claude-agent-acp@0.120.1",
       },
     },
   },

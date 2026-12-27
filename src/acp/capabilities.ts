@@ -3,7 +3,7 @@ import { PROTOCOL_VERSION, type ClientCapabilities, type InitializeRequest } fro
 /** Draft ACP subagent-session extension supported by the pinned codex-acp adapter. */
 type SubagentAwareClientCapabilities = ClientCapabilities & {
   subagents?: Record<string, never>;
-  session?: { notices?: Record<string, never> };
+  session?: { notices?: Record<string, never>; tokenUsage?: Record<string, never> };
 };
 
 /**
@@ -15,13 +15,15 @@ type SubagentAwareClientCapabilities = ClientCapabilities & {
  * truthfully advertises that Bridge can receive the adapter's structured
  * native subagent lifecycle extension. `session.notices` makes supported
  * provider advisories typed diagnostics rather than assistant text.
+ * `session.tokenUsage` makes agents stream per-call `token_usage` updates, the
+ * only per-turn consumption source now that PromptResponse.usage is gone.
  * These fields remain generic ACP plumbing,
  * not provider policy.
  */
 export const BRIDGE_ACP_CLIENT_CAPABILITIES: SubagentAwareClientCapabilities = {
   plan: {},
   subagents: {},
-  session: { notices: {} },
+  session: { notices: {}, tokenUsage: {} },
 };
 
 export const BRIDGE_ACP_CLIENT_INFO = {

@@ -424,7 +424,7 @@ describe("ACP core client", () => {
     ])).rejects.toBe(cause);
   });
 
-  it("takes turn consumption from PromptResponse.usage and keeps context usage separate", async () => {
+  it("takes turn consumption from token_usage updates and keeps context usage separate", async () => {
     const result = await runAcpTurn({
       peer: createFakeAcpAgent(),
       cwd: process.cwd(),

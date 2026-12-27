@@ -4,10 +4,10 @@ Agent Bridge uses Agent Client Protocol (ACP) v1 as the canonical inward
 provider-runtime contract for providers that have completed ACP migration.
 This is not a second agent runtime and not a proprietary wrapper around ACP.
 
-Pinned SDK: `@agentclientprotocol/sdk@2.15.0` (stable ACP v1 entry point).
-Pinned Codex ACP adapter: `@agentclientprotocol/codex-acp@2.16.1`
+Pinned SDK: `@agentclientprotocol/sdk@2.16.1` (stable ACP v1 entry point).
+Pinned Codex ACP adapter: `@agentclientprotocol/codex-acp@2.18.0`
 (maintained implementation; bundled in the active Agent Bridge release).
-Pinned Claude ACP adapter: `@agentclientprotocol/claude-agent-acp@0.118.1`
+Pinned Claude ACP adapter: `@agentclientprotocol/claude-agent-acp@0.120.1`
 (official Registry distribution; bundled in the active Agent Bridge release).
 Pinned Grok ACP distribution: `@xai-official/grok@1.0.116` (`grok agent stdio`;
 official Registry `grok-build` 1.0.116). The package bin symlink is rewritten
@@ -119,7 +119,7 @@ CODEX_ACP_ARGS=...                  # optional extra adapter argv
 ```
 
 The pinned adapter ships with the Agent Bridge release as
-`@agentclientprotocol/codex-acp@2.16.1`. Fresh managed installation and
+`@agentclientprotocol/codex-acp@2.18.0`. Fresh managed installation and
 source `npm install` both obtain it. Execution, doctor, health, qualification,
 and runtime inspection resolve the same launchable artifact:
 
@@ -139,7 +139,7 @@ CLAUDE_ACP_COMMAND=...              # optional override of the bundled adapter
 CLAUDE_ACP_ARGS=...                 # optional extra adapter argv
 ```
 
-The release owns `@agentclientprotocol/claude-agent-acp@0.118.1` and resolves
+The release owns `@agentclientprotocol/claude-agent-acp@0.120.1` and resolves
 the default executable as
 `$BRIDGE_CURRENT_RELEASE_DIR/node_modules/.bin/claude-agent-acp`. Session
 mode stays `default` for safe and trusted runs because Agent Bridge answers
@@ -232,6 +232,16 @@ carries partial text. The durable Run becomes `run.cancelled` (reason
 conversation can resume it, and the input message is retired (not requeued)
 since the provider already consumed it. This is a distinct path from Bridge's
 own `/stop`, which kills the child process instead.
+
+## Per-turn token usage
+
+ACP SDK 2.16 removed `PromptResponse.usage`. Bridge advertises
+`session.tokenUsage` and sums the turn's live `token_usage` updates across the
+root session and its subagent sessions. If an agent sends none, it falls back
+to the change in the root session's `usage_update.cumulativeUsage` (running
+totals are subtracted, never added; a lower value is a reset and yields
+unknown). With neither source, usage is unknown, never zero.
+`usage_update.used/size` stays separate context-window occupancy.
 
 ## Replay and delivery
 

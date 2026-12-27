@@ -191,7 +191,11 @@ describe("Workstream ACP configuration at the Core boundary", () => {
             sessionId: ctx.params.sessionId,
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } },
           });
-          return { stopReason: "end_turn", usage: { inputTokens: 11, outputTokens: 7 } };
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: { sessionUpdate: "token_usage", usage: { totalTokens: 18, inputTokens: 11, outputTokens: 7 } },
+          });
+          return { stopReason: "end_turn" };
         });
       const result = await runAcpTurn({
         peer, cwd, ...ids, existingAcpSessionId: null, prompt: request.prompt,
