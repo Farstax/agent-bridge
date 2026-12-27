@@ -129,12 +129,25 @@ jobs:
           NODE_OPTIONS: "--max-old-space-size=3072"
           AGENT_BRIDGE_QUALIFY_SCOPE: static
 
+  # Build and exercise the same extracted archive as the release workflow,
+  # but do not repeat CI qualification or upload a publishable artifact.
+  archive-smoke:
+    name: Release archive smoke
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    uses: ./.github/workflows/release-artifact.yml
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    with:
+      smoke_only: true
+
   # Required check and release-reuse evidence. Runs even when a dependency
   # failed, was cancelled or was skipped, and fails closed unless every
   # expected qualification job succeeded.
   test:
     name: Test & Typecheck
-    needs: [test-shard, nspawn-qualification, static]
+    needs: [test-shard, nspawn-qualification, static, archive-smoke]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
@@ -144,7 +157,7 @@ jobs:
         run: |
           node -e '
             const needs = JSON.parse(process.env.NEEDS_JSON || "{}");
-            const bad = ["test-shard", "nspawn-qualification", "static"].filter((job) => needs[job]?.result !== "success");
+            const bad = ["test-shard", "nspawn-qualification", "static", "archive-smoke"].filter((job) => needs[job]?.result !== "success");
             if (bad.length) {
               console.error("qualification incomplete: " + bad.map((job) => job + "=" + (needs[job]?.result ?? "missing")).join(", "));
               process.exit(1);

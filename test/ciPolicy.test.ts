@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import { createCiFixture } from "./support/ciFixture.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -55,6 +56,31 @@ describe("CI qualification ownership policy", () => {
     expect(releaseArtifact).toContain("push:");
     expect(releaseArtifact).toContain("branches: [main]");
     expect(releaseArtifact).not.toContain("pull_request:");
+  });
+
+  it("reuses the release archive smoke on the exact PR head without publishing or repeating qualification", () => {
+    const ci = parse(readFixtureFile(".github/workflows/ci.yml"));
+    const release = parse(readFixtureFile(".github/workflows/release-artifact.yml"));
+    expect(ci.jobs["archive-smoke"]).toMatchObject({
+      if: ci.jobs.static.if,
+      uses: "./.github/workflows/release-artifact.yml",
+      with: { smoke_only: true },
+    });
+    expect(release.on.workflow_call.inputs.smoke_only).toMatchObject({ type: "boolean", required: true });
+    const steps = release.jobs.build.steps;
+    const step = (name: string) => steps.find((candidate: { name?: string }) => candidate.name === name);
+    expect(step("Checkout the exact event head").with.ref).toBe(ci.jobs.static.steps[0].with.ref);
+    expect(step("Verify the exact event head").env.EXPECTED_SHA).toBe(ci.jobs.static.steps[1].env.EXPECTED_SHA);
+    for (const name of ["Install offline recovery integration runtime", "Run real offline recovery isolation test",
+      "Run repository qualification gate", "Reuse successful exact-commit main release qualification", "Reuse exact-tree successful PR qualification"]) {
+      expect(step(name).if).toContain("!inputs.smoke_only");
+    }
+    for (const name of ["Compile runtime", "Export immutable host-component registry data", "Retain production dependencies only", "Assemble and hash release artifact"]) {
+      expect(step(name).if).toBeUndefined();
+    }
+    expect(step("Upload qualified release artifact").if).toBe("${{ !inputs.smoke_only && github.event_name != 'pull_request' }}");
+    expect(release.permissions).toEqual({ contents: "read", actions: "read", "pull-requests": "read" });
+    expect(release.on.pull_request_target).toBeUndefined();
   });
 
   it("keeps hosted PR CI at the two-worker default because four workers failed 2 of 5 exact-SHA runs (#1318)", () => {
