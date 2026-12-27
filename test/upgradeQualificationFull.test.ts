@@ -47,12 +47,12 @@ exit 97
 
       script(claude, `
 printf '%s\n' "$0 $*" >> "${qualificationLog}"
-if [ "\${1:-}" = --version ]; then echo '@agentclientprotocol/claude-agent-acp 0.118.1'; exit 0; fi
+if [ "\${1:-}" = --version ]; then echo '@agentclientprotocol/claude-agent-acp 0.120.1'; exit 0; fi
 exec "${process.execPath}" "${join(process.cwd(), "node_modules/tsx/dist/cli.mjs")}" "${join(process.cwd(), "test/support/fakeAcpAgent.ts")}"
 `);
       script(codex, `
 printf '%s\n' "$0 $*" >> "${qualificationLog}"
-if [ "\${1:-}" = --version ]; then echo '@agentclientprotocol/codex-acp 2.16.1'; exit 0; fi
+if [ "\${1:-}" = --version ]; then echo '@agentclientprotocol/codex-acp 2.18.0'; exit 0; fi
 exec "${process.execPath}" "${join(process.cwd(), "node_modules/tsx/dist/cli.mjs")}" "${join(process.cwd(), "test/support/fakeAcpAgent.ts")}"
 `);
       script(agy, `
@@ -155,8 +155,8 @@ exit 97
         providers?: Record<string, { overall?: string; providerVersion?: string }>;
       };
       expect(evidence.providers).toMatchObject({
-        claude: { overall: "pass", providerVersion: "0.118.1" },
-        codex: { overall: "pass", providerVersion: "2.16.1" },
+        claude: { overall: "pass", providerVersion: "0.120.1" },
+        codex: { overall: "pass", providerVersion: "2.18.0" },
         agy: { overall: "pass", providerVersion: "1.6.4" },
         cursor: { overall: "pass", providerVersion: "2026.11.22-e9042b2" },
       });

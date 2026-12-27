@@ -108,9 +108,9 @@ exec "${process.execPath}" --import tsx "${fixture}"
   it("locks the official Registry distribution and selects it for execution", () => {
     expect(getLockedAcpRegistryEntry("claude")).toEqual(expect.objectContaining({
       id: "claude-acp",
-      version: "0.118.1",
+      version: "0.120.1",
       distribution: {
-        npx: { package: "@agentclientprotocol/claude-agent-acp@0.118.1" },
+        npx: { package: "@agentclientprotocol/claude-agent-acp@0.120.1" },
       },
     }));
     expect(getAcpProviderPolicy("claude")).toBe(claudeAcpPolicy);
@@ -120,7 +120,7 @@ exec "${process.execPath}" --import tsx "${fixture}"
       executable: "/opt/agent-bridge/node_modules/.bin/claude-agent-acp",
       args: [],
       versionArgs: ["--version"],
-      runtimeIdentity: expect.stringMatching(/^acp:claude-acp@0\.118\.1:[a-f0-9]{64}$/),
+      runtimeIdentity: expect.stringMatching(/^acp:claude-acp@0\.120\.1:[a-f0-9]{64}$/),
       toolFree: true,
       provisionalAnswers: true,
     }));
