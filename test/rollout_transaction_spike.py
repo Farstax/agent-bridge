@@ -16,7 +16,8 @@ def kill():
 
 def role(db):
     p=db.parent.stat()
-    return {"databaseIndex":0,"role":"interactive","mode":stat.S_IMODE(db.stat().st_mode),"parentDevice":p.st_dev,"parentInode":p.st_ino,
+    return {"databaseIndex":0,"role":"interactive","path":str(db),"mode":stat.S_IMODE(db.stat().st_mode),
+            "databaseUid":db.stat().st_uid,"databaseGid":db.stat().st_gid,"parentDevice":p.st_dev,"parentInode":p.st_ino,
             "parentMode":stat.S_IMODE(p.st_mode),"parentUid":p.st_uid,"parentGid":p.st_gid}
 
 def make_db(p):
@@ -34,7 +35,7 @@ def crash_publish(root, lock, record, before):
         rename(*args,**kwargs)
         kill()
     with ReceiptStore(root,(lock,)) as s, patch("rollout_transaction.os.rename",stop):
-        s.begin(OLD,NEW,DIGEST,[record])
+        s.begin(OLD,NEW,DIGEST,[record],["agent-bridge-bot.service"])
 
 def contend(root,lock,queue):
     try:
@@ -72,7 +73,7 @@ class ReceiptTests(unittest.TestCase):
         self.db.touch(mode=0o600)
     def tearDown(self): self.tmp.cleanup()
     def store(self): return ReceiptStore(self.root,(self.lock,))
-    def begin(self,s): return s.begin(OLD,NEW,DIGEST,[role(self.db)])
+    def begin(self,s): return s.begin(OLD,NEW,DIGEST,[role(self.db)],["agent-bridge-bot.service"])
     def test_first_publication_sigkill(self):
         for before in (True,False):
             p=mp.Process(target=crash_publish,args=(self.root,self.lock,role(self.db),before))
@@ -122,7 +123,7 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(ReceiptError): recover_parent_mode(self.db.parent,{**r,"parentInode":r["parentInode"]+1})
     def test_malformed_evidence_closed(self):
         with self.store() as s:
-            with self.assertRaises(ReceiptError): s.begin(OLD,NEW,DIGEST,[{**role(self.db),"role":"../secret"}])
+            with self.assertRaises(ReceiptError): s.begin(OLD,NEW,DIGEST,[{**role(self.db),"role":"../secret"}],["agent-bridge-bot.service"])
             self.begin(s)
             with self.assertRaises(ReceiptError): s.require_no_pending()
             s.path.write_bytes(b"x"*17000)
@@ -197,7 +198,7 @@ sys.settrace(trace);runpy.run_path(p,run_name='__main__')
             s.advance("contained");s.advance("backed_up",DIGEST);s.advance("switching");s.advance("verifying")
             s.accept(NEW);self.assertEqual(s.read()["activeCommit"],NEW);self.assertIsNone(s.recovery())
             with self.assertRaises(ReceiptError): s.accept(OLD,rolled_back=True)
-            with self.assertRaises(ReceiptError): s.begin(OLD,NEW,DIGEST,[role(self.db)])
+            with self.assertRaises(ReceiptError): s.begin(OLD,NEW,DIGEST,[role(self.db)],["agent-bridge-bot.service"])
 
 if __name__=="__main__":
     unittest.main(verbosity=2)

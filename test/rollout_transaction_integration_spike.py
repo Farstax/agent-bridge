@@ -1,5 +1,8 @@
 """Non-publishing integration spike. Run only via unshare -Ur, never host root."""
 import multiprocessing as mp
+import json
+import hashlib
+import shutil
 import os
 from pathlib import Path
 import signal
@@ -9,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from support.rollout_transaction_fixture import FixtureOwner, OLD, NEW, ReceiptError, FixtureFailure
-from rollout_transaction import validate
+from rollout_transaction import validate, public_slot
 
 
 def kill():
@@ -75,12 +78,75 @@ class IntegrationTests(unittest.TestCase):
         from uuid import uuid4
         receipt = {"version": 1, "transactionId": str(uuid4()), "phase": "draining",
                    "previousCommit": OLD, "candidateCommit": NEW,
-                   "artifactSha256": self.owner.archive_digest, "roles": self.owner.inventory(),
+                   "artifactSha256": self.owner.archive_digest, "roles": [public_slot(r) for r in self.owner.inventory()],
+                   "precontainmentManifestSha256": "0"*64,
                    "backupManifestSha256": None, "activeCommit": None, "acceptedAt": None, "outcome": None}
         self.assertEqual(validate(receipt), receipt)
         for roles in (list(reversed(receipt["roles"])),
                       [receipt["roles"][0], {**receipt["roles"][1], "databaseIndex": 0}]):
             with self.assertRaises(ReceiptError): validate({**receipt, "roles": roles})
+
+    def test_public_receipt_exposes_only_opaque_slots_and_digest(self):
+        self.crash("migrated")
+        with self.owner.store() as store:
+            receipt = store.read()
+            self.assertEqual([set(role) for role in receipt["roles"]],
+                             [{"databaseIndex", "role"}, {"databaseIndex", "role"}])
+            self.assertIn("precontainmentManifestSha256", receipt)
+            manifest = store.private_manifest()
+            self.assertEqual([slot["path"] for slot in manifest["roles"]], list(map(str, self.owner.databases)))
+            self.assertEqual(manifest["units"], self.owner.units)
+            private = store.private_directory / (receipt["transactionId"] + ".json")
+            self.assertEqual(private.stat().st_mode & 0o7777, 0o600)
+            self.assertEqual(private.parent.stat().st_mode & 0o7777, 0o700)
+            self.assertEqual(store.path.stat().st_mode & 0o7777, 0o644)
+            self.assertEqual(hashlib.sha256(private.read_bytes()).hexdigest(), receipt["precontainmentManifestSha256"])
+            self.assertNotIn(str(self.owner.root), store.path.read_text())
+            self.assertNotIn(self.owner.units[0], store.path.read_text())
+
+    def test_private_manifest_required_before_first_public_receipt(self):
+        # Real private write may fail before its durability barrier. No public
+        # gate or containment can be published by this invocation.
+        with patch("rollout_transaction.fsync_directory", side_effect=OSError("private sync failed")):
+            with patch.object(self.owner.service, "contain", side_effect=AssertionError("unexpected containment")):
+                with self.assertRaisesRegex(OSError, "private sync failed"):
+                    self.owner.run()
+        self.assertIsNone(self.read())
+        self.assertTrue(self.owner.service.marker.exists())
+        self.assert_release(OLD, False)
+
+    def test_missing_corrupt_or_mismatched_private_manifest_refuses_before_effect(self):
+        self.crash("migrated")
+        receipt = self.read()
+        with self.owner.store() as store:
+            private = store.private_directory / (receipt["transactionId"] + ".json")
+            public = store.path
+        original, original_public = private.read_bytes(), public.read_bytes()
+        for defect in ("missing", "corrupt", "world-readable", "different-transaction", "different-unit", "different-path"):
+            with self.subTest(defect=defect):
+                private.write_bytes(original); private.chmod(0o600); public.write_bytes(original_public)
+                if defect == "missing": private.unlink()
+                elif defect == "corrupt": private.write_bytes(b"{}")
+                elif defect == "world-readable": private.chmod(0o644)
+                else:
+                    # Digest matches these private bytes but exact transaction
+                    # or fixed-profile authority does not. Simulates a mixed
+                    # owner record, not an unprivileged writer modifying root files.
+                    data = json.loads(original)
+                    if defect == "different-transaction": data["transactionId"] = "00000000-0000-0000-0000-000000000000"
+                    elif defect == "different-unit": data["units"] = ["other.service"]
+                    else: data["roles"][0]["path"] = str(self.owner.root / "other.sqlite")
+                    private.write_text(json.dumps(data))
+                    value = json.loads(original_public)
+                    value["precontainmentManifestSha256"] = hashlib.sha256(private.read_bytes()).hexdigest()
+                    public.write_text(json.dumps(value))
+                with patch.object(self.owner.service, "contain", side_effect=AssertionError("unexpected containment")):
+                    with self.assertRaises(ReceiptError): self.owner.run()
+                self.assert_release(OLD, True)
+                self.assertEqual(self.read()["phase"], "switching")
+        private.write_bytes(original); private.chmod(0o600); public.write_bytes(original_public)
+        self.assertEqual(self.owner.run(), "recovered")
+        self.assert_release(OLD, False)
 
     def test_deploy_and_same_commit_noop(self):
         self.assertEqual(self.owner.run(), "deployed")
@@ -171,10 +237,17 @@ class IntegrationTests(unittest.TestCase):
 
     def test_owner_sigkill_after_accept_never_restores_new_work(self):
         self.crash("accepted")
-        self.assertEqual(self.read()["phase"], "accepted")
+        receipt = self.read()
+        self.assertEqual(receipt["phase"], "accepted")
         with sqlite3.connect(self.owner.databases[0]) as connection:
             connection.execute("INSERT INTO work(id,value) VALUES(2,'after accepted')")
+        # Accepted is terminal: retention may remove private recovery evidence;
+        # absence cannot trigger a restore or invalidate the accepted state.
+        with self.owner.store() as store:
+            (store.private_directory / (receipt["transactionId"] + ".json")).unlink()
+        shutil.rmtree(self.owner.backup_dir(receipt))
         self.assertEqual(self.owner.run(), "no_op")
+        self.assertEqual(self.read(), receipt)
         with sqlite3.connect(self.owner.databases[0]) as connection:
             self.assertEqual(connection.execute("SELECT value FROM work WHERE id=2").fetchone(), ("after accepted",))
 

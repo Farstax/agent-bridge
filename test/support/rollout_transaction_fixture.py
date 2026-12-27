@@ -160,6 +160,8 @@ class FixtureOwner:
         self.current = self.releases / "current"
         self.databases = tuple(root / "var/lib/agent-bridge" / name for name in
                                ("interactive.sqlite", "autonomy.sqlite"))
+        self.units = ["agent-bridge-bot.service", "agent-bridge-outward-capacity.service",
+                      "agent-bridge-control-plane-agent.service"]
         self.backups = root / "var/lib/agent-bridge-backups"
         self.service = FakeServices(root)
         self.fail_migration = False
@@ -206,11 +208,29 @@ class FixtureOwner:
             info, parent = db.lstat(), db.parent.lstat()
             if not stat.S_ISREG(info.st_mode) or not stat.S_ISDIR(parent.st_mode):
                 raise FixtureFailure("unsafe fixture database inventory")
-            result.append({"databaseIndex": index, "role": "interactive",
+            result.append({"databaseIndex": index, "role": "interactive", "path": str(db),
+                           "databaseUid": info.st_uid, "databaseGid": info.st_gid,
                            "mode": stat.S_IMODE(info.st_mode), "parentDevice": parent.st_dev,
                            "parentInode": parent.st_ino, "parentMode": stat.S_IMODE(parent.st_mode),
                            "parentUid": parent.st_uid, "parentGid": parent.st_gid})
         return result
+
+    def private_inventory(self, store):
+        manifest = store.private_manifest()
+        if manifest["units"] != self.units or len(manifest["roles"]) != len(self.databases):
+            raise ReceiptError("private inventory differs from fixed profile")
+        for index, (db, role) in enumerate(zip(self.databases, manifest["roles"], strict=True)):
+            if role["databaseIndex"] != index or role["role"] != "interactive" or role["path"] != str(db):
+                raise ReceiptError("physical inventory differs from fixed profile")
+            info, parent = db.lstat(), db.parent.lstat()
+            if (not stat.S_ISREG(info.st_mode) or not stat.S_ISDIR(parent.st_mode)
+                    or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) !=
+                       (role["databaseUid"], role["databaseGid"], role["mode"])
+                    or (parent.st_dev, parent.st_ino, parent.st_uid, parent.st_gid) !=
+                       (role["parentDevice"], role["parentInode"], role["parentUid"], role["parentGid"])
+                    or stat.S_IMODE(parent.st_mode) not in (role["parentMode"], role["parentMode"] & ~0o222)):
+                raise ReceiptError("physical owner or metadata changed")
+        return manifest["roles"]
 
     def backup_dir(self, receipt):
         return self.backups / receipt["transactionId"]
@@ -284,11 +304,10 @@ class FixtureOwner:
     def rollback(self, store):
         receipt = store.read()
         previous = receipt["previousCommit"]
+        roles = self.private_inventory(store)
         if not self.service.contain():
             raise FixtureFailure("cannot contain fixture holders for recovery")
-        for index, (db, role) in enumerate(zip(self.databases, receipt["roles"], strict=True)):
-            if role["databaseIndex"] != index or role["role"] != "interactive":
-                raise ReceiptError("physical inventory differs from fixed profile")
+        for db, role in zip(self.databases, roles, strict=True):
             recover_parent_mode(db.parent, role)
         if store.recovery() == "restore_backups":
             self.restore_backup(receipt)
@@ -321,7 +340,8 @@ class FixtureOwner:
                 if not self.service.healthy(self, NEW):
                     raise FixtureFailure("same-target health failed")
                 return "no_op"
-            store.begin(previous, NEW, self.archive_digest, self.inventory())
+            store.begin(previous, NEW, self.archive_digest, self.inventory(), self.units)
+            self.private_inventory(store)
             if not self.service.contain():
                 # No offline mutation was attempted. Preserve admitted holder.
                 if not self.service.healthy(self, previous):
