@@ -1051,6 +1051,125 @@ def managed_transaction_owner():
             yield owner,rollout_fd
 
 
+def managed_inventory_source(release: Path) -> Path:
+    # Only a manifest-validated immutable artifact reaches this check. Never
+    # source a pre-floor helper: those execute the rollout at top level.
+    helper = release / "scripts/rollout-agent-bridge.sh"
+    # Staging validates manifest contents and immutability. Executing root
+    # source additionally requires actual owned, non-writable regular paths.
+    for directory in (release, helper.parent):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o222:
+            raise RolloutReceiptError("unsafe managed inventory source directory")
+    info = helper.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o222:
+        raise RolloutReceiptError("unsafe managed inventory source")
+    with helper.open("rb") as stream:
+        header = stream.read(256)
+    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n"):
+        raise RolloutReceiptError("managed rollout inventory compatibility floor unavailable")
+    return helper
+
+
+def read_managed_inventory(owner, previous_root: Path, candidate_root: Path) -> dict:
+    profile = owner.profile
+    managed_inventory_source(previous_root)
+    helper = managed_inventory_source(candidate_root)
+    log_dir = Path(profile["values"]["log_dir"])
+    info = log_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o077:
+        raise RolloutReceiptError("unsafe private inventory evidence directory")
+    # The source-only function is the existing inventory owner. The Bash
+    # child has no arbitrary operational invocation, no inherited lock
+    # authority, and its private diagnostics do not enter the public receipt.
+    with tempfile.TemporaryDirectory(prefix=".rollout-inventory-", dir=log_dir) as scratch:
+        environment = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"} if owner.uid == 0 else os.environ.copy()
+        result = subprocess.run([
+            "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_inventory "$@"',
+            "bash", str(helper), str(profile["current"]), str(previous_root), str(candidate_root),
+            profile["values"]["runtime_user"], str(Path(scratch) / "evidence"),
+            str(len(profile["units"])), *profile["units"], *profile["databases"],
+        ], check=False, capture_output=True, env=environment, timeout=60)
+    if result.returncode or not 0 < len(result.stdout) <= TRANSACTION_MAX_BYTES:
+        raise RolloutReceiptError("managed effective inventory readback refused")
+    fields = result.stdout.decode("utf-8").split("\0")
+    if fields[-1] != "" or (len(fields) - 1) % 4:
+        raise RolloutReceiptError("invalid managed inventory readback")
+    resolved = {path: [] for path in profile["databases"]}
+    role_by_path = {}
+    primary_by_unit = {}
+    autonomy_by_unit = {}
+    auxiliary = []
+    for index in range(0, len(fields) - 1, 4):
+        kind, path, unit, role = fields[index:index + 4]
+        if kind in ("db", "autonomy"):
+            if path not in resolved or unit not in profile["units"] or role not in TRANSACTION_ROLES:
+                raise RolloutReceiptError("invalid managed database association")
+            association = primary_by_unit if kind == "db" else autonomy_by_unit
+            if (unit in association or unit in resolved[path]
+                    or (kind == "autonomy" and role != "interactive")
+                    or (path in role_by_path and role_by_path[path] != role)):
+                raise RolloutReceiptError("ambiguous managed database association")
+            association[unit] = path
+            role_by_path[path] = role
+            resolved[path].append(unit)
+        elif kind == "aux":
+            if auxiliary or path != "agent-bridge-remote-mcp.service" or unit not in profile["units"] or role not in ("0", "1"):
+                raise RolloutReceiptError("invalid managed auxiliary writer")
+            auxiliary.append({"unit": path, "parent": unit, "enabled": role == "1"})
+        else:
+            raise RolloutReceiptError("invalid managed inventory record")
+    if not all(resolved.values()) or set(primary_by_unit) != set(profile["units"]):
+        raise RolloutReceiptError("incomplete managed effective inventory")
+    roles = []
+    for index, path in enumerate(profile["databases"]):
+        source = Path(path)
+        database, parent = source.lstat(), source.parent.lstat()
+        roles.append({
+            "databaseIndex": index, "role": role_by_path[path], "path": path,
+            "mode": stat.S_IMODE(database.st_mode), "databaseUid": database.st_uid, "databaseGid": database.st_gid,
+            "parentDevice": parent.st_dev, "parentInode": parent.st_ino, "parentMode": stat.S_IMODE(parent.st_mode),
+            "parentUid": parent.st_uid, "parentGid": parent.st_gid,
+        })
+    if not all(valid_role(role) for role in roles):
+        raise RolloutReceiptError("invalid managed physical inventory")
+    validate_transaction_inventory(profile, roles, profile["units"])
+    # The same unit may resolve a primary and a secondary interactive DB.
+    # The protected launcher must use the actual primary, not infer by role,
+    # order or filename from the physical inventory.
+    return {"roles": roles, "resolvingUnits": resolved, "primaryByUnit": primary_by_unit,
+            "autonomyByUnit": autonomy_by_unit, "auxiliaryUnits": auxiliary}
+
+
+def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str) -> dict:
+    # The existing request/authorization owner must already have validated
+    # this archive. This dormant preparation shares staging and readback only;
+    # no receipt publication, DB effects, helper refresh or activation.
+    owner.require_no_pending()
+    profile = owner.profile
+    previous = os.readlink(profile["current"])
+    old = owner.read()
+    if old and old["activeCommit"] != previous:
+        raise RolloutReceiptError("previous commit mismatch")
+    if previous == candidate:
+        raise RolloutReceiptError("same target requires readiness integration")
+    previous_artifact = verify_prior_helper_cohort(profile, previous)
+    previous_root = profile["release_root"] / previous
+    managed_inventory_source(previous_root)
+    owner._require_lock()
+    # Stage changes immutable release-tree/disk state even before the first
+    # receipt. A surviving child must exclude both the new owner and the old
+    # wrapper, which can stage before acquiring its rollout mutation lock.
+    stage_verified_archive(archive, candidate, artifact_sha256, profile["release_root"],
+                           RELEASE_STAGE_HELPER, owner.uid == 0,
+                           lock_fds=tuple(fd for _, fd in owner.locked))
+    candidate_root = profile["release_root"] / candidate
+    inventory = read_managed_inventory(owner, previous_root, candidate_root)
+    if digest(profile["config"]) != profile["configSha256"] or os.readlink(profile["current"]) != previous:
+        raise RolloutReceiptError("managed rollout profile changed during preparation")
+    return {"previousCommit": previous, "previousArtifactSha256": previous_artifact, **inventory}
+
+
 TRANSACTION_MAX_BYTES=16384
 TRANSACTION_ROLES=frozenset(("interactive","discord","slack","shared","health"))
 TRANSACTION_PHASES=("draining","contained","backed_up","switching","verifying","accepted")
@@ -2010,6 +2129,18 @@ def recover_accepted_handoff(identity: str) -> str:
         return attempt_fence_recovery(directory, commit, sha256, production)
 
 
+def stage_verified_archive(archive: Path, commit: str, archive_sha256: str, release_root: Path,
+                           stage_helper: Path, production: bool, *, lock_fds: tuple[int, ...] = ()) -> None:
+    admit_staging(archive, commit, archive_sha256, release_root, production)
+    environment = None if production else {**os.environ, "AGENT_BRIDGE_RELEASE_STAGE_TEST": "1"}
+    subprocess.run([
+        "/usr/bin/python3" if production else sys.executable,
+        str(stage_helper), "--archive", str(archive),
+        "--release-root", str(release_root), "--expected-commit", commit,
+        "--archive-sha256", archive_sha256, *snapshot_limit_args(stage_helper, archive, archive_sha256, production),
+    ], check=True, env=environment, pass_fds=lock_fds)
+
+
 def run_deployment(archive: Path, approval: Path | None, owner_request: Path | None = None, accepted_reference: str | None = None) -> str:
     production = os.geteuid() == 0 or os.environ.get("AGENT_BRIDGE_DEPLOY_TEST") != "1"
     if not mutating_deployment(production):
@@ -2065,13 +2196,7 @@ def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | 
         release_root_value = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT", "")
         if release_root_value:
             release_root = Path(release_root_value)
-            environment = {**os.environ, "AGENT_BRIDGE_RELEASE_STAGE_TEST": "1"}
-            admit_staging(archive, commit, archive_sha256, release_root, production)
-            subprocess.run([
-                sys.executable, str(stage_helper), "--archive", str(archive),
-                "--release-root", str(release_root), "--expected-commit", commit,
-                "--archive-sha256", archive_sha256, *snapshot_limit_args(stage_helper, archive, archive_sha256, production),
-            ], check=True, env=environment)
+            stage_verified_archive(archive, commit, archive_sha256, release_root, stage_helper, production)
             test_helper_root = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_HELPER_ROOT")
             test_rollout_config = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG")
             if test_helper_root and test_rollout_config:
@@ -2092,12 +2217,7 @@ def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | 
     assert config is not None
     release_root = Path(configured_value(config, "release_root"))
     rollout_helper = Path("/usr/local/sbin/rollout-agent-bridge")
-    admit_staging(archive, commit, archive_sha256, release_root, production)
-    subprocess.run([
-        "/usr/bin/python3", str(stage_helper), "--archive", str(archive),
-        "--release-root", str(release_root), "--expected-commit", commit,
-        "--archive-sha256", archive_sha256, *snapshot_limit_args(stage_helper, archive, archive_sha256, production),
-    ], check=True)
+    stage_verified_archive(archive, commit, archive_sha256, release_root, stage_helper, production)
     refresh_privileged_helpers(release_root / commit, config)
     environment = os.environ.copy()
     environment["AGENT_BRIDGE_DEPLOYER_MODE"] = "1"
