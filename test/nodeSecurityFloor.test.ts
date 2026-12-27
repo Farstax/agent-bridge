@@ -32,10 +32,18 @@ describe("Node.js security floor", () => {
   });
 
   it.each(shellEntrypoints)("applies the same floors in %s", (path) => {
-    const guard = extractShellGuard(path);
-    expect(guard).toContain(`NODE_SECURITY_FLOORS="${expectedFloors.join(" ")}"`);
+    // The shared rollout entrypoint is now source-safe. Exercise the
+    // actual owner without reconstructing a shell function from text.
+    const isSourceSafe = path.endsWith("rollout-agent-bridge.sh");
+    const guard = isSourceSafe ? 'source "$1"; shift' : extractShellGuard(path);
+    if (isSourceSafe) {
+      expect(execFileSync("bash", ["-c", 'source "$1"; node_security_floors', "guard", path], { encoding: "utf8" }).trim())
+        .toBe(expectedFloors.join(" "));
+    } else {
+      expect(guard).toContain(`NODE_SECURITY_FLOORS="${expectedFloors.join(" ")}"`);
+    }
     const script = `${guard}\nfor v in "$@"; do if node_version_admitted "$v"; then echo 1; else echo 0; fi; done`;
-    const out = execFileSync("bash", ["-c", script, "guard", ...cases.map(([version]) => version)], { encoding: "utf8" });
+    const out = execFileSync("bash", ["-c", script, "guard", ...(isSourceSafe ? [path] : []), ...cases.map(([version]) => version)], { encoding: "utf8" });
     expect(out.trim().split("\n")).toEqual(cases.map(([, admitted]) => (admitted ? "1" : "0")));
   });
 

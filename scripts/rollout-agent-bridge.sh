@@ -517,6 +517,18 @@ managed_rollout_inventory() (
     [[ "$unit" != agent-bridge-health.service ]] || die "compatibility floor requires retired health cleanup"
   done
   [[ ! -e "$retired_health_unit" && ! -L "$retired_health_unit" ]] || die "compatibility floor requires retired health cleanup"
+  # The managed private inventory may not implicitly stop an unbound legacy
+  # capacity unit. Current protected profiles list the actual capacity owner.
+  local has_bot=0 has_capacity=0
+  for unit in "${units[@]}"; do
+    [[ "$unit" != agent-bridge-bot.service ]] || has_bot=1
+    [[ "$unit" != agent-bridge-outward-capacity.service ]] || has_capacity=1
+  done
+  if (( has_bot && ! has_capacity )); then
+    [[ ! -e "$systemd_unit_dir/agent-bridge-outward-capacity.service" &&
+       ! -L "$systemd_unit_dir/agent-bridge-outward-capacity.service" ]] ||
+       die "compatibility floor requires explicit outward capacity inventory"
+  fi
   discover_rollout_inventory "$inventory_dir" >&2
   [[ -z "$autonomy_bootstrap_path" ]] || die "compatibility floor requires autonomy database bootstrap"
   # Content-free in the public receipt: these actual paths and unit mappings
@@ -1282,6 +1294,32 @@ managed_offline_database_phase() (
   fi
 )
 
+# Security floors per supported Node.js line (October 2026 security releases).
+node_security_floors() { printf '%s\n' "24.22.1 26.12.1"; }
+node_version_admitted() {
+  local version="$1" floor major minor patch floor_major floor_minor floor_patch
+  [[ "$version" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
+  major=$((10#${BASH_REMATCH[1]})); minor=$((10#${BASH_REMATCH[2]})); patch=$((10#${BASH_REMATCH[3]}))
+  for floor in $(node_security_floors); do
+    IFS=. read -r floor_major floor_minor floor_patch <<<"$floor"
+    if (( major == floor_major )); then
+      (( minor > floor_minor || (minor == floor_minor && patch >= floor_patch) ))
+      return
+    fi
+  done
+  return 1
+}
+
+
+# The fixed managed preparation probes the configured binary as its
+# selected runtime user; the trusted shell interprets only the version.
+managed_node_security_floor() {
+  local node="$1" runuser_cmd="$2" runtime_user="$3" node_version
+  [[ "$node" == /* && -x "$node" && ! -L "$node" ]] || return 1
+  node_version="$(run_as_runtime "$node" -p 'process.versions.node')" || return 1
+  node_version_admitted "$node_version"
+}
+
 # Definitions only when the exact verified artifact is sourced.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
@@ -1302,21 +1340,6 @@ umask 077
 readonly CLEANUP_SERVICE_UNIT="agent-bridge-tmp-cleanup.service"
 readonly CLEANUP_TIMER_UNIT="agent-bridge-tmp-cleanup.timer"
 
-# Security floors per supported Node.js line (October 2026 security releases).
-NODE_SECURITY_FLOORS="24.22.1 26.12.1"
-node_version_admitted() {
-  local version="$1" floor major minor patch floor_major floor_minor floor_patch
-  [[ "$version" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 1
-  major=$((10#${BASH_REMATCH[1]})); minor=$((10#${BASH_REMATCH[2]})); patch=$((10#${BASH_REMATCH[3]}))
-  for floor in $NODE_SECURITY_FLOORS; do
-    IFS=. read -r floor_major floor_minor floor_patch <<<"$floor"
-    if (( major == floor_major )); then
-      (( minor > floor_minor || (minor == floor_minor && patch >= floor_patch) ))
-      return
-    fi
-  done
-  return 1
-}
 
 
 expected_commit=""
@@ -1558,7 +1581,7 @@ fi
 [[ "$node_bin" == /* && "$backup_dir" == /* && "$log_dir" == /* ]] || die "configured paths must be absolute"
 [[ -x "$node_bin" && ! -L "$node_bin" ]] || die "configured Node binary is missing or symlinked"
 node_version="$("$node_bin" -p 'process.versions.node' 9>&-)" || die "unable to read configured Node.js version"
-node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $NODE_SECURITY_FLOORS"
+node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $(node_security_floors)"
 [[ "$runtime_user" =~ ^[a-z_][a-z0-9_-]*[$]?$ ]] || die "invalid runtime user"
 export AGENT_BRIDGE_RUNTIME_USER="$runtime_user"
 if (( test_mode == 0 )); then /usr/bin/id -u "$runtime_user" >/dev/null || die "runtime user does not exist"; fi

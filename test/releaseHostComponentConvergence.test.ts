@@ -435,6 +435,40 @@ print(json.dumps(captured, sort_keys=True))
     expect(result.command).toContain("--preserve-environment");
   });
 
+  it("durably publishes the actual phased preparation receipt before reporting success", () => {
+    const fixture = releaseFixture();
+    chmodSync(fixture.root, 0o755);
+    const program = `
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('release_activate', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.production_mode = lambda: True
+m.validate_release_root = lambda path: path
+m.validate_release = lambda *args, **kwargs: None
+m.os.chown = lambda *args: None
+root, release = map(Path, sys.argv[2:])
+receipt = root/'.host-components-prepared'/'${COMMIT}.json'
+sync, replace = m.os.fsync, m.os.replace
+events=[]
+def observe_sync(fd):
+    path=Path(os.readlink(f'/proc/self/fd/{fd}'))
+    events.append(('sync',path))
+    sync(fd)
+def observe_replace(source,destination):
+    events.append(('replace',Path(destination)))
+    replace(source,destination)
+m.os.fsync=observe_sync; m.os.replace=observe_replace
+assert m.prepare_release_host_components(root,release,'${COMMIT}')['status']=='prepared'
+assert events==[('sync',receipt.with_suffix('.tmp')),('replace',receipt),('sync',receipt.parent),('sync',root)],events
+assert m.require_prepared_host_components(root,'${COMMIT}')==['test-component']
+print('durable phased receipt')
+`;
+    expect(execFileSync("python3", ["-c", program, ACTIVATE, fixture.root, join(fixture.root, COMMIT)], {
+      encoding: "utf8", env: { ...process.env, HOST_COMPONENT_STATE: fixture.state },
+    })).toContain("durable phased receipt");
+  });
+
   it("re-runs phase preparation when a matching receipt survives but its payload does not", () => {
     const fixture = releaseFixture();
     chmodSync(fixture.root, 0o755);

@@ -1041,6 +1041,8 @@ def verify_prior_helper_cohort(profile: dict, previous: str) -> str:
         raise RolloutReceiptError("previous rollout configuration changed")
     validate_private_helper(RELEASE_STAGE_HELPER)
     stage=staging_module(RELEASE_STAGE_HELPER,profile["values"]["release_stage_sha256"])
+    if getattr(stage, "DURABLE_STAGING_SUPPORTED", None) is not True:
+        raise RolloutReceiptError("managed durable staging compatibility floor unavailable")
     root=stage.validate_release_root(profile["release_root"])
     prior=root/previous
     provenance=stage.provenance_path(root,previous)
@@ -1222,12 +1224,19 @@ def read_managed_db_preflight(owner, candidate_root: Path, inventory: dict) -> d
         if not test_root:
             raise RolloutReceiptError("managed rollout database preflight requires root")
         runuser = str(Path(test_root) / "bin/runuser")
+    helper = managed_inventory_source(candidate_root)
+    version = subprocess.run(["/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_node_security_floor "$@"',
+                              "bash", str(helper), str(node), runuser, profile["values"]["runtime_user"]],
+                             env=environment, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if version.returncode:
+        raise RolloutReceiptError("configured Node security floor unverified")
 
     def read(mode: str) -> dict:
         validate_transaction_inventory(profile, roles, profile["units"])
         # Same actual online inspect/growth entrypoint and argument semantics as
         # legacy. Do not inherit root mutation FDs, provider credentials, or log
-        # private evidence. Bound the read to the existing 16 MiB evidence budget.
+        # private evidence. Read at most the existing 16 MiB evidence budget
+        # after the child exits; this does not bound the child's file writes.
         with tempfile.TemporaryFile(dir=profile["values"]["log_dir"]) as output:
             result = subprocess.run([
                 runuser, "--user", profile["values"]["runtime_user"], "--",
@@ -1285,10 +1294,55 @@ def admit_managed_capacity(owner, previous_root: Path, candidate_root: Path,
     return result.stdout.decode("utf-8")
 
 
+def prepare_managed_host_components(owner, previous: str, candidate: str) -> None:
+    # Actual candidate artifact is already staged and verified. Verify the
+    # prior active component cohort read-only; never call its online prepare
+    # path, which could commit/repair active links before the gate closes.
+    owner._require_lock()
+    profile = owner.profile
+    root = profile["release_root"]
+    current = profile["current"]
+    helper = root / candidate / "scripts/release-activate.py"
+    info = helper.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222:
+        raise RolloutReceiptError("invalid immutable host component helper")
+    activation = staging_module(helper)
+    try:
+        prior_ids = activation.require_prepared_host_components(root, previous)
+    except (OSError, RuntimeError, AttributeError, ValueError) as exc:
+        raise RolloutReceiptError("prior host component preparation is unverified") from exc
+    if previous == candidate or os.readlink(current) != previous:
+        raise RolloutReceiptError("managed component preparation pointer changed")
+    environment = managed_readback_environment(owner)
+    environment["AGENT_BRIDGE_RUNTIME_USER"] = profile["values"]["runtime_user"]
+    fds = tuple(fd for _, fd in owner.locked)
+    command = ["/usr/bin/python3", str(helper), "--release-root", str(root), "--current", str(current)]
+    def run(arguments: list[str]) -> dict:
+        result = subprocess.run([*command, *arguments], env=environment, check=False, capture_output=True, pass_fds=fds)
+        if result.returncode or not 0 < len(result.stdout) <= 16 * 1024 * 1024:
+            raise RolloutReceiptError("managed host component preparation unverified")
+        document = json.loads(result.stdout, object_pairs_hook=no_duplicate_keys)
+        if not isinstance(document, dict):
+            raise RolloutReceiptError("invalid managed host component evidence")
+        return document
+    prior = run(["--check-active-host-components"])
+    if (prior.get("release") != previous or prior.get("declared") is not True or prior.get("status") != "healthy"
+            or prior.get("components") != [{"id": component, "status": "healthy"} for component in prior_ids]):
+        raise RolloutReceiptError("prior host component preparation is unverified")
+    prepared = run(["--expected-commit", candidate, "--prepare-host-components"])
+    if prepared.get("status") != "prepared" or not isinstance(prepared.get("components"), list):
+        raise RolloutReceiptError("candidate host component preparation is unverified")
+    if owner.uid == 0 and activation.require_prepared_host_components(root, candidate) != prepared["components"]:
+        raise RolloutReceiptError("candidate host component preparation receipt changed")
+    if os.readlink(current) != previous:
+        raise RolloutReceiptError("managed component preparation changed active pointer")
+
+
 def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str) -> dict:
     # The existing request/authorization owner must already have validated
-    # this archive. This dormant preparation shares staging and readback only;
-    # no receipt publication, DB effects, helper refresh or activation.
+    # this archive. This dormant online preparation shares artifact and
+    # component preparation/readback; no receipt publication, DB effects,
+    # helper refresh or activation.
     owner.require_no_pending()
     profile = owner.profile
     previous = os.readlink(profile["current"])
@@ -1311,10 +1365,13 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
     managed_containment_source(candidate_root)
     inventory = read_managed_inventory(owner, previous_root, candidate_root)
     preflight = read_managed_db_preflight(owner, candidate_root, inventory)
-    # Final disk admission must wait for actual component preparation, which
-    # recalculates host requirements after downloads; don't reserve twice.
     preflight["hostCapacity"] = admit_managed_capacity(owner, previous_root, candidate_root,
                                                        preflight["growth"], "host")
+    prepare_managed_host_components(owner, previous, candidate)
+    # Re-measure actual space after preparation; the existing formula must
+    # reserve no second copy of already-prepared host component payloads.
+    preflight["finalCapacity"] = admit_managed_capacity(owner, previous_root, candidate_root,
+                                                        preflight["growth"], "final")
     if digest(profile["config"]) != profile["configSha256"] or os.readlink(profile["current"]) != previous:
         raise RolloutReceiptError("managed rollout profile changed during preparation")
     return {"previousCommit": previous, "previousArtifactSha256": previous_artifact,

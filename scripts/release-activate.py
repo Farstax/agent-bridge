@@ -9,6 +9,7 @@ import json
 import os
 import pwd
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -297,6 +298,45 @@ def converge_release_host_components(release: Path) -> dict:
     return {"status": aggregate, "components": results}
 
 
+def read_prepared_component_receipt(receipt: Path, expected_commit: str, component_ids: list[str]) -> dict | None:
+    if not receipt.exists() and not receipt.is_symlink():
+        return None
+    if receipt.is_symlink() or not receipt.is_file():
+        fail("host-component preparation receipt is unsafe")
+    try:
+        value = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"invalid host-component preparation receipt: {error}")
+    if (not isinstance(value, dict) or value.get("commit") != expected_commit
+            or value.get("components") != component_ids):
+        fail("host-component preparation receipt identity mismatch")
+    return value
+
+
+def require_prepared_host_components(release_root: Path, expected_commit: str) -> list[str]:
+    # Managed rollback is only allowed with a previously prepared phased
+    # cohort. This is read-only; never repair or publish its active links here.
+    manifest = _load_manifest(release_root / expected_commit)
+    if "host_components" not in manifest:
+        fail("host-component declaration unavailable")
+    components = _host_components(release_root / expected_commit, manifest)
+    if any(component["phase_protocol"] != 1 for component in components):
+        fail("release does not declare phased host-component preparation support")
+    component_ids = [entry["id"] for entry in components]
+    state_root = release_root / ".host-components-prepared"
+    directory = state_root.lstat()
+    receipt = state_root / f"{expected_commit}.json"
+    info = receipt.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or directory.st_mode & 0o077
+            or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o400):
+        fail("unsafe phased host-component preparation receipt")
+    value = read_prepared_component_receipt(receipt, expected_commit, component_ids)
+    if not value or type(value.get("schema_version")) is not int or value["schema_version"] != 1:
+        fail("phased host-component preparation receipt unavailable")
+    return component_ids
+
+
 def prepare_release_host_components(
     release_root: Path, release: Path, expected_commit: str, current: Path | None = None
 ) -> dict:
@@ -312,20 +352,11 @@ def prepare_release_host_components(
         fail("release does not declare phased host-component preparation support")
     state_root = release_root / ".host-components-prepared"
     receipt = state_root / f"{expected_commit}.json"
-    if receipt.exists() or receipt.is_symlink():
-        if receipt.is_symlink() or not receipt.is_file():
-            fail("host-component preparation receipt is unsafe")
-        try:
-            value = json.loads(receipt.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
-            fail(f"invalid host-component preparation receipt: {error}")
-        if value.get("commit") != expected_commit or value.get("components") != [entry["id"] for entry in components]:
-            fail("host-component preparation receipt identity mismatch")
-        # Receipt identity alone never proves payload durability. Re-run the
-        # phase-aware prepare validation before allowing containment; a valid
-        # installer returns no-op without downloading, while a missing or
-        # corrupt payload is repaired here while services still run.
-        value = None
+    read_prepared_component_receipt(receipt, expected_commit, [entry["id"] for entry in components])
+    # Receipt identity alone never proves payload durability. Re-run the
+    # phase-aware prepare validation before allowing containment; a valid
+    # installer returns no-op without downloading, while a missing or
+    # corrupt payload is repaired here while services still run.
     if not production_mode():
         return {"status": "prepared", "components": [entry["id"] for entry in components]}
     is_active_rollback = (
@@ -388,7 +419,13 @@ def prepare_release_host_components(
     temporary.write_text(json.dumps({"schema_version": 1, "commit": expected_commit, "components": results}, sort_keys=True) + "\n", encoding="utf-8")
     os.chmod(temporary, 0o400)
     if production_mode(): os.chown(temporary, 0, 0)
+    with temporary.open("rb") as handle:
+        os.fsync(handle.fileno())
     os.replace(temporary, receipt)
+    for directory in (state_root, release_root):
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try: os.fsync(fd)
+        finally: os.close(fd)
     return {"status": "prepared", "components": results}
 
 
