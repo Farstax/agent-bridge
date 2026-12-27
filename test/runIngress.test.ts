@@ -5,6 +5,7 @@ import { existsSync, readFileSync, rmSync, mkdtempSync, writeFileSync } from "no
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { IDLE_UPGRADE_FENCE_KEY } from "../src/rolloutAdmissionGate.js";
 import { openDb } from "../src/db.js";
 import { type as eventType } from "../src/events/types.js";
 import {
@@ -159,6 +160,56 @@ describe("authenticated ordinary Run ingress", () => {
       expect(() => acceptRunIngressRequest(db, request(), { expectedToken: TOKEN, runId: () => { throw new Error("admission failed"); } })).toThrow("admission failed");
       expect(db.getEventReceiptByIdempotencyKey(request().idempotencyKey)).toBeNull();
       expect(acceptRunIngressRequest(db, request(), { expectedToken: TOKEN, runId: () => "retry-run" })).toMatchObject({ runId: "retry-run", created: true });
+    } finally { db.close(); }
+  });
+
+  it("refuses new or duplicate ingress before any lane recovery while the legacy gate is closed", () => {
+    const db = setup();
+    try {
+      const accepted = acceptRunIngressRequest(db, request(), { expectedToken: TOKEN });
+      db.setSetting(IDLE_UPGRADE_FENCE_KEY, "malformed but present");
+      expect(() => acceptRunIngressRequest(db, request(), { expectedToken: TOKEN })).toThrow("workspace_rollout_in_progress");
+      expect(() => acceptRunIngressRequest(db, request({ requestId: "new", idempotencyKey: "new" }), { expectedToken: TOKEN })).toThrow("workspace_rollout_in_progress");
+      expect(db.getRun(accepted.runId).status).toBe("running");
+      expect(db.raw.prepare("SELECT COUNT(*) AS count FROM bridge_runs").get()).toEqual({ count: 1 });
+    } finally { db.close(); }
+  });
+
+  it("settles the exact accepted but unstarted Run if the gate closes before execution", async () => {
+    const db = setup();
+    try {
+      const accepted = acceptRunIngressRequest(db, request(), { expectedToken: TOKEN });
+      db.setSetting(IDLE_UPGRADE_FENCE_KEY, "malformed but present");
+      const engine = { executeSurfaceNeutralTurn: async () => { throw new Error("must not execute"); } };
+      const response = await executeRunIngressRequest(db, accepted.receiptId, engine);
+      expect(response).toEqual({ runId: accepted.runId, status: "failed", errorClass: "rollout_in_progress" });
+      expect(db.getEventReceipt(accepted.receiptId)).toMatchObject({ status: "failed", error_class: "rollout_in_progress", result_reference: accepted.runId });
+      db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      expect(await executeRunIngressRequest(db, accepted.receiptId, engine)).toEqual(response);
+    } finally { db.close(); }
+  });
+
+  it("does not settle a competing lane or a started duplicate while closed", async () => {
+    const db = setup();
+    try {
+      const accepted = acceptRunIngressRequest(db, request(), { expectedToken: TOKEN });
+      const lane = db.acquireLock("run-ingress", "run-ingress:workspace-1")!;
+      db.setSetting(IDLE_UPGRADE_FENCE_KEY, "closed");
+      expect(await executeRunIngressRequest(db, accepted.receiptId, fakeEngine())).toMatchObject({ status: "failed", errorClass: "ambiguous" });
+      expect(db.getRun(accepted.runId).status).toBe("running");
+      expect(db.ownsLock(lane)).toBe(true);
+      db.unlock(lane);
+      db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      let finish!: () => void;
+      const held = new Promise<void>(resolve => { finish = resolve; });
+      const engine: RunIngressEngine = { executeSurfaceNeutralTurn: async input => { await held; return fakeEngine("once").executeSurfaceNeutralTurn(input); } };
+      const started = executeRunIngressRequest(db, accepted.receiptId, engine);
+      db.setSetting(IDLE_UPGRADE_FENCE_KEY, "closed");
+      expect(await executeRunIngressRequest(db, accepted.receiptId, fakeEngine())).toMatchObject({ status: "failed", errorClass: "ambiguous" });
+      expect(db.getRun(accepted.runId).status).toBe("running");
+      finish();
+      expect(await started).toMatchObject({ status: "done", result: "once" });
+      expect(db.getEventReceipt(accepted.receiptId)?.status).toBe("completed");
     } finally { db.close(); }
   });
 

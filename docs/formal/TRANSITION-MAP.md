@@ -171,3 +171,19 @@ immediate competitor and exact legacy constraint, `telegramRolloutProcess.test.t
 real subprocess startup/claim/reopen/settlement, `slackStandaloneProcess.test.ts`
 actual socket startup and subsequent probe. The model is one abstract receipt,
 not a refinement proof or installed ingress/whole-writer health claim.
+
+**Direct ingress and joined shutdown.** RolloutFence DirectAccept/DirectStart/
+DirectRefuse/DirectFinish map to `runIngress.ts`: authenticated acceptance
+checks the shared receipt and legacy marker under the immediate transaction
+before lane recovery or duplicate lookup; the existing start marker and lane
+claim commit together. A gate-refused transaction rolls both back, and only an
+exact still-unstarted linked receipt and Run with no competing lane may settle
+as rollout-in-progress. A started Run is never retried through that refusal.
+NotifyStart/NotifyFinish map to the owner notification HTTP handler's last
+pre-send check and join of accepted deliveries on shutdown, even after client
+disconnect. The Run socket likewise joins accepted dispatches. `runIngress.test.ts`
+checks duplicate and competing authority; `telegramRolloutProcess.test.ts`
+checks actual direct sockets against a managed receipt fixture. Contain/Offline
+require joined started work in this abstract model. The deployed owner must
+still prove real process/launch quiescence and its existing bounded shutdown
+policy; neither this model nor socket tests prove vendor delivery after a crash.

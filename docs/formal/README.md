@@ -376,3 +376,11 @@ after reopening, while the same-process race fixture attempts immediate
 redispatch at CAS publication. This is not proof of installed whole-writer,
 autonomous/Discord/ACP launch or external ingress isolation. Those gates and
 the root release transaction owner remain outside the model.
+
+The direct-ingress extension models one accepted Run, atomic start versus
+known-unstarted refusal, and one already-started notification joined before
+containment. The pinned TLC checked 11,082 generated / 3,362 distinct states,
+depth 21, with no violations. Removing the interactive join guard produced an
+OfflineDirectJoined counterexample (2,297 generated / 931 distinct, depth 9).
+This is a bounded assertion of the prospective rollout contract, not evidence
+that the current deployer can safely activate the gate across every writer.

@@ -40,7 +40,7 @@ Db.prototype.function = function(name, options, callback) {
   if (name !== "bridge_admit" || typeof callback !== "function") return register.apply(this, arguments);
   return register.call(this, name, options, function(value) {
     const admitted = callback(value);
-    if (value === "dispatching" && fs.existsSync(marker)) {
+    if ((value === "dispatching" || value === "run_created") && fs.existsSync(marker) && fs.readFileSync(marker, "utf8") === value) {
       fs.unlinkSync(marker);
       const target = ${JSON.stringify(receipt)}, next = target + ".next";
       const current = JSON.parse(fs.readFileSync(target,"utf8")); current.phase = "verifying";
@@ -64,5 +64,5 @@ Db.prototype.function = function(name, options, callback) {
     fd = openSync(directory, "r"); fsyncSync(fd); closeSync(fd);
   }
   publish(initial);
-  return { preload, publish, closeAfterNextDispatchClaim: () => writeFileSync(closeAfterClaim, "1") };
+  return { preload, publish, closeAfterNextDispatchClaim: () => writeFileSync(closeAfterClaim, "dispatching"), closeAfterNextRunCreated: () => writeFileSync(closeAfterClaim, "run_created") };
 }

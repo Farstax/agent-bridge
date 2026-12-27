@@ -184,6 +184,7 @@ describe("standalone Slack companion over the wire (#943)", () => {
     gate.publish("accepted");
     await waitUntil(() => receipts(running).some(r => r.idempotency_key.endsWith("EvClaimed") && r.status === "completed"), "later received-only probe redrive", 40_000);
     expect(runOutcomes(running)).toHaveLength(3);
+    expect(runOutcomes(running).map(run => run.outcome_status)).toEqual(["complete", "complete", "complete"]);
     expect(slack.posted.filter(r => r.text.includes("could not confirm"))).toHaveLength(1);
     expect(running.child.pid).toBe(pid);
   }, 100_000);
