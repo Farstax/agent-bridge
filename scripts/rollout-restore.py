@@ -668,7 +668,7 @@ def trusted_fixed_copy(path: str) -> bool:
     return False
 
 
-def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd: int, databases: list[str]) -> None:
+def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd: int, databases: list[str], *, guest: bool = False) -> None:
     """Copy the contained checkpoint's byte images; publish only a complete verified manifest."""
     paths = [manifest, backup_set, fence_record, *databases]
     if not databases or len(set(databases)) != len(databases) or not all(canonical(path) for path in paths):
@@ -678,7 +678,9 @@ def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd:
     # rollout lock. The existing non-root fixture supplies its own fixed cp.
     fixture = os.environ.get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT", "") if owner != 0 else ""
     cp = fixture + "/bin/cp" if fixture else "/usr/bin/cp"
-    lock = fixture + "/run/lock/agent-bridge-rollout.lock" if fixture else "/run/lock/agent-bridge-rollout.lock"
+    # Only the fixed private receipt owner chooses the guest's existing
+    # lock. No new lock or caller-provided path reaches this byte-copy helper.
+    lock = fixture + ("/opt/.agent-bridge-release-transaction.lock" if guest else "/run/lock/agent-bridge-rollout.lock")
     if lock_fd < 3 or not canonical(lock):
         fail("invalid rollout lock identity for backup")
     acquired, named = os.fstat(lock_fd), os.lstat(lock)

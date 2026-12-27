@@ -41,6 +41,14 @@ ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
 # The existing isolated guest owner has one fixed lock, not a protected pair.
 GUEST_ROLLOUT_LOCK = Path("/opt/.agent-bridge-release-transaction.lock")
 GUEST_BRIDGE_ENV = Path("/etc/agent-bridge/bridge.env")
+GUEST_DB_ROOT = Path("/var/lib/agent-bridge")
+GUEST_DB_ROLES = {"interactive.sqlite":"interactive", "worker.sqlite":"shared", "health.sqlite":"health"}
+GUEST_UNIT_DATABASE = {unit:"interactive.sqlite" for unit in (
+    "agent-bridge-bot.service", "agent-bridge-interactive.service", "agent-bridge-telegram.service",
+    "agent-bridge-outward-capacity.service", "agent-bridge-discord-interactive.service",
+    "agent-bridge-slack-interactive.service",
+)}
+GUEST_UNIT_DATABASE.update({"agent-bridge-worker-bot.service":"worker.sqlite", "agent-bridge-health.service":"health.sqlite"})
 RELEASE_STAGE_HELPER = Path("/usr/local/libexec/agent-bridge-release-stage")
 RELEASE_ACTIVATE_HELPER = Path("/usr/local/libexec/agent-bridge-release-activate")
 HANDOFF_ROOT = Path("/etc/agent-bridge/deploy-requests")
@@ -1055,6 +1063,18 @@ def validate_managed_associations(inventory: dict, profile: dict) -> None:
     units = profile["units"]
     primary, autonomy, resolving, auxiliary = (inventory[key] for key in
         ("primaryByUnit", "autonomyByUnit", "resolvingUnits", "auxiliaryUnits"))
+    # Only the fixed private guest profile admits known inactive roles.
+    # A present DB with no writer unit is still protected by the shared
+    # containment/backup inventory, never attributed to a fabricated unit.
+    guest = profile["config"] == GUEST_BRIDGE_ENV
+    unbound = {str(GUEST_DB_ROOT/name) for name in ("worker.sqlite", "health.sqlite")} if guest else set()
+    if guest and (
+            any(roles[path] != GUEST_DB_ROLES.get(Path(path).name) or Path(path).parent != GUEST_DB_ROOT for path in roles)
+            or not isinstance(primary,dict) or autonomy or auxiliary
+            or primary.get("agent-bridge-outward-capacity.service") != str(GUEST_DB_ROOT/"interactive.sqlite")
+            or any(unit not in GUEST_UNIT_DATABASE or path != str(GUEST_DB_ROOT/GUEST_UNIT_DATABASE[unit])
+                   for unit,path in primary.items())):
+        raise RolloutReceiptError("invalid fixed guest database associations")
     if (not all(isinstance(value, dict) for value in (primary, autonomy, resolving))
             or set(primary) != set(units) or not set(autonomy) <= set(units)
             or set(resolving) != set(roles)
@@ -1062,7 +1082,7 @@ def validate_managed_associations(inventory: dict, profile: dict) -> None:
             or any(not isinstance(path, str) or path not in roles or roles[path] != "interactive"
                    or primary[unit] == path for unit, path in autonomy.items())
             or any(resolving[path] != [unit for unit in units if primary[unit] == path or autonomy.get(unit) == path]
-                   or not resolving[path] for path in roles)):
+                   or (not resolving[path] and path not in unbound) for path in roles)):
         raise RolloutReceiptError("invalid managed database associations")
     if (not isinstance(auxiliary, list) or len(auxiliary) > 1
             or any(not isinstance(item, dict) or set(item) != {"unit", "parent", "enabled"}
@@ -1697,6 +1717,23 @@ def contain_managed_transaction(owner):
     return restore_owner
 
 
+@contextmanager
+def managed_runtime_lock_fds(owner):
+    # The existing private Bash ABI carries two numeric descriptors solely
+    # for inheritance and close-before-runuser. The guest still owns exactly
+    # one flock OFD; its temporary alias is not a second lock or authority.
+    owner._require_lock()
+    fds = tuple(fd for _, fd in owner.locked)
+    if owner.profile["config"] != GUEST_BRIDGE_ENV:
+        yield fds
+        return
+    duplicate = os.dup(fds[0])
+    try:
+        yield (fds[0], duplicate)
+    finally:
+        os.close(duplicate)
+
+
 def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boundary: str | None = None, previous: bool = False) -> None:
     receipt = owner.read()
     required = {"checkpoint": ("contained",), "migrate": ("switching",),
@@ -1722,18 +1759,17 @@ def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boun
         validate_transaction_inventory(profile, manifest["roles"], manifest["units"])
     elif any(stat.S_IMODE(Path(path).lstat().st_mode) != 0 for path in profile["databases"]):
         raise RolloutReceiptError("managed offline database not contained")
-    owner._require_lock()
-    fds = tuple(fd for _, fd in owner.locked)
-    args = [
-        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_offline_database_phase "$@"',
-        "bash", str(helper), phase, manifest["artifactDir"], str(project), str(restore), manifest["modeRecord"],
-        profile["values"]["runtime_user"], profile["values"]["node_bin"], *map(str,fds),
-        str(len(profile["databases"])), *profile["databases"], *([boundary] if boundary else []), *managed_db_args(manifest),
-    ]
-    try:
-        result = subprocess.run(args, env=managed_readback_environment(owner), check=False, pass_fds=fds)
-    except (OSError, subprocess.SubprocessError):
-        raise SystemExit("managed database tool outcome uncertain; closed receipt retained for successor")
+    with managed_runtime_lock_fds(owner) as fds:
+        args = [
+            "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_offline_database_phase "$@"',
+            "bash", str(helper), phase, manifest["artifactDir"], str(project), str(restore), manifest["modeRecord"],
+            profile["values"]["runtime_user"], profile["values"]["node_bin"], *map(str,fds),
+            str(len(profile["databases"])), *profile["databases"], *([boundary] if boundary else []), *managed_db_args(manifest),
+        ]
+        try:
+            result = subprocess.run(args, env=managed_readback_environment(owner), check=False, pass_fds=fds)
+        except (OSError, subprocess.SubprocessError):
+            raise SystemExit("managed database tool outcome uncertain; closed receipt retained for successor")
     if result.returncode < 0 or result.returncode >= 128:
         raise SystemExit("managed database tool outcome uncertain; closed receipt retained for successor")
     if result.returncode:
@@ -1800,8 +1836,9 @@ def backup_managed_transaction(owner, restore_owner) -> None:
     require_managed_original_modes(owner, manifest, restore_owner)
     checkpoint_managed_transaction(owner, restore_owner)
     owner._require_lock()
+    guest = profile["config"] == GUEST_BRIDGE_ENV
     restore_owner.backup_databases(manifest["backupManifest"], manifest["backupSet"], manifest["modeRecord"],
-                                   owner.locked[1][1], databases)
+                                   owner.locked[-1][1], databases, **({"guest": True} if guest else {}))
     # The actual helper verifies byte hashes, source identity and backup
     # metadata, then fsyncs the complete TSV. Bind its rows to the earlier
     # precontainment authority (rather than rehashing all payloads again).
@@ -2186,18 +2223,17 @@ def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper
                                     phase: str, *, previous: bool = False) -> subprocess.CompletedProcess:
     profile = owner.profile
     auxiliary = manifest["auxiliaryUnits"]
-    fds = tuple(fd for _, fd in owner.locked)
     root = profile["release_root"]
-    owner._require_lock()
-    return subprocess.run([
-        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_candidate_start "$@"',
-        "bash", str(helper), phase, manifest["artifactDir"], str(root / receipt["previousCommit" if previous else "candidateCommit"]),
-        str(root / receipt["previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
-        str(restore_owner.__file__), manifest["modeRecord"],
-        auxiliary[0]["unit"] if auxiliary else "", "1" if auxiliary and auxiliary[0]["enabled"] else "0",
-        *map(str, fds), str(len(profile["units"])), *profile["units"], *profile["databases"],
-    ], env=managed_readback_environment(owner), check=False, capture_output=True, text=True,
-        pass_fds=fds)
+    with managed_runtime_lock_fds(owner) as fds:
+        return subprocess.run([
+            "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_candidate_start "$@"',
+            "bash", str(helper), phase, manifest["artifactDir"], str(root / receipt["previousCommit" if previous else "candidateCommit"]),
+            str(root / receipt["previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
+            str(restore_owner.__file__), manifest["modeRecord"],
+            auxiliary[0]["unit"] if auxiliary else "", "1" if auxiliary and auxiliary[0]["enabled"] else "0",
+            *map(str, fds), str(len(profile["units"])), *profile["units"], *profile["databases"],
+        ], env=managed_readback_environment(owner), check=False, capture_output=True, text=True,
+            pass_fds=fds)
 
 
 def migrate_and_start_managed_candidate(owner, restore_owner) -> str:

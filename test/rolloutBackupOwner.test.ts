@@ -30,17 +30,20 @@ assert module.contain_sqlite_writers(os.getpid(), os.path.dirname(record) + "/wr
 shared = os.environ.get("SHARED_EVIDENCE")
 if shared == "backup": os.chmod(os.path.dirname(backup_set), 0o750)
 if shared == "artifact": os.chmod(os.path.dirname(manifest), 0o750)
-module.backup_databases(manifest, backup_set, record, lock_fd, dbs)
+if os.environ.get("GUEST_FIXTURE") == "1":
+    module.backup_databases(manifest, backup_set, record, lock_fd, dbs, guest=True)
+else:
+    module.backup_databases(manifest, backup_set, record, lock_fd, dbs)
 assert all(os.stat(db).st_mode & 0o777 == 0 for db in dbs)
 assert module.validate_backup_set(manifest, backup_set, dbs).startswith("index\\tsource")
 module.unfence_sqlite_files(record, dbs)
 print("caller continued")
 `;
 
-function fixture() {
+function fixture(guest = false) {
   const root = mkdtempSync(join(tmpdir(), "bridge-backup-owner-"));
   roots.push(root);
-  for (const d of ["db", "backups", "logs", "logs/rollout", "run", "run/lock", "bin"]) {
+  for (const d of ["db", "backups", "logs", "logs/rollout", "run", "run/lock", "bin", "opt"]) {
     mkdirSync(join(root, d), { mode: 0o700 });
   }
   const sources = [join(root, "db", "first.db"), join(root, "db", "second.db")];
@@ -58,12 +61,12 @@ function fixture() {
   const manifest = join(artifactDir, "backup-manifest.tsv");
   const record = join(artifactDir, "sqlite-fence-modes.json");
   const backupSet = join(root, "backups", "rollout");
-  const lock = join(root, "run", "lock", "agent-bridge-rollout.lock");
+  const lock = guest ? join(root, "opt", ".agent-bridge-release-transaction.lock") : join(root, "run", "lock", "agent-bridge-rollout.lock");
   const cp = join(root, "bin", "cp");
   const executable = (body: string) => { writeFileSync(cp, body, { mode: 0o700 }); chmodSync(cp, 0o700); };
   executable('#!/bin/sh\nexec /usr/bin/cp "$@"\n');
   const args = ["-c", importBackup, helper, root, manifest, backupSet, record, lock, ...sources];
-  const env = { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: root, PYTHONDONTWRITEBYTECODE: "1", WRONG_LOCK: "", SHARED_EVIDENCE: "" };
+  const env = { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: root, PYTHONDONTWRITEBYTECODE: "1", WRONG_LOCK: "", SHARED_EVIDENCE: "", GUEST_FIXTURE: guest ? "1" : "" };
   const run = (extraEnv: Record<string, string> = {}) =>
     spawnSync("/usr/bin/python3", args, { encoding: "utf8", env: { ...env, ...extraEnv } });
   return { root, sources, modes, initial, manifest, record, backupSet, lock, executable, args, env, run };
@@ -92,6 +95,25 @@ describe.skipIf(process.getuid?.() === 0)("private same-owner byte backup", () =
     }
     expect(mode(f.manifest)).toBe(0o600);
     expect(mode(f.backupSet)).toBe(0o700);
+  });
+
+  it("uses the fixed guest OFD for the same actual SQLite copy/validation owner", () => {
+    const f = fixture(true);
+    const result = f.run();
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("caller continued");
+    const rows = readFileSync(f.manifest, "utf8").trimEnd().split("\n");
+    expect(rows).toHaveLength(3);
+    for (const [i, path] of f.sources.entries()) {
+      const backup = join(f.backupSet, `0${i + 1}-${i === 0 ? "first" : "second"}.db`);
+      expect(sha(path)).toBe(f.initial[i]);
+      expect(sha(backup)).toBe(f.initial[i]);
+    }
+    const wrong = fixture(true);
+    const refused = wrong.run({ WRONG_LOCK: "1" });
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain("rollout lock identity");
+    expect(existsSync(wrong.backupSet)).toBe(false);
   });
 
   it("does not publish a complete manifest or reopen source modes on a later copy failure", () => {

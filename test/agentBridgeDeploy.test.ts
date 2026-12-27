@@ -496,6 +496,33 @@ print("real stage child retained both owner locks")
     }
   }, 20_000);
 
+  it("binds inactive known guest databases without inventing resolving units", () => {
+    const probe = String.raw`
+import importlib.util,pathlib,sys
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+m.GUEST_BRIDGE_ENV=pathlib.Path("/etc/agent-bridge/bridge.env")
+m.GUEST_DB_ROOT=pathlib.Path("/var/lib/agent-bridge")
+interactive,worker,health=map(str,[m.GUEST_DB_ROOT/name for name in ("interactive.sqlite","worker.sqlite","health.sqlite")])
+capacity="agent-bridge-outward-capacity.service"
+profile={"config":m.GUEST_BRIDGE_ENV,"units":[capacity],"databases":[interactive,worker,health]}
+inventory={"roles":[{"path":interactive,"role":"interactive"},{"path":worker,"role":"shared"},{"path":health,"role":"health"}],
+    "primaryByUnit":{capacity:interactive},"autonomyByUnit":{},"resolvingUnits":{interactive:[capacity],worker:[],health:[]},"auxiliaryUnits":[]}
+m.validate_managed_associations(inventory,profile)
+def denied(value,chosen):
+    try: m.validate_managed_associations(value,chosen)
+    except m.RolloutReceiptError: pass
+    else: raise AssertionError("unbound database association admitted")
+denied(inventory,dict(profile,config=pathlib.Path("/etc/agent-bridge/rollout.conf")))
+denied(dict(inventory,roles=[inventory["roles"][0],dict(inventory["roles"][1],role="interactive"),inventory["roles"][2]]),profile)
+denied(dict(inventory,roles=[inventory["roles"][0],dict(inventory["roles"][1],path="/unknown.sqlite"),inventory["roles"][2]],
+    resolvingUnits={interactive:[capacity],"/unknown.sqlite":[],health:[]}),profile)
+denied(dict(inventory,primaryByUnit={capacity:worker},resolvingUnits={interactive:[],worker:[capacity],health:[]}),profile)
+`;
+    const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER)], { encoding: "utf8" });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  });
+
   it("uses the existing single guest lock for the shared receipt owner", () => {
     const probe = String.raw`
 import fcntl, importlib.util, os, pathlib, subprocess, sys, tempfile, uuid
@@ -519,6 +546,25 @@ with tempfile.TemporaryDirectory(prefix="bridge-guest-lock-") as temp:
         profile={"config":m.GUEST_BRIDGE_ENV}
         owner=m.RolloutReceiptStore(profile,((m.GUEST_ROLLOUT_LOCK,lock),))
         assert owner.read() is None
+        # Existing Bash ABI carries two descriptor slots only for close
+        # before runuser; guest duplicates one actual held OFD, not locks.
+        fake_runuser=root/"runuser"
+        fake_runuser.write_text("#!/bin/sh\nshift 3\nexec \"$@\"\n")
+        fake_runuser.chmod(0o700)
+        with m.managed_runtime_lock_fds(owner) as fds:
+            assert len(fds)==2 and fds[0]!=fds[1]
+            assert os.fstat(fds[0]).st_ino==os.fstat(fds[1]).st_ino
+            for fd in fds: m.require_held_flock(fd)
+            program="import os,sys; assert all(not os.path.exists('/proc/self/fd/'+fd) for fd in sys.argv[1:])"
+            command=["/usr/bin/bash","-c",'source "$1"; managed_deploy_fd="$2"; managed_rollout_fd="$3"; runuser_cmd="$4"; runtime_user=agentbridge; shift 4; run_as_runtime "$@"',
+                     "bash",str(pathlib.Path(sys.argv[1]).with_name("rollout-agent-bridge.sh")),*map(str,fds),
+                     str(fake_runuser),sys.executable,"-c",program,*map(str,fds)]
+            subprocess.run(command,pass_fds=fds,check=True)
+            duplicate=fds[1]
+        try: os.fstat(duplicate)
+        except OSError: pass
+        else: raise AssertionError("duplicate guest descriptor leaked")
+        m.require_held_flock(lock)
         wrong=m.RolloutReceiptStore(profile,((m.GUEST_ROLLOUT_LOCK,other),))
         try: wrong.read()
         except m.RolloutReceiptError: pass
