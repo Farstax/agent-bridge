@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pwd
 import re
 import shlex
 import stat
@@ -986,6 +987,17 @@ def read_transaction_profile(config: Path) -> dict:
         raise RolloutReceiptError("invalid fixed release layout")
     if not USERNAME.fullmatch(values["runtime_user"]) or not TOKEN.fullmatch(values["environment"]):
         raise RolloutReceiptError("invalid fixed rollout identity")
+    # This profile may select runtime-owned executables. The fixed managed
+    # root owner may never run them as UID zero, even via a different name.
+    if values["runtime_user"] == "root":
+        raise RolloutReceiptError("managed runtime account must exist and be nonroot")
+    if os.geteuid() == 0:
+        try:
+            account = pwd.getpwnam(values["runtime_user"])
+        except (KeyError, OSError) as exc:
+            raise RolloutReceiptError("managed runtime account must exist and be nonroot") from exc
+        if account.pw_uid <= 0:
+            raise RolloutReceiptError("managed runtime account must exist and be nonroot")
     return {"config":config,"configSha256":hashlib.sha256(content).hexdigest(),"values":values,
             "units":units,"databases":databases,"release_root":release_root,"current":current}
 
@@ -1102,7 +1114,7 @@ def managed_containment_source(release: Path) -> Path:
     helper = managed_inventory_source(release)
     with helper.open("rb") as stream:
         header = stream.read(256)
-    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=3\n"):
+    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=4\n"):
         raise RolloutReceiptError("managed transaction compatibility floor unavailable")
     return helper
 
@@ -1117,7 +1129,7 @@ def managed_readback_environment(owner) -> dict[str, str]:
     return environment
 
 
-def read_managed_inventory(owner, previous_root: Path, candidate_root: Path) -> dict:
+def read_managed_inventory(owner, previous_root: Path, candidate_root: Path, *, contained_roles: list[dict] | None = None) -> dict:
     profile = owner.profile
     managed_inventory_source(previous_root)
     helper = managed_inventory_source(candidate_root)
@@ -1167,19 +1179,30 @@ def read_managed_inventory(owner, previous_root: Path, candidate_root: Path) -> 
             raise RolloutReceiptError("invalid managed inventory record")
     if not all(resolved.values()) or set(primary_by_unit) != set(profile["units"]):
         raise RolloutReceiptError("incomplete managed effective inventory")
-    roles = []
-    for index, path in enumerate(profile["databases"]):
-        source = Path(path)
-        database, parent = source.lstat(), source.parent.lstat()
-        roles.append({
-            "databaseIndex": index, "role": role_by_path[path], "path": path,
-            "mode": stat.S_IMODE(database.st_mode), "databaseUid": database.st_uid, "databaseGid": database.st_gid,
-            "parentDevice": parent.st_dev, "parentInode": parent.st_ino, "parentMode": stat.S_IMODE(parent.st_mode),
-            "parentUid": parent.st_uid, "parentGid": parent.st_gid,
-        })
-    if not all(valid_role(role) for role in roles):
-        raise RolloutReceiptError("invalid managed physical inventory")
-    validate_transaction_inventory(profile, roles, profile["units"])
+    if contained_roles is not None:
+        # Re-read the effective associations while mode000 is intentional.
+        # The digest-bound original metadata remains the authority; do not
+        # manufacture an original mode from the contained file's mode.
+        validate_transaction_inventory(profile, contained_roles, profile["units"], recovery=True)
+        for role in contained_roles:
+            path = Path(role["path"])
+            if stat.S_IMODE(path.lstat().st_mode) != 0 or stat.S_IMODE(path.parent.lstat().st_mode) != role["parentMode"]:
+                raise RolloutReceiptError("managed forward inventory is not contained")
+        roles = [{**role, "role": role_by_path[role["path"]]} for role in contained_roles]
+    else:
+        roles = []
+        for index, path in enumerate(profile["databases"]):
+            source = Path(path)
+            database, parent = source.lstat(), source.parent.lstat()
+            roles.append({
+                "databaseIndex": index, "role": role_by_path[path], "path": path,
+                "mode": stat.S_IMODE(database.st_mode), "databaseUid": database.st_uid, "databaseGid": database.st_gid,
+                "parentDevice": parent.st_dev, "parentInode": parent.st_ino, "parentMode": stat.S_IMODE(parent.st_mode),
+                "parentUid": parent.st_uid, "parentGid": parent.st_gid,
+            })
+        if not all(valid_role(role) for role in roles):
+            raise RolloutReceiptError("invalid managed physical inventory")
+        validate_transaction_inventory(profile, roles, profile["units"])
     # The same unit may resolve a primary and a secondary interactive DB.
     # The protected launcher must use the actual primary, not infer by role,
     # order or filename from the physical inventory.
@@ -1525,16 +1548,20 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
             "candidateCommit": candidate, "artifactSha256": artifact_sha256, **inventory, "preflight": preflight}
 
 
-def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict) -> None:
+def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *, active_commit: str | None = None) -> None:
     # The durable private mapping does not prove that effective systemd
     # EnvironmentFiles or auxiliary associations stayed unchanged. Reuse the
     # same discovery owner before consequential containment or reopening.
     profile = owner.profile
     root = profile["release_root"]
-    actual = read_managed_inventory(owner, root / receipt["previousCommit"], root / receipt["candidateCommit"])
+    active = active_commit or receipt["previousCommit"]
+    if active not in (receipt["previousCommit"], receipt["candidateCommit"]):
+        raise RolloutReceiptError("invalid managed effective inventory commit")
+    contained_roles = manifest["roles"] if receipt["phase"] in ("backed_up", "switching") else None
+    actual = read_managed_inventory(owner, root / active, root / receipt["candidateCommit"], contained_roles=contained_roles)
     if (any(actual[key] != manifest[key] for key in actual)
             or digest(profile["config"]) != profile["configSha256"]
-            or os.readlink(profile["current"]) != receipt["previousCommit"]):
+            or os.readlink(profile["current"]) != active):
         raise RolloutReceiptError("managed effective inventory changed")
 
 
@@ -1723,6 +1750,93 @@ def backup_managed_transaction(owner, restore_owner) -> None:
         if any(row.get(key) != value for key,value in expected.items()):
             raise RolloutReceiptError("managed backup metadata differs from precontainment inventory")
     owner.advance("backed_up", hashlib.sha256(data).hexdigest())
+
+
+def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper: Path, restore_owner,
+                                    phase: str) -> subprocess.CompletedProcess:
+    profile = owner.profile
+    auxiliary = manifest["auxiliaryUnits"]
+    fds = tuple(fd for _, fd in owner.locked)
+    root = profile["release_root"]
+    owner._require_lock()
+    return subprocess.run([
+        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_candidate_start "$@"',
+        "bash", str(helper), phase, manifest["artifactDir"], str(root / receipt["candidateCommit"]),
+        str(root / receipt["previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
+        str(restore_owner.__file__), manifest["modeRecord"],
+        auxiliary[0]["unit"] if auxiliary else "", "1" if auxiliary and auxiliary[0]["enabled"] else "0",
+        *map(str, fds), str(len(profile["units"])), *profile["units"], *profile["databases"],
+    ], env=managed_readback_environment(owner), check=False, capture_output=True, text=True,
+        pass_fds=fds)
+
+
+def migrate_and_start_managed_candidate(owner, restore_owner) -> str:
+    # One forward attempt, only from the complete durable backup. Interrupted
+    # switching/verifying never re-enters migration or restarts the candidate.
+    receipt = owner.read()
+    if not receipt or receipt["phase"] != "backed_up":
+        raise RolloutReceiptError("managed candidate start requires complete backup")
+    manifest = owner.private_manifest()
+    profile = owner.profile
+    root = profile["release_root"]
+    helper, verified_restore = verified_managed_containment_helpers(owner, receipt, manifest)
+    if Path(restore_owner.__file__) != Path(verified_restore.__file__):
+        raise RolloutReceiptError("managed offline helper identity changed")
+    if os.readlink(profile["current"]) != receipt["previousCommit"]:
+        raise RolloutReceiptError("managed candidate previous pointer changed")
+    activation = root / receipt["candidateCommit"] / "scripts/release-activate.py"
+    activation_owner = staging_module(activation)
+    # Use the existing prepared receipt owner. Neither candidate nor prior
+    # can fall back to a repair/download after the drain.
+    for commit in (receipt["previousCommit"], receipt["candidateCommit"]):
+        activation_owner.require_prepared_host_components(root, commit)
+    # Existing actor/timer owners must prove a read-only no-op floor. Do not
+    # alter root configuration not covered by this managed restore-set.
+    reprove_managed_effective_inventory(owner, receipt, manifest)
+    if managed_candidate_start_context(owner, receipt, manifest, helper, verified_restore, "check").returncode:
+        raise RolloutReceiptError("managed startup compatibility floor unverified")
+    migrate_managed_transaction(owner, verified_restore)
+    owner._require_lock()
+    environment = managed_readback_environment(owner)
+    environment["AGENT_BRIDGE_RUNTIME_USER"] = profile["values"]["runtime_user"]
+    try:
+        result = subprocess.run([
+            "/usr/bin/python3", str(activation), "--release-root", str(root),
+            "--current", str(profile["current"]), "--expected-commit", receipt["candidateCommit"],
+        ], env=environment, check=False, pass_fds=tuple(fd for _, fd in owner.locked))
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit("managed activation outcome uncertain; closed receipt retained for successor")
+    if result.returncode:
+        # The existing activation CLI maps a failed/killed/timed-out
+        # component installer to generic nonzero. Do not infer that its
+        # descendants are quiescent; the exact detached successor owns restore.
+        raise SystemExit("managed activation outcome uncertain; closed receipt retained for successor")
+    if os.readlink(profile["current"]) != receipt["candidateCommit"]:
+        raise RolloutReceiptError("managed candidate pointer unverified")
+    # A prepared component commit can alter effective service definitions.
+    # Never start a cohort whose exact private mapping no longer matches.
+    reprove_managed_effective_inventory(owner, receipt, manifest, active_commit=receipt["candidateCommit"])
+    # The pointer is durable but the transaction remains closed. Verifying
+    # precedes the first possible resident start or SQLite mode reopening.
+    receipt = owner.advance("verifying")
+    try:
+        result = managed_candidate_start_context(owner, receipt, manifest, helper, verified_restore, "start")
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit("managed startup outcome uncertain; closed receipt retained for successor")
+    if result.returncode < 0 or result.returncode >= 128:
+        # A killed shell can leave a systemctl descendant. Do not race it
+        # with rollback; the existing successor worker must prove this exact
+        # handoff cgroup quiescent before recovering the pending receipt.
+        raise SystemExit("managed startup outcome uncertain; closed receipt retained for successor")
+    boundary = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", boundary):
+        # A completed failed start may have opened any of the databases.
+        # Prove actual containment before proceeding to backup restore.
+        run_managed_containment(owner, manifest, helper, verified_restore, "candidate-start-failure-containment-evidence.json")
+        raise RolloutReceiptError("managed candidate startup unverified")
+    # This is only the existing service smoke evidence. Private real ACP
+    # initialize and final DB acceptance still have to precede accepted.
+    return boundary
 
 
 def rollback_managed_prepared_pointer(owner, receipt: dict, candidate: Path) -> None:

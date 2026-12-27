@@ -307,6 +307,7 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
     if [ "\${FAKE_FAIL_PHASE:-}" = start ]; then exit 1; fi
     printf '%s\n' "$@" > "${fixture.stateFile}"
     : > "${fixture.root}/started"
+    if [ "\${FAKE_FAIL_PHASE:-}" = interrupt-start ]; then kill -TERM "$PPID"; exit 0; fi
     if [ "\${FAKE_RECOVERY_JOURNAL_ERROR:-}" = 1 ] || [ "\${FAKE_RECOVERY_EXIT_DURING_SMOKE:-}" = 1 ]; then
       /usr/bin/date -u '+%Y-%m-%d %H:%M:%S UTC' > "${fixture.root}/recovery-started-at"
       : > "${fixture.root}/recovery-started"
@@ -374,7 +375,12 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
           fi
           ;;
         FragmentPath)
-          if [ "\${FAKE_FRAGMENT_MODE:-correct}" = unexpected ]; then echo "${fixture.root}/unexpected/\${unit}"; else echo "${fixture.root}/systemd/\${unit}"; fi
+          if [ "\${FAKE_FRAGMENT_MODE:-correct}" = unexpected ]; then echo "${fixture.root}/unexpected/\${unit}"
+          elif [[ "$unit" == agent-bridge-tmp-cleanup.* ]]; then echo "${fixture.root}/etc/systemd/system/$unit"
+          else echo "${fixture.root}/systemd/\${unit}"; fi
+          ;;
+        NeedDaemonReload)
+          if [[ "$unit" == agent-bridge-tmp-cleanup.* && "\${FAKE_CLEANUP_NEEDS_RELOAD:-}" == 1 ]]; then echo yes; else echo no; fi
           ;;
         DropInPaths)
           case "\${FAKE_DROPIN_MODE:-empty}" in

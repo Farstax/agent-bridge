@@ -30,7 +30,7 @@ function makeRelease(commit = COMMIT, includeRolloutHelpers = false): { archive:
     "scripts/rollout-restore.py", "scripts/rollout-authorization.py", "scripts/rollout-acceptance.py",
   ] : [];
   if (helpers.length) {
-    helpers.push("scripts/rollout-db.ts", "scripts/rollout-db-impl.ts", "scripts/idle-maintenance.ts", "node_modules/tsx/dist/cli.mjs");
+    helpers.push("scripts/rollout-db.ts", "scripts/rollout-db-impl.ts", "scripts/idle-maintenance.ts", "node_modules/tsx/dist/cli.mjs", "scripts/reap-tmp-artifacts.sh", "systemd/agent-bridge-tmp-cleanup.service", "systemd/agent-bridge-tmp-cleanup.timer", "scripts/install-outward-capacity.sh");
     for (const path of helpers) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       copyFileSync(path, join(root, path));
@@ -217,7 +217,7 @@ print("real stage child retained both owner locks")
     }
   }, 20_000);
 
-  it.each(["success", "failed-migration", "drain"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
+  it.each(["success", "failed-migration", "drain", "candidate-start", "candidate-smoke-failure", "candidate-start-signalled", "candidate-activation-failure"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
     const release = makeRelease(COMMIT, true);
     const candidate = makeRelease("a".repeat(40), true);
     const systemdFixture = createFixture();
@@ -298,6 +298,9 @@ def denied(operation,message):
         assert message in str(error),(str(error),message)
     else: raise AssertionError("expected refusal: "+message)
 profile=m.read_transaction_profile(m.ROLLOUT_CONFIG)
+original_runtime=values["runtime_user"]; values["runtime_user"]="root"; write_config()
+denied(lambda:m.read_transaction_profile(m.ROLLOUT_CONFIG),"managed runtime account must exist and be nonroot")
+values["runtime_user"]=original_runtime; write_config()
 original_units=units[:]
 for forbidden in ("agent-bridge-platform.service","agent-bridge-control-plane.service","agent-bridge-unrelated.service","agent-bridge-tmp-cleanup.service"):
     units[:]=[forbidden]; write_config()
@@ -666,7 +669,103 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         copied=sqlite3.connect((Path(manifest["backupSet"])/("01-"+dbs[0].name)).as_uri()+"?mode=ro&immutable=1",uri=True)
         try: assert copied.execute("select value from settings where key='rollout-fixture'").fetchone()==("retained-wal",)
         finally: copied.close()
-        if scenario=="failed-migration":
+        if scenario.startswith("candidate-"):
+            # Rootless fixture preparation does not publish a production
+            # component receipt; provide the exact expected fixture only.
+            target_prepared=prepared_root/(candidate_commit+".json")
+            target_prepared.write_text(json.dumps({"schema_version":1,"commit":candidate_commit,"components":[]})); target_prepared.chmod(0o400)
+            systemd_dir=systemd_root/"etc/systemd/system"
+            for unit in ("agent-bridge-tmp-cleanup.service","agent-bridge-tmp-cleanup.timer"):
+                path=systemd_dir/unit
+                path.write_text((releases/candidate_commit/"systemd"/unit).read_text().replace("BRIDGE_USER",values["runtime_user"]))
+            (systemd_root/"cleanup-timer-enabled").touch(); (systemd_root/"cleanup-timer-active").touch()
+            (systemd_root/"systemd/agent-bridge-outward-capacity.service").write_text("# fixture installed capacity unit")
+            actual_start_context=m.managed_candidate_start_context
+            def observed_start_context(*args):
+                result=actual_start_context(*args)
+                if result.returncode: print("fixture startup refusal:",result.stderr,file=sys.stderr)
+                return result
+            m.managed_candidate_start_context=observed_start_context
+            path=systemd_dir/"agent-bridge-tmp-cleanup.timer"; exact=path.read_bytes(); path.write_bytes(exact+bytes([10])+b"# drift")
+            denied(lambda:m.migrate_and_start_managed_candidate(owner,restore_owner),"managed startup compatibility floor")
+            assert owner.read()["phase"]=="backed_up" and os.readlink(releases/"current")==previous
+            assert not (systemd_root/"started").exists() and all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
+            path.write_bytes(exact)
+            os.environ["FAKE_CLEANUP_NEEDS_RELOAD"]="1"
+            denied(lambda:m.migrate_and_start_managed_candidate(owner,restore_owner),"managed startup compatibility floor")
+            del os.environ["FAKE_CLEANUP_NEEDS_RELOAD"]
+            assert owner.read()["phase"]=="backed_up" and os.readlink(releases/"current")==previous
+            # Existing protected actor owner would migrate the shared source
+            # to role-specific defaults. That requires the legacy floor; the
+            # managed read-only check may not rewrite the authority.
+            defaults=systemd_root/"etc/default"; shared=defaults/"agent-bridge-shared"; old_shared=shared.read_bytes()
+            actors=defaults/"agent-bridge-native-actors"; actors.write_text("TELEGRAM_ALLOWED_USER_IDS=17"+chr(10)); actors.chmod(0o644)
+            fragment=systemd_root/"systemd/agent-bridge-bot.service"
+            before_fragment=fragment.read_bytes() if fragment.exists() else None
+            fragment.write_text("EnvironmentFile=/etc/default/agent-bridge-bot"+chr(10)+"EnvironmentFile=-/etc/default/agent-bridge-native-actors"+chr(10))
+            shared.write_bytes(old_shared+("BRIDGE_TELEGRAM_ACTOR_FILES="+str(actors)+chr(10)).encode())
+            bound_shared=shared.read_bytes()
+            denied(lambda:m.migrate_and_start_managed_candidate(owner,restore_owner),"managed startup compatibility floor")
+            assert owner.read()["phase"]=="backed_up" and os.readlink(releases/"current")==previous
+            assert shared.read_bytes()==bound_shared and not (Path(manifest["artifactDir"])/"native-actor-rollback").exists()
+            shared.write_bytes(old_shared); actors.unlink()
+            if before_fragment is None: fragment.unlink()
+            else: fragment.write_bytes(before_fragment)
+            if scenario=="candidate-activation-failure":
+                # Invoke the real activation CLI with a deliberately unsafe
+                # target at the exact call boundary. Its generic status1
+                # cannot prove whether a component descendant still exists.
+                actual_run=m.subprocess.run
+                def fail_actual_activation(argv,*args,**kwargs):
+                    if len(argv)>1 and str(argv[1]).endswith("release-activate.py") and "--expected-commit" in argv:
+                        target=releases/candidate_commit
+                        mode=stat.S_IMODE(target.stat().st_mode); target.chmod(mode|0o200)
+                        try:
+                            result=actual_run(argv,*args,**kwargs)
+                            assert result.returncode==1
+                            return result
+                        finally: target.chmod(mode)
+                    return actual_run(argv,*args,**kwargs)
+                m.subprocess.run=fail_actual_activation
+                prior_stops=(systemd_root/"stop-count").read_bytes()
+                try: m.migrate_and_start_managed_candidate(owner,restore_owner)
+                except SystemExit as error: assert "outcome uncertain; closed receipt retained" in str(error)
+                else: raise AssertionError("generic activation failure did not terminate the owner")
+                finally: m.subprocess.run=actual_run
+                assert (systemd_root/"stop-count").read_bytes()==prior_stops
+                assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
+                assert all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
+                assert not (systemd_root/"started").exists()
+            elif scenario=="candidate-smoke-failure":
+                os.environ["FAKE_FAIL_PHASE"]="smoke"
+                denied(lambda:m.migrate_and_start_managed_candidate(owner,restore_owner),"managed candidate startup unverified")
+                del os.environ["FAKE_FAIL_PHASE"]
+                assert all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
+                assert not (systemd_root/"active-units").read_text().strip()
+                assert (Path(manifest["artifactDir"])/"candidate-start-failure-containment-evidence.json").is_file()
+            elif scenario=="candidate-start-signalled":
+                os.environ["FAKE_FAIL_PHASE"]="interrupt-start"
+                prior_stops=(systemd_root/"stop-count").read_bytes()
+                try: m.migrate_and_start_managed_candidate(owner,restore_owner)
+                except SystemExit as error: assert "outcome uncertain; closed receipt retained" in str(error)
+                else: raise AssertionError("signalled startup did not terminate the owner")
+                del os.environ["FAKE_FAIL_PHASE"]
+                assert (systemd_root/"stop-count").read_bytes()==prior_stops
+                assert set((systemd_root/"active-units").read_text().split())==set(units)
+                assert not (Path(manifest["artifactDir"])/"candidate-start-failure-containment-evidence.json").exists()
+            else:
+                restart_boundary=m.migrate_and_start_managed_candidate(owner,restore_owner)
+                assert restart_boundary.endswith("Z")
+                assert all(stat.S_IMODE(db.stat().st_mode)==roles[index]["mode"] for index,db in enumerate(dbs))
+                assert set((systemd_root/"active-units").read_text().split())==set(units)
+            if scenario!="candidate-activation-failure":
+                assert owner.read()["phase"]=="verifying"
+                assert os.readlink(releases/"current")==candidate_commit
+            assert owner.recovery()=="restore_backups"
+            assert owner.read()["activeCommit"] is None
+            denied(lambda:m.migrate_and_start_managed_candidate(owner,restore_owner),"complete backup")
+            operations=("prune","migrate","reconcile","validate")
+        elif scenario=="failed-migration":
             os.environ["FAKE_FAIL_PHASE"]="migrate"
             denied(lambda:m.migrate_managed_transaction(owner,restore_owner),"managed offline migrate unverified")
             del os.environ["FAKE_FAIL_PHASE"]
@@ -676,7 +775,8 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         else:
             m.migrate_managed_transaction(owner,restore_owner)
             operations=("prune","migrate","reconcile","validate")
-        assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
+        if not scenario.startswith("candidate-"):
+            assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
         assert owner.read()["backupManifestSha256"]==m.digest(Path(manifest["backupManifest"]))
         for operation in operations:
             assert (Path(manifest["artifactDir"])/("verify-after-"+operation+"-sqlite-writers.json")).is_file()
@@ -776,6 +876,8 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
             owner.advance("verifying")
             owner.accept("a"*40); private.unlink()
             assert owner.recovery() is None
+        elif scenario.startswith("candidate-") and scenario!="candidate-activation-failure":
+            assert owner.read()["phase"]=="verifying" and private.exists()
         else:
             assert owner.read()["phase"]=="switching" and private.exists()
         child=subprocess.Popen([sys.executable,"-c","import sys; sys.stdin.read()"],stdin=subprocess.PIPE,
