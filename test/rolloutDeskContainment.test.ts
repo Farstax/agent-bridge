@@ -449,6 +449,13 @@ def composed_acceptance():
                         assert restore_owner.contain_sqlite_writers(os.getpid(),str(artifact/"fixture-containment.json"),
                             manifest["modeRecord"],False,"","",False,[str(path)],[str(path)])==0
                         store.advance("contained")
+                        # Hosted OS fixed-copy evidence: no private data,
+                        # only the root-installed system executable identity.
+                        cp=pathlib.Path("/usr/bin/cp")
+                        print("fixed copy fixture "+json.dumps({"source":str(cp),"target":str(cp.resolve(strict=True)),
+                            "sourceUid":cp.lstat().st_uid,"sourceMode":oct(cp.lstat().st_mode),
+                            "targetUid":cp.stat().st_uid,"targetMode":oct(cp.stat().st_mode),
+                            "regular":cp.is_file(),"executable":os.access(cp,os.X_OK)}),file=sys.stderr,flush=True)
                         owner.backup_managed_transaction(store,restore_owner)
                         owner.migrate_managed_transaction(store,restore_owner)
                         # Synthetic prepared component/activation seam: actual
@@ -971,6 +978,7 @@ m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 with tempfile.TemporaryDirectory(prefix="existing-current-test-",dir="/run") as directory:
     root=pathlib.Path(directory); assert os.geteuid()==0
     m.DEPLOY_LOCK=root/"deploy.lock"; m.ROLLOUT_CONFIG=root/"rollout.conf"
+    m.PROTECTED_APPLIANCE_ROOT=root/"absent-platform"; m.PROTECTED_CONTROL_UNIT=root/"absent-control.service"
     m.RELEASE_ACTIVATE_HELPER=root/"activation"; m.RELEASE_STAGE_HELPER=root/"stage"
     m.HANDOFF_ROOT=root/"handoffs"
     for path,source in [(m.RELEASE_ACTIVATE_HELPER,"release-activate.py"),(m.RELEASE_STAGE_HELPER,"release-stage.py")]:

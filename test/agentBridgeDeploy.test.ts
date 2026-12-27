@@ -18,7 +18,7 @@ function sha256(value: Buffer | string): string {
 
 afterEach(cleanupRoots);
 
-function makeRelease(commit = COMMIT, includeRolloutHelpers = false): { archive: string; approval: string; root: string; releaseSha: string } {
+function makeRelease(commit = COMMIT, includeRolloutHelpers = false, priorApi4 = false): { archive: string; approval: string; root: string; releaseSha: string } {
   const root = mkdtempSync(join(tmpdir(), "agent-bridge-deploy-release-"));
   const payload = Buffer.from("runtime\n");
   const lock = Buffer.from("lock\n");
@@ -34,6 +34,9 @@ function makeRelease(commit = COMMIT, includeRolloutHelpers = false): { archive:
     for (const path of helpers) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       copyFileSync(path, join(root, path));
+      if (priorApi4 && path === "scripts/rollout-agent-bridge.sh") {
+        const target=join(root,path); writeFileSync(target,readFileSync(target,"utf8").replace("AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5","AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=4"));
+      }
     }
     writeFileSync(join(root, "package.json"), JSON.stringify({ agentBridge: { hostComponents: [] } }));
     helpers.push("package.json");
@@ -288,12 +291,12 @@ print("exact private initialize response verified")
 
   it("requires the pinned existing outer lock for first API5 adoption and preserves old and already-managed paths", () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-adoption-guard-"));
-    const candidate = makeRelease(COMMIT, true), old = makeRelease("a".repeat(40));
+    const candidate = makeRelease(COMMIT, true), old = makeRelease("a".repeat(40), true, true), missing = makeRelease("b".repeat(40));
     const program = String.raw`
 import importlib.util,sys,os,fcntl,json,hashlib
 from pathlib import Path
 spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
-root=Path(sys.argv[2]); candidate=Path(sys.argv[3]); commit=sys.argv[4]; sha=sys.argv[5]; old=Path(sys.argv[6]); oldsha=sys.argv[7]
+root=Path(sys.argv[2]); candidate=Path(sys.argv[3]); commit=sys.argv[4]; sha=sys.argv[5]; old=Path(sys.argv[6]); oldsha=sys.argv[7]; missing=Path(sys.argv[8]); missingsha=sys.argv[9]
 m.RELEASE_STAGE_HELPER=Path("scripts/release-stage.py").resolve()
 m.ROLLOUT_CONFIG=root/"rollout.conf"; m.ROLLOUT_CONFIG.write_text("environment=fixture\n")
 # Actual absence and partial/dangling marker readback. Substitute only
@@ -332,6 +335,9 @@ state["prior"]=True; state["integrated"]=False
 with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
 state["integrated"]=True
 with m.first_adoption_guard(old,"a"*40,oldsha) as fd: assert fd is None
+try:
+    with m.first_adoption_guard(missing,"b"*40,missingsha): raise AssertionError("missing candidate source admitted as older")
+except m.RolloutReceiptError as error: assert "candidate rollout helper identity unverified" in str(error)
 assert acquired==[]
 try:
     with m.first_adoption_guard(candidate,commit,sha): raise AssertionError("missing Platform adoption proof admitted")
@@ -384,11 +390,11 @@ print("verified source header and retained outer guard")
 `;
     try {
       const result = spawnSync("/usr/bin/python3", ["-I","-B","-c",program,resolve(DEPLOYER),root,
-        candidate.archive,COMMIT,candidate.releaseSha,old.archive,old.releaseSha], { encoding:"utf8",timeout:15_000 });
+        candidate.archive,COMMIT,candidate.releaseSha,old.archive,old.releaseSha,missing.archive,missing.releaseSha], { encoding:"utf8",timeout:15_000 });
       expect(result.status,result.stdout+result.stderr).toBe(0);
       expect(result.stdout).toContain("verified source header and retained outer guard");
     } finally {
-      rmSync(root,{recursive:true,force:true}); rmSync(candidate.root,{recursive:true,force:true}); rmSync(old.root,{recursive:true,force:true});
+      rmSync(root,{recursive:true,force:true}); rmSync(candidate.root,{recursive:true,force:true}); rmSync(old.root,{recursive:true,force:true}); rmSync(missing.root,{recursive:true,force:true});
     }
   }, 20_000);
 
