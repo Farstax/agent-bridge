@@ -123,7 +123,7 @@ else
   test_mode=0
 fi
 
-for command_path in "$systemctl_cmd" "$runuser_cmd" "$journalctl_cmd" "$cp_cmd" "$restore_cmd" "$release_stage_cmd" /usr/bin/find /usr/bin/flock /usr/bin/git /usr/bin/python3 /usr/bin/sha256sum /usr/bin/tee /usr/bin/realpath /usr/bin/stat /usr/bin/df /usr/bin/id /usr/bin/mv /usr/bin/rm /usr/bin/cut /usr/bin/sleep /usr/bin/mkdir /usr/bin/chmod /usr/bin/chown /usr/bin/dirname /usr/bin/date /usr/bin/mktemp /usr/bin/ln /usr/bin/sync /usr/bin/hostname /usr/bin/sed /usr/bin/grep /usr/bin/readlink /usr/bin/cat; do
+for command_path in "$systemctl_cmd" "$runuser_cmd" "$journalctl_cmd" "$cp_cmd" "$restore_cmd" "$release_stage_cmd" /usr/bin/find /usr/bin/flock /usr/bin/git /usr/bin/python3 /usr/bin/sha256sum /usr/bin/tee /usr/bin/realpath /usr/bin/stat /usr/bin/df /usr/bin/id /usr/bin/mv /usr/bin/rm /usr/bin/cut /usr/bin/sleep /usr/bin/mkdir /usr/bin/chmod /usr/bin/chown /usr/bin/dirname /usr/bin/date /usr/bin/mktemp /usr/bin/ln /usr/bin/hostname /usr/bin/sed /usr/bin/grep /usr/bin/readlink /usr/bin/cat; do
   [[ -x "$command_path" ]] || die "required command is unavailable: $command_path"
 done
 [[ -f "$config_file" && ! -L "$config_file" ]] || die "missing fixed rollout config: $config_file"
@@ -286,7 +286,11 @@ validate_secure_path() {
   owner="$(/usr/bin/stat -c %u "$path")"
   [[ "$owner" == "$secure_owner_uid" ]] || die "$path has unsafe ownership"
   mode="$(/usr/bin/stat -c %a "$path")"
-  (( (8#$mode & 022) == 0 )) || die "$path must not be group/world writable"
+  if [[ "${3:-}" == private ]]; then
+    (( (8#$mode & 077) == 0 )) || die "$path must be private"
+  else
+    (( (8#$mode & 022) == 0 )) || die "$path must not be group/world writable"
+  fi
 }
 
 # Stable Platform contract: provider-api-keys-encrypted-v1
@@ -567,8 +571,8 @@ converge_sentinel_clear_helper() {
   echo "sentinel-clear helper converged path=$destination"
 }
 
-validate_secure_path "$backup_dir" directory
-validate_secure_path "$log_dir" directory
+validate_secure_path "$backup_dir" directory private
+validate_secure_path "$log_dir" directory private
 if (( release_mode == 1 )) && [[ "$deployer_mode" != 1 ]] && { [[ -n "$authorization_file" ]] || (( test_mode == 0 )); }; then
   [[ -n "$qualification_evidence_file" ]] || die "authorized release requires --evidence-file"
   validate_secure_path "$qualification_evidence_file" file
@@ -634,7 +638,7 @@ exec {restore_fd}<"$restore_cmd" || die "cannot pin installed rollout-restore he
 restore_exec="/proc/self/fd/$restore_fd"
 restore_fd_stat="$(/usr/bin/stat -Lc '%u %a %h' "$restore_exec")" || die "cannot inspect pinned rollout-restore helper"
 read -r restore_fd_uid restore_fd_mode restore_fd_links <<< "$restore_fd_stat"
-[[ -f "$restore_exec" && "$restore_fd_uid" == "$secure_owner_uid" && "$restore_fd_mode" =~ ^[0-7]{3,4}$ && "$restore_fd_links" == 1 ]] || die "unsafe pinned rollout-restore helper identity"
+[[ -f "$restore_exec" && -x "$restore_exec" && "$restore_fd_uid" == "$secure_owner_uid" && "$restore_fd_mode" =~ ^[0-7]{3,4}$ && "$restore_fd_links" == 1 ]] || die "unsafe pinned rollout-restore helper identity"
 (( (8#$restore_fd_mode & 022) == 0 )) || die "unsafe pinned rollout-restore helper identity"
 restore_installed_hash="$(/usr/bin/sha256sum "$restore_exec" | /usr/bin/cut -d' ' -f1)" || die "cannot hash pinned rollout-restore helper"
 [[ "$restore_installed_hash" =~ ^[0-9a-f]{64}$ ]] || die "invalid pinned rollout-restore helper digest"
@@ -1423,48 +1427,7 @@ assert_service_ready_for_rollout() {
 }
 
 backup_databases() {
-  /usr/bin/mkdir --mode=0700 -- "$backup_set"
-  printf 'index\tsource\tbackup\tuid\tgid\tmode\tsize\tsource_sha256\tbackup_sha256\tparent_device\tparent_inode\tparent_uid\tparent_gid\tparent_mode\n' > "$manifest"
-  local index source source_dir backup uid gid mode size source_hash backup_hash backup_canonical
-  local parent_device parent_inode parent_uid parent_gid parent_mode
-  for index in "${!backup_database_inventory[@]}"; do
-    source="${backup_database_inventory[$index]}"
-    source_dir="$(/usr/bin/dirname "$source")"
-    [[ -d "$source_dir" && ! -L "$source_dir" && "$(/usr/bin/realpath -e "$source_dir")" == "$source_dir" ]] || die "database parent is unsafe: $source_dir"
-    [[ ! -e "${source}-wal" && ! -e "${source}-shm" ]] || die "database has live WAL/SHM sidecars after service stop: $source"
-    backup="$backup_set/$(printf '%02d' "$((index + 1))")-${source##*/}"
-    [[ ! -e "$backup" && ! -L "$backup" ]] || die "backup destination already exists: $backup"
-    uid="$(/usr/bin/stat -c %u "$source")"
-    gid="$(/usr/bin/stat -c %g "$source")"
-    mode="$(/usr/bin/stat -c %a "$source")"
-    if [[ -f "$sqlite_fence_record" ]]; then
-      mode="$(/usr/bin/python3 -c 'import json,sys; m=json.load(open(sys.argv[1])).get(sys.argv[2]); print(format(m,"o") if m is not None else "")' "$sqlite_fence_record" "$source")"
-      [[ -n "$mode" ]] || mode="$(/usr/bin/stat -c %a "$source")"
-    fi
-    # Root reads through the fence; an unprivileged test-mode run cannot, so it
-    # briefly reads the file back at its recorded mode (never in production).
-    (( test_mode == 0 )) || /usr/bin/chmod "$mode" "$source"
-    size="$(/usr/bin/stat -c %s "$source")"
-    source_hash="$(/usr/bin/sha256sum "$source" | /usr/bin/cut -d' ' -f1)"
-    parent_device="$(/usr/bin/stat -c %d "$source_dir")"
-    parent_inode="$(/usr/bin/stat -c %i "$source_dir")"
-    parent_uid="$(/usr/bin/stat -c %u "$source_dir")"
-    parent_gid="$(/usr/bin/stat -c %g "$source_dir")"
-    parent_mode="$(/usr/bin/stat -c %a "$source_dir")"
-    "$cp_cmd" --preserve=all --no-dereference -- "$source" "$backup"
-    /usr/bin/chmod "$mode" "$backup"
-    [[ -f "$backup" && ! -L "$backup" ]] || die "backup is not a regular file: $backup"
-    backup_canonical="$(/usr/bin/realpath -e "$backup")"
-    [[ "$backup_canonical" == "$backup" && "$(/usr/bin/dirname "$backup")" == "$backup_set" ]] || die "backup escaped fixed backup directory: $backup"
-    backup_hash="$(/usr/bin/sha256sum "$backup" | /usr/bin/cut -d' ' -f1)"
-    (( test_mode == 0 )) || /usr/bin/chmod 0 "$source"
-    [[ "$source_hash" == "$backup_hash" ]] || die "byte-exact backup verification failed: $source"
-    [[ "$(/usr/bin/stat -c %u "$backup")" == "$uid" && "$(/usr/bin/stat -c %g "$backup")" == "$gid" && "$(/usr/bin/stat -c %a "$backup")" == "$mode" && "$(/usr/bin/stat -c %s "$backup")" == "$size" ]] || die "backup metadata verification failed: $source"
-    /usr/bin/sync "$backup" || die "backup durability failed: $source"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$index" "$source" "$backup" "$uid" "$gid" "$mode" "$size" "$source_hash" "$backup_hash" "$parent_device" "$parent_inode" "$parent_uid" "$parent_gid" "$parent_mode" >> "$manifest"
-  done
-  # Persist the verified files and manifest names before the parent can mark the cohort complete.
-  /usr/bin/sync "$manifest" "$backup_set" "$backup_dir" "$artifact_dir" "$log_dir" || die "backup-set durability failed"
+  "$restore_exec" --backup-set "$manifest" "$backup_set" "$sqlite_fence_record" 9 "${backup_database_inventory[@]}"
 }
 
 restore_backups() {

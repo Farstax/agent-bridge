@@ -169,7 +169,7 @@ echo "release-stage:$*" >> "${fixture.actionLog}"
 set -euo pipefail
 echo "rollout-restore:$*" >> "${fixture.actionLog}"
 # Private mode owner and preflight use the same isolated non-root fixture boundary.
-case "\${1:-}" in --contain-writers|--unfence|--validate-set) exec "${restoreHelperPath}" "$@" ;; esac
+case "\${1:-}" in --contain-writers|--unfence|--backup-set|--validate-set) exec "${restoreHelperPath}" "$@" ;; esac
 if [ "\${FAKE_RESTORE_FAIL:-}" = 1 ]; then
   echo "simulated descriptor-based rollback failure" >&2
   exit 1
