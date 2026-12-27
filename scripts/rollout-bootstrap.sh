@@ -182,7 +182,8 @@ runtime_uid="$("$id_cmd" -u "$runtime_user")" || die "runtime user does not exis
 run_as_runtime() {
   "$runuser_cmd" --user "$runtime_user" -- "$@"
 }
-node_version="$(run_as_runtime "$node_bin" -p 'process.versions.node' 9>&-)" || die "unable to read configured Node.js version"
+node_version="$(run_as_runtime /usr/bin/env -i PATH=/usr/bin:/bin "$node_bin" -p 'process.versions.node' 9>&- 2>/dev/null)" || die "unable to read configured Node.js version"
+[[ "$node_version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ && ${#node_version} -le 32 ]] || die "configured Node version response is invalid"
 node_version_admitted "$node_version" || die "configured Node.js $node_version is unsupported or has known vulnerabilities; required minimum per line: $NODE_SECURITY_FLOORS"
 
 [[ -n "${bootstrap_roles[$new_role]:-}" ]] || die "requested role is not in the fixed bootstrap allowlist: $new_role"

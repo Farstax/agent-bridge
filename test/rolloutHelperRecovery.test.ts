@@ -103,19 +103,31 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     const unexpected = join(fixture.root, "runtime-call");
     executable(fakeNode, `#!/usr/bin/bash
 set -euo pipefail
-if [[ "$1" == -p && "$2" == process.versions.node ]]; then echo 24.22.0; exit 0; fi
+if [[ "$1" == -p && "$2" == process.versions.node ]]; then [[ -z "\${VERSION_TEST_SECRET:-}" ]] || exit 99; echo 24.22.0; exit 0; fi
 touch "${unexpected}"
 exit 99
 `);
     rewriteConfig(fixture, lines => lines.map(line => line.startsWith("node_bin=") ? `node_bin=${fakeNode}` : line));
     const before = fixture.dbPaths.map(sha256);
-    const result = runRollout(fixture);
+    const result = runRollout(fixture, undefined, undefined, { VERSION_TEST_SECRET: "fixture-value" });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("configured Node.js 24.22.0 is unsupported or has known vulnerabilities");
     expect(existsSync(unexpected)).toBe(false);
-    expect(actions(fixture)).toContain(`runuser:--user rollout-test -- ${fakeNode} -p process.versions.node`);
+    expect(actions(fixture)).toContain(`runuser:--user rollout-test -- /usr/bin/env -i PATH=/usr/bin:/bin ${fakeNode} -p process.versions.node`);
     expect(actions(fixture)).not.toMatch(/systemctl:stop|systemctl:start/);
     expect(fixture.dbPaths.map(sha256)).toEqual(before);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+  });
+
+  it("does not report arbitrary runtime version output", () => {
+    const fixture = useMinimalInventory(createFixture());
+    const node = join(fixture.root, "version-response");
+    executable(node, '#!/usr/bin/bash\nprintf "private-fixture-output\\n"; printf "private-fixture-stderr\\n" >&2\n');
+    rewriteConfig(fixture, lines => lines.map(line => line.startsWith("node_bin=") ? `node_bin=${node}` : line));
+    const result = runRollout(fixture);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("configured Node version response is invalid");
+    expect(result.stdout + result.stderr).not.toContain("private-fixture");
     expect(readdirSync(fixture.logDir)).toEqual([]);
   });
 

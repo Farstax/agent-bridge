@@ -428,7 +428,7 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         action_log=systemd_root/"actions.log"; before_probe=action_log.read_text()
         denied(lambda:m.read_managed_db_preflight(bad_owner,releases/candidate_commit,prepared),"configured Node security floor")
         new_actions=action_log.read_text()[len(before_probe):].splitlines()
-        assert new_actions==[f"runuser:--user {values['runtime_user']} -- {bad_node} -p process.versions.node"],new_actions
+        assert new_actions==[f"runuser:--user {values['runtime_user']} -- /usr/bin/env -i PATH=/usr/bin:/bin {bad_node} -p process.versions.node"],new_actions
         assert not leaked.exists() and owner.read() is None
         values["node_bin"]=good_node; write_config()
         assert prepared["resolvingUnits"]=={str(dbs[0]):units,str(dbs[1]):[units[0]]}

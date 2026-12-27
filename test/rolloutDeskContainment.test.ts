@@ -512,10 +512,10 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
 set -euo pipefail
 printf '%s\n' "$EUID" > "${evidence}"
 (( EUID != 0 ))
-[[ "$*" == '-p process.versions.node' ]]
+[[ "$*" == '-p process.versions.node' && -z "\${VERSION_TEST_SECRET:-}" ]]
 printf '24.22.1\n'
 `, { mode: 0o700 });
-    const result = spawnSync("sudo", ["-n", "/usr/bin/bash", "-c",
+    const result = spawnSync("sudo", ["-n", "/usr/bin/env", "VERSION_TEST_SECRET=fixture-value", "/usr/bin/bash", "-c",
       'set -Eeuo pipefail; source "$1"; managed_node_security_floor "$2" /usr/sbin/runuser "$3"',
       "bash", helper, node, user], { encoding: "utf8", timeout: 10_000 });
     expect(result.status, result.stdout + result.stderr).toBe(0);

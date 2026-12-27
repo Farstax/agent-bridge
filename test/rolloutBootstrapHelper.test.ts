@@ -170,7 +170,7 @@ describe("rollout-bootstrap.sh", () => {
     const res = runBootstrapHelper(fixture, "interactive", fixture.newRolePath, fixture.newRolePath);
     expect(res.status).not.toBe(0);
     expect(res.stderr).toContain(`configured Node.js ${version} is unsupported or has known vulnerabilities`);
-    expect(readFileSync(join(fixture.root, "runuser-actions"), "utf8")).toContain(`--user rollout-test -- ${join(fixture.root, "fake-node")} -p process.versions.node`);
+    expect(readFileSync(join(fixture.root, "runuser-actions"), "utf8")).toContain(`--user rollout-test -- /usr/bin/env -i PATH=/usr/bin:/bin ${join(fixture.root, "fake-node")} -p process.versions.node`);
     expect(existsSync(fixture.newRolePath)).toBe(false);
   });
 
