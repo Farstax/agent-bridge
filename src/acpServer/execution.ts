@@ -1,3 +1,4 @@
+import { RolloutAdmissionError } from "../rolloutAdmissionGate.js";
 import type { RunContextOccupancy } from "../repositories/runRepository.js";
 /**
  * Architecture invariant (#1169): one Bridge Core execution policy for
@@ -821,6 +822,11 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     this.pendingPrompts += 1;
     try {
       return await this.executePrompt(input);
+    } catch (error) {
+      if (error instanceof RolloutAdmissionError && !input.ordinaryResume && !input.capacityResume) {
+        throw new acp.RequestError(OUTWARD_ACP_BUSY_ERROR, "Workspace rollout is in progress", { reason: "workspace_rollout_in_progress" });
+      }
+      throw error;
     } finally {
       this.pendingPrompts -= 1;
       if (this.pendingPrompts === 0) {
@@ -1642,7 +1648,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           { sessionId: input.session.sessionId, runId, reason: "workspace_busy" },
         );
       }
-      if (error instanceof acp.RequestError) throw error;
+      if (error instanceof acp.RequestError || error instanceof RolloutAdmissionError) throw error;
       // The list is present only for a typed terminal provider cause. Its
       // final entry is that cause; earlier entries are explanatory context.
       const providerFailureData = terminalProviderFailure ? { providerFailures } : {};

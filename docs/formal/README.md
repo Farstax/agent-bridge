@@ -346,3 +346,25 @@ The same trusted checker and runtime also checked AutonomousGoal.cfg:
 13 generated and distinct states, depth 5, no violation. Its goal-level
 Claim/Continue/Terminal/Cancel abstraction does not prove host-capacity ownership,
 actual process competition or SQLite transaction atomicity.
+
+### Receipt-aware rollout admission compatibility
+
+The prospective rollout owner publishes one durable closed receipt before any
+idle observation; acceptance atomically opens that receipt only after verified
+health or rollback. The existing RolloutFence model now explores both retained
+legacy role guards and the later receipt-only admission condition. TLC 2.19
+(pinned v1.7.4 JAR checksum above) explored 118 generated / 58 distinct states,
+depth 13, with no configured invariant violation. This models authorization,
+not continuous OS writer exclusion, receipt fsync, process identity, actual
+installed compatibility, or health-check completeness. Those remain separate
+operational acceptance gates.
+
+The adjacent unchanged MultiRoleFence and RolloutRecovery configurations also
+passed (66/38 generated/distinct at depth 13, and 134/34 at depth 6 respectively).
+Removing the receipt guard from WriterStarts produced the expected
+NoAdmissionUnderGate invariant counterexample (31 generated, 21 distinct,
+depth 7). Native receipt regression coverage proves an exact preadmission
+rollback retains the accepted payload/offset and permits one later dispatch,
+never releasing an already linked Run or queued/album receipt. Automatic
+native re-drive and candidate startup are explicit blocked integration
+conditions; the model does not prove either.

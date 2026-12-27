@@ -140,3 +140,18 @@ exercises pending, claimed and queued old wakes, a parent whose receipt advanced
 successor, and unrelated, blocked or unconfirmed report runs. The bounded
 EventReceipt model abstracts exact task scope, provider disposition and the
 continuation claim; executable tests cover that cross-owner correspondence.
+
+**Receipt-aware admission compatibility (Platform #2045).** The prospective
+release owner will durably publish the closed receipt before BEGIN IMMEDIATE
+idle observation across roles. The SQL scalar in `src/rolloutAdmissionGate.ts`
+runs inside the consequential SQLite write (not before a nested savepoint).
+New lane / Run / queue / claim / capacity / event-dispatch / routine-occurrence
+writes require it. Existing authorized Run settlement, pending continuation
+intent, passive resumption intent and exact claim release remain possible; a
+pending record is not provider-dispatch authority. Existing database triggers
+remain unchanged during the compatibility release. `test/rolloutAdmissionGate.test.ts`
+uses a separate process blocked on a real writer lock, nested deferred
+savepoint, reused prepared statement, and atomic receipt replacement. The
+fixture is not proof of installed writer exclusion. Full ingress/launch
+quiescence through health, durable recovery and an eligible gate-aware
+rollback floor must be proved before the old trigger owner is removed.
