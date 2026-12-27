@@ -131,7 +131,7 @@ describe("durable independent OSS deployer handoff (#1347)", () => {
       "secure_dir=module.secure_handoff_directory; module.secure_handoff_directory=lambda path,production,create=True:secure_dir(path,False,create)",
       "secure_file=module.secure_file; module.secure_file=lambda path,production:secure_file(path,False)",
       "secure_archive=module.secure_handoff_archive; module.secure_handoff_archive=lambda path,sha,production:secure_archive(path,sha,False)",
-      "lock=module.exclusive_deployment_lock; module.exclusive_deployment_lock=lambda production:lock(False)",
+      "lock=module.exclusive_deployment_lock; module.handoff_deployment_lock=lambda production:lock(False)",
       "busy=[True]; health_calls=[]; current_checks=[]",
       "module.require_existing_upgrade_current=lambda production: current_checks.append(production)",
       "module.handoff_unit_is_active=lambda actual,production: busy[0] if actual==unit and production else (_ for _ in ()).throw(AssertionError('unexpected unit'))",

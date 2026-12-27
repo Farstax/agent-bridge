@@ -449,13 +449,19 @@ def composed_acceptance():
                         assert restore_owner.contain_sqlite_writers(os.getpid(),str(artifact/"fixture-containment.json"),
                             manifest["modeRecord"],False,"","",False,[str(path)],[str(path)])==0
                         store.advance("contained")
-                        # Hosted OS fixed-copy evidence: no private data,
-                        # only the root-installed system executable identity.
-                        cp=pathlib.Path("/usr/bin/cp")
-                        print("fixed copy fixture "+json.dumps({"source":str(cp),"target":str(cp.resolve(strict=True)),
-                            "sourceUid":cp.lstat().st_uid,"sourceMode":oct(cp.lstat().st_mode),
-                            "targetUid":cp.stat().st_uid,"targetMode":oct(cp.stat().st_mode),
-                            "regular":cp.is_file(),"executable":os.access(cp,os.X_OK)}),file=sys.stderr,flush=True)
+                        # Real hosted /usr/bin/cp may be a root-owned alias
+                        # to gnucp. It stays the exact invoked name below.
+                        assert restore_owner.trusted_fixed_copy("/usr/bin/cp")
+                        target=private/"fixture-copy"; target.write_text("#!/bin/sh\nexit 0\n"); target.chmod(0o755)
+                        alias=private/"fixture-copy-alias"; alias.symlink_to(target.name)
+                        assert restore_owner.trusted_fixed_copy(str(alias))
+                        target.chmod(0o775); assert not restore_owner.trusted_fixed_copy(str(alias)); target.chmod(0o755)
+                        os.chown(target,int(uid),int(gid)); assert not restore_owner.trusted_fixed_copy(str(alias)); os.chown(target,0,0)
+                        os.lchown(alias,int(uid),int(gid)); assert not restore_owner.trusted_fixed_copy(str(alias)); os.lchown(alias,0,0)
+                        writable=private/"writable-copy-parent"; writable.mkdir(mode=0o775); writable.chmod(0o775)
+                        other=writable/"copy"; shutil.copyfile(target,other); other.chmod(0o755)
+                        alias.unlink(); alias.symlink_to(other)
+                        assert not restore_owner.trusted_fixed_copy(str(alias))
                         owner.backup_managed_transaction(store,restore_owner)
                         owner.migrate_managed_transaction(store,restore_owner)
                         # Synthetic prepared component/activation seam: actual

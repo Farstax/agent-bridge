@@ -2002,6 +2002,7 @@ module.configured_value = lambda config, name: "production-content-crawler" if n
 module.verify_runtime_sudo = lambda config: (_ for _ in ()).throw(RuntimeError("passwordless sudo check failed"))
 module.exclusive_deployment_lock = lambda production: contextlib.nullcontext()
 module.require_existing_upgrade_current = lambda production: None
+module.integrated_protected_owner_present = lambda: False
 module.validate_archive = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("archive staging reached"))
 try:
     module.run_deployment(Path("release.tar.gz"), Path("approval.json"))
