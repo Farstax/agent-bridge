@@ -66,6 +66,7 @@ function createFixture(options: { allowlist?: string[]; preExisting?: boolean; n
 
   executable(join(bin, "runuser"), `#!/usr/bin/env bash
 set -euo pipefail
+echo "$*" >> "${root}/runuser-actions"
 if [ "\${1:-}" = --user ]; then shift 2; fi
 if [ "\${1:-}" = -- ]; then shift; fi
 exec "$@"
@@ -169,6 +170,16 @@ describe("rollout-bootstrap.sh", () => {
     const res = runBootstrapHelper(fixture, "interactive", fixture.newRolePath, fixture.newRolePath);
     expect(res.status).not.toBe(0);
     expect(res.stderr).toContain(`configured Node.js ${version} is unsupported or has known vulnerabilities`);
+    expect(readFileSync(join(fixture.root, "runuser-actions"), "utf8")).toContain(`--user rollout-test -- ${join(fixture.root, "fake-node")} -p process.versions.node`);
+    expect(existsSync(fixture.newRolePath)).toBe(false);
+  });
+
+  it("refuses a UID-zero runtime before invoking configured Node", () => {
+    const fixture = createFixture({ nodeVersion: "24.22.1" });
+    const result = runBootstrapHelper(fixture, "interactive", fixture.newRolePath, fixture.newRolePath, { FAKE_RUNTIME_UID: "0" });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/non-root runtime user/i);
+    expect(existsSync(join(fixture.root, "runuser-actions"))).toBe(false);
     expect(existsSync(fixture.newRolePath)).toBe(false);
   });
 

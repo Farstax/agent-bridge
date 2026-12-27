@@ -113,8 +113,19 @@ exit 99
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("configured Node.js 24.22.0 is unsupported or has known vulnerabilities");
     expect(existsSync(unexpected)).toBe(false);
-    expect(actions(fixture)).not.toMatch(/runuser:|systemctl:stop|systemctl:start/);
+    expect(actions(fixture)).toContain(`runuser:--user rollout-test -- ${fakeNode} -p process.versions.node`);
+    expect(actions(fixture)).not.toMatch(/systemctl:stop|systemctl:start/);
     expect(fixture.dbPaths.map(sha256)).toEqual(before);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+  });
+
+  it("refuses the root runtime identity before invoking configured Node", () => {
+    const fixture = useMinimalInventory(createFixture());
+    rewriteConfig(fixture, lines => lines.map(line => line.startsWith("runtime_user=") ? "runtime_user=root" : line));
+    const result = runRollout(fixture);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/non-root runtime user/i);
+    expect(actions(fixture)).not.toContain("process.versions.node");
     expect(readdirSync(fixture.logDir)).toEqual([]);
   });
 

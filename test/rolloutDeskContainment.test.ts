@@ -654,3 +654,19 @@ print("managed profile nonzero UID accepted; root, missing and UID-zero alias re
         root], { stdio: "ignore", timeout: 8_000 });
     }
   }, 25_000);
+
+// This qualification is intentionally bounded to entrypoint admission:
+// the false runtime cannot initiate any build or host operation.
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "requires a non-root account for source maintenance while preserving help", () => {
+    for (const name of ["install.sh", "upgrade.sh"]) {
+      const script = fileURLToPath(new URL("../scripts/" + name, import.meta.url));
+      const help = spawnSync("sudo", ["-n", "/bin/bash", script, "--help"], { encoding: "utf8" });
+      expect(help.status, help.stderr).toBe(0);
+      expect(help.stdout).toContain("Usage:");
+      const result = spawnSync("sudo", ["-n", "/usr/bin/env", "NODE_BIN=/usr/bin/false", "/bin/bash", script], { encoding: "utf8" });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("non-root target account");
+    }
+  },
+);

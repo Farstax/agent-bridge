@@ -180,7 +180,7 @@ required on later upgrades once the configuration is verified converged.
 
 ## Source and development installation
 
-`scripts/install.sh` remains useful for a source checkout or development host where an operator wants interactive prompts and local `.env.*` files. It installs and enables units but deliberately does not activate an immutable release or start production services. It is not the platform's fresh-workspace installation command.
+`scripts/install.sh` remains useful for a source checkout or development host where an operator wants interactive prompts and local `.env.*` files. Run it and the source upgrade script (`scripts/upgrade.sh`) from the non-root target account; these scripts invoke sudo for host operations. It installs and enables units but deliberately does not activate an immutable release or start production services. It is not the platform's fresh-workspace installation command.
 
 ## Optional Slack-first production installation
 
