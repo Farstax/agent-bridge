@@ -88,6 +88,22 @@ The separate transport dispatch/receipt paths remain; they must not decide diffe
 2. `settleRunContinuation` now admits writes only from `pending` or `claimed`; once `failed`, `completed`, `cancelled` or `expired`, a later expiry cannot overwrite terminal evidence. Expiry reclaims in `scanRunContinuations` also re-read the live state, require a capacity wait and reject a terminal value before creating an expiry claim. `test/runContinuation.test.ts` injects a competing failure during awaited expiry notification and separately settles between a stale scan candidate and its transactional re-read. Refresh the owning regression when this transition changes; historical results are not current-head proof.
 3. Receipt insertion and duplicate lookup now share an immediate transaction, preventing retention from deleting the selected duplicate between statements. `test/db.test.ts` forces that ordering on two SQLite connections. Run ingress likewise creates its receipt and links its Run in one immediate transaction; `test/runIngress.test.ts` covers rollback on admission failure, duplicate authority/scope and a two-process admission race. An existing unlinked receipt remains ambiguous and fails closed; no external effect deduplication is inferred.
 4. During writer termination, `contain_sqlite_writers` rechecks caller identity and ownership before escalation. A disposable process-tree test covers a caller opening the database during termination. This does not protect against PID reuse between observation and signalling and is not continuous writer exclusion.
+   The same stop owner also enumerates loaded/activating, trusted-launcher
+   `agent-bridge-desk-acp-<UUID>.service` units before any database-holder scan.
+   Only canonical v4 UUID names verified transient with the exact default
+   system.slice cgroup are stopped. Successful post-stop inventory absence
+   (systemd --collect) replaces missing manager status only; the canonical
+   cgroup must independently be absent under its known parent or recursively
+   empty. New UUIDs in the post-stop inventory, unknown authority or evidence
+   fail containment. Normal fixed-unit verification and the SQLite holder
+   scan remain the same. `rolloutDeskContainment.test.ts` executes the actual
+   owner with hermetic failure fixtures and bounded hosted real systemd
+   units held before any SQLite open. This refines evidence for existing
+   Contain/Offline guards, not a new state or continuous scanner. Late
+   starts after the final snapshot still require the installed active and
+   retained rollback launcher/inner runtime generation floor; no proof
+   of arbitrary same-UID manual writers or installed live cutover.
+
 5. Writer exclusion: `contain_sqlite_writers` sets every managed database and sidecar to mode 000 (original modes recorded in `sqlite-fence-modes.json`) before scanning holders, so a process that opens after the scan is denied. Each `rollout-db.ts` invocation lifts the fence for its own run and restores it on exit; `run_db_tool` then re-scans holders and fails closed if any appeared inside that window. Backup records the original mode; the fence is released immediately before service start and last in `on_exit`. Regressions: independent late writer, respawning writer, caller late-open (not killed) in `test/rolloutHelper.test.ts`.
 6. **Test consolidation:** the old in-memory `createEventReceipt` duplicate test was removed only after transferring both of its assertions (same ID on repeated create, and lookup by idempotency key) into the new two-connection regression. No process, WAL, Stop, rollback or transport integration test was removed. No shared state-machine runtime, new table, public API or CI framework was introduced.
 

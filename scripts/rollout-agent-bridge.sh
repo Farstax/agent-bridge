@@ -2419,6 +2419,25 @@ unfence_sqlite_files() {
   sqlite_fence_active=0
 }
 
+# The trusted Desk launcher creates these exact v4 UUID transient service
+# names. Enumeration is read-only; only individually validated names reach
+# the existing stop owner. Include activating units even before any DB FD.
+list_managed_desk_units() {
+  local inventory unit load active sub description
+  local -A seen=()
+  inventory="$("$systemctl_cmd" list-units --all --type=service --plain --full --no-legend --no-pager)" || return 1
+  while read -r unit load active sub description; do
+    [[ -n "$unit" ]] || continue
+    [[ "$unit" == *.service && "$load" =~ ^[a-z][a-z0-9-]*$ &&
+       "$active" =~ ^[a-z][a-z0-9-]*$ && "$sub" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
+    [[ "$unit" == agent-bridge-desk-acp-* ]] || continue
+    [[ "$unit" =~ ^agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service$ &&
+       "$load" == loaded && -z "${seen[$unit]:-}" ]] || return 1
+    seen[$unit]=1
+    printf '%s\n' "$unit"
+  done <<< "$inventory"
+}
+
 stop_and_verify_all_services() {
   local stop_ok=1 verify_ok=1 unit active_state sub_state result exec_main_code exec_main_status
   local main_pid control_pid control_group cgroup_path cgroup_file pid pair_ok value index
@@ -2442,11 +2461,53 @@ stop_and_verify_all_services() {
       containment_units+=("agent-bridge-outward-capacity.service")
     fi
   fi
+  local desk_inventory desk_transient desk_group cgroup_to_check collected allow_absent
+  local desk_post_ok=1
+  local -A desk_units=() desk_after=()
+  if ! desk_inventory="$(list_managed_desk_units)"; then
+    echo "Managed Desk ACP unit inventory could not be verified" >&2
+    return 1
+  fi
+  while IFS= read -r unit; do
+    [[ -n "$unit" ]] || continue
+    if ! desk_transient="$("$systemctl_cmd" show "$unit" --property=Transient --value 2>/dev/null)" ||
+       ! desk_group="$("$systemctl_cmd" show "$unit" --property=ControlGroup --value 2>/dev/null)" ||
+       [[ "$desk_transient" != yes || ( -n "$desk_group" && "$desk_group" != "/system.slice/$unit" ) ]]; then
+      echo "Managed Desk ACP transient unit authority could not be verified" >&2
+      return 1
+    fi
+    desk_units[$unit]=1
+    containment_units+=("$unit")
+  done <<< "$desk_inventory"
   if ! "$systemctl_cmd" stop "${containment_units[@]}"; then stop_ok=0; fi
+  # --collect may remove a stopped unit from the manager. Only affirmative
+  # absence from this successful exact inventory can replace its status
+  # reads; its canonical cgroup must still be inspected. A newly listed
+  # UUID is an incomplete containment, never a wildcard stop/retry loop.
+  if ! desk_inventory="$(list_managed_desk_units)"; then
+    echo "Post-stop Desk ACP unit inventory could not be verified" >&2
+    desk_post_ok=0
+    verify_ok=0
+  else
+    while IFS= read -r unit; do
+      [[ -n "$unit" ]] || continue
+      desk_after[$unit]=1
+      if [[ -z "${desk_units[$unit]:-}" ]]; then
+        echo "New managed Desk ACP unit appeared during containment" >&2
+        verify_ok=0
+      fi
+    done <<< "$desk_inventory"
+  fi
   printf '{\n  "createdAt": "%s",\n  "stopCommandSucceeded": %s,\n  "units": [\n' \
     "$(/usr/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$([[ "$stop_ok" == 1 ]] && echo true || echo false)" > "$evidence_file"
   for unit in "${containment_units[@]}"; do
-    if ! active_state="$("$systemctl_cmd" show "$unit" --property=ActiveState --value 2>/dev/null)" \
+    collected=0
+    if [[ -n "${desk_units[$unit]:-}" && "$desk_post_ok" == 1 && -z "${desk_after[$unit]:-}" ]]; then
+      collected=1
+      # Do not invent property values for a unit the manager collected.
+      active_state=not-listed; sub_state=unknown; result=unknown; exec_main_code=unknown; exec_main_status=unknown
+      main_pid=unknown; control_pid=unknown; control_group=""
+    elif ! active_state="$("$systemctl_cmd" show "$unit" --property=ActiveState --value 2>/dev/null)" \
       || ! sub_state="$("$systemctl_cmd" show "$unit" --property=SubState --value 2>/dev/null)" \
       || ! result="$("$systemctl_cmd" show "$unit" --property=Result --value 2>/dev/null)" \
       || ! exec_main_code="$("$systemctl_cmd" show "$unit" --property=ExecMainCode --value 2>/dev/null)" \
@@ -2458,22 +2519,40 @@ stop_and_verify_all_services() {
       active_state=unknown; sub_state=unknown; result=unknown; exec_main_code=unknown; exec_main_status=unknown
       main_pid=unknown; control_pid=unknown; control_group=unknown
     fi
-    for value in "$active_state" "$sub_state" "$result" "$exec_main_code" "$exec_main_status" "$main_pid" "$control_pid"; do
-      [[ "$value" =~ ^[A-Za-z0-9_-]+$ ]] || verify_ok=0
-    done
-    [[ -z "$control_group" || ( "$control_group" == /* && "$control_group" != *..* && "$control_group" =~ ^/[A-Za-z0-9_@./:-]+$ ) ]] || verify_ok=0
-    pair_ok=0
-    [[ "$active_state" == inactive && ( "$sub_state" == dead || "$sub_state" == exited ) ]] && pair_ok=1
-    [[ "$active_state" == failed && ( "$sub_state" == dead || "$sub_state" == failed ) ]] && pair_ok=1
-    (( pair_ok == 1 )) || verify_ok=0
-    [[ "$main_pid" == 0 && "$control_pid" == 0 ]] || verify_ok=0
+    if (( collected == 0 )); then
+      for value in "$active_state" "$sub_state" "$result" "$exec_main_code" "$exec_main_status" "$main_pid" "$control_pid"; do
+        [[ "$value" =~ ^[A-Za-z0-9_-]+$ ]] || verify_ok=0
+      done
+      [[ -z "$control_group" || ( "$control_group" == /* && "$control_group" != *..* && "$control_group" =~ ^/[A-Za-z0-9_@./:-]+$ ) ]] || verify_ok=0
+      pair_ok=0
+      [[ "$active_state" == inactive && ( "$sub_state" == dead || "$sub_state" == exited ) ]] && pair_ok=1
+      [[ "$active_state" == failed && ( "$sub_state" == dead || "$sub_state" == failed ) ]] && pair_ok=1
+      (( pair_ok == 1 )) || verify_ok=0
+      [[ "$main_pid" == 0 && "$control_pid" == 0 ]] || verify_ok=0
+    fi
     remaining_pids=()
-    if [[ -n "$control_group" ]]; then
-      if [[ "$control_group" != /* || "$control_group" == *..* ]]; then
+    cgroup_to_check="$control_group"
+    allow_absent=0
+    if [[ -n "${desk_units[$unit]:-}" ]]; then
+      cgroup_to_check="/system.slice/$unit"
+      [[ -z "$control_group" || "$control_group" == "$cgroup_to_check" ]] || verify_ok=0
+      # A merely empty manager property cannot hide a surviving cgroup.
+      # Missing canonical path is positive evidence only under its known
+      # traversable, non-symlink parent, and if it is not still reported.
+      [[ -d "$cgroup_root/system.slice" && ! -L "$cgroup_root/system.slice" &&
+         -r "$cgroup_root/system.slice" && -x "$cgroup_root/system.slice" ]] || verify_ok=0
+      [[ -n "$control_group" ]] || allow_absent=1
+    fi
+    if [[ -n "$cgroup_to_check" ]]; then
+      if [[ "$cgroup_to_check" != /* || "$cgroup_to_check" == *..* ]]; then
         verify_ok=0
       else
-        cgroup_path="$cgroup_root$control_group"
-        if [[ ! -d "$cgroup_path" || -L "$cgroup_path" ]]; then
+        cgroup_path="$cgroup_root$cgroup_to_check"
+        if [[ "$allow_absent" == 1 && ! -e "$cgroup_path" && ! -L "$cgroup_path" ]]; then
+          : # Collected/unassigned canonical cgroup no longer exists.
+        elif [[ -n "${desk_units[$unit]:-}" && ( ! -f "$cgroup_path/cgroup.procs" || -L "$cgroup_path/cgroup.procs" ) ]]; then
+          verify_ok=0
+        elif [[ ! -d "$cgroup_path" || -L "$cgroup_path" ]]; then
           verify_ok=0
         else
           cgroup_list_file="$(/usr/bin/mktemp)"
@@ -2509,7 +2588,11 @@ stop_and_verify_all_services() {
       (( index == 0 )) || printf ',' >> "$evidence_file"
       printf '%s' "${remaining_pids[$index]}" >> "$evidence_file"
     done
-    printf ']}' >> "$evidence_file"
+    printf ']' >> "$evidence_file"
+    if [[ -n "${desk_units[$unit]:-}" ]]; then
+      printf ',"inspectedCgroup":"%s","unitCollected":%s' "$cgroup_to_check" "$([[ "$collected" == 1 ]] && echo true || echo false)" >> "$evidence_file"
+    fi
+    printf '}' >> "$evidence_file"
   done
   printf '\n  ]\n}\n' >> "$evidence_file"
   contain_sqlite_writers "$evidence_name" || { echo "SQLite writers could not be contained" >&2; verify_ok=0; }
