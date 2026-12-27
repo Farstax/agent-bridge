@@ -25,7 +25,7 @@ import { setUserCliPreference } from "../src/interactiveBot.js";
 import { outwardCapacityCompletionProven, resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
 import { claimScheduledRoutineOccurrence, createScheduledRoutine, outwardRoutineOwnerKey, scanScheduledRoutines, updateScheduledRoutine, deleteScheduledRoutine, requestScheduledRoutineRun } from "../src/scheduledRoutines.js";
-import { parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
+import { encodeScheduledOccurrenceEvidence, parseScheduledOccurrenceEvidence, scheduledOccurrenceKey } from "../src/scheduledRunCorrelation.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import { BridgeEngine, type PendingMessage, type ExecutionOutcome } from "../src/engine.js";
@@ -2346,7 +2346,7 @@ describe("outward ACP durable queue ownership", () => {
     }
   }, 60_000);
 
-  it("retains a due routine on a free lane until a host execution slot is released", async () => {
+  it.each(["captured name", "legacy unavailable name"] as const)("retains a due routine until a host execution slot is released (%s)", async snapshot => {
     const f = fixture(undefined, 2);
     try {
       const due = "2026-08-30T08:00:00.000Z";
@@ -2366,6 +2366,13 @@ describe("outward ACP durable queue ownership", () => {
         async (item, at, key) => f.executor.enqueueScheduledRoutine(item, at, key), Date.parse(due));
       const key = scheduledOccurrenceKey(routine.id, due);
       await scan();
+      // Simulate an occurrence queued by the previous release. Its durable
+      // correlation still proves routine origin, but the title was not recorded.
+      const queuedEvidence = parseScheduledOccurrenceEvidence(f.db.getSetting(key))!;
+      expect(queuedEvidence.routineTitle).toBe("Morning check");
+      if (snapshot === "legacy unavailable name") {
+        f.db.setSetting(key, encodeScheduledOccurrenceEvidence(queuedEvidence.claimedAt));
+      }
       for (let i = 0; i < 2; i++) {
         await f.executor.drainAllQueued();
         await scan();
@@ -2381,8 +2388,10 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.ran).toHaveLength(1);
       expect(f.db.pendingMsgCount(OUTWARD_ACP_SURFACE, f.session.conversationId)).toBe(0);
       expect(parseScheduledOccurrenceEvidence(f.db.getSetting(key))).toMatchObject({ status: "completed", runId: expect.any(String) });
-      const history = f.db.getRecentConvTurns(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE);
-      expect(history.filter((turn) => turn.role === "user")).toHaveLength(1);
+      const history = f.db.getConvHistoryPage(f.session.conversationId, 10, undefined, OUTWARD_ACP_SURFACE).turns;
+      expect(history.filter((turn) => turn.role === "user")).toEqual([expect.objectContaining({
+        collaborationOrigin: { kind: "routine", title: snapshot === "captured name" ? "Morning check" : null },
+      })]);
       expect(history.filter((turn) => turn.role === "assistant")).toHaveLength(1);
       expect(f.db.executionCapacityCount()).toBe(1);
       expect(f.db.releaseExecutionCapacity(second)).toBe(true);
