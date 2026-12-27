@@ -1286,6 +1286,58 @@ def managed_db_args(inventory: dict) -> list[str]:
     return args
 
 
+def verify_guest_readable_database_provenance(owner, release: Path, inventory: dict) -> None:
+    # The caller has already verified the exact immutable release. Reuse the
+    # production startup's read-only comparator, without first-boot writes,
+    # exposing UUID in argv, or giving runtime children the root lock FD.
+    profile = owner.profile
+    identity = profile.get("installationIdentity")
+    if (profile["config"] != GUEST_BRIDGE_ENV
+            or not receipt_matches(identity,r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")):
+        raise RolloutReceiptError("guest installation provenance unavailable")
+    owner._require_lock()
+    validate_transaction_inventory(profile,inventory["roles"],profile["units"])
+    validate_managed_associations(inventory,profile)
+    environment = managed_readback_environment(owner)
+    environment["AGENT_BRIDGE_INSTALLATION_ID"] = identity
+    runtime = profile["values"]["runtime_user"]
+    runuser = "/usr/sbin/runuser"
+    if owner.uid == 0:
+        if pwd.getpwnam(runtime).pw_uid <= 0:
+            raise RolloutReceiptError("guest provenance runtime user is unverified")
+    else:
+        test_root = environment.get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT")
+        if not test_root:
+            raise RolloutReceiptError("guest provenance readback requires root")
+        runuser = str(Path(test_root)/"bin/runuser")
+    entry = release/"dist/db.js"
+    info = entry.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222
+            or Path(os.path.realpath(entry)) != entry):
+        raise RolloutReceiptError("guest compiled provenance helper is unverified")
+    program = """
+import Database from "better-sqlite3";
+import { assertDatabaseInstallationProvenance } from "./dist/db.js";
+const argv=process.argv.slice(1);
+if (!argv.length || argv.length % 2) process.exit(2);
+for (let i=0;i<argv.length;i+=2) {
+  const raw=new Database(argv[i],{readonly:true,fileMustExist:true});
+  try { assertDatabaseInstallationProvenance(raw,argv[i],process.env.AGENT_BRIDGE_INSTALLATION_ID,argv[i+1]); }
+  finally { raw.close(); }
+}
+"""
+    args = [part for role in inventory["roles"] for part in (role["path"],role["role"])]
+    try:
+        result = subprocess.run([runuser,"--user",runtime,"--",profile["values"]["node_bin"],
+                                 "--input-type=module","-e",program,*args],
+                                cwd=release,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                timeout=30,check=False)
+    except (OSError,subprocess.SubprocessError) as exc:
+        raise RolloutReceiptError("guest database provenance unverified") from exc
+    if result.returncode:
+        raise RolloutReceiptError("guest database provenance unverified")
+
+
 def read_managed_db_preflight(owner, candidate_root: Path, inventory: dict) -> dict:
     profile = owner.profile
     roles = inventory["roles"]
@@ -1875,17 +1927,32 @@ PROTECTED_DESK_REQUIRED = frozenset((
 
 
 def validate_protected_desk_binding(binding, profile, inventory):
-    if (not isinstance(binding, dict) or set(binding) != {"projectionSha256","platformArtifact","uid","gid","environment"}
-            or not all(receipt_matches(binding[key],r"[0-9a-f]{64}") for key in ("projectionSha256","platformArtifact"))
+    guest = profile["config"] == GUEST_BRIDGE_ENV
+    identity_field = "installationIdentitySha256" if guest else "platformArtifact"
+    if (not isinstance(binding, dict) or set(binding) != {"projectionSha256",identity_field,"uid","gid","environment"}
+            or not all(receipt_matches(binding[key],r"[0-9a-f]{64}") for key in ("projectionSha256",identity_field))
             or any(type(binding[key]) is not int or binding[key] <= 0 for key in ("uid","gid"))):
         raise RolloutReceiptError("invalid protected Desk binding")
+    required = PROTECTED_DESK_REQUIRED
+    allowed = required | set(PROTECTED_DESK_INHERITED)
+    if guest:
+        identity = profile.get("installationIdentity")
+        if (not receipt_matches(identity,r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+                or hashlib.sha256(identity.encode()).hexdigest() != binding[identity_field]):
+            raise RolloutReceiptError("guest installation provenance binding changed")
+        # The host installation UUID is never persisted in a new guest
+        # authority file, passed in the probe argv, or supplied to providers.
+        required = (required - {"AGENT_BRIDGE_INSTALLATION_ID"}) | {"BRIDGE_EXECUTION_MODE"}
+        allowed = (allowed - {"AGENT_BRIDGE_INSTALLATION_ID"})
     env = binding["environment"]
-    if (not isinstance(env,dict) or not PROTECTED_DESK_REQUIRED <= set(env)
-            or not set(env) <= PROTECTED_DESK_REQUIRED | set(PROTECTED_DESK_INHERITED)
+    if (not isinstance(env,dict) or not required <= set(env)
+            or not set(env) <= allowed
             or any(not isinstance(value,str) or len(value)>4096 or any(char in value for char in ("\0","\r","\n")) for value in env.values())
-            or not all(env[key] for key in PROTECTED_DESK_REQUIRED)
+            or not all(env[key] for key in required)
             or env["BRIDGE_PROJECT_DIR"] != env["BRIDGE_ACP_WORKSPACE_ROOT"]
-            or env["DB_PATH"] != inventory["primaryByUnit"].get("agent-bridge-bot.service")
+            or env["DB_PATH"] != inventory["primaryByUnit"].get("agent-bridge-outward-capacity.service" if guest else "agent-bridge-bot.service")
+            or (guest and (env["BRIDGE_PROJECT_DIR"] != "/apps" or env["DB_PATH"] != str(GUEST_DB_ROOT/"interactive.sqlite")
+                           or env["BRIDGE_EXECUTION_MODE"] != "trusted"))
             or env["NODE_BIN"] != profile["values"]["node_bin"]
             or env["BRIDGE_CURRENT_RELEASE_DIR"] != str(profile["current"])):
         raise RolloutReceiptError("protected Desk runtime differs from managed profile")

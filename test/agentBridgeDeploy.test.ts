@@ -496,6 +496,104 @@ print("real stage child retained both owner locks")
     }
   }, 20_000);
 
+  it("reproves actual readable guest DB provenance under the inherited guest lock", () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-guest-provenance-"));
+    const identity = "1735d547-5246-4a5d-9415-464ce59674d9";
+    const databases: string[] = [];
+    try {
+      mkdirSync(join(root, "db"));
+      for (const [name, role] of [["interactive", "interactive"], ["worker", "shared"], ["health", "health"]] as const) {
+        const path = join(root, "db", name + ".sqlite");
+        const db = openDb(path, { databaseRole: role });
+        try {
+          db.setSetting("agent_bridge_installation_id", identity);
+          db.setSetting("agent_bridge_database_provenance", JSON.stringify({ schemaVersion: 1, source: "fresh-install", role, path, installationId: identity }));
+          db.raw.pragma("wal_checkpoint(TRUNCATE)");
+        } finally { db.close(); }
+        databases.push(path);
+      }
+      const hashes = databases.map(path => sha256(readFileSync(path)));
+      // Disposable compiled source fixture, not an installed release image.
+      const release = join(root, "release");
+      mkdirSync(join(release, "dist"), { recursive: true });
+      writeFileSync(join(release, "package.json"), JSON.stringify({ type: "module" }));
+      symlinkSync(resolve("node_modules"), join(release, "node_modules"));
+      execFileSync("./node_modules/.bin/esbuild", ["src/db.ts", "--bundle", "--platform=node", "--format=esm", "--packages=external", `--outfile=${join(release, "dist/db.js")}`]);
+      chmodSync(join(release, "dist/db.js"), 0o444);
+      const probe = String.raw`
+import fcntl,importlib.util,os,pathlib,sys,stat
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+root=pathlib.Path(sys.argv[2]); release=pathlib.Path(sys.argv[3]); node=str(pathlib.Path(sys.argv[4]).resolve()); identity=sys.argv[5]; dbs=sys.argv[6:]
+m.GUEST_BRIDGE_ENV=root/"bridge.env";m.GUEST_BRIDGE_ENV.write_text("fixture\n");m.GUEST_BRIDGE_ENV.chmod(0o600)
+m.GUEST_ROLLOUT_LOCK=root/".agent-bridge-release-transaction.lock";m.GUEST_DB_ROOT=root/"db"
+bin=root/"bin";bin.mkdir();runuser=bin/"runuser";runuser.write_text('#!/bin/sh\nshift 3\nexec "$@"\n');runuser.chmod(0o700)
+os.environ["AGENT_BRIDGE_ROLLOUT_TEST_ROOT"]=str(root)
+roles=[]
+for index,(path,role) in enumerate(zip(dbs,("interactive","shared","health"))):
+    st=os.stat(path); parent=os.stat(os.path.dirname(path))
+    roles.append({"databaseIndex":index,"role":role,"path":path,"mode":stat.S_IMODE(st.st_mode),"databaseUid":st.st_uid,"databaseGid":st.st_gid,
+                  "parentDevice":parent.st_dev,"parentInode":parent.st_ino,"parentMode":stat.S_IMODE(parent.st_mode),"parentUid":parent.st_uid,"parentGid":parent.st_gid})
+unit="agent-bridge-outward-capacity.service"
+profile={"config":m.GUEST_BRIDGE_ENV,"installationIdentity":identity,"units":[unit],"databases":dbs,
+         "values":{"runtime_user":"agentbridge","node_bin":node}}
+inventory={"roles":roles,"resolvingUnits":{dbs[0]:[unit],dbs[1]:[],dbs[2]:[]},"primaryByUnit":{unit:dbs[0]},"autonomyByUnit":{},"auxiliaryUnits":[]}
+fd=os.open(m.GUEST_ROLLOUT_LOCK,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600);fcntl.flock(fd,fcntl.LOCK_EX)
+try:
+    owner=m.RolloutReceiptStore(profile,((m.GUEST_ROLLOUT_LOCK,fd),))
+    m.verify_guest_readable_database_provenance(owner,release,inventory)
+    entry=release/"dist/db.js"; entry.chmod(0o644)
+    try: m.verify_guest_readable_database_provenance(owner,release,inventory)
+    except m.RolloutReceiptError: pass
+    else: raise AssertionError("writable compiled guest proof admitted")
+    finally: entry.chmod(0o444)
+    profile["installationIdentity"]="193b3e91-3707-4960-96ed-2ec251b6343f"
+    try: m.verify_guest_readable_database_provenance(owner,release,inventory)
+    except m.RolloutReceiptError: pass
+    else: raise AssertionError("wrong host UUID admitted")
+    assert owner.read() is None
+finally: os.close(fd)
+`;
+      const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER), root, release, process.execPath, identity, ...databases], { encoding: "utf8" });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout + result.stderr).not.toContain(identity);
+      expect(databases.map(path => sha256(readFileSync(path)))).toEqual(hashes);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("binds private guest Desk readiness without a fabricated Platform artifact or raw host UUID", () => {
+    const probe = String.raw`
+import hashlib,importlib.util,pathlib,sys
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+identity="1735d547-5246-4a5d-9415-464ce59674d9"
+current=pathlib.Path("/opt/agent-bridge/releases/current")
+db="/var/lib/agent-bridge/interactive.sqlite"; capacity="agent-bridge-outward-capacity.service"
+profile={"config":pathlib.Path("/etc/agent-bridge/bridge.env"),"current":current,"databases":[db],
+         "values":{"node_bin":"/opt/node/bin/node"},"installationIdentity":identity}
+binding={"projectionSha256":"a"*64,"installationIdentitySha256":hashlib.sha256(identity.encode()).hexdigest(),
+    "uid":1000,"gid":1000,"environment":{"BRIDGE_PROJECT_DIR":"/apps","BRIDGE_ACP_WORKSPACE_ROOT":"/apps",
+    "DB_PATH":db,"NODE_BIN":"/opt/node/bin/node","BRIDGE_CURRENT_RELEASE_DIR":str(current),
+    "INTERACTIVE_CLI_CHAIN":"codex,claude","INTERACTIVE_DEFAULT_CLI":"codex","BRIDGE_EXECUTION_MODE":"trusted"}}
+inventory={"primaryByUnit":{capacity:db}}
+assert m.validate_protected_desk_binding(binding,profile,inventory)==binding
+def denied(value,chosen=profile):
+    try: m.validate_protected_desk_binding(value,chosen,inventory)
+    except m.RolloutReceiptError: pass
+    else: raise AssertionError("unverified guest readiness binding admitted")
+denied(dict(binding,platformArtifact="b"*64))
+denied(dict(binding,installationIdentitySha256="b"*64))
+denied(binding,dict(profile,installationIdentity="193b3e91-3707-4960-96ed-2ec251b6343f"))
+denied(dict(binding,environment=dict(binding["environment"],AGENT_BRIDGE_INSTALLATION_ID=identity)))
+denied(dict(binding,environment=dict(binding["environment"],DB_PATH="/unknown.sqlite")))
+denied(dict(binding,environment=dict(binding["environment"],BRIDGE_PROJECT_DIR="/other")))
+denied(dict(binding,environment=dict(binding["environment"],BRIDGE_EXECUTION_MODE="safe")))
+denied(binding,dict(profile,config=pathlib.Path("/etc/agent-bridge/rollout.conf")))
+`;
+    const result = spawnSync("python3", ["-c", probe, resolve(DEPLOYER)], { encoding: "utf8" });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+  });
+
   it("binds inactive known guest databases without inventing resolving units", () => {
     const probe = String.raw`
 import importlib.util,pathlib,sys
