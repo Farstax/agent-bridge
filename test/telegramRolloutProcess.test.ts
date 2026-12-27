@@ -28,7 +28,7 @@ it("Telegram native entrypoint stays alive with received work during a closed ro
   const providerRelease = join(root, "provider-release");
   const gate = managedRolloutGateFixture(root);
   const notifySocket = join(root, "notify.sock"), runSocket = join(root, "run.sock");
-  const notifyStarted = join(root, "notify-started"), notifyRelease = join(root, "notify-release");
+  const notifyStarted = join(root, "notify-started"), notifyRelease = join(root, "notify-release"), refusedSend = join(root, "refused-send");
   const runRequest = (key: string) => ({ requestId: key, idempotencyKey: `fixture:${key}`, scopeKey: "fixture", prompt: "hello", token: "fixture-ingress" });
   function run(key: string): Promise<any> {
     return new Promise((resolve, reject) => {
@@ -71,6 +71,7 @@ global.fetch=async function(url,options){
  if(path.includes("/getMe")) return json({id:1,username:"fixturebot",is_bot:true});
  if(path.includes("/sendMessage")) {
    const text=JSON.parse(options.body||"{}").text;
+   if(text==="closed owner notification" || text==="body race") fs.writeFileSync(${JSON.stringify(refusedSend)}, "unexpected send");
    if(text==="held owner notification") {
      fs.writeFileSync(${JSON.stringify(notifyStarted)},"started");
      while(!fs.existsSync(${JSON.stringify(notifyRelease)})) await delay(20);
@@ -119,6 +120,7 @@ global.fetch=async function(url,options){
     expect(runCount()).toBe(0);
     expect(existsSync(marker)).toBe(false);
     expect(await notify("closed owner notification")).toBe(503);
+    expect(existsSync(refusedSend)).toBe(false);
     expect(await run("closed")).toEqual({ ok: false, error: "workspace_rollout_in_progress" });
     expect(runCount()).toBe(0);
     gate.publish("accepted");
@@ -159,6 +161,19 @@ global.fetch=async function(url,options){
     expect(child.pid).toBe(pid);
     gate.publish("accepted");
     expect(await notify("open owner notification")).toBe(202);
+    // Connection/body began while accepted; the final pre-send check must use
+    // the newly published gate, not a cached connection/startup decision.
+    const raceBody = JSON.stringify({ text: "body race" });
+    const race = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest({ socketPath: notifySocket, path: "/notify", method: "POST", headers: { "content-length": Buffer.byteLength(raceBody) } }, res => {
+        res.resume(); res.once("end", () => resolve(res.statusCode!));
+      });
+      req.once("error", reject);
+      req.write(raceBody.slice(0, -1), () => { gate.publish("verifying"); req.end(raceBody.slice(-1)); });
+    });
+    expect(race).toBe(503);
+    expect(existsSync(refusedSend)).toBe(false);
+    gate.publish("accepted");
     gate.closeAfterNextRunCreated();
     const refused = await run("race");
     expect(refused).toMatchObject({ ok: true, response: { status: "failed", errorClass: "rollout_in_progress" } });
@@ -168,6 +183,8 @@ global.fetch=async function(url,options){
     gate.publish("accepted");
     expect(await run("race")).toEqual(refused);
     expect(runCount()).toBe(4);
+    expect(await run("new-after-reopen")).toMatchObject({ ok: true, response: { status: "done" } });
+    expect(runCount()).toBe(5);
     // A request whose peer disconnected after the actual Telegram send began
     // still owns its opted-in history write. Shutdown must join that send.
     const body = JSON.stringify({ text: "held owner notification", recordInConversation: true });

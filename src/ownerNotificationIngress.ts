@@ -51,6 +51,7 @@ export async function startOwnerNotificationIngress(options: {
   socketPath: string;
   allowedUserIds: Set<string>;
   client: OwnerNotificationClient;
+  allowsAdmission: () => boolean;
   /** Records only opted-in messages that Telegram has already accepted for delivery. */
   recordDeliveredAssistantTurn?: (chatKey: string, text: string) => void;
 }): Promise<OwnerNotificationIngress> {
@@ -79,6 +80,8 @@ export async function startOwnerNotificationIngress(options: {
     if (existsSync(socketPath)) unlinkSync(socketPath);
   }
 
+  const deliveries = new Set<Promise<void>>();
+  let stopping = false;
   const server: Server = createServer((req, res) => {
     if (req.method !== "POST" || req.url !== "/notify") {
       res.writeHead(404).end();
@@ -133,17 +136,28 @@ export async function startOwnerNotificationIngress(options: {
         return;
       }
 
-      client.sendMessage(ownerId, text).then(
-        () => {
-          try {
-            if (recordInConversation) recordDeliveredAssistantTurn!(ownerIdText, text);
-            res.writeHead(202).end();
-          } catch {
-            res.writeHead(500).end();
-          }
-        },
-        () => { res.writeHead(500).end(); },
-      );
+      // Check immediately before the external effect; already-started sends
+      // may settle, and are joined even if their peer disconnects.
+      try {
+        if (stopping || !options.allowsAdmission()) {
+          res.writeHead(503).end();
+          return;
+        }
+      } catch {
+        res.writeHead(503).end();
+        return;
+      }
+      const delivery = (async () => {
+        try {
+          await client.sendMessage(ownerId, text);
+          if (recordInConversation) recordDeliveredAssistantTurn!(ownerIdText, text);
+          if (!res.destroyed) res.writeHead(202).end();
+        } catch {
+          if (!res.destroyed) res.writeHead(500).end();
+        }
+      })();
+      deliveries.add(delivery);
+      void delivery.then(() => deliveries.delete(delivery), () => deliveries.delete(delivery));
     });
   });
 
@@ -157,7 +171,9 @@ export async function startOwnerNotificationIngress(options: {
 
   return {
     async stop(): Promise<void> {
+      stopping = true;
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await Promise.allSettled(deliveries);
       try { unlinkSync(socketPath); } catch { /* already removed */ }
     },
   };

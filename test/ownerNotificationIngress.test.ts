@@ -53,6 +53,7 @@ describe("interactive owner notification ingress (#453)", () => {
     const client = fakeClient();
     const ingress = await startOwnerNotificationIngress({
       socketPath,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client,
     });
@@ -72,11 +73,13 @@ describe("interactive owner notification ingress (#453)", () => {
     const client = fakeClient();
     await expect(startOwnerNotificationIngress({
       socketPath: tempSocket("none.sock"),
+      allowsAdmission: () => true,
       allowedUserIds: new Set(),
       client,
     })).rejects.toThrow(/exactly one/i);
     await expect(startOwnerNotificationIngress({
       socketPath: tempSocket("many.sock"),
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42", "43"]),
       client,
     })).rejects.toThrow(/exactly one/i);
@@ -87,6 +90,7 @@ describe("interactive owner notification ingress (#453)", () => {
     const client = fakeClient();
     const ingress = await startOwnerNotificationIngress({
       socketPath,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client,
     });
@@ -103,6 +107,7 @@ describe("interactive owner notification ingress (#453)", () => {
     writeFileSync(nonSocket, "keep me");
     await expect(startOwnerNotificationIngress({
       socketPath: nonSocket,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: fakeClient(),
     })).rejects.toThrow(/non-socket/i);
@@ -122,6 +127,7 @@ describe("interactive owner notification ingress (#453)", () => {
 
     await expect(startOwnerNotificationIngress({
       socketPath: staleSocket,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: fakeClient(),
     })).rejects.toThrow(/active|listening/i);
@@ -134,6 +140,7 @@ describe("interactive owner notification ingress (#453)", () => {
 
     const ingress = await startOwnerNotificationIngress({
       socketPath: staleSocket,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: fakeClient(),
     });
@@ -144,6 +151,7 @@ describe("interactive owner notification ingress (#453)", () => {
   it("requires an absolute socket path and unlinks it on shutdown", async () => {
     await expect(startOwnerNotificationIngress({
       socketPath: "relative.sock",
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: fakeClient(),
     })).rejects.toThrow(/absolute/i);
@@ -151,6 +159,7 @@ describe("interactive owner notification ingress (#453)", () => {
     const socketPath = tempSocket();
     const ingress = await startOwnerNotificationIngress({
       socketPath,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: fakeClient(),
     });

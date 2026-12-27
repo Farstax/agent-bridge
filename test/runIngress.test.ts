@@ -189,6 +189,30 @@ describe("authenticated ordinary Run ingress", () => {
     } finally { db.close(); }
   });
 
+  it("does not settle a competing lane or a started duplicate while closed", async () => {
+    const db = setup();
+    try {
+      const accepted = acceptRunIngressRequest(db, request(), { expectedToken: TOKEN });
+      const lane = db.acquireLock("run-ingress", "run-ingress:workspace-1")!;
+      db.setSetting(IDLE_UPGRADE_FENCE_KEY, "closed");
+      expect(await executeRunIngressRequest(db, accepted.receiptId, fakeEngine())).toMatchObject({ status: "failed", errorClass: "ambiguous" });
+      expect(db.getRun(accepted.runId).status).toBe("running");
+      expect(db.ownsLock(lane)).toBe(true);
+      db.unlock(lane);
+      db.raw.prepare("DELETE FROM settings WHERE key = ?").run(IDLE_UPGRADE_FENCE_KEY);
+      let finish!: () => void;
+      const held = new Promise<void>(resolve => { finish = resolve; });
+      const engine: RunIngressEngine = { executeSurfaceNeutralTurn: async input => { await held; return fakeEngine("once").executeSurfaceNeutralTurn(input); } };
+      const started = executeRunIngressRequest(db, accepted.receiptId, engine);
+      db.setSetting(IDLE_UPGRADE_FENCE_KEY, "closed");
+      expect(await executeRunIngressRequest(db, accepted.receiptId, fakeEngine())).toMatchObject({ status: "failed", errorClass: "ambiguous" });
+      expect(db.getRun(accepted.runId).status).toBe("running");
+      finish();
+      expect(await started).toMatchObject({ status: "done", result: "once" });
+      expect(db.getEventReceipt(accepted.receiptId)?.status).toBe("completed");
+    } finally { db.close(); }
+  });
+
   it("preserves a custom ACP provider selected by the interactive runtime", () => {
     const db = setup();
     const accepted = acceptRunIngressRequest(db, request(), {

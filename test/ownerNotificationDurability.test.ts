@@ -35,6 +35,7 @@ describe("durable owner notification delivery (#562)", () => {
     const delivered: Array<[string, string]> = [];
     const ingress: OwnerNotificationIngress = await startOwnerNotificationIngress({
       socketPath: path,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: { sendMessage: vi.fn(async () => ({ ok: true })) },
       recordDeliveredAssistantTurn: (chatKey, text) => { delivered.push([chatKey, text]); },
@@ -50,6 +51,7 @@ describe("durable owner notification delivery (#562)", () => {
     const recordDeliveredAssistantTurn = vi.fn();
     const ingress: OwnerNotificationIngress = await startOwnerNotificationIngress({
       socketPath: path,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: { sendMessage: vi.fn(async () => ({ ok: true })) },
       recordDeliveredAssistantTurn,
@@ -65,6 +67,7 @@ describe("durable owner notification delivery (#562)", () => {
     const recordDeliveredAssistantTurn = vi.fn();
     const ingress: OwnerNotificationIngress = await startOwnerNotificationIngress({
       socketPath: path,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: { sendMessage: vi.fn(async () => { throw new Error("telegram unavailable"); }) },
       recordDeliveredAssistantTurn,
@@ -79,6 +82,7 @@ describe("durable owner notification delivery (#562)", () => {
     const path = socketPath();
     const ingress: OwnerNotificationIngress = await startOwnerNotificationIngress({
       socketPath: path,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: { sendMessage: vi.fn(async () => ({ ok: true })) },
       recordDeliveredAssistantTurn: vi.fn(),
@@ -93,6 +97,7 @@ describe("durable owner notification delivery (#562)", () => {
     const sendMessage = vi.fn(async () => ({ ok: true }));
     const ingress: OwnerNotificationIngress = await startOwnerNotificationIngress({
       socketPath: path,
+      allowsAdmission: () => true,
       allowedUserIds: new Set(["42"]),
       client: { sendMessage },
     });

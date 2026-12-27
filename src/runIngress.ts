@@ -10,6 +10,7 @@ import { createServer, type Server } from "node:net";
 import type { BridgeDb, ExecutionLaneHandle } from "./db.js";
 import type { RouteableBotKind } from "./types.js";
 import type { BridgeEngine, SurfaceNeutralTurnInput } from "./engine.js";
+import { rolloutAllowsNativeDispatch, isRolloutAdmissionRefusal, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
 import { EventStore } from "./events/store.js";
 import type { BridgeEvent } from "./events/types.js";
 
@@ -48,7 +49,7 @@ export interface RunIngressResponse {
   runId: string;
   status: "done" | "failed" | "cancelled";
   result?: string;
-  errorClass?: "authentication" | "invalid_request" | "execution" | "ambiguous";
+  errorClass?: "authentication" | "invalid_request" | "execution" | "ambiguous" | "rollout_in_progress";
 }
 
 export type RunIngressEngine = Pick<BridgeEngine, "executeSurfaceNeutralTurn">;
@@ -91,9 +92,11 @@ export function acceptRunIngressRequest(
     throw new RunIngressAuthenticationError("run ingress authentication failed");
   }
   validateRequest(input);
-  // Accept creates the Run before its lane is taken: settle a dead owner's lane first.
-  db.recoverLane(RUN_INGRESS_SURFACE, runChatKey(input.scopeKey));
   return db.runInTransaction(() => {
+    if (!rolloutAllowsNativeDispatch(db.raw)) throw new RolloutAdmissionError();
+    // Accept creates the Run before its lane is taken: settle a dead owner's
+    // lane only after the rollout admission check, inside this transaction.
+    db.recoverLane(RUN_INGRESS_SURFACE, runChatKey(input.scopeKey));
     const existing = db.getEventReceiptByIdempotencyKey(input.idempotencyKey);
     if (existing) {
       if (existing.source !== RUN_INGRESS_SOURCE || existing.event_kind !== RUN_INGRESS_EVENT_KIND || existing.authority_scope !== "ordinary-run") {
@@ -139,7 +142,7 @@ function terminalResponse(db: BridgeDb, runId: string): RunIngressResponse | nul
   return {
     runId,
     status: run.status === "cancelled" ? "cancelled" : "failed",
-    errorClass: run.status === "cancelled" ? "ambiguous" : "execution",
+    errorClass: run.status === "cancelled" ? "ambiguous" : run.error === "workspace_rollout_in_progress" ? "rollout_in_progress" : "execution",
   };
 }
 
@@ -168,20 +171,54 @@ export async function executeRunIngressRequest(
     return { runId, status: "failed", errorClass: "ambiguous" };
   }
   const chatKey = runChatKey(payload.scopeKey);
-  const lane: ExecutionLaneHandle | null = db.acquireLock(RUN_INGRESS_SURFACE, chatKey);
-  if (!lane) return { runId, status: "failed", errorClass: "ambiguous" };
+  // The receipt/Run can be accepted just before closure. Claim the lane and
+  // existing execution-start marker together; a competing duplicate cannot
+  // settle an already-claimed Run as if it had never begun.
+  let admission: ExecutionLaneHandle | RunIngressResponse | null;
+  try {
+    admission = db.runInTransaction(() => {
+      const terminal = terminalResponse(db, runId);
+      if (terminal) return terminal;
+      if (db.getSetting(runIngressExecutionStartedKey(runId)) !== null) return null;
+      if (!rolloutAllowsNativeDispatch(db.raw)) throw new RolloutAdmissionError();
+      const lane = db.acquireLock(RUN_INGRESS_SURFACE, chatKey);
+      if (!lane) return null;
+      const recovered = terminalResponse(db, runId);
+      if (recovered) { db.unlock(lane); return recovered; }
+      try {
+        db.setSetting(runIngressExecutionStartedKey(runId), JSON.stringify({ runId }));
+      } catch (error) {
+        if (isRolloutAdmissionRefusal(error)) throw error;
+        db.updateRunFailed(runId, "run ingress admission failed");
+        db.recordEventReceiptResult(receiptId, { status: "failed", result_reference: runId, error_class: "ambiguous" });
+        db.unlock(lane);
+        return { runId, status: "failed", errorClass: "ambiguous" } as const;
+      }
+      return lane;
+    });
+  } catch (error) {
+    // A failed transaction rolls back both new lane and start evidence. Only
+    // settle a still-unstarted exact Run under the same immediate DB owner.
+    if (!isRolloutAdmissionRefusal(error)) throw error;
+    return db.runInTransaction(() => {
+      const terminal = terminalResponse(db, runId);
+      if (terminal) return terminal;
+      const current = db.getEventReceipt(receiptId);
+      if (current?.run_id !== runId || current.source !== RUN_INGRESS_SOURCE || current.event_kind !== RUN_INGRESS_EVENT_KIND || current.authority_scope !== "ordinary-run" || current.status !== "run_created"
+        || db.getSetting(runIngressExecutionStartedKey(runId)) !== null || db.hasExecutionLaneLock(RUN_INGRESS_SURFACE, chatKey)) return { runId, status: "failed", errorClass: "ambiguous" };
+      db.updateRunFailed(runId, "workspace_rollout_in_progress");
+      db.recordEventReceiptResult(receiptId, { status: "failed", result_reference: runId, error_class: "rollout_in_progress" });
+      return { runId, status: "failed", errorClass: "rollout_in_progress" };
+    });
+  }
+  if (!admission) return { runId, status: "failed", errorClass: "ambiguous" };
+  if ("status" in admission) return admission;
+  const lane = admission;
   const eventStore = new EventStore(db, { surfaceIdentity: RUN_INGRESS_SURFACE, chatKey }, runId);
   const collect = (event: BridgeEvent) => event.type === "run.completed" ? eventStore.queueCompleted(event) : eventStore.collect(event);
   try {
     const current = terminalResponse(db, runId);
     if (current) return current;
-    try {
-      db.setSetting(runIngressExecutionStartedKey(runId), JSON.stringify({ runId }));
-    } catch {
-      db.updateRunFailed(runId, "run ingress admission failed");
-      db.recordEventReceiptResult(receiptId, { status: "failed", result_reference: runId, error_class: "ambiguous" });
-      return { runId, status: "failed", errorClass: "ambiguous" };
-    }
     const eventContext: NonNullable<SurfaceNeutralTurnInput["eventContext"]> = {
       runId,
       bot: options.bot ?? "claude",
@@ -231,6 +268,7 @@ interface WireResponse { ok: boolean; response?: RunIngressResponse; error?: str
 
 export class RunIngressServer {
   private server: Server | null = null;
+  private readonly requests = new Set<Promise<void>>();
   constructor(private readonly options: {
     socketPath: string;
     expectedToken: string;
@@ -263,13 +301,15 @@ export class RunIngressServer {
       socket.on("end", () => {
         if (settled || socket.destroyed) return;
         settled = true;
-        void this.handle(raw)
+        const request = this.handle(raw)
           .then((response) => {
             if (!socket.destroyed) socket.end(`${JSON.stringify(response)}\n`);
           })
           .catch(() => {
             if (!socket.destroyed) socket.destroy();
           });
+        this.requests.add(request);
+        void request.then(() => this.requests.delete(request), () => this.requests.delete(request));
       });
     });
     await new Promise<void>((resolve, reject) => {
@@ -286,6 +326,7 @@ export class RunIngressServer {
     const server = this.server;
     this.server = null;
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+    await Promise.allSettled(this.requests);
     try { unlinkSync(this.options.socketPath); } catch { /* already removed */ }
   }
 
@@ -293,11 +334,13 @@ export class RunIngressServer {
     try {
       const request = JSON.parse(raw) as RunIngressRequest;
       if (request.token !== this.options.expectedToken) throw new RunIngressAuthenticationError("run ingress authentication failed");
+      if (!this.server) throw new RolloutAdmissionError();
       const accepted = this.options.accept(request);
       return { ok: true, response: await this.options.execute(accepted.receiptId) };
     } catch (error) {
-      const message = error instanceof RunIngressRequestError || error instanceof RunIngressAuthenticationError
-        ? error.message : "run ingress request failed";
+      const message = isRolloutAdmissionRefusal(error) ? "workspace_rollout_in_progress"
+        : error instanceof RunIngressRequestError || error instanceof RunIngressAuthenticationError
+          ? error.message : "run ingress request failed";
       return { ok: false, error: bounded(message, MAX_ERROR_CHARS) };
     }
   }

@@ -144,6 +144,7 @@ const ownerNotificationIngress = ownerNotificationSocketPath
   ? await startOwnerNotificationIngress({
       socketPath: ownerNotificationSocketPath,
       allowedUserIds,
+      allowsAdmission: () => !isShutdownRequested() && rolloutAllowsNativeDispatch(db.raw),
       client: {
         sendMessage: (chatId, text) => client.sendMessage({ chat_id: chatId, text }),
       },
