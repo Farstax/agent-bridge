@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1
-# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=4
+# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -1195,7 +1195,9 @@ managed_stop_and_contain() (
   local evidence_name="$5" unit_count="$6"; shift 6
   [[ "$evidence_name" == containment-evidence.json || "$evidence_name" == rollback-containment-evidence.json ||
      "$evidence_name" == rollback-restored-containment-evidence.json ||
-     "$evidence_name" == candidate-start-failure-containment-evidence.json ]] || die "invalid fixed containment evidence"
+     "$evidence_name" == candidate-start-failure-containment-evidence.json ||
+     "$evidence_name" == recovery-containment-evidence.json ||
+     "$evidence_name" == prior-start-failure-containment-evidence.json ]] || die "invalid fixed containment evidence"
   [[ "$unit_count" =~ ^[1-9][0-9]*$ && "$unit_count" -lt "$#" ]] || die "invalid fixed containment inventory"
   units=("${@:1:unit_count}"); shift "$unit_count"
   databases=("$@"); backup_database_inventory=("${databases[@]}")
@@ -1288,13 +1290,22 @@ managed_offline_database_phase() (
     (( EUID == 0 )) || die "must run as root"
     runuser_cmd="/usr/sbin/runuser"
   fi
-  if [[ "$phase" == checkpoint ]]; then
+  if [[ "$phase" == inspect_previous ]]; then
+    run_db_tool inspect --evidence - "${db_args[@]}" > "$artifact_dir/recovery-stopped-evidence.json" || return 1
+  elif [[ "$phase" == post_start ]]; then
+    local boundary="${db_args[0]}"
+    [[ "$boundary" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ ]] || die "invalid managed restart boundary"
+    sqlite_fence_active=0
+    run_db_tool validate --restart-boundary "$boundary" --evidence - "${db_args[@]:1}" > "$artifact_dir/post-start-evidence.json" || return 1
+  elif [[ "$phase" == checkpoint ]]; then
     run_db_tool inspect --evidence - "${db_args[@]}" > "$artifact_dir/stopped-evidence.json" || return 1
     validate_sqlite_sidecars
     run_db_tool checkpoint --evidence - "${db_args[@]}" > "$artifact_dir/checkpoint-evidence.json" || return 1
     clear_stale_sqlite_sidecars
   elif [[ "$phase" == migrate ]]; then
-    run_db_tool prune --evidence - "${db_args[@]}" > "$artifact_dir/acp-telemetry-retention-evidence.json" || return 1
+    # Telemetry retention is ordinary online maintenance, not a condition
+    # of DB acceptance. The existing scheduled cleanup owns configured
+    # interactive retention; do not extend the closed window to prune.
     run_db_tool migrate --evidence - "${db_args[@]}" > "$artifact_dir/migration-evidence.json" || return 1
     run_db_tool reconcile --reason interrupted_by_controlled_rollout --evidence - "${db_args[@]}" > "$artifact_dir/reconciliation-evidence.json" || return 1
     run_db_tool validate --evidence - "${db_args[@]}" > "$artifact_dir/validation-evidence.json" || return 1

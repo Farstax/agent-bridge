@@ -18,7 +18,7 @@ function sha256(value: Buffer | string): string {
 
 afterEach(cleanupRoots);
 
-function makeRelease(commit = COMMIT, includeRolloutHelpers = false): { archive: string; approval: string; root: string; releaseSha: string } {
+function makeRelease(commit = COMMIT, includeRolloutHelpers = false, priorApi4 = false): { archive: string; approval: string; root: string; releaseSha: string } {
   const root = mkdtempSync(join(tmpdir(), "agent-bridge-deploy-release-"));
   const payload = Buffer.from("runtime\n");
   const lock = Buffer.from("lock\n");
@@ -34,6 +34,9 @@ function makeRelease(commit = COMMIT, includeRolloutHelpers = false): { archive:
     for (const path of helpers) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       copyFileSync(path, join(root, path));
+      if (priorApi4 && path === "scripts/rollout-agent-bridge.sh") {
+        const target=join(root,path); writeFileSync(target,readFileSync(target,"utf8").replace("AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5","AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=4"));
+      }
     }
     writeFileSync(join(root, "package.json"), JSON.stringify({ agentBridge: { hostComponents: [] } }));
     helpers.push("package.json");
@@ -286,6 +289,115 @@ print("exact private initialize response verified")
     } finally { rmSync(root,{recursive:true,force:true}); }
   });
 
+  it("requires the pinned existing outer lock for first API5 adoption and preserves old and already-managed paths", () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-adoption-guard-"));
+    const candidate = makeRelease(COMMIT, true), old = makeRelease("a".repeat(40), true, true), missing = makeRelease("b".repeat(40));
+    const program = String.raw`
+import importlib.util,sys,os,fcntl,json,hashlib
+from pathlib import Path
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1]);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+root=Path(sys.argv[2]); candidate=Path(sys.argv[3]); commit=sys.argv[4]; sha=sys.argv[5]; old=Path(sys.argv[6]); oldsha=sys.argv[7]; missing=Path(sys.argv[8]); missingsha=sys.argv[9]
+m.RELEASE_STAGE_HELPER=Path("scripts/release-stage.py").resolve()
+m.ROLLOUT_CONFIG=root/"rollout.conf"; m.ROLLOUT_CONFIG.write_text("environment=fixture\n")
+# Actual absence and partial/dangling marker readback. Substitute only
+# private root locations/trust for this unprivileged fixture.
+m.PROTECTED_APPLIANCE_ROOT=root/"appliance"; m.PROTECTED_CONTROL_UNIT=root/"control.service"
+original_trust=m.validate_root_directory
+def fixture_trust(path):
+    assert path.is_dir() and not path.is_symlink()
+m.validate_root_directory=fixture_trust
+assert not m.integrated_protected_owner_present()
+m.PROTECTED_APPLIANCE_ROOT.mkdir()
+manifest=m.PROTECTED_APPLIANCE_ROOT/"PLATFORM-APPLIANCE-MANIFEST.json"
+manifest.symlink_to(root/"absent-target")
+assert m.integrated_protected_owner_present(); manifest.unlink()
+workspace=m.ROLLOUT_CONFIG.parent/"workspace.env"; workspace.write_text("malformed")
+assert m.integrated_protected_owner_present(); workspace.unlink()
+for name in ("agent-bridge.env","appliance-credential"):
+    marker=m.ROLLOUT_CONFIG.parent/name; marker.symlink_to(root/"missing")
+    assert m.integrated_protected_owner_present(); marker.unlink()
+m.PROTECTED_CONTROL_UNIT.write_text("partial")
+assert m.integrated_protected_owner_present(); m.PROTECTED_CONTROL_UNIT.unlink()
+assert not m.integrated_protected_owner_present()
+m.validate_root_directory=original_trust
+state={"managed":False,"prior":False,"capable":False,"integrated":True}; acquired=[]
+m.managed_rollout_owner_present=lambda _:state["managed"]
+m.integrated_protected_owner_present=lambda:state["integrated"]
+m.retained_prior_supports_managed_transaction=lambda:state["prior"]
+def platform_guard():
+    fd=os.open(root/"outer.lock",os.O_CREAT|os.O_RDWR,0o600)
+    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB); acquired.append(fd); return fd
+m.load_pinned_protected_desk_projection=lambda:("1"*64,{"protectedRootTransferApiVersion":1},
+    {"acquire_installed_protected_adoption_guard":platform_guard} if state["capable"] else {})
+with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
+assert acquired==[]
+state["prior"]=True; state["integrated"]=False
+with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
+state["integrated"]=True
+with m.first_adoption_guard(old,"a"*40,oldsha) as fd: assert fd is None
+try:
+    with m.first_adoption_guard(missing,"b"*40,missingsha): raise AssertionError("missing candidate source admitted as older")
+except m.RolloutReceiptError as error: assert "candidate rollout helper identity unverified" in str(error)
+assert acquired==[]
+try:
+    with m.first_adoption_guard(candidate,commit,sha): raise AssertionError("missing Platform adoption proof admitted")
+except m.RolloutReceiptError as error: assert "managed adoption blocked" in str(error)
+state["capable"]=True
+with m.first_adoption_guard(candidate,commit,sha) as fd:
+    assert fd==acquired[-1]; m.require_held_flock(fd)
+    competing=os.open(root/"outer.lock",os.O_RDWR)
+    try:
+        try: fcntl.flock(competing,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: pass
+        else: raise AssertionError("outer lock was not retained")
+    finally: os.close(competing)
+try: os.fstat(fd)
+except OSError: pass
+else: raise AssertionError("outer guard was not released")
+state["managed"]=True; state["capable"]=False
+with m.first_adoption_guard(candidate,commit,sha) as fd: assert fd is None
+assert len(acquired)==1
+# Exact prior file bytes, not a marker or layout-only assertion.
+release=root/"prior"; helper=release/"scripts/rollout-agent-bridge.sh"; helper.parent.mkdir(parents=True)
+data=Path("scripts/rollout-agent-bridge.sh").read_bytes()
+helper.write_bytes(data); helper.chmod(0o555)
+(release/"manifest.json").write_text(json.dumps({"schema_version":1,"commit":commit,
+    "files":[{"path":"scripts/rollout-agent-bridge.sh","size":len(data),"sha256":hashlib.sha256(data).hexdigest()}]}))
+(release/"manifest.json").chmod(0o444)
+assert m.retained_transaction_header(release,commit,os.geteuid()).startswith(m.MANAGED_TRANSACTION_HEADER)
+helper.chmod(0o755); helper.write_bytes(data.replace(b"TRANSACTION_API=5",b"TRANSACTION_API=4",1)); helper.chmod(0o555)
+try: m.retained_transaction_header(release,commit,os.geteuid())
+except m.RolloutReceiptError as error: assert "identity mismatch" in str(error)
+else: raise AssertionError("corrupt prior API header silently selected legacy")
+# Direct legacy entry cannot bypass eligible managed handoff. Use the
+# actual verified archive stream, substituting only root owner readback.
+@m.contextmanager
+def fixture_legacy_lock(production): yield
+m.exclusive_deployment_lock=fixture_legacy_lock
+m.require_existing_upgrade_current=lambda _:None
+m._run_deployment=lambda *_:"legacy fixture"
+os.environ.pop("AGENT_BRIDGE_DEPLOY_TEST",None)
+state["prior"]=False
+assert m.run_deployment(candidate,None)=="legacy fixture"
+state["prior"]=True; state["integrated"]=False
+assert m.run_deployment(candidate,None)=="legacy fixture"
+state["integrated"]=True
+assert m.run_deployment(old,None)=="legacy fixture"
+try: m.run_deployment(candidate,None)
+except RuntimeError as error: assert "existing --handoff" in str(error)
+else: raise AssertionError("eligible direct invocation bypassed managed handoff")
+print("verified source header and retained outer guard")
+`;
+    try {
+      const result = spawnSync("/usr/bin/python3", ["-I","-B","-c",program,resolve(DEPLOYER),root,
+        candidate.archive,COMMIT,candidate.releaseSha,old.archive,old.releaseSha,missing.archive,missing.releaseSha], { encoding:"utf8",timeout:15_000 });
+      expect(result.status,result.stdout+result.stderr).toBe(0);
+      expect(result.stdout).toContain("verified source header and retained outer guard");
+    } finally {
+      rmSync(root,{recursive:true,force:true}); rmSync(candidate.root,{recursive:true,force:true}); rmSync(old.root,{recursive:true,force:true}); rmSync(missing.root,{recursive:true,force:true});
+    }
+  }, 20_000);
+
   it("executes current staging source bytes even when a timestamp-valid pyc exists", () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-stage-loader-"));
     const probe = String.raw`
@@ -384,7 +496,7 @@ print("real stage child retained both owner locks")
     }
   }, 20_000);
 
-  it.each(["success", "failed-migration", "drain", "candidate-start", "candidate-smoke-failure", "candidate-start-signalled", "candidate-activation-failure"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
+  it.each(["success", "failed-migration", "drain", "candidate-start", "candidate-smoke-failure", "candidate-start-signalled", "candidate-activation-failure", "controller-success", "controller-early-recovery", "controller-accepted-write-uncertain"])("binds the private receipt and actual offline database cohort (%s)", (scenario) => {
     const release = makeRelease(COMMIT, true);
     const candidate = makeRelease("a".repeat(40), true);
     const systemdFixture = createFixture();
@@ -392,6 +504,12 @@ print("real stage child retained both owner locks")
     const root = mkdtempSync(join(systemdFixture.root, "bridge-owner-foundation-"));
     const idleBundle = join(systemdFixture.root, "idle-maintenance-bundled.mjs");
     execFileSync("./node_modules/.bin/esbuild", [resolve("scripts/idle-maintenance.ts"), "--bundle", "--platform=node", "--format=esm", "--packages=external", `--outfile=${idleBundle}`]);
+    if (scenario.startsWith("controller-")) {
+      // An admitted managed prior already has its own current schema.
+      const primary = openDb(systemdFixture.dbPaths[3], { databaseRole: "interactive" });
+      try { primary.setSetting("rollout-controller-fixture", "retained"); } finally { primary.close(); }
+      openDb(systemdFixture.dbPaths[0], { databaseRole: "interactive" }).close();
+    }
     if (scenario === "drain") {
       const primary = openDb(systemdFixture.dbPaths[3], { databaseRole: "interactive" });
       try {
@@ -611,10 +729,10 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert prepared["auxiliaryUnits"]==[]
         assert prepared["preflight"]["inspect"]["mode"]=="inspect"
         assert [row["path"] for row in prepared["preflight"]["inspect"]["databases"]]==[str(db) for db in dbs]
-        assert prepared["preflight"]["growth"]=={str(db):("none" if scenario=="drain" else "copy") for db in dbs}
+        assert prepared["preflight"]["growth"]=={str(db):("none" if scenario=="drain" or scenario.startswith("controller-") else "copy") for db in dbs}
         assert prepared["preflight"]["hostCapacity"]==""
         assert "database_backup=" in prepared["preflight"]["finalCapacity"]
-        assert ("migration_growth=" in prepared["preflight"]["finalCapacity"])==(scenario!="drain")
+        assert ("migration_growth=" in prepared["preflight"]["finalCapacity"])==(scenario!="drain" and not scenario.startswith("controller-"))
         # Zero declared components in this fixture. Final capacity is a
         # distinct boundary; a proven shortfall is safe deferral before drain.
         os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]="1"
@@ -624,7 +742,7 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         else: raise AssertionError("unadmitted final capacity did not defer")
         del os.environ["AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES"]
         final=m.admit_managed_capacity(owner,releases/previous,releases/candidate_commit,prepared["preflight"]["growth"],"final")
-        assert "database_backup=" in final and ("migration_growth=" in final)==(scenario!="drain")
+        assert "database_backup=" in final and ("migration_growth=" in final)==(scenario!="drain" and not scenario.startswith("controller-"))
         assert owner.read() is None
         private_actions=(systemd_root/"actions.log").read_text()
         assert " inspect --evidence -" in private_actions and " growth --evidence -" in private_actions
@@ -650,6 +768,131 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert conn.execute("select value from settings where key='agent-bridge:idle-maintenance:v1'").fetchone()==("malformed-marker",)
         conn.execute("delete from settings where key='agent-bridge:idle-maintenance:v1'"); conn.commit(); conn.close()
         assert owner.read() is None
+        if scenario.startswith("controller-"):
+            # Actual fixture manager has the same already-converged actor and
+            # cleanup units. Only root-owned real private launch is substituted.
+            target_prepared=prepared_root/(candidate_commit+".json")
+            target_prepared.write_text(json.dumps({"schema_version":1,"commit":candidate_commit,"components":[]})); target_prepared.chmod(0o400)
+            systemd_dir=systemd_root/"etc/systemd/system"
+            for unit in ("agent-bridge-tmp-cleanup.service","agent-bridge-tmp-cleanup.timer"):
+                (systemd_dir/unit).write_text((releases/candidate_commit/"systemd"/unit).read_text().replace("BRIDGE_USER",values["runtime_user"]))
+            (systemd_root/"cleanup-timer-enabled").touch(); (systemd_root/"cleanup-timer-active").touch()
+            (systemd_root/"systemd/agent-bridge-outward-capacity.service").write_text("# fixture installed capacity unit")
+            for unit in units:
+                cgroup=systemd_root/"sys/fs/cgroup/agent-bridge-test"/unit
+                cgroup.mkdir(parents=True,exist_ok=True); (cgroup/"cgroup.procs").touch()
+            (systemd_root/"active-units").write_text(chr(10).join(units)+chr(10))
+            observed=[]
+            def fixture_probe(current_owner):
+                r=current_owner.read()
+                assert r["phase"]!="accepted"
+                actual=os.readlink(releases/"current")
+                observed.append((r["phase"],actual,r["backupManifestSha256"]))
+            m.verify_managed_protected_desk=fixture_probe
+            if scenario in ("controller-early-recovery","controller-accepted-write-uncertain"):
+                # Real interruption boundary: durable closed receipt and
+                # actual initial service/SQLite containment, no backup yet.
+                owner.begin(previous,candidate_commit,candidate_digest,prepared)
+                m.contain_managed_transaction(owner)
+                assert owner.read()["phase"]=="contained"
+                expected="rolled_back"; active=previous
+                denied(lambda:m.require_managed_handoff_target(owner,"9"*40,candidate_digest),"another managed transaction")
+                # Invoke the complete existing accepted detached-worker body.
+                # Only root ownership/unit identity and lock acquisition are
+                # substituted here: this real isolated owner already holds
+                # both descriptors, and the real hosted unit has its own test.
+                m.HANDOFF_ROOT=root/"handoffs"; m.HANDOFF_ROOT.mkdir(mode=0o700)
+                identity=m.handoff_identity(candidate_commit,candidate_digest)
+                handoff=m.HANDOFF_ROOT/identity; handoff.mkdir(mode=0o700)
+                archive=handoff/"release.tar.gz"; shutil.copyfile(candidate,archive); archive.chmod(0o600)
+                m.update_handoff_result(handoff,"accepted",candidate_commit,candidate_digest)
+                actual_secure=m.secure_file
+                m.secure_file=lambda path,production:actual_secure(path,False)
+                actual_archive=m.secure_handoff_archive
+                m.secure_handoff_archive=lambda path,sha,production:actual_archive(path,sha,False)
+                unit=m.handoff_unit(candidate_commit,candidate_digest)
+                os.environ[m.DEPLOY_UNIT_ENV]=unit
+                os.environ.pop("AGENT_BRIDGE_DEPLOY_TEST",None)
+                m.current_cgroup_has_unit=lambda _unit:False
+                before=(handoff/"result.json").read_bytes()
+                denied(lambda:m.finish_handoff_worker(identity,archive,None,None),"no exact unit authority")
+                assert (handoff/"result.json").read_bytes()==before
+                m.current_cgroup_has_unit=lambda claimed:claimed==unit
+                @m.contextmanager
+                def same_fixture_owner(production,adoption_fd=None):
+                    assert production and adoption_fd is None
+                    owner._require_lock()
+                    yield owner
+                m.handoff_deployment_lock=same_fixture_owner
+                @m.contextmanager
+                def fixture_existing_adoption(*_):
+                    yield None
+                m.first_adoption_guard=fixture_existing_adoption
+                # An exact pending retry reuses the durable handoff with no
+                # new authorization or staging-capacity charge.
+                original_directory=m.secure_handoff_directory
+                m.secure_handoff_directory=lambda path,production,create=True:original_directory(path,False,create)
+                m.handoff_unit_is_active=lambda *_:False
+                original_run=m.subprocess.run
+                def observed_launch(argv,*args,**kwargs):
+                    if argv[0]==m.SYSTEMD_RUN:
+                        assert str(archive) in argv and "--approval" not in argv and "--owner-request" not in argv
+                        return subprocess.CompletedProcess(argv,0)
+                    return original_run(argv,*args,**kwargs)
+                m.subprocess.run=observed_launch
+                original_staging=m.admit_staging
+                m.admit_staging=lambda *_a,**_kw:(_ for _ in ()).throw(AssertionError("new staging charge during recovery"))
+                try:
+                    before_archive=archive.stat().st_ino
+                    assert " pending" in m.accept_handoff(candidate,root/"unused-approval",None)
+                    assert archive.stat().st_ino==before_archive
+                finally:
+                    m.subprocess.run=original_run
+                    m.admit_staging=original_staging
+                m._run_deployment=lambda *_a,**_kw:(_ for _ in ()).throw(AssertionError("legacy refresh during managed recovery"))
+                if scenario=="controller-accepted-write-uncertain":
+                    original_publish=owner._publish
+                    terminal_stops=[]
+                    def publish_then_fail(value,first=False):
+                        result=original_publish(value,first)
+                        if value["phase"]=="accepted":
+                            terminal_stops.append((systemd_root/"stop-count").read_bytes())
+                            raise OSError("fixture terminal durability uncertainty")
+                        return result
+                    owner._publish=publish_then_fail
+                    denied(lambda:m.finish_handoff_worker(identity,archive,None,None),"fixture terminal durability uncertainty")
+                    assert terminal_stops==[(systemd_root/"stop-count").read_bytes()]
+                else:
+                    denied(lambda:m.finish_handoff_worker(identity,archive,None,None),"managed deployment rolled back")
+                assert json.loads((handoff/"result.json").read_bytes())["status"]=="failed" and archive.is_file()
+                outcome="rolled_back"
+            else:
+                expected="deployed"; active=candidate_commit
+                outcome=m.execute_managed_transaction(owner,candidate,candidate_commit,candidate_digest)
+            assert outcome==expected,(outcome,expected)
+            assert " prune --evidence " not in (systemd_root/"actions.log").read_text()
+            terminal=owner.read()
+            assert terminal["phase"]=="accepted" and terminal["activeCommit"]==active and terminal["outcome"]==expected
+            assert len(observed)==1 and observed[0][1]==active
+            assert (observed[0][2] is None)==(expected=="rolled_back")
+            assert owner.recovery() is None
+            assert os.readlink(releases/"current")==active
+            assert all(stat.S_IMODE(db.stat().st_mode)==roles[index]["mode"] for index,db in enumerate(dbs))
+            conn=sqlite3.connect(str(dbs[0]))
+            try: assert conn.execute("select value from settings where key='rollout-controller-fixture'").fetchone()==("retained",)
+            finally: conn.close()
+            # An accepted generation is never restored on replay, even
+            # after its private evidence is deliberately pruned.
+            private=owner.private_directory/(terminal["transactionId"]+".json")
+            private.unlink()
+            m.recover_managed_transaction(owner)
+            assert owner.read()==terminal
+            if expected=="deployed":
+                assert m.execute_managed_transaction(owner,candidate,candidate_commit,candidate_digest)=="no_op"
+                assert owner.read()==terminal and len(observed)==1
+            print("actual managed controller composition verified:",outcome)
+            print("fixed prior cohort, private receipt and inherited lock verified")
+            raise SystemExit(0)
         receipt=owner.begin(previous,candidate_commit,candidate_digest,prepared)
         assert receipt["phase"]=="draining"
         denied(lambda:m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest),"interrupted rollout must recover")
@@ -785,9 +1028,15 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         private.write_bytes(original_private)
         m.verify_prior_helper_cohort=verify
         assert owner.recovery()=="restart_old"
-        helper.write_bytes(original+b"\n# wrong pending helper")
-        denied(owner.recovery,"previous release helper cohort mismatch")
+        helper.write_bytes(original+b"\n# legacy installed helper is no longer managed recovery authority")
+        assert owner.recovery()=="restart_old"
         helper.write_bytes(original)
+        prior_payload=releases/previous/relative
+        prior_bytes=prior_payload.read_bytes(); prior_mode=stat.S_IMODE(prior_payload.stat().st_mode)
+        prior_payload.chmod(prior_mode|0o200); prior_payload.write_bytes(prior_bytes+b"\n# wrong immutable pending source"); prior_payload.chmod(prior_mode)
+        try: denied(owner.recovery,"release file hash or size mismatch")
+        finally:
+            prior_payload.chmod(prior_mode|0o200); prior_payload.write_bytes(prior_bytes); prior_payload.chmod(prior_mode)
         # Both physical DBs still exist, but the effective unit→DB mapping
         # changed after preparation. Must refuse before creating evidence or
         # stopping anything, not trust the old digest-bound mapping alone.
@@ -934,26 +1183,49 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
                 assert restart_boundary.endswith("Z")
                 assert all(stat.S_IMODE(db.stat().st_mode)==roles[index]["mode"] for index,db in enumerate(dbs))
                 assert set((systemd_root/"active-units").read_text().split())==set(units)
+                # Only root/systemd private launch is replaced in this rootless
+                # fixture. Actual descriptor probe is independently covered by
+                # the hosted ACP test; all other acceptance work is real.
+                if scenario=="candidate-start":
+                    normal_probe=m.verify_managed_protected_desk
+                    observed=[]
+                    def fixture_probe(current_owner):
+                        assert current_owner.read()["phase"]=="verifying"
+                        assert os.readlink(releases/"current")==candidate_commit
+                        observed.append("initialize")
+                    m.verify_managed_protected_desk=fixture_probe
+                    try:
+                        m.accept_managed_started(owner,restore_owner,restart_boundary)
+                        assert observed==["initialize"]
+                        assert owner.read()["phase"]=="accepted" and owner.read()["activeCommit"]==candidate_commit
+                        assert json.loads((Path(manifest["artifactDir"])/"acceptance-evidence.json").read_text())["accepted"] is True
+                        assert owner.recovery() is None
+                    finally: m.verify_managed_protected_desk=normal_probe
+                    print("real managed post-start database acceptance and terminal receipt verified")
+                    print("fixed prior cohort, private receipt and inherited lock verified")
+                    raise SystemExit(0)
             if scenario!="candidate-activation-failure":
                 assert owner.read()["phase"]=="verifying"
                 assert os.readlink(releases/"current")==candidate_commit
             assert owner.recovery()=="restore_backups"
             assert owner.read()["activeCommit"] is None
             denied(lambda:m.migrate_and_start_managed_candidate(owner,restore_owner),"complete backup")
-            operations=("prune","migrate","reconcile","validate")
+            operations=("migrate","reconcile","validate")
         elif scenario=="failed-migration":
             os.environ["FAKE_FAIL_PHASE"]="migrate"
             denied(lambda:m.migrate_managed_transaction(owner,restore_owner),"managed offline migrate unverified")
             del os.environ["FAKE_FAIL_PHASE"]
             assert owner.read()["phase"]=="switching" and owner.recovery()=="restore_backups"
             assert not (Path(manifest["artifactDir"])/"reconciliation-evidence.json").exists()
-            operations=("prune","migrate")
+            operations=("migrate",)
         else:
             m.migrate_managed_transaction(owner,restore_owner)
-            operations=("prune","migrate","reconcile","validate")
+            operations=("migrate","reconcile","validate")
         if not scenario.startswith("candidate-"):
             assert owner.read()["phase"]=="switching" and os.readlink(releases/"current")==previous
         assert owner.read()["backupManifestSha256"]==m.digest(Path(manifest["backupManifest"]))
+        assert not (Path(manifest["artifactDir"])/"acp-telemetry-retention-evidence.json").exists()
+        assert " prune --evidence " not in (systemd_root/"actions.log").read_text()
         for operation in operations:
             assert (Path(manifest["artifactDir"])/("verify-after-"+operation+"-sqlite-writers.json")).is_file()
         if scenario=="failed-migration":
@@ -1730,6 +2002,7 @@ module.configured_value = lambda config, name: "production-content-crawler" if n
 module.verify_runtime_sudo = lambda config: (_ for _ in ()).throw(RuntimeError("passwordless sudo check failed"))
 module.exclusive_deployment_lock = lambda production: contextlib.nullcontext()
 module.require_existing_upgrade_current = lambda production: None
+module.integrated_protected_owner_present = lambda: False
 module.validate_archive = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("archive staging reached"))
 try:
     module.run_deployment(Path("release.tar.gz"), Path("approval.json"))

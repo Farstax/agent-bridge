@@ -48,6 +48,7 @@ SUDO = "/usr/bin/sudo"
 JOURNALCTL = "/usr/bin/journalctl"
 ROLLOUT_CONFIG = Path("/etc/agent-bridge/rollout.conf")
 PROTECTED_APPLIANCE_ROOT = Path("/opt/agent-bridge")
+PROTECTED_CONTROL_UNIT = Path("/etc/systemd/system/agent-bridge-control-plane-agent.service")
 SENTINEL_CLEAR = "/usr/local/sbin/rollout-sentinel-clear"
 ACCEPTED_FENCE_RELEASE_FAILED = "STATE: ACCEPTED_IDLE_FENCE_RELEASE_FAILED"
 FENCE_RECOVERY_INTERVAL = "15min"
@@ -301,6 +302,7 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
     file_sizes: list[int] = []
     symlinks = 0
     footprint_inodes = 1
+    transaction_header = None
     for relative, member, bundle in archive_members(archive, stage):
         parts = relative.split("/")
         for index in range(1, len(parts) + 1):
@@ -342,6 +344,8 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
             stream = bundle.extractfile(member)
             if stream is None:
                 raise RuntimeError(f"unable to read archive member: {relative}")
+            if relative == "scripts/rollout-agent-bridge.sh":
+                transaction_header = stream.peek(256)[:256]
             file_digest, size = stage.digest_stream(stream), member.size
         else:
             raise RuntimeError(f"unsupported archive member: {relative}")
@@ -358,7 +362,8 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
         raise RuntimeError("release artifact is missing a regular manifest.json")
     footprint_inodes += len(entry_bytes)
     raw = (tuple(file_sizes), symlinks, tuple(tuple(records) for records in entry_bytes.values()))
-    manifest = {**manifest, "_staging_footprint": (candidate_bytes(raw, STAGING_BLOCK_BYTES), footprint_inodes, archive.stat().st_size, raw)}
+    manifest = {**manifest, "_managed_transaction_api5": None if transaction_header is None else transaction_header.startswith(MANAGED_TRANSACTION_HEADER),
+                "_staging_footprint": (candidate_bytes(raw, STAGING_BLOCK_BYTES), footprint_inodes, archive.stat().st_size, raw)}
     if actual != set(expected):
         raise RuntimeError("release contents do not match the manifest")
     lock = expected.get("package-lock.json")
@@ -367,6 +372,7 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
     return manifest, qualification_bytes
 
 
+MANAGED_TRANSACTION_HEADER = b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5\n"
 VERIFIED_MANIFESTS: dict[str, dict] = {}
 STAGING_BLOCK_BYTES = 4096
 DEFAULT_STAGING_SAFETY_RESERVE_BYTES = 268435456  # ROLLOUT_SAFETY_RESERVE_BYTES in rollout-agent-bridge.sh
@@ -941,7 +947,7 @@ def managed_rollout_owner_present(production: bool) -> bool:
 
 def _require_legacy_rollout_owner(production: bool) -> None:
     if managed_rollout_owner_present(production):
-        fail("managed rollout receipt requires transaction owner")
+        fail("managed rollout receipt requires transaction owner; use --handoff or --resume-pending")
 
 
 @contextmanager
@@ -952,9 +958,9 @@ def exclusive_deployment_lock(production: bool):
         yield
 
 
-# Dormant managed transaction foundation. The only production owner is the
-# installed root deployer; no command/flag invokes this path yet. Pending
-# receipts must be inspected against the exact old cohort before any refresh.
+# Receipt-bound transaction foundation. The only production owner is the
+# existing installed detached root deployer; no separate command or flag.
+# First adoption remains blocked until its Platform authority is provable.
 def read_transaction_configuration(config: Path) -> dict:
     validate_private_file(config, False)
     content = config.read_bytes()
@@ -1064,7 +1070,7 @@ def validate_managed_associations(inventory: dict, profile: dict) -> None:
         raise RolloutReceiptError("invalid managed auxiliary writer")
 
 
-def verify_prior_helper_cohort(profile: dict, previous: str) -> str:
+def verify_prior_helper_cohort(profile: dict, previous: str, *, require_installed: bool = True) -> str:
     # The bootstrap staging helper is independently pinned, not refreshed from
     # release source. Release-owned helpers must match *both* config pins and
     # the exact retained old artifact, not a mixed currently installed cohort.
@@ -1077,7 +1083,15 @@ def verify_prior_helper_cohort(profile: dict, previous: str) -> str:
     root=stage.validate_release_root(profile["release_root"])
     prior=root/previous
     artifact = retained_provenance_digest(stage, root, previous)
-    stage.validate_existing(prior,root,previous,artifact)
+    if require_installed or os.geteuid() != 0:
+        stage.validate_existing(prior,root,previous,artifact)
+    else:
+        verify_immutable_retained_release(stage,root,previous,artifact)
+    # The legacy installed cohort is a first-entry floor, not a second
+    # managed authority. After takeover the verified retained artifact
+    # and pinned bootstrap helper own every effect.
+    if not require_installed:
+        return artifact
     for relative, installed, pin in HELPER_REFRESH_MAP:
         path=Path(installed)
         validate_private_helper(path)
@@ -1088,20 +1102,26 @@ def verify_prior_helper_cohort(profile: dict, previous: str) -> str:
 
 
 @contextmanager
-def managed_transaction_owner():
-    # Fixed production trust path only, not a new public or internal CLI mode.
-    if os.geteuid()!=0:
-        raise RolloutReceiptError("managed transaction owner requires root")
-    reject_root_test_overrides()
-    with _deployment_lock_descriptor(DEPLOY_LOCK,True) as deploy_fd:
+def handoff_deployment_lock(production: bool, adoption_fd: int | None = None):
+    # Handoff admission/readback and the actual detached worker share the
+    # existing ordered lock inodes. Legacy mutation keeps its existing owner.
+    # Never choose legacy after any managed owner directory exists.
+    marker = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_LOCK_ATTEMPT_MARKER") if not production else None
+    with _deployment_lock_descriptor(deployment_lock_path(production), production, marker=marker) as deploy_fd:
+        if adoption_fd is not None:
+            if not production:
+                raise RolloutReceiptError("managed adoption requires root-owned guard")
+            require_held_flock(adoption_fd)
+        if adoption_fd is None and (not production or not managed_rollout_owner_present(production)):
+            _require_legacy_rollout_owner(production)
+            yield None
+            return
         with _deployment_lock_descriptor(ROLLOUT_LOCK,True,blocking=False) as rollout_fd:
             profile=read_transaction_profile(ROLLOUT_CONFIG)
             owner=RolloutReceiptStore(profile,((DEPLOY_LOCK,deploy_fd),(ROLLOUT_LOCK,rollout_fd)))
-            if owner.recovery():
-                # Until actual containment/rollback/verification is wired, do
-                # not attempt recovery or permit refreshing any helper.
-                raise RolloutReceiptError("pending managed rollout requires recovery integration")
-            yield owner,rollout_fd
+            if owner.read() is None and adoption_fd is None:
+                raise RolloutReceiptError("managed transaction adoption authority unavailable")
+            yield owner
 
 
 def managed_inventory_source(release: Path) -> Path:
@@ -1128,7 +1148,7 @@ def managed_containment_source(release: Path) -> Path:
     helper = managed_inventory_source(release)
     with helper.open("rb") as stream:
         header = stream.read(256)
-    if not header.startswith(b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=4\n"):
+    if not header.startswith(MANAGED_TRANSACTION_HEADER):
         raise RolloutReceiptError("managed transaction compatibility floor unavailable")
     return helper
 
@@ -1143,7 +1163,7 @@ def managed_readback_environment(owner) -> dict[str, str]:
     return environment
 
 
-def read_managed_inventory(owner, previous_root: Path, candidate_root: Path, *, contained_roles: list[dict] | None = None) -> dict:
+def read_managed_inventory(owner, previous_root: Path, candidate_root: Path, *, contained_roles: list[dict] | None = None, recovery: bool = False) -> dict:
     profile = owner.profile
     managed_inventory_source(previous_root)
     helper = managed_inventory_source(candidate_root)
@@ -1200,7 +1220,7 @@ def read_managed_inventory(owner, previous_root: Path, candidate_root: Path, *, 
         validate_transaction_inventory(profile, contained_roles, profile["units"], recovery=True)
         for role in contained_roles:
             path = Path(role["path"])
-            if stat.S_IMODE(path.lstat().st_mode) != 0 or stat.S_IMODE(path.parent.lstat().st_mode) != role["parentMode"]:
+            if not recovery and (stat.S_IMODE(path.lstat().st_mode) != 0 or stat.S_IMODE(path.parent.lstat().st_mode) != role["parentMode"]):
                 raise RolloutReceiptError("managed forward inventory is not contained")
         roles = [{**role, "role": role_by_path[role["path"]]} for role in contained_roles]
     else:
@@ -1365,7 +1385,7 @@ def verify_managed_prior_components(owner, previous: str, candidate: str):
         prior_ids = activation.require_prepared_host_components(root, previous)
     except (OSError, RuntimeError, AttributeError, ValueError) as exc:
         raise RolloutReceiptError("prior host component preparation is unverified") from exc
-    if previous == candidate or os.readlink(current) != previous:
+    if os.readlink(current) != previous:
         raise RolloutReceiptError("managed component preparation pointer changed")
     prior = run_managed_component_helper(owner, helper, ["--check-active-host-components"])
     if (prior.get("release") != previous or prior.get("declared") is not True or prior.get("status") != "healthy"
@@ -1375,6 +1395,8 @@ def verify_managed_prior_components(owner, previous: str, candidate: str):
 
 
 def prepare_managed_host_components(owner, previous: str, candidate: str) -> None:
+    if previous == candidate:
+        raise RolloutReceiptError("managed component preparation requires distinct target")
     activation = verify_managed_prior_components(owner, previous, candidate)
     prepared = run_managed_component_helper(owner, Path(activation.__file__),
                                            ["--expected-commit", candidate, "--prepare-host-components"])
@@ -1471,6 +1493,8 @@ def verified_receipt_candidate(profile: dict, receipt: dict) -> Path:
     stage = staging_module(RELEASE_STAGE_HELPER, profile["values"]["release_stage_sha256"])
     root = profile["release_root"]
     candidate = root / receipt["candidateCommit"]
+    if os.geteuid() == 0:
+        return verify_immutable_retained_release(stage,root,receipt["candidateCommit"],receipt["artifactSha256"])
     stage.validate_existing(candidate, root, receipt["candidateCommit"], receipt["artifactSha256"])
     return candidate
 
@@ -1479,7 +1503,7 @@ def abandon_untouched_drain(owner, receipt: dict) -> None:
     manifest = require_untouched_drain(owner, receipt)
     profile = owner.profile
     previous = receipt["previousCommit"]
-    if verify_prior_helper_cohort(profile, previous) != manifest["previousArtifactSha256"]:
+    if verify_prior_helper_cohort(profile, previous, require_installed=False) != manifest["previousArtifactSha256"]:
         raise RolloutReceiptError("managed drain previous artifact changed")
     verified_receipt_candidate(profile, receipt)
     require_legacy_fences_clear(owner, previous)
@@ -1527,7 +1551,7 @@ def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float
 
 def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str) -> dict:
     # The existing request/authorization owner must already have validated
-    # this archive. This dormant online preparation shares artifact and
+    # this archive. Online preparation shares artifact and
     # component preparation/readback; no receipt publication, DB effects,
     # helper refresh or activation.
     owner.require_no_pending()
@@ -1539,9 +1563,9 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
         raise RolloutReceiptError("previous commit mismatch")
     if previous == candidate:
         raise RolloutReceiptError("same target requires readiness integration")
-    previous_artifact = verify_prior_helper_cohort(profile, previous)
+    previous_artifact = verify_prior_helper_cohort(profile, previous, require_installed=old is None)
     previous_root = profile["release_root"] / previous
-    managed_inventory_source(previous_root)
+    managed_containment_source(previous_root)
     owner._require_lock()
     # Stage changes immutable release-tree/disk state even before the first
     # receipt. A surviving child must exclude both the new owner and the old
@@ -1567,7 +1591,7 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
             "candidateCommit": candidate, "artifactSha256": artifact_sha256, **inventory, "protectedDeskRuntime": desk, "preflight": preflight}
 
 
-def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *, active_commit: str | None = None) -> None:
+def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *, active_commit: str | None = None, modes: str | None = None) -> None:
     # The durable private mapping does not prove that effective systemd
     # EnvironmentFiles or auxiliary associations stayed unchanged. Reuse the
     # same discovery owner before consequential containment or reopening.
@@ -1576,8 +1600,11 @@ def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *,
     active = active_commit or receipt["previousCommit"]
     if active not in (receipt["previousCommit"], receipt["candidateCommit"]):
         raise RolloutReceiptError("invalid managed effective inventory commit")
-    contained_roles = manifest["roles"] if receipt["phase"] in ("backed_up", "switching") else None
-    actual = read_managed_inventory(owner, root / active, root / receipt["candidateCommit"], contained_roles=contained_roles)
+    if modes not in (None, "original", "contained", "recovery"):
+        raise RolloutReceiptError("invalid managed inventory mode proof")
+    contained_roles = manifest["roles"] if modes in ("contained", "recovery") or (modes is None and receipt["phase"] in ("backed_up", "switching")) else None
+    actual = read_managed_inventory(owner, root / active, root / receipt["candidateCommit"], contained_roles=contained_roles,
+                                    recovery=modes == "recovery")
     if (any(actual[key] != manifest[key] for key in actual)
             or digest(profile["config"]) != profile["configSha256"]
             or os.readlink(profile["current"]) != active):
@@ -1599,8 +1626,9 @@ def verified_managed_containment_helpers(owner, receipt: dict, manifest: dict):
                 or handoff.get("archiveSha256") != receipt["artifactSha256"]
                 or handoff.get("status") != "activating"):
             raise RolloutReceiptError("managed containment handoff authority changed")
-    if verify_prior_helper_cohort(profile, receipt["previousCommit"]) != manifest["previousArtifactSha256"]:
+    if verify_prior_helper_cohort(profile, receipt["previousCommit"], require_installed=False) != manifest["previousArtifactSha256"]:
         raise RolloutReceiptError("managed containment previous artifact changed")
+    managed_containment_source(profile["release_root"] / receipt["previousCommit"])
     candidate = verified_receipt_candidate(profile, receipt)
     helper = managed_containment_source(candidate)
     restore = candidate / "scripts/rollout-restore.py"
@@ -1642,8 +1670,8 @@ def run_managed_containment(owner, manifest: dict, helper: Path, restore_owner, 
         raise RolloutReceiptError("managed service and SQLite containment unverified")
 
 def contain_managed_transaction(owner):
-    # Dormant until the real fixed owner admits and drains the existing
-    # handoff. A closed receipt and its private, fsynced authority precede
+    # Called only after the fixed owner drains the existing handoff.
+    # A closed receipt and its private, fsynced authority precede
     # every stop or mode change. Never source the mutable installed cohort.
     receipt = owner.read()
     if not receipt or receipt["phase"] != "draining":
@@ -1666,11 +1694,15 @@ def contain_managed_transaction(owner):
     return restore_owner
 
 
-def run_managed_offline_database_phase(owner, restore_owner, phase: str) -> None:
+def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boundary: str | None = None, previous: bool = False) -> None:
     receipt = owner.read()
-    required = {"checkpoint": "contained", "migrate": "switching"}
-    if not receipt or phase not in required or receipt["phase"] != required[phase]:
-        raise RolloutReceiptError("invalid managed offline database phase")
+    required = {"checkpoint": ("contained",), "migrate": ("switching",),
+                "inspect_previous": ("draining", "contained", "backed_up", "switching", "verifying"),
+                "post_start": ("draining", "contained", "backed_up", "verifying")}
+    if (not receipt or phase not in required or receipt["phase"] not in required[phase]
+            or (phase == "inspect_previous" and not previous)
+            or (phase == "post_start") != (boundary is not None)):
+        raise RolloutReceiptError("invalid managed database phase")
     manifest = owner.private_manifest()
     profile = owner.profile
     candidate = profile["release_root"] / receipt["candidateCommit"]
@@ -1678,22 +1710,36 @@ def run_managed_offline_database_phase(owner, restore_owner, phase: str) -> None
     restore = candidate / "scripts/rollout-restore.py"
     if Path(restore_owner.__file__) != restore:
         raise RolloutReceiptError("managed offline helper identity changed")
-    if any(stat.S_IMODE(Path(path).lstat().st_mode) != 0 for path in profile["databases"]):
+    active = receipt["previousCommit"] if previous else receipt["candidateCommit"]
+    project = profile["release_root"] / active
+    if phase == "post_start":
+        if (not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", boundary)
+                or os.readlink(profile["current"]) != active):
+            raise RolloutReceiptError("managed post-start boundary unverified")
+        validate_transaction_inventory(profile, manifest["roles"], manifest["units"])
+    elif any(stat.S_IMODE(Path(path).lstat().st_mode) != 0 for path in profile["databases"]):
         raise RolloutReceiptError("managed offline database not contained")
     owner._require_lock()
     fds = tuple(fd for _, fd in owner.locked)
-    result = subprocess.run([
+    args = [
         "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_offline_database_phase "$@"',
-        "bash", str(helper), phase, manifest["artifactDir"], str(candidate), str(restore), manifest["modeRecord"],
+        "bash", str(helper), phase, manifest["artifactDir"], str(project), str(restore), manifest["modeRecord"],
         profile["values"]["runtime_user"], profile["values"]["node_bin"], *map(str,fds),
-        str(len(profile["databases"])), *profile["databases"], *managed_db_args(manifest),
-    ], env=managed_readback_environment(owner), check=False, pass_fds=fds)
+        str(len(profile["databases"])), *profile["databases"], *([boundary] if boundary else []), *managed_db_args(manifest),
+    ]
+    try:
+        result = subprocess.run(args, env=managed_readback_environment(owner), check=False, pass_fds=fds)
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit("managed database tool outcome uncertain; closed receipt retained for successor")
+    if result.returncode < 0 or result.returncode >= 128:
+        raise SystemExit("managed database tool outcome uncertain; closed receipt retained for successor")
     if result.returncode:
         raise RolloutReceiptError(f"managed offline {phase} unverified")
     # Preserve actual tool evidence for later acceptance, without retaining
     # another lifecycle ledger. The backup manifest has its own digest.
-    names = (("stopped-evidence", "checkpoint-evidence") if phase == "checkpoint" else
-             ("acp-telemetry-retention-evidence","migration-evidence","reconciliation-evidence","validation-evidence"))
+    names = {"checkpoint": ("stopped-evidence", "checkpoint-evidence"),
+             "migrate": ("migration-evidence","reconciliation-evidence","validation-evidence"),
+             "inspect_previous": ("recovery-stopped-evidence",), "post_start": ("post-start-evidence",)}[phase]
     directory = Path(manifest["artifactDir"])
     for name in names:
         path = directory / (name + ".json")
@@ -1721,7 +1767,7 @@ def migrate_managed_transaction(owner, restore_owner) -> None:
     if digest(Path(manifest["backupManifest"])) != receipt["backupManifestSha256"]:
         raise RolloutReceiptError("managed migration backup manifest changed")
     # The complete backup is already durable. Record restore-required before
-    # the first backup-protected prune/migration, not after it succeeds.
+    # the first backup-protected migration, not after it succeeds.
     owner.advance("switching")
     run_managed_offline_database_phase(owner, restore_owner, "migrate")
 
@@ -1809,7 +1855,7 @@ def validate_protected_desk_binding(binding, profile, inventory):
     return binding
 
 
-def read_pinned_protected_desk_projection():
+def load_pinned_protected_desk_projection():
     root = PROTECTED_APPLIANCE_ROOT
     validate_root_directory(root)
     manifest = json.loads(read_trusted_bytes(root/"PLATFORM-APPLIANCE-MANIFEST.json",0,256*1024),
@@ -1831,6 +1877,14 @@ def read_pinned_protected_desk_projection():
     scope = {}
     try:
         exec(compile(data,str(source),"exec"),scope)
+    except (Exception,SystemExit):
+        raise RolloutReceiptError("protected Desk projection refused") from None
+    return pin, manifest, scope
+
+
+def read_pinned_protected_desk_projection():
+    pin, manifest, scope = load_pinned_protected_desk_projection()
+    try:
         resolver = scope["resolve_installed_protected_desk_runtime"]
         inputs = scope["PROTECTED_DESK_RUNTIME_INPUTS"]
         # Trust only fixed sources from the verified Platform projection.
@@ -1847,6 +1901,126 @@ def read_pinned_protected_desk_projection():
     except (Exception,SystemExit):
         raise RolloutReceiptError("protected Desk projection refused") from None
     return pin,manifest["artifactId"],inputs,selected
+
+
+def acquire_protected_adoption_guard() -> int:
+    # The existing producer-pinned private Platform module owns its outer
+    # lock and the stable effective workload/appliance/old-writer proof.
+    # No root execution of runtime-owned workload files and no override.
+    fd = None
+    try:
+        _, manifest, scope = load_pinned_protected_desk_projection()
+        if type(manifest.get("protectedRootTransferApiVersion")) is not int or manifest["protectedRootTransferApiVersion"] != 1:
+            raise RolloutReceiptError("protected transfer capability unavailable")
+        fd = scope["acquire_installed_protected_adoption_guard"]()
+        if type(fd) is not int or fd < 3:
+            raise RolloutReceiptError("invalid protected adoption lock")
+        require_held_flock(fd)
+        return fd
+    except (Exception,SystemExit):
+        if type(fd) is int and fd >= 3:
+            os.close(fd)
+        raise RolloutReceiptError("managed adoption blocked: verified compatible Platform and quiescent protected workload required") from None
+
+
+def retained_transaction_header(release: Path, commit: str, uid: int) -> bytes:
+    manifest = json.loads(read_trusted_bytes(release/"manifest.json",uid,64*1024*1024),
+                          object_pairs_hook=no_duplicate_keys)
+    if (not isinstance(manifest,dict) or manifest.get("commit")!=commit or manifest.get("schema_version")!=1
+            or not isinstance(manifest.get("files"),list)):
+        raise RolloutReceiptError("managed prior manifest identity unverified")
+    entries = [entry for entry in manifest["files"] if isinstance(entry,dict) and entry.get("path")=="scripts/rollout-agent-bridge.sh"]
+    if (len(entries)!=1 or entries[0].get("type","file")!="file"
+            or not receipt_matches(entries[0].get("sha256"),r"[0-9a-f]{64}")
+            or type(entries[0].get("size")) is not int):
+        raise RolloutReceiptError("managed prior helper manifest binding unavailable")
+    helper = release/"scripts/rollout-agent-bridge.sh"
+    data = read_trusted_bytes(helper,uid,1024*1024)
+    if helper.lstat().st_mode & 0o222 or len(data)!=entries[0]["size"] or hashlib.sha256(data).hexdigest()!=entries[0]["sha256"]:
+        raise RolloutReceiptError("managed prior helper identity mismatch")
+    return data[:256]
+
+
+def retained_prior_supports_managed_transaction() -> bool:
+    # Eligibility readback is a narrowing observation, not authority. The
+    # existing current verifier remains authoritative, and the worker repeats
+    # this read under the real deploy lock before any legacy/managed mutation.
+    require_existing_upgrade_current(True)
+    root = Path(configured_value(ROLLOUT_CONFIG,"release_root"))
+    current = Path(configured_value(ROLLOUT_CONFIG,"current_pointer"))
+    release = root / os.readlink(current)
+    helper = release / "scripts/rollout-agent-bridge.sh"
+    validate_root_directory(helper.parent)
+    validate_private_helper(helper)
+    return retained_transaction_header(release,release.name,0).startswith(MANAGED_TRANSACTION_HEADER)
+
+
+def validate_durable_handoff_manifest(archive: Path, commit: str, sha256: str, environment: str) -> dict:
+    # This process may already have verified the exact root-owned archive
+    # while acquiring the outer guard. Re-bind its bytes before reuse.
+    prior=VERIFIED_MANIFESTS.get(sha256)
+    if prior is not None and prior.get("commit")==commit and secure_handoff_archive(archive,sha256,True):
+        return prior
+    validated_commit,validated_sha,_=validate_archive(archive,None,datetime.now(timezone.utc),True,environment,RELEASE_STAGE_HELPER)
+    if (validated_commit,validated_sha)!=(commit,sha256):
+        raise RolloutReceiptError("managed handoff archive identity changed")
+    return VERIFIED_MANIFESTS[sha256]
+
+
+def integrated_protected_owner_present() -> bool:
+    # The OSS release root itself is shared by standalone installations.
+    # Existing Platform-owned artifacts/host identity are the discriminator;
+    # any partial or dangling ownership evidence requires the real guard.
+    paths = (PROTECTED_APPLIANCE_ROOT/"PLATFORM-APPLIANCE-MANIFEST.json",
+             PROTECTED_APPLIANCE_ROOT/"src/appliance/protected-desk-runtime.py",
+             ROLLOUT_CONFIG.parent/"workspace.env",
+             ROLLOUT_CONFIG.parent/"agent-bridge.env",
+             ROLLOUT_CONFIG.parent/"appliance-credential",
+             PROTECTED_CONTROL_UNIT)
+    for path in paths:
+        try:
+            path.lstat()
+            return True
+        except FileNotFoundError:
+            parent=path.parent
+            while True:
+                try:
+                    parent.lstat()
+                    validate_root_directory(parent)
+                    break
+                except FileNotFoundError:
+                    if parent==parent.parent: raise
+                    parent=parent.parent
+    return False
+
+
+def candidate_supports_managed_transaction(verified: dict) -> bool:
+    # Only a regular, hash-verified older helper means a legacy target.
+    # Missing/nonregular source cannot silently select the legacy owner.
+    value=verified.get("_managed_transaction_api5")
+    if type(value) is not bool:
+        raise RolloutReceiptError("managed candidate rollout helper identity unverified")
+    return value
+
+
+@contextmanager
+def first_adoption_guard(archive: Path, commit: str, sha256: str):
+    # Outer lock precedes both OSS locks. If the narrowing observation
+    # changes before acquisition, the recheck under the deploy lock refuses
+    # first entry rather than silently selecting legacy.
+    if (managed_rollout_owner_present(True) or not integrated_protected_owner_present()
+            or not retained_prior_supports_managed_transaction()):
+        yield None
+        return
+    verified=validate_durable_handoff_manifest(archive,commit,sha256,configured_value(ROLLOUT_CONFIG,"environment"))
+    if not candidate_supports_managed_transaction(verified):
+        yield None
+        return
+    fd = acquire_protected_adoption_guard()
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def read_protected_desk_binding(owner, release: Path, inventory: dict) -> dict:
@@ -1968,12 +2142,13 @@ def verify_managed_protected_desk(owner) -> None:
     owner._require_lock()
     for _,fd in owner.locked: require_held_flock(fd)
     receipt,fingerprint = owner.read_with_fingerprint()
-    if not receipt or receipt["phase"]!="verifying":
-        raise RolloutReceiptError("private protected ACP requires verifying receipt")
+    if not receipt or receipt["phase"] not in ("draining", "contained", "backed_up", "verifying"):
+        raise RolloutReceiptError("private protected ACP requires verification-ready receipt")
     manifest = owner.private_manifest()
     profile = owner.profile
     active = os.readlink(profile["current"])
-    if active not in (receipt["previousCommit"],receipt["candidateCommit"]):
+    permitted = (receipt["previousCommit"],receipt["candidateCommit"]) if receipt["phase"] == "verifying" else (receipt["previousCommit"],)
+    if active not in permitted:
         raise RolloutReceiptError("private protected ACP current release mismatch")
     validate_root_directory(RELEASE_STAGE_HELPER.parent)
     validate_private_helper(RELEASE_STAGE_HELPER)
@@ -1986,7 +2161,7 @@ def verify_managed_protected_desk(owner) -> None:
     activation = staging_module(release/"scripts/release-activate.py")
     if existing_current_target(profile["release_root"],profile["current"],activation,True)!=active:
         raise RolloutReceiptError("private protected ACP current release mismatch")
-    reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=active)
+    reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=active,modes="original")
     loaded = json.loads((release/"manifest.json").read_bytes(),object_pairs_hook=no_duplicate_keys)
     metadata = loaded.get("release") or {}
     identity = {"commit":active,"tag":metadata.get("tag"),"version":metadata.get("compatibility_version")}
@@ -2001,11 +2176,11 @@ def verify_managed_protected_desk(owner) -> None:
     run_private_protected_initialize(release,fingerprint,receipt["transactionId"],manifest["protectedDeskRuntime"],identity,capacity)
     if owner.read_with_fingerprint()!=(receipt,fingerprint) or os.readlink(profile["current"])!=active:
         raise RolloutReceiptError("private protected ACP authority changed")
-    reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=active)
+    reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=active,modes="original")
 
 
 def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper: Path, restore_owner,
-                                    phase: str) -> subprocess.CompletedProcess:
+                                    phase: str, *, previous: bool = False) -> subprocess.CompletedProcess:
     profile = owner.profile
     auxiliary = manifest["auxiliaryUnits"]
     fds = tuple(fd for _, fd in owner.locked)
@@ -2013,7 +2188,7 @@ def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper
     owner._require_lock()
     return subprocess.run([
         "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_candidate_start "$@"',
-        "bash", str(helper), phase, manifest["artifactDir"], str(root / receipt["candidateCommit"]),
+        "bash", str(helper), phase, manifest["artifactDir"], str(root / receipt["previousCommit" if previous else "candidateCommit"]),
         str(root / receipt["previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
         str(restore_owner.__file__), manifest["modeRecord"],
         auxiliary[0]["unit"] if auxiliary else "", "1" if auxiliary and auxiliary[0]["enabled"] else "0",
@@ -2147,6 +2322,7 @@ def restore_managed_transaction(owner) -> None:
         raise RolloutReceiptError("managed restore pointer unverified")
     helper, restore_owner = verified_managed_containment_helpers(owner, receipt, manifest)
     require_managed_original_modes(owner, manifest, restore_owner)
+    reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=os.readlink(profile["current"]),modes="recovery")
     # A prior process or partially started cohort cannot share a writer
     # boundary with restoration. Reprove actual complete containment first.
     run_managed_containment(owner, manifest, helper, restore_owner, "rollback-containment-evidence.json")
@@ -2172,6 +2348,198 @@ def restore_managed_transaction(owner) -> None:
     if result.returncode:
         raise RolloutReceiptError("managed descriptor restore unverified")
     rollback_managed_prepared_pointer(owner, receipt, profile["release_root"] / receipt["candidateCommit"])
+
+
+def managed_release_health(owner, manifest: dict, active: str) -> bool:
+    systemctl = "/usr/bin/systemctl"
+    if owner.uid != 0:
+        test_root = managed_readback_environment(owner).get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT")
+        if not test_root:
+            raise RolloutReceiptError("managed readiness requires root")
+        systemctl = str(Path(test_root) / "bin/systemctl")
+    units = [*manifest["units"], *(item["unit"] for item in manifest["auxiliaryUnits"] if item["enabled"])]
+    return read_release_units_health(owner.profile["current"], active, units, systemctl)
+
+
+def accept_managed_started(owner, restore_owner, boundary: str, *, previous: bool = False) -> None:
+    receipt = owner.read()
+    if not receipt or receipt["phase"] == "accepted":
+        raise RolloutReceiptError("managed acceptance requires pending transaction")
+    manifest = owner.private_manifest()
+    active = receipt["previousCommit" if previous else "candidateCommit"]
+    # The real finite private initialize is the launch proof, not a health
+    # status or a new public method. It also independently checks the
+    # current immutable root, bound projection and exact worker collection.
+    verify_managed_protected_desk(owner)
+    run_managed_offline_database_phase(owner, restore_owner, "post_start", boundary=boundary, previous=previous)
+    release = owner.profile["release_root"] / active
+    comparator = staging_module(release / "scripts/rollout-acceptance.py")
+    directory = Path(manifest["artifactDir"])
+    before = directory / ("recovery-stopped-evidence.json" if previous else "stopped-evidence.json")
+    after = directory / "post-start-evidence.json"
+    # The same pre/post comparison owned by the ordinary rollout. No
+    # second SQL interpretation; no acceptance from an unverified result.
+    acceptance = comparator.compare(comparator.load(before), comparator.load(after))
+    if acceptance.get("accepted") is not True:
+        raise RolloutReceiptError("managed database acceptance unverified")
+    write_handoff_json(directory, "acceptance-evidence.json", acceptance)
+    if not managed_release_health(owner, manifest, active):
+        raise RolloutReceiptError("managed service readiness changed before acceptance")
+    reprove_managed_effective_inventory(owner, receipt, manifest, active_commit=active, modes="original")
+    owner.accept(active, rolled_back=previous)
+
+
+def recover_managed_transaction(owner) -> None:
+    # Never repair/restore a terminal receipt. Recovery is authorized only
+    # by this exact pending handoff after its old worker has been collected.
+    receipt = owner.read()
+    if not receipt or receipt["phase"] == "accepted":
+        return
+    manifest = owner.private_manifest()
+    profile = owner.profile
+    previous = receipt["previousCommit"]
+    if receipt["phase"] == "draining":
+        try:
+            Path(manifest["artifactDir"]).lstat()
+        except FileNotFoundError:
+            # This proof includes exact original modes, bound effective
+            # mapping, no prior stop attempt and healthy old cohort.
+            abandon_untouched_drain(owner, receipt)
+            return
+    if receipt["phase"] in ("switching", "verifying"):
+        restore_managed_transaction(owner)
+        if receipt["phase"] == "switching":
+            owner.advance("verifying")
+    else:
+        if os.readlink(profile["current"]) != previous:
+            raise RolloutReceiptError("managed pre-switch recovery pointer changed")
+        helper, restore_owner = verified_managed_containment_helpers(owner, receipt, manifest)
+        reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=previous,modes="recovery")
+        # The durable mode evidence is written before the first chmod.
+        # A partly completed stop has not migrated or switched anything.
+        # Contain again, preserving original evidence; no backup invented.
+        run_managed_containment(owner, manifest, helper, restore_owner, "recovery-containment-evidence.json")
+        require_managed_original_modes(owner, manifest, restore_owner)
+    receipt = owner.read()
+    manifest = owner.private_manifest()
+    helper, restore_owner = verified_managed_containment_helpers(owner, receipt, manifest)
+    reprove_managed_effective_inventory(owner, receipt, manifest, active_commit=previous, modes="contained")
+    run_managed_offline_database_phase(owner, restore_owner, "inspect_previous", previous=True)
+    try:
+        result = managed_candidate_start_context(owner, receipt, manifest, helper, restore_owner, "start", previous=True)
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit("managed prior startup outcome uncertain; closed receipt retained for successor")
+    if result.returncode < 0 or result.returncode >= 128:
+        raise SystemExit("managed prior startup outcome uncertain; closed receipt retained for successor")
+    boundary = result.stdout.strip()
+    if result.returncode or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", boundary):
+        run_managed_containment(owner, manifest, helper, restore_owner, "prior-start-failure-containment-evidence.json")
+        raise RolloutReceiptError("managed prior service startup unverified")
+    try:
+        accept_managed_started(owner, restore_owner, boundary, previous=True)
+    except Exception:
+        # Publication may have succeeded before the final durability
+        # barrier failed. Never contain a visible terminal generation.
+        latest = owner.read()
+        if latest and latest["phase"] == "accepted":
+            raise
+        # A prior verification failure cannot reopen admission or leave a
+        # partially verified cohort running without containment.
+        run_managed_containment(owner, manifest, helper, restore_owner, "prior-start-failure-containment-evidence.json")
+        raise
+
+
+def require_managed_noop(owner, commit: str, artifact_sha256: str) -> None:
+    current = owner.read()
+    profile = owner.profile
+    if current and (current["phase"] != "accepted" or current["activeCommit"] != commit):
+        raise RolloutReceiptError("managed current acceptance unverified")
+    artifact = verify_prior_helper_cohort(profile, commit, require_installed=current is None)
+    if artifact != artifact_sha256 or os.readlink(profile["current"]) != commit:
+        raise RolloutReceiptError("managed current artifact changed")
+    root = profile["release_root"] / commit
+    managed_containment_source(root)
+    require_legacy_fences_clear(owner, commit)
+    inventory = read_managed_inventory(owner, root, root)
+    verify_managed_prior_components(owner, commit, commit)
+    if not managed_release_health(owner, {**inventory, "units": profile["units"]}, commit):
+        raise RolloutReceiptError("managed current readiness unverified")
+
+
+def require_managed_handoff_target(owner, commit: str, sha256: str) -> None:
+    receipt = owner.read()
+    if not receipt:
+        raise RolloutReceiptError("managed handoff requires adopted owner")
+    active = os.readlink(owner.profile["current"])
+    if receipt["phase"] != "accepted":
+        if (receipt["candidateCommit"], receipt["artifactSha256"]) != (commit, sha256):
+            raise RolloutReceiptError("another managed transaction requires recovery")
+        if not owner.recovery() or active not in (receipt["previousCommit"], receipt["candidateCommit"]):
+            raise RolloutReceiptError("managed pending current unverified")
+        verified_receipt_candidate(owner.profile, receipt)
+    elif active != receipt["activeCommit"]:
+        raise RolloutReceiptError("managed accepted current unverified")
+    else:
+        verify_prior_helper_cohort(owner.profile, active, require_installed=False)
+    require_legacy_sentinel_absent(owner.profile)
+
+
+def handoff_readback(owner, commit: str, sha256: str, production: bool) -> bool:
+    if owner is None:
+        return production and verify_handoff_readback(commit)
+    receipt = owner.read()
+    if not receipt or receipt["phase"] != "accepted" or receipt["activeCommit"] != commit:
+        return False
+    # A terminal receipt can represent a rolled-back prior release. Its
+    # exact retained archive provenance must match this request, not the
+    # failed candidate's digest.
+    require_managed_noop(owner, commit, sha256)
+    return True
+
+
+def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str, *, adoption_fd: int | None = None) -> str:
+    # Single fixed transaction owner: an interrupted nonterminal generation
+    # recovers before any new preparation, never replays migration.
+    current = owner.read()
+    if current and current["phase"] != "accepted":
+        if (current["candidateCommit"], current["artifactSha256"]) != (candidate, artifact_sha256):
+            raise RolloutReceiptError("another managed transaction requires recovery")
+        recover_managed_transaction(owner)
+        return "rolled_back"
+    profile = owner.profile
+    active = os.readlink(profile["current"])
+    if current and current["activeCommit"] != active:
+        raise RolloutReceiptError("managed current pointer unverified")
+    if active == candidate:
+        require_managed_noop(owner, candidate, artifact_sha256)
+        return "no_op"
+    if current is None and owner.uid == 0:
+        if adoption_fd is None:
+            raise RolloutReceiptError("managed first adoption requires verified Platform guard")
+        require_held_flock(adoption_fd)
+    prepared = prepare_managed_transaction(owner, archive, candidate, artifact_sha256)
+    if current is None and owner.uid == 0:
+        require_held_flock(adoption_fd)
+    owner.begin(prepared["previousCommit"], candidate, artifact_sha256, prepared)
+    try:
+        wait_managed_drain(owner)
+        restore_owner = contain_managed_transaction(owner)
+        backup_managed_transaction(owner, restore_owner)
+        boundary = migrate_and_start_managed_candidate(owner, restore_owner)
+        accept_managed_started(owner, restore_owner, boundary)
+        return "deployed"
+    except DeploymentDeferred:
+        # The known busy drain owner already proved untouched old/readiness
+        # and durably reopened. Do not stop it or rewrite the acceptance.
+        raise
+    except Exception:
+        # Uncertain helper/descendant outcomes leave via SystemExit and
+        # become recovery work for the exact collected successor instead.
+        record = owner.read()
+        if record and record["phase"] == "accepted":
+            raise
+        recover_managed_transaction(owner)
+        return "rolled_back"
 
 
 TRANSACTION_MAX_BYTES=16384
@@ -2403,7 +2771,7 @@ class RolloutReceiptStore:
         r=self.read()
         if not r or r["phase"]=="accepted": return None
         manifest=self.private_manifest()
-        if verify_prior_helper_cohort(self.profile,r["previousCommit"])!=manifest["previousArtifactSha256"]:
+        if verify_prior_helper_cohort(self.profile,r["previousCommit"],require_installed=False)!=manifest["previousArtifactSha256"]:
             raise RolloutReceiptError("previous release provenance changed")
         return "restore_backups" if r["phase"] in ("switching","verifying") else "restart_old"
     def require_no_pending(self):
@@ -2421,7 +2789,7 @@ class RolloutReceiptStore:
         validate_managed_associations(inventory,self.profile)
         if not self.profile["current"].is_symlink() or os.readlink(self.profile["current"])!=previous:
             raise RolloutReceiptError("previous release is not the current pointer")
-        previous_artifact=verify_prior_helper_cohort(self.profile,previous)
+        previous_artifact=verify_prior_helper_cohort(self.profile,previous,require_installed=old is None)
         if (inventory["previousCommit"]!=previous or inventory["previousArtifactSha256"]!=previous_artifact
                 or inventory["candidateCommit"]!=candidate or inventory["artifactSha256"]!=artifact):
             raise RolloutReceiptError("managed prepared artifact identity changed")
@@ -2673,7 +3041,9 @@ def retire_failed_handoff() -> str:
         fail("no terminally failed handoff is present")
     secure_handoff_directory(root, production, create=False)
     failed = []
-    with exclusive_deployment_lock(production):
+    with handoff_deployment_lock(production) as managed_owner:
+        if managed_owner is not None and managed_owner.read()["phase"] != "accepted":
+            raise RolloutReceiptError("pending managed transaction cannot retire its handoff")
         for directory in root.iterdir():
             if not directory.is_dir() or directory.is_symlink():
                 continue
@@ -2884,18 +3254,14 @@ def accept_handoff(
         validate_private_helper(stage_helper)
     environment = configured_value(config, "environment") if config else os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_ENVIRONMENT")
     now = datetime.now(timezone.utc)
-    commit, sha256, approval_document = validate_archive(archive, approval, now, production, environment, stage_helper)
-    owner_document = parse_owner_request(owner_request, commit, now, production) if owner_request else None
-    approval_reference = (
-        owner_document["reference"] if owner_document else
-        approval_document["approval_reference"] if approval_document else
-        "control-plane-pinned-release"
-    )
+    commit, sha256, _ = validate_archive(archive, None, now, production, environment, stage_helper)
     identity = handoff_identity(commit, sha256)
     root = handoff_root(production)
-    with exclusive_deployment_lock(production):
+    with handoff_deployment_lock(production) as managed_owner:
         secure_handoff_directory(root, production, create=False)
         directory = root / identity
+        if managed_owner is not None:
+            require_managed_handoff_target(managed_owner, commit, sha256)
         if directory.is_symlink():
             fail("deployment handoff identity is a symlink")
         own_result = directory / "result.json"
@@ -2937,7 +3303,36 @@ def accept_handoff(
                     and previous.get("status") in ("accepted", "activating", "deferred")):
                 return f"accepted {commit} {sha256} unit={unit} pending"
             fail("deployment handoff worker quiescence is unverified")
-        require_existing_upgrade_current(production)
+        if managed_owner is not None and managed_owner.read()["phase"] != "accepted":
+            # This exact request already has durable authority and its staged
+            # artifact. Do not renew approval, charge staging, copy archives
+            # or retire other requests to resume an interrupted transaction.
+            if failed_others:
+                fail("another failed handoff requires resolution before recovery")
+            prior = read_handoff_result(directory, production)
+            if prior.get("status") not in ("accepted", "activating", "deferred", "failed"):
+                fail("managed pending handoff authority unavailable")
+            release_copy = directory / "release.tar.gz"
+            if not secure_handoff_archive(release_copy, sha256, production):
+                fail("accepted handoff archive is missing or has changed")
+            update_handoff_result(directory, "accepted", commit, sha256)
+            command = detached_command(release_copy, None, None, unit)
+            command.remove("--wait")
+            command.append("--handoff-id=" + identity)
+            outcome = subprocess.run(command, check=False)
+            if outcome.returncode:
+                update_handoff_result(directory, "deferred", commit, sha256, "worker_launch_failed")
+                fail("deployment handoff worker could not be restarted")
+            return f"accepted {commit} {sha256} unit={unit} pending"
+        approval_document = parse_approval(approval, commit, sha256, now, production, environment) if approval else None
+        owner_document = parse_owner_request(owner_request, commit, now, production) if owner_request else None
+        approval_reference = (
+            owner_document["reference"] if owner_document else
+            approval_document["approval_reference"] if approval_document else
+            "control-plane-pinned-release"
+        )
+        if managed_owner is None:
+            require_existing_upgrade_current(production)
         staging_root = Path(configured_value(config, "release_root")) if config else Path(
             os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT") or tempfile.gettempdir())
         admit_staging(archive, commit, sha256, staging_root, production, directory)
@@ -2979,7 +3374,7 @@ def accept_handoff(
         if owner_request:
             owner_copy = directory / "owner-request.json"
             persist_handoff_file(owner_copy, secure_file(owner_request, production))
-        if production and verify_handoff_readback(commit):
+        if handoff_readback(managed_owner, commit, sha256, production):
             update_handoff_result(directory, "verified", commit, sha256)
             retire_superseded_failures()
             clean_verified_archive(release_copy)
@@ -2993,7 +3388,7 @@ def accept_handoff(
                 # A prior success is not proof that this release remains active.
                 # If it was rolled back or services lost health, retry the
                 # guarded owner rather than report a stale verified receipt.
-                if not production or verify_handoff_readback(commit):
+                if not production or handoff_readback(managed_owner, commit, sha256, production):
                     clean_verified_archive(release_copy)
                     retire_superseded_failures()
                     return f"verified {commit} {sha256} unit={unit}"
@@ -3015,7 +3410,7 @@ def resume_pending_handoff() -> str:
     if not root.exists():
         return "none"
     secure_handoff_directory(root, production)
-    with exclusive_deployment_lock(production):
+    with handoff_deployment_lock(production) as managed_owner:
         pending = []
         recovering = []
         verified = []
@@ -3039,6 +3434,8 @@ def resume_pending_handoff() -> str:
             for directory, result in verified:
                 require_verified_handoff_quiescence(directory, result, production)
         if recovering:
+            if managed_owner is not None:
+                raise RolloutReceiptError("legacy fence recovery cannot own a managed transaction")
             # Backstop for a lost recovery timer, for example after a reboot.
             commit, sha256 = recovering[0].name.split("-", 1)
             return attempt_fence_recovery(recovering[0], commit, sha256, production)
@@ -3046,6 +3443,8 @@ def resume_pending_handoff() -> str:
             return "none"
         directory = pending[0]
         commit, sha256 = directory.name.split("-", 1)
+        if managed_owner is not None:
+            require_managed_handoff_target(managed_owner, commit, sha256)
         archive = directory / "release.tar.gz"
         if not secure_handoff_archive(archive, sha256, production):
             fail("accepted handoff archive is missing or has changed")
@@ -3055,8 +3454,9 @@ def resume_pending_handoff() -> str:
         # target, or make the owner repeat their approval after a temporary refusal.
         if handoff_unit_is_active(unit, production):
             return f"accepted {commit} {sha256} unit={unit} pending"
-        require_existing_upgrade_current(production)
-        if production and verify_handoff_readback(commit):
+        if managed_owner is None:
+            require_existing_upgrade_current(production)
+        if handoff_readback(managed_owner, commit, sha256, production):
             update_handoff_result(directory, "verified", commit, sha256)
             clean_verified_archive(archive)
             return f"verified {commit} {sha256} unit={unit}"
@@ -3089,14 +3489,52 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
         fail("worker approval is not durable handoff authority")
     if owner_request and owner_request != directory / "owner-request.json":
         fail("worker owner request is not durable handoff authority")
+    if production:
+        unit = handoff_unit(commit,sha256)
+        if os.environ.get(DEPLOY_UNIT_ENV)!=unit or not current_cgroup_has_unit(unit):
+            fail("deployment handoff worker has no exact unit authority")
     update_handoff_result(directory, "activating", commit, sha256)
     try:
         # This worker is root-owned, unit-verified and bound to the prior
         # immutable accepted receipt. Expiry governs accepting NEW authority,
         # not completing a request already durably accepted.
-        outcome = run_deployment(archive, None, None, receipt.get("approvalReference"))
-        if production and not verify_handoff_readback(commit):
-            fail("deployment handoff commit, service health or recovery-sentinel readback failed")
+        if production:
+            with first_adoption_guard(archive,commit,sha256) as adoption_fd, handoff_deployment_lock(True,adoption_fd) as managed_owner:
+                if managed_owner is None:
+                    require_existing_upgrade_current(True)
+                    if integrated_protected_owner_present() and retained_prior_supports_managed_transaction():
+                        verified=validate_durable_handoff_manifest(archive,commit,sha256,configured_value(ROLLOUT_CONFIG,"environment"))
+                        if candidate_supports_managed_transaction(verified):
+                            fail("managed adoption blocked: retry exact handoff with verified Platform guard")
+                    outcome = _run_deployment(archive, None, None, receipt.get("approvalReference"))
+                    if not verify_handoff_readback(commit):
+                        fail("deployment handoff commit, service health or recovery-sentinel readback failed")
+                else:
+                    first = managed_owner.read() is None
+                    if first:
+                        if adoption_fd is None or not retained_prior_supports_managed_transaction():
+                            fail("managed adoption prior compatibility changed")
+                    else:
+                        require_managed_handoff_target(managed_owner,commit,sha256)
+                    verified=validate_durable_handoff_manifest(archive,commit,sha256,managed_owner.profile["values"]["environment"])
+                    if first and not candidate_supports_managed_transaction(verified):
+                        fail("managed adoption candidate compatibility changed")
+                    managed_outcome = execute_managed_transaction(managed_owner,archive,commit,sha256,adoption_fd=adoption_fd)
+                    if managed_outcome == "rolled_back":
+                        fail("managed deployment rolled back after verification or recovery")
+                    if managed_outcome not in ("deployed","no_op"):
+                        fail("managed deployment outcome unverified")
+                    # The transaction already performed all service, ACP and
+                    # DB proof before its sole accepted write. Do not add a
+                    # post-accept database gate or attempt restore thereafter.
+                    accepted = managed_owner.read()
+                    if ((not accepted and not (first and managed_outcome=="no_op"))
+                            or (accepted and (accepted["phase"]!="accepted" or accepted["activeCommit"]!=commit))
+                            or os.readlink(managed_owner.profile["current"])!=commit):
+                        fail("managed deployment acceptance unverified")
+                    outcome = f"{managed_outcome} {commit} {sha256}"
+        else:
+            outcome = run_deployment(archive, None, None, receipt.get("approvalReference"))
         update_handoff_result(directory, "verified", commit, sha256)
         # Archive bytes have been consumed and the immutable installed release
         # is accepted. Keep only the small durable receipt, not a redundant
@@ -3529,6 +3967,11 @@ def run_deployment(archive: Path, approval: Path | None, owner_request: Path | N
         return _run_deployment(archive, approval, owner_request, accepted_reference)
     with exclusive_deployment_lock(production):
         require_existing_upgrade_current(production)
+        if production and integrated_protected_owner_present() and retained_prior_supports_managed_transaction():
+            commit,sha256,_=validate_archive(archive,None,datetime.now(timezone.utc),True,
+                configured_value(ROLLOUT_CONFIG,"environment"),RELEASE_STAGE_HELPER)
+            if candidate_supports_managed_transaction(VERIFIED_MANIFESTS[sha256]):
+                fail("managed rollout requires the existing --handoff command")
         return _run_deployment(archive, approval, owner_request, accepted_reference)
 
 

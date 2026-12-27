@@ -152,17 +152,19 @@ export function currentRolloutGeneration(): { fingerprint: string; activeCommit:
 }
 
 /** Read-only launch evidence for the private initialize probe. It never
- * authorizes a SQL/native admission, even with a matching verifying receipt. */
-export function currentVerifyingRollout() {
+ * authorizes a SQL/native admission, even with a matching closed receipt. */
+export function currentPrivateProbeRollout() {
   const receipt = readCurrentReceipt(raw => {
     const { record, bytes } = raw;
     const sha = (value: unknown, length: number): value is string =>
       typeof value === "string" && value.length === length && /^[0-9a-f]+$/.test(value);
-    if (!(record.version === 1 && record.phase === "verifying"
+    if (!(record.version === 1 && ["draining", "contained", "backed_up", "verifying"].includes(record.phase as string)
       && typeof record.transactionId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(record.transactionId)
       && sha(record.candidateCommit, 40) && sha(record.previousCommit, 40)
       && record.candidateCommit !== record.previousCommit
-      && sha(record.artifactSha256, 64) && sha(record.precontainmentManifestSha256, 64) && sha(record.backupManifestSha256, 64)
+      && sha(record.artifactSha256, 64) && sha(record.precontainmentManifestSha256, 64)
+      && (["draining", "contained"].includes(record.phase as string)
+        ? record.backupManifestSha256 === null : sha(record.backupManifestSha256, 64))
       && Array.isArray(record.roles) && record.roles.length > 0
       && record.roles.every((slot, index) => slot && typeof slot === "object" && !Array.isArray(slot)
         && Object.keys(slot).length === 2 && slot.databaseIndex === index
@@ -170,7 +172,9 @@ export function currentVerifyingRollout() {
       && record.activeCommit === null && record.acceptedAt === null && record.outcome === null
       && stillCurrent(raw))) return null;
     return { fingerprint: createHash("sha256").update(bytes).digest("hex"), transactionId: record.transactionId,
-      candidateCommit: record.candidateCommit, previousCommit: record.previousCommit };
+      // Before switching, the only permitted root is the untouched/restored
+      // prior release. A candidate cannot acquire verification early.
+      candidateCommit: record.phase === "verifying" ? record.candidateCommit : null, previousCommit: record.previousCommit };
   });
   return receipt === "legacy" ? null : receipt;
 }

@@ -430,7 +430,7 @@ describe("outward ACP stdio boundary", { timeout: 30_000 }, () => {
   });
 
 
-  it("permits only root-private initialize while an exact verifying transaction remains closed", () => {
+  it("permits only root-private initialize while an exact transaction remains closed", () => {
     const root = mkdtempSync(join(tmpdir(), "outward-verifying-probe-"));
     const candidate = "a".repeat(40), previous = "b".repeat(40);
     const transactionId = "11111111-1111-4111-8111-111111111111";
@@ -517,6 +517,19 @@ mod.syncBuiltinESMExports();`);
             _meta: { "agent-bridge": { releaseIdentity: { commit } } } } } });
         expect(responses.find(row => row.id === 2)).toMatchObject({ error: { code: -32601 } });
         expect(responses.find(row => row.id === 3)).toMatchObject({ error: { code: -32601 } });
+      }
+      // Recovery before any switching can verify only the prior root. It
+      // cannot fabricate a backup digest, enable the candidate, or admit work.
+      for (const phase of ["draining", "contained", "backed_up"] as const) {
+        const early = publish({ ...record, phase, backupManifestSha256: phase === "backed_up" ? record.backupManifestSha256 : null });
+        setCurrent(previous);
+        const prior = launch(previous, early);
+        expect(prior.status, prior.stderr || prior.error?.message).toBe(0);
+        const responses = prior.stdout.trim().split("\n").map(line => JSON.parse(line));
+        expect(responses.find(row => row.id === 1)).toMatchObject({ result: { agentCapabilities: { _meta: { "agent-bridge": { releaseIdentity: { commit: previous } } } } } });
+        expect(responses.find(row => row.id === 2)).toMatchObject({ error: { code: -32601 } });
+        setCurrent(candidate);
+        expect(launch(candidate, early, { db: join(root, "early-forbidden.sqlite") }).status).toBe(75);
       }
       expect(existsSync(authMarker)).toBe(false);
       const missing = join(root, "must-not-open.sqlite");

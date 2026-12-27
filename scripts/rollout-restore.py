@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import signal
@@ -639,6 +640,34 @@ def unfence_sqlite_files(record: str, dbs: list[str]) -> None:
     finally:
         for fd, _ in opened.values(): os.close(fd)
 
+def trusted_fixed_copy(path: str) -> bool:
+    # Ubuntu may install the fixed /usr/bin/cp name as a link to its
+    # root-controlled GNU implementation. Validate every actual alias hop
+    # and its ancestors; retain the original fixed argv (multicall binaries
+    # may dispatch by name). No PATH search or runtime-owned executable.
+    try:
+        current = Path(path)
+        if not current.is_absolute():
+            return False
+        for _ in range(16):
+            for parent in reversed(current.parents):
+                info = parent.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                    return False
+            info = current.lstat()
+            if info.st_uid != 0:
+                return False
+            if stat.S_ISLNK(info.st_mode):
+                current = Path(os.path.abspath(current.parent / os.readlink(current)))
+                continue
+            return bool(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o022
+                        and current.resolve(strict=True) == current and Path(path).resolve(strict=True) == current
+                        and os.access(current, os.X_OK))
+    except (OSError, RuntimeError):
+        return False
+    return False
+
+
 def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd: int, databases: list[str]) -> None:
     """Copy the contained checkpoint's byte images; publish only a complete verified manifest."""
     paths = [manifest, backup_set, fence_record, *databases]
@@ -656,7 +685,9 @@ def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd:
     if (not stat.S_ISREG(acquired.st_mode) or acquired.st_uid != owner or acquired.st_nlink != 1
             or acquired.st_mode & 0o022 or not same_inode(acquired, named)):
         fail("invalid rollout lock identity for backup")
-    if not canonical(cp) or not os.path.isfile(cp) or not os.access(cp, os.X_OK):
+    trusted_copy = trusted_fixed_copy(cp) if owner == 0 else (
+        canonical(cp) and os.path.isfile(cp) and os.access(cp, os.X_OK))
+    if not trusted_copy:
         fail("fixed backup copy command is unavailable")
     artifact_dir, backup_dir = os.path.dirname(manifest), os.path.dirname(backup_set)
     if os.path.dirname(fence_record) != artifact_dir:
