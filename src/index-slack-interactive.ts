@@ -1,3 +1,4 @@
+import { rolloutAllowsNativeDispatch } from "./rolloutAdmissionGate.js";
 /**
  * PURPOSE: Standalone Slack companion (#943): one allowlisted, Socket Mode
  * surface that routes DMs and explicit mentions into the existing
@@ -271,6 +272,12 @@ runContinuationRunner = new RunContinuationRunner(db, surfaceIdentity, async (co
 // ── Socket Mode ──────────────────────────────────────────────────────────────
 
 let socketRejected = false;
+// The existing startup recovery owns interrupted receipts exactly once. A
+// received-only pass may run after reopening; do not interpret a live ingress
+// claim as an interrupted startup receipt. Socket connection is transport
+// health, not proof that native admission is open.
+let nativeRecoveryComplete = false;
+let receiptRecovery: Promise<void> | undefined;
 const socket = new VerifiedSocketModeClient(
   { appToken: slackConfig.appToken, autoReconnectEnabled: true, clientOptions: { retryConfig: { retries: 10, factor: 1.3 }, ...apiOptions } },
   identity.appId,
@@ -285,7 +292,7 @@ const socket = new VerifiedSocketModeClient(
       runContinuationRunner?.stop();
       void (async () => {
         const containment = shutdownCliProcessesAndWait();
-        await Promise.all([containment, startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
+        await Promise.all([containment, startupQueueRecovery, receiptRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
         try { db.close(); } catch { /* best effort */ }
         fail(code, "the app-level token does not belong to the verified app; refusing to serve events", status);
       })();
@@ -298,6 +305,7 @@ socket.on("reconnecting", () => { if (!socketRejected) status.transition("reconn
 socket.on("disconnected", () => { if (!socketRejected) status.transition("disconnected"); });
 for (const eventType of ["message", "app_mention"]) {
   socket.on(eventType, (args: any) => {
+    if (!nativeRecoveryComplete || !rolloutAllowsNativeDispatch(db.raw)) return; // Slack retries without ACK.
     receiptRuntime.handleEnvelope(args).catch((error) => console.error(`${TAG} event handling failed`, safeSlackErrorCode(error)));
   });
 }
@@ -310,23 +318,12 @@ const shutdown = async (signal: string) => {
   const disconnected = socket.disconnect().catch(() => undefined);
   status.stop("disconnected");
   const containment = shutdownCliProcessesAndWait();
-  await Promise.all([disconnected, containment, startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
+  await Promise.all([disconnected, containment, startupQueueRecovery, receiptRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
   db.close();
   process.exit(0);
 };
 process.on("SIGINT", () => { void shutdown("SIGINT"); });
 process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
-
-// Degradation clears itself once the database accepts work again.
-const dbProbe = setInterval(() => {
-  try {
-    db.countEventReceipts("slack", "received");
-    status.clearDegraded();
-  } catch {
-    status.transition("connected", "database_unavailable");
-  }
-}, 30_000);
-dbProbe.unref();
 
 try {
   await socket.start();
@@ -343,20 +340,40 @@ try {
   // Transient: exit so the service manager restarts with fresh state.
   fail("socket_error", "socket could not be established", status, 1);
 }
-receiptRuntime.recoverReceipts()
-  .then(() => {
-    if (!isShutdownRequested()) {
+function recoverNativeReceipts(): void {
+  if (isShutdownRequested() || !rolloutAllowsNativeDispatch(db.raw) || receiptRecovery) return;
+  receiptRecovery = (async () => {
+    if (!nativeRecoveryComplete) {
+      if (!await receiptRuntime.recoverInterruptedReceipts() || isShutdownRequested()) return;
+      nativeRecoveryComplete = true;
+      console.log(`${TAG} native receipt recovery ready`);
       scheduledRoutineRunner?.start();
       runContinuationRunner?.start();
     }
-  })
-  .catch(async (error) => {
-    console.error(`${TAG} startup recovery failed`, safeSlackErrorCode(error));
+    await receiptRuntime.recoverReceivedReceipts();
+  })().catch(async (error) => {
+    console.error(`${TAG} ${nativeRecoveryComplete ? "received receipt recovery" : "startup recovery"} failed`, safeSlackErrorCode(error));
+    if (nativeRecoveryComplete) return; // only received rows are eligible on the next probe
     requestServiceShutdown();
     scheduledRoutineRunner?.stop();
     runContinuationRunner?.stop();
     await Promise.all([shutdownCliProcessesAndWait(), startupQueueRecovery, scheduledRoutineRunner?.stopAndWait(), runContinuationRunner?.stopAndWait()]);
     fail("database_unavailable", "startup recovery failed", status, 1);
-  });
+  }).finally(() => { receiptRecovery = undefined; });
+}
+
+// Reuse the existing database probe. Closed receipts pause startup without
+// exiting; after reopening, the same process re-drives only received rows.
+const dbProbe = setInterval(() => {
+  try {
+    db.countEventReceipts("slack", "received");
+    status.clearDegraded();
+    recoverNativeReceipts();
+  } catch {
+    status.transition("connected", "database_unavailable");
+  }
+}, 30_000);
+dbProbe.unref();
+recoverNativeReceipts();
 
 await new Promise(() => {});

@@ -1,4 +1,4 @@
-import { RolloutAdmissionError, rolloutAllowsAdmission } from "./rolloutAdmissionGate.js";
+import { RolloutAdmissionError, isRolloutAdmissionRefusal, rolloutAllowsNativeDispatch } from "./rolloutAdmissionGate.js";
 /**
  * PURPOSE: Reusable BridgeEngine — durable admission, execution, coordination and recovery.
  * ARCHITECTURE (#1169): one Core execution policy for messaging, outward ACP,
@@ -99,6 +99,18 @@ import {
 import { scheduleDurableQueueRecovery } from "./durableQueueRecovery.js";
 import { cancelPendingRunContinuationsForChat, clearContinuationLimitNotice, peekContinuationLimitNotice, RUN_CONTINUATION_PREFIX, linkRunContinuationRun, linkCapacityContinuationRun, listRunContinuations, settleRunContinuation, hasPendingCapacityWait, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, claimCapacityWaitNotice, continuationRequiresInspection, type RunContinuation } from "./runContinuation.js";
 import { capacityWaitNotice, combineCapacityRetryOpportunities, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
+
+/** Raised only after the exact native admission transaction rolled back,
+ * before any Run was admitted. The existing media-buffer owner releases the
+ * receipt after all lane, upload and dispatch cleanup has joined. */
+class NativeRolloutDeferral extends Error {
+  constructor(readonly receiptIds: readonly number[]) { super("workspace_rollout_in_progress"); }
+}
+
+function interactiveDedupeKey(turn: InteractiveTurnInput): string {
+  const messageId = turn.messageIdScope ? `${turn.messageIdScope}:${turn.messageId}` : turn.messageId;
+  return `${turn.surfaceIdentity}:${turn.chatKey}:${messageId}`;
+}
 
 class BtwAdmissionClosedError extends Error {
   constructor() { super("service shutdown closed /btw admission"); }
@@ -386,6 +398,29 @@ export class BridgeEngine {
     };
     this.mediaBuffer = new InteractiveTurnBuffer<ExecutionOutcome>((groupId, turns) => {
       return this.handleInteractiveMessages(turns).catch(async (err): Promise<ExecutionOutcome> => {
+        if (err instanceof NativeRolloutDeferral) {
+          // The original grouped dispatch has fully unwound. Clear only its
+          // exact local marker BEFORE publishing received; a concurrent poll
+          // can acquire the SQLite receipt as soon as that CAS commits.
+          const matched = turns.filter(turn => turn.scheduledOccurrenceKey &&
+            eventReceiptIds(turn.scheduledOccurrenceKey).some(id => err.receiptIds.includes(id)));
+          const keys = matched.map(interactiveDedupeKey);
+          const ids = matched.flatMap(turn => eventReceiptIds(turn.scheduledOccurrenceKey!));
+          if (ids.length === err.receiptIds.length && err.receiptIds.every(id => ids.includes(id))) {
+            for (const key of keys) this.seenInteractiveMessageKeys.delete(key);
+            try {
+              if (!this.db.releaseUnadmittedNativeDispatch(this.surfaceIdentity, err.receiptIds)) {
+                for (const key of keys) this.seenInteractiveMessageKeys.add(key);
+              }
+            } catch (error) {
+              // Leave the exact local marker cleared: only the durable CAS
+              // can publish received, and an uncertain committed release
+              // must not be falsely deduplicated. Dispatching is never replayed.
+              console.error(`[${this.kind}] native receipt requeue failed`, error);
+            }
+          }
+          return "deferred";
+        }
         console.error(`[${this.kind}] mediaBuffer flush error`, err);
         const turn = turns[0];
         if (groupId && turn) await this.sendText(turn.delivery.chatId, {
@@ -496,7 +531,7 @@ export class BridgeEngine {
 
   /** Startup recovery: abandoned lanes first, then accepted input in every lane. */
   async recoverPendingQueues(): Promise<void> {
-    if (isShutdownRequested()) return;
+    if (isShutdownRequested() || !rolloutAllowsNativeDispatch(this.db.raw)) return;
     admitCollaborationResumptions(this.db, this.surfaceIdentity);
     const passive = this.surfaceIdentity !== "acp:outward"
       ? deliverNativeCollaborationMessages(this.db, this.surfaceIdentity, this.opts.allowedUserIds,
@@ -537,10 +572,10 @@ export class BridgeEngine {
 
   /** BridgeDb owns the recovery decision; the engine only reports what it settled. */
   private _acquireLane(chatKey: string): ExecutionLaneHandle | null {
-    if (isShutdownRequested() || !rolloutAllowsAdmission() || this._ownedLocally(chatKey)) return null;
+    if (isShutdownRequested() || !rolloutAllowsNativeDispatch(this.db.raw) || this._ownedLocally(chatKey)) return null;
     this._announceInterrupted(this.db.recoverLane(this.surfaceIdentity, chatKey));
     try { return this.db.acquireLock(this.surfaceIdentity, chatKey); }
-    catch (error) { if (error instanceof RolloutAdmissionError) return null; throw error; }
+    catch (error) { if (isRolloutAdmissionRefusal(error)) return null; throw error; }
   }
 
   private _announceInterrupted(runs: readonly InterruptedRun[]): void {
@@ -579,9 +614,7 @@ export class BridgeEngine {
   async handleInteractiveTurn(turn: InteractiveTurnInput, routing?: InteractiveProviderRouting): Promise<ExecutionOutcome> {
     if (turn.surfaceIdentity !== this.surfaceIdentity) throw new Error(`interactive turn surface mismatch: ${turn.surfaceIdentity}`);
     if (!this.opts.allowedUserIds.has(turn.actorId)) return "failed";
-    const messageId = turn.messageIdScope ? `${turn.messageIdScope}:${turn.messageId}` : turn.messageId;
-    const dedupeKey = `${turn.surfaceIdentity}:${turn.chatKey}:${messageId}`;
-    if (!this._admitOnce(dedupeKey)) return "committed";
+    if (!this._admitOnce(interactiveDedupeKey(turn))) return "committed";
     const rawText = turn.text.trim().toLowerCase();
     if (rawText === "/stop" || rawText === "/cancel") {
       const stopping = this._cancelLane(turn.chatKey, "stop");
@@ -603,13 +636,6 @@ export class BridgeEngine {
       return "fenced";
     }
     const outcome = await this.mediaBuffer.push(routing ? { ...turn, providerRouting: routing } : turn);
-    if (outcome === "deferred" && turn.scheduledOccurrenceKey) {
-      const ids = eventReceiptIds(turn.scheduledOccurrenceKey);
-      if (ids.length && ids.every(id => {
-        const receipt = this.db.getEventReceipt(id);
-        return receipt?.status === "received" && receipt.error_class === "workspace_rollout_in_progress";
-      })) this.seenInteractiveMessageKeys.delete(dedupeKey);
-    }
     return outcome ?? "failed";
   }
 
@@ -899,7 +925,7 @@ export class BridgeEngine {
     // No await may separate this check from lifecycle registration: shutdown
     // either rejects this side Run or snapshots it for cancellation and join.
     if (isShutdownRequested()) throw new BtwAdmissionClosedError();
-    if (!rolloutAllowsAdmission()) throw new RolloutAdmissionError();
+    if (!rolloutAllowsNativeDispatch(this.db.raw)) throw new RolloutAdmissionError();
     const lifecycleToken = beginExecutionLifecycle(sideExecutionId, null);
     try {
       const invoked = await this._withExecutionCapacity(sideExecutionId, sideExecutionId, () => abortCliProcess(sideExecutionId), () => this._runNativeOrAcp(
@@ -1054,16 +1080,13 @@ export class BridgeEngine {
       let accepted: ReturnType<typeof admit>;
       try { accepted = admit(); }
       catch (error) {
-        if (!(error instanceof RolloutAdmissionError)) throw error;
+        if (!isRolloutAdmissionRefusal(error)) throw error;
         // The entire admission transaction rolled back: no Run or pending
         // row attributable to this dispatch was created. Retain the original
         // receipt(s) only if the durable owner still proves them unadmitted.
         const ids = scheduledOccurrenceKeys.flatMap(eventReceiptIds);
-        if (ids.length) {
-          this.db.releaseUnadmittedNativeDispatch(this.surfaceIdentity, ids);
-          return "deferred";
-        }
-        if (ordinaryId && ordinaryClaimToken && requeueClaimedOrdinaryWake(this.db, ordinaryId, ordinaryClaimToken, Date.now())) return "deferred";
+        if (ids.length) throw new NativeRolloutDeferral(ids);
+        if (error instanceof RolloutAdmissionError && ordinaryId && ordinaryClaimToken && requeueClaimedOrdinaryWake(this.db, ordinaryId, ordinaryClaimToken, Date.now())) return "deferred";
         if (scheduledOccurrenceKeys.some(key => key.startsWith(SCHEDULED_OCCURRENCE_PREFIX))) return "deferred";
         throw error;
       }
@@ -1433,12 +1456,9 @@ export class BridgeEngine {
       if (!requeueContinuationAfterCapacity(this.db, wake.id, wake.claimToken, lane, { kind: "host" })) return "fenced";
       if (!input.capacityWait) return "deferred";
     }
-    if (rolloutDeferred && !pendingIds.length && message.scheduledOccurrenceKey) {
+    if (isRolloutAdmissionRefusal(error) && !pendingIds.length && message.scheduledOccurrenceKey) {
       const ids = eventReceiptIds(message.scheduledOccurrenceKey);
-      if (ids.length) {
-        this.db.releaseUnadmittedNativeDispatch(lane.surface, ids);
-        return "deferred";
-      }
+      if (ids.length) throw new NativeRolloutDeferral(ids);
       if (message.scheduledOccurrenceKey.startsWith(SCHEDULED_OCCURRENCE_PREFIX)) return "deferred";
     }
     if (!hostCapacity && !rolloutDeferred) console.error(`[${this.kind}] Run admission failed`, error);
@@ -1755,7 +1775,7 @@ export class BridgeEngine {
     const record = { promise: Promise.resolve() } as LaneDrainer;
     const operation = this._drainQueueAndUnlockOwned(handle, initial, recoveryAttempt, lifecycleAlreadyManaged, coalesce, activeContinuationId, capacityClaimToken)
       .catch(error => {
-        if (!(error instanceof RolloutAdmissionError)) throw error;
+        if (!isRolloutAdmissionRefusal(error)) throw error;
         // The gated claim transaction rolled back. Do not strand the exact
         // idle lane or retire already accepted queue rows while draining.
         if (initial) this.db.releasePendingClaim(handle, initial.id);
@@ -2020,7 +2040,7 @@ export class BridgeEngine {
         await this._executeBtwClaimed(next.prompt, next.chatId, chatKey, next.threadId ?? undefined);
         return "committed";
       } catch (error) {
-        if (error instanceof BtwAdmissionClosedError || error instanceof RolloutAdmissionError) return "deferred";
+        if (error instanceof BtwAdmissionClosedError || isRolloutAdmissionRefusal(error)) return "deferred";
         if (error instanceof ProviderExecutionCapacityError) {
           this._scheduleDurableQueueRecovery(chatKey);
           void this._notifyExecutionCapacityOnce(next.id, next.chatId, next.threadId ?? undefined);

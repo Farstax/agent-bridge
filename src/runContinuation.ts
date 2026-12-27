@@ -1,4 +1,4 @@
-import { rolloutAllowsAdmission, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
+import { IDLE_UPGRADE_FENCE_KEY, rolloutAllowsAdmission, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
 import { listRunContinuations, parseRunContinuation as parse, RUN_CONTINUATION_PREFIX, type RunContinuation, type RolloutProvenance } from "./repositories/runContinuationRecord.js";
 export { listRunContinuations, type RunContinuation, type RunContinuationState, type RolloutProvenance } from "./repositories/runContinuationRecord.js";
 import { outwardEventSession, recordWorkstreamStateChange } from "./workstreamChangeProjection.js";
@@ -565,7 +565,7 @@ function originalAcceptedTurnId(db: BridgeDb, origin: { run_id: string },
  * is the only owner allowed to resume durable work.
  */
 function provenPostRolloutAudit(db: BridgeDb, originRunId: string): { id: string; completedAt: string } | null {
-  if (db.raw.prepare("SELECT 1 FROM settings WHERE key = 'agent-bridge:idle-maintenance:v1'").get()) return null;
+  if (db.raw.prepare("SELECT 1 FROM settings WHERE key = ?").get(IDLE_UPGRADE_FENCE_KEY)) return null;
   const audits = db.raw.prepare(`
     SELECT id, completed_at AS completedAt, before_json AS beforeJson
     FROM reconciliation_audit WHERE kind = 'run' AND subject_id = ?
@@ -716,7 +716,7 @@ export function claimDueRunContinuation(
       };
     }
     if (rolloutProvenance) {
-      if (db.raw.prepare("SELECT 1 FROM settings WHERE key = 'agent-bridge:idle-maintenance:v1'").get()) return null;
+      if (db.raw.prepare("SELECT 1 FROM settings WHERE key = ?").get(IDLE_UPGRADE_FENCE_KEY)) return null;
       const prov = rolloutProvenance;
       // Recovery is uncommon and process-table inspection can be costly.
       // The definitive recovery checks run only in the immediate action.

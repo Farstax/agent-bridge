@@ -365,6 +365,14 @@ Removing the receipt guard from WriterStarts produced the expected
 NoAdmissionUnderGate invariant counterexample (31 generated, 21 distinct,
 depth 7). Native receipt regression coverage proves an exact preadmission
 rollback retains the accepted payload/offset and permits one later dispatch,
-never releasing an already linked Run or queued/album receipt. Automatic
-native re-drive and candidate startup are explicit blocked integration
-conditions; the model does not prove either.
+never releasing an already linked Run or queued/album receipt. The native publication guard is now modeled explicitly: one pending receipt
+may be claimed only with the gate open, refused before Run ownership, and
+published again only after the original dispatch joins and its seen marker
+clears. The same pinned TLC checked 774 generated / 286 distinct states at
+depth 16 with no violation. Removing the join/seen guard produced the
+NoNativeReleaseBeforeJoin counterexample (61/37, depth 5). Actual Telegram
+and Slack entrypoint fixtures cover paused startup and existing-loop re-drive
+after reopening, while the same-process race fixture attempts immediate
+redispatch at CAS publication. This is not proof of installed whole-writer,
+autonomous/Discord/ACP launch or external ingress isolation. Those gates and
+the root release transaction owner remain outside the model.

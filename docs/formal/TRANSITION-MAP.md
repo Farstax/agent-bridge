@@ -155,3 +155,19 @@ savepoint, reused prepared statement, and atomic receipt replacement. The
 fixture is not proof of installed writer exclusion. Full ingress/launch
 quiescence through health, durable recovery and an eligible gate-aware
 rollback floor must be proved before the old trigger owner is removed.
+
+
+**Native receipt joined release.** RolloutFence NativeClaim/NativeRefuse/
+NativeJoin/NativeRequeue/NativeOwn map to existing native receipt claim,
+pre-Run rollback, joined media-buffer cleanup and exact receipt CAS in
+`src/engine.ts` / `EventReceiptRepository`. A received row is not published
+before the original dispatch's matching local dedupe marker is cleared;
+linked Run and correlated queue authority is never replayed. Telegram reuses
+the existing poll loop and Slack its existing database probe (initial
+interrupted reconciliation once, later received-only scans). The legacy
+fence marker remains a closed scan hint until exact-token release; trigger
+and receipt SQL still decide the write. Tests: `telegramPollAdmission.test.ts`
+immediate competitor and exact legacy constraint, `telegramRolloutProcess.test.ts`
+real subprocess startup/claim/reopen/settlement, `slackStandaloneProcess.test.ts`
+actual socket startup and subsequent probe. The model is one abstract receipt,
+not a refinement proof or installed ingress/whole-writer health claim.

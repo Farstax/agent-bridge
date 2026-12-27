@@ -22,7 +22,8 @@ import type { BridgeDb } from "./db.js";
 import { ConversationRepository } from "./repositories/conversationRepository.js";
 import { conversationDirectorySettingKey } from "./conversationDirectory.js";
 
-export const IDLE_UPGRADE_FENCE_KEY = "agent-bridge:idle-maintenance:v1";
+import { IDLE_UPGRADE_FENCE_KEY } from "./rolloutAdmissionGate.js";
+export { IDLE_UPGRADE_FENCE_KEY } from "./rolloutAdmissionGate.js";
 export type IdleUpgradeState = "idle" | "deferred_busy" | "unknown";
 export type IdleUpgradeDeferralReason =
   | "existing_fence" | "capacity_claim" | "outward_reservation"

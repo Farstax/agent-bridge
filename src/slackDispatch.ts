@@ -1,3 +1,4 @@
+import { rolloutAllowsNativeDispatch, isRolloutAdmissionRefusal } from "./rolloutAdmissionGate.js";
 /**
  * PURPOSE: Receipt-driven admission, one-shot dispatch and restart recovery for
  * Slack events (#943). The only execution it triggers is the injected
@@ -56,9 +57,16 @@ export function createSlackReceiptRuntime(deps: SlackReceiptRuntimeDeps) {
   const { db, context, authorityScope } = deps;
   const log = deps.log ?? (() => undefined);
 
+  function claimReceipt(id: number): boolean {
+    // The consequential SQL claim can lose to closure after this scan started.
+    // Expected rollout refusal leaves the original received row untouched.
+    try { return db.claimEventReceiptDispatch(id); }
+    catch (error) { if (isRolloutAdmissionRefusal(error)) return false; throw error; }
+  }
+
   async function dispatchReceipt(receipt: EventReceipt, stored: InteractiveTurnInput): Promise<void> {
     // Exactly one claimant may execute a receipt.
-    if (!db.claimEventReceiptDispatch(receipt.id)) return;
+    if (!claimReceipt(receipt.id)) return;
     const turn: InteractiveTurnInput = { ...stored, scheduledOccurrenceKey: `${EVENT_RECEIPT_CORRELATION_PREFIX}${receipt.id}` };
     try {
       if (await deps.handleCommand?.(turn)) {
@@ -105,10 +113,12 @@ export function createSlackReceiptRuntime(deps: SlackReceiptRuntimeDeps) {
       await args.ack().catch(() => undefined);
       return;
     }
+    if (!rolloutAllowsNativeDispatch(db.raw)) return; // Slack retries the unacknowledged envelope.
     let admission;
     try {
       admission = admitSlackTurn(db, decision, authorityScope);
-    } catch {
+    } catch (error) {
+      if (isRolloutAdmissionRefusal(error)) return;
       // No durable intent exists, so the envelope must not be acknowledged.
       deps.onAdmissionDegraded?.("storage");
       log("admission failed; envelope not acknowledged");
@@ -130,9 +140,11 @@ export function createSlackReceiptRuntime(deps: SlackReceiptRuntimeDeps) {
    * queue recovery and is left untouched; other possibly-started work is fenced
    * and never replayed; never-started work runs once.
    */
-  async function recoverReceipts(): Promise<void> {
+  async function recoverInterruptedReceipts(): Promise<boolean> {
+    if (!rolloutAllowsNativeDispatch(db.raw)) return false;
     let notices = 0;
     for (const receipt of db.listEventReceipts(SLACK_RECEIPT_SOURCE, ["dispatching", "run_created"])) {
+      if (!rolloutAllowsNativeDispatch(db.raw)) return false;
       if (db.hasPendingMessageForCorrelationKey(slackSurfaceIdentity(context.teamId, context.appId), `${EVENT_RECEIPT_CORRELATION_PREFIX}${receipt.id}`)) continue;
       const run = receipt.run_id ? db.getRun(receipt.run_id) : null;
       if (run && run.status === "done") {
@@ -148,23 +160,38 @@ export function createSlackReceiptRuntime(deps: SlackReceiptRuntimeDeps) {
         await deps.notify(String(stored.delivery.chatId), stored.threadId, SLACK_RESTART_NOTICE).catch(() => undefined);
       }
     }
+    db.pruneSettledEventReceipts(SLACK_RECEIPT_SOURCE, new Date(Date.now() - RECEIPT_RETENTION_MS).toISOString());
+    return true;
+  }
+
+  async function recoverReceipts(): Promise<boolean> {
+    if (!await recoverInterruptedReceipts()) return false;
+    await recoverReceivedReceipts();
+    return true;
+  }
+
+  /** Only initial recovery reconciles possibly-started dispatches. The
+   * existing database probe re-drives exclusively never-started receipts. */
+  async function recoverReceivedReceipts(): Promise<void> {
+    if (!rolloutAllowsNativeDispatch(db.raw)) return;
     const redispatch: Promise<void>[] = [];
     for (const receipt of db.listEventReceipts(SLACK_RECEIPT_SOURCE, ["received"])) {
+      if (!rolloutAllowsNativeDispatch(db.raw)) break;
       const stored = turnFromReceipt(receipt);
       if (!stored) {
-        if (db.claimEventReceiptDispatch(receipt.id)) db.finishEventReceipt(receipt.id, { status: "failed", error_class: "payload_invalid" });
+        if (claimReceipt(receipt.id)) db.finishEventReceipt(receipt.id, { status: "failed", error_class: "payload_invalid" });
         continue;
       }
       redispatch.push(dispatchReceipt(receipt, stored));
     }
-    await Promise.all(redispatch);
-    db.pruneSettledEventReceipts(SLACK_RECEIPT_SOURCE, new Date(Date.now() - RECEIPT_RETENTION_MS).toISOString());
+    // Join every dispatch before reporting failure. Initial recovery must
+    // never classify a still-running sibling as interrupted on another pass.
+    const results = await Promise.allSettled(redispatch);
+    const failure = results.find(result => result.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
   }
 
-  return {
-    handleEnvelope,
-    recoverReceipts,
-  };
+  return { handleEnvelope, recoverReceipts, recoverInterruptedReceipts, recoverReceivedReceipts };
 }
 
 /** `!cli` is a bridge command: it reports or switches the provider and creates no Run. */

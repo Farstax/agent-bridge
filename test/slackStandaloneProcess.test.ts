@@ -11,6 +11,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { managedRolloutGateFixture } from "./support/managedRolloutGateFixture.js";
+import { openDb } from "../src/db.js";
+import { admitSlackTurn, classifySlackEnvelope } from "../src/slackIngress.js";
 import { FakeSlackServer, type FakeSlackOptions } from "./support/fakeSlackServer.js";
 
 const fakeAgent = fileURLToPath(new URL("./support/fakeAcpAgent.ts", import.meta.url));
@@ -34,7 +37,7 @@ interface Running {
   exit: Promise<number | null>;
 }
 
-function startCompanion(slackUrl: string, extraEnv: NodeJS.ProcessEnv = {}, dir = mkdtempSync(join(tmpdir(), "slack-standalone-"))): Running {
+function startCompanion(slackUrl: string, extraEnv: NodeJS.ProcessEnv = {}, dir = mkdtempSync(join(tmpdir(), "slack-standalone-")), seed?: (dbPath: string) => void): Running {
   const dbPath = join(dir, "slack.sqlite");
   const statusPath = join(dir, "status.json");
   const tokenDir = join(dir, "tokens");
@@ -46,6 +49,7 @@ function startCompanion(slackUrl: string, extraEnv: NodeJS.ProcessEnv = {}, dir 
     cwd: process.cwd(), encoding: "utf8", env: { ...process.env, HOME: home },
   });
   if (boot.status !== 0) throw new Error(`database bootstrap failed: ${boot.stdout}${boot.stderr}`);
+  seed?.(dbPath);
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
@@ -118,6 +122,72 @@ describe("standalone Slack companion over the wire (#943)", () => {
     finally { db.close(); }
   };
 
+  it("pauses startup receipt recovery and socket acknowledgements until acceptance, then redrives received work on the same process", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "slack-rollout-"));
+    const gate = managedRolloutGateFixture(dir);
+    const slack = new FakeSlackServer();
+    const url = await slack.start();
+    const running = startCompanion(url, {
+      NODE_OPTIONS: `--require=${gate.preload}`,
+      CODEX_ACP_ARGS: "--import " + join(process.cwd(), "node_modules/tsx/dist/loader.mjs") + " " + fakeAgent,
+      FAKE_ACP_REPORT_OUTCOME: "handler",
+    }, dir, dbPath => {
+      const db = openDb(dbPath);
+      try {
+        for (const [eventId, text, ts] of [["EvSeed", "retained message", "1800000100.000100"], ["EvUncertain", "uncertain message", "1800000101.000100"]]) {
+          const decision = classifySlackEnvelope({
+            team_id: slack.teamId, api_app_id: slack.appId, event_id: eventId, event: dm(text, { ts }),
+          }, { teamId: slack.teamId, appId: slack.appId, botUserId: slack.botUserId, allowedUserIds: new Set(["U0ALLOWED"]) });
+          if (decision.kind !== "turn") throw new Error("fixture was ignored");
+          const admitted = admitSlackTurn(db, decision, `slack:${slack.teamId}:${slack.appId}`);
+          if (admitted.kind !== "admitted") throw new Error("fixture was not admitted");
+          if (eventId === "EvUncertain") db.claimEventReceiptDispatch(admitted.receipt.id);
+        }
+      } finally { db.close(); }
+    });
+    cleanup.push(async () => {
+      if (running.child.exitCode === null) { running.child.kill("SIGTERM"); await Promise.race([running.exit, new Promise(r => setTimeout(r, 3000))]); }
+      if (running.child.exitCode === null) { running.child.kill("SIGKILL"); await running.exit; }
+      await slack.stop();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    await waitUntil(() => status(running)?.state === "connected" || running.child.exitCode !== null, "verified socket connection");
+    expect(running.child.exitCode, running.output()).toBeNull();
+    // Connected is transport health only; native recovery remains closed.
+    await new Promise(r => setTimeout(r, 250));
+    expect(running.child.exitCode, running.output()).toBeNull();
+    expect(receipts(running).map(r => r.status)).toEqual(["received", "dispatching"]);
+    expect(slack.posted).toEqual([]);
+    const event = dm("retry after rollout", { ts: "1800000102.000100" });
+    const unacked = slack.push(event, { eventId: "EvClosed" });
+    await new Promise(r => setTimeout(r, 250));
+    expect(slack.acks).not.toContain(unacked);
+    expect(receipts(running)).toHaveLength(2);
+    const pid = running.child.pid;
+    gate.publish("accepted");
+    await waitUntil(() => running.output().includes("native receipt recovery ready") &&
+      receipts(running).some(r => r.idempotency_key.endsWith("EvSeed") && r.status === "completed"), "joined recovery after existing database probe", 40_000);
+    expect(receipts(running).find(r => r.idempotency_key.endsWith("EvUncertain"))?.status).toBe("ambiguous");
+    expect(slack.posted.filter(r => r.text.includes("could not confirm"))).toHaveLength(1);
+    const retry = slack.push(event, { eventId: "EvClosed" });
+    await waitUntil(() => slack.acks.includes(retry) &&
+      receipts(running).some(r => r.idempotency_key.endsWith("EvClosed") && r.status === "completed"), "vendor retry completed");
+    expect(runOutcomes(running)).toHaveLength(2);
+    // This time gate closure happens AFTER a real dispatch claim but before
+    // Run admission. The *later* received-only probe, not initial recovery,
+    // owns re-drive; no restart, duplicate notice, or vendor retry is needed.
+    gate.closeAfterNextDispatchClaim();
+    const claimed = slack.push(dm("known unadmitted", { ts: "1800000103.000100" }), { eventId: "EvClaimed" });
+    await waitUntil(() => slack.acks.includes(claimed) &&
+      receipts(running).some(r => r.idempotency_key.endsWith("EvClaimed") && r.status === "received"), "joined post-claim deferral");
+    expect(runOutcomes(running)).toHaveLength(2);
+    gate.publish("accepted");
+    await waitUntil(() => receipts(running).some(r => r.idempotency_key.endsWith("EvClaimed") && r.status === "completed"), "later received-only probe redrive", 40_000);
+    expect(runOutcomes(running)).toHaveLength(3);
+    expect(slack.posted.filter(r => r.text.includes("could not confirm"))).toHaveLength(1);
+    expect(running.child.pid).toBe(pid);
+  }, 100_000);
+
   it("waits for a supervised child when shutdown signalling temporarily fails", async () => {
     const fixtureDir = mkdtempSync(join(tmpdir(), "slack-shutdown-signal-"));
     cleanup.push(() => rmSync(fixtureDir, { recursive: true, force: true }));
@@ -130,7 +200,7 @@ const denied=${JSON.stringify(denied)}, kill=process.kill.bind(process), childKi
 process.kill=function(pid,sig){if(pid<0 && fs.existsSync(denied)) throw Object.assign(new Error('denied'),{code:'EPERM'});return kill(pid,sig)};
 cp.ChildProcess.prototype.kill=function(sig){if(this.pid && fs.existsSync(denied)){this.emit('error',Object.assign(new Error('denied'),{code:'EPERM'}));return false}return childKill.call(this,sig)};`);
     const { slack, running } = await boot({}, { NODE_OPTIONS: `--require=${preload}`, FAKE_ACP_OUTPUT_FILE: started, AGENT_BRIDGE_KILL_GRACE_MS: "100" });
-    await waitUntil(() => status(running)?.state === "connected", "connected status");
+    await waitUntil(() => status(running)?.state === "connected" && running.output().includes("native receipt recovery ready"), "connected and native admission recovered");
     slack.push(dm("KILL_UNCANCELLABLE"), { eventId: "EvShutdownSignal" });
     await waitUntil(() => existsSync(started), "provider started");
     running.child.kill("SIGTERM");
@@ -142,7 +212,7 @@ cp.ChildProcess.prototype.kill=function(sig){if(this.pid && fs.existsSync(denied
 
   it("binds identity on the live socket, acknowledges after the receipt, runs once and replies in the DM", async () => {
     const { slack, running } = await boot();
-    await waitUntil(() => status(running)?.state === "connected", "connected status");
+    await waitUntil(() => status(running)?.state === "connected" && running.output().includes("native receipt recovery ready"), "connected and native admission recovered");
     expect(status(running)).toMatchObject({ schemaVersion: 1, appId: "A0APP", teamId: "T0TEAM", botUserId: "U0BOT", errorCode: null, pid: running.child.pid });
     expect(slack.apiCalls).toEqual(expect.arrayContaining(["auth.test", "bots.info", "users.info", "apps.connections.open"]));
 
@@ -166,7 +236,7 @@ cp.ChildProcess.prototype.kill=function(sig){if(this.pid && fs.existsSync(denied
 
   it("replies to a channel mention in a new thread and keeps a mentioned thread reply in that thread", async () => {
     const { slack, running } = await boot();
-    await waitUntil(() => status(running)?.state === "connected", "connected status");
+    await waitUntil(() => status(running)?.state === "connected" && running.output().includes("native receipt recovery ready"), "connected and native admission recovered");
     slack.push({ type: "app_mention", channel: "C0CHAN", user: "U0ALLOWED", text: "<@U0BOT> marker-thread-root", ts: "1800000200.000100" }, { eventId: "EvM1" });
     await slack.waitFor(() => slack.posted.some((p) => p.text.includes("marker-thread-root")), 20_000, "mention reply");
     const first = slack.posted.find((p) => p.text.includes("marker-thread-root"))!;
@@ -180,7 +250,7 @@ cp.ChildProcess.prototype.kill=function(sig){if(this.pid && fs.existsSync(denied
 
   it("acknowledges but never re-executes a redelivered event and ignores unauthorized and foreign traffic", async () => {
     const { slack, running } = await boot();
-    await waitUntil(() => status(running)?.state === "connected", "connected status");
+    await waitUntil(() => status(running)?.state === "connected" && running.output().includes("native receipt recovery ready"), "connected and native admission recovered");
     slack.push(dm("marker-dup"), { eventId: "EvDup" });
     await slack.waitFor(() => slack.posted.some((p) => p.text.includes("marker-dup")), 20_000, "first reply");
     const before = slack.posted.filter((p) => p.text.includes("marker-dup")).length;
@@ -197,7 +267,7 @@ cp.ChildProcess.prototype.kill=function(sig){if(this.pid && fs.existsSync(denied
 
   it("re-proves the app on reconnect and keeps serving events", async () => {
     const { slack, running } = await boot();
-    await waitUntil(() => status(running)?.state === "connected", "connected status");
+    await waitUntil(() => status(running)?.state === "connected" && running.output().includes("native receipt recovery ready"), "connected and native admission recovered");
     const connections = slack.connectionCount;
     slack.dropConnections();
     await waitUntil(() => slack.connectionCount > connections && slack.connected, "reconnected socket", 30_000);
