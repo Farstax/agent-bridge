@@ -2,9 +2,10 @@
 
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { Readable, Writable } from "node:stream";
-import { realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { currentRolloutGeneration } from "../rolloutAdmissionGate.js";
 import { readInstalledReleaseIdentity } from "../releaseIdentity.js";
 import { openProductionDb } from "../db.js";
 import { WorkstreamChangeLog } from "../repositories/workstreamChangeLog.js";
@@ -40,15 +41,61 @@ process.env.BRIDGE_WORKSPACE_LOCK_WAIT_SECONDS ??= "5";
 // symlink ourselves: with symlink preservation it could now point elsewhere.
 const entryPath = fileURLToPath(import.meta.url);
 const releaseRoot = dirname(dirname(dirname(entryPath)));
+// The fixed Platform launcher always supplies a narrowing generation. The
+// named systemd unit also detects a missing expectation once managed, while
+// ordinary standalone ACP/MCP and resident worker startup keep their contract.
+const expectedGeneration = process.env.AGENT_BRIDGE_DESK_ROLLOUT_GENERATION;
+// This launch-only narrowing value must never propagate to provider children.
+delete process.env.AGENT_BRIDGE_DESK_ROLLOUT_GENERATION;
+function namedDeskUnit(): boolean {
+  try {
+    return readFileSync("/proc/self/cgroup", "utf8").split("\n").some(line =>
+      /\/agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service(?:\/|$)/.test(line));
+  } catch { return false; }
+}
+function refuseManagedLaunch(): never {
+  console.error("DESK_ACP_FAILURE=workspace_rollout_in_progress");
+  process.exit(75);
+}
+function sameLoadedDirectory(info: BigIntStats): boolean {
+  const actual = lstatSync(releaseRoot, { bigint: true });
+  return info.isDirectory() && actual.isDirectory() && info.dev === actual.dev && info.ino === actual.ino;
+}
+function cwdIsLoadedDirectory(): boolean {
+  try { return sameLoadedDirectory(lstatSync(".", { bigint: true })); }
+  catch { return false; }
+}
+function isActualManagedRoot(commit: string): boolean {
+  try {
+    if (!cwdIsLoadedDirectory()) return false;
+    // Protected host runs from the immutable target of its existing stable
+    // release link. Guest runs from the canonical flat root, not VERSION alone.
+    if (basename(releaseRoot) === commit) {
+      const pointer = process.env.BRIDGE_CURRENT_RELEASE_DIR;
+      return Boolean(pointer && lstatSync(pointer).isSymbolicLink() && sameLoadedDirectory(statSync(pointer, { bigint: true })));
+    }
+    return sameLoadedDirectory(lstatSync("/opt/agent-bridge-ux", { bigint: true }));
+  } catch { return false; }
+}
+
+// A raw MCP descendant can share the service cgroup while running from its
+// workspace cwd. Only the fixed managed launcher starts in the loaded tree.
+const managedLaunch = expectedGeneration !== undefined || (namedDeskUnit() && cwdIsLoadedDirectory());
+const generation = managedLaunch ? currentRolloutGeneration() : null;
+if (managedLaunch && (!generation || (expectedGeneration === undefined
+  ? generation.activeCommit !== null : expectedGeneration !== generation.fingerprint))) refuseManagedLaunch();
+
 let releaseIdentity: ReturnType<typeof readInstalledReleaseIdentity> = null;
 try {
   if (realpathSync(entryPath) === entryPath) {
-    const identity = readInstalledReleaseIdentity(releaseRoot);
-    // The native installer uses immutable commit-named trees. A stable path
-    // such as the managed guest install can be replaced during a rollout.
+    const identity = readInstalledReleaseIdentity(releaseRoot, generation?.activeCommit ? entryPath : undefined);
+    if (generation?.activeCommit && (!identity || identity.commit !== generation.activeCommit ||
+      !isActualManagedRoot(generation.activeCommit))) refuseManagedLaunch();
+    // Do not report guest flat-path identity as immutable external evidence.
     if (identity && basename(releaseRoot) === identity.commit) releaseIdentity = identity;
-  }
+  } else if (generation?.activeCommit) refuseManagedLaunch();
 } catch {
+  if (generation?.activeCommit) refuseManagedLaunch();
   // A removed or unresolvable release tree cannot provide a trustworthy stamp.
 }
 
