@@ -97,6 +97,27 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     }
   });
 
+  it("refuses a vulnerable configured Node binary before any rollout database or service operation", () => {
+    const fixture = useMinimalInventory(createFixture());
+    const fakeNode = join(fixture.root, "node-security-floor");
+    const unexpected = join(fixture.root, "runtime-call");
+    executable(fakeNode, `#!/usr/bin/bash
+set -euo pipefail
+if [[ "$1" == -p && "$2" == process.versions.node ]]; then echo 24.22.0; exit 0; fi
+touch "${unexpected}"
+exit 99
+`);
+    rewriteConfig(fixture, lines => lines.map(line => line.startsWith("node_bin=") ? `node_bin=${fakeNode}` : line));
+    const before = fixture.dbPaths.map(sha256);
+    const result = runRollout(fixture);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("configured Node.js 24.22.0 is unsupported or has known vulnerabilities");
+    expect(existsSync(unexpected)).toBe(false);
+    expect(actions(fixture)).not.toMatch(/runuser:|systemctl:stop|systemctl:start/);
+    expect(fixture.dbPaths.map(sha256)).toEqual(before);
+    expect(readdirSync(fixture.logDir)).toEqual([]);
+  });
+
   it("locks the authoritative config before parsing it and does not leak the lock to the Node version probe", () => {
     const fixture = useMinimalInventory(createFixture());
     const alternateLog = join(fixture.root, "competing-logs");

@@ -43,7 +43,12 @@ describe("Node.js security floor", () => {
     const source = readFileSync(path, "utf8");
     const probe = source.indexOf(`node_version_admitted "$node_version" || die`);
     expect(probe).toBeGreaterThan(source.indexOf(`configured Node binary is missing or symlinked`));
-    expect(probe).toBeLessThan(source.indexOf("run_as_runtime() {"));
+    // Sourceable declarations run no command. Check the actual executable
+    // entrypoint invocation, not where its function is defined.
+    const firstRuntimeDb = path.endsWith("rollout-agent-bridge.sh")
+      ? source.indexOf('\nrun_db_tool inspect "${inspect_db_flags[@]}"')
+      : source.indexOf('\nrun_as_runtime "$node_bin"');
+    expect(firstRuntimeDb).toBeGreaterThan(probe);
   });
 
   it("applies the same floors in the initial installer", () => {
