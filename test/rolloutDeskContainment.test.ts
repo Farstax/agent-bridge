@@ -3,13 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
-const helper = readFileSync(new URL("../scripts/rollout-agent-bridge.sh", import.meta.url), "utf8");
+const helper = fileURLToPath(new URL("../scripts/rollout-agent-bridge.sh", import.meta.url));
 // Execute the actual containment owner and its supporting functions, not a
 // reimplementation. The existing separate SQLite-holder proof is represented
 // only by a marker here; full rollout fixtures exercise that owner as before.
-const owner = helper.slice(helper.indexOf("# Service-unit containment does not"), helper.indexOf("recontain_after_recovery_failure()"));
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
 const unit = "agent-bridge-interactive.service";
@@ -30,10 +30,10 @@ artifact_dir="$1"; cgroup_root="$2"; systemctl_cmd="$3"
 units=(); declare -A selected_units=()
 if [[ "$4" != real ]]; then units+=(agent-bridge-interactive.service); selected_units[agent-bridge-interactive.service]=1; fi
 remote_mcp_installed=0; systemd_unit_dir="$1"
-${owner}
+source "$5"
 contain_sqlite_writers() { printf '%s\\n' holder-proof >> "$artifact_dir/actions"; }
 if stop_and_verify_all_services; then printf '%s\\n' backup-allowed >> "$artifact_dir/actions"; else exit 1; fi
-`, "--", root, cgroups, manager, actual ? "real" : "fixture"], {
+`, "--", root, cgroups, manager, actual ? "real" : "fixture", helper], {
     env: { ...process.env, TEST_MODE: mode, TEST_ROOT: root, TEST_CGROUP: cgroups, TEST_UNIT: unit, TEST_DESK: desk, TEST_LATE: late, TEST_CONTROL: controlPlane },
     encoding: "utf8", timeout: 20_000,
   });

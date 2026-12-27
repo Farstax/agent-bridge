@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1
+# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=1
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -941,6 +942,262 @@ managed_rollout_capacity() (
       exit 75
     fi
   fi
+)
+
+# Service-unit containment does not prove exclusive SQLite access: a live outward
+# ACP process can sit outside the stopped bot cgroup and keep writing. A release
+# interrupts in-process Runs, so after the units stop every process still holding
+# a managed database (or its WAL/SHM) open is terminated if it belongs to the
+# database owner, and containment is proven only when no holder remains. A
+# holder that cannot be terminated, belongs to another account, or reappears
+# fails closed before any checkpoint, backup, migration or restore. Any
+# same-owner process holding the database (including an operator's sqlite3
+# shell) is terminated: exclusive access is the point of the boundary.
+contain_sqlite_writers() {
+  local evidence="$artifact_dir/${1%.json}-sqlite-writers.json" verify_only="${2:-0}"
+  (( verify_only == 1 )) || sqlite_fence_active=1
+  # Both the original and current inventory remain authorized during recovery;
+  # include the exact configured relocation target before its tool can fence it.
+  "$restore_exec" --contain-writers "$$" "$evidence" "$sqlite_fence_record" "$verify_only" "$health_relocation_source" "$health_relocation_target" "$retiring_health" "${backup_database_inventory[@]}" -- "${databases[@]}"
+  local status=$?
+  [[ -f "$evidence" ]] && /usr/bin/sha256sum "$evidence" > "${evidence%.json}.sha256"
+  return "$status"
+}
+
+# Lifts the offline-exclusion fence set by contain_sqlite_writers; only called
+# immediately before services are allowed to start again. Restored database
+# files already carry their original mode, which this rewrites unchanged.
+unfence_sqlite_files() {
+  if [[ ! -e "$sqlite_fence_record" && ! -L "$sqlite_fence_record" ]]; then
+    (( sqlite_fence_active == 0 )) || return 1
+    return 0
+  fi
+  local -a mode_inventory=("${backup_database_inventory[@]}" "${databases[@]}")
+  if [[ -n "$health_relocation_target" && "$retiring_health" != 1 ]]; then mode_inventory+=("$health_relocation_target"); fi
+  "$restore_exec" --unfence "$sqlite_fence_record" "${mode_inventory[@]}" || return 1
+  sqlite_fence_active=0
+}
+
+# The trusted Desk launcher creates these exact v4 UUID transient service
+# names. Enumeration is read-only; only individually validated names reach
+# the existing stop owner. Include activating units even before any DB FD.
+list_managed_desk_units() {
+  local inventory unit load active sub description
+  local -A seen=()
+  inventory="$("$systemctl_cmd" list-units --all --type=service --plain --full --no-legend --no-pager)" || return 1
+  while read -r unit load active sub description; do
+    [[ -n "$unit" ]] || continue
+    [[ "$unit" == *.service && "$load" =~ ^[a-z][a-z0-9-]*$ &&
+       "$active" =~ ^[a-z][a-z0-9-]*$ && "$sub" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
+    [[ "$unit" == agent-bridge-desk-acp-* ]] || continue
+    [[ "$unit" =~ ^agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service$ &&
+       "$load" == loaded && -z "${seen[$unit]:-}" ]] || return 1
+    seen[$unit]=1
+    printf '%s\n' "$unit"
+  done <<< "$inventory"
+}
+
+stop_and_verify_all_services() {
+  local stop_ok=1 verify_ok=1 unit active_state sub_state result exec_main_code exec_main_status
+  local main_pid control_pid control_group cgroup_path cgroup_file pid pair_ok value index
+  local cgroup_list_file procs_content
+  local -a cgroup_files=()
+  local evidence_name="${1:-containment-evidence.json}" evidence_file="$artifact_dir/${1:-containment-evidence.json}" first_unit=1
+  local -a remaining_pids=()
+  local -a containment_units=("${units[@]}")
+  if (( remote_mcp_installed )); then containment_units+=("$remote_mcp_unit"); fi
+  # A legacy bot's outward worker is an auxiliary dependency, not a second DB
+  # or rollout inventory entry. Verify its full cgroup is contained with the
+  # parent before taking the existing SQLite backup.
+  if [[ -n "${selected_units[agent-bridge-bot.service]:-}" &&
+        -z "${selected_units[agent-bridge-outward-capacity.service]:-}" ]]; then
+    local auxiliary="$systemd_unit_dir/agent-bridge-outward-capacity.service"
+    if [[ -e "$auxiliary" || -L "$auxiliary" ]]; then
+      [[ -f "$auxiliary" && ! -L "$auxiliary" ]] ||
+        die "legacy outward capacity unit is unsafe"
+      /usr/bin/grep -Fxq '# Managed by Agent Bridge outward-capacity host component' "$auxiliary" ||
+        die "legacy outward capacity unit has an unknown owner"
+      containment_units+=("agent-bridge-outward-capacity.service")
+    fi
+  fi
+  local desk_inventory desk_transient desk_group cgroup_to_check collected allow_absent
+  local desk_post_ok=1
+  local -A desk_units=() desk_after=()
+  if ! desk_inventory="$(list_managed_desk_units)"; then
+    echo "Managed Desk ACP unit inventory could not be verified" >&2
+    return 1
+  fi
+  while IFS= read -r unit; do
+    [[ -n "$unit" ]] || continue
+    if ! desk_transient="$("$systemctl_cmd" show "$unit" --property=Transient --value 2>/dev/null)" ||
+       ! desk_group="$("$systemctl_cmd" show "$unit" --property=ControlGroup --value 2>/dev/null)" ||
+       [[ "$desk_transient" != yes || ( -n "$desk_group" && "$desk_group" != "/system.slice/$unit" ) ]]; then
+      echo "Managed Desk ACP transient unit authority could not be verified" >&2
+      return 1
+    fi
+    desk_units[$unit]=1
+    containment_units+=("$unit")
+  done <<< "$desk_inventory"
+  if ! "$systemctl_cmd" stop "${containment_units[@]}"; then stop_ok=0; fi
+  # --collect may remove a stopped unit from the manager. Only affirmative
+  # absence from this successful exact inventory can replace its status
+  # reads; its canonical cgroup must still be inspected. A newly listed
+  # UUID is an incomplete containment, never a wildcard stop/retry loop.
+  if ! desk_inventory="$(list_managed_desk_units)"; then
+    echo "Post-stop Desk ACP unit inventory could not be verified" >&2
+    desk_post_ok=0
+    verify_ok=0
+  else
+    while IFS= read -r unit; do
+      [[ -n "$unit" ]] || continue
+      desk_after[$unit]=1
+      if [[ -z "${desk_units[$unit]:-}" ]]; then
+        echo "New managed Desk ACP unit appeared during containment" >&2
+        verify_ok=0
+      fi
+    done <<< "$desk_inventory"
+  fi
+  printf '{\n  "createdAt": "%s",\n  "stopCommandSucceeded": %s,\n  "units": [\n' \
+    "$(/usr/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$([[ "$stop_ok" == 1 ]] && echo true || echo false)" > "$evidence_file"
+  for unit in "${containment_units[@]}"; do
+    collected=0
+    if [[ -n "${desk_units[$unit]:-}" && "$desk_post_ok" == 1 && -z "${desk_after[$unit]:-}" ]]; then
+      collected=1
+      # Do not invent property values for a unit the manager collected.
+      active_state=not-listed; sub_state=unknown; result=unknown; exec_main_code=unknown; exec_main_status=unknown
+      main_pid=unknown; control_pid=unknown; control_group=""
+    elif ! active_state="$("$systemctl_cmd" show "$unit" --property=ActiveState --value 2>/dev/null)" \
+      || ! sub_state="$("$systemctl_cmd" show "$unit" --property=SubState --value 2>/dev/null)" \
+      || ! result="$("$systemctl_cmd" show "$unit" --property=Result --value 2>/dev/null)" \
+      || ! exec_main_code="$("$systemctl_cmd" show "$unit" --property=ExecMainCode --value 2>/dev/null)" \
+      || ! exec_main_status="$("$systemctl_cmd" show "$unit" --property=ExecMainStatus --value 2>/dev/null)" \
+      || ! main_pid="$("$systemctl_cmd" show "$unit" --property=MainPID --value 2>/dev/null)" \
+      || ! control_pid="$("$systemctl_cmd" show "$unit" --property=ControlPID --value 2>/dev/null)" \
+      || ! control_group="$("$systemctl_cmd" show "$unit" --property=ControlGroup --value 2>/dev/null)"; then
+      verify_ok=0
+      active_state=unknown; sub_state=unknown; result=unknown; exec_main_code=unknown; exec_main_status=unknown
+      main_pid=unknown; control_pid=unknown; control_group=unknown
+    fi
+    if (( collected == 0 )); then
+      for value in "$active_state" "$sub_state" "$result" "$exec_main_code" "$exec_main_status" "$main_pid" "$control_pid"; do
+        [[ "$value" =~ ^[A-Za-z0-9_-]+$ ]] || verify_ok=0
+      done
+      [[ -z "$control_group" || ( "$control_group" == /* && "$control_group" != *..* && "$control_group" =~ ^/[A-Za-z0-9_@./:-]+$ ) ]] || verify_ok=0
+      pair_ok=0
+      [[ "$active_state" == inactive && ( "$sub_state" == dead || "$sub_state" == exited ) ]] && pair_ok=1
+      [[ "$active_state" == failed && ( "$sub_state" == dead || "$sub_state" == failed ) ]] && pair_ok=1
+      (( pair_ok == 1 )) || verify_ok=0
+      [[ "$main_pid" == 0 && "$control_pid" == 0 ]] || verify_ok=0
+    fi
+    remaining_pids=()
+    cgroup_to_check="$control_group"
+    allow_absent=0
+    if [[ -n "${desk_units[$unit]:-}" ]]; then
+      cgroup_to_check="/system.slice/$unit"
+      [[ -z "$control_group" || "$control_group" == "$cgroup_to_check" ]] || verify_ok=0
+      # A merely empty manager property cannot hide a surviving cgroup.
+      # Missing canonical path is positive evidence only under its known
+      # traversable, non-symlink parent, and if it is not still reported.
+      [[ -d "$cgroup_root/system.slice" && ! -L "$cgroup_root/system.slice" &&
+         -r "$cgroup_root/system.slice" && -x "$cgroup_root/system.slice" ]] || verify_ok=0
+      [[ -n "$control_group" ]] || allow_absent=1
+    fi
+    if [[ -n "$cgroup_to_check" ]]; then
+      if [[ "$cgroup_to_check" != /* || "$cgroup_to_check" == *..* ]]; then
+        verify_ok=0
+      else
+        cgroup_path="$cgroup_root$cgroup_to_check"
+        if [[ "$allow_absent" == 1 && ! -e "$cgroup_path" && ! -L "$cgroup_path" ]]; then
+          : # Collected/unassigned canonical cgroup no longer exists.
+        elif [[ -n "${desk_units[$unit]:-}" && ( ! -f "$cgroup_path/cgroup.procs" || -L "$cgroup_path/cgroup.procs" ) ]]; then
+          verify_ok=0
+        elif [[ ! -d "$cgroup_path" || -L "$cgroup_path" ]]; then
+          verify_ok=0
+        else
+          cgroup_list_file="$(/usr/bin/mktemp)"
+          cgroup_files=()
+          if ! /usr/bin/find "$cgroup_path" -type f -name cgroup.procs -print0 > "$cgroup_list_file" 2>/dev/null; then
+            verify_ok=0
+          else
+            mapfile -d '' -t cgroup_files < "$cgroup_list_file"
+            for cgroup_file in "${cgroup_files[@]}"; do
+              [[ -z "$cgroup_file" ]] && continue
+              if ! procs_content="$(< "$cgroup_file")" 2>/dev/null; then
+                verify_ok=0
+                continue
+              fi
+              while IFS= read -r pid || [[ -n "$pid" ]]; do
+                [[ -z "$pid" ]] && continue
+                if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then remaining_pids+=("$pid"); else verify_ok=0; fi
+              done <<< "$procs_content"
+            done
+          fi
+          /usr/bin/rm -f -- "$cgroup_list_file"
+        fi
+      fi
+    fi
+    (( ${#remaining_pids[@]} == 0 )) || verify_ok=0
+    (( first_unit == 1 )) || printf ',\n' >> "$evidence_file"
+    first_unit=0
+    printf '    {"unit":"%s","ActiveState":"%s","SubState":"%s","Result":"%s","ExecMainCode":"%s","ExecMainStatus":"%s","MainPID":%s,"ControlPID":%s,"ControlGroup":"%s","remainingCgroupPids":[' \
+      "$unit" "$active_state" "$sub_state" "$result" "$exec_main_code" "$exec_main_status" \
+      "$([[ "$main_pid" =~ ^[0-9]+$ ]] && echo "$main_pid" || echo -1)" \
+      "$([[ "$control_pid" =~ ^[0-9]+$ ]] && echo "$control_pid" || echo -1)" "$control_group" >> "$evidence_file"
+    for index in "${!remaining_pids[@]}"; do
+      (( index == 0 )) || printf ',' >> "$evidence_file"
+      printf '%s' "${remaining_pids[$index]}" >> "$evidence_file"
+    done
+    printf ']' >> "$evidence_file"
+    if [[ -n "${desk_units[$unit]:-}" ]]; then
+      printf ',"inspectedCgroup":"%s","unitCollected":%s' "$cgroup_to_check" "$([[ "$collected" == 1 ]] && echo true || echo false)" >> "$evidence_file"
+    fi
+    printf '}' >> "$evidence_file"
+  done
+  printf '\n  ]\n}\n' >> "$evidence_file"
+  contain_sqlite_writers "$evidence_name" || { echo "SQLite writers could not be contained" >&2; verify_ok=0; }
+  if ! /usr/bin/sha256sum "$evidence_file" > "$artifact_dir/${evidence_name%.json}.sha256"; then
+    verify_ok=0
+  fi
+  if (( verify_ok == 0 )); then
+    echo "CONTAINMENT INCOMPLETE: stop_ok=$stop_ok verify_ok=$verify_ok" >&2
+    return 1
+  fi
+  (( stop_ok == 1 )) || echo "systemctl stop returned nonzero; containment independently verified" >&2
+  echo "all selected services verified stopped"
+}
+
+# Private fixed context from the receipt owner. The legacy and managed paths
+# use the same exact stop/cgroup/SQLite writer containment implementation.
+managed_stop_and_contain() (
+  set -Eeuo pipefail
+  umask 077
+  (( $# >= 6 )) || die "invalid fixed containment context"
+  artifact_dir="$1"; restore_exec="$2"; sqlite_fence_record="$3"; remote_mcp_unit="$4"; local unit_count="$5"; shift 5
+  [[ "$unit_count" =~ ^[1-9][0-9]*$ && "$unit_count" -lt "$#" ]] || die "invalid fixed containment inventory"
+  units=("${@:1:unit_count}"); shift "$unit_count"
+  databases=("$@"); backup_database_inventory=("${databases[@]}")
+  declare -A selected_units=()
+  local unit
+  for unit in "${units[@]}"; do selected_units[$unit]=1; done
+  remote_mcp_installed=0
+  if [[ -n "$remote_mcp_unit" ]]; then
+    [[ "$remote_mcp_unit" == agent-bridge-remote-mcp.service ]] || die "invalid fixed auxiliary unit"
+    remote_mcp_installed=1
+  fi
+  if [[ -n "${AGENT_BRIDGE_ROLLOUT_TEST_ROOT:-}" ]]; then
+    (( EUID != 0 )) || die "test root is forbidden during root execution"
+    systemctl_cmd="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/bin/systemctl"
+    systemd_unit_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/systemd"
+    cgroup_root="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/sys/fs/cgroup"
+  else
+    (( EUID == 0 )) || die "must run as root"
+    systemctl_cmd="/usr/bin/systemctl"
+    systemd_unit_dir="/etc/systemd/system"
+    cgroup_root="/sys/fs/cgroup"
+  fi
+  retiring_health=0; health_relocation_source=""; health_relocation_target=""
+  sqlite_fence_active=0
+  if stop_and_verify_all_services; then return 0; else return 1; fi
 )
 
 # Definitions only when the exact verified artifact is sourced.
@@ -2555,229 +2812,8 @@ PY
   echo "disk compaction admitted database_count=${#compaction_databases[@]} deficit=$disk_shortfall_bytes"
 }
 
-# Service-unit containment does not prove exclusive SQLite access: a live outward
-# ACP process can sit outside the stopped bot cgroup and keep writing. A release
-# interrupts in-process Runs, so after the units stop every process still holding
-# a managed database (or its WAL/SHM) open is terminated if it belongs to the
-# database owner, and containment is proven only when no holder remains. A
-# holder that cannot be terminated, belongs to another account, or reappears
-# fails closed before any checkpoint, backup, migration or restore. Any
-# same-owner process holding the database (including an operator's sqlite3
-# shell) is terminated: exclusive access is the point of the boundary.
 sqlite_fence_record=""
 sqlite_fence_active=0
-contain_sqlite_writers() {
-  local evidence="$artifact_dir/${1%.json}-sqlite-writers.json" verify_only="${2:-0}"
-  (( verify_only == 1 )) || sqlite_fence_active=1
-  # Both the original and current inventory remain authorized during recovery;
-  # include the exact configured relocation target before its tool can fence it.
-  "$restore_exec" --contain-writers "$$" "$evidence" "$sqlite_fence_record" "$verify_only" "$health_relocation_source" "$health_relocation_target" "$retiring_health" "${backup_database_inventory[@]}" -- "${databases[@]}"
-  local status=$?
-  [[ -f "$evidence" ]] && /usr/bin/sha256sum "$evidence" > "${evidence%.json}.sha256"
-  return "$status"
-}
-
-# Lifts the offline-exclusion fence set by contain_sqlite_writers; only called
-# immediately before services are allowed to start again. Restored database
-# files already carry their original mode, which this rewrites unchanged.
-unfence_sqlite_files() {
-  if [[ ! -e "$sqlite_fence_record" && ! -L "$sqlite_fence_record" ]]; then
-    (( sqlite_fence_active == 0 )) || return 1
-    return 0
-  fi
-  local -a mode_inventory=("${backup_database_inventory[@]}" "${databases[@]}")
-  if [[ -n "$health_relocation_target" && "$retiring_health" != 1 ]]; then mode_inventory+=("$health_relocation_target"); fi
-  "$restore_exec" --unfence "$sqlite_fence_record" "${mode_inventory[@]}" || return 1
-  sqlite_fence_active=0
-}
-
-# The trusted Desk launcher creates these exact v4 UUID transient service
-# names. Enumeration is read-only; only individually validated names reach
-# the existing stop owner. Include activating units even before any DB FD.
-list_managed_desk_units() {
-  local inventory unit load active sub description
-  local -A seen=()
-  inventory="$("$systemctl_cmd" list-units --all --type=service --plain --full --no-legend --no-pager)" || return 1
-  while read -r unit load active sub description; do
-    [[ -n "$unit" ]] || continue
-    [[ "$unit" == *.service && "$load" =~ ^[a-z][a-z0-9-]*$ &&
-       "$active" =~ ^[a-z][a-z0-9-]*$ && "$sub" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
-    [[ "$unit" == agent-bridge-desk-acp-* ]] || continue
-    [[ "$unit" =~ ^agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service$ &&
-       "$load" == loaded && -z "${seen[$unit]:-}" ]] || return 1
-    seen[$unit]=1
-    printf '%s\n' "$unit"
-  done <<< "$inventory"
-}
-
-stop_and_verify_all_services() {
-  local stop_ok=1 verify_ok=1 unit active_state sub_state result exec_main_code exec_main_status
-  local main_pid control_pid control_group cgroup_path cgroup_file pid pair_ok value index
-  local cgroup_list_file procs_content
-  local -a cgroup_files=()
-  local evidence_name="${1:-containment-evidence.json}" evidence_file="$artifact_dir/${1:-containment-evidence.json}" first_unit=1
-  local -a remaining_pids=()
-  local -a containment_units=("${units[@]}")
-  if (( remote_mcp_installed )); then containment_units+=("$remote_mcp_unit"); fi
-  # A legacy bot's outward worker is an auxiliary dependency, not a second DB
-  # or rollout inventory entry. Verify its full cgroup is contained with the
-  # parent before taking the existing SQLite backup.
-  if [[ -n "${selected_units[agent-bridge-bot.service]:-}" &&
-        -z "${selected_units[agent-bridge-outward-capacity.service]:-}" ]]; then
-    local auxiliary="$systemd_unit_dir/agent-bridge-outward-capacity.service"
-    if [[ -e "$auxiliary" || -L "$auxiliary" ]]; then
-      [[ -f "$auxiliary" && ! -L "$auxiliary" ]] ||
-        die "legacy outward capacity unit is unsafe"
-      /usr/bin/grep -Fxq '# Managed by Agent Bridge outward-capacity host component' "$auxiliary" ||
-        die "legacy outward capacity unit has an unknown owner"
-      containment_units+=("agent-bridge-outward-capacity.service")
-    fi
-  fi
-  local desk_inventory desk_transient desk_group cgroup_to_check collected allow_absent
-  local desk_post_ok=1
-  local -A desk_units=() desk_after=()
-  if ! desk_inventory="$(list_managed_desk_units)"; then
-    echo "Managed Desk ACP unit inventory could not be verified" >&2
-    return 1
-  fi
-  while IFS= read -r unit; do
-    [[ -n "$unit" ]] || continue
-    if ! desk_transient="$("$systemctl_cmd" show "$unit" --property=Transient --value 2>/dev/null)" ||
-       ! desk_group="$("$systemctl_cmd" show "$unit" --property=ControlGroup --value 2>/dev/null)" ||
-       [[ "$desk_transient" != yes || ( -n "$desk_group" && "$desk_group" != "/system.slice/$unit" ) ]]; then
-      echo "Managed Desk ACP transient unit authority could not be verified" >&2
-      return 1
-    fi
-    desk_units[$unit]=1
-    containment_units+=("$unit")
-  done <<< "$desk_inventory"
-  if ! "$systemctl_cmd" stop "${containment_units[@]}"; then stop_ok=0; fi
-  # --collect may remove a stopped unit from the manager. Only affirmative
-  # absence from this successful exact inventory can replace its status
-  # reads; its canonical cgroup must still be inspected. A newly listed
-  # UUID is an incomplete containment, never a wildcard stop/retry loop.
-  if ! desk_inventory="$(list_managed_desk_units)"; then
-    echo "Post-stop Desk ACP unit inventory could not be verified" >&2
-    desk_post_ok=0
-    verify_ok=0
-  else
-    while IFS= read -r unit; do
-      [[ -n "$unit" ]] || continue
-      desk_after[$unit]=1
-      if [[ -z "${desk_units[$unit]:-}" ]]; then
-        echo "New managed Desk ACP unit appeared during containment" >&2
-        verify_ok=0
-      fi
-    done <<< "$desk_inventory"
-  fi
-  printf '{\n  "createdAt": "%s",\n  "stopCommandSucceeded": %s,\n  "units": [\n' \
-    "$(/usr/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')" "$([[ "$stop_ok" == 1 ]] && echo true || echo false)" > "$evidence_file"
-  for unit in "${containment_units[@]}"; do
-    collected=0
-    if [[ -n "${desk_units[$unit]:-}" && "$desk_post_ok" == 1 && -z "${desk_after[$unit]:-}" ]]; then
-      collected=1
-      # Do not invent property values for a unit the manager collected.
-      active_state=not-listed; sub_state=unknown; result=unknown; exec_main_code=unknown; exec_main_status=unknown
-      main_pid=unknown; control_pid=unknown; control_group=""
-    elif ! active_state="$("$systemctl_cmd" show "$unit" --property=ActiveState --value 2>/dev/null)" \
-      || ! sub_state="$("$systemctl_cmd" show "$unit" --property=SubState --value 2>/dev/null)" \
-      || ! result="$("$systemctl_cmd" show "$unit" --property=Result --value 2>/dev/null)" \
-      || ! exec_main_code="$("$systemctl_cmd" show "$unit" --property=ExecMainCode --value 2>/dev/null)" \
-      || ! exec_main_status="$("$systemctl_cmd" show "$unit" --property=ExecMainStatus --value 2>/dev/null)" \
-      || ! main_pid="$("$systemctl_cmd" show "$unit" --property=MainPID --value 2>/dev/null)" \
-      || ! control_pid="$("$systemctl_cmd" show "$unit" --property=ControlPID --value 2>/dev/null)" \
-      || ! control_group="$("$systemctl_cmd" show "$unit" --property=ControlGroup --value 2>/dev/null)"; then
-      verify_ok=0
-      active_state=unknown; sub_state=unknown; result=unknown; exec_main_code=unknown; exec_main_status=unknown
-      main_pid=unknown; control_pid=unknown; control_group=unknown
-    fi
-    if (( collected == 0 )); then
-      for value in "$active_state" "$sub_state" "$result" "$exec_main_code" "$exec_main_status" "$main_pid" "$control_pid"; do
-        [[ "$value" =~ ^[A-Za-z0-9_-]+$ ]] || verify_ok=0
-      done
-      [[ -z "$control_group" || ( "$control_group" == /* && "$control_group" != *..* && "$control_group" =~ ^/[A-Za-z0-9_@./:-]+$ ) ]] || verify_ok=0
-      pair_ok=0
-      [[ "$active_state" == inactive && ( "$sub_state" == dead || "$sub_state" == exited ) ]] && pair_ok=1
-      [[ "$active_state" == failed && ( "$sub_state" == dead || "$sub_state" == failed ) ]] && pair_ok=1
-      (( pair_ok == 1 )) || verify_ok=0
-      [[ "$main_pid" == 0 && "$control_pid" == 0 ]] || verify_ok=0
-    fi
-    remaining_pids=()
-    cgroup_to_check="$control_group"
-    allow_absent=0
-    if [[ -n "${desk_units[$unit]:-}" ]]; then
-      cgroup_to_check="/system.slice/$unit"
-      [[ -z "$control_group" || "$control_group" == "$cgroup_to_check" ]] || verify_ok=0
-      # A merely empty manager property cannot hide a surviving cgroup.
-      # Missing canonical path is positive evidence only under its known
-      # traversable, non-symlink parent, and if it is not still reported.
-      [[ -d "$cgroup_root/system.slice" && ! -L "$cgroup_root/system.slice" &&
-         -r "$cgroup_root/system.slice" && -x "$cgroup_root/system.slice" ]] || verify_ok=0
-      [[ -n "$control_group" ]] || allow_absent=1
-    fi
-    if [[ -n "$cgroup_to_check" ]]; then
-      if [[ "$cgroup_to_check" != /* || "$cgroup_to_check" == *..* ]]; then
-        verify_ok=0
-      else
-        cgroup_path="$cgroup_root$cgroup_to_check"
-        if [[ "$allow_absent" == 1 && ! -e "$cgroup_path" && ! -L "$cgroup_path" ]]; then
-          : # Collected/unassigned canonical cgroup no longer exists.
-        elif [[ -n "${desk_units[$unit]:-}" && ( ! -f "$cgroup_path/cgroup.procs" || -L "$cgroup_path/cgroup.procs" ) ]]; then
-          verify_ok=0
-        elif [[ ! -d "$cgroup_path" || -L "$cgroup_path" ]]; then
-          verify_ok=0
-        else
-          cgroup_list_file="$(/usr/bin/mktemp)"
-          cgroup_files=()
-          if ! /usr/bin/find "$cgroup_path" -type f -name cgroup.procs -print0 > "$cgroup_list_file" 2>/dev/null; then
-            verify_ok=0
-          else
-            mapfile -d '' -t cgroup_files < "$cgroup_list_file"
-            for cgroup_file in "${cgroup_files[@]}"; do
-              [[ -z "$cgroup_file" ]] && continue
-              if ! procs_content="$(< "$cgroup_file")" 2>/dev/null; then
-                verify_ok=0
-                continue
-              fi
-              while IFS= read -r pid || [[ -n "$pid" ]]; do
-                [[ -z "$pid" ]] && continue
-                if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then remaining_pids+=("$pid"); else verify_ok=0; fi
-              done <<< "$procs_content"
-            done
-          fi
-          /usr/bin/rm -f -- "$cgroup_list_file"
-        fi
-      fi
-    fi
-    (( ${#remaining_pids[@]} == 0 )) || verify_ok=0
-    (( first_unit == 1 )) || printf ',\n' >> "$evidence_file"
-    first_unit=0
-    printf '    {"unit":"%s","ActiveState":"%s","SubState":"%s","Result":"%s","ExecMainCode":"%s","ExecMainStatus":"%s","MainPID":%s,"ControlPID":%s,"ControlGroup":"%s","remainingCgroupPids":[' \
-      "$unit" "$active_state" "$sub_state" "$result" "$exec_main_code" "$exec_main_status" \
-      "$([[ "$main_pid" =~ ^[0-9]+$ ]] && echo "$main_pid" || echo -1)" \
-      "$([[ "$control_pid" =~ ^[0-9]+$ ]] && echo "$control_pid" || echo -1)" "$control_group" >> "$evidence_file"
-    for index in "${!remaining_pids[@]}"; do
-      (( index == 0 )) || printf ',' >> "$evidence_file"
-      printf '%s' "${remaining_pids[$index]}" >> "$evidence_file"
-    done
-    printf ']' >> "$evidence_file"
-    if [[ -n "${desk_units[$unit]:-}" ]]; then
-      printf ',"inspectedCgroup":"%s","unitCollected":%s' "$cgroup_to_check" "$([[ "$collected" == 1 ]] && echo true || echo false)" >> "$evidence_file"
-    fi
-    printf '}' >> "$evidence_file"
-  done
-  printf '\n  ]\n}\n' >> "$evidence_file"
-  contain_sqlite_writers "$evidence_name" || { echo "SQLite writers could not be contained" >&2; verify_ok=0; }
-  if ! /usr/bin/sha256sum "$evidence_file" > "$artifact_dir/${evidence_name%.json}.sha256"; then
-    verify_ok=0
-  fi
-  if (( verify_ok == 0 )); then
-    echo "CONTAINMENT INCOMPLETE: stop_ok=$stop_ok verify_ok=$verify_ok" >&2
-    return 1
-  fi
-  (( stop_ok == 1 )) || echo "systemctl stop returned nonzero; containment independently verified" >&2
-  echo "all selected services verified stopped"
-}
 
 recontain_after_recovery_failure() {
   containment_verified=0

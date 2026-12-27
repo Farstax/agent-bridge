@@ -220,7 +220,7 @@ print("real stage child retained both owner locks")
     const candidate = makeRelease("a".repeat(40), true);
     const systemdFixture = createFixture();
     useLegacyBotInventory(systemdFixture);
-    const root = mkdtempSync(join(tmpdir(), "bridge-owner-foundation-"));
+    const root = mkdtempSync(join(systemdFixture.root, "bridge-owner-foundation-"));
     const probe = String.raw`
 import importlib.util, os, sys, json, stat, shutil, hashlib, subprocess
 from pathlib import Path
@@ -239,10 +239,10 @@ def fixture_private_file(path, executable):
 m.validate_private_file=fixture_private_file
 etc=root/"etc"; etc.mkdir(mode=0o700)
 releases=root/"releases"; releases.mkdir()
-backup=root/"backup"; backup.mkdir()
+backup=root/"backup"; backup.mkdir(mode=0o700)
 logs=root/"logs"; logs.mkdir(mode=0o700)
 data=root/"data"; data.mkdir(mode=0o750)
-locks=root/"run"; locks.mkdir()
+locks=systemd_root/"run/lock"; locks.mkdir(parents=True,exist_ok=True)
 m.DEPLOY_LOCK=locks/"agent-bridge-deploy.lock"; m.ROLLOUT_LOCK=locks/"agent-bridge-rollout.lock"
 m.ROLLOUT_CONFIG=etc/"rollout.conf"
 m.RELEASE_STAGE_HELPER=root/"release-stage"
@@ -308,7 +308,6 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         owner=m.RolloutReceiptStore(profile,((m.DEPLOY_LOCK,deploy_fd),(m.ROLLOUT_LOCK,rollout_fd)))
         wrong=m.RolloutReceiptStore(profile,((m.ROLLOUT_LOCK,rollout_fd),(m.DEPLOY_LOCK,deploy_fd)))
         denied(wrong.read,"both exact rollout locks required")
-        denied(lambda:owner.begin(previous,"a"*40,"b"*64,list(reversed(roles))),"physical rollout inventory differs")
         assert owner.read() is None
         # Actual existing archive-stream validation, staging and the shared
         # shell readback; no receipt, pointer, DB or helper effects.
@@ -322,6 +321,11 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         try:
             denied(lambda:m.managed_inventory_source(old_release),"compatibility floor")
             assert not (root/"unsafe-source-effect").exists()
+            old_helper.chmod(0o755)
+            old_helper.write_text("#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n")
+            old_helper.chmod(0o555)
+            assert m.managed_inventory_source(old_release)==old_helper
+            denied(lambda:m.managed_containment_source(old_release),"managed transaction compatibility floor")
         finally:
             old_release.chmod(0o755); old_scripts.chmod(0o755); old_helper.chmod(0o755)
         os.environ["FAKE_ENVIRONMENT_FILES_MODE"]="extra"
@@ -355,13 +359,28 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         assert (releases/candidate_commit/"manifest.json").is_file()
         assert m.digest(m.ROLLOUT_CONFIG)==profile["configSha256"] and helper.read_bytes()==original
         assert "systemctl:stop" not in (systemd_root/"actions.log").read_text()
-        receipt=owner.begin(previous,"a"*40,"b"*64,roles)
+        import copy
+        invalid=copy.deepcopy(prepared); invalid["roles"].reverse()
+        denied(lambda:owner.begin(previous,candidate_commit,candidate_digest,invalid),"physical rollout inventory differs")
+        invalid=copy.deepcopy(prepared); invalid["primaryByUnit"][units[0]]=str(dbs[1])
+        denied(lambda:owner.begin(previous,candidate_commit,candidate_digest,invalid),"managed database associations")
+        denied(lambda:owner.begin(previous,candidate_commit,"b"*64,prepared),"managed prepared artifact identity changed")
+        assert owner.read() is None
+        receipt=owner.begin(previous,candidate_commit,candidate_digest,prepared)
         assert receipt["phase"]=="draining"
         denied(lambda:m.prepare_managed_transaction(owner,candidate,candidate_commit,candidate_digest),"interrupted rollout must recover")
         assert receipt["roles"]==[{"databaseIndex":0,"role":"interactive"},{"databaseIndex":1,"role":"interactive"}]
         assert owner.path.stat().st_mode&0o777==0o644
         manifest=owner.private_manifest()
         assert manifest["previousArtifactSha256"]==archive_sha and manifest["units"]==units
+        assert manifest["primaryByUnit"]==prepared["primaryByUnit"] and manifest["autonomyByUnit"]==prepared["autonomyByUnit"]
+        assert manifest["resolvingUnits"]==prepared["resolvingUnits"] and manifest["auxiliaryUnits"]==[]
+        assert manifest["handoffId"]==m.handoff_identity(candidate_commit,candidate_digest)
+        assert manifest["ownerUnit"]==m.handoff_unit(candidate_commit,candidate_digest)
+        assert manifest["artifactDir"]==str(logs/("transaction-"+receipt["transactionId"]))
+        assert manifest["modeRecord"]==str(Path(manifest["artifactDir"])/"sqlite-fence-modes.json")
+        assert manifest["backupManifest"]==str(Path(manifest["artifactDir"])/"backup-manifest.tsv")
+        assert manifest["backupSet"]==str(backup/("transaction-"+receipt["transactionId"]))
         private=owner.private_directory/(receipt["transactionId"]+".json")
         assert private.stat().st_mode&0o777==0o600 and private.parent.stat().st_mode&0o777==0o700
         assert hashlib.sha256(private.read_bytes()).hexdigest()==receipt["precontainmentManifestSha256"]
@@ -377,9 +396,54 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
         helper.write_bytes(original+b"\n# wrong pending helper")
         denied(owner.recovery,"previous release helper cohort mismatch")
         helper.write_bytes(original)
-        # Kernel phase transitions only; no fake DB backup or service proof is
-        # claimed. Accepted state never consults pruned recovery evidence.
-        owner.advance("contained"); owner.advance("backed_up","c"*64)
+        # Both physical DBs still exist, but the effective unit→DB mapping
+        # changed after preparation. Must refuse before creating evidence or
+        # stopping anything, not trust the old digest-bound mapping alone.
+        bot_default=defaults/"agent-bridge-bot"; capacity_default=defaults/"agent-bridge-outward-capacity"
+        old_bot=bot_default.read_bytes(); old_capacity=capacity_default.read_bytes()
+        bot_default.write_text(f"DB_PATH={dbs[1]}\nAGENT_BRIDGE_AUTONOMY_DB_PATH={dbs[0]}\n")
+        capacity_default.write_text(f"DB_PATH={dbs[1]}\n")
+        denied(lambda:m.contain_managed_transaction(owner),"effective inventory changed")
+        assert not Path(manifest["artifactDir"]).exists() and owner.read()["phase"]=="draining"
+        assert "systemctl:stop" not in (systemd_root/"actions.log").read_text()
+        bot_default.write_bytes(old_bot); capacity_default.write_bytes(old_capacity)
+        # Real stop owner, fake systemd manager, actual SQLite mode/holder
+        # scanner. Both root-owned descriptors stay with consequential child.
+        for unit in units:
+            cgroup=systemd_root/"sys/fs/cgroup/agent-bridge-test"/unit
+            cgroup.mkdir(parents=True,exist_ok=True); (cgroup/"cgroup.procs").touch()
+        (systemd_root/"active-units").write_text("\n".join(units)+"\n")
+        holder=subprocess.Popen([sys.executable,"-c","import sys,time; f=open(sys.argv[1],'rb'); print('ready',flush=True); time.sleep(60)",str(dbs[0])],stdout=subprocess.PIPE)
+        try:
+            assert holder.stdout.readline()==b"ready\n"
+            restore_owner=m.contain_managed_transaction(owner)
+            assert holder.wait(timeout=5)!=0
+        finally:
+            if holder.poll() is None:
+                holder.terminate(); holder.wait(timeout=5)
+        assert owner.read()["phase"]=="contained"
+        assert all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
+        assert Path(manifest["modeRecord"]).is_file()
+        assert json.loads((Path(manifest["artifactDir"])/"containment-evidence.json").read_text())["stopCommandSucceeded"]
+        # These isolated SQLite fixtures are already checkpointed and have
+        # no live sidecars. Production checkpoint orchestration is still a
+        # separate required step; prove the actual shared byte-copy primitive.
+        assert all(not Path(str(db)+suffix).exists() for db in dbs for suffix in ("-wal","-shm"))
+        mode_path=Path(manifest["modeRecord"]); original_modes=mode_path.read_bytes()
+        wrong_modes=json.loads(original_modes); wrong_modes[str(dbs[0])]=0o400
+        mode_path.write_text(json.dumps(wrong_modes))
+        denied(lambda:m.backup_managed_transaction(owner,restore_owner),"precontainment modes changed")
+        assert not Path(manifest["backupSet"]).exists() and owner.read()["phase"]=="contained"
+        mode_path.write_bytes(original_modes)
+        m.backup_managed_transaction(owner,restore_owner)
+        assert owner.read()["phase"]=="backed_up"
+        assert owner.read()["backupManifestSha256"]==m.digest(Path(manifest["backupManifest"]))
+        assert all(stat.S_IMODE(db.stat().st_mode)==0 for db in dbs)
+        restore_owner.validate_backup_set(manifest["backupManifest"],manifest["backupSet"],list(map(str,dbs)))
+        # Restore fixture modes through existing owner for temporary cleanup.
+        restore=releases/candidate_commit/"scripts/rollout-restore.py"
+        subprocess.run([str(restore),"--unfence",manifest["modeRecord"],*map(str,dbs)],check=True)
+        assert all(stat.S_IMODE(db.stat().st_mode)==roles[index]["mode"] for index,db in enumerate(dbs))
         owner.advance("switching"); owner.advance("verifying")
         owner.accept("a"*40); private.unlink()
         assert owner.recovery() is None
