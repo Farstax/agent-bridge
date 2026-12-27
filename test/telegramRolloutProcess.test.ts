@@ -158,6 +158,7 @@ global.fetch=async function(url,options){
     writeFileSync(providerRelease, "release");
     await waitFor(() => status(thirdReceipt.id) === "completed", "already admitted Run settled while closed");
     expect(runCount()).toBe(3);
+    expect(read<{ n: number }>("SELECT COUNT(*) AS n FROM bridge_runs WHERE outcome_status = 'complete'").n).toBe(3);
     expect(child.pid).toBe(pid);
     gate.publish("accepted");
     expect(await notify("open owner notification")).toBe(202);
@@ -183,7 +184,9 @@ global.fetch=async function(url,options){
     gate.publish("accepted");
     expect(await run("race")).toEqual(refused);
     expect(runCount()).toBe(4);
-    expect(await run("new-after-reopen")).toMatchObject({ ok: true, response: { status: "done" } });
+    const reopened = await run("new-after-reopen");
+    expect(reopened, output + JSON.stringify(reopened)).toMatchObject({ ok: true, response: { status: "done" } });
+    expect(read<{ outcome_status: string | null }>("SELECT outcome_status FROM bridge_runs WHERE run_id = ?", reopened.response.runId).outcome_status).toBeNull();
     expect(runCount()).toBe(5);
     // A request whose peer disconnected after the actual Telegram send began
     // still owns its opted-in history write. Shutdown must join that send.

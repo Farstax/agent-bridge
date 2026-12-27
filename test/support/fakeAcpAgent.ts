@@ -421,9 +421,11 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
       // The standalone Slack acceptance fixture uses the actual provider child
       // environment. Exercise the shipped outcome command there, rather than
       // weakening the production outcome requirement for this older fixture.
-      if (process.env.FAKE_ACP_REPORT_OUTCOME === "handler") {
+      if (process.env.FAKE_ACP_REPORT_OUTCOME === "handler" && process.env.AGENT_BRIDGE_OUTCOME_COMMAND) {
         // This process fixture exercises the same authenticated durable
-        // outcome handler without the tsx CLI's optional IPC socket. The
+        // outcome handler only when the actual command is advertised, without
+        // the tsx CLI's optional IPC socket. Surface-neutral Run ingress
+        // has no ordinary Workstream outcome authority. The
         // existing "1" fixtures still exercise the shipped CLI wrapper.
         const { requestAgentBridgeOutcome } = await import("../../src/runOutcome.js");
         requestAgentBridgeOutcome(["complete", "--evidence", "fixture reply verified"]);
