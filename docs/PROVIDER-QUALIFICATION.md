@@ -57,6 +57,25 @@ Cursor's selected ACP adapter requests `ask` for safe execution and `agent` for 
 
 No separate qualification scheduler is installed.
 
+## Authentication for an isolated candidate
+
+A new provider adapter is qualified from a staged candidate with an isolated
+HOME, which starts with no login. The qualification run may temporarily copy
+the existing CLI login into that HOME:
+
+- Copy only the authentication files the candidate provider needs, into a
+  private temporary directory (mode `0700`, files `0600`) outside any
+  repository or evidence path.
+- Never print, log, attach or commit their contents. Do not sign in, sign out
+  or change the original login.
+- Delete the copy when the run ends, including on failure or interruption, and
+  report that it was deleted.
+- A provider may rotate its refresh token while the copy is in use, which can
+  require signing in again on the original. Report any sign of this.
+
+If the existing login cannot be used this way, report `not_authenticated` and
+stop.
+
 ## Evidence
 
 The default evidence file is:
