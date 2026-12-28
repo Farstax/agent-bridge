@@ -4464,7 +4464,7 @@ def cgroup_is_populated(unit: str) -> bool:
     return "populated 0" not in events.splitlines()
 
 
-def claim_guest_run(lock_fd: int) -> None:
+def claim_guest_run(lock_fd: int, retain: tuple[tuple[Path, Path], ...] = ()) -> None:
     """Refuse to start while any process of the previous guest run is alive.
 
     The flock is freed once its descriptor holders die, although tools that never
@@ -4472,6 +4472,9 @@ def claim_guest_run(lock_fd: int) -> None:
     cgroup keeps every descendant however it is reparented, and names that unit
     under the lock for its successor to inspect. The private Desk initialize runs
     in a second, transaction-named unit.
+
+    The caller's recovery custody is shared with that previous run, so the
+    (incoming, retained) files in `retain` are published only after the proof.
     """
     uid = os.geteuid()
     require_rollout_lock_identity(GUEST_BRIDGE_ENV.parent, ((GUEST_ROLLOUT_LOCK, lock_fd),), uid, guest=True)
@@ -4511,6 +4514,13 @@ def claim_guest_run(lock_fd: int) -> None:
             Path(temporary).unlink(missing_ok=True)
     except (OSError, UnicodeError, ValueError, KeyError, TypeError) as error:
         raise RolloutReceiptError("guest rollout cannot prove the previous run ended") from error
+    try:
+        for incoming, retained in retain:
+            if incoming.is_symlink() or not incoming.is_file():
+                raise RolloutReceiptError("guest rollout custody must be a regular file")
+            os.replace(incoming, retained)
+    except OSError as error:
+        raise RolloutReceiptError("guest rollout cannot retain its recovery custody") from error
 
 
 def supervise_guest_descendants() -> None:
@@ -4591,6 +4601,8 @@ def main() -> int:
     parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--commit", help=argparse.SUPPRESS)
     parser.add_argument("--sha256", help=argparse.SUPPRESS)
+    parser.add_argument("--retain-release", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--retain-snapshot", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.approval is not None and args.owner_request is not None:
         parser.error("provide at most one of --approval or --owner-request")
@@ -4603,12 +4615,20 @@ def main() -> int:
         if (args.release is None or args.snapshot is None or args.lock_fd is None
                 or not args.commit or not args.sha256):
             parser.error("--guest-profile requires --release, --snapshot, --lock-fd, --commit, and --sha256")
-        claim_guest_run(args.lock_fd)
+        if (args.retain_release is None) != (args.retain_snapshot is None):
+            parser.error("--retain-release and --retain-snapshot go together")
+        retain = ()
+        if args.retain_release is not None:
+            retain = ((args.release, args.retain_release), (args.snapshot, args.retain_snapshot))
+        claim_guest_run(args.lock_fd, retain)
+        if retain:
+            args.release, args.snapshot = args.retain_release, args.retain_snapshot
         supervise_guest_descendants()
         print(json.dumps(run_guest_transaction(args.release, args.commit, args.sha256, args.snapshot, args.lock_fd)))
         return 0
-    if args.snapshot is not None or args.lock_fd is not None or args.commit is not None or args.sha256 is not None:
-        parser.error("--snapshot, --lock-fd, --commit, and --sha256 require --guest-profile")
+    if any(value is not None for value in (
+            args.snapshot, args.lock_fd, args.commit, args.sha256, args.retain_release, args.retain_snapshot)):
+        parser.error("--snapshot, --lock-fd, --commit, --sha256, and --retain-* require --guest-profile")
     if args.recover_accepted:
         if args.release or args.handoff or args.internal_worker or args.validate_only or args.approval or args.owner_request or args.handoff_id or args.resume_pending or args.supersede_failed or args.retire_failed:
             parser.error("--recover-accepted accepts no release or authority overrides")
