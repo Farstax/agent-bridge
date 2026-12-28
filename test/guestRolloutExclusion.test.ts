@@ -18,9 +18,18 @@ m.GUEST_RUN_RECORD = root / "record"
 fd = os.open(m.GUEST_ROLLOUT_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    m.claim_guest_run(fd)
+    custody = ((root / "incoming", root / "retained"),) if (root / "incoming").exists() else ()
+    m.claim_guest_run(fd, custody)
 except (OSError, m.RolloutReceiptError) as error:
-    sys.exit(f"refused: {error}")
+    group = pathlib.Path("/sys/fs/cgroup") / pathlib.Path("/proc/self/cgroup").read_text().strip().split("::/", 1)[1]
+    others = [pid for pid in (group / "cgroup.procs").read_text().split() if pid != str(os.getpid())]
+    seen = []
+    for pid in others:
+        try:
+            seen.append(pid + " " + pathlib.Path(f"/proc/{pid}/stat").read_text().strip()[:120])
+        except OSError as missing:
+            seen.append(f"{pid} {type(missing).__name__}")
+    sys.exit(f"refused: {error}; kernel {os.uname().release}; others {seen}")
 if sys.argv[3] == "claim":
     print("claimed"); raise SystemExit
 m.supervise_guest_descendants()
@@ -57,6 +66,17 @@ it.runIf(process.platform === "linux" && process.env.RUN_NSPAWN_QUALIFICATION ==
     try {
       put("entry.py", ENTRY);
 
+      // The Platform's shape: a shell that runs short-lived helpers under the
+      // lock, then becomes the entry inside the same unit.
+      const shell = 'set -Eeuo pipefail; exec 9<>"$1/lock"; flock -n 9; '
+        + 'state="$(/usr/bin/python3 -I -c "print(1)")"; [ "$state" = 1 ]; '
+        + 'install -m 0600 -- "$1/entry.py" "$1/copy"; mv -f -- "$1/copy" "$1/moved"; exec 9>&-; shift; exec "$@"';
+      for (let run = 0; run < 10; run += 1) {
+        const claimed = attempt("/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+          "/bin/bash", "-c", shell.replaceAll("$", () => "$$"), "shell", root, ...command("claim"));
+        expect(claimed.status, `run ${run}: ${claimed.stdout}${claimed.stderr}`).toBe(0);
+      }
+
       // A caller outside a dedicated unit has nothing a successor could inspect.
       const outside = attempt(...command("claim"));
       expect(outside.status, outside.stdout + outside.stderr).toBe(1);
@@ -73,7 +93,18 @@ it.runIf(process.platform === "linux" && process.env.RUN_NSPAWN_QUALIFICATION ==
       // The review's scenario: the lock is free although the run is not over.
       expect(alive(tool)).toBe(true);
       expect(attempt("/usr/bin/flock", "-n", `${root}/lock`, "/bin/true").status).toBe(0);
+      // No receipt yet: the retained custody is still the live run's.
+      put("retained", "predecessor");
+      put("incoming", "successor");
+      const custody = () => sudo("/usr/bin/cat", `${root}/retained`);
       const refused = successor();
+      expect(custody()).toBe("predecessor");
+      // An accepted receipt does not make a surviving child safe to overtake.
+      sudo("/usr/bin/mkdir", "-m", "0700", `${root}/rollout-transaction`);
+      put("rollout-transaction/receipt.json", JSON.stringify({ transactionId: id, phase: "accepted" }));
+      expect(successor().stderr).toContain(`previous guest rollout is still running in ${first}`);
+      expect(custody()).toBe("predecessor");
+      sudo("/usr/bin/rm", "-rf", `${root}/rollout-transaction`);
       expect(refused.status, refused.stdout + refused.stderr).toBe(1);
       expect(refused.stderr).toContain(`previous guest rollout is still running in ${first}`);
       expect(sudo("/usr/bin/cat", `${root}/record`)).toBe(first);
@@ -83,6 +114,7 @@ it.runIf(process.platform === "linux" && process.env.RUN_NSPAWN_QUALIFICATION ==
       const admitted = successor();
       expect(admitted.status, admitted.stdout + admitted.stderr).toBe(0);
       expect(admitted.stdout).toContain("claimed");
+      expect(custody()).toBe("successor");
 
       // The Desk initialize probe of the receipt's transaction has its own unit.
       sudo("/usr/bin/mkdir", "-m", "0700", `${root}/rollout-transaction`);
@@ -99,4 +131,4 @@ it.runIf(process.platform === "linux" && process.env.RUN_NSPAWN_QUALIFICATION ==
       }
       attempt("/usr/bin/rm", "-rf", "--", root);
     }
-  }, 120_000);
+  }, 300_000);
