@@ -18,7 +18,7 @@ function sha256(value: Buffer | string): string {
 
 afterEach(cleanupRoots);
 
-function makeRelease(commit = COMMIT, includeRolloutHelpers = false, priorApi4 = false, compiled: Record<string, string> = {}): { archive: string; approval: string; root: string; releaseSha: string } {
+function makeRelease(commit = COMMIT, includeRolloutHelpers = false, priorApi4 = false, compiled: Record<string, string> = {}, hostComponent = ""): { archive: string; approval: string; root: string; releaseSha: string } {
   const root = mkdtempSync(join(tmpdir(), "agent-bridge-deploy-release-"));
   const payload = Buffer.from("runtime\n");
   const lock = Buffer.from("lock\n");
@@ -38,7 +38,12 @@ function makeRelease(commit = COMMIT, includeRolloutHelpers = false, priorApi4 =
         const target=join(root,path); writeFileSync(target,readFileSync(target,"utf8").replace("AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5","AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=4"));
       }
     }
-    writeFileSync(join(root, "package.json"), JSON.stringify({ agentBridge: { hostComponents: [] } }));
+    const hostComponents = hostComponent ? [{ id: "voice-stt", installer: "scripts/fixture-component.sh", phase_protocol: 1 }] : [];
+    if (hostComponent) {
+      writeFileSync(join(root, "scripts/fixture-component.sh"), hostComponent, { mode: 0o755 });
+      helpers.push("scripts/fixture-component.sh");
+    }
+    writeFileSync(join(root, "package.json"), JSON.stringify({ agentBridge: { hostComponents } }));
     helpers.push("package.json");
   }
   for (const [path, source] of Object.entries(compiled)) {
@@ -57,7 +62,7 @@ function makeRelease(commit = COMMIT, includeRolloutHelpers = false, priorApi4 =
       ...helpers.map((path) => ({ path, sha256: sha256(readFileSync(join(root, path))), size: readFileSync(join(root, path)).length })),
     ],
     package_lock_sha256: sha256(lock),
-    ...(includeRolloutHelpers ? { host_components: [], build_strategy: "compiled" } : {}),
+    ...(includeRolloutHelpers ? { host_components: JSON.parse(readFileSync(join(root, "package.json"), "utf8")).agentBridge.hostComponents, build_strategy: "compiled" } : {}),
   };
   writeFileSync(join(root, "manifest.json"), `${JSON.stringify(manifest)}\n`);
   writeFileSync(join(root, "qualification-evidence.json"), qualification);
@@ -2867,14 +2872,27 @@ print("guest_profile_entry_ok")
 });
 
 // The guest controller driven forward end to end: real release staging, drain,
-// containment, backup, migration, activation and Bash start/stop owners over a
-// guest-shaped fake host (no /etc/default unit files, no host cleanup timer).
+// host-component preparation, containment, backup, migration, activation and Bash
+// start/stop owners over a guest-shaped fake host: no /etc/default unit files, and
+// the cleanup timer installed as Platform provisions it.
 describe("guest managed transaction forward path", () => {
   const REQUIRED = "agent-bridge-outward-capacity.service";
   const BOT = "agent-bridge-bot.service";
   const INACTIVE = "agent-bridge-discord-interactive.service";
 
-  const drive = (scenario: string, standIns: boolean) => {
+  // A stand-in installer behind the real phase protocol; the product code writes
+  // every preparation receipt.
+  const COMPONENT = `#!/usr/bin/env bash
+set -euo pipefail
+phase="\${AGENT_BRIDGE_HOST_COMPONENT_PHASE:-converge}"
+if [[ "\${1:-}" == --print-required-bytes ]]; then echo 0; exit 0; fi
+release="$(basename "$(dirname "$(dirname "$(readlink -f "$0")")")")"
+echo "$phase \${release:0:1}" >> "$FIXTURE_COMPONENT_DIR/component.log"
+[[ ! -e "$FIXTURE_COMPONENT_DIR/broken-\${release:0:1}" ]] || exit 1
+if [[ "$phase" == verify ]]; then echo host_component_health=healthy; else echo host_component_status=converged; fi
+`;
+
+  const drive = (scenario: string) => {
     const fixture = createFixture();
     const root = mkdtempSync(join(fixture.root, "guest-"));
     const identity = "1735d547-5246-4a5d-9415-464ce59674d9";
@@ -2893,14 +2911,14 @@ describe("guest managed transaction forward path", () => {
     const compiledDb = join(root, "db.js");
     bundle("src/db.ts", compiledDb);
     bundle("scripts/idle-maintenance.ts", join(fixture.root, "idle-maintenance-bundled.mjs"));
-    const previous = makeRelease(COMMIT, true, false, { "dist/db.js": compiledDb });
-    const candidate = makeRelease("a".repeat(40), true, false, { "dist/db.js": compiledDb });
+    const previous = makeRelease(COMMIT, true, false, { "dist/db.js": compiledDb }, COMPONENT);
+    const candidate = makeRelease("a".repeat(40), true, false, { "dist/db.js": compiledDb }, COMPONENT);
     const program = String.raw`
 import fcntl,importlib.util,io,json,os,pathlib,shutil,stat,sys
 P=pathlib.Path
 spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
 m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-root,host,archive,candidate=map(P,sys.argv[2:6]); previous_sha,candidate_sha,node,scenario,identity,fixtures=sys.argv[6:12]
+root,host,archive,candidate=map(P,sys.argv[2:6]); previous_sha,candidate_sha,node,scenario,identity=sys.argv[6:11]
 previous,candidate_commit="1"*40,"a"*40
 REQUIRED,BOT,INACTIVE="${REQUIRED}","${BOT}","${INACTIVE}"
 os.environ["AGENT_BRIDGE_ROLLOUT_TEST_ROOT"]=str(host)
@@ -2944,20 +2962,50 @@ snapshot.write_text(json.dumps({"schemaVersion":1,"environment":"guest-test","ru
 if scenario=="candidate-failure":
     os.environ["FAKE_FAIL_RECOVERY_START"]="1" # only the first resident start fails
 # Descriptor restore needs root: use the rollout fixture's existing sudo wrapper.
+# Real preparation writes root-owned receipts; substitute only the root identity
+# checks around the product function.
+PREPARE="""
+import os,runpy,sys
+from pathlib import Path
+helper=sys.argv[1]; args=sys.argv[2:]
+value=lambda flag: args[args.index(flag)+1]
+m=runpy.run_path(helper,run_name="fixture")
+os.chown=lambda *a,**k: None
+m["prepare_release_host_components"].__globals__["production_mode"]=lambda: True
+releases=Path(value("--release-root")); commit=value("--expected-commit")
+import json
+print(json.dumps(m["prepare_release_host_components"](releases,releases/commit,commit,Path(value("--current")))))
+"""
 actual_run=m.subprocess.run
 def restore_as_root(argv,*args,**kwargs):
+    if "--prepare-host-components" in argv:
+        argv=[argv[0],"-c",PREPARE,*argv[1:]]
     if any("managed_restore_backup_rows" in str(a) for a in argv):
         argv=[str(host/"bin/rollout-restore") if str(a).endswith("/scripts/rollout-restore.py") else a for a in argv]
     return actual_run(argv,*args,**kwargs)
 m.subprocess.run=restore_as_root
 fd=os.open(m.GUEST_ROLLOUT_LOCK,os.O_CREAT|os.O_RDWR,0o600); fcntl.flock(fd,fcntl.LOCK_EX)
-if fixtures=="stand-ins": # for the two open decisions only; no product code writes these
-    prepared=releases/".host-components-prepared"; prepared.mkdir(mode=0o700)
-    for commit in (previous,candidate_commit):
-        receipt_file=prepared/(commit+".json"); receipt_file.write_text(json.dumps({"schema_version":1,"commit":commit,"components":[]})); receipt_file.chmod(0o400)
-    for unit in ("agent-bridge-tmp-cleanup.service","agent-bridge-tmp-cleanup.timer"):
-        (host/"etc/systemd/system"/unit).write_text(P("systemd/"+unit).read_text().replace("BRIDGE_USER","agentbridge"))
-    (host/"cleanup-timer-enabled").touch(); (host/"cleanup-timer-active").touch()
+# Platform installs and enables the cleanup units from the staged release.
+for unit in ("agent-bridge-tmp-cleanup.service","agent-bridge-tmp-cleanup.timer"):
+    (host/"etc/systemd/system"/unit).write_text((releases/previous/"systemd"/unit).read_text().replace("BRIDGE_USER","agentbridge"))
+(host/"cleanup-timer-enabled").touch(); (host/"cleanup-timer-active").touch()
+os.environ["FIXTURE_COMPONENT_DIR"]=str(root)
+shared=etc/"agent-bridge-shared"; m.GUEST_SHARED_ENV=shared
+if scenario!="shared-env-missing":
+    shared.write_text(""); shared.chmod(0o600)
+refused={"previous-preparation-failure":"broken-1","candidate-preparation-failure":"broken-a","shared-env-missing":None}
+if scenario in refused:
+    MESSAGE={"previous-preparation-failure":"host component preparation","candidate-preparation-failure":"host component preparation","shared-env-missing":"shared environment"}
+    if refused[scenario]: (root/refused[scenario]).touch()
+    try: m.run_guest_transaction(candidate,candidate_commit,candidate_sha,snapshot,fd,stdin=io.StringIO(identity+"\n"))
+    except m.RolloutReceiptError as error: assert MESSAGE[scenario] in str(error),error
+    else: raise AssertionError("unprepared guest was admitted")
+    assert not (etc/"rollout-transaction/receipt.json").exists()
+    assert os.readlink(releases/"current")==previous
+    assert sorted((host/"active-units").read_text().split())==sorted(cohort)
+    actions=(host/"actions.log").read_text() if (host/"actions.log").exists() else ""
+    assert "systemctl:stop " not in actions and "systemctl:start " not in actions,actions
+    print("guest_forward_ok"); raise SystemExit
 result=m.run_guest_transaction(candidate,candidate_commit,candidate_sha,snapshot,fd,stdin=io.StringIO(identity+"\n"))
 expected=("rolled_back",previous) if scenario=="candidate-failure" else ("deployed",candidate_commit)
 assert (result["status"],result["activeCommit"])==expected,result
@@ -2965,13 +3013,18 @@ receipt=json.loads((etc/"rollout-transaction/receipt.json").read_text())
 assert receipt["phase"]=="accepted" and receipt["activeCommit"]==expected[1] and receipt["backupManifestSha256"],receipt
 assert probed==[expected[1]],probed
 assert sorted((host/"active-units").read_text().split())==sorted(cohort),(host/"active-units").read_text()
+log=(root/"component.log").read_text().split("\n")
+prepared=[line for line in log if line.startswith("prepare ")]
+assert prepared==["prepare 1","prepare a"],log
+for commit in (previous,candidate_commit):
+    assert stat.S_IMODE((releases/".host-components-prepared"/(commit+".json")).stat().st_mode)==0o400
 starts=[line for line in (host/"actions.log").read_text().splitlines() if line.startswith("systemctl:start ")]
 assert starts and not any(INACTIVE in line for line in starts),starts
 assert all(stat.S_IMODE(os.stat(db).st_mode)&0o600==0o600 for db in dbs)
 print("guest_forward_ok")
 `;
     const result = spawnSync("python3", ["-c", program, resolve(DEPLOYER), root, fixture.root, previous.archive, candidate.archive,
-      previous.releaseSha, candidate.releaseSha, process.execPath, scenario, identity, standIns ? "stand-ins" : "as-provisioned"], {
+      previous.releaseSha, candidate.releaseSha, process.execPath, scenario, identity], {
       encoding: "utf8", timeout: 90000, env: { ...process.env, AGENT_BRIDGE_RELEASE_STAGE_TEST: "1", PYTHONDONTWRITEBYTECODE: "1" },
     });
     expect(result.status, result.stdout + result.stderr).toBe(0);
@@ -2979,12 +3032,11 @@ print("guest_forward_ok")
   };
 
   it.each(["success", "candidate-failure", "inactive-unit"])("drives run_guest_transaction (%s)", (scenario) => {
-    drive(scenario, true);
+    drive(scenario);
   }, 120000);
 
-  // OPEN (#1593): who prepares guest host components, and whether guests carry
-  // the cleanup timer. Delete `.fails` and the stand-ins once both are decided.
-  it.fails("completes on a guest without stand-in component receipts or cleanup timer", () => {
-    drive("success", false);
-  }, 120000);
+  it.each(["previous-preparation-failure", "candidate-preparation-failure", "shared-env-missing"])(
+    "refuses before drain, with services running and no receipt (%s)", (scenario) => {
+      drive(scenario);
+    }, 120000);
 });

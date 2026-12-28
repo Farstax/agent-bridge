@@ -42,6 +42,7 @@ ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
 GUEST_ROLLOUT_LOCK = Path("/opt/.agent-bridge-release-transaction.lock")
 GUEST_BRIDGE_ENV = Path("/etc/agent-bridge/bridge.env")
 GUEST_DB_ROOT = Path("/var/lib/agent-bridge")
+GUEST_SHARED_ENV = Path("/etc/default/agent-bridge-shared")
 GUEST_DB_ROLES = {"interactive.sqlite":"interactive", "worker.sqlite":"shared", "health.sqlite":"health"}
 GUEST_UNIT_DATABASE = {unit:"interactive.sqlite" for unit in (
     "agent-bridge-bot.service", "agent-bridge-interactive.service", "agent-bridge-telegram.service",
@@ -1615,6 +1616,14 @@ def run_managed_component_helper(owner, helper: Path, arguments: list[str]) -> d
     return document
 
 
+def managed_component_owner(owner, candidate: str):
+    helper = owner.profile["release_root"] / candidate / "scripts/release-activate.py"
+    info = helper.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222:
+        raise RolloutReceiptError("invalid immutable host component helper")
+    return staging_module(helper)
+
+
 def verify_managed_prior_components(owner, previous: str, candidate: str):
     # Exact previously prepared active cohort, read-only. No repair/commit
     # fallback while admission is open or when abandoning an untouched drain.
@@ -1622,11 +1631,8 @@ def verify_managed_prior_components(owner, previous: str, candidate: str):
     profile = owner.profile
     root = profile["release_root"]
     current = profile["current"]
-    helper = root / candidate / "scripts/release-activate.py"
-    info = helper.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222:
-        raise RolloutReceiptError("invalid immutable host component helper")
-    activation = staging_module(helper)
+    activation = managed_component_owner(owner, candidate)
+    helper = Path(activation.__file__)
     try:
         prior_ids = activation.require_prepared_host_components(root, previous)
     except (OSError, RuntimeError, AttributeError, ValueError) as exc:
@@ -1640,16 +1646,38 @@ def verify_managed_prior_components(owner, previous: str, candidate: str):
     return activation
 
 
+def prepare_release_components(owner, activation, commit: str) -> None:
+    prepared = run_managed_component_helper(owner, Path(activation.__file__),
+                                           ["--expected-commit", commit, "--prepare-host-components"])
+    if prepared.get("status") != "prepared" or not isinstance(prepared.get("components"), list):
+        raise RolloutReceiptError("host component preparation is unverified")
+    if owner.uid == 0 and activation.require_prepared_host_components(owner.profile["release_root"], commit) != prepared["components"]:
+        raise RolloutReceiptError("host component preparation receipt changed")
+
+
+def prepare_guest_host_components(owner, previous: str, candidate: str) -> None:
+    # No earlier owner prepared this guest, so prepare both releases while it is
+    # online: recovery must be able to re-commit and start the previous one.
+    # Component activation publishes into the shared environment and preparation
+    # does not check it, so refuse here rather than after the drain.
+    try:
+        info = GUEST_SHARED_ENV.lstat()
+    except OSError as exc:
+        raise RolloutReceiptError("guest shared environment is unavailable") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o022:
+        raise RolloutReceiptError("unsafe guest shared environment")
+    activation = managed_component_owner(owner, candidate)
+    for commit in (previous, candidate):
+        prepare_release_components(owner, activation, commit)
+    if os.readlink(owner.profile["current"]) != previous:
+        raise RolloutReceiptError("managed component preparation changed active pointer")
+
+
 def prepare_managed_host_components(owner, previous: str, candidate: str) -> None:
     if previous == candidate:
         raise RolloutReceiptError("managed component preparation requires distinct target")
     activation = verify_managed_prior_components(owner, previous, candidate)
-    prepared = run_managed_component_helper(owner, Path(activation.__file__),
-                                           ["--expected-commit", candidate, "--prepare-host-components"])
-    if prepared.get("status") != "prepared" or not isinstance(prepared.get("components"), list):
-        raise RolloutReceiptError("candidate host component preparation is unverified")
-    if owner.uid == 0 and activation.require_prepared_host_components(owner.profile["release_root"], candidate) != prepared["components"]:
-        raise RolloutReceiptError("candidate host component preparation receipt changed")
+    prepare_release_components(owner, activation, candidate)
     if os.readlink(owner.profile["current"]) != previous:
         raise RolloutReceiptError("managed component preparation changed active pointer")
 
@@ -1856,7 +1884,9 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
     preflight = read_managed_db_preflight(owner, candidate_root, inventory)
     preflight["hostCapacity"] = admit_managed_capacity(owner, previous_root, candidate_root,
                                                        preflight["growth"], "host")
-    if "guestSnapshot" not in profile:
+    if "guestSnapshot" in profile:
+        prepare_guest_host_components(owner, previous, candidate)
+    else:
         prepare_managed_host_components(owner, previous, candidate)
     # Re-measure actual space after preparation; the existing formula must
     # reserve no second copy of already-prepared host component payloads.
