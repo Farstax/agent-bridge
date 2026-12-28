@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fcntl
 import hashlib
 import importlib.machinery
@@ -1926,7 +1927,11 @@ def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *,
 
 def verified_managed_containment_helpers(owner, receipt: dict, manifest: dict):
     profile = owner.profile
-    if owner.uid == 0:
+    if "guestSnapshot" in profile and profile["config"] == GUEST_BRIDGE_ENV:
+        # The guest has no handoff worker: its one held flock is the authority.
+        # outlive_guest_descendants() supplies the successor exclusion.
+        owner._require_lock()
+    elif owner.uid == 0:
         unit = manifest["ownerUnit"]
         if os.environ.get(DEPLOY_UNIT_ENV) != unit or not current_cgroup_has_unit(unit):
             raise RolloutReceiptError("managed containment requires exact handoff worker")
@@ -4448,6 +4453,24 @@ def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | 
     return f"deployed {commit} {archive_sha256}"
 
 
+@contextmanager
+def outlive_guest_descendants():
+    # Protected successors wait for the dead worker's cgroup to empty. The guest
+    # successor waits on the flock, which runtime-user tools and component
+    # installers never inherit: adopt any orphaned by a dead parent, and do not
+    # give up the lock until they have exited. PR_SET_CHILD_SUBREAPER = 36.
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:
+        raise RolloutReceiptError("guest rollout cannot adopt orphaned descendants")
+    try:
+        yield
+    finally:
+        while True:
+            try:
+                os.wait()
+            except ChildProcessError:
+                break
+
+
 def run_guest_transaction(
     archive: Path,
     candidate: str,
@@ -4474,7 +4497,8 @@ def run_guest_transaction(
         archive, None, datetime.now(timezone.utc), uid == 0, profile["values"]["environment"], RELEASE_STAGE_HELPER)
     if (verified_commit, verified_sha) != (candidate, artifact_sha256):
         raise RolloutReceiptError("guest release archive identity differs from request")
-    status = execute_managed_transaction(owner, archive, candidate, artifact_sha256, adoption_fd=lock_fd)
+    with outlive_guest_descendants():
+        status = execute_managed_transaction(owner, archive, candidate, artifact_sha256, adoption_fd=lock_fd)
     active = os.readlink(profile["current"]) if profile["current"].is_symlink() else None
     return {
         "status": status,
