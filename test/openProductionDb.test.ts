@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import { CURRENT_SCHEMA_VERSION, MigrationRequiredError, UnsupportedSchemaVersionError } from "../src/db/schema.js";
-import { DatabaseMissingError, openDb, openProductionDb } from "../src/db.js";
+import { assertDatabaseInstallationProvenance, DatabaseMissingError, openDb, openProductionDb } from "../src/db.js";
 import { openExecutionCapacityCoordinator } from "../src/executionCapacity.js";
 
 // Issue #135 Phase 4C.2: openProductionDb() is the strict, production-only
@@ -53,6 +53,35 @@ describe("Issue #135 Phase 4C.2: openProductionDb()", () => {
         installationId: "install-current",
         requireInstallationIdentity: true,
       })).toThrow(/installation provenance/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("checks exact installation provenance read-only across inactive roles without marking first boot", () => {
+    const dir = tempDir("readonly-provenance");
+    try {
+      const installationId = "1735d547-5246-4a5d-9415-464ce59674d9";
+      for (const [name, role] of [["interactive", "interactive"], ["worker", "shared"], ["health", "health"]] as const) {
+        const path = join(dir, name + ".sqlite");
+        const seeded = openDb(path, { databaseRole: role });
+        seeded.raw.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("agent_bridge_installation_id", installationId);
+        seeded.raw.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("agent_bridge_database_provenance", JSON.stringify({
+          schemaVersion: 1, source: "fresh-install", role, path, installationId,
+        }));
+        seeded.raw.pragma("wal_checkpoint(TRUNCATE)");
+        seeded.close();
+        const before = createHash("sha256").update(readFileSync(path)).digest("hex");
+        const readonly = new Database(path, { readonly: true, fileMustExist: true });
+        try {
+          expect(() => assertDatabaseInstallationProvenance(readonly, path, installationId, role)).not.toThrow();
+          expect(() => assertDatabaseInstallationProvenance(readonly, path, "wrong-id", role)).toThrow(/provenance/i);
+          expect(() => assertDatabaseInstallationProvenance(readonly, path + ".other", installationId, role)).toThrow(/provenance/i);
+          expect(() => assertDatabaseInstallationProvenance(readonly, path, installationId, "wrong-role")).toThrow(/provenance/i);
+          expect(readonly.prepare("SELECT value FROM settings WHERE key = ?").get("agent_bridge_first_boot_verified")).toBeUndefined();
+        } finally { readonly.close(); }
+        expect(createHash("sha256").update(readFileSync(path)).digest("hex")).toBe(before);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

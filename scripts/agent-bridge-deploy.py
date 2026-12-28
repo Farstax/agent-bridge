@@ -38,6 +38,29 @@ ROLLOUT_SAFETY_RESERVE_ENV = "AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES"
 DEPLOY_CGROUP_PARENT = Path("/sys/fs/cgroup/system.slice")
 DEPLOY_LOCK = Path("/run/lock/agent-bridge-deploy.lock")
 ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
+# The existing isolated guest owner has one fixed lock, not a protected pair.
+GUEST_ROLLOUT_LOCK = Path("/opt/.agent-bridge-release-transaction.lock")
+GUEST_BRIDGE_ENV = Path("/etc/agent-bridge/bridge.env")
+GUEST_DB_ROOT = Path("/var/lib/agent-bridge")
+GUEST_SHARED_ENV = Path("/etc/default/agent-bridge-shared")
+GUEST_DB_ROLES = {"interactive.sqlite":"interactive", "worker.sqlite":"shared", "health.sqlite":"health"}
+GUEST_UNIT_DATABASE = {unit:"interactive.sqlite" for unit in (
+    "agent-bridge-bot.service", "agent-bridge-interactive.service", "agent-bridge-telegram.service",
+    "agent-bridge-outward-capacity.service", "agent-bridge-discord-interactive.service",
+    "agent-bridge-slack-interactive.service",
+)}
+GUEST_UNIT_DATABASE.update({"agent-bridge-worker-bot.service":"worker.sqlite", "agent-bridge-health.service":"health.sqlite"})
+GUEST_RELEASE_ROOT = Path("/opt/agent-bridge/releases")
+GUEST_LOG_DIR = Path("/var/lib/agent-bridge-rollouts")
+GUEST_REQUIRED_UNIT = "agent-bridge-outward-capacity.service"
+GUEST_RETIRED_UNITS = frozenset(("agent-bridge-worker-bot.service", "agent-bridge-health.service"))
+GUEST_SNAPSHOT_MAX_BYTES = 65536
+GUEST_UUID_PATTERN = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+GUEST_SNAPSHOT_FIELDS = frozenset((
+    "schemaVersion", "environment", "runtimeUser", "nodeBin", "backupDir", "logDir",
+    "releaseRoot", "currentPointer", "releaseStageSha256", "units", "activeRestartCohort",
+    "databases", "roles", "primaryByUnit", "effectiveEnvironment",
+))
 RELEASE_STAGE_HELPER = Path("/usr/local/libexec/agent-bridge-release-stage")
 RELEASE_ACTIVATE_HELPER = Path("/usr/local/libexec/agent-bridge-release-activate")
 HANDOFF_ROOT = Path("/etc/agent-bridge/deploy-requests")
@@ -1052,6 +1075,18 @@ def validate_managed_associations(inventory: dict, profile: dict) -> None:
     units = profile["units"]
     primary, autonomy, resolving, auxiliary = (inventory[key] for key in
         ("primaryByUnit", "autonomyByUnit", "resolvingUnits", "auxiliaryUnits"))
+    # Only the fixed private guest profile admits known inactive roles.
+    # A present DB with no writer unit is still protected by the shared
+    # containment/backup inventory, never attributed to a fabricated unit.
+    guest = profile["config"] == GUEST_BRIDGE_ENV
+    unbound = {str(GUEST_DB_ROOT/name) for name in ("worker.sqlite", "health.sqlite")} if guest else set()
+    if guest and (
+            any(roles[path] != GUEST_DB_ROLES.get(Path(path).name) or Path(path).parent != GUEST_DB_ROOT for path in roles)
+            or not isinstance(primary,dict) or autonomy or auxiliary
+            or primary.get("agent-bridge-outward-capacity.service") != str(GUEST_DB_ROOT/"interactive.sqlite")
+            or any(unit not in GUEST_UNIT_DATABASE or path != str(GUEST_DB_ROOT/GUEST_UNIT_DATABASE[unit])
+                   for unit,path in primary.items())):
+        raise RolloutReceiptError("invalid fixed guest database associations")
     if (not all(isinstance(value, dict) for value in (primary, autonomy, resolving))
             or set(primary) != set(units) or not set(autonomy) <= set(units)
             or set(resolving) != set(roles)
@@ -1059,7 +1094,7 @@ def validate_managed_associations(inventory: dict, profile: dict) -> None:
             or any(not isinstance(path, str) or path not in roles or roles[path] != "interactive"
                    or primary[unit] == path for unit, path in autonomy.items())
             or any(resolving[path] != [unit for unit in units if primary[unit] == path or autonomy.get(unit) == path]
-                   or not resolving[path] for path in roles)):
+                   or (not resolving[path] and path not in unbound) for path in roles)):
         raise RolloutReceiptError("invalid managed database associations")
     if (not isinstance(auxiliary, list) or len(auxiliary) > 1
             or any(not isinstance(item, dict) or set(item) != {"unit", "parent", "enabled"}
@@ -1163,8 +1198,168 @@ def managed_readback_environment(owner) -> dict[str, str]:
     return environment
 
 
+def read_guest_stdin_identity(stream=None) -> str:
+    source = sys.stdin if stream is None else stream
+    raw = source.read(129)
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise RolloutReceiptError("guest installation identity must be valid ASCII UUID") from exc
+    if len(raw) > 128 or "\0" in raw:
+        raise RolloutReceiptError("guest installation identity invalid")
+    lines = [line for line in raw.splitlines() if line != ""]
+    if len(lines) != 1 or not receipt_matches(lines[0], GUEST_UUID_PATTERN):
+        raise RolloutReceiptError("guest installation identity invalid")
+    return lines[0]
+
+
+def read_guest_snapshot_file(path: Path, uid: int) -> tuple[bytes, dict]:
+    raw = read_trusted_bytes(path, uid, GUEST_SNAPSHOT_MAX_BYTES, private=True)
+    try:
+        document = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys)
+    except (UnicodeDecodeError, ValueError, RolloutReceiptError) as exc:
+        raise RolloutReceiptError("invalid guest rollout snapshot") from exc
+    if not isinstance(document, dict) or set(document) != GUEST_SNAPSHOT_FIELDS:
+        raise RolloutReceiptError("invalid guest rollout snapshot schema")
+    return raw, document
+
+
+def validate_guest_snapshot(raw: bytes, document: dict, installation_identity: str, *, snapshot_path: Path | None = None) -> dict:
+    if not receipt_matches(installation_identity, GUEST_UUID_PATTERN):
+        raise RolloutReceiptError("guest installation identity invalid")
+    if type(document.get("schemaVersion")) is not int or document["schemaVersion"] != 1:
+        raise RolloutReceiptError("unsupported guest rollout snapshot version")
+    environment = document["environment"]
+    runtime_user = document["runtimeUser"]
+    if not isinstance(environment, str) or not TOKEN.fullmatch(environment):
+        raise RolloutReceiptError("invalid guest rollout environment")
+    if not isinstance(runtime_user, str) or not USERNAME.fullmatch(runtime_user) or runtime_user == "root":
+        raise RolloutReceiptError("managed runtime account must exist and be nonroot")
+    if os.geteuid() == 0:
+        try:
+            account = pwd.getpwnam(runtime_user)
+        except (KeyError, OSError) as exc:
+            raise RolloutReceiptError("managed runtime account must exist and be nonroot") from exc
+        if account.pw_uid <= 0:
+            raise RolloutReceiptError("managed runtime account must exist and be nonroot")
+    if not isinstance(document["releaseStageSha256"], str) or not SHA256.fullmatch(document["releaseStageSha256"]):
+        raise RolloutReceiptError("invalid guest release stage helper pin")
+    for field in ("nodeBin", "backupDir", "logDir", "releaseRoot", "currentPointer"):
+        value = document[field]
+        if not isinstance(value, str) or not os.path.isabs(value) or any(c.isspace() for c in value):
+            raise RolloutReceiptError("noncanonical guest rollout path")
+    release_root = Path(document["releaseRoot"])
+    current = Path(document["currentPointer"])
+    if os.geteuid() == 0 and (release_root != GUEST_RELEASE_ROOT or Path(document["logDir"]) != GUEST_LOG_DIR):
+        raise RolloutReceiptError("guest rollout paths differ from fixed profile")
+    if current != release_root / "current":
+        raise RolloutReceiptError("invalid fixed guest release layout")
+    for value in (document["nodeBin"], document["backupDir"], document["logDir"], document["releaseRoot"]):
+        if os.path.realpath(value) != value:
+            raise RolloutReceiptError("noncanonical guest rollout path")
+    units = document["units"]
+    cohort = document["activeRestartCohort"]
+    databases = document["databases"]
+    roles = document["roles"]
+    primary_by_unit = document["primaryByUnit"]
+    effective_env = document["effectiveEnvironment"]
+    if (not isinstance(units, list) or not units or any(not isinstance(u, str) for u in units)
+            or len(set(units)) != len(units) or GUEST_REQUIRED_UNIT not in units
+            or any(u in GUEST_RETIRED_UNITS or u not in GUEST_UNIT_DATABASE for u in units)):
+        raise RolloutReceiptError("invalid guest rollout unit inventory")
+    if (not isinstance(cohort, list) or any(not isinstance(u, str) for u in cohort)
+            or len(set(cohort)) != len(cohort) or not set(cohort) <= set(units)
+            or GUEST_REQUIRED_UNIT not in cohort):
+        raise RolloutReceiptError("invalid guest active restart cohort")
+    if (not isinstance(databases, list) or not databases or any(not isinstance(p, str) for p in databases)
+            or len(set(databases)) != len(databases)
+            or str(GUEST_DB_ROOT / "interactive.sqlite") not in databases
+            or any(Path(p).parent != GUEST_DB_ROOT or Path(p).name not in GUEST_DB_ROLES for p in databases)):
+        raise RolloutReceiptError("invalid guest rollout database inventory")
+    if (not isinstance(roles, dict) or set(roles) != set(databases)
+            or any(roles[p] != GUEST_DB_ROLES[Path(p).name] for p in databases)):
+        raise RolloutReceiptError("invalid guest database role mapping")
+    if (not isinstance(primary_by_unit, dict) or set(primary_by_unit) != set(units)
+            or any(primary_by_unit[u] != str(GUEST_DB_ROOT / GUEST_UNIT_DATABASE[u]) for u in units)):
+        raise RolloutReceiptError("invalid guest unit database mapping")
+    if not isinstance(effective_env, dict):
+        raise RolloutReceiptError("invalid guest effective environment")
+    snapshot_sha256 = hashlib.sha256(raw).hexdigest()
+    identity_sha256 = hashlib.sha256(installation_identity.encode()).hexdigest()
+    values = {
+        "release_root": str(release_root),
+        "current_pointer": str(current),
+        "environment": environment,
+        "runtime_user": runtime_user,
+        "node_bin": document["nodeBin"],
+        "backup_dir": document["backupDir"],
+        "log_dir": document["logDir"],
+        "release_stage_sha256": document["releaseStageSha256"],
+    }
+    config_sha256 = digest(GUEST_BRIDGE_ENV)
+    profile = {
+        "config": GUEST_BRIDGE_ENV,
+        "configSha256": config_sha256,
+        "values": values,
+        "units": list(units),
+        "databases": list(databases),
+        "release_root": release_root,
+        "current": current,
+        "installationIdentity": installation_identity,
+        "installationIdentitySha256": identity_sha256,
+        "guestSnapshot": {
+            "projectionSha256": snapshot_sha256,
+            "activeRestartCohort": list(cohort),
+            "roles": dict(roles),
+            "primaryByUnit": dict(primary_by_unit),
+            "effectiveEnvironment": dict(effective_env),
+        },
+        "guestSnapshotSha256": snapshot_sha256,
+        "guestSnapshotPath": snapshot_path,
+    }
+    return profile
+
+
+def read_guest_inventory_from_snapshot(owner, *, contained_roles: list[dict] | None = None, recovery: bool = False) -> dict:
+    profile = owner.profile
+    snapshot = profile["guestSnapshot"]
+    role_by_path = snapshot["roles"]
+    primary_by_unit = dict(snapshot["primaryByUnit"])
+    resolved = {path: [unit for unit in profile["units"] if primary_by_unit[unit] == path] for path in profile["databases"]}
+    if contained_roles is not None:
+        validate_transaction_inventory(profile, contained_roles, profile["units"], recovery=True)
+        for role in contained_roles:
+            path = Path(role["path"])
+            if not recovery and (stat.S_IMODE(path.lstat().st_mode) != 0 or stat.S_IMODE(path.parent.lstat().st_mode) != role["parentMode"]):
+                raise RolloutReceiptError("managed forward inventory is not contained")
+        roles = [{**role, "role": role_by_path[role["path"]]} for role in contained_roles]
+    else:
+        roles = []
+        for index, path in enumerate(profile["databases"]):
+            source = Path(path)
+            database, parent = source.lstat(), source.parent.lstat()
+            roles.append({
+                "databaseIndex": index, "role": role_by_path[path], "path": path,
+                "mode": stat.S_IMODE(database.st_mode), "databaseUid": database.st_uid, "databaseGid": database.st_gid,
+                "parentDevice": parent.st_dev, "parentInode": parent.st_ino, "parentMode": stat.S_IMODE(parent.st_mode),
+                "parentUid": parent.st_uid, "parentGid": parent.st_gid,
+            })
+        if not all(valid_role(role) for role in roles):
+            raise RolloutReceiptError("invalid managed physical inventory")
+        validate_transaction_inventory(profile, roles, profile["units"])
+    inventory = {
+        "roles": roles, "resolvingUnits": resolved, "primaryByUnit": primary_by_unit,
+        "autonomyByUnit": {}, "auxiliaryUnits": [],
+    }
+    validate_managed_associations(inventory, profile)
+    return inventory
+
+
 def read_managed_inventory(owner, previous_root: Path, candidate_root: Path, *, contained_roles: list[dict] | None = None, recovery: bool = False) -> dict:
     profile = owner.profile
+    if "guestSnapshot" in profile:
+        return read_guest_inventory_from_snapshot(owner, contained_roles=contained_roles, recovery=recovery)
     managed_inventory_source(previous_root)
     helper = managed_inventory_source(candidate_root)
     log_dir = Path(profile["values"]["log_dir"])
@@ -1261,6 +1456,58 @@ def managed_db_args(inventory: dict) -> list[str]:
     for role in roles:
         args.extend(("--database-role", f'{role["path"]}={role["role"]}'))
     return args
+
+
+def verify_guest_readable_database_provenance(owner, release: Path, inventory: dict) -> None:
+    # The caller has already verified the exact immutable release. Reuse the
+    # production startup's read-only comparator, without first-boot writes,
+    # exposing UUID in argv, or giving runtime children the root lock FD.
+    profile = owner.profile
+    identity = profile.get("installationIdentity")
+    if (profile["config"] != GUEST_BRIDGE_ENV
+            or not receipt_matches(identity,r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")):
+        raise RolloutReceiptError("guest installation provenance unavailable")
+    owner._require_lock()
+    validate_transaction_inventory(profile,inventory["roles"],profile["units"])
+    validate_managed_associations(inventory,profile)
+    environment = managed_readback_environment(owner)
+    environment["AGENT_BRIDGE_INSTALLATION_ID"] = identity
+    runtime = profile["values"]["runtime_user"]
+    runuser = "/usr/sbin/runuser"
+    if owner.uid == 0:
+        if pwd.getpwnam(runtime).pw_uid <= 0:
+            raise RolloutReceiptError("guest provenance runtime user is unverified")
+    else:
+        test_root = environment.get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT")
+        if not test_root:
+            raise RolloutReceiptError("guest provenance readback requires root")
+        runuser = str(Path(test_root)/"bin/runuser")
+    entry = release/"dist/db.js"
+    info = entry.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222
+            or Path(os.path.realpath(entry)) != entry):
+        raise RolloutReceiptError("guest compiled provenance helper is unverified")
+    program = """
+import Database from "better-sqlite3";
+import { assertDatabaseInstallationProvenance } from "./dist/db.js";
+const argv=process.argv.slice(1);
+if (!argv.length || argv.length % 2) process.exit(2);
+for (let i=0;i<argv.length;i+=2) {
+  const raw=new Database(argv[i],{readonly:true,fileMustExist:true});
+  try { assertDatabaseInstallationProvenance(raw,argv[i],process.env.AGENT_BRIDGE_INSTALLATION_ID,argv[i+1]); }
+  finally { raw.close(); }
+}
+"""
+    args = [part for role in inventory["roles"] for part in (role["path"],role["role"])]
+    try:
+        result = subprocess.run([runuser,"--user",runtime,"--",profile["values"]["node_bin"],
+                                 "--input-type=module","-e",program,*args],
+                                cwd=release,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                timeout=30,check=False)
+    except (OSError,subprocess.SubprocessError) as exc:
+        raise RolloutReceiptError("guest database provenance unverified") from exc
+    if result.returncode:
+        raise RolloutReceiptError("guest database provenance unverified")
 
 
 def read_managed_db_preflight(owner, candidate_root: Path, inventory: dict) -> dict:
@@ -1369,6 +1616,14 @@ def run_managed_component_helper(owner, helper: Path, arguments: list[str]) -> d
     return document
 
 
+def managed_component_owner(owner, candidate: str):
+    helper = owner.profile["release_root"] / candidate / "scripts/release-activate.py"
+    info = helper.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222:
+        raise RolloutReceiptError("invalid immutable host component helper")
+    return staging_module(helper)
+
+
 def verify_managed_prior_components(owner, previous: str, candidate: str):
     # Exact previously prepared active cohort, read-only. No repair/commit
     # fallback while admission is open or when abandoning an untouched drain.
@@ -1376,11 +1631,8 @@ def verify_managed_prior_components(owner, previous: str, candidate: str):
     profile = owner.profile
     root = profile["release_root"]
     current = profile["current"]
-    helper = root / candidate / "scripts/release-activate.py"
-    info = helper.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o222:
-        raise RolloutReceiptError("invalid immutable host component helper")
-    activation = staging_module(helper)
+    activation = managed_component_owner(owner, candidate)
+    helper = Path(activation.__file__)
     try:
         prior_ids = activation.require_prepared_host_components(root, previous)
     except (OSError, RuntimeError, AttributeError, ValueError) as exc:
@@ -1394,23 +1646,68 @@ def verify_managed_prior_components(owner, previous: str, candidate: str):
     return activation
 
 
+def prepare_release_components(owner, activation, commit: str) -> None:
+    prepared = run_managed_component_helper(owner, Path(activation.__file__),
+                                           ["--expected-commit", commit, "--prepare-host-components"])
+    if prepared.get("status") != "prepared" or not isinstance(prepared.get("components"), list):
+        raise RolloutReceiptError("host component preparation is unverified")
+    if owner.uid == 0 and activation.require_prepared_host_components(owner.profile["release_root"], commit) != prepared["components"]:
+        raise RolloutReceiptError("host component preparation receipt changed")
+
+
+def prepare_guest_host_components(owner, previous: str, candidate: str) -> None:
+    # No earlier owner prepared this guest, so prepare both releases while it is
+    # online: recovery must be able to re-commit and start the previous one.
+    # Component activation publishes into the shared environment and preparation
+    # does not check it, so refuse here rather than after the drain.
+    try:
+        info = GUEST_SHARED_ENV.lstat()
+    except OSError as exc:
+        raise RolloutReceiptError("guest shared environment is unavailable") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != owner.uid or info.st_mode & 0o022:
+        raise RolloutReceiptError("unsafe guest shared environment")
+    activation = managed_component_owner(owner, candidate)
+    for commit in (previous, candidate):
+        prepare_release_components(owner, activation, commit)
+    if os.readlink(owner.profile["current"]) != previous:
+        raise RolloutReceiptError("managed component preparation changed active pointer")
+
+
 def prepare_managed_host_components(owner, previous: str, candidate: str) -> None:
     if previous == candidate:
         raise RolloutReceiptError("managed component preparation requires distinct target")
     activation = verify_managed_prior_components(owner, previous, candidate)
-    prepared = run_managed_component_helper(owner, Path(activation.__file__),
-                                           ["--expected-commit", candidate, "--prepare-host-components"])
-    if prepared.get("status") != "prepared" or not isinstance(prepared.get("components"), list):
-        raise RolloutReceiptError("candidate host component preparation is unverified")
-    if owner.uid == 0 and activation.require_prepared_host_components(owner.profile["release_root"], candidate) != prepared["components"]:
-        raise RolloutReceiptError("candidate host component preparation receipt changed")
+    prepare_release_components(owner, activation, candidate)
     if os.readlink(owner.profile["current"]) != previous:
         raise RolloutReceiptError("managed component preparation changed active pointer")
 
 
 def require_sentinel_absent(path: Path) -> None:
-    try: path.lstat()
-    except FileNotFoundError: return
+    # Absence counts only inside one held, private directory that is still the
+    # named one after the lookup. A missing or swapped parent proves nothing.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = None
+    try:
+        fd = os.open(path.anchor, flags)
+        for part in path.parent.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        held = os.fstat(fd)
+        if not transaction_trusted(held, os.geteuid(), stat.S_ISDIR):
+            raise RolloutReceiptError("legacy rollout sentinel directory unverified")
+        try:
+            os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            named = os.lstat(path.parent)
+            if (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino):
+                return
+            raise RolloutReceiptError("legacy rollout sentinel directory unverified")
+    except OSError as exc:
+        raise RolloutReceiptError("legacy rollout sentinel directory unverified") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
     raise RolloutReceiptError("legacy rollout sentinel prevents managed admission")
 
 
@@ -1507,14 +1804,19 @@ def abandon_untouched_drain(owner, receipt: dict) -> None:
         raise RolloutReceiptError("managed drain previous artifact changed")
     verified_receipt_candidate(profile, receipt)
     require_legacy_fences_clear(owner, previous)
-    verify_managed_prior_components(owner, previous, receipt["candidateCommit"])
+    if "guestSnapshot" not in profile:
+        verify_managed_prior_components(owner, previous, receipt["candidateCommit"])
     systemctl = "/usr/bin/systemctl"
     if owner.uid != 0:
         test_root = managed_readback_environment(owner).get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT")
         if not test_root:
             raise RolloutReceiptError("managed drain readback requires root")
         systemctl = str(Path(test_root) / "bin/systemctl")
-    readiness_units = [*profile["units"], *(item["unit"] for item in manifest["auxiliaryUnits"] if item["enabled"])]
+    readiness_units = (
+        list(profile["guestSnapshot"]["activeRestartCohort"])
+        if "guestSnapshot" in profile
+        else [*profile["units"], *(item["unit"] for item in manifest["auxiliaryUnits"] if item["enabled"])]
+    )
     if not read_release_units_health(profile["current"], previous, readiness_units, systemctl):
         raise RolloutReceiptError("managed untouched drain previous readiness unverified")
     reprove_managed_effective_inventory(owner, receipt, manifest)
@@ -1563,7 +1865,7 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
         raise RolloutReceiptError("previous commit mismatch")
     if previous == candidate:
         raise RolloutReceiptError("same target requires readiness integration")
-    previous_artifact = verify_prior_helper_cohort(profile, previous, require_installed=old is None)
+    previous_artifact = verify_prior_helper_cohort(profile, previous, require_installed=(old is None and "guestSnapshot" not in profile))
     previous_root = profile["release_root"] / previous
     managed_containment_source(previous_root)
     owner._require_lock()
@@ -1577,16 +1879,23 @@ def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_s
     managed_containment_source(candidate_root)
     inventory = read_managed_inventory(owner, previous_root, candidate_root)
     desk = read_protected_desk_binding(owner, candidate_root, inventory)
+    if "guestSnapshot" in profile:
+        verify_guest_readable_database_provenance(owner, candidate_root, inventory)
     preflight = read_managed_db_preflight(owner, candidate_root, inventory)
     preflight["hostCapacity"] = admit_managed_capacity(owner, previous_root, candidate_root,
                                                        preflight["growth"], "host")
-    prepare_managed_host_components(owner, previous, candidate)
+    if "guestSnapshot" in profile:
+        prepare_guest_host_components(owner, previous, candidate)
+    else:
+        prepare_managed_host_components(owner, previous, candidate)
     # Re-measure actual space after preparation; the existing formula must
     # reserve no second copy of already-prepared host component payloads.
     preflight["finalCapacity"] = admit_managed_capacity(owner, previous_root, candidate_root,
                                                         preflight["growth"], "final")
     if digest(profile["config"]) != profile["configSha256"] or os.readlink(profile["current"]) != previous:
         raise RolloutReceiptError("managed rollout profile changed during preparation")
+    if profile.get("guestSnapshotPath") is not None and digest(profile["guestSnapshotPath"]) != profile["guestSnapshotSha256"]:
+        raise RolloutReceiptError("guest rollout snapshot changed during preparation")
     return {"previousCommit": previous, "previousArtifactSha256": previous_artifact,
             "candidateCommit": candidate, "artifactSha256": artifact_sha256, **inventory, "protectedDeskRuntime": desk, "preflight": preflight}
 
@@ -1611,6 +1920,8 @@ def reprove_managed_effective_inventory(owner, receipt: dict, manifest: dict, *,
         raise RolloutReceiptError("managed effective inventory changed")
     if read_protected_desk_binding(owner, root / receipt["candidateCommit"], actual) != manifest["protectedDeskRuntime"]:
         raise RolloutReceiptError("managed protected Desk runtime changed")
+    if profile.get("guestSnapshotPath") is not None and digest(profile["guestSnapshotPath"]) != profile["guestSnapshotSha256"]:
+        raise RolloutReceiptError("guest rollout snapshot changed")
 
 
 def verified_managed_containment_helpers(owner, receipt: dict, manifest: dict):
@@ -1694,6 +2005,23 @@ def contain_managed_transaction(owner):
     return restore_owner
 
 
+@contextmanager
+def managed_runtime_lock_fds(owner):
+    # The existing private Bash ABI carries two numeric descriptors solely
+    # for inheritance and close-before-runuser. The guest still owns exactly
+    # one flock OFD; its temporary alias is not a second lock or authority.
+    owner._require_lock()
+    fds = tuple(fd for _, fd in owner.locked)
+    if owner.profile["config"] != GUEST_BRIDGE_ENV:
+        yield fds
+        return
+    duplicate = os.dup(fds[0])
+    try:
+        yield (fds[0], duplicate)
+    finally:
+        os.close(duplicate)
+
+
 def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boundary: str | None = None, previous: bool = False) -> None:
     receipt = owner.read()
     required = {"checkpoint": ("contained",), "migrate": ("switching",),
@@ -1719,18 +2047,17 @@ def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boun
         validate_transaction_inventory(profile, manifest["roles"], manifest["units"])
     elif any(stat.S_IMODE(Path(path).lstat().st_mode) != 0 for path in profile["databases"]):
         raise RolloutReceiptError("managed offline database not contained")
-    owner._require_lock()
-    fds = tuple(fd for _, fd in owner.locked)
-    args = [
-        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_offline_database_phase "$@"',
-        "bash", str(helper), phase, manifest["artifactDir"], str(project), str(restore), manifest["modeRecord"],
-        profile["values"]["runtime_user"], profile["values"]["node_bin"], *map(str,fds),
-        str(len(profile["databases"])), *profile["databases"], *([boundary] if boundary else []), *managed_db_args(manifest),
-    ]
-    try:
-        result = subprocess.run(args, env=managed_readback_environment(owner), check=False, pass_fds=fds)
-    except (OSError, subprocess.SubprocessError):
-        raise SystemExit("managed database tool outcome uncertain; closed receipt retained for successor")
+    with managed_runtime_lock_fds(owner) as fds:
+        args = [
+            "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_offline_database_phase "$@"',
+            "bash", str(helper), phase, manifest["artifactDir"], str(project), str(restore), manifest["modeRecord"],
+            profile["values"]["runtime_user"], profile["values"]["node_bin"], *map(str,fds),
+            str(len(profile["databases"])), *profile["databases"], *([boundary] if boundary else []), *managed_db_args(manifest),
+        ]
+        try:
+            result = subprocess.run(args, env=managed_readback_environment(owner), check=False, pass_fds=fds)
+        except (OSError, subprocess.SubprocessError):
+            raise SystemExit("managed database tool outcome uncertain; closed receipt retained for successor")
     if result.returncode < 0 or result.returncode >= 128:
         raise SystemExit("managed database tool outcome uncertain; closed receipt retained for successor")
     if result.returncode:
@@ -1797,8 +2124,9 @@ def backup_managed_transaction(owner, restore_owner) -> None:
     require_managed_original_modes(owner, manifest, restore_owner)
     checkpoint_managed_transaction(owner, restore_owner)
     owner._require_lock()
+    guest = profile["config"] == GUEST_BRIDGE_ENV
     restore_owner.backup_databases(manifest["backupManifest"], manifest["backupSet"], manifest["modeRecord"],
-                                   owner.locked[1][1], databases)
+                                   owner.locked[-1][1], databases, **({"guest": True} if guest else {}))
     # The actual helper verifies byte hashes, source identity and backup
     # metadata, then fsyncs the complete TSV. Bind its rows to the earlier
     # precontainment authority (rather than rehashing all payloads again).
@@ -1835,17 +2163,32 @@ PROTECTED_DESK_REQUIRED = frozenset((
 
 
 def validate_protected_desk_binding(binding, profile, inventory):
-    if (not isinstance(binding, dict) or set(binding) != {"projectionSha256","platformArtifact","uid","gid","environment"}
-            or not all(receipt_matches(binding[key],r"[0-9a-f]{64}") for key in ("projectionSha256","platformArtifact"))
+    guest = profile["config"] == GUEST_BRIDGE_ENV
+    identity_field = "installationIdentitySha256" if guest else "platformArtifact"
+    if (not isinstance(binding, dict) or set(binding) != {"projectionSha256",identity_field,"uid","gid","environment"}
+            or not all(receipt_matches(binding[key],r"[0-9a-f]{64}") for key in ("projectionSha256",identity_field))
             or any(type(binding[key]) is not int or binding[key] <= 0 for key in ("uid","gid"))):
         raise RolloutReceiptError("invalid protected Desk binding")
+    required = PROTECTED_DESK_REQUIRED
+    allowed = required | set(PROTECTED_DESK_INHERITED)
+    if guest:
+        identity = profile.get("installationIdentity")
+        if (not receipt_matches(identity,r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+                or hashlib.sha256(identity.encode()).hexdigest() != binding[identity_field]):
+            raise RolloutReceiptError("guest installation provenance binding changed")
+        # The host installation UUID is never persisted in a new guest
+        # authority file, passed in the probe argv, or supplied to providers.
+        required = (required - {"AGENT_BRIDGE_INSTALLATION_ID"}) | {"BRIDGE_EXECUTION_MODE"}
+        allowed = (allowed - {"AGENT_BRIDGE_INSTALLATION_ID"})
     env = binding["environment"]
-    if (not isinstance(env,dict) or not PROTECTED_DESK_REQUIRED <= set(env)
-            or not set(env) <= PROTECTED_DESK_REQUIRED | set(PROTECTED_DESK_INHERITED)
+    if (not isinstance(env,dict) or not required <= set(env)
+            or not set(env) <= allowed
             or any(not isinstance(value,str) or len(value)>4096 or any(char in value for char in ("\0","\r","\n")) for value in env.values())
-            or not all(env[key] for key in PROTECTED_DESK_REQUIRED)
+            or not all(env[key] for key in required)
             or env["BRIDGE_PROJECT_DIR"] != env["BRIDGE_ACP_WORKSPACE_ROOT"]
-            or env["DB_PATH"] != inventory["primaryByUnit"].get("agent-bridge-bot.service")
+            or env["DB_PATH"] != inventory["primaryByUnit"].get("agent-bridge-outward-capacity.service" if guest else "agent-bridge-bot.service")
+            or (guest and (env["BRIDGE_PROJECT_DIR"] != "/apps" or env["DB_PATH"] != str(GUEST_DB_ROOT/"interactive.sqlite")
+                           or env["BRIDGE_EXECUTION_MODE"] != "trusted"))
             or env["NODE_BIN"] != profile["values"]["node_bin"]
             or env["BRIDGE_CURRENT_RELEASE_DIR"] != str(profile["current"])):
         raise RolloutReceiptError("protected Desk runtime differs from managed profile")
@@ -2024,11 +2367,25 @@ def first_adoption_guard(archive: Path, commit: str, sha256: str):
 
 
 def read_protected_desk_binding(owner, release: Path, inventory: dict) -> dict:
+    profile = owner.profile
+    if "guestSnapshot" in profile:
+        owner._require_lock()
+        account = pwd.getpwnam(profile["values"]["runtime_user"])
+        if account.pw_uid <= 0 or account.pw_gid <= 0:
+            raise RolloutReceiptError("managed runtime account must exist and be nonroot")
+        snapshot = profile["guestSnapshot"]
+        binding = {
+            "projectionSha256": snapshot["projectionSha256"],
+            "installationIdentitySha256": profile["installationIdentitySha256"],
+            "uid": account.pw_uid,
+            "gid": account.pw_gid,
+            "environment": dict(snapshot["effectiveEnvironment"]),
+        }
+        return validate_protected_desk_binding(binding, profile, inventory)
     if owner.uid != 0:
         raise RolloutReceiptError("protected Desk projection requires root")
     owner._require_lock()
     pin, artifact, inputs, selected = read_pinned_protected_desk_projection()
-    profile = owner.profile
     account = pwd.getpwnam(profile["values"]["runtime_user"])
     result = subprocess.run(["/usr/bin/systemctl","show","agent-bridge-bot.service","--property=User","--property=Group"],
                             capture_output=True,text=True,timeout=5,check=False,env=managed_readback_environment(owner))
@@ -2171,7 +2528,7 @@ def verify_managed_protected_desk(owner) -> None:
     capacity_status = subprocess.run(["/usr/bin/systemctl","is-active","--quiet","agent-bridge-outward-capacity.service"],
                                      env={"PATH":"/usr/bin:/bin"},timeout=5,check=False).returncode
     capacity = capacity_status==0
-    if capacity_status not in (0,3,4) or capacity != ("agent-bridge-outward-capacity.service" in manifest["units"]):
+    if capacity_status not in (0,3,4) or capacity != ("agent-bridge-outward-capacity.service" in managed_resident_units(profile, manifest["units"])):
         raise RolloutReceiptError("private protected ACP capacity owner unverified")
     run_private_protected_initialize(release,fingerprint,receipt["transactionId"],manifest["protectedDeskRuntime"],identity,capacity)
     if owner.read_with_fingerprint()!=(receipt,fingerprint) or os.readlink(profile["current"])!=active:
@@ -2179,22 +2536,32 @@ def verify_managed_protected_desk(owner) -> None:
     reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=active,modes="original")
 
 
+def managed_resident_units(profile: dict, units: list[str]) -> list[str]:
+    # A guest may hold installed but inactive units. They are contained with the
+    # rest, but only Platform's active restart cohort is started and checked.
+    return list(profile["guestSnapshot"]["activeRestartCohort"]) if "guestSnapshot" in profile else units
+
+
 def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper: Path, restore_owner,
                                     phase: str, *, previous: bool = False) -> subprocess.CompletedProcess:
     profile = owner.profile
     auxiliary = manifest["auxiliaryUnits"]
-    fds = tuple(fd for _, fd in owner.locked)
     root = profile["release_root"]
-    owner._require_lock()
-    return subprocess.run([
-        "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_candidate_start "$@"',
-        "bash", str(helper), phase, manifest["artifactDir"], str(root / receipt["previousCommit" if previous else "candidateCommit"]),
-        str(root / receipt["previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
-        str(restore_owner.__file__), manifest["modeRecord"],
-        auxiliary[0]["unit"] if auxiliary else "", "1" if auxiliary and auxiliary[0]["enabled"] else "0",
-        *map(str, fds), str(len(profile["units"])), *profile["units"], *profile["databases"],
-    ], env=managed_readback_environment(owner), check=False, capture_output=True, text=True,
-        pass_fds=fds)
+    units = managed_resident_units(profile, profile["units"])
+    environment = managed_readback_environment(owner)
+    environment.pop("AGENT_BRIDGE_ROLLOUT_GUEST", None)
+    if "guestSnapshot" in profile:
+        environment["AGENT_BRIDGE_ROLLOUT_GUEST"] = "1"
+    with managed_runtime_lock_fds(owner) as fds:
+        return subprocess.run([
+            "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_candidate_start "$@"',
+            "bash", str(helper), phase, manifest["artifactDir"], str(root / receipt["previousCommit" if previous else "candidateCommit"]),
+            str(root / receipt["previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
+            str(restore_owner.__file__), manifest["modeRecord"],
+            auxiliary[0]["unit"] if auxiliary else "", "1" if auxiliary and auxiliary[0]["enabled"] else "0",
+            *map(str, fds), str(len(units)), *units, *profile["databases"],
+        ], env=environment, check=False, capture_output=True, text=True,
+            pass_fds=fds)
 
 
 def migrate_and_start_managed_candidate(owner, restore_owner) -> str:
@@ -2357,7 +2724,8 @@ def managed_release_health(owner, manifest: dict, active: str) -> bool:
         if not test_root:
             raise RolloutReceiptError("managed readiness requires root")
         systemctl = str(Path(test_root) / "bin/systemctl")
-    units = [*manifest["units"], *(item["unit"] for item in manifest["auxiliaryUnits"] if item["enabled"])]
+    units = [*managed_resident_units(owner.profile, manifest["units"]),
+             *(item["unit"] for item in manifest["auxiliaryUnits"] if item["enabled"])]
     return read_release_units_health(owner.profile["current"], active, units, systemctl)
 
 
@@ -2454,14 +2822,17 @@ def require_managed_noop(owner, commit: str, artifact_sha256: str) -> None:
     profile = owner.profile
     if current and (current["phase"] != "accepted" or current["activeCommit"] != commit):
         raise RolloutReceiptError("managed current acceptance unverified")
-    artifact = verify_prior_helper_cohort(profile, commit, require_installed=current is None)
+    artifact = verify_prior_helper_cohort(profile, commit, require_installed=(current is None and "guestSnapshot" not in profile))
     if artifact != artifact_sha256 or os.readlink(profile["current"]) != commit:
         raise RolloutReceiptError("managed current artifact changed")
     root = profile["release_root"] / commit
     managed_containment_source(root)
     require_legacy_fences_clear(owner, commit)
     inventory = read_managed_inventory(owner, root, root)
-    verify_managed_prior_components(owner, commit, commit)
+    if "guestSnapshot" in profile:
+        verify_guest_readable_database_provenance(owner, root, inventory)
+    else:
+        verify_managed_prior_components(owner, commit, commit)
     if not managed_release_health(owner, {**inventory, "units": profile["units"]}, commit):
         raise RolloutReceiptError("managed current readiness unverified")
 
@@ -2636,9 +3007,14 @@ def no_duplicate_keys(pairs):
         result[key]=value
     return result
 
-def require_rollout_lock_identity(parent: Path, locked: tuple, uid: int) -> None:
-    if tuple(path for path, _ in locked) != (DEPLOY_LOCK, ROLLOUT_LOCK):
-        raise RolloutReceiptError("both exact rollout locks required in order")
+def require_rollout_lock_identity(parent: Path, locked: tuple, uid: int, *, guest: bool = False) -> None:
+    expected = (GUEST_ROLLOUT_LOCK,) if guest else (DEPLOY_LOCK, ROLLOUT_LOCK)
+    if tuple(path for path, _ in locked) != expected:
+        raise RolloutReceiptError("exact guest rollout lock required" if guest else "both exact rollout locks required in order")
+    if guest and (parent != GUEST_BRIDGE_ENV.parent
+            or not transaction_trusted(GUEST_ROLLOUT_LOCK.parent.lstat(), uid, stat.S_ISDIR)
+            or Path(os.path.realpath(GUEST_ROLLOUT_LOCK.parent)) != GUEST_ROLLOUT_LOCK.parent):
+        raise RolloutReceiptError("unsafe fixed guest lock parent")
     if not transaction_trusted(parent.lstat(), uid, stat.S_ISDIR):
         raise RolloutReceiptError("unsafe receipt parent")
     for path, fd in locked:
@@ -2647,6 +3023,8 @@ def require_rollout_lock_identity(parent: Path, locked: tuple, uid: int) -> None
         if (not transaction_trusted(info, uid, stat.S_ISREG) or info.st_nlink != 1
                 or (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)):
             raise RolloutReceiptError("rollout lock inode changed")
+        if guest:
+            require_held_flock(fd)
 
 
 def require_held_flock(fd: int) -> None:
@@ -2690,7 +3068,8 @@ class RolloutReceiptStore:
         self.locked=tuple(locked)
         self.uid=os.geteuid()
     def _require_lock(self):
-        require_rollout_lock_identity(self.parent, self.locked, self.uid)
+        require_rollout_lock_identity(self.parent, self.locked, self.uid,
+                                      guest=self.profile["config"] == GUEST_BRIDGE_ENV)
     def read(self):
         return self.read_with_fingerprint()[0]
     def read_with_fingerprint(self):
@@ -2789,7 +3168,7 @@ class RolloutReceiptStore:
         validate_managed_associations(inventory,self.profile)
         if not self.profile["current"].is_symlink() or os.readlink(self.profile["current"])!=previous:
             raise RolloutReceiptError("previous release is not the current pointer")
-        previous_artifact=verify_prior_helper_cohort(self.profile,previous,require_installed=old is None)
+        previous_artifact=verify_prior_helper_cohort(self.profile,previous,require_installed=old is None and "guestSnapshot" not in self.profile)
         if (inventory["previousCommit"]!=previous or inventory["previousArtifactSha256"]!=previous_artifact
                 or inventory["candidateCommit"]!=candidate or inventory["artifactSha256"]!=artifact):
             raise RolloutReceiptError("managed prepared artifact identity changed")
@@ -3226,8 +3605,11 @@ def rollout_sentinel(production: bool) -> Path:
 def verify_handoff_readback(commit: str, production: bool = True) -> bool:
     if not release_health_readback(commit):
         return False
-    sentinel = rollout_sentinel(production)
-    return not sentinel.exists() and not sentinel.is_symlink()
+    try:
+        require_sentinel_absent(rollout_sentinel(production))
+    except RolloutReceiptError:
+        return False
+    return True
 
 
 def clean_verified_archive(path: Path) -> None:
@@ -4066,6 +4448,41 @@ def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | 
     return f"deployed {commit} {archive_sha256}"
 
 
+def run_guest_transaction(
+    archive: Path,
+    candidate: str,
+    artifact_sha256: str,
+    snapshot_path: Path,
+    lock_fd: int,
+    *,
+    stdin=None,
+) -> dict:
+    if not SHA.fullmatch(candidate) or not SHA256.fullmatch(artifact_sha256):
+        raise RolloutReceiptError("guest rollout requires exact commit and archive SHA-256")
+    if type(lock_fd) is not int or lock_fd < 3:
+        raise RolloutReceiptError("guest rollout requires inherited lock descriptor")
+    uid = os.geteuid()
+    require_rollout_lock_identity(GUEST_BRIDGE_ENV.parent, ((GUEST_ROLLOUT_LOCK, lock_fd),), uid, guest=True)
+    identity = read_guest_stdin_identity(stdin)
+    raw_snapshot, document = read_guest_snapshot_file(snapshot_path, uid)
+    profile = validate_guest_snapshot(raw_snapshot, document, identity, snapshot_path=snapshot_path)
+    owner = RolloutReceiptStore(profile, ((GUEST_ROLLOUT_LOCK, lock_fd),))
+    # Staging admits only an archive this process has itself verified.
+    validate_private_helper(RELEASE_STAGE_HELPER)
+    staging_module(RELEASE_STAGE_HELPER, profile["values"]["release_stage_sha256"])
+    verified_commit, verified_sha, _ = validate_archive(
+        archive, None, datetime.now(timezone.utc), uid == 0, profile["values"]["environment"], RELEASE_STAGE_HELPER)
+    if (verified_commit, verified_sha) != (candidate, artifact_sha256):
+        raise RolloutReceiptError("guest release archive identity differs from request")
+    status = execute_managed_transaction(owner, archive, candidate, artifact_sha256, adoption_fd=lock_fd)
+    active = os.readlink(profile["current"]) if profile["current"].is_symlink() else None
+    return {
+        "status": status,
+        "activeCommit": active,
+        "installationIdentitySha256": profile["installationIdentitySha256"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="agent-bridge-deploy")
     parser.add_argument("--release", type=Path)
@@ -4079,10 +4496,27 @@ def main() -> int:
     parser.add_argument("--supersede-failed", action="store_true", help="Retire a terminally failed prior handoff before accepting a new one")
     parser.add_argument("--retire-failed", action="store_true", help="Retire the single terminally failed handoff without accepting a replacement")
     parser.add_argument("--recover-accepted", metavar="HANDOFF_ID", help="Re-attempt releasing the idle fence of an accepted release that is recovering")
+    parser.add_argument("--guest-profile", action="store_true", help="Execute the fixed isolated guest profile reusing the shared transaction owner")
+    parser.add_argument("--snapshot", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--commit", help=argparse.SUPPRESS)
+    parser.add_argument("--sha256", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.approval is not None and args.owner_request is not None:
         parser.error("provide at most one of --approval or --owner-request")
     reject_root_test_overrides()
+    if args.guest_profile:
+        if (args.handoff or args.internal_worker or args.validate_only or args.approval
+                or args.owner_request or args.handoff_id or args.resume_pending
+                or args.supersede_failed or args.retire_failed or args.recover_accepted):
+            parser.error("--guest-profile accepts no protected rollout flags")
+        if (args.release is None or args.snapshot is None or args.lock_fd is None
+                or not args.commit or not args.sha256):
+            parser.error("--guest-profile requires --release, --snapshot, --lock-fd, --commit, and --sha256")
+        print(json.dumps(run_guest_transaction(args.release, args.commit, args.sha256, args.snapshot, args.lock_fd)))
+        return 0
+    if args.snapshot is not None or args.lock_fd is not None or args.commit is not None or args.sha256 is not None:
+        parser.error("--snapshot, --lock-fd, --commit, and --sha256 require --guest-profile")
     if args.recover_accepted:
         if args.release or args.handoff or args.internal_worker or args.validate_only or args.approval or args.owner_request or args.handoff_id or args.resume_pending or args.supersede_failed or args.retire_failed:
             parser.error("--recover-accepted accepts no release or authority overrides")

@@ -1759,8 +1759,9 @@ managed_candidate_start() (
   retiring_health=0; health_relocation_target=""; sqlite_fence_active=1
   sensor_config_path="$(/usr/bin/realpath -m "$defaults_dir/../agent-bridge/sensors.json")"
   # Same actor convergence owner, explicitly read-only: incompatible old
-  # declaration migration is still the legacy owner's responsibility.
-  converge_standalone_native_actors 1
+  # declaration migration is still the legacy owner's responsibility. A guest's
+  # actor files are Platform-rendered; it has no standalone declarations.
+  [[ "${AGENT_BRIDGE_ROLLOUT_GUEST:-}" == 1 ]] || converge_standalone_native_actors 1
   local schedule
   for project_dir in "$active_release_dir" "$release_dir"; do
     validate_cleanup_artifact
