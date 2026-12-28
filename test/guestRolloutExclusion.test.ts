@@ -39,27 +39,49 @@ tool = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; exec sleep 120"])
 time.sleep(120)
 `;
 
-// Feeds the guard a chosen /proc/self/cgroup; it must refuse before any write.
+// Feeds the guard a chosen /proc/self/cgroup over a stand-in unified tree.
 const MEMBERSHIP = String.raw`
-import importlib.util, pathlib, sys
+import importlib.util, os, pathlib, sys, tempfile
 spec = importlib.util.spec_from_file_location("deployer", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+root = pathlib.Path(tempfile.mkdtemp())
+m.GUEST_BRIDGE_ENV, m.GUEST_RUN_RECORD, m.DEPLOY_CGROUP_PARENT = root / "bridge.env", root / "record", root
+(root / "run-u51.service").mkdir()
+(root / "run-u51.service/cgroup.procs").write_text(f"{os.getpid()} {sys.argv[3]}")
 read = pathlib.Path.read_text
 pathlib.Path.read_text = lambda path, *a, **k: sys.argv[2] if str(path) == "/proc/self/cgroup" else read(path, *a, **k)
 m.require_rollout_lock_identity = lambda *a, **k: None
 try:
     m.claim_guest_run(3)
+    print("claimed " + (root / "record").read_bytes().decode())
 except m.RolloutReceiptError as error:
     print(error)
 `;
 
-it.runIf(process.platform === "linux")("reports the bounded cgroup membership it refused", () => {
-  const refusal = (membership: string) => execFileSync(
-    "/usr/bin/python3", ["-I", "-B", "-c", MEMBERSHIP, DEPLOYER, membership], { encoding: "utf8" }).trimEnd();
+const guard = (membership: string, others = "") => execFileSync(
+  "/usr/bin/python3", ["-I", "-B", "-c", MEMBERSHIP, DEPLOYER, membership, others], { encoding: "utf8" }).trimEnd();
+const UNIFIED = "0::/system.slice/run-u51.service\n";
+// Read inside the guest on a hosted 7.0 kernel (qualification run 52313776406).
+const WITH_NAMED_V1 = `1:name=systemd:/\n${UNIFIED}`;
+
+it.runIf(process.platform === "linux")("admits its own unit beside a root name=systemd v1 hierarchy", () => {
+  expect(guard(UNIFIED)).toBe("claimed run-u51.service");
+  expect(guard(WITH_NAMED_V1)).toBe("claimed run-u51.service");
+  expect(guard(WITH_NAMED_V1, "1")).toBe("guest rollout unit has other processes");
+});
+
+it.runIf(process.platform === "linux")("refuses any other membership and reports what it read, bounded", () => {
   const prefix = "guest rollout must run in its own service unit (/proc/self/cgroup read ";
-  expect(refusal("0::/user.slice/session-1.scope\n")).toBe(`${prefix}'0::/user.slice/session-1.scope\\n')`);
-  const long = refusal(`0::/${"a".repeat(4000)}\n1:name=x:/\n`);
-  expect(long).toBe(`${prefix}'0::/${"a".repeat(252)}')`);
+  for (const membership of [
+    "0::/user.slice/session-1.scope\n",
+    "1:name=systemd:/\n",
+    "1:name=systemd:/\n0::/user.slice/session-1.scope\n",
+    `1:name=systemd:/system.slice/run-u51.service\n${UNIFIED}`,
+    `2:memory:/\n${UNIFIED}`,
+    `${UNIFIED}${UNIFIED}`,
+  ]) expect(guard(membership), membership).toContain(prefix);
+  expect(guard("0::/user.slice/session-1.scope\n")).toBe(`${prefix}'0::/user.slice/session-1.scope\\n')`);
+  expect(guard(`0::/${"a".repeat(4000)}\n`)).toBe(`${prefix}'0::/${"a".repeat(252)}')`);
 });
 
 const sudo = (...args: string[]) => execFileSync("sudo", ["-n", ...args], { encoding: "utf8" }).trim();

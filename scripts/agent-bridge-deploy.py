@@ -4480,7 +4480,11 @@ def claim_guest_run(lock_fd: int, retain: tuple[tuple[Path, Path], ...] = ()) ->
     require_rollout_lock_identity(GUEST_BRIDGE_ENV.parent, ((GUEST_ROLLOUT_LOCK, lock_fd),), uid, guest=True)
     try:
         membership = Path("/proc/self/cgroup").read_text(encoding="utf-8")
-        lines = membership.splitlines()
+        # The proof below reads the unified tree, so membership there is what counts.
+        # A host that has a name-only v1 systemd hierarchy mounted lists it too;
+        # at its root it tracks nothing. Any other extra line is refused.
+        lines = [line for line in membership.splitlines()
+                 if not re.fullmatch(r"[1-9][0-9]*:name=systemd:/", line)]
         parts = lines[0].split("/") if len(lines) == 1 else []
         if len(parts) != 3 or parts[:2] != ["0::", "system.slice"] or not GUEST_UNIT_PATTERN.fullmatch(parts[2]):
             # Unit paths carry no secrets; repr and the cap keep it to one bounded line.
