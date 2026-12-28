@@ -20,7 +20,15 @@ try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     m.claim_guest_run(fd)
 except (OSError, m.RolloutReceiptError) as error:
-    sys.exit(f"refused: {error}")
+    group = pathlib.Path("/sys/fs/cgroup") / pathlib.Path("/proc/self/cgroup").read_text().strip().split("::/", 1)[1]
+    others = [pid for pid in (group / "cgroup.procs").read_text().split() if pid != str(os.getpid())]
+    seen = []
+    for pid in others:
+        try:
+            seen.append(pid + " " + pathlib.Path(f"/proc/{pid}/stat").read_text().strip()[:120])
+        except OSError as missing:
+            seen.append(f"{pid} {type(missing).__name__}")
+    sys.exit(f"refused: {error}; kernel {os.uname().release}; others {seen}")
 if sys.argv[3] == "claim":
     print("claimed"); raise SystemExit
 m.supervise_guest_descendants()
@@ -56,6 +64,17 @@ it.runIf(process.platform === "linux" && process.env.RUN_NSPAWN_QUALIFICATION ==
       .stdout.includes("populated 1");
     try {
       put("entry.py", ENTRY);
+
+      // The Platform's shape: a shell that runs short-lived helpers under the
+      // lock, then becomes the entry inside the same unit.
+      const shell = 'set -Eeuo pipefail; exec 9<>"$1/lock"; flock -n 9; '
+        + 'state="$(/usr/bin/python3 -I -c "print(1)")"; [ "$state" = 1 ]; '
+        + 'install -m 0600 -- "$1/entry.py" "$1/copy"; mv -f -- "$1/copy" "$1/moved"; exec 9>&-; shift; exec "$@"';
+      for (let run = 0; run < 100; run += 1) {
+        const claimed = attempt("/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+          "/bin/bash", "-c", shell.replaceAll("$", () => "$$"), "shell", root, ...command("claim"));
+        expect(claimed.status, `run ${run}: ${claimed.stdout}${claimed.stderr}`).toBe(0);
+      }
 
       // A caller outside a dedicated unit has nothing a successor could inspect.
       const outside = attempt(...command("claim"));
@@ -99,4 +118,4 @@ it.runIf(process.platform === "linux" && process.env.RUN_NSPAWN_QUALIFICATION ==
       }
       attempt("/usr/bin/rm", "-rf", "--", root);
     }
-  }, 120_000);
+  }, 300_000);
