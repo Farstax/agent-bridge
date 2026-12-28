@@ -403,6 +403,7 @@ describe("agent cancellation of a prior ordinary continuation", () => {
         expect(() => requestAgentBridgeOutcome(["cancel-continuation", id, "--reason", "owner cancelled"], env)).toThrow();
       }
       vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "7");
+      expect(() => requestAgentBridgeOutcome(["list-continuations"], env)).toThrow(/authority unavailable/);
       expect(() => requestAgentBridgeOutcome(["cancel-continuation", "mine", "--reason", "owner cancelled"], env)).toThrow();
       vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "42,7");
       expect(requestAgentBridgeOutcome(["cancel-continuation", "mine", "--reason", "owner cancelled"], env)).toMatch(/cancelled/i);

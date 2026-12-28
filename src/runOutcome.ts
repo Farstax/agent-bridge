@@ -159,6 +159,11 @@ function requestContinuationControl(dbPath: string, command: "list-continuations
         if (!session || session.archivedAt || session.conversationId !== lane.chatKey) throw new Error("continuation Workstream authority lost");
       }
       const native = lane.surface === "acp:outward" ? undefined : nativeCollaborationRunEvidence(db, lane.surface, lane.chatKey, runId);
+      // Legacy private Telegram chats have a single authoritative actor; do
+      // not infer an actor for a group or other legacy native surface.
+      const legacyPrivate = lane.surface === "telegram:interactive" && /^[1-9]\d*$/.test(lane.chatKey)
+        && currentNativeActorAllowed(lane.surface, lane.chatKey);
+      if (lane.surface !== "acp:outward" && !native && !legacyPrivate) throw new Error("continuation Workstream actor authority unavailable");
       const scoped = (wake: RunContinuation): boolean => {
         if (wake.surfaceIdentity !== lane.surface || wake.chatKey !== lane.chatKey || wake.originRunId === runId
             || wake.capacityWait || wake.rolloutRecoveryOnly || wake.rolloutProvenance || wake.successorRunId) return false;
@@ -167,11 +172,7 @@ function requestContinuationControl(dbPath: string, command: "list-continuations
             || origin.chat_id !== wake.chatKey || origin.bot !== wake.provider) return false;
         if (lane.surface === "acp:outward") return wake.outwardSessionId === outwardSessionId;
         if (wake.nativeActor) return !!native && wake.nativeActor.actorId === native.actorId && wake.nativeActor.workspace === native.workspace;
-        // Legacy private Telegram chats have a single authoritative actor; do
-        // not infer an actor for a group or other legacy native surface.
-        return lane.surface === "telegram:interactive" && /^[1-9]\d*$/.test(lane.chatKey)
-          && currentNativeActorAllowed(lane.surface, lane.chatKey)
-          && wake.delivery?.chatType === "private" && String(wake.delivery.chatId) === lane.chatKey;
+        return legacyPrivate && wake.delivery?.chatType === "private" && String(wake.delivery.chatId) === lane.chatKey;
       };
       const actionable = (wake: RunContinuation) => (wake.state === "pending" || wake.state === "claimed") && Date.parse(wake.expiresAt) > Date.now();
       const wakes = listRunContinuations(db, lane.surface).filter(scoped);
