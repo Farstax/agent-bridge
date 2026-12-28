@@ -2931,6 +2931,9 @@ def private(path,executable):
     info=path.lstat()
     assert stat.S_ISREG(info.st_mode) and info.st_uid==os.geteuid() and not info.st_mode&0o022
 m.validate_private_file=private
+# Hosted runners have no runtime account; resolve it to the test user.
+account,getpwnam=m.pwd.getpwuid(os.geteuid()),m.pwd.getpwnam
+m.pwd.getpwnam=lambda name: account if name=="agentbridge" else getpwnam(name)
 etc=root/"etc"; etc.mkdir(mode=0o700); releases=root/"releases"; releases.mkdir()
 backup=root/"backup"; backup.mkdir(mode=0o700); logs=root/"logs"; logs.mkdir(mode=0o700)
 m.GUEST_BRIDGE_ENV=etc/"bridge.env"; m.GUEST_BRIDGE_ENV.write_text("fixture\n"); m.GUEST_BRIDGE_ENV.chmod(0o600)
