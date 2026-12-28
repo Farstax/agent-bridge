@@ -1268,7 +1268,8 @@ def validate_guest_snapshot(raw: bytes, document: dict, installation_identity: s
             or any(u in GUEST_RETIRED_UNITS or u not in GUEST_UNIT_DATABASE for u in units)):
         raise RolloutReceiptError("invalid guest rollout unit inventory")
     if (not isinstance(cohort, list) or any(not isinstance(u, str) for u in cohort)
-            or len(set(cohort)) != len(cohort) or not set(cohort) <= set(units)):
+            or len(set(cohort)) != len(cohort) or not set(cohort) <= set(units)
+            or GUEST_REQUIRED_UNIT not in cohort):
         raise RolloutReceiptError("invalid guest active restart cohort")
     if (not isinstance(databases, list) or not databases or any(not isinstance(p, str) for p in databases)
             or len(set(databases)) != len(databases)
@@ -2497,7 +2498,7 @@ def verify_managed_protected_desk(owner) -> None:
     capacity_status = subprocess.run(["/usr/bin/systemctl","is-active","--quiet","agent-bridge-outward-capacity.service"],
                                      env={"PATH":"/usr/bin:/bin"},timeout=5,check=False).returncode
     capacity = capacity_status==0
-    if capacity_status not in (0,3,4) or capacity != ("agent-bridge-outward-capacity.service" in manifest["units"]):
+    if capacity_status not in (0,3,4) or capacity != ("agent-bridge-outward-capacity.service" in managed_resident_units(profile, manifest["units"])):
         raise RolloutReceiptError("private protected ACP capacity owner unverified")
     run_private_protected_initialize(release,fingerprint,receipt["transactionId"],manifest["protectedDeskRuntime"],identity,capacity)
     if owner.read_with_fingerprint()!=(receipt,fingerprint) or os.readlink(profile["current"])!=active:
@@ -2505,11 +2506,22 @@ def verify_managed_protected_desk(owner) -> None:
     reprove_managed_effective_inventory(owner,receipt,manifest,active_commit=active,modes="original")
 
 
+def managed_resident_units(profile: dict, units: list[str]) -> list[str]:
+    # A guest may hold installed but inactive units. They are contained with the
+    # rest, but only Platform's active restart cohort is started and checked.
+    return list(profile["guestSnapshot"]["activeRestartCohort"]) if "guestSnapshot" in profile else units
+
+
 def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper: Path, restore_owner,
                                     phase: str, *, previous: bool = False) -> subprocess.CompletedProcess:
     profile = owner.profile
     auxiliary = manifest["auxiliaryUnits"]
     root = profile["release_root"]
+    units = managed_resident_units(profile, profile["units"])
+    environment = managed_readback_environment(owner)
+    environment.pop("AGENT_BRIDGE_ROLLOUT_GUEST", None)
+    if "guestSnapshot" in profile:
+        environment["AGENT_BRIDGE_ROLLOUT_GUEST"] = "1"
     with managed_runtime_lock_fds(owner) as fds:
         return subprocess.run([
             "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_candidate_start "$@"',
@@ -2517,8 +2529,8 @@ def managed_candidate_start_context(owner, receipt: dict, manifest: dict, helper
             str(root / receipt["previousCommit"]), str(profile["current"]), profile["values"]["runtime_user"],
             str(restore_owner.__file__), manifest["modeRecord"],
             auxiliary[0]["unit"] if auxiliary else "", "1" if auxiliary and auxiliary[0]["enabled"] else "0",
-            *map(str, fds), str(len(profile["units"])), *profile["units"], *profile["databases"],
-        ], env=managed_readback_environment(owner), check=False, capture_output=True, text=True,
+            *map(str, fds), str(len(units)), *units, *profile["databases"],
+        ], env=environment, check=False, capture_output=True, text=True,
             pass_fds=fds)
 
 
@@ -2682,7 +2694,8 @@ def managed_release_health(owner, manifest: dict, active: str) -> bool:
         if not test_root:
             raise RolloutReceiptError("managed readiness requires root")
         systemctl = str(Path(test_root) / "bin/systemctl")
-    units = [*manifest["units"], *(item["unit"] for item in manifest["auxiliaryUnits"] if item["enabled"])]
+    units = [*managed_resident_units(owner.profile, manifest["units"]),
+             *(item["unit"] for item in manifest["auxiliaryUnits"] if item["enabled"])]
     return read_release_units_health(owner.profile["current"], active, units, systemctl)
 
 
@@ -2790,8 +2803,7 @@ def require_managed_noop(owner, commit: str, artifact_sha256: str) -> None:
         verify_guest_readable_database_provenance(owner, root, inventory)
     else:
         verify_managed_prior_components(owner, commit, commit)
-    noop_units = list(profile["guestSnapshot"]["activeRestartCohort"]) if "guestSnapshot" in profile else profile["units"]
-    if not managed_release_health(owner, {**inventory, "units": noop_units}, commit):
+    if not managed_release_health(owner, {**inventory, "units": profile["units"]}, commit):
         raise RolloutReceiptError("managed current readiness unverified")
 
 
@@ -3126,7 +3138,7 @@ class RolloutReceiptStore:
         validate_managed_associations(inventory,self.profile)
         if not self.profile["current"].is_symlink() or os.readlink(self.profile["current"])!=previous:
             raise RolloutReceiptError("previous release is not the current pointer")
-        previous_artifact=verify_prior_helper_cohort(self.profile,previous,require_installed=old is None)
+        previous_artifact=verify_prior_helper_cohort(self.profile,previous,require_installed=old is None and "guestSnapshot" not in self.profile)
         if (inventory["previousCommit"]!=previous or inventory["previousArtifactSha256"]!=previous_artifact
                 or inventory["candidateCommit"]!=candidate or inventory["artifactSha256"]!=artifact):
             raise RolloutReceiptError("managed prepared artifact identity changed")
@@ -4425,6 +4437,13 @@ def run_guest_transaction(
     raw_snapshot, document = read_guest_snapshot_file(snapshot_path, uid)
     profile = validate_guest_snapshot(raw_snapshot, document, identity, snapshot_path=snapshot_path)
     owner = RolloutReceiptStore(profile, ((GUEST_ROLLOUT_LOCK, lock_fd),))
+    # Staging admits only an archive this process has itself verified.
+    validate_private_helper(RELEASE_STAGE_HELPER)
+    staging_module(RELEASE_STAGE_HELPER, profile["values"]["release_stage_sha256"])
+    verified_commit, verified_sha, _ = validate_archive(
+        archive, None, datetime.now(timezone.utc), uid == 0, profile["values"]["environment"], RELEASE_STAGE_HELPER)
+    if (verified_commit, verified_sha) != (candidate, artifact_sha256):
+        raise RolloutReceiptError("guest release archive identity differs from request")
     status = execute_managed_transaction(owner, archive, candidate, artifact_sha256, adoption_fd=lock_fd)
     active = os.readlink(profile["current"]) if profile["current"].is_symlink() else None
     return {
