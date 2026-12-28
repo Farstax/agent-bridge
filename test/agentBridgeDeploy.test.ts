@@ -234,6 +234,28 @@ def refused():
 path.write_text("pending"); refused(); path.unlink()
 path.symlink_to(path.parent/"absent"); refused(); path.unlink()
 m.require_sentinel_absent(path)
+# A missing, aliased or writable parent proves nothing about the sentinel.
+root=path.parent
+state=root/"state"; path=state/path.name
+refused()
+(root/"real").mkdir(mode=0o700); state.symlink_to(root/"real"); refused(); state.unlink()
+state.mkdir(mode=0o700); m.require_sentinel_absent(path)
+state.chmod(0o770); refused(); state.chmod(0o700)
+# The parent is renamed away between opening it and looking for the sentinel.
+real_stat=m.os.stat
+def swapped(name,*args,**kwargs):
+    if name==path.name: state.rename(root/"moved"); (root/"moved"/name).write_text("pending")
+    return real_stat(name,*args,**kwargs)
+m.os.stat=swapped
+try: refused()
+finally: m.os.stat=real_stat
+state.mkdir(mode=0o700); (root/"moved"/path.name).unlink()
+def vanished(name,*args,**kwargs):
+    if name==path.name: state.rmdir()
+    return real_stat(name,*args,**kwargs)
+m.os.stat=vanished
+try: refused()
+finally: m.os.stat=real_stat
 `;
     try {
       const result=spawnSync("/usr/bin/python3",["-I","-c",program,resolve(DEPLOYER),root],{encoding:"utf8",timeout:5000});

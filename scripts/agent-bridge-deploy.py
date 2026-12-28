@@ -1484,8 +1484,31 @@ def prepare_managed_host_components(owner, previous: str, candidate: str) -> Non
 
 
 def require_sentinel_absent(path: Path) -> None:
-    try: path.lstat()
-    except FileNotFoundError: return
+    # Absence counts only inside one held, private directory that is still the
+    # named one after the lookup. A missing or swapped parent proves nothing.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = None
+    try:
+        fd = os.open(path.anchor, flags)
+        for part in path.parent.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        held = os.fstat(fd)
+        if not transaction_trusted(held, os.geteuid(), stat.S_ISDIR):
+            raise RolloutReceiptError("legacy rollout sentinel directory unverified")
+        try:
+            os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            named = os.lstat(path.parent)
+            if (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino):
+                return
+            raise RolloutReceiptError("legacy rollout sentinel directory unverified")
+    except OSError as exc:
+        raise RolloutReceiptError("legacy rollout sentinel directory unverified") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
     raise RolloutReceiptError("legacy rollout sentinel prevents managed admission")
 
 
@@ -3340,8 +3363,11 @@ def rollout_sentinel(production: bool) -> Path:
 def verify_handoff_readback(commit: str, production: bool = True) -> bool:
     if not release_health_readback(commit):
         return False
-    sentinel = rollout_sentinel(production)
-    return not sentinel.exists() and not sentinel.is_symlink()
+    try:
+        require_sentinel_absent(rollout_sentinel(production))
+    except RolloutReceiptError:
+        return False
+    return True
 
 
 def clean_verified_archive(path: Path) -> None:
