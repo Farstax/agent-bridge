@@ -42,6 +42,9 @@ ROLLOUT_LOCK = Path("/run/lock/agent-bridge-rollout.lock")
 # The existing isolated guest owner has one fixed lock, not a protected pair.
 GUEST_ROLLOUT_LOCK = Path("/opt/.agent-bridge-release-transaction.lock")
 GUEST_BRIDGE_ENV = Path("/etc/agent-bridge/bridge.env")
+# Names the last run's unit. It lives no longer than that unit's processes can.
+GUEST_RUN_RECORD = Path("/run/agent-bridge-guest-rollout.unit")
+GUEST_UNIT_PATTERN = re.compile(r"[A-Za-z0-9_.@-]{1,200}\.service")
 GUEST_DB_ROOT = Path("/var/lib/agent-bridge")
 GUEST_SHARED_ENV = Path("/etc/default/agent-bridge-shared")
 GUEST_DB_ROLES = {"interactive.sqlite":"interactive", "worker.sqlite":"shared", "health.sqlite":"health"}
@@ -1929,7 +1932,7 @@ def verified_managed_containment_helpers(owner, receipt: dict, manifest: dict):
     profile = owner.profile
     if "guestSnapshot" in profile and profile["config"] == GUEST_BRIDGE_ENV:
         # The guest has no handoff worker: its one held flock is the authority.
-        # supervise_guest_descendants() supplies the successor exclusion.
+        # claim_guest_run() and supervise_guest_descendants() exclude successors.
         owner._require_lock()
     elif owner.uid == 0:
         unit = manifest["ownerUnit"]
@@ -4453,13 +4456,68 @@ def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | 
     return f"deployed {commit} {archive_sha256}"
 
 
+def cgroup_is_populated(unit: str) -> bool:
+    try:
+        events = (DEPLOY_CGROUP_PARENT / unit / "cgroup.events").read_text(encoding="ascii")
+    except FileNotFoundError:
+        return False
+    return "populated 0" not in events.splitlines()
+
+
+def claim_guest_run(lock_fd: int) -> None:
+    """Refuse to start while any process of the previous guest run is alive.
+
+    The flock is freed once its descriptor holders die, although tools that never
+    inherited it can still be writing. So each run must own a service unit, whose
+    cgroup keeps every descendant however it is reparented, and names that unit
+    under the lock for its successor to inspect. The private Desk initialize runs
+    in a second, transaction-named unit.
+    """
+    uid = os.geteuid()
+    require_rollout_lock_identity(GUEST_BRIDGE_ENV.parent, ((GUEST_ROLLOUT_LOCK, lock_fd),), uid, guest=True)
+    try:
+        lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+        parts = lines[0].split("/") if len(lines) == 1 else []
+        if len(parts) != 3 or parts[:2] != ["0::", "system.slice"] or not GUEST_UNIT_PATTERN.fullmatch(parts[2]):
+            raise RolloutReceiptError("guest rollout must run in its own service unit")
+        unit = parts[2]
+        group = DEPLOY_CGROUP_PARENT / unit
+        if ((group / "cgroup.procs").read_text(encoding="ascii").split() != [str(os.getpid())]
+                or any(child.is_dir() for child in group.iterdir())):
+            raise RolloutReceiptError("guest rollout unit has other processes")
+        earlier = []
+        if os.path.lexists(GUEST_RUN_RECORD):
+            previous = read_trusted_bytes(GUEST_RUN_RECORD, uid, 256).decode("ascii")
+            if not GUEST_UNIT_PATTERN.fullmatch(previous):
+                raise RolloutReceiptError("guest rollout run record is invalid")
+            if previous != unit:  # Our own unit was proved empty above.
+                earlier.append(previous)
+        receipt = GUEST_BRIDGE_ENV.parent / "rollout-transaction/receipt.json"
+        if os.path.lexists(receipt):
+            transaction = json.loads(read_trusted_bytes(receipt, uid, TRANSACTION_MAX_BYTES))["transactionId"]
+            probe = f"agent-bridge-desk-acp-{transaction}.service"
+            if not GUEST_UNIT_PATTERN.fullmatch(probe):
+                raise RolloutReceiptError("guest rollout receipt transaction is invalid")
+            earlier.append(probe)
+        for name in earlier:
+            if cgroup_is_populated(name):
+                raise RolloutReceiptError(f"previous guest rollout is still running in {name}")
+        fd, temporary = tempfile.mkstemp(prefix=".guest-rollout-", dir=GUEST_RUN_RECORD.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as handle:
+                handle.write(unit)
+            os.replace(temporary, GUEST_RUN_RECORD)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as error:
+        raise RolloutReceiptError("guest rollout cannot prove the previous run ended") from error
+
+
 def supervise_guest_descendants() -> None:
     """Return in a worker process; this one holds the guest lock and reaps.
 
-    Protected successors wait for the dead worker's cgroup to empty. The guest
-    successor waits on the flock, which runtime-user tools and component
-    installers never inherit, so adopt any orphaned by a dead parent and keep the
-    lock until they exit. They are reaped at once: the guest cannot inspect a
+    Runtime-user tools and component installers never inherit the guest flock, so
+    adopt any orphaned by a dead parent and keep the lock until they exit. They are reaped at once: the guest cannot inspect a
     zombie's descriptors, which would refuse SQLite containment.
     """
     if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
@@ -4545,6 +4603,7 @@ def main() -> int:
         if (args.release is None or args.snapshot is None or args.lock_fd is None
                 or not args.commit or not args.sha256):
             parser.error("--guest-profile requires --release, --snapshot, --lock-fd, --commit, and --sha256")
+        claim_guest_run(args.lock_fd)
         supervise_guest_descendants()
         print(json.dumps(run_guest_transaction(args.release, args.commit, args.sha256, args.snapshot, args.lock_fd)))
         return 0
