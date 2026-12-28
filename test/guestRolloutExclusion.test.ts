@@ -39,6 +39,29 @@ tool = subprocess.Popen(["/bin/sh", "-c", "trap '' TERM; exec sleep 120"])
 time.sleep(120)
 `;
 
+// Feeds the guard a chosen /proc/self/cgroup; it must refuse before any write.
+const MEMBERSHIP = String.raw`
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("deployer", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+read = pathlib.Path.read_text
+pathlib.Path.read_text = lambda path, *a, **k: sys.argv[2] if str(path) == "/proc/self/cgroup" else read(path, *a, **k)
+m.require_rollout_lock_identity = lambda *a, **k: None
+try:
+    m.claim_guest_run(3)
+except m.RolloutReceiptError as error:
+    print(error)
+`;
+
+it.runIf(process.platform === "linux")("reports the bounded cgroup membership it refused", () => {
+  const refusal = (membership: string) => execFileSync(
+    "/usr/bin/python3", ["-I", "-B", "-c", MEMBERSHIP, DEPLOYER, membership], { encoding: "utf8" }).trimEnd();
+  const prefix = "guest rollout must run in its own service unit (/proc/self/cgroup read ";
+  expect(refusal("0::/user.slice/session-1.scope\n")).toBe(`${prefix}'0::/user.slice/session-1.scope\\n')`);
+  const long = refusal(`0::/${"a".repeat(4000)}\n1:name=x:/\n`);
+  expect(long).toBe(`${prefix}'0::/${"a".repeat(252)}')`);
+});
+
 const sudo = (...args: string[]) => execFileSync("sudo", ["-n", ...args], { encoding: "utf8" }).trim();
 const attempt = (...args: string[]) => spawnSync("sudo", ["-n", ...args], { encoding: "utf8", timeout: 30_000 });
 const alive = (pid: string) => attempt("/bin/kill", "-0", pid).status === 0;
