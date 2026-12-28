@@ -663,6 +663,9 @@ describe("accepted idle fence release self-heal", () => {
     "durable = directory / 'release.tar.gz'",
     "logs = root / 'logs'",
     "logs.mkdir(mode=0o700)",
+    // The sentinel directory must belong to the deployer: match the fixture owner,
+    // which differs from the faked uid on CI runners.
+    "module.os.geteuid = lambda: logs.stat().st_uid",
     "artifact = logs / ('20261225T000000Z-' + commit)",
     "artifact.mkdir(mode=0o700)",
     "ledger = artifact / 'phase-ledger.log'",
