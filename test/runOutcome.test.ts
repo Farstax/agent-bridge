@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { openDb } from "../src/db.js";
 import { missingOutcomeRetries, readRunOutcome, requestAgentBridgeOutcome, requestAgentBridgeWait, clearRunOutcomeForProviderRetry } from "../src/runOutcome.js";
-import { listRunContinuations } from "../src/runContinuation.js";
+import { bindOrdinaryContinuationQueue, claimDueRunContinuation, linkRunContinuationRun, listRunContinuations, ordinaryContinuationAdmission, requestRunContinuation, RUN_CONTINUATION_PREFIX } from "../src/runContinuation.js";
+import { persistProviderSession } from "../src/providers/sessionRuntime.js";
+import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
+import { observeNativeCollaboration, bindNativeCollaborationRun } from "../src/workstreamCollaboration.js";
 
 const dirs: string[] = [];
 const scope = { surfaceIdentity: "telegram:interactive", chatKey: "chat-1" };
@@ -33,7 +36,7 @@ function setup() {
   return { db, env, path };
 }
 
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllEnvs(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe("Run-scoped provider outcomes", () => {
   it("defaults to one missing-outcome retry, optionally disabled", () => {
@@ -306,5 +309,133 @@ describe("Run-scoped provider outcomes", () => {
     expect(() => requestAgentBridgeOutcome(["continue", "--after-seconds", "0", "--reason", "retry"], env)).toThrow();
     expect(readRunOutcome(db, "run-1")).toBeNull();
     db.close();
+  });
+});
+
+
+describe("agent cancellation of a prior ordinary continuation", () => {
+  function fixture(outward = false, nativeChatKey = "42") {
+    const dir = mkdtempSync(join(tmpdir(), "continuation-control-")); dirs.push(dir);
+    const path = join(dir, "bridge.sqlite");
+    const db = openDb(path, { serviceId: "control-test", runId: "process", ...(outward ? { databaseRole: "interactive" as const } : {}) });
+    const scope = outward ? { surfaceIdentity: "acp:outward", chatKey: "acp:owner" } : { surfaceIdentity: "telegram:interactive", chatKey: nativeChatKey };
+    vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "42,7");
+    vi.stubEnv("BRIDGE_TELEGRAM_ACTOR_FILES", undefined);
+    vi.stubEnv("BRIDGE_CURRENT_RELEASE_DIR", undefined);
+    vi.stubEnv("AGENT_BRIDGE_INSTALLATION_ID", undefined);
+    const chatType = nativeChatKey.startsWith("-") ? "supergroup" : "private";
+    function bindActor(runId: string, actorId: string) {
+      observeNativeCollaboration(db, { ...scope, actorId, messageId: runId, text: "test", delivery: { chatId: nativeChatKey, chatType }, attachments: [] }, dir);
+      bindNativeCollaborationRun(db, scope.surfaceIdentity, scope.chatKey, runId, dir, actorId, nativeChatKey, chatType);
+    }
+    if (outward) new OutwardAcpSessionRepository(db.raw).create({ sessionId: "owner-ws", conversationId: scope.chatKey, cwd: dir });
+    function wake(id: string, options: { due?: boolean; expired?: boolean; chatKey?: string; capacity?: boolean; actorId?: string } = {}) {
+      const identity = { ...scope, ...(options.chatKey ? { chatKey: options.chatKey } : {}) };
+      db.insertRun(id, identity, "codex");
+      if (options.actorId) bindActor(id, options.actorId);
+      if (options.capacity) db.updateRunFailed(id, "MODEL_CAPACITY_EXHAUSTED");
+      const result = requestRunContinuation(db, { ...identity, originRunId: id, provider: "codex", reason: id,
+        afterSeconds: 5, ...(options.capacity ? { capacityWait: true as const } : {}),
+        ...(outward ? { outwardSessionId: "owner-ws" } : { delivery: { chatId: identity.chatKey, chatType } }),
+      }, options.expired ? Date.now() - 3 * 60 * 60 * 1000 : options.due ? Date.now() - 10_000 : Date.now());
+      if (!options.capacity) {
+        persistProviderSession(db, identity, "codex", "native-same", id);
+        db.updateRunCompleted(id, "done", "native-same");
+      }
+      return result;
+    }
+    function manager(actorId?: string) {
+      const lock = db.acquireLock(scope.surfaceIdentity, scope.chatKey)!;
+      db.insertRun("manager", scope, "codex", lock);
+      if (actorId) bindActor("manager", actorId);
+      return { lock, env: { AGENT_BRIDGE_CONTEXT_DB: path, AGENT_BRIDGE_RUN_ID: "manager", AGENT_BRIDGE_PROVIDER: "codex",
+        AGENT_BRIDGE_SURFACE_IDENTITY: scope.surfaceIdentity, AGENT_BRIDGE_CHAT_KEY: scope.chatKey,
+        AGENT_BRIDGE_LOCK_SERVICE_ID: lock.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lock.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: lock.acquisitionId,
+        ...(outward ? { AGENT_BRIDGE_OUTWARD_SESSION_ID: "owner-ws" } : { AGENT_BRIDGE_DELIVERY_CHAT_ID: nativeChatKey, AGENT_BRIDGE_DELIVERY_CHAT_TYPE: chatType }) } };
+    }
+    return { db, scope, wake, manager };
+  }
+
+  it("lists and cancels only the exact prior wake; retains other work and the current Run's outcome", () => {
+    const { db, wake, manager } = fixture(true);
+    try {
+      wake("first"); wake("second"); wake("foreign", { chatKey: "acp:other" });
+      const { env } = manager();
+      expect(() => requestAgentBridgeOutcome(["list-continuations"], { ...env, AGENT_BRIDGE_OUTWARD_SESSION_ID: "wrong-ws" })).toThrow();
+      const list = JSON.parse(requestAgentBridgeOutcome(["list-continuations"], env));
+      expect(list.map((item: { id: string }) => item.id)).toEqual(["first", "second"]);
+      expect(requestAgentBridgeOutcome(["cancel-continuation", "first", "--reason", "owner cancelled"], env)).toMatch(/cancelled/i);
+      const cancelled = listRunContinuations(db).find(item => item.id === "first");
+      expect(requestAgentBridgeOutcome(["cancel-continuation", "first", "--reason", "retry"], env)).toMatch(/already cancelled/i);
+      expect(listRunContinuations(db).find(item => item.id === "first")).toEqual(cancelled);
+      expect(listRunContinuations(db).map(item => [item.id, item.state])).toEqual([["first", "cancelled"], ["foreign", "pending"], ["second", "pending"]]);
+      expect(claimDueRunContinuation(db, "first", Date.now() + 10000)).toBeNull();
+      expect(readRunOutcome(db, "manager")).toBeNull();
+      expect(requestAgentBridgeOutcome(["complete", "--evidence", "cancelled requested wake"], env)).toMatch(/complete/i);
+    } finally { db.close(); }
+  });
+
+  it("fences the exact queued claim before provider admission without deleting unrelated queued work", () => {
+    const { db, scope, wake, manager } = fixture();
+    try {
+      wake("queued", { due: true });
+      const claimed = claimDueRunContinuation(db, "queued")!;
+      expect(claimed.state).toBe("claimed");
+      const queueId = db.enqueueMsg(scope.surfaceIdentity, scope.chatKey, { prompt: "wake", chatId: 42, chatType: "private", scheduledOccurrenceKey: RUN_CONTINUATION_PREFIX + claimed.id });
+      expect(bindOrdinaryContinuationQueue(db, scope, claimed.id, claimed.claimToken, queueId)).toBe(true);
+      const otherId = db.enqueueMsg(scope.surfaceIdentity, scope.chatKey, { prompt: "unrelated", chatId: 42, chatType: "private" });
+      const { env } = manager();
+      expect(ordinaryContinuationAdmission(db, scope, claimed.id, claimed.claimToken, queueId)).not.toBeNull();
+      requestAgentBridgeOutcome(["cancel-continuation", claimed.id, "--reason", "owner cancelled"], env);
+      expect(ordinaryContinuationAdmission(db, scope, claimed.id, claimed.claimToken, queueId)).toBeNull();
+      expect(db.hasAnyPendingMessageId(scope.surfaceIdentity, scope.chatKey, [otherId])).toBe(true);
+      expect(db.getRun("manager").status).toBe("running");
+    } finally { db.close(); }
+  });
+
+  it("preserves native group actor authority and refuses an unknown legacy actor", () => {
+    const { db, wake, manager } = fixture(false, "-100");
+    try {
+      wake("mine", { actorId: "42" }); wake("another-actor", { actorId: "7" }); wake("unknown-actor");
+      const { env } = manager("42");
+      expect(JSON.parse(requestAgentBridgeOutcome(["list-continuations"], env)).map((item: { id: string }) => item.id)).toEqual(["mine"]);
+      for (const id of ["another-actor", "unknown-actor"]) {
+        expect(() => requestAgentBridgeOutcome(["cancel-continuation", id, "--reason", "owner cancelled"], env)).toThrow();
+      }
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "7");
+      expect(() => requestAgentBridgeOutcome(["list-continuations"], env)).toThrow(/authority unavailable/);
+      expect(() => requestAgentBridgeOutcome(["cancel-continuation", "mine", "--reason", "owner cancelled"], env)).toThrow();
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "42,7");
+      expect(requestAgentBridgeOutcome(["cancel-continuation", "mine", "--reason", "owner cancelled"], env)).toMatch(/cancelled/i);
+      expect(listRunContinuations(db).filter(item => item.id !== "mine").every(item => item.state === "pending")).toBe(true);
+    } finally { db.close(); }
+  });
+
+  it("refuses a foreign, capacity, already-admitted, current or stale-authority wake", () => {
+    const { db, scope, wake, manager } = fixture();
+    try {
+      wake("foreign", { chatKey: "99" }); wake("capacity", { capacity: true }); wake("admitted", { due: true }); wake("other"); wake("expired", { expired: true });
+      const recovery = wake("rollout-recovery");
+      db.setSetting(RUN_CONTINUATION_PREFIX + recovery.id, JSON.stringify({ ...recovery, rolloutProvenance: {
+        reconciledAt: new Date().toISOString(), reason: "interrupted_by_controlled_rollout", reconciliationAuditId: "fixture-audit",
+        originRunId: recovery.originRunId, surfaceIdentity: recovery.surfaceIdentity, chatKey: recovery.chatKey, provider: recovery.provider,
+      }}));
+      // An already admitted continuation has a durable successor, even if it has since settled.
+      const admitted = claimDueRunContinuation(db, "admitted")!;
+      db.insertRun("successor", scope, "codex");
+      expect(linkRunContinuationRun(db, admitted.id, "successor", admitted.claimToken)).toBe(true);
+      db.updateRunCompleted("successor", "done", "native-same");
+      const { env } = manager();
+      const cancel = (id: string, supplied = env) => requestAgentBridgeOutcome(["cancel-continuation", id, "--reason", "owner cancelled"], supplied);
+      for (const id of ["foreign", "capacity", "admitted", "expired", "rollout-recovery"]) expect(() => cancel(id)).toThrow();
+      expect(() => cancel("other", { ...env, AGENT_BRIDGE_LOCK_ACQUISITION_ID: "stale" })).toThrow();
+      db.setSetting("outward-cancel:manager", "cancelled");
+      expect(() => cancel("other")).toThrow();
+      db.setSetting("outward-cancel:manager", null);
+      requestAgentBridgeOutcome(["continue", "--after-seconds", "60", "--reason", "current run's wait"], env);
+      expect(() => cancel("manager")).toThrow();
+      expect(listRunContinuations(db).map(item => item.state)).not.toContain("cancelled");
+      expect(readRunOutcome(db, "manager")).toMatchObject({ status: "continue" });
+    } finally { db.close(); }
   });
 });

@@ -2299,6 +2299,8 @@ describe("BridgeEngine", () => {
       for (const capturedPrompt of capturedPrompts) {
         expect(capturedPrompt).toContain("AGENT_BRIDGE_OUTCOME_COMMAND");
         expect(capturedPrompt).toContain("continue --after-seconds N");
+        expect(capturedPrompt).toContain("list-continuations");
+        expect(capturedPrompt).toContain("cancel-continuation ID --reason");
         for (const obligation of ["Use continue only for a bounded external or timed wait", "ACP end_turn is not objective completion", "continue --at"]) {
           expect(capturedPrompt.split(obligation)).toHaveLength(2);
         }

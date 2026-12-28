@@ -1,7 +1,10 @@
 import Database from "better-sqlite3";
-import { BridgeDb } from "./db.js";
-import { RunContinuationLimitError, cancelPendingRunContinuation, recordContinuationLimitNotice, requestRunContinuation, listRunContinuations } from "./runContinuation.js";
+import { BridgeDb, type ExecutionLaneHandle } from "./db.js";
+import { RunContinuationLimitError, cancelPendingRunContinuation, recordContinuationLimitNotice, requestRunContinuation, listRunContinuations, type RunContinuation } from "./runContinuation.js";
 import type { RouteableBotKind } from "./types.js";
+import { OutwardAcpSessionRepository } from "./repositories/outwardAcpSessionRepository.js";
+import { nativeCollaborationRunEvidence } from "./workstreamCollaboration.js";
+import { currentNativeActorAllowed } from "./interactiveEnv.js";
 
 /** Original provider turn may already have executed side effects. Never replay it merely because reconciliation failed. */
 export class RunOutcomeReconciliationError extends Error {
@@ -132,13 +135,67 @@ export function resetAbandonedRunDisposition(
   clearRunOutcomeForProviderRetry(db, runId);
 }
 
+/** Separate from recording this Run's terminal outcome. The existing wake
+ * cancellation owner arbitrates with admission under the same SQLite writer. */
+function requestContinuationControl(dbPath: string, command: "list-continuations" | "cancel-continuation", flags: string[], authority: {
+  runId: string; provider: RouteableBotKind; outwardSessionId?: string; lane: ExecutionLaneHandle;
+}): string {
+  const cancel = command === "cancel-continuation";
+  const [id, reasonFlag, rawReason] = flags;
+  const reason = rawReason?.trim() ?? "";
+  if (cancel ? flags.length !== 3 || !id || id.length > 240 || reasonFlag !== "--reason" || !reason || reason.length > 500 : flags.length !== 0) {
+    throw new Error(cancel ? 'expected cancel-continuation ID --reason "TEXT" (1 to 500 characters)' : "list-continuations takes no arguments");
+  }
+  const raw = new Database(dbPath, { fileMustExist: true });
+  raw.pragma("foreign_keys = ON");
+  const { runId, provider, lane, outwardSessionId } = authority;
+  const db = new BridgeDb(raw, { serviceId: "run-outcome-helper", runId, leaseMs: 90_000 });
+  try {
+    const operation = () => {
+      if (!db.hasActiveRunFence(runId, provider, lane) || db.getSetting("outward-stop-fence:" + lane.chatKey)
+          || db.getSetting("outward-cancel:" + runId)) throw new Error("continuation control requires an active authorised Run");
+      if (lane.surface === "acp:outward") {
+        const session = new OutwardAcpSessionRepository(db.raw).get(outwardSessionId!);
+        if (!session || session.archivedAt || session.conversationId !== lane.chatKey) throw new Error("continuation Workstream authority lost");
+      }
+      const native = lane.surface === "acp:outward" ? undefined : nativeCollaborationRunEvidence(db, lane.surface, lane.chatKey, runId);
+      // Legacy private Telegram chats have a single authoritative actor; do
+      // not infer an actor for a group or other legacy native surface.
+      const legacyPrivate = lane.surface === "telegram:interactive" && /^[1-9]\d*$/.test(lane.chatKey)
+        && currentNativeActorAllowed(lane.surface, lane.chatKey);
+      if (lane.surface !== "acp:outward" && !native && !legacyPrivate) throw new Error("continuation Workstream actor authority unavailable");
+      const scoped = (wake: RunContinuation): boolean => {
+        if (wake.surfaceIdentity !== lane.surface || wake.chatKey !== lane.chatKey || wake.originRunId === runId
+            || wake.capacityWait || wake.rolloutRecoveryOnly || wake.rolloutProvenance || wake.successorRunId) return false;
+        const origin = db.getRun(wake.originRunId);
+        if (!origin || origin.status !== "done" || origin.surface_identity !== wake.surfaceIdentity
+            || origin.chat_id !== wake.chatKey || origin.bot !== wake.provider) return false;
+        if (lane.surface === "acp:outward") return wake.outwardSessionId === outwardSessionId;
+        if (wake.nativeActor) return !!native && wake.nativeActor.actorId === native.actorId && wake.nativeActor.workspace === native.workspace;
+        return legacyPrivate && wake.delivery?.chatType === "private" && String(wake.delivery.chatId) === lane.chatKey;
+      };
+      const actionable = (wake: RunContinuation) => (wake.state === "pending" || wake.state === "claimed") && Date.parse(wake.expiresAt) > Date.now();
+      const wakes = listRunContinuations(db, lane.surface).filter(scoped);
+      if (!cancel) return JSON.stringify(wakes.filter(actionable).sort((a, b) => a.dueAt.localeCompare(b.dueAt)).slice(0, 50)
+        .map(({ id, dueAt, reason, state }) => ({ id, dueAt, reason, state })));
+      const wake = wakes.find(item => item.id === id);
+      if (wake?.state === "cancelled") return "Continuation already cancelled.";
+      if (!wake || !actionable(wake) || !cancelPendingRunContinuation(db, wake.id, reason)) {
+        throw new Error("continuation not cancellable; select a pending wake in this Workstream (use Stop for an admitted Run)");
+      }
+      return "Continuation cancelled.";
+    };
+    return cancel ? db.runInTransaction(operation) : db.raw.transaction(operation)();
+  } finally { db.close(); }
+}
+
 /** Shared owner for the new command and the legacy wait alias. */
 export function requestAgentBridgeOutcome(args: string[], env: EnvLike = process.env): string {
   const [requestedStatus, ...flags] = args;
-  if (requestedStatus !== "complete" && requestedStatus !== "continue" && requestedStatus !== "blocked") {
-    throw new Error("expected complete, continue or blocked");
+  if (requestedStatus !== "complete" && requestedStatus !== "continue" && requestedStatus !== "blocked"
+    && requestedStatus !== "list-continuations" && requestedStatus !== "cancel-continuation") {
+    throw new Error("expected complete, continue, blocked, list-continuations or cancel-continuation");
   }
-  const status: RunOutcomeStatus = requestedStatus;
   const dbPath = required(env, "AGENT_BRIDGE_CONTEXT_DB");
   const runId = required(env, "AGENT_BRIDGE_RUN_ID");
   const surfaceIdentity = required(env, "AGENT_BRIDGE_SURFACE_IDENTITY");
@@ -151,6 +208,12 @@ export function requestAgentBridgeOutcome(args: string[], env: EnvLike = process
     runId: required(env, "AGENT_BRIDGE_LOCK_RUN_ID"),
     acquisitionId: required(env, "AGENT_BRIDGE_LOCK_ACQUISITION_ID"),
   };
+  if (requestedStatus === "list-continuations" || requestedStatus === "cancel-continuation") {
+    return requestContinuationControl(dbPath, requestedStatus, flags, {
+      runId, provider, outwardSessionId, lane: { ...lock, surface: surfaceIdentity, chatKey },
+    });
+  }
+  const status: RunOutcomeStatus = requestedStatus;
   const detail = status === "complete" ? (option(flags, "--evidence") ?? "") : (option(flags, "--reason") ?? "");
   const secondsRaw = option(flags, "--after-seconds");
   const atRaw = option(flags, "--at");

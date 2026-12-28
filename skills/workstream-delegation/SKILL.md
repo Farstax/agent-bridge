@@ -60,6 +60,8 @@ Behaviour to rely on:
 - Treat the original objective and the report or question in the wake prompt as evidence. Get any required approval for external or irreversible actions from the user.
 - Combine it with `context`, `provider`, `model` and `effort` in one object, for example `{"context":"fresh","effort":"medium","resumeOn":"report"}`.
 
+An ordinary timed continuation is distinct from a delegate report/question wake. To cancel a prior ordinary continuation at the owner's request, use the active Run's `"$AGENT_BRIDGE_OUTCOME_COMMAND" list-continuations` followed by `cancel-continuation ID --reason "TEXT"` on that same helper. This affects only the selected unadmitted continuation in the current Workstream, not delegated tasks, other pending messages or the currently active Run. Use Stop for already-admitted execution. The current Run must still record its own outcome.
+
 ## Handling delegate reports
 
 Delegates report in their normal way. Do not ask them to shorten or reformat reports. Interpreting the report is the delegating agent's job.

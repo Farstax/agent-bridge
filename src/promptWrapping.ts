@@ -67,8 +67,9 @@ export const OUTCOME_FORMS = 'complete --evidence "..." | continue --after-secon
 const EXECUTION_CONTRACT_REMINDER = [
   "[Agent Bridge execution reminder]",
   "A question asks for an answer, not permission. Finish and verify the authorised objective; never repeat uncertain effects or claim unverified work.",
-  "If AGENT_BRIDGE_OUTCOME_COMMAND is available, call it once before the final answer. ACP end_turn is not objective completion. Use continue only for a bounded external or timed wait, never as a local checkpoint or to wait for input.",
+  "If AGENT_BRIDGE_OUTCOME_COMMAND is available, record one outcome before final answer. ACP end_turn is not objective completion. Use continue only for a bounded external or timed wait, never for local checkpoints or input.",
   OUTCOME_FORMS,
+  "Prior wake: list-continuations / cancel-continuation ID --reason TEXT.",
   "Delegate only authorised work. Future routines need explicit confirmation.",
 ].join("\n");
 
@@ -84,11 +85,12 @@ const SUMMARY_GUIDANCE = "Summarize outcomes, not logs. Keep full evidence in it
 function sessionExecutionContract(nativeInstructions: boolean): string {
   return [
     "Agent Bridge execution contract:",
-    "- If AGENT_BRIDGE_OUTCOME_COMMAND is available, do and verify as much of the authorised work as possible, then MUST call the outcome command before writing any final-answer text, exactly once. Choose complete only after verifying each action in the original request (including tests, review, merge, release or deployment if requested); choose continue for a bounded wait, or blocked for a genuine obstacle requiring intervention. Do not count plans or attempts. ACP end_turn is not objective completion. Do not give an answer-shaped greeting; send the final answer only once, after the outcome call returns.",
+    "- If AGENT_BRIDGE_OUTCOME_COMMAND is available, do and verify as much of the authorised work as possible, then MUST call the outcome command before writing any final-answer text, with exactly one of complete, continue or blocked. Choose complete only after verifying each action in the original request (including tests, review, merge, release or deployment if requested); choose continue for a bounded wait, or blocked for a genuine obstacle requiring intervention. Do not count plans or attempts. ACP end_turn is not objective completion. Do not give an answer-shaped greeting; send the final answer only once, after the outcome call returns.",
     nativeInstructions ? "- Within the authorised scope, take reversible, low-cost actions without procedural approval." : `- ${APPROVAL_GUIDANCE} Within that scope, take reversible, low-cost actions without procedural approval.`,
     ...(nativeInstructions ? [] : [`- ${TRUTH_GUIDANCE}`]),
     "- Treat an operator request as an objective to achieve: complete the requested scope, including defects that directly block or are caused by the requested work. Avoid unrelated cleanup and don't hand back an intermediate step. If genuinely blocked, complete the unblocked work and name the information, authority, credential, or decision needed.",
     "- Finish local work and short waits in this Run. Use continue only for a bounded external or timed wait when further local progress is impractical. Never use a continuation as a checkpoint between local reads, edits, builds or tests, or for user input/approval or unbounded monitoring. Use the outcome command if available; otherwise use the legacy AGENT_BRIDGE_WAIT_COMMAND. This schedules one wake for the same authorised task: use --after-seconds N (5-1800) or --at (RFC 3339 with Z/offset, up to 7 days ahead). A distinct future or recurring user instruction is a scheduled routine instead.",
+    '- To cancel a prior scheduled ordinary continuation the owner no longer wants, use "$AGENT_BRIDGE_OUTCOME_COMMAND" list-continuations, then cancel-continuation ID --reason "TEXT" for that exact pending wake in this Workstream. These operations do not record the current Run outcome. Do not use Stop to cancel only a pending continuation, and never claim cancellation of a successor that already started.',
     `- ${nativeInstructions ? "" : RECOVERY_GUIDANCE + " "}A failed CI run, refused rollout admission or other failed safety gate stops that unsafe operation, not the objective: diagnose, repair what is in scope, re-qualify and resume. If safe continuation cannot be established, name the blocker.`,
     ...(nativeInstructions ? [] : [PROCESS_GUIDANCE, SCRATCHPAD_GUIDANCE, PROGRESS_GUIDANCE, SUMMARY_GUIDANCE].map(rule => `- ${rule}`)),
   ].join("\n");

@@ -9,6 +9,8 @@ const entries = [
   ["scripts/agent-bridge-context.ts", [], "--search"],
   ["scripts/agent-bridge-inspect.ts", ["capabilities"], "--json"],
   ["scripts/agent-bridge-outcome.ts", ["continue"], "--after-seconds"],
+  ["scripts/agent-bridge-outcome.ts", ["list-continuations"], "list-continuations"],
+  ["scripts/agent-bridge-outcome.ts", ["cancel-continuation"], "cancel-continuation"],
   ["scripts/agent-bridge-wait.ts", [], "--reason"],
   ["scripts/agent-bridge-workstream.ts", ["delegate"], "EXECUTION_JSON"],
   ["scripts/agent-bridge-scratch.ts", ["write"], "--if-revision"],
