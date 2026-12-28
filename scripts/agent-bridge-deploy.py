@@ -4479,10 +4479,13 @@ def claim_guest_run(lock_fd: int, retain: tuple[tuple[Path, Path], ...] = ()) ->
     uid = os.geteuid()
     require_rollout_lock_identity(GUEST_BRIDGE_ENV.parent, ((GUEST_ROLLOUT_LOCK, lock_fd),), uid, guest=True)
     try:
-        lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+        membership = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        lines = membership.splitlines()
         parts = lines[0].split("/") if len(lines) == 1 else []
         if len(parts) != 3 or parts[:2] != ["0::", "system.slice"] or not GUEST_UNIT_PATTERN.fullmatch(parts[2]):
-            raise RolloutReceiptError("guest rollout must run in its own service unit")
+            # Unit paths carry no secrets; repr and the cap keep it to one bounded line.
+            raise RolloutReceiptError(
+                f"guest rollout must run in its own service unit (/proc/self/cgroup read {membership[:256]!r})")
         unit = parts[2]
         group = DEPLOY_CGROUP_PARENT / unit
         if ((group / "cgroup.procs").read_text(encoding="ascii").split() != [str(os.getpid())]
