@@ -2673,4 +2673,190 @@ exec "${installedRollout}" "$@"
     expect(help.stdout).not.toContain("--artifact-sha256");
     expect(help.stdout).not.toContain("--internal-worker");
   });
+
+  it("validates the fixed guest profile entry, stdin UUID hashing, snapshot inventory, and lock requirement", () => {
+    const root = mkdtempSync(join(tmpdir(), "guest-profile-entry-"));
+    const program = String.raw`
+import fcntl, hashlib, importlib.util, io, json, os, pathlib, pwd, subprocess, sys
+spec = importlib.util.spec_from_file_location("deployer", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+root = pathlib.Path(sys.argv[2]).resolve()
+etc = root / "etc" / "agent-bridge"
+etc.mkdir(parents=True, mode=0o700)
+env_file = etc / "bridge.env"
+env_file.write_text("BRIDGE_EXECUTION_MODE=trusted\n")
+env_file.chmod(0o600)
+opt = root / "opt"
+opt.mkdir(mode=0o700)
+lock = opt / ".agent-bridge-release-transaction.lock"
+lock.write_text("")
+lock.chmod(0o600)
+db_root = root / "var" / "lib" / "agent-bridge"
+db_root.mkdir(parents=True, mode=0o700)
+for name in ("interactive.sqlite", "worker.sqlite", "health.sqlite"):
+    p = db_root / name
+    p.write_text("")
+    p.chmod(0o600)
+releases = opt / "agent-bridge" / "releases"
+releases.mkdir(parents=True, mode=0o700)
+current = releases / "current"
+log_dir = root / "var" / "lib" / "agent-bridge-rollouts"
+log_dir.mkdir(parents=True, mode=0o700)
+backup_dir = root / "var" / "backups" / "agent-bridge"
+backup_dir.mkdir(parents=True, mode=0o700)
+
+m.GUEST_ROLLOUT_LOCK = lock
+m.GUEST_BRIDGE_ENV = env_file
+m.GUEST_DB_ROOT = db_root
+m.GUEST_RELEASE_ROOT = releases
+m.GUEST_LOG_DIR = log_dir
+
+uuid = "1111111a-2222-3333-4444-55555555555f"
+assert m.read_guest_stdin_identity(io.StringIO(uuid + "\n")) == uuid
+for bad in ("", "not-a-uuid\n", uuid.upper() + "\n", uuid + "\n" + uuid + "\n", uuid + "\x00\n"):
+    try:
+        m.read_guest_stdin_identity(io.StringIO(bad))
+    except m.RolloutReceiptError:
+        pass
+    else:
+        raise AssertionError(f"accepted bad uuid: {bad!r}")
+
+runtime_user = pwd.getpwuid(os.geteuid()).pw_name
+interactive = str(db_root / "interactive.sqlite")
+worker = str(db_root / "worker.sqlite")
+health = str(db_root / "health.sqlite")
+base_doc = {
+    "schemaVersion": 1,
+    "environment": "guest-test",
+    "runtimeUser": runtime_user,
+    "nodeBin": os.path.realpath(sys.executable),
+    "backupDir": str(backup_dir),
+    "logDir": str(log_dir),
+    "releaseRoot": str(releases),
+    "currentPointer": str(current),
+    "releaseStageSha256": "a" * 64,
+    "units": ["agent-bridge-outward-capacity.service", "agent-bridge-bot.service"],
+    "activeRestartCohort": ["agent-bridge-outward-capacity.service"],
+    "databases": [interactive, worker, health],
+    "roles": {interactive: "interactive", worker: "shared", health: "health"},
+    "primaryByUnit": {
+        "agent-bridge-outward-capacity.service": interactive,
+        "agent-bridge-bot.service": interactive,
+    },
+    "effectiveEnvironment": {
+        "BRIDGE_PROJECT_DIR": "/apps",
+        "BRIDGE_ACP_WORKSPACE_ROOT": "/apps",
+        "DB_PATH": interactive,
+        "NODE_BIN": os.path.realpath(sys.executable),
+        "INTERACTIVE_CLI_CHAIN": "claude",
+        "INTERACTIVE_DEFAULT_CLI": "claude",
+        "BRIDGE_EXECUTION_MODE": "trusted",
+        "BRIDGE_CURRENT_RELEASE_DIR": str(current),
+    },
+}
+
+snap = root / "snapshot.json"
+raw = json.dumps(base_doc).encode()
+snap.write_bytes(raw)
+snap.chmod(0o600)
+read_raw, parsed = m.read_guest_snapshot_file(snap, os.geteuid())
+assert read_raw == raw and parsed == base_doc
+profile = m.validate_guest_snapshot(read_raw, parsed, uuid, snapshot_path=snap)
+assert profile["installationIdentitySha256"] == hashlib.sha256(uuid.encode()).hexdigest()
+assert uuid not in json.dumps(profile["guestSnapshot"])
+
+# Reject non-private mode and symlinked snapshot.
+snap.chmod(0o644)
+try:
+    m.read_guest_snapshot_file(snap, os.geteuid())
+except m.RolloutReceiptError:
+    pass
+else:
+    raise AssertionError("accepted world-readable snapshot")
+snap.chmod(0o600)
+alias = root / "snap-alias.json"
+alias.symlink_to(snap)
+try:
+    m.read_guest_snapshot_file(alias, os.geteuid())
+except (m.RolloutReceiptError, OSError):
+    pass
+else:
+    raise AssertionError("accepted symlinked snapshot")
+
+# Reject duplicate JSON keys.
+dup_snap = root / "dup.json"
+dup_snap.write_text('{"schemaVersion":1,"schemaVersion":1}')
+dup_snap.chmod(0o600)
+try:
+    m.read_guest_snapshot_file(dup_snap, os.geteuid())
+except m.RolloutReceiptError:
+    pass
+else:
+    raise AssertionError("accepted duplicate JSON keys")
+
+# Reject retired unit, missing outward unit, missing interactive DB, and raw UUID env leak.
+for mutate in (
+    lambda d: d.update(units=[*d["units"], "agent-bridge-health.service"]),
+    lambda d: d.update(units=["agent-bridge-bot.service"], activeRestartCohort=[], primaryByUnit={"agent-bridge-bot.service": interactive}),
+    lambda d: d.update(databases=[worker], roles={worker: "shared"}),
+    lambda d: d.update(activeRestartCohort=["agent-bridge-unknown.service"]),
+):
+    bad = json.loads(raw)
+    mutate(bad)
+    try:
+        m.validate_guest_snapshot(json.dumps(bad).encode(), bad, uuid)
+    except m.RolloutReceiptError:
+        pass
+    else:
+        raise AssertionError(f"accepted invalid snapshot: {bad}")
+
+# Unlocked FD must be refused before reading snapshot or stdin.
+fd = os.open(lock, os.O_RDWR)
+try:
+    try:
+        m.run_guest_transaction(root / "archive.tar.gz", "b" * 40, "c" * 64, snap, fd, stdin=io.StringIO(uuid + "\n"))
+    except m.RolloutReceiptError:
+        pass
+    else:
+        raise AssertionError("accepted unlocked guest lock fd")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    owner = m.RolloutReceiptStore(profile, ((lock, fd),))
+    inventory = m.read_managed_inventory(owner, releases, releases)
+    assert inventory["resolvingUnits"][worker] == []
+    assert inventory["resolvingUnits"][health] == []
+    assert inventory["resolvingUnits"][interactive] == ["agent-bridge-outward-capacity.service", "agent-bridge-bot.service"]
+    binding = m.read_protected_desk_binding(owner, releases, inventory)
+    assert binding["installationIdentitySha256"] == profile["installationIdentitySha256"]
+    assert uuid not in json.dumps(binding)
+    # Raw UUID in effectiveEnvironment is rejected (not in allowed keys).
+    leak = json.loads(raw)
+    leak["effectiveEnvironment"]["AGENT_BRIDGE_INSTALLATION_ID"] = uuid
+    leak_profile = m.validate_guest_snapshot(json.dumps(leak).encode(), leak, uuid)
+    leak_owner = m.RolloutReceiptStore(leak_profile, ((lock, fd),))
+    try:
+        m.read_protected_desk_binding(leak_owner, releases, inventory)
+    except m.RolloutReceiptError:
+        pass
+    else:
+        raise AssertionError("accepted AGENT_BRIDGE_INSTALLATION_ID in guest binding")
+finally:
+    os.close(fd)
+
+# CLI flag validation refuses mixing guest and protected flags.
+cli = subprocess.run([sys.executable, sys.argv[1], "--guest-profile", "--handoff", "--release", str(snap),
+                      "--snapshot", str(snap), "--lock-fd", "3", "--commit", "b"*40, "--sha256", "c"*64],
+                     capture_output=True, text=True, check=False)
+assert cli.returncode == 2
+cli2 = subprocess.run([sys.executable, sys.argv[1], "--snapshot", str(snap)],
+                      capture_output=True, text=True, check=False)
+assert cli2.returncode == 2
+print("guest_profile_entry_ok")
+`;
+    try {
+      const result = spawnSync("/usr/bin/python3", ["-I", "-c", program, resolve(DEPLOYER), root], { encoding: "utf8", timeout: 10000 });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("guest_profile_entry_ok");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });
