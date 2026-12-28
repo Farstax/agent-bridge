@@ -3121,26 +3121,32 @@ print("guest_authority_ok")
     expect(result.stdout).toContain("guest_authority_ok");
   });
 
-  it("keeps the guest lock until a descendant orphaned by its parent exits", () => {
+  it("reaps orphans at once and keeps the guest lock until every descendant exits", () => {
     const root = mkdtempSync(join(tmpdir(), "bridge-guest-orphan-"));
     const program = String.raw`
-import fcntl,importlib.util,os,pathlib,subprocess,sys
+import importlib.util,os,pathlib,subprocess,sys,time
 P=pathlib.Path
 spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
 m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-root=P(sys.argv[2]); done=root/"done"
-# The intermediate exits at once; its child never inherits the lock descriptor.
-with m.outlive_guest_descendants():
-    subprocess.run(["/bin/sh","-c",'(sleep 1; : > "$1") >/dev/null 2>&1 &',"sh",str(done)],check=True)
-    assert not done.exists()
-assert done.exists(),"guest entry returned while a descendant was still running"
-print("guest_orphan_ok")
+root=P(sys.argv[2])
+m.supervise_guest_descendants()
+# Only the worker returns. Neither orphan inherits the lock descriptor.
+def orphan(script,*args):
+    subprocess.run(["/bin/sh","-c",script,"sh",*map(str,args)],check=True)
+orphan('sleep 0.2 >/dev/null 2>&1 & echo $! > "$1"',root/"pid")
+time.sleep(1)
+# A zombie cannot be inspected by the guest's writer scan, so none may linger.
+assert not P("/proc/"+(root/"pid").read_text().strip()).exists(),"exited orphan was not reaped"
+orphan('(sleep 1; : > "$1") >/dev/null 2>&1 &',root/"done")
+assert not (root/"done").exists()
+sys.exit(3)
 `;
     const result = spawnSync("python3", ["-c", program, resolve(DEPLOYER), root], {
       encoding: "utf8", timeout: 30000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
     });
+    const finished = existsSync(join(root, "done"));
     rmSync(root, { recursive: true, force: true });
-    expect(result.status, result.stdout + result.stderr).toBe(0);
-    expect(result.stdout).toContain("guest_orphan_ok");
+    expect(result.status, result.stdout + result.stderr).toBe(3);
+    expect(finished, "guest entry returned while a descendant was still running").toBe(true);
   });
 });
