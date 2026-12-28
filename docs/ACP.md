@@ -235,12 +235,19 @@ own `/stop`, which kills the child process instead.
 
 ## Per-turn token usage
 
-ACP SDK 2.16 removed `PromptResponse.usage`. Bridge advertises
-`session.tokenUsage` and sums the turn's live `token_usage` updates across the
-root session and its subagent sessions. If an agent sends none, it falls back
-to the change in the root session's `usage_update.cumulativeUsage` (running
-totals are subtracted, never added; a lower value is a reset and yields
-unknown). With neither source, usage is unknown, never zero.
+Bridge takes a turn's usage from the first source the agent supplies:
+
+1. The sum of live `token_usage` updates across the root session and its
+   subagent sessions (Bridge advertises `session.tokenUsage`). Claude and Codex
+   use this.
+2. `usage` on the prompt response. ACP SDK 2.16 removed it from the types but
+   passes it through; Antigravity and OpenCode report only there.
+3. The change in the root session's `usage_update.cumulativeUsage` (running
+   totals are subtracted, never added; a lower value is a reset).
+
+With no source, usage is unknown, never zero. Recorded `inputTokens` is uncached
+input: ACP counts cached tokens inside it for sources 1 and 3, so Bridge
+subtracts them; cache reads and writes are recorded in their own fields.
 `usage_update.used/size` stays separate context-window occupancy.
 
 ## Replay and delivery

@@ -21,6 +21,8 @@ export interface FakeAcpAgentOptions {
   initializeError?: Error;
   /** Emit only the context usage_update notification; send no token_usage. */
   usageUpdateOnly?: boolean;
+  /** Pre-2.16 `usage` field on the prompt response. */
+  promptResponseUsage?: Record<string, number>;
   /** Replace the default token_usage with these updates (sessionId defaults to the prompt's session). */
   usageStream?: ReadonlyArray<{ sessionId?: string; update: acp.SessionUpdate }>;
   contextOnResume?: { used: number; size: number };
@@ -454,7 +456,8 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
           cwd: process.cwd(), env: process.env, stdio: "pipe",
         });
       }
-      return { stopReason: "end_turn" };
+      // Not in the 2.16 types, but real agents still send it and the SDK passes it through.
+      return { stopReason: "end_turn", ...(options.promptResponseUsage ? { usage: options.promptResponseUsage } : {}) } as acp.PromptResponse;
     })
     .onNotification(acp.methods.agent.session.cancel, (ctx) => {
       sessions.get(ctx.params.sessionId)?.pending?.abort();

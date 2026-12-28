@@ -5,6 +5,33 @@ const OPTIONAL_COUNTS = ["inputTokens", "outputTokens", "thoughtTokens", "cached
 
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 
+/**
+ * ACP counts cached tokens inside `inputTokens`; Bridge records uncached input, with cache
+ * reads and writes in their own fields. Cache counts that exceed the input leave it unknown.
+ */
+function uncachedInput<T extends Usage | CumulativeUsage>(usage: T): T {
+  const { inputTokens, cachedReadTokens, cachedWriteTokens } = usage;
+  if (!isCount(inputTokens)) return usage;
+  const uncached = inputTokens - (isCount(cachedReadTokens) ? cachedReadTokens : 0) - (isCount(cachedWriteTokens) ? cachedWriteTokens : 0);
+  return { ...usage, inputTokens: uncached >= 0 ? uncached : undefined };
+}
+
+/**
+ * `usage` on the prompt response. SDK 2.16 removed it from the types but passes it through, and
+ * agents such as Antigravity and OpenCode report consumption only there. Its `inputTokens`
+ * already excludes cached tokens, so it is taken as reported.
+ */
+function responseUsageFrom(value: unknown): Usage | undefined {
+  const raw = value as Partial<Record<keyof Usage, unknown>> | null | undefined;
+  if (!raw || !isCount(raw.totalTokens)) return undefined;
+  const usage: { -readonly [K in keyof Usage]: Usage[K] } = { totalTokens: raw.totalTokens };
+  for (const key of OPTIONAL_COUNTS) {
+    const count = raw[key];
+    if (isCount(count)) usage[key] = count;
+  }
+  return usage;
+}
+
 /** Sum per-call usage. An optional count is reported only when every call reported it. */
 function sumUsage(parts: readonly Usage[]): Usage | undefined {
   if (parts.length === 0 || parts.some((part) => !isCount(part.totalTokens))) return undefined;
@@ -37,17 +64,19 @@ const ZERO_TOTAL: CumulativeUsage = { totalTokens: 0, inputTokens: 0, outputToke
  * Actual consumption of one prompt turn, or undefined when the agent supplied none (never zero).
  *
  * Primary: the sum of `token_usage` updates, covering the root session and any subagent
- * sessions (an agent reports each session's own calls on that session). Fallback when none
- * arrived: the change in the root session's `usage_update.cumulativeUsage`, which already
+ * sessions (an agent reports each session's own calls on that session). Next, the prompt
+ * response's `usage`. Last: the change in the root session's `usage_update.cumulativeUsage`, which already
  * includes its subagents. Cumulative values replace each other, so they are only ever
  * subtracted, never added; a lower value means a reset and makes the delta unusable.
  * `usage_update.used/size` is context occupancy and is not read here.
+ * In every case `inputTokens` is uncached input only.
  */
 export function turnUsageFrom(
   updates: readonly AcpObservedUpdate[],
   rootSessionId: string,
   promptStartIndex: number,
   freshSession: boolean,
+  responseUsage?: unknown,
 ): Usage | undefined {
   const calls: Usage[] = [];
   const totals: CumulativeUsage[] = [];
@@ -56,14 +85,14 @@ export function turnUsageFrom(
     if (observed.channel !== "live") return;
     const { sessionId, update } = observed.notification;
     if (index >= promptStartIndex && update.sessionUpdate === "token_usage") {
-      calls.push(update.usage);
+      calls.push(uncachedInput(update.usage));
     } else if (sessionId === rootSessionId && update.sessionUpdate === "usage_update" && update.cumulativeUsage) {
-      if (index < promptStartIndex) baseline = update.cumulativeUsage;
-      else totals.push(update.cumulativeUsage);
+      if (index < promptStartIndex) baseline = uncachedInput(update.cumulativeUsage);
+      else totals.push(uncachedInput(update.cumulativeUsage));
     }
   });
-  const summed = sumUsage(calls);
-  if (summed) return summed;
+  const reported = sumUsage(calls) ?? responseUsageFrom(responseUsage);
+  if (reported) return reported;
   if (!baseline || totals.length === 0) return undefined;
   let previous = baseline;
   for (const total of totals) {

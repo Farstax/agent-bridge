@@ -208,7 +208,7 @@ export interface AcpTurnResult {
   readonly configOptions: readonly AcpSessionConfigOptionSnapshot[];
   /** Non-required user selections that disappeared from the live agent catalog. */
   readonly staleSessionConfig: readonly AcpStaleSessionConfigValue[];
-  /** Actual turn token consumption from `token_usage`/`cumulativeUsage` updates; undefined (never zero) when the agent supplied none. */
+  /** Actual turn token consumption (`inputTokens` uncached only); undefined (never zero) when the agent supplied none. */
   readonly usage?: Usage;
   /** Last current-session occupancy received before requesting the prompt. */
   readonly contextUsageAtStart?: AcpContextUsage;
@@ -845,7 +845,8 @@ export async function runAcpTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
       updates,
       configOptions: latestConfigOptions,
       staleSessionConfig: applied.stale,
-      usage: turnUsageFrom(updates, acpSessionId, promptStartIndex, sessionMode === "fresh"),
+      usage: turnUsageFrom(updates, acpSessionId, promptStartIndex, sessionMode === "fresh",
+        (promptResponse as { usage?: unknown }).usage),
       contextUsageAtStart,
       contextUsage: contextAtEnd?.usage ?? contextUsageAtStart,
       contextObservedAtMs: contextAtEnd?.observedAtMs,
