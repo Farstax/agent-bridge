@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import ctypes
+import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -557,7 +560,62 @@ def contain_sqlite_writers(self_pid: int, evidence_path: str, fence_record: str,
                 continue
         return found, unreadable
     evidence = {"terminated": [], "result": "contained"}
+    def scan_is_partial():
+        # CAP_SYS_PTRACE is bit 19. A guest lacks it, so another user's
+        # descriptor links cannot be read and holders() skips them.
+        if os.geteuid() != 0:
+            return False
+        with open("/proc/self/status") as handle:
+            effective = next(line for line in handle if line.startswith("CapEff:"))
+        return not int(effective.split()[1], 16) & (1 << 19)
+    def unseen_holders():
+        # Ask the kernel instead: it grants a write lease only while no other
+        # open file or mapping exists on the inode, whoever holds it. A lease
+        # needs the file owner's fsuid; CAP_LEASE is unavailable in a guest.
+        if not scan_is_partial():
+            return []
+        libc = ctypes.CDLL(None)
+        held = []
+        previous_handler = signal.signal(signal.SIGIO, signal.SIG_IGN)
+        try:
+            for path, (_, captured) in opened.items():
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    info = os.fstat(fd)
+                    if (info.st_dev, info.st_ino) != (captured.st_dev, captured.st_ino):
+                        raise RuntimeError("SQLite fence file replaced before holder check")
+                    libc.setfsuid(info.st_uid)
+                    try:
+                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+                    except OSError as error:
+                        if error.errno != errno.EAGAIN:
+                            raise
+                        held.append(path)
+                    finally:
+                        libc.setfsuid(0)
+                finally:
+                    os.close(fd)
+        finally:
+            signal.signal(signal.SIGIO, previous_handler)
+        return held
     def finish(code):
+        if code == 0:
+            # A closed descriptor releases its lease conflict; a live holder the
+            # scan could not inspect does not.
+            deadline = time.time() + 3
+            try:
+                held = unseen_holders()
+                while held and time.time() < deadline:
+                    time.sleep(0.2)
+                    held = unseen_holders()
+            except OSError as error:
+                evidence["result"], code = "holder_check_unavailable", 1
+                evidence["error"] = errno.errorcode.get(error.errno, "unknown")
+            else:
+                if held:
+                    evidence["result"], code = "uninspectable_holder", 1
+                    evidence["files"] = held
         with open(evidence_path, "w") as handle:
             json.dump(evidence, handle)
         return code
