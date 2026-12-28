@@ -35,6 +35,13 @@ describe("ACP per-turn token usage", () => {
     expect((await turn({ usageUpdateOnly: true })).usage).toBeUndefined();
   });
 
+  // Shape Antigravity 1.6.4 and OpenCode 2.3.2 send: no token_usage, usage on the prompt response.
+  it("records usage an agent puts on the prompt response", async () => {
+    const usage = { totalTokens: 25773, inputTokens: 15094, outputTokens: 147, cachedReadTokens: 10532, cachedWriteTokens: 0, thoughtTokens: 108 };
+    const result = await turn({ usageUpdateOnly: true, promptResponseUsage: usage });
+    expect(result.usage).toEqual(usage);
+  });
+
   it("includes subagent calls and keeps context occupancy separate", async () => {
     const result = await turn({ usageStream: [
       { update: tokenUsage(10, 6, 4) },
@@ -80,6 +87,36 @@ describe("turnUsageFrom", () => {
     ];
     expect(turnUsageFrom(updates, "root", 0, true)).toEqual({ totalTokens: 10, inputTokens: 6, outputTokens: 4 });
     expect(turnUsageFrom(updates.slice(1), "root", 0, true)).toEqual({ totalTokens: 500, inputTokens: 300, outputTokens: 200 });
+  });
+
+  // ACP counts cached tokens inside inputTokens; Bridge records uncached input, with cache counts apart.
+  const cached = (inputTokens: number, cachedReadTokens: number, cachedWriteTokens: number) =>
+    ({ totalTokens: inputTokens + 5, inputTokens, outputTokens: 5, cachedReadTokens, cachedWriteTokens });
+
+  it("excludes cached tokens from inputTokens of token_usage updates", () => {
+    const updates = [
+      live({ sessionUpdate: "token_usage", usage: cached(1000, 900, 60) } as SessionUpdate),
+      live({ sessionUpdate: "token_usage", usage: cached(200, 150, 0) } as SessionUpdate),
+    ];
+    expect(turnUsageFrom(updates, "root", 0, true)).toMatchObject({ inputTokens: 90, cachedReadTokens: 1050, cachedWriteTokens: 60 });
+  });
+
+  it("excludes cached tokens from inputTokens of a cumulativeUsage change", () => {
+    const at = (usage: object) => live({ sessionUpdate: "usage_update", used: 1, size: 100_000, cumulativeUsage: usage } as SessionUpdate);
+    const updates = [at(cached(1000, 900, 60)), at(cached(1500, 1300, 80))];
+    expect(turnUsageFrom(updates, "root", 1, false)).toMatchObject({ inputTokens: 80, cachedReadTokens: 400, cachedWriteTokens: 20 });
+  });
+
+  it("reports inputTokens as unknown when the cache counts exceed it", () => {
+    const updates = [live({ sessionUpdate: "token_usage", usage: cached(10, 900, 0) } as SessionUpdate)];
+    const usage = turnUsageFrom(updates, "root", 0, true);
+    expect(usage?.inputTokens).toBeUndefined();
+    expect(usage).toMatchObject({ outputTokens: 5, cachedReadTokens: 900 });
+  });
+
+  it("drops malformed prompt response counts and is unknown without a valid total", () => {
+    expect(turnUsageFrom([], "root", 0, true, { totalTokens: 9, inputTokens: -1, outputTokens: 4 })).toEqual({ totalTokens: 9, outputTokens: 4 });
+    expect(turnUsageFrom([], "root", 0, true, { inputTokens: 3 })).toBeUndefined();
   });
 
   it("omits a count that some update did not report and ignores replayed or pre-prompt token_usage", () => {
