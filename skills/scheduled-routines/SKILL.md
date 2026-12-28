@@ -7,6 +7,8 @@ description: Align with the user on an explicit future or recurring instruction,
 
 Use this Skill when the user asks the companion to do something later or repeatedly.
 
+A continuation is not a routine. If the user asks to cancel an existing ordinary continuation in this Workstream, use `"$AGENT_BRIDGE_OUTCOME_COMMAND" list-continuations`, then `"$AGENT_BRIDGE_OUTCOME_COMMAND" cancel-continuation ID --reason "TEXT"` for its exact pending ID. This does not stop an active Run or erase a routine; the current Run still needs its own outcome. Do not work around missing Run authority.
+
 ## Align before scheduling
 
 Do not create a routine merely because a time or recurrence was mentioned. For non-trivial work, first use the ordinary conversation to settle:
