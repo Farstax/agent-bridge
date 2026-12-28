@@ -39,7 +39,7 @@ if [[ "$scope" != static ]]; then
   test_args=()
   # The dedicated real-runtime job and ordinary shards partition these same
   # files exactly once; default local/release qualification stays unfiltered.
-  nspawn_files=(test/recoveryCopyIsolation.test.ts test/cliSupervisorOom.test.ts test/rolloutDeskContainment.test.ts)
+  nspawn_files=(test/recoveryCopyIsolation.test.ts test/cliSupervisorOom.test.ts test/rolloutDeskContainment.test.ts test/guestRolloutExclusion.test.ts test/guestRolloutHolderVisibility.test.ts)
   if [[ "$scope" == tests ]]; then
     shard="${AGENT_BRIDGE_TEST_SHARD:-}"
     if [[ ! "$shard" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then

@@ -3009,7 +3009,35 @@ if scenario in refused:
     actions=(host/"actions.log").read_text() if (host/"actions.log").exists() else ""
     assert "systemctl:stop " not in actions and "systemctl:start " not in actions,actions
     print("guest_forward_ok"); raise SystemExit
-result=m.run_guest_transaction(candidate,candidate_commit,candidate_sha,snapshot,fd,stdin=io.StringIO(identity+"\n"))
+def run():
+    return m.run_guest_transaction(candidate,candidate_commit,candidate_sha,snapshot,fd,stdin=io.StringIO(identity+"\n"))
+if scenario.startswith("interrupted-"):
+    # The entry dies at one durable phase; only re-running it may recover.
+    class Died(BaseException): pass
+    def die(*args,**kwargs): raise Died
+    phase=scenario.split("-",1)[1]
+    owner,name={"draining":(m,"wait_managed_drain"),"contained":(m,"backup_managed_transaction"),
+        "backed_up":(m,"migrate_and_start_managed_candidate"),"switching":(m.RolloutReceiptStore,"advance"),
+        "verifying":(m,"accept_managed_started")}[phase]
+    original=getattr(owner,name)
+    def die_verifying(self,target,*args):
+        if target=="verifying": raise Died
+        return original(self,target,*args)
+    setattr(owner,name,die_verifying if phase=="switching" else die)
+    try: run()
+    except Died: pass
+    else: raise AssertionError("transaction was not interrupted")
+    assert json.loads((etc/"rollout-transaction/receipt.json").read_text())["phase"]==phase
+    setattr(owner,name,original)
+    result=run()
+    receipt=json.loads((etc/"rollout-transaction/receipt.json").read_text())
+    assert (result["status"],result["activeCommit"])==("rolled_back",previous),result
+    assert receipt["phase"]=="accepted" and receipt["outcome"]=="rolled_back",receipt
+    assert os.readlink(releases/"current")==previous
+    assert sorted((host/"active-units").read_text().split())==sorted(cohort)
+    assert all(stat.S_IMODE(os.stat(db).st_mode)&0o600==0o600 for db in dbs)
+    print("guest_forward_ok"); raise SystemExit
+result=run()
 expected=("rolled_back",previous) if scenario=="candidate-failure" else ("deployed",candidate_commit)
 assert (result["status"],result["activeCommit"])==expected,result
 receipt=json.loads((etc/"rollout-transaction/receipt.json").read_text())
@@ -3038,8 +3066,87 @@ print("guest_forward_ok")
     drive(scenario);
   }, 120000);
 
+  it.each(["draining", "contained", "backed_up", "switching", "verifying"])(
+    "recovers an entry that died while %s by re-running it", (phase) => {
+      drive(`interrupted-${phase}`);
+    }, 120000);
+
   it.each(["previous-preparation-failure", "candidate-preparation-failure", "shared-env-missing"])(
     "refuses before drain, with services running and no receipt (%s)", (scenario) => {
       drive(scenario);
     }, 120000);
+
+  it("takes containment authority from the held guest lock, only for the guest profile", () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-guest-authority-"));
+    const program = String.raw`
+import fcntl,importlib.util,os,pathlib,sys
+P=pathlib.Path
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+root=P(sys.argv[2])
+(root/"etc").mkdir(mode=0o700); (root/"opt").mkdir(mode=0o700)
+m.GUEST_BRIDGE_ENV=root/"etc/bridge.env"; m.GUEST_ROLLOUT_LOCK=root/"opt/lock"
+os.environ.pop(m.DEPLOY_UNIT_ENV,None)
+class Passed(Exception): pass
+def passed(*args,**kwargs): raise Passed
+m.verify_prior_helper_cohort=passed
+manifest={"ownerUnit":"agent-bridge-deploy-1.service"}; receipt={"previousCommit":"1"*40}
+fd=os.open(m.GUEST_ROLLOUT_LOCK,os.O_CREAT|os.O_RDWR,0o600)
+def outcome(profile,*,uid=0):
+    # The lock identity check uses the real owner; only the root-only gate sees uid 0.
+    owner=m.RolloutReceiptStore(profile,((m.GUEST_ROLLOUT_LOCK,fd),))
+    require=owner._require_lock
+    def require_as_caller():
+        owner.uid=os.geteuid()
+        try: require()
+        finally: owner.uid=uid
+    owner._require_lock=require_as_caller; owner.uid=uid
+    try: m.verified_managed_containment_helpers(owner,receipt,manifest)
+    except Passed: return "admitted"
+    except m.RolloutReceiptError as error: return str(error)
+guest={"config":m.GUEST_BRIDGE_ENV,"guestSnapshot":{}}
+assert "lock is unverified" in outcome(guest),outcome(guest)
+fcntl.flock(fd,fcntl.LOCK_EX)
+assert outcome(guest)=="admitted",outcome(guest)
+os.environ["AGENT_BRIDGE_ROLLOUT_GUEST"]="1"
+for protected in ({"config":root/"etc/rollout.conf"},{"config":root/"etc/rollout.conf","guestSnapshot":{}},{"config":m.GUEST_BRIDGE_ENV}):
+    assert "exact handoff worker" in outcome(protected),(protected,outcome(protected))
+print("guest_authority_ok")
+`;
+    const result = spawnSync("python3", ["-c", program, resolve(DEPLOYER), root], {
+      encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    rmSync(root, { recursive: true, force: true });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("guest_authority_ok");
+  });
+
+  it("reaps orphans at once and keeps the guest lock until every descendant exits", () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-guest-orphan-"));
+    const program = String.raw`
+import importlib.util,os,pathlib,subprocess,sys,time
+P=pathlib.Path
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+root=P(sys.argv[2])
+m.supervise_guest_descendants()
+# Only the worker returns. Neither orphan inherits the lock descriptor.
+def orphan(script,*args):
+    subprocess.run(["/bin/sh","-c",script,"sh",*map(str,args)],check=True)
+orphan('sleep 0.2 >/dev/null 2>&1 & echo $! > "$1"',root/"pid")
+time.sleep(1)
+# A zombie cannot be inspected by the guest's writer scan, so none may linger.
+assert not P("/proc/"+(root/"pid").read_text().strip()).exists(),"exited orphan was not reaped"
+orphan('(sleep 1; : > "$1") >/dev/null 2>&1 &',root/"done")
+assert not (root/"done").exists()
+sys.exit(3)
+`;
+    const result = spawnSync("python3", ["-c", program, resolve(DEPLOYER), root], {
+      encoding: "utf8", timeout: 30000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+    });
+    const finished = existsSync(join(root, "done"));
+    rmSync(root, { recursive: true, force: true });
+    expect(result.status, result.stdout + result.stderr).toBe(3);
+    expect(finished, "guest entry returned while a descendant was still running").toBe(true);
+  });
 });
