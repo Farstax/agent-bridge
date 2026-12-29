@@ -86,7 +86,8 @@ describe("rollout disk admission", { timeout: 30_000 }, () => {
       const script = join(root, "scripts", "fixture-cursor.sh");
       const packagePath = join(root, "package.json");
       chmodSync(root, 0o755); chmodSync(dirname(script), 0o755); chmodSync(packagePath, 0o644);
-      writeFileSync(script, `#!/usr/bin/env bash\n[[ "$1" == --print-required-bytes ]] || exit 2\nprintf '%s\\n' ${bytes}\n`, { mode: 0o555 });
+      // The deployer's readback PATH has no Node on it, so the configured binary is handed over.
+      writeFileSync(script, `#!/usr/bin/env bash\n[[ "$1" == --print-required-bytes ]] || exit 2\n[[ "\${NODE_BIN:-}" == "${process.execPath}" ]] || exit 3\nprintf '%s\\n' ${bytes}\n`, { mode: 0o555 });
       writeFileSync(packagePath, JSON.stringify({ agentBridge: { hostComponents: [{ id: "cursor-acp", installer: "scripts/fixture-cursor.sh", ...(phased ? { phase_protocol: 1 } : {}) }] } }));
       chmodSync(packagePath, 0o444); chmodSync(dirname(script), 0o555); chmodSync(root, 0o555);
     };
@@ -96,7 +97,7 @@ describe("rollout disk admission", { timeout: 30_000 }, () => {
       "bash", helperPath, "host", currentPointer, previous, releaseDir, "rollout-test", fixture.backupDir, fixture.logDir, fixture.dbPaths[0], "copy"],
       { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root,
         AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES: String(available), AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES: String(reserve),
-        AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_ROOT: hostRoot, AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME: home } });
+        AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_ROOT: hostRoot, AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME: home, NODE_BIN: "" } });
     const result = invoke(reserve + 30_000);
     expect(result.status, result.stdout + result.stderr).toBe(0);
     expect(result.stdout).toContain("host_component_target_cursor-acp=20000,host_component_previous_cursor-acp=10000");

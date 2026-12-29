@@ -935,11 +935,19 @@ managed_rollout_capacity() (
     (( EUID != 0 )) || die "test root is forbidden during root execution"
     runuser_cmd="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/bin/runuser"
     systemd_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/etc/systemd/system"
+    capacity_config="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/etc/agent-bridge/rollout.conf"
   else
     (( EUID == 0 )) || die "must run as root"
     runuser_cmd="/usr/sbin/runuser"
     systemd_dir="/etc/systemd/system"
+    capacity_config="/etc/agent-bridge/rollout.conf"
   fi
+  # The deployer calls this readback with PATH=/usr/bin:/bin, so component
+  # installers, including the previous release's, cannot look Node up there.
+  # Hand them the configured binary.
+  configured_node="$(/usr/bin/sed -n 's/^node_bin=//p' "$capacity_config")" || die "rollout config is unreadable for capacity readback"
+  [[ "$configured_node" == /* && -x "$configured_node" ]] || die "configured Node binary is unavailable for capacity readback"
+  export NODE_BIN="$configured_node"
   databases=()
   declare -A migration_growth_by_database=()
   while (( $# )); do
