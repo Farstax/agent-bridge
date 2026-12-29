@@ -15,7 +15,7 @@ import {
 const args = process.argv.slice(2);
 const action = args[0];
 const usage = [
-  "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-identity (status; stored fence owner per role, never tokens)] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]",
+  "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-identity (status; stored fence owner per role, never tokens)] [--initiating-run <run-id> (status; report initiator_only when nothing else is active)] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]",
   "       idle-maintenance recover-accepted --identity <owner-record> --containment-verified (root-only; release only fences installed by the recorded owner, after it exited)",
 ].join("\n");
 const actions = ["status", "acquire", "release", "recover", "recover-accepted"];
@@ -39,9 +39,9 @@ try {
   if (action === "status" && args.includes("--owner-identity")) {
     console.log(JSON.stringify({ roles: readIdleUpgradeRoleOwners(dbPaths) }));
   } else if (action === "status") {
-    const state = readIdleUpgradeRolesState(dbPaths);
+    const state = readIdleUpgradeRolesState(dbPaths, values("--initiating-run")[0]);
     console.log(JSON.stringify({ state }));
-    if (state !== "idle") process.exitCode = state === "deferred_busy" ? 75 : 2;
+    if (state !== "idle") process.exitCode = state === "unknown" ? 2 : 75;
   } else if (action === "acquire") {
     const rawOwner = values("--owner-pid");
     if (rawOwner.length !== 1 || !/^[1-9]\d*$/.test(rawOwner[0])) throw new Error("live maintenance --owner-pid is required");

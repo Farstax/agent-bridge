@@ -28,8 +28,8 @@ export function isCapacityClaimContained(db: Database.Database, row: CapacityCla
     && !hasLiveRecordedProvider(providerEvents(db, row.execution_id));
 }
 
-export function hasUncontainedCapacityClaims(db: Database.Database, allowLegacyContainment = false): boolean {
-  return (db.prepare("SELECT claim_id, execution_id, lease_expires_at FROM execution_capacity_claims").all() as CapacityClaimRow[])
+export function hasUncontainedCapacityClaims(db: Database.Database, allowLegacyContainment = false, exceptExecutionId = ""): boolean {
+  return (db.prepare("SELECT claim_id, execution_id, lease_expires_at FROM execution_capacity_claims WHERE execution_id <> ?").all(exceptExecutionId) as CapacityClaimRow[])
     .some(row => !isCapacityClaimContained(db, row) && !(allowLegacyContainment && isLegacyCapacityContainmentCandidate(db, row)));
 }
 

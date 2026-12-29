@@ -1180,7 +1180,8 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
                 assert owner.read()["phase"]=="draining"
             finally:
                 provenance.chmod(provenance_mode|0o200); provenance.write_bytes(provenance_bytes); provenance.chmod(provenance_mode)
-            try: m.wait_managed_drain(owner,budget_seconds=1.5,poll_seconds=1.5)
+            # Someone else's Run is never stopped for a different requester.
+            try: m.wait_managed_drain(owner,budget_seconds=1.5,poll_seconds=1.5,initiating_run="another-run")
             except m.DeploymentDeferred as error: assert error.reason=="provider_sessions_active"
             else: raise AssertionError("active Run was not deferred")
             assert owner.read()["phase"]=="accepted" and owner.read()["activeCommit"]==previous
@@ -1237,6 +1238,15 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
             m.subprocess.run=original_run
             assert observations==[75,0] and owner.read()["phase"]=="draining"
             assert not Path(manifest["artifactDir"]).exists()
+            # The requester's own still-active Run is waited for past the busy
+            # budget, then left for the containment owner without reopening.
+            conn=sqlite3.connect(str(dbs[0]))
+            conn.execute("update bridge_runs set status='running' where run_id='fixture-draining'"); conn.commit(); conn.close()
+            waited=m.time.monotonic()
+            m.wait_managed_drain(owner,budget_seconds=1.5,poll_seconds=0.2,initiating_run="fixture-draining",initiator_seconds=4)
+            assert m.time.monotonic()-waited>=3 and owner.read()["phase"]=="draining"
+            conn=sqlite3.connect(str(dbs[0]))
+            conn.execute("update bridge_runs set status='completed' where run_id='fixture-draining'"); conn.commit(); conn.close()
             conn=sqlite3.connect(str(dbs[0]))
             assert conn.execute("select count(*) from pending_messages where prompt='retained queue'").fetchone()==(1,)
             assert json.loads(conn.execute("select value from settings where key='run-continuation:v1:drain-fixture'").fetchone()[0])["state"]=="pending"

@@ -1719,7 +1719,45 @@ def require_legacy_sentinel_absent(profile: dict) -> None:
     require_sentinel_absent(Path(profile["values"]["log_dir"]) / ".rollout-in-progress")
 
 
-def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: float) -> tuple[int, dict]:
+RUN_IDENTITY = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
+
+
+def calling_run_id(proc: Path = Path("/proc")) -> str | None:
+    # sudo drops the Run's environment, so read the nearest ancestor that
+    # still carries it. Absent for scheduled or console callers.
+    pid = os.getppid()
+    for _ in range(32):
+        if pid <= 1:
+            break
+        try:
+            for item in (proc / str(pid) / "environ").read_bytes().split(b"\0"):
+                key, _, value = item.partition(b"=")
+                if key == b"AGENT_BRIDGE_RUN_ID":
+                    identity = value.decode("ascii", "replace")
+                    return identity if RUN_IDENTITY.fullmatch(identity) else None
+            pid = int((proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return None
+
+
+def record_initiating_run(directory: Path, run_id: str | None) -> None:
+    if run_id:
+        write_handoff_json(directory, "initiator.json", {"runId": run_id})
+    else:
+        (directory / "initiator.json").unlink(missing_ok=True)
+
+
+def read_initiating_run(directory: Path, production: bool) -> str | None:
+    path = directory / "initiator.json"
+    if not path.exists():
+        return None
+    run_id = json.loads(secure_file(path, production)).get("runId")
+    return run_id if isinstance(run_id, str) and RUN_IDENTITY.fullmatch(run_id) else None
+
+
+def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: float,
+                          initiating_run: str | None = None) -> tuple[int, dict]:
     # Actual previous artifact status owner only. No acquire, release,
     # interrupt-active or recovery command and no root descriptors in runtime.
     profile = owner.profile
@@ -1744,6 +1782,9 @@ def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: fl
             str(tsx), str(tool), "status"]
     if identities:
         args.append("--owner-identity")
+    if initiating_run:
+        # A previous release without this flag ignores it and reports busy.
+        args.extend(("--initiating-run", initiating_run))
     for database in profile["databases"]:
         args.extend(("--db", database))
     try:
@@ -1828,24 +1869,40 @@ def abandon_untouched_drain(owner, receipt: dict) -> None:
     owner.accept(previous, rolled_back=True)
 
 
-def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float = 1) -> None:
+def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float = 1,
+                       initiating_run: str | None = None, initiator_seconds: float = 600) -> None:
     receipt = owner.read()
     if not receipt:
         raise RolloutReceiptError("managed drain requires closed receipt")
     require_untouched_drain(owner, receipt)
     if not 0 < poll_seconds <= budget_seconds <= 60:
         raise RolloutReceiptError("invalid managed drain budget")
-    deadline = time.monotonic() + budget_seconds
+    started = time.monotonic()
+    deadline = started + budget_seconds
+    initiator_deadline = started + max(initiator_seconds, budget_seconds)
+    initiator_only = False
     while True:
-        remaining = deadline - time.monotonic()
+        remaining = (initiator_deadline if initiator_only else deadline) - time.monotonic()
         if remaining <= 0:
             raise RolloutReceiptError("managed drain status unverified")
-        status, value = managed_idle_readback(owner, receipt["previousCommit"], identities=False, timeout=min(remaining,10))
+        status, value = managed_idle_readback(owner, receipt["previousCommit"], identities=False,
+                                              timeout=min(max(remaining, 1),10), initiating_run=initiating_run)
         if status == 0 and value == {"state": "idle"}:
             return
+        if initiating_run and status == 75 and value == {"state": "initiator_only"}:
+            # Admission is closed, so nothing else can start. Give the
+            # requesting Run time to finish; after that the containment owner
+            # that follows stops it and reconciles it as interrupted.
+            initiator_only = True
+            if time.monotonic() + poll_seconds >= initiator_deadline:
+                print("initiating Run did not finish; containment will stop it", file=sys.stderr)
+                return
+            time.sleep(poll_seconds)
+            continue
+        initiator_only = False
+        remaining = deadline - time.monotonic()
         if status != 75 or value != {"state": "deferred_busy"}:
             raise RolloutReceiptError("managed drain status unverified")
-        remaining = deadline - time.monotonic()
         if remaining <= poll_seconds:
             time.sleep(max(0, remaining))
             # Only an observed busy timeout and exact untouched/healthy old
@@ -2268,10 +2325,12 @@ def acquire_protected_adoption_guard() -> int:
             raise RolloutReceiptError("invalid protected adoption lock")
         require_held_flock(fd)
         return fd
-    except (Exception,SystemExit):
+    except (Exception,SystemExit) as error:
         if type(fd) is int and fd >= 3:
             os.close(fd)
-        raise RolloutReceiptError("managed adoption blocked: verified compatible Platform and quiescent protected workload required") from None
+        reason = str(error)
+        named = f" ({reason[:200]})" if reason.startswith("protected adoption refused: ") else ""
+        raise RolloutReceiptError("managed adoption blocked: verified compatible Platform and quiescent protected workload required" + named) from None
 
 
 def retained_transaction_header(release: Path, commit: str, uid: int) -> bytes:
@@ -2876,7 +2935,8 @@ def handoff_readback(owner, commit: str, sha256: str, production: bool) -> bool:
     return True
 
 
-def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str, *, adoption_fd: int | None = None) -> str:
+def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str, *, adoption_fd: int | None = None,
+                                initiating_run: str | None = None) -> str:
     # Single fixed transaction owner: an interrupted nonterminal generation
     # recovers before any new preparation, never replays migration.
     current = owner.read()
@@ -2901,7 +2961,7 @@ def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_s
         require_held_flock(adoption_fd)
     owner.begin(prepared["previousCommit"], candidate, artifact_sha256, prepared)
     try:
-        wait_managed_drain(owner)
+        wait_managed_drain(owner, initiating_run=initiating_run)
         restore_owner = contain_managed_transaction(owner)
         backup_managed_transaction(owner, restore_owner)
         boundary = migrate_and_start_managed_candidate(owner, restore_owner)
@@ -3705,6 +3765,7 @@ def accept_handoff(
             release_copy = directory / "release.tar.gz"
             if not secure_handoff_archive(release_copy, sha256, production):
                 fail("accepted handoff archive is missing or has changed")
+            record_initiating_run(directory, calling_run_id())
             update_handoff_result(directory, "accepted", commit, sha256)
             command = detached_command(release_copy, None, None, unit)
             command.remove("--wait")
@@ -3782,6 +3843,7 @@ def accept_handoff(
                     clean_verified_archive(release_copy)
                     retire_superseded_failures()
                     return f"verified {commit} {sha256} unit={unit}"
+        record_initiating_run(directory, calling_run_id())
         update_handoff_result(directory, "accepted", commit, sha256, approval_reference=approval_reference)
         retire_superseded_failures()
         command = detached_command(release_copy, approved_copy, owner_copy, unit)
@@ -3909,7 +3971,8 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
                     verified=validate_durable_handoff_manifest(archive,commit,sha256,managed_owner.profile["values"]["environment"])
                     if first and not candidate_supports_managed_transaction(verified):
                         fail("managed adoption candidate compatibility changed")
-                    managed_outcome = execute_managed_transaction(managed_owner,archive,commit,sha256,adoption_fd=adoption_fd)
+                    managed_outcome = execute_managed_transaction(managed_owner,archive,commit,sha256,adoption_fd=adoption_fd,
+                                                                  initiating_run=read_initiating_run(directory, production))
                     if managed_outcome == "rolled_back":
                         fail("managed deployment rolled back after verification or recovery")
                     if managed_outcome not in ("deployed","no_op"):
@@ -3937,9 +4000,12 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
     except AcceptedFenceReleaseFailed:
         with exclusive_deployment_lock(production):
             return attempt_fence_recovery(directory, commit, sha256, production)
-    except Exception:
+    except Exception as error:
         # Provenance, approval, rollback and ambiguous failures require action.
-        update_handoff_result(directory, "failed", commit, sha256, "action_required")
+        detail = "action_required"
+        if str(error).startswith("managed adoption blocked"):
+            detail += ": " + str(error)[:300]
+        update_handoff_result(directory, "failed", commit, sha256, detail)
         raise
 
 

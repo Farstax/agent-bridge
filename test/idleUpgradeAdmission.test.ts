@@ -47,6 +47,25 @@ function continuation(id: string, state: "pending" | "claimed" | "completed"): s
 }
 
 describe("atomic generic idle-only upgrade admission (#1161)", () => {
+  it("tells the initiating Run's own work apart from anyone else's, without ever admitting it", () => {
+    db.insertRun("initiator", identity, "claude");
+    expect(db.acquireLock(identity.surfaceIdentity, identity.chatKey)).toBeTruthy();
+    db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "current turn", chatId: "isolated", chatType: "acp" });
+    db.raw.prepare("UPDATE pending_messages SET state = 'claimed'").run();
+    expect(readIdleUpgradeState(path)).toBe("deferred_busy");
+    expect(readIdleUpgradeState(path, "initiator")).toBe("initiator_only");
+    expect(readIdleUpgradeRolesState([path], "initiator")).toBe("initiator_only");
+    expect(readIdleUpgradeState(path, "not-a-run")).toBe("deferred_busy");
+    expect(tryAdmitIdleUpgrade(path)).toEqual(expect.objectContaining({ state: "deferred_busy" }));
+
+    const other = { surfaceIdentity: "acp:outward", chatKey: "someone-else" };
+    db.insertRun("other", other, "claude");
+    expect(readIdleUpgradeState(path, "initiator")).toBe("deferred_busy");
+    db.raw.prepare("UPDATE bridge_runs SET status = 'done' WHERE run_id = 'other'").run();
+    expect(db.acquireLock(other.surfaceIdentity, other.chatKey)).toBeTruthy();
+    expect(readIdleUpgradeState(path, "initiator")).toBe("deferred_busy");
+  });
+
   it("serializes the idle check with older Run, queue, capacity and receipt writers", () => {
     expect(readIdleUpgradeState(path)).toBe("idle");
     const fence = admit();

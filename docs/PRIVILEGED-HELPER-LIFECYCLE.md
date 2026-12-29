@@ -70,3 +70,14 @@ A host failure that also prevents rollback itself is reported as a compound refr
 For ordinary releases, no manual helper refresh is required: the five release-converged helpers update automatically before rollout begins.
 
 For a release that changes `agent-bridge-deploy.py` or `release-stage.py`, bootstrap the changed trust-anchor file explicitly first, then run the normal guarded deployment. The remaining five helpers still converge automatically from the verified release.
+
+## The Run that requested a managed rollout
+
+`--handoff` records the calling Run (`AGENT_BRIDGE_RUN_ID`, read from the caller's process ancestry) beside the accepted request. While draining, admission is already closed:
+
+- if anyone else's work is still active after the usual drain budget, the rollout reopens the old release and defers; the retry has the same accepted request;
+- if only the requesting Run remains, the deployer waits up to ten minutes for it to finish, then continues to containment, which stops it and reconciles it as interrupted. Nothing is replayed.
+
+The distinction comes from the *previous* release's idle readback, so it applies from the second rollout after this is installed. An older previous release reports busy and the rollout defers.
+
+A refused first adoption names the failed Platform precondition in the journal and in the request's `result.json` detail.
