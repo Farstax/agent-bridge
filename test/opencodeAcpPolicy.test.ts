@@ -110,14 +110,24 @@ describe("OpenCode ACP policy", () => {
       const safe = JSON.parse(opencodeAcpPolicy.buildChildEnv!(request, localEnv, project).OPENCODE_CONFIG_CONTENT);
       expect(safe.mcp).toBeUndefined();
       expect(safe.policies).toContainEqual({ action: "mcp.use", resource: "*", effect: "deny" });
+      for (const blocked of [{ toolMode: "none" as const }, { readOnlySideQuestion: true }]) {
+        expect(JSON.parse(opencodeAcpPolicy.buildChildEnv!({ ...trustedRequest, ...blocked }, localEnv, project).OPENCODE_CONFIG_CONTENT).mcp).toBeUndefined();
+      }
       const discovery = JSON.parse(opencodeAcpPolicy.buildChildEnv!({ ...trustedRequest, prompt: "" }, localEnv, project).OPENCODE_CONFIG_CONTENT);
       expect(discovery.mcp).toBeUndefined();
       expect(opencodeAcpPolicy.buildChildEnv!({ ...trustedRequest, model: "openai/gpt" }, localEnv, project))
         .toEqual({ OPENROUTER_API_KEY: "", CREDENTIALS_DIRECTORY: "" });
+      // Do not guess the effective global registration if two config formats exist.
+      writeFileSync(join(global, "opencode.jsonc"), '{"mcp":{"servers":{"local":{"disabled":true}}}}');
+      expect(JSON.parse(opencodeAcpPolicy.buildChildEnv!(trustedRequest, localEnv, project).OPENCODE_CONFIG_CONTENT).mcp).toBeUndefined();
+      rmSync(join(global, "opencode.jsonc"));
       // Fresh turns must observe removal, not retain a cached registration.
       writeFileSync(configPath, "{}");
       expect(JSON.parse(opencodeAcpPolicy.buildChildEnv!(trustedRequest, localEnv, project).OPENCODE_CONFIG_CONTENT).mcp).toBeUndefined();
       writeFileSync(configPath, "{malformed");
+      expect(JSON.parse(opencodeAcpPolicy.buildChildEnv!(trustedRequest, localEnv, project).OPENCODE_CONFIG_CONTENT).mcp).toBeUndefined();
+      rmSync(global, { recursive: true });
+      symlinkSync(project, global, "dir");
       expect(JSON.parse(opencodeAcpPolicy.buildChildEnv!(trustedRequest, localEnv, project).OPENCODE_CONFIG_CONTENT).mcp).toBeUndefined();
     } finally {
       rmSync(home, { recursive: true, force: true });
