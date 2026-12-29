@@ -2,6 +2,7 @@
 """Fixed-profile, receipt-bound installation for an isolated guest."""
 import argparse
 import base64
+import ctypes
 import datetime
 import fcntl
 import hashlib
@@ -88,7 +89,7 @@ def trusted(path, private=False):
     return path
 
 
-def atomic(path, data, mode=0o600, gid=None):
+def atomic(path, data, mode=0o600, gid=None, exclusive=False):
     fd, name = tempfile.mkstemp(prefix=".guest-install-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as target:
@@ -98,7 +99,14 @@ def atomic(path, data, mode=0o600, gid=None):
             os.fchmod(target.fileno(), mode)
             target.flush()
             os.fsync(target.fileno())
-        os.replace(name, path)
+        if exclusive:
+            # Guest is Linux: atomically publish absence-only without the
+            # extra-hardlink crash window of link()+unlink().
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.renameat2(-100, os.fsencode(name), -100, os.fsencode(path), 1):
+                raise OSError(ctypes.get_errno(), "exclusive publication failed")
+        else:
+            os.replace(name, path)
         sync(path.parent)
     finally:
         Path(name).unlink(missing_ok=True)
@@ -152,6 +160,8 @@ class GuestInstaller:
         self.recovering = False
         self.recovery_tx = None
         self.components = {}
+        self.bridge_env = self.path("/etc/agent-bridge/bridge.env")
+        self.env_default_digest = None
 
     def path(self, name):
         return self.root / name.lstrip("/")
@@ -252,10 +262,15 @@ class GuestInstaller:
         require("interactive.sqlite" in names and set(names) <= DB_ROLES.keys(), "unknown_or_missing_database")
         uid = self.account().pw_uid
         for path in self.db_dir.glob("*.sqlite*"):
-            require(path.name in {n + s for n in names for s in ("", "-wal", "-shm")}, "unknown_database_file")
+            # Bootstrap publishes fixed private provenance sidecars. Their
+            # contents are never read; provenance authority remains in the DB.
+            metadata = path.name in {n + ".provenance.json" for n in names}
+            require(metadata or path.name in {n + s for n in names for s in ("", "-wal", "-shm")},
+                    "unknown_database_file")
             info = path.lstat()
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == uid
-                    and path.resolve() == path, "unsafe_database_file")
+                    and path.resolve() == path and (not metadata or stat.S_IMODE(info.st_mode) == 0o600),
+                    "unsafe_database_file")
         return names
 
     def account(self):
@@ -303,6 +318,37 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         code = self.run_node(release, ["./node_modules/tsx/dist/cli.mjs", "scripts/idle-maintenance.ts", "status", *args], check=False).returncode
         return 0 if code == 0 else 75 if code == 75 else 2
 
+    def validated_env_defaults(self, path):
+        path = trusted(path, private=True)
+        require(0 < path.stat().st_size <= 4096, "bridge_environment_defaults_unverified")
+        data = path.read_bytes()
+        fixed = {"BRIDGE_EXECUTION_MODE": "trusted", "BRIDGE_PROJECT_DIR": "/apps/hello-world",
+                 "CODEX_COMMAND": "/usr/local/bin/agent-bridge-app-codex",
+                 "CLAUDE_COMMAND": "/usr/local/bin/agent-bridge-app-claude",
+                 "ANTIGRAVITY_COMMAND": "/usr/local/bin/agent-bridge-app-antigravity",
+                 "GROK_COMMAND": "/home/agentbridge/.grok/bin/grok"}
+        models = {provider + "_MODEL_PREFERENCE" for provider in ("CODEX", "CLAUDE", "ANTIGRAVITY", "GROK")}
+        try:
+            lines = data.decode("ascii").split("\n")
+        except UnicodeError:
+            raise Refusal("bridge_environment_defaults_unverified") from None
+        require(lines[-1] == "" and len(lines) == len(fixed) + len(models) + 1
+                and all("=" in line for line in lines[:-1]), "bridge_environment_defaults_unverified")
+        values = dict(line.split("=", 1) for line in lines[:-1])
+        require(values.keys() == fixed.keys() | models
+                and all(values[name] == value for name, value in fixed.items())
+                and all(re.fullmatch(r"[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*", values[name]) for name in models),
+                "bridge_environment_defaults_unverified")
+        return data
+
+    def inspect_environment(self):
+        if os.path.lexists(self.bridge_env):
+            trusted(self.bridge_env)
+            return None
+        sidecar = self.stage_dir / "bridge.env.defaults"
+        require(os.path.lexists(sidecar), "bridge_environment_defaults_required")
+        return hashlib.sha256(self.validated_env_defaults(sidecar)).hexdigest()
+
     def stage(self, archive, commit, checksum, previous, names):
         require(not archive.resolve().is_relative_to(self.stage_dir), "archive_inside_staging")
         directory(self.releases, create=True)
@@ -339,6 +385,11 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
                 target.flush()
                 os.fsync(target.fileno())
         require(digest(archive_copy) == checksum, "archive_checksum_mismatch")
+        if not os.path.lexists(self.bridge_env):
+            sidecar = archive.parent / "bridge.env.defaults"
+            require(os.path.lexists(sidecar), "bridge_environment_defaults_required")
+            directory(archive.parent, private=True)
+            atomic(self.stage_dir / sidecar.name, self.validated_env_defaults(sidecar))
         with tarfile.open(archive_copy, "r:gz") as bundle:
             helpers = [m for m in bundle.getmembers() if m.name.removeprefix("./") == "scripts/release-stage.py"]
             require(len(helpers) == 1 and helpers[0].isfile() and helpers[0].size <= 1024**2, "stage_helper_unverified")
@@ -500,7 +551,6 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         self.systemctl("enable", RECOVERY)
 
     def prepare(self, candidate):
-        trusted(self.path("/etc/agent-bridge/bridge.env"))
         previous, _ = self.active()
         supported = {"voice-stt", "agy-acp", "cursor-acp", "opencode-acp", "outward-capacity"}
         for release in (previous, candidate):
@@ -526,10 +576,32 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
 
     def apply_dropin(self):
         directory(self.dropin.parent, create=True)
-        previous = trusted(self.dropin).read_text() if os.path.lexists(self.dropin) else ""
-        atomic(self.dropin, (previous.rstrip() + f"\n[Service]\nEnvironment=NODE_BIN={self.node}\n"
-                            f"Environment=BRIDGE_CURRENT_RELEASE_DIR={self.current}\n").encode(), 0o644)
+        previous = trusted(self.dropin).read_text().rstrip() if os.path.lexists(self.dropin) else ""
+        addition = (f"[Service]\nEnvironment=NODE_BIN={self.node}\n"
+                    f"Environment=BRIDGE_CURRENT_RELEASE_DIR={self.current}")
+        if not previous.endswith(addition):
+            atomic(self.dropin, ((previous + "\n" if previous else "") + addition + "\n").encode(), 0o644)
         self.systemctl("daemon-reload")
+
+    def publish_environment(self, meta):
+        expected = meta["bridgeEnvDefault"]
+        if expected is None:
+            trusted(self.bridge_env)
+            return
+        data = self.validated_env_defaults(self.stage_dir / "bridge.env.defaults")
+        require(hashlib.sha256(data).hexdigest() == expected and not os.path.lexists(self.bridge_env),
+                "bridge_environment_changed")
+        directory(self.bridge_env.parent)
+        atomic(self.bridge_env, data, 0o640, self.account().pw_gid, exclusive=True)
+
+    def restore_environment(self, meta):
+        expected = meta.get("bridgeEnvDefault")
+        if expected is not None and os.path.lexists(self.bridge_env):
+            path = trusted(self.bridge_env)
+            require(digest(path) == expected and stat.S_IMODE(path.stat().st_mode) == 0o640
+                    and path.stat().st_gid == self.account().pw_gid, "bridge_environment_changed")
+            path.unlink()
+            sync(path.parent)
 
     def probe(self, release):
         manifest = self.manifest(release)
@@ -571,7 +643,7 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             self.prove_empty(unit, "/system.slice/" + unit)
 
 
-    def activate(self, candidate, legacy):
+    def activate(self, candidate, legacy, meta):
         self.command([self.path("/usr/bin/python3"), "-I", "-B", self.bound(candidate, "scripts/release-activate.py"),
                       "--release-root", self.releases, "--current", self.current, "--expected-commit", candidate.name],
                      env={"NODE_BIN": str(self.node), "AGENT_BRIDGE_RUNTIME_USER": self.account().pw_name})
@@ -583,6 +655,7 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             sync(self.releases)
             self.alias.symlink_to("agent-bridge/releases/current")
             sync(self.alias.parent)
+        self.publish_environment(meta)
         self.apply_dropin()
 
     def restore_layout(self, meta):
@@ -611,6 +684,7 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             previous = self.releases / self.old
             require(self.manifest(previous)["commit"] == self.old, "previous_commit_unverified")
             self.switch_pointer(self.old)
+        self.restore_environment(meta)
         saved = meta["dropin"]
         if saved is None:
             if os.path.lexists(self.dropin):
@@ -781,12 +855,13 @@ if p.parent.exists():
             os.close(fd)
 
     def transaction(self, previous, legacy, names, cohort, checksum):
+        require(self.inspect_environment() == self.env_default_digest, "bridge_environment_changed")
         txid = str(uuid.uuid4())
         tx = self.log / ("transaction-" + txid)
         tx.mkdir(mode=0o700)
         metadata = {"format": "small-guest-install-v1", "legacy": legacy, "databases": names, "units": cohort,
                     "previousReceipt": self.receipt, "previousManifest": digest(previous / "manifest.json"),
-                    "components": self.components,
+                    "components": self.components, "bridgeEnvDefault": self.env_default_digest,
                     "candidateManifest": digest(self.releases / self.target / "manifest.json"),
                     "dropin": {"bytes": base64.b64encode(trusted(self.dropin).read_bytes()).decode(),
                                "mode": stat.S_IMODE(self.dropin.stat().st_mode), "gid": self.dropin.stat().st_gid}
@@ -807,6 +882,7 @@ if p.parent.exists():
         require(meta.get("format") == "small-guest-install-v1"
                 and digest(tx / "transaction.json") == r["precontainmentManifestSha256"]
                 and meta.get("previousReceipt", {}).get("activeCommit") == r["previousCommit"]
+                and (meta.get("bridgeEnvDefault") is None or sha(meta["bridgeEnvDefault"], 64))
                 and isinstance(meta.get("legacy"), bool) and set(meta.get("units", [])) <= UNITS
                 and WORKER in meta["units"], "unknown_pending_transaction")
         self.db_paths(meta["databases"])
@@ -839,6 +915,7 @@ if p.parent.exists():
                 "staged_identity_unverified")
         provenance = read(self.releases / f".{commit}.staging-provenance.json")
         require(provenance.get("commit") == commit and provenance.get("archive_sha256") == checksum, "staging_provenance_unverified")
+        self.env_default_digest = self.inspect_environment()
         self.prepare(candidate)
         self.install_recovery(candidate)
         identity = sys.stdin.buffer.read(128).decode().strip()
@@ -875,7 +952,7 @@ if p.parent.exists():
         for step in ("migrate", "reconcile", "validate"):
             self.run_db(candidate, step, names, *(["--reason", "guest_release"] if step == "reconcile" else []))
             self.contain(candidate, tx, names)
-        self.activate(candidate, legacy)
+        self.activate(candidate, legacy, meta)
         self.advance("verifying")
         self.unfence(candidate, tx, names)
         self.start_units(units)

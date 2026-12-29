@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tarfile
 import threading
 import time
 
@@ -27,6 +28,13 @@ SPEC.loader.exec_module(M)
 PID_UNIT = M.WORKER
 REPO = INSTALLER.parent.parent
 REAL_SLEEP = time.sleep
+ENV_DEFAULTS = ("BRIDGE_EXECUTION_MODE=trusted\nBRIDGE_PROJECT_DIR=/apps/hello-world\n"
+                "CODEX_COMMAND=/usr/local/bin/agent-bridge-app-codex\n"
+                "CLAUDE_COMMAND=/usr/local/bin/agent-bridge-app-claude\n"
+                "ANTIGRAVITY_COMMAND=/usr/local/bin/agent-bridge-app-antigravity\n"
+                "GROK_COMMAND=/home/agentbridge/.grok/bin/grok\n"
+                "CODEX_MODEL_PREFERENCE=one,two\nCLAUDE_MODEL_PREFERENCE=one\n"
+                "ANTIGRAVITY_MODEL_PREFERENCE=one\nGROK_MODEL_PREFERENCE=one\n")
 
 
 def put(path, content):
@@ -136,7 +144,7 @@ class FixtureInstaller(M.GuestInstaller):
             if "scripts/idle-maintenance.ts" in args:
                 self.idle_checks += 1
                 busy = bool(db.execute("SELECT value FROM busy").fetchone()[0])
-                if self.fault == "busy" or busy:
+                if self.fault in {"busy", "legacy_env_busy"} or busy:
                     return subprocess.CompletedProcess(args, 75)
                 if self.fault == "racing_run" and self.idle_checks == 1:
                     self.start_delayed_writer()
@@ -225,6 +233,77 @@ def check():
         legacy = CASE.startswith("legacy_")
         initialize(root, legacy)
         a = M.GuestInstaller(root)
+        if CASE == "stage_env_defaults":
+            a = FixtureInstaller(root, CASE)
+            (a.control.parent / "bridge.env").unlink()
+            incoming = root / "incoming"
+            incoming.mkdir(mode=0o700)
+            sidecar = incoming / "bridge.env.defaults"
+            put(sidecar, ENV_DEFAULTS)
+            sidecar.chmod(0o600)
+            helper = incoming / "release-stage.py"
+            put(helper, "pass\n")
+            archive = incoming / "release.tar.gz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                bundle.add(a.releases / TARGET / "manifest.json", arcname="manifest.json")
+                bundle.add(helper, arcname="scripts/release-stage.py")
+            previous, _ = a.active()
+            staged = a.stage(archive, TARGET, M.digest(archive), previous, ["interactive.sqlite"])
+            sidecar.unlink()
+            assert staged.is_file() and not (a.control.parent / "bridge.env").exists()
+            copied = a.stage_dir / "bridge.env.defaults"
+            assert copied.read_text() == ENV_DEFAULTS and copied.stat().st_mode & 0o777 == 0o600
+            assert a.inspect_environment() == M.digest(copied)
+            print("verified", CASE)
+            return
+        if CASE == "environment_no_clobber":
+            target = a.control.parent / "bridge.env"
+            before = target.read_bytes()
+            try:
+                M.atomic(target, b"must not overwrite", 0o640, exclusive=True)
+            except FileExistsError:
+                pass
+            else:
+                raise AssertionError("exclusive publication overwrote existing configuration")
+            assert target.read_bytes() == before
+            print("verified", CASE)
+            return
+        if CASE.startswith("database_metadata"):
+            a = FixtureInstaller(root, CASE)
+            path = a.db_dir / "interactive.sqlite.provenance.json"
+            put(path, '{"installationId":"not-read"}')
+            path.chmod(0o600)
+            expected_ok = CASE == "database_metadata"
+            if CASE == "database_metadata_unknown":
+                put(a.db_dir / "interactive.sqlite.backup", "unknown")
+            if CASE == "database_metadata_public":
+                path.chmod(0o644)
+            if CASE == "database_metadata_symlink":
+                path.unlink()
+                path.symlink_to(root / "nonexistent")
+            try:
+                names = a.database_inventory()
+            except M.Refusal:
+                assert not expected_ok
+            else:
+                assert expected_ok and names == ["interactive.sqlite"], names
+                assert path.read_text() == '{"installationId":"not-read"}'
+            print("verified", CASE)
+            return
+        if CASE.startswith("legacy_env_"):
+            (a.control.parent / "bridge.env").unlink()
+            if CASE != "legacy_env_refused":
+                a.stage_dir.mkdir(mode=0o700)
+                sidecar = a.stage_dir / "bridge.env.defaults"
+                put(sidecar, ENV_DEFAULTS + ("API_TOKEN=not-allowed\n" if CASE == "legacy_env_invalid" else ""))
+                sidecar.chmod(0o600)
+        if CASE == "dropin_idempotent":
+            a.apply_dropin()
+            before = a.dropin.read_bytes()
+            a.apply_dropin()
+            assert a.dropin.read_bytes() == before, "repeated activation duplicated managed dropin"
+            print("verified", CASE)
+            return
         if CASE == "unknown_containment":
             tx = a.log / "test"
             tx.mkdir()
@@ -254,11 +333,13 @@ def check():
         crash = CASE.removeprefix("kill_") if CASE.startswith("kill_") else ""
         if CASE == "double_recovery":
             crash = "run_db:migrate"
+        if CASE == "legacy_env_kill_activate":
+            crash = "activate"
         retained = a.releases / ("d" * 40)
         if CASE == "two_failed_upgrades":
             create_release(retained, retained.name, "release-2025.01.01-1")
         first = run("install", crash)
-        expected = 0 if CASE in ("normal", "legacy_normal", "same_version") else 75 if CASE in ("busy", "racing_run") else 137 if crash else 5
+        expected = 0 if CASE in ("normal", "legacy_normal", "same_version", "legacy_env_success") else 75 if CASE in ("busy", "racing_run", "legacy_env_busy") else 2 if CASE in ("legacy_env_refused", "legacy_env_invalid") else 137 if crash else 5
         assert first.returncode == expected, (first.returncode, first.stdout, first.stderr)
         if CASE == "two_failed_upgrades":
             assert retained.is_dir(), "retained release retired after first rollback"
@@ -273,7 +354,12 @@ def check():
                 assert second.returncode == 137, (second.returncode, second.stdout, second.stderr)
             restored = run("recover")
             assert restored.returncode == (0 if crash == "publish:accepted" else 5), (restored.returncode, restored.stdout, restored.stderr)
-        successful = CASE in ("normal", "legacy_normal", "kill_publish:accepted")
+        successful = CASE in ("normal", "legacy_normal", "kill_publish:accepted", "legacy_env_success")
+        if CASE.startswith("legacy_env_"):
+            env = a.control.parent / "bridge.env"
+            assert env.is_file() == successful, "generated environment not restored correctly"
+            if successful:
+                assert env.read_text() == ENV_DEFAULTS and env.stat().st_mode & 0o777 == 0o640
         active, layout = a.active()
         assert a.manifest(active)["commit"] == (TARGET if successful else PRIOR)
         assert layout == (legacy and not successful)
@@ -284,7 +370,7 @@ def check():
             assert db.execute("SELECT value FROM data").fetchone()[0] == ("after" if successful else "before")
         state = json.loads((root / "systemctl.json").read_text())
         assert state["active"]
-        if CASE in ("busy", "racing_run", "kill_publish:draining", "same_version"):
+        if CASE in ("busy", "racing_run", "kill_publish:draining", "same_version", "legacy_env_busy", "legacy_env_refused", "legacy_env_invalid"):
             assert state["stops"] == 0
         print("verified", CASE)
 
