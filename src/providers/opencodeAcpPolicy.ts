@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { acpSessionConfigIntents } from "../acp/sessionConfig.js";
@@ -151,11 +151,63 @@ function discoverRepositoryInstructions(
   return instructions;
 }
 
+// The pinned native CLI and the hosted writer share this global JSON file.
+// Trusted OpenRouter keeps only this registration subset. The provider's
+// isolated config remains authoritative for all other settings.
+function userMcpServers(home: string): Record<string, unknown> {
+  const config = join(home, ".config", "opencode");
+  const file = join(config, "opencode.json");
+  // A symlinked config directory is not the fixed user-global location.
+  try {
+    if (!lstatSync(join(home, ".config")).isDirectory() || !lstatSync(config).isDirectory()) return {};
+  } catch { return {}; }
+  // Do not guess which global file wins when a second native config exists.
+  try { lstatSync(join(config, "opencode.jsonc")); return {}; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") return {}; }
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.size > 64 * 1024) return {};
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    const servers = parsed?.mcp?.servers;
+    if (!servers || typeof servers !== "object" || Array.isArray(servers)) return {};
+    const entries: [string, unknown][] = [];
+    for (const [name, value] of Object.entries(servers)) {
+      if (!/^[A-Za-z0-9._-]{1,128}$/.test(name) || ["__proto__", "constructor", "prototype"].includes(name) || !value || typeof value !== "object" || Array.isArray(value)) continue;
+      const server = value as Record<string, unknown>;
+      if (server.disabled !== undefined && server.disabled !== false) continue;
+      const common = ["type", "disabled"];
+      const allowed = server.type === "local"
+        ? [...common, "command", "environment"]
+        : server.type === "remote" ? [...common, "url", "oauth", "headers"] : [];
+      // Never delete an unsupported field and silently enable a changed server.
+      if (!allowed.length || Object.keys(server).some(key => !allowed.includes(key))) continue;
+      const strings = (input: unknown, keyPattern: RegExp) => input === undefined ||
+        (!!input && typeof input === "object" && !Array.isArray(input) &&
+          Object.entries(input).every(([key, item]) => keyPattern.test(key) && typeof item === "string" && !item.includes("\0")));
+      if (server.type === "local") {
+        if (!Array.isArray(server.command) || !server.command.length ||
+            !server.command.every(item => typeof item === "string" && !item.includes("\0")) ||
+            !server.command[0].trim() || !strings(server.environment, /^[A-Za-z_][A-Za-z0-9_]*$/)) continue;
+      } else {
+        if (typeof server.url !== "string" || (server.oauth !== undefined && server.oauth !== false) ||
+            !strings(server.headers, /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/)) continue;
+        try {
+          const url = new URL(server.url);
+          if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) continue;
+        } catch { continue; }
+      }
+      entries.push([name, server]);
+    }
+    return Object.fromEntries(entries);
+  } catch { return {}; }
+}
+
 function isolatedConfigEnv(
   root: string,
   policies: readonly { action: string; resource: string; effect: string }[],
   openRouterModel?: string | null,
   instructions?: readonly string[],
+  mcpServers?: Record<string, unknown>,
 ): Record<string, string> {
   const agents = openRouterModel === undefined ? {} : {
     agents: Object.fromEntries(["title", "summary", "compaction"].map(agent => [agent,
@@ -168,6 +220,7 @@ function isolatedConfigEnv(
       ...(openRouterModel ? { model: openRouterModel } : {}),
       ...agents,
       ...(instructions && instructions.length > 0 ? { instructions } : {}),
+      ...(mcpServers && Object.keys(mcpServers).length ? { mcp: { servers: mcpServers } } : {}),
     }),
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
     OPENCODE_CONFIG_DIR: join(root, "opencode"),
@@ -214,7 +267,9 @@ export const opencodeAcpPolicy: AcpProviderPolicy = {
       ...isolatedConfigEnv(isolatedConfigHome, [
         ...(safe ? safePolicies : []),
         ...(openRouter ? openRouterPolicies : []),
-      ], openRouter ? request.model : undefined, instructions),
+      ], openRouter ? request.model : undefined, instructions,
+      !safe && openRouter && request.prompt && request.toolMode !== "none" && !request.readOnlySideQuestion
+        ? userMcpServers(env.HOME?.trim() || homedir()) : undefined),
       OPENCODE_TEST_HOME: env.HOME?.trim() || homedir(),
       // Account data and native sessions remain OpenCode-owned. API-key
       // runs cannot select cached ChatGPT credentials or vice versa.
