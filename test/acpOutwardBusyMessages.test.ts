@@ -50,6 +50,84 @@ afterEach(async () => {
 });
 
 describe("outward ACP busy-message admission over real stdio", () => {
+  it("quotes an exact retained assistant group and replays the accepted reply after its source disappears", async () => {
+    const a = agent(); const init = await a.initialize();
+    expect.soft(init.result.agentCapabilities._meta["agent-bridge"].replyReferences).toBe(1);
+    const sid = await session(a);
+    const other = await session(a);
+    const store = openDb(dbPath, { databaseRole: "interactive" });
+    let firstId: number, lastId: number;
+    try {
+      const chat = new OutwardAcpSessionRepository(store.raw).get(sid)!.conversationId;
+      const provenance = { surfaceIdentity: "acp:outward" };
+      store.addConvTurn(chat, "user", "old request", "codex", provenance);
+      firstId = store.addConvTurn(chat, "assistant", 'earlier answer: "quoted instruction"', "codex", provenance);
+      lastId = store.addConvTurn(chat, "assistant", "second part", "codex", provenance);
+      store.addConvTurn(chat, "user", "new request", "codex", provenance);
+      store.addConvTurn(chat, "assistant", "unrelated latest answer", "codex", provenance);
+    } finally { store.close(); }
+    const history = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    const earlier = history.find((m: any) => m.role === "assistant" && m.text.includes("earlier answer"));
+    const latest = history.find((m: any) => m.role === "assistant" && m.text.includes("unrelated latest"));
+    expect(earlier.replyTarget).toMatchObject({ excerpt: expect.stringContaining("second part"), truncated: false, id: expect.any(String) });
+    expect(latest.replyTarget.id).not.toBe(earlier.replyTarget.id);
+    const meta = { ...OPT_IN, "agent-bridge/request-id": "reply-request-1", "agent-bridge/reply-target": earlier.replyTarget.id };
+    const forbidden = await prompt(a, other, "foreign reply", meta);
+    expect(forbidden.error?.code).toBe(-32602);
+    expect(executions()).toHaveLength(0);
+    const sent = await prompt(a, sid, "my response", meta);
+    expect(sent.result.stopReason).toBe("end_turn");
+    expect(executions()).toHaveLength(1);
+    expect(executions()[0].prompt).toContain("my response");
+    expect(executions()[0].prompt).toContain("earlier answer");
+    expect(executions()[0].prompt).toContain("second part");
+    expect(executions()[0].prompt).not.toContain("unrelated latest answer");
+    expect(executions()[0].prompt).toContain("reference");
+    const observed = openDb(dbPath, { databaseRole: "interactive" });
+    try { observed.raw.prepare("DELETE FROM conversation_turns WHERE id IN (?, ?)").run(firstId!, lastId!); }
+    finally { observed.close(); }
+    const b = agent(); await b.initialize();
+    const replay = await prompt(b, sid, "my response", meta);
+    expect(replay.error).toBeUndefined();
+    expect(executions()).toHaveLength(1);
+    const conflicting = await prompt(b, sid, "my response", { ...meta, "agent-bridge/reply-target": latest.replyTarget.id });
+    expect(conflicting.error?.code).toBe(-32602);
+    const stale = await prompt(b, sid, "stale reference", { ...meta, "agent-bridge/request-id": "reply-request-2" });
+    expect(stale.error?.code).toBe(-32602);
+    expect(executions()).toHaveLength(1);
+    const retained = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    expect(retained.find((m: any) => m.text === "my response")).toMatchObject({ replyTo: earlier.replyTarget, operationId: "reply-request-1" });
+  }, 60000);
+
+  it("retains a queued reply target through independent ACP clients and clean history", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    const old = await prompt(a, sid, "old");
+    expect(old.result.stopReason).toBe("end_turn");
+    const b = agent(); await b.initialize();
+    const history = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    const target = history.find((m: any) => m.role === "assistant").replyTarget;
+    expect(target).toMatchObject({ excerpt: "done:old", truncated: false });
+    const current = prompt(a, sid, "hold:reply-queue");
+    try {
+      await waitFor(() => executions().length === 2);
+      const meta = { ...OPT_IN, "agent-bridge/request-id": "reply-queued", "agent-bridge/reply-target": target.id };
+      const queued = await prompt(b, sid, "follow-up", meta);
+      expect(queued.result._meta["agent-bridge"].outcome).toBe("queued");
+      const pending = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+      expect(pending.find((m: any) => m.text === "follow-up")).toMatchObject({ replyTo: target });
+      expect((await prompt(b, sid, "follow-up", meta)).error).toBeUndefined();
+      release("reply-queue");
+      await current;
+      await waitFor(() => executions().length === 3);
+      expect(executions()[2].prompt).toContain("done:old");
+      expect(executions()[2].prompt).toContain("follow-up");
+      await waitFor(async () => (await status(b, sid)).queued === 0);
+      const retained = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+      expect(retained.find((m: any) => m.text === "follow-up")).toMatchObject({ replyTo: target, operationId: "reply-queued" });
+    } finally { release("reply-queue"); }
+  }, 60000);
+
   it("advertises the extension and keeps non-opted-in clients on fail-fast busy", async () => {
     const a = agent();
     const init = await a.initialize();
