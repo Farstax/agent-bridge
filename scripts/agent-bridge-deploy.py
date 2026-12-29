@@ -1885,8 +1885,10 @@ def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float
         remaining = (initiator_deadline if initiator_only else deadline) - time.monotonic()
         if remaining <= 0:
             raise RolloutReceiptError("managed drain status unverified")
+        # Never cut a probe down to what is left of the budget: one that times
+        # out reads as unknown and rolls back, not as the busy deferral it is.
         status, value = managed_idle_readback(owner, receipt["previousCommit"], identities=False,
-                                              timeout=min(max(remaining, 1),10), initiator=initiator)
+                                              timeout=10, initiator=initiator)
         if status == 0 and value == {"state": "idle"}:
             return
         if initiator and status == 75 and value == {"state": "initiator_only"}:

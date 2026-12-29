@@ -1261,6 +1261,16 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
             denied(lambda:m.wait_managed_drain(owner,budget_seconds=2.0,poll_seconds=0.05),"managed drain status unverified")
             assert owner.read()["phase"]=="draining" and not Path(manifest["artifactDir"]).exists()
             assert "systemctl:stop" not in (systemd_root/"actions.log").read_text()
+            # A busy miss is a deferral even when little budget is left for the last probe.
+            real=m.managed_idle_readback,m.abandon_untouched_drain
+            timeouts=[]
+            m.managed_idle_readback=lambda *a,**k:(timeouts.append(k["timeout"]),(75,{"state":"deferred_busy"}))[1]
+            m.abandon_untouched_drain=lambda *a:None
+            try: m.wait_managed_drain(owner,budget_seconds=1.2,poll_seconds=0.2)
+            except m.DeploymentDeferred: pass
+            else: raise AssertionError("busy miss was not deferred")
+            assert timeouts and min(timeouts)==10
+            m.managed_idle_readback,m.abandon_untouched_drain=real
             print("fixed prior cohort, private receipt and inherited lock verified")
             raise SystemExit(0)
         private=owner.private_directory/(receipt["transactionId"]+".json")

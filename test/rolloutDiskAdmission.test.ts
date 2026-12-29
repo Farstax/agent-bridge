@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
@@ -86,23 +86,30 @@ describe("rollout disk admission", { timeout: 30_000 }, () => {
       const script = join(root, "scripts", "fixture-cursor.sh");
       const packagePath = join(root, "package.json");
       chmodSync(root, 0o755); chmodSync(dirname(script), 0o755); chmodSync(packagePath, 0o644);
-      writeFileSync(script, `#!/usr/bin/env bash\n[[ "$1" == --print-required-bytes ]] || exit 2\nprintf '%s\\n' ${bytes}\n`, { mode: 0o555 });
+      // The deployer's readback PATH has no Node on it, so the configured binary is handed over.
+      writeFileSync(script, `#!/usr/bin/env bash\n[[ "$1" == --print-required-bytes ]] || exit 2\n[[ "\${NODE_BIN:-}" == "${process.execPath}" ]] || exit 3\nprintf '%s\\n' ${bytes}\n`, { mode: 0o555 });
       writeFileSync(packagePath, JSON.stringify({ agentBridge: { hostComponents: [{ id: "cursor-acp", installer: "scripts/fixture-cursor.sh", ...(phased ? { phase_protocol: 1 } : {}) }] } }));
       chmodSync(packagePath, 0o444); chmodSync(dirname(script), 0o555); chmodSync(root, 0o555);
     };
     configure(previous, 10_000, true); configure(releaseDir, 20_000, true);
     const reserve = 1_048_576;
-    const invoke = (available: number) => spawnSync("bash", ["-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_capacity "$@"',
+    const invoke = (available: number, nodeBin = "") => spawnSync("bash", ["-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_capacity "$@"',
       "bash", helperPath, "host", currentPointer, previous, releaseDir, "rollout-test", fixture.backupDir, fixture.logDir, fixture.dbPaths[0], "copy"],
       { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root,
         AGENT_BRIDGE_ROLLOUT_AVAILABLE_BYTES: String(available), AGENT_BRIDGE_ROLLOUT_SAFETY_RESERVE_BYTES: String(reserve),
-        AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_ROOT: hostRoot, AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME: home } });
+        AGENT_BRIDGE_ROLLOUT_HOST_COMPONENT_ROOT: hostRoot, AGENT_BRIDGE_ROLLOUT_RUNTIME_HOME: home, NODE_BIN: nodeBin } });
     const result = invoke(reserve + 30_000);
     expect(result.status, result.stdout + result.stderr).toBe(0);
     expect(result.stdout).toContain("host_component_target_cursor-acp=20000,host_component_previous_cursor-acp=10000");
     expect(result.stdout).toContain(home);
     expect(actions(fixture)).toMatch(/runuser:.*--print-required-bytes/);
     expect(invoke(reserve + 29_999).status).not.toBe(0);
+    // An isolated guest has no rollout config; its installers keep their own lookup.
+    const config = join(fixture.root, "etc/agent-bridge/rollout.conf");
+    renameSync(config, `${config}.absent`);
+    const guest = invoke(reserve + 30_000, process.execPath);
+    renameSync(`${config}.absent`, config);
+    expect(guest.status, guest.stdout + guest.stderr).toBe(0);
     const before = actions(fixture);
     chmodSync(join(previous, "scripts", "fixture-cursor.sh"), 0o644);
     configure(previous, 10_000, false);
