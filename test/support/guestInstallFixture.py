@@ -233,6 +233,88 @@ def check():
         legacy = CASE.startswith("legacy_")
         initialize(root, legacy)
         a = M.GuestInstaller(root)
+        if CASE == "actual_checkpoint_backup":
+            assert os.geteuid() != 0, "real fixture backup cannot use live root profile"
+            a = FixtureInstaller(root, CASE)
+            source = a.db_dir / "interactive.sqlite"
+            source.unlink()
+            node = shutil.which("node")
+            subprocess.run([node, "--import", "tsx", "--input-type=module", "-e",
+                            'import {openDb} from "./src/db.ts";const d=openDb(process.argv[1]);d.close();',
+                            str(source)], cwd=REPO, check=True, capture_output=True)
+            tx = a.log / "checkpoint-proof"
+            tx.mkdir(mode=0o700)
+            os.environ["AGENT_BRIDGE_ROLLOUT_TEST_ROOT"] = str(root)
+            owner = M.module(REPO / "scripts/rollout-restore.py")
+            paths = [str(source)]
+            cp = root / "bin/cp"
+            put(cp, '#!/bin/sh\nexec /usr/bin/cp "$@"\n')
+            cp.chmod(0o700)
+            fd = os.open(a.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            def contain_fixture():
+                assert owner.contain_sqlite_writers(os.getpid(), str(tx / "holders.json"), str(tx / "modes.json"),
+                    True, "", "", False, paths, paths) == 0
+            contain_fixture()
+            subprocess.run([node, "--import", "tsx", "scripts/rollout-db.ts", "checkpoint",
+                            "--db", str(source), "--database-role", f"{source}=interactive"],
+                           cwd=REPO, check=True, capture_output=True)
+            contain_fixture()
+            wal, shm = Path(str(source) + "-wal"), Path(str(source) + "-shm")
+            assert wal.is_file() and wal.stat().st_size == 0 and shm.is_file()
+            assert all(p.stat().st_mode & 0o777 == 0 for p in (source, wal, shm))
+            a.clear_stale_sidecars(["interactive.sqlite"])
+            owner.backup_databases(str(tx / "backup.tsv"), str(tx / "backup"), str(tx / "modes.json"),
+                                   fd, paths, guest=True, inherit_lock=False)
+            assert not os.path.lexists(wal) and not os.path.lexists(shm)
+            assert owner.validate_backup_set(str(tx / "backup.tsv"), str(tx / "backup"), paths).startswith("index\tsource")
+            owner.unfence_sqlite_files(str(tx / "modes.json"), paths)
+            assert M.digest(source) == M.digest(tx / "backup/01-interactive.sqlite")
+            print("verified", CASE)
+            return
+        if CASE in {"nonempty_wal", "unsafe_wal", "hardlink_wal", "unfenced_wal"}:
+            a = FixtureInstaller(root, CASE)
+            wal = a.db_dir / "interactive.sqlite-wal"
+            shm = a.db_dir / "interactive.sqlite-shm"
+            put(shm, "stale-shm")
+            shm.chmod(0o000)
+            if CASE == "unsafe_wal":
+                wal.symlink_to(root / "other")
+            elif CASE == "hardlink_wal":
+                put(root / "other", "")
+                os.link(root / "other", wal)
+                wal.chmod(0o000)
+            elif CASE == "unfenced_wal":
+                put(wal, "")
+                wal.chmod(0o600)
+            else:
+                put(wal, "not-empty")
+                wal.chmod(0o000)
+            try:
+                a.clear_stale_sidecars(["interactive.sqlite"])
+            except M.Refusal:
+                pass
+            else:
+                raise AssertionError("unsafe WAL was removed")
+            assert os.path.lexists(wal) and os.path.lexists(shm)
+            print("verified", CASE)
+            return
+        if CASE == "backup_reason":
+            class FailedOwner:
+                def backup_databases(self, *args, **kw):
+                    raise RuntimeError("database has live WAL/SHM sidecars after service stop: /private/path")
+            tx = a.log / "backup"
+            tx.mkdir(mode=0o700)
+            a.bound = lambda *_: "verified-helper"
+            M.module = lambda *_: FailedOwner()
+            try:
+                a.backup(a.releases / TARGET, tx, ["interactive.sqlite"])
+            except M.Refusal as error:
+                assert str(error) == "backup_live_sidecars", str(error)
+            else:
+                raise AssertionError("unsafe backup failure accepted")
+            print("verified", CASE)
+            return
         if CASE == "stage_env_defaults":
             a = FixtureInstaller(root, CASE)
             (a.control.parent / "bridge.env").unlink()

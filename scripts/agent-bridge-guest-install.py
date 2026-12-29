@@ -491,10 +491,79 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
                           "--unfence", tx / "modes.json", *self.db_paths(names)])
         require(all((self.db_dir / n).stat().st_mode & 0o777 for n in names), "database_fence_not_lifted")
 
+    def clear_stale_sidecars(self, names):
+        # The trusted checkpoint ends with a read-only integrity inspection
+        # that can recreate empty WAL/SHM. Only run after recontainment proved
+        # no holders. Match the old owner's zero-WAL rule, using fixed names.
+        self.db_paths(names)
+        require(self.db_dir.resolve() == self.db_dir, "backup_database_parent_unverified")
+        try:
+            parent = os.open(self.db_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            raise Refusal("backup_database_parent_unverified") from None
+        opened = {}
+        try:
+            parent_info, named_parent = os.fstat(parent), self.db_dir.lstat()
+            require((parent_info.st_dev, parent_info.st_ino) == (named_parent.st_dev, named_parent.st_ino),
+                    "backup_database_parent_unverified")
+            for database in names:
+                for suffix in ("-wal", "-shm"):
+                    name = database + suffix
+                    try:
+                        fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+                    except FileNotFoundError:
+                        continue
+                    info = os.fstat(fd)
+                    opened[name] = (fd, info)
+                    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == self.account().pw_uid
+                            and stat.S_IMODE(info.st_mode) == 0 and (not name.endswith("-wal") or info.st_size == 0),
+                            "backup_sidecar_unverified")
+            for name, (fd, info) in opened.items():
+                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                identity = lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_nlink, s.st_size)
+                require(identity(current) == identity(info) == identity(os.fstat(fd)), "backup_sidecar_changed")
+                os.unlink(name, dir_fd=parent)
+            os.fsync(parent)
+            named_parent = self.db_dir.lstat()
+            require((parent_info.st_dev, parent_info.st_ino) == (named_parent.st_dev, named_parent.st_ino),
+                    "backup_database_parent_unverified")
+            require(not any(os.path.lexists(self.db_dir / (n + suffix)) for n in names for suffix in ("-wal", "-shm")),
+                    "backup_sidecar_reappeared")
+        except OSError:
+            raise Refusal("backup_sidecar_io_failed") from None
+        finally:
+            for fd, _ in opened.values():
+                os.close(fd)
+            os.close(parent)
+
     def backup(self, release, tx, names):
         owner = module(self.bound(release, "scripts/rollout-restore.py"))
-        owner.backup_databases(str(tx / "backup.tsv"), str(tx / "backup"), str(tx / "modes.json"),
-                               self.lock, self.db_paths(names), guest=True, inherit_lock=False)
+        try:
+            owner.backup_databases(str(tx / "backup.tsv"), str(tx / "backup"), str(tx / "modes.json"),
+                                   self.lock, self.db_paths(names), guest=True, inherit_lock=False)
+        except RuntimeError as error:
+            # Existing helper descriptions may contain filesystem paths.
+            # Only stable allowlisted categories cross the JSON boundary.
+            category = {
+                "invalid rollout lock identity for backup": "lock_unverified",
+                "fixed backup copy command is unavailable": "copy_unverified",
+                "unsafe backup evidence directory": "evidence_unverified",
+                "SQLite backup original mode unavailable": "mode_unverified",
+                "database has live WAL/SHM sidecars after service stop": "live_sidecars",
+                "database has live WAL/SHM sidecars during backup": "live_sidecars",
+                "database is not a contained regular file": "database_uncontained",
+                "database parent is unsafe": "database_parent_unverified",
+                "database changed before backup": "source_changed",
+                "database identity changed during backup": "source_changed",
+                "backup copy failed": "copy_failed",
+                "byte-exact backup verification failed": "content_unverified",
+                "backup metadata verification failed": "metadata_unverified",
+            }.get(str(error).split(": ", 1)[0], "owner_failed")
+            raise Refusal("backup_" + category) from None
+        except OSError:
+            raise Refusal("backup_io_failed") from None
+        except ValueError:
+            raise Refusal("backup_evidence_unverified") from None
         return digest(tx / "backup.tsv")
 
     def restore_databases(self, release, tx, names, backup_hash):
@@ -948,6 +1017,7 @@ if p.parent.exists():
         self.advance("contained")
         self.run_db(previous, "checkpoint", names)
         self.contain(candidate, tx, names)
+        self.clear_stale_sidecars(names)
         self.advance("backed_up", backupManifestSha256=self.backup(candidate, tx, names))
         for step in ("migrate", "reconcile", "validate"):
             self.run_db(candidate, step, names, *(["--reason", "guest_release"] if step == "reconcile" else []))

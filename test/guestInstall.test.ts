@@ -36,6 +36,7 @@ describe("guest transaction crash boundaries with temporary files and real SQLit
     "double_recovery", "two_failed_upgrades", "unknown_containment",
     "database_metadata", "database_metadata_unknown", "database_metadata_symlink", "database_metadata_public", "dropin_idempotent",
     "stage_env_defaults", "environment_no_clobber",
+    "nonempty_wal", "unsafe_wal", "hardlink_wal", "unfenced_wal", "backup_reason",
     "legacy_env_success", "legacy_env_health_failure", "legacy_env_refused", "legacy_env_invalid", "legacy_env_busy", "legacy_env_kill_activate",
   ])("preserves the previous data unless accepted: %s", (scenario) => {
     const result = spawnSync("python3", ["-I", "-B", resolve("test/support/guestInstallFixture.py"), installer, scenario], {
@@ -45,3 +46,13 @@ describe("guest transaction crash boundaries with temporary files and real SQLit
     expect(result.stdout).toContain("verified " + scenario);
   }, 40_000);
 });
+
+// Actual existing native SQLite checkpoint/backup owners; never point a root
+// invocation at the production profile from a synthetic test.
+it.skipIf(process.getuid?.() === 0)("clears proven stale checkpoint sidecars before the real backup owner", () => {
+  const result = spawnSync("python3", ["-I", "-B", resolve("test/support/guestInstallFixture.py"), installer, "actual_checkpoint_backup"], {
+    encoding: "utf8", timeout: 30_000,
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("verified actual_checkpoint_backup");
+}, 40_000);

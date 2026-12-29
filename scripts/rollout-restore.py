@@ -801,8 +801,11 @@ def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd:
             # bounded copy child, even if its transaction parent is killed.
             # The small guest install unit instead retires its entire cgroup
             # before recovery, so its children must not keep the lock alive.
+            quiet_guest = guest and not inherit_lock
             result = subprocess.run([cp, "--preserve=all", "--no-dereference", "--", source, backup],
-                                    pass_fds=(lock_fd,) if inherit_lock else ())
+                                    pass_fds=(lock_fd,) if inherit_lock else (),
+                                    stdout=subprocess.DEVNULL if quiet_guest else None,
+                                    stderr=subprocess.DEVNULL if quiet_guest else None)
             if result.returncode != 0:
                 fail(f"backup copy failed: {source}")
             current, parent_now = os.lstat(source), os.lstat(parent)
