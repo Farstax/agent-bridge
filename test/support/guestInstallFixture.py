@@ -225,6 +225,29 @@ def check():
         legacy = CASE.startswith("legacy_")
         initialize(root, legacy)
         a = M.GuestInstaller(root)
+        if CASE == "unknown_containment":
+            tx = a.log / "test"
+            tx.mkdir()
+            a.bound = lambda *_: "verified-helper"
+            # A stale holder result must not authorize reopening on an
+            # arbitrary subsequent helper failure.
+            evidence = tx / "holders.json"
+            M.dump(evidence, {"result": "late_writer"})
+            a.command = lambda *_args, **_kwargs: subprocess.CompletedProcess([], 1)
+            try:
+                a.contain(a.releases / TARGET, tx, ["interactive.sqlite"], allow_holder=True)
+            except M.Refusal:
+                pass
+            else:
+                raise AssertionError("unknown containment failure accepted")
+            assert not evidence.exists()
+            def explicit_holder(*_args, **_kwargs):
+                M.dump(evidence, {"result": "late_writer"})
+                return subprocess.CompletedProcess([], 1)
+            a.command = explicit_holder
+            a.contain(a.releases / TARGET, tx, ["interactive.sqlite"], allow_holder=True)
+            print("verified", CASE)
+            return
         def run(action, crash=""):
             return subprocess.run([sys.executable, "-I", "-B", __file__, str(INSTALLER), CASE, str(root), action, crash],
                                   capture_output=True, text=True, timeout=15)

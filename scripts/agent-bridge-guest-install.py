@@ -423,10 +423,16 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
 
     def contain(self, release, tx, names, *, allow_holder=False):
         paths = self.db_paths(names)
+        evidence = tx / "holders.json"
+        evidence.unlink(missing_ok=True)
         result = self.command([self.path("/usr/bin/python3"), "-I", "-B", self.bound(release, "scripts/rollout-restore.py"),
-                               "--contain-writers", os.getpid(), tx / "holders.json", tx / "modes.json",
+                               "--contain-writers", os.getpid(), evidence, tx / "modes.json",
                                "1", "", "", "0", *paths, "--", *paths], check=False)
-        require(result.returncode == 0 or allow_holder, "database_writer_uncontained")
+        # A pre-backup rollback may reopen the unchanged prior DB with a
+        # surviving holder, but not on an unknown/malformed containment failure.
+        require(result.returncode == 0 or (allow_holder and evidence.is_file()
+                and read(evidence).get("result") in {"late_writer", "uninspectable_holder"}),
+                "database_writer_uncontained")
 
     def unfence(self, release, tx, names):
         if (tx / "modes.json").exists():
