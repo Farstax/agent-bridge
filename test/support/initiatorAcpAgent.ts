@@ -10,7 +10,8 @@ import { Readable, Writable } from "node:stream";
 const evidence = process.env.INITIATOR_EVIDENCE!;
 const harness = process.env.INITIATOR_HARNESS!;
 const record = (name: string, value: unknown) => appendFileSync(join(evidence, name), `${JSON.stringify(value)}\n`);
-const outcome = (args: string[]) => execFileSync(process.env.AGENT_BRIDGE_OUTCOME_COMMAND!, args, { stdio: "inherit" });
+// stdout is the ACP wire.
+const outcome = (args: string[]) => execFileSync(process.env.AGENT_BRIDGE_OUTCOME_COMMAND!, args, { stdio: ["ignore", 2, 2] });
 
 const app = acp.agent({ name: "initiator-acp-agent" })
   .onRequest(acp.methods.agent.initialize, async () => ({
@@ -24,13 +25,15 @@ const app = acp.agent({ name: "initiator-acp-agent" })
     const runId = process.env.AGENT_BRIDGE_RUN_ID;
     // The successor's instruction quotes the original objective, so look for it first.
     if (text.includes("[Agent Bridge continuation]")) {
-      record("successors.log", { runId, verifyOnly: text.includes("VERIFY-ONLY"), noReplay: text.includes("Do not replay") });
+      record("successors.log", { runId, verifyOnly: text.includes("VERIFY-ONLY") || text.includes("Do not run the install again"), noReplay: text.includes("Do not replay") });
       outcome(["complete", "--evidence", "fixture verified the install without repeating it"]);
       return { stopReason: "end_turn" as const };
     }
     if (text.includes("INSTALL-REQUEST")) {
-      outcome(["continue", "--after-seconds", "5", "--reason", "VERIFY-ONLY: inspect the accepted install; never run it again"]);
-      execFileSync("/usr/bin/sudo", ["-n", "/usr/bin/python3", "-I", harness, "request", evidence], { stdio: "inherit" });
+      const followup = process.env.INITIATOR_FOLLOWUP;
+      if (followup) execFileSync("/bin/bash", ["-c", followup], { stdio: ["ignore", 2, 2] });
+      else outcome(["continue", "--after-seconds", "5", "--reason", "VERIFY-ONLY: inspect the accepted install; never run it again"]);
+      execFileSync("/usr/bin/sudo", ["-n", "/usr/bin/python3", "-I", harness, "request", evidence], { stdio: ["ignore", 2, 2] });
       writeFileSync(join(evidence, "initiator.pid"), String(process.pid));
     } else {
       writeFileSync(join(evidence, "unrelated.pid"), String(process.pid));

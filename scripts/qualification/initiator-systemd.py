@@ -140,6 +140,8 @@ def main() -> None:
         "BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED": "1", "CODEX_ACP_COMMAND": node,
         "CODEX_ACP_ARGS": f"{tsx} {release}/test/support/initiatorAcpAgent.ts",
         "INITIATOR_EVIDENCE": str(evidence), "INITIATOR_HARNESS": str(Path(__file__).resolve()),
+        # A caller of this qualification may record its own follow-up from the live Run.
+        "INITIATOR_FOLLOWUP": os.environ.get("INITIATOR_FOLLOWUP", ""),
     }
     unit_environment = "".join(f'Environment="{key}={value}"\n' for key, value in environment.items())
     Path("/etc/systemd/system", WORKER).write_text(
