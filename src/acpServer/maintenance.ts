@@ -5,7 +5,7 @@ import { reapManagedConversationArtifacts } from "../conversationJanitor.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
 import { cleanupStaleOutwardAcpAttachments, referencedQueuedAttachmentDirs } from "./attachments.js";
 import { WorkstreamChangeLog } from "../repositories/workstreamChangeLog.js";
-import { OUTWARD_USER_TURN_REPLY_PREFIX } from "../outwardReplyReference.js";
+import { pruneOutwardReplyBindings } from "./queuedDisplay.js";
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 
 const dbPath = process.env.DB_PATH || process.env.BRIDGE_DB_PATH;
@@ -30,12 +30,8 @@ try {
   if (!dryRun && dailyMaintenance) {
     db.pruneExpiredSessions();
     new WorkstreamChangeLog(db.raw).prune();
-    // A retained quote belongs to its accepted user turn, not an independent history.
-    // When that turn is genuinely removed, do not retain orphaned quote content.
-    db.raw.prepare(`DELETE FROM settings WHERE key >= ? AND key < ? AND NOT EXISTS (
-      SELECT 1 FROM conversation_turns WHERE id = CAST(substr(settings.key, ?) AS INTEGER)
-      AND role = 'user' AND surface_identity = 'acp:outward'
-    )`).run(OUTWARD_USER_TURN_REPLY_PREFIX, OUTWARD_USER_TURN_REPLY_PREFIX + "\uffff", OUTWARD_USER_TURN_REPLY_PREFIX.length + 1);
+    db.pruneOutwardReplySnapshots();
+    pruneOutwardReplyBindings(db);
     // Earlier releases cleared these coordination keys by writing NULL, leaving one
     // dead row per Run. A NULL value is already treated as absent, so this is lossless.
     db.raw.prepare("DELETE FROM settings WHERE value IS NULL AND (key LIKE 'outward-cancel:%' OR key LIKE 'outward-queue-%')").run();

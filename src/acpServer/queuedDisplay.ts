@@ -10,6 +10,30 @@ import { QUEUED_DISPLAY_PREFIX as PREFIX, queuedDisplaySessionPrefix as sessionP
 // Display-only submitted prompts live in settings and are never claimable queue work.
 const keyFor = (correlationKey: string) => `${PREFIX}${correlationKey}`;
 
+const REPLY_BINDING_PREFIX = "outward-queue-reply:";
+export const queueReplyTargetKey = (correlationKey: string) => REPLY_BINDING_PREFIX + correlationKey;
+
+/** Called only inside a genuinely fresh queue/Run acceptance transaction. */
+export function bindOutwardReplyRequest(db: BridgeDb, key: string, reply: OutwardReplyReference | undefined): void {
+  const binding = queueReplyTargetKey(key);
+  if (reply) db.setSetting(binding, reply.id);
+  else if (db.getSetting(binding) !== null) db.raw.prepare("DELETE FROM settings WHERE key = ?").run(binding);
+}
+
+/** A receipt, Run link or correlated pending row can still prove acceptance.
+ * Retire metadata only after all three existing replay authorities are absent. */
+export function pruneOutwardReplyBindings(db: BridgeDb): void {
+  const start = REPLY_BINDING_PREFIX.length + 1;
+  db.raw.prepare(`DELETE FROM settings WHERE key >= ? AND key < ?
+    AND NOT EXISTS (SELECT 1 FROM settings AS evidence
+      WHERE evidence.key IN ('outward-queue-receipt:' || substr(settings.key, ?),
+        'outward-queue-run:' || substr(settings.key, ?))
+        AND evidence.value IS NOT NULL AND evidence.value <> '')
+    AND NOT EXISTS (SELECT 1 FROM pending_messages
+      WHERE surface = 'acp:outward' AND scheduled_occurrence_key = substr(settings.key, ?))`)
+    .run(REPLY_BINDING_PREFIX, REPLY_BINDING_PREFIX + "\uffff", start, start, start);
+}
+
 type DisplayRecord = {
   text: string;
   createdAt: string;

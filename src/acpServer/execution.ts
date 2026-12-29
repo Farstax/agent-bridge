@@ -50,7 +50,7 @@ import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
 import { recordWorkstreamStateChange, workstreamRunState, type WorkstreamState } from "../workstreamChangeProjection.js";
 import { queuedHistoryRevisions } from "../repositories/workstreamHistoryRevision.js";
-import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedPromptMetadata, recordOutwardPromptOrigin, recordOutwardReply } from "./queuedDisplay.js";
+import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedPromptMetadata, recordOutwardPromptOrigin, recordOutwardReply, queueReplyTargetKey, bindOutwardReplyRequest, pruneOutwardReplyBindings } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { cleanupExpiredDeskArtifacts, discardDeskRunArtifacts, stagedDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, continuationRequiresInspection, type RunContinuation } from "../runContinuation.js";
@@ -1238,7 +1238,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // point can never replay a prompt whose execution may have started.
         if (idempotencyKey) {
           db.setSetting(queueRunLinkKey(idempotencyKey), runId);
-          if (input.replyTo) db.setSetting(queueReplyTargetKey(idempotencyKey), input.replyTo.id);
+          if (!queued && !input.capacityResume && !input.ordinaryResume) bindOutwardReplyRequest(db, idempotencyKey, input.replyTo);
           if (reservationToken) clearSetting(db, queueReservationKey(idempotencyKey));
         }
         if (input.ordinaryResume) {
@@ -1878,7 +1878,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             throw new Error("ordinary continuation queue authority lost");
           }
           if (input.requestId && !input.ordinaryResume) {
-            if (input.replyTo) db.setSetting(queueReplyTargetKey(key), input.replyTo.id);
+            bindOutwardReplyRequest(db, key, input.replyTo);
             rememberQueuedDisplay(db, session.sessionId, input.requestId, input.prompt, attachments.length, input.mcpOrigin, input.attachmentMetadata, input.replyTo);
           }
           if (input.ordinaryResume || (input.ordinaryContinuations && this.supportsOrdinaryContinuations)) {
@@ -2016,12 +2016,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       if (["done", "failed", "cancelled", "steered", "uncertain"].includes(String(receipt.status))) {
         clearSetting(db, ordinaryConsentKey(key));
       }
-      // The existing receipt retention owns reply identity too, never queue drain.
-      db.raw.prepare(`WITH expired AS MATERIALIZED (SELECT key FROM settings
-        WHERE key LIKE 'outward-queue-receipt:%' AND json_valid(value) AND json_extract(value, '$.at') < ?)
-        DELETE FROM settings WHERE key IN (SELECT key FROM expired UNION ALL
-          SELECT 'outward-queue-reply:' || substr(key, length('outward-queue-receipt:') + 1) FROM expired)`)
-        .run(new Date(now - QUEUE_RECEIPT_RETENTION_MS).toISOString());
+      db.raw.prepare(`DELETE FROM settings WHERE key LIKE 'outward-queue-receipt:%'
+        AND json_valid(value) AND json_extract(value, '$.at') < ?`).run(new Date(now - QUEUE_RECEIPT_RETENTION_MS).toISOString());
+      pruneOutwardReplyBindings(db);
     });
   }
 
@@ -2197,7 +2194,6 @@ function recordOutwardUserOperation(db: BridgeDb, session: OutwardAcpSessionReco
   if (/^[A-Za-z0-9._:-]{1,128}$/.test(operationId)) db.setSetting(OUTWARD_USER_TURN_OPERATION_PREFIX + turnId, operationId);
 }
 
-function queueReplyTargetKey(key: string): string { return `outward-queue-reply:${key}`; }
 function queueRunLinkKey(key: string): string { return `outward-queue-run:${key}`; }
 function queueReceiptKey(key: string): string { return `outward-queue-receipt:${key}`; }
 function queueReservationKey(key: string): string { return `outward-queue-reservation:${key}`; }

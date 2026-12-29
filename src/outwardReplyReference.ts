@@ -23,13 +23,27 @@ export function parseReplyTarget(id: unknown): { firstId: number; lastId: number
 /** Identifies the exact immutable retained group, not its display ordinal. */
 export function replyReference(rootId: number, rows: readonly { id: number; text: string }[]): OutwardReplyReference | undefined {
   if (!rows.length) return undefined;
-  const text = rows.reduce((result, row) => result + (result && row.text ? ACP_MESSAGE_SEPARATOR : "") + row.text, "");
-  if (!text.trim()) return undefined;
-  const digest = createHash("sha256").update(JSON.stringify([rootId, rows.map(({ id, text }) => [id, text])])).digest("hex");
-  const truncated = text.length > REPLY_EXCERPT_MAX_CHARS;
-  const end = truncated ? REPLY_EXCERPT_MAX_CHARS - 1 : text.length;
-  const last = text.charCodeAt(end - 1);
-  const excerpt = text.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end) + (truncated ? "…" : "");
+  // Hash the same canonical row list incrementally and keep only the bounded
+  // excerpt; reading an existing page needs no additional full-group copy.
+  const hash = createHash("sha256").update(`[${rootId},[`);
+  let excerptText = "", chars = 0, nonWhitespace = false;
+  for (let index = 0; index < rows.length; index++) {
+    const { id, text } = rows[index]!;
+    hash.update(index ? "," : "").update(JSON.stringify([id, text]));
+    const separator = chars && text ? ACP_MESSAGE_SEPARATOR : "";
+    chars += separator.length + text.length;
+    if (excerptText.length < REPLY_EXCERPT_MAX_CHARS) {
+      excerptText += separator.slice(0, REPLY_EXCERPT_MAX_CHARS - excerptText.length);
+      excerptText += text.slice(0, REPLY_EXCERPT_MAX_CHARS - excerptText.length);
+    }
+    nonWhitespace ||= /\S/.test(text);
+  }
+  if (!nonWhitespace) return undefined;
+  const digest = hash.update("]]").digest("hex");
+  const truncated = chars > REPLY_EXCERPT_MAX_CHARS;
+  const end = truncated ? REPLY_EXCERPT_MAX_CHARS - 1 : excerptText.length;
+  const last = excerptText.charCodeAt(end - 1);
+  const excerpt = excerptText.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end) + (truncated ? "…" : "");
   return { id: `${rows[0]!.id}.${rows.at(-1)!.id}.${digest}`, excerpt, truncated };
 }
 

@@ -7,6 +7,7 @@ import { openDb } from "../src/db.js";
 import { cleanupStaleOutwardAcpAttachments } from "../src/acpServer/attachments.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_ATTACHMENTS_PREFIX } from "../src/repositories/conversationRepository.js";
+import { OUTWARD_USER_TURN_REPLY_PREFIX } from "../src/outwardReplyReference.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
 // Issue #1130 slice 1: outward ACP shares Bridge's durable admission, queue,
@@ -190,6 +191,61 @@ describe("outward ACP busy-message admission over real stdio", () => {
       const retained = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
       expect(retained.find((m: any) => m.text === "steered reply")).toMatchObject({ replyTo: target, operationId: "steered-reply" });
     } finally { release("steering-rpc"); release("steer"); await current; }
+  }, 60000);
+
+  it("keeps reply identity while surviving Run or queue evidence remains, and clears genuine stale bindings on new acceptance", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    const waiting = await session(a);
+    expect((await prompt(a, sid, "old reference")).error).toBeUndefined();
+    const target = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages
+      .find((m: any) => m.role === "assistant").replyTarget;
+    const replyId = "old-reply-operation";
+    const meta = { ...OPT_IN, "agent-bridge/request-id": replyId, "agent-bridge/reply-target": target.id };
+    expect((await prompt(a, sid, "reply", meta)).error).toBeUndefined();
+    const runKey = `acp-request:${sid}:${replyId}`;
+    const queuedKey = `acp-request:${waiting}:old-queued-operation`;
+    const staleKey = `acp-request:${sid}:fresh-normal-operation`;
+    const orphanKey = `acp-request:${sid}:orphan`;
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      // A crash can leave a Run link beside its terminal receipt. Expiring the
+      // receipt must not erase the binding while the link remains authoritative.
+      const oldReceipt = JSON.parse(db.getSetting("outward-queue-receipt:" + runKey)!);
+      db.setSetting("outward-queue-receipt:" + runKey, JSON.stringify({ ...oldReceipt, at: "2000-01-01T00:00:00.000Z" }));
+      db.setSetting("outward-queue-run:" + runKey, executions()[1].runId);
+      const chat = new OutwardAcpSessionRepository(db.raw).get(waiting)!.conversationId;
+      db.enqueueMsg("acp:outward", chat, { prompt: "still queued", chatId: waiting, chatType: "acp", scheduledOccurrenceKey: queuedKey });
+      db.setSetting("outward-queue-reply:" + queuedKey, target.id);
+      db.setSetting("outward-queue-receipt:" + queuedKey, JSON.stringify({ status: "done", at: "2000-01-01T00:00:00.000Z" }));
+      db.setSetting("outward-queue-reply:" + staleKey, target.id);
+      db.setSetting("outward-queue-reply:" + orphanKey, target.id);
+    } finally { db.close(); }
+    const fresh = { ...OPT_IN, "agent-bridge/request-id": "fresh-normal-operation" };
+    expect((await prompt(a, sid, "ordinary new request", fresh)).error).toBeUndefined();
+    const observed = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      expect(observed.getSetting("outward-queue-receipt:" + runKey)).toBeNull();
+      expect(observed.getSetting("outward-queue-reply:" + runKey)).toBe(target.id);
+      expect(observed.getSetting("outward-queue-receipt:" + queuedKey)).toBeNull();
+      expect(observed.getSetting("outward-queue-reply:" + queuedKey)).toBe(target.id);
+      expect(observed.getSetting("outward-queue-reply:" + staleKey)).toBeNull();
+      expect(observed.getSetting("outward-queue-reply:" + orphanKey)).toBeNull();
+    } finally { observed.close(); }
+    expect((await prompt(a, sid, "reply", meta)).error).toBeUndefined();
+    expect((await prompt(a, sid, "ordinary new request", fresh)).error).toBeUndefined();
+    expect(executions()).toHaveLength(3);
+    const retained = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const chat = new OutwardAcpSessionRepository(retained.raw).get(sid)!.conversationId;
+      const replyTurn = retained.getConvHistoryPage(chat, 50, undefined, "acp:outward").turns.find(turn => turn.operationId === replyId)!;
+      const retainedKey = OUTWARD_USER_TURN_REPLY_PREFIX + replyTurn.id;
+      const orphanSnapshot = OUTWARD_USER_TURN_REPLY_PREFIX + 999_999_999;
+      retained.setSetting(orphanSnapshot, JSON.stringify(target));
+      retained.pruneOutwardReplySnapshots();
+      expect(retained.getSetting(retainedKey)).toBe(JSON.stringify(target));
+      expect(retained.getSetting(orphanSnapshot)).toBeNull();
+    } finally { retained.close(); }
   }, 60000);
 
   it("advertises the extension and keeps non-opted-in clients on fail-fast busy", async () => {

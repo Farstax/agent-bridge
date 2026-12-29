@@ -1004,6 +1004,10 @@ export class BridgeDb {
     return this.conversations.resolveOutwardReply(chatKey, id);
   }
 
+  pruneOutwardReplySnapshots(): void {
+    this.conversations.pruneOutwardReplySnapshots();
+  }
+
   getOutwardReplay(chatKey: string, limit: number) {
     return this.conversations.getOutwardReplay(chatKey, limit);
   }

@@ -292,18 +292,26 @@ export class ConversationRepository {
   }
 
   /** Display-only snapshot is written with the accepted user turn. */
-  private getOutwardReply(turnId: number): OutwardReplyReference | undefined {
-    const row = this.db.prepare("SELECT value FROM settings WHERE key = ?")
-      .get(OUTWARD_USER_TURN_REPLY_PREFIX + turnId) as { value: string } | undefined;
+  private readOutwardReply(row: { value: string } | undefined): OutwardReplyReference | undefined {
     try { return row ? readReplyReference(JSON.parse(row.value)) : undefined; }
     catch { return undefined; }
   }
 
+  /** The retained quote belongs to its accepted user turn, not independent history. */
+  pruneOutwardReplySnapshots(): void {
+    this.db.prepare(`DELETE FROM settings WHERE key >= ? AND key < ? AND NOT EXISTS (
+      SELECT 1 FROM conversation_turns WHERE id = CAST(substr(settings.key, ?) AS INTEGER)
+      AND role = 'user' AND surface_identity = 'acp:outward'
+    )`).run(OUTWARD_USER_TURN_REPLY_PREFIX, OUTWARD_USER_TURN_REPLY_PREFIX + "\uffff", OUTWARD_USER_TURN_REPLY_PREFIX.length + 1);
+  }
+
   /** Legacy session/load is display replay, not a provider context seed. */
   getOutwardReplay(chatKey: string, limit: number) {
+    const read = this.db.prepare("SELECT value FROM settings WHERE key = ?");
     return this.getRecentConvTurns(chatKey, limit, undefined, "acp:outward").map(turn => ({
       role: turn.role as "user" | "assistant",
-      text: turn.role === "user" ? projectReplyText(turn.text, this.getOutwardReply(turn.id)) : turn.text,
+      text: turn.role === "user" ? projectReplyText(turn.text,
+        this.readOutwardReply(read.get(OUTWARD_USER_TURN_REPLY_PREFIX + turn.id) as { value: string } | undefined)) : turn.text,
     }));
   }
 
@@ -376,7 +384,7 @@ export class ConversationRepository {
         try { attachments = projectOutwardAttachmentMetadata(JSON.parse(savedAttachments)); } catch { /* legacy/unreadable metadata remains absent */ }
       }
       const replyTo = row.role === "user" && surface === "acp:outward" && row.surface_identity === surface
-        ? this.getOutwardReply(row.id) : undefined;
+        ? this.readOutwardReply(readOperation.get(OUTWARD_USER_TURN_REPLY_PREFIX + row.id) as { value: string } | undefined) : undefined;
       const replyTarget = targets.get(row.id);
       return { id: row.id, role: row.role as "user" | "assistant", text: projectReplyText(row.text, replyTo),
         createdAt: row.created_at, ordinal, ...(operationId ? { operationId } : {}),
