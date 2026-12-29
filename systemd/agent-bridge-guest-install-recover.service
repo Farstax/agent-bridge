@@ -9,7 +9,7 @@ Type=notify
 NotifyAccess=main
 ExecStart=/usr/local/libexec/agent-bridge-guest-install recover
 KillMode=control-group
-TimeoutStartSec=300
+TimeoutStartSec=1800
 TimeoutStopSec=10
 SuccessExitStatus=2 3 5 75
 

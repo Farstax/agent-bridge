@@ -28,7 +28,7 @@ describe("small guest installer command boundary", () => {
 describe("guest transaction crash boundaries with temporary files and real SQLite", () => {
   it.each([
     "normal", "legacy_normal", "legacy_health_failure", "health_failure", "migration_failure",
-    "busy", "racing_run", "holder", "same_version",
+    "busy", "racing_run", "holder", "same_version", "recover_while_locked", "recover_locked_pending",
     "kill_publish:draining", "kill_stop", "kill_contain", "kill_publish:contained",
     "kill_run_db:checkpoint", "kill_backup", "kill_publish:backed_up", "kill_run_db:migrate",
     "kill_run_db:reconcile", "kill_run_db:validate", "kill_activate", "kill_publish:verifying",

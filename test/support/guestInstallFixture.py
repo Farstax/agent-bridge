@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import pwd
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -310,7 +311,7 @@ def check():
             try:
                 a.backup(a.releases / TARGET, tx, ["interactive.sqlite"])
             except M.Refusal as error:
-                assert str(error) == "backup_live_sidecars", str(error)
+                assert str(error) == "backup_failed" and "/private" not in str(error), str(error)
             else:
                 raise AssertionError("unsafe backup failure accepted")
             print("verified", CASE)
@@ -377,7 +378,7 @@ def check():
             if CASE != "legacy_env_refused":
                 a.stage_dir.mkdir(mode=0o700)
                 sidecar = a.stage_dir / "bridge.env.defaults"
-                put(sidecar, ENV_DEFAULTS + ("API_TOKEN=not-allowed\n" if CASE == "legacy_env_invalid" else ""))
+                put(sidecar, ENV_DEFAULTS if CASE != "legacy_env_invalid" else "x" * 4097)
                 sidecar.chmod(0o600)
         if CASE == "dropin_idempotent":
             a.apply_dropin()
@@ -407,6 +408,27 @@ def check():
                 return subprocess.CompletedProcess([], 1)
             a.command = explicit_holder
             a.contain(a.releases / TARGET, tx, ["interactive.sqlite"], allow_holder=True)
+            print("verified", CASE)
+            return
+        if CASE in ("recover_while_locked", "recover_locked_pending"):
+            # Another holder is busy; a crashed service asks systemd for this unit.
+            pending = CASE == "recover_locked_pending"
+            if pending:
+                a.publish({**a.read_receipt(), "phase": "draining", "previousCommit": PRIOR, "candidateCommit": TARGET,
+                           "artifactSha256": CHECKSUM, "precontainmentManifestSha256": CHECKSUM,
+                           "backupManifestSha256": None, "activeCommit": None, "acceptedAt": None, "outcome": None})
+            fd = os.open(a.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+                listener.bind(str(root / "notify"))
+                listener.setblocking(False)
+                os.environ["NOTIFY_SOCKET"] = str(root / "notify")
+                code = M.GuestInstaller(root).run(argparse.Namespace(action="recover"))[0]
+                try:
+                    ready = listener.recv(64)
+                except BlockingIOError:
+                    ready = b""
+            assert (code, ready) == ((3, b"") if pending else (0, b"READY=1")), (code, ready)
             print("verified", CASE)
             return
         def run(action, crash=""):
@@ -454,6 +476,10 @@ def check():
         assert state["active"]
         if CASE in ("busy", "racing_run", "kill_publish:draining", "same_version", "legacy_env_busy", "legacy_env_refused", "legacy_env_invalid"):
             assert state["stops"] == 0
+        if CASE in ("busy", "racing_run", "legacy_env_busy", "legacy_env_refused"):
+            assert not (a.releases / TARGET).exists(), "deferred candidate left on disk"
+        if CASE == "same_version":
+            assert (a.releases / PRIOR).is_dir()
         print("verified", CASE)
 
 

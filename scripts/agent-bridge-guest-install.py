@@ -318,28 +318,10 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         code = self.run_node(release, ["./node_modules/tsx/dist/cli.mjs", "scripts/idle-maintenance.ts", "status", *args], check=False).returncode
         return 0 if code == 0 else 75 if code == 75 else 2
 
-    def validated_env_defaults(self, path):
-        path = trusted(path, private=True)
-        require(0 < path.stat().st_size <= 4096, "bridge_environment_defaults_unverified")
-        data = path.read_bytes()
-        fixed = {"BRIDGE_EXECUTION_MODE": "trusted", "BRIDGE_PROJECT_DIR": "/apps/hello-world",
-                 "CODEX_COMMAND": "/usr/local/bin/agent-bridge-app-codex",
-                 "CLAUDE_COMMAND": "/usr/local/bin/agent-bridge-app-claude",
-                 "ANTIGRAVITY_COMMAND": "/usr/local/bin/agent-bridge-app-antigravity",
-                 "GROK_COMMAND": "/home/agentbridge/.grok/bin/grok"}
-        models = {provider + "_MODEL_PREFERENCE" for provider in ("CODEX", "CLAUDE", "ANTIGRAVITY", "GROK")}
-        try:
-            lines = data.decode("ascii").split("\n")
-        except UnicodeError:
-            raise Refusal("bridge_environment_defaults_unverified") from None
-        require(lines[-1] == "" and len(lines) == len(fixed) + len(models) + 1
-                and all("=" in line for line in lines[:-1]), "bridge_environment_defaults_unverified")
-        values = dict(line.split("=", 1) for line in lines[:-1])
-        require(values.keys() == fixed.keys() | models
-                and all(values[name] == value for name, value in fixed.items())
-                and all(re.fullmatch(r"[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*", values[name]) for name in models),
-                "bridge_environment_defaults_unverified")
-        return data
+    def env_defaults(self, path):
+        # Written by the root caller, which owns the contents. Copied, never interpreted.
+        require(0 < trusted(path, private=True).stat().st_size <= 4096, "bridge_environment_defaults_unverified")
+        return path.read_bytes()
 
     def inspect_environment(self):
         if os.path.lexists(self.bridge_env):
@@ -347,7 +329,7 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             return None
         sidecar = self.stage_dir / "bridge.env.defaults"
         require(os.path.lexists(sidecar), "bridge_environment_defaults_required")
-        return hashlib.sha256(self.validated_env_defaults(sidecar)).hexdigest()
+        return hashlib.sha256(self.env_defaults(sidecar)).hexdigest()
 
     def stage(self, archive, commit, checksum, previous, names):
         require(not archive.resolve().is_relative_to(self.stage_dir), "archive_inside_staging")
@@ -389,7 +371,7 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             sidecar = archive.parent / "bridge.env.defaults"
             require(os.path.lexists(sidecar), "bridge_environment_defaults_required")
             directory(archive.parent, private=True)
-            atomic(self.stage_dir / sidecar.name, self.validated_env_defaults(sidecar))
+            atomic(self.stage_dir / sidecar.name, self.env_defaults(sidecar))
         with tarfile.open(archive_copy, "r:gz") as bundle:
             helpers = [m for m in bundle.getmembers() if m.name.removeprefix("./") == "scripts/release-stage.py"]
             require(len(helpers) == 1 and helpers[0].isfile() and helpers[0].size <= 1024**2, "stage_helper_unverified")
@@ -492,78 +474,26 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         require(all((self.db_dir / n).stat().st_mode & 0o777 for n in names), "database_fence_not_lifted")
 
     def clear_stale_sidecars(self, names):
-        # The trusted checkpoint ends with a read-only integrity inspection
-        # that can recreate empty WAL/SHM. Only run after recontainment proved
-        # no holders. Match the old owner's zero-WAL rule, using fixed names.
-        self.db_paths(names)
-        require(self.db_dir.resolve() == self.db_dir, "backup_database_parent_unverified")
-        try:
-            parent = os.open(self.db_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        except OSError:
-            raise Refusal("backup_database_parent_unverified") from None
-        opened = {}
-        try:
-            parent_info, named_parent = os.fstat(parent), self.db_dir.lstat()
-            require((parent_info.st_dev, parent_info.st_ino) == (named_parent.st_dev, named_parent.st_ino),
-                    "backup_database_parent_unverified")
-            for database in names:
-                for suffix in ("-wal", "-shm"):
-                    name = database + suffix
-                    try:
-                        fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
-                    except FileNotFoundError:
-                        continue
-                    info = os.fstat(fd)
-                    opened[name] = (fd, info)
-                    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == self.account().pw_uid
-                            and stat.S_IMODE(info.st_mode) == 0 and (not name.endswith("-wal") or info.st_size == 0),
-                            "backup_sidecar_unverified")
-            for name, (fd, info) in opened.items():
-                current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                identity = lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_nlink, s.st_size)
-                require(identity(current) == identity(info) == identity(os.fstat(fd)), "backup_sidecar_changed")
-                os.unlink(name, dir_fd=parent)
-            os.fsync(parent)
-            named_parent = self.db_dir.lstat()
-            require((parent_info.st_dev, parent_info.st_ino) == (named_parent.st_dev, named_parent.st_ino),
-                    "backup_database_parent_unverified")
-            require(not any(os.path.lexists(self.db_dir / (n + suffix)) for n in names for suffix in ("-wal", "-shm")),
-                    "backup_sidecar_reappeared")
-        except OSError:
-            raise Refusal("backup_sidecar_io_failed") from None
-        finally:
-            for fd, _ in opened.values():
-                os.close(fd)
-            os.close(parent)
+        # The checkpoint's final read-only inspection recreates an empty WAL and
+        # its SHM. Services are stopped and the files fenced; a WAL holding data
+        # is never removed.
+        found = [p for n in names for s in ("-wal", "-shm") if os.path.lexists(p := self.db_dir / (n + s))]
+        for path in found:
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0
+                    and (path.name.endswith("-shm") or info.st_size == 0), "backup_sidecar_unverified")
+        for path in found:
+            path.unlink()
+        sync(self.db_dir)
 
     def backup(self, release, tx, names):
         owner = module(self.bound(release, "scripts/rollout-restore.py"))
         try:
             owner.backup_databases(str(tx / "backup.tsv"), str(tx / "backup"), str(tx / "modes.json"),
                                    self.lock, self.db_paths(names), guest=True, inherit_lock=False)
-        except RuntimeError as error:
-            # Existing helper descriptions may contain filesystem paths.
-            # Only stable allowlisted categories cross the JSON boundary.
-            category = {
-                "invalid rollout lock identity for backup": "lock_unverified",
-                "fixed backup copy command is unavailable": "copy_unverified",
-                "unsafe backup evidence directory": "evidence_unverified",
-                "SQLite backup original mode unavailable": "mode_unverified",
-                "database has live WAL/SHM sidecars after service stop": "live_sidecars",
-                "database has live WAL/SHM sidecars during backup": "live_sidecars",
-                "database is not a contained regular file": "database_uncontained",
-                "database parent is unsafe": "database_parent_unverified",
-                "database changed before backup": "source_changed",
-                "database identity changed during backup": "source_changed",
-                "backup copy failed": "copy_failed",
-                "byte-exact backup verification failed": "content_unverified",
-                "backup metadata verification failed": "metadata_unverified",
-            }.get(str(error).split(": ", 1)[0], "owner_failed")
-            raise Refusal("backup_" + category) from None
-        except OSError:
-            raise Refusal("backup_io_failed") from None
-        except ValueError:
-            raise Refusal("backup_evidence_unverified") from None
+        except (RuntimeError, OSError, ValueError) as error:
+            print(f"guest installer backup failed: {error}", file=sys.stderr)
+            raise Refusal("backup_failed") from None
         return digest(tx / "backup.tsv")
 
     def restore_databases(self, release, tx, names, backup_hash):
@@ -599,17 +529,18 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
                                 "required_unit_inactive")
             self.systemctl("--job-mode=ignore-requirements", "start", *units)
 
-    def health(self, release, names, units):
+    def health(self, release, names, units, probe=False):
         def pids():
             result = [self.unit_state(u) for u in units]
             require(all(s["ActiveState"] == "active" and s["MainPID"].isdigit() and int(s["MainPID"]) > 0 for s in result),
                     "service_unhealthy")
             return [(s["MainPID"], s["ExecMainStartTimestampMonotonic"]) for s in result]
-        before = pids()
-        time.sleep(10)
-        require(pids() == before, "service_restarted")
+        before, settled = pids(), time.monotonic() + 10
+        if probe:
+            self.probe(release)
         self.run_db(release, "validate", names)
-
+        time.sleep(max(0, settled - time.monotonic()))
+        require(pids() == before, "service_restarted")
 
     def install_recovery(self, candidate):
         directory(self.helper.parent, create=True)
@@ -657,20 +588,17 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         if expected is None:
             trusted(self.bridge_env)
             return
-        data = self.validated_env_defaults(self.stage_dir / "bridge.env.defaults")
+        data = self.env_defaults(self.stage_dir / "bridge.env.defaults")
         require(hashlib.sha256(data).hexdigest() == expected and not os.path.lexists(self.bridge_env),
                 "bridge_environment_changed")
         directory(self.bridge_env.parent)
         atomic(self.bridge_env, data, 0o640, self.account().pw_gid, exclusive=True)
 
     def restore_environment(self, meta):
-        expected = meta.get("bridgeEnvDefault")
-        if expected is not None and os.path.lexists(self.bridge_env):
-            path = trusted(self.bridge_env)
-            require(digest(path) == expected and stat.S_IMODE(path.stat().st_mode) == 0o640
-                    and path.stat().st_gid == self.account().pw_gid, "bridge_environment_changed")
-            path.unlink()
-            sync(path.parent)
+        # Remove only the file this transaction added.
+        if meta["bridgeEnvDefault"] and self.bridge_env.is_file() and digest(self.bridge_env) == meta["bridgeEnvDefault"]:
+            self.bridge_env.unlink()
+            sync(self.bridge_env.parent)
 
     def probe(self, release):
         manifest = self.manifest(release)
@@ -777,38 +705,6 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             str(home / ".local/bin/cursor-agent"): (home / ".local/share/agent-bridge/cursor-acp/versions", self.account().pw_uid),
         }
 
-    def payload_digest(self, root, uid):
-        # User-owned Cursor payloads must never be opened with root authority.
-        # The same inspection runs as their owner, including directory walks.
-        program = """import hashlib,json,pathlib,sys
-root=pathlib.Path(sys.argv[1])
-assert root.resolve(strict=True)==root and root.is_dir()
-import os,stat
-def custody(path):
- info=path.lstat()
- assert info.st_uid==0 and (stat.S_ISLNK(info.st_mode) or not info.st_mode & 0o022)
-if os.geteuid()==0:
- for parent in (root,*root.parents): custody(parent)
-h=hashlib.sha256()
-for path in sorted(root.rglob('*')):
- assert path.resolve().is_relative_to(root)
- info=path.lstat()
- if os.geteuid()==0: custody(path)
- if path.is_symlink(): value=path.readlink().as_posix()
- elif path.is_file():
-  with path.open('rb') as f: value=hashlib.file_digest(f,'sha256').hexdigest()
- else:
-  assert path.is_dir()
-  value=''
- h.update(json.dumps([str(path.relative_to(root)),info.st_mode,value]).encode())
-print(h.hexdigest())"""
-        args = [self.path("/usr/bin/python3"), "-I", "-B", "-c", program, root]
-        if uid:
-            args = [self.path("/usr/sbin/runuser"), "-u", self.account().pw_name, "--", *args]
-        result = self.command(args, timeout=120).stdout.decode().strip()
-        require(sha(result, 64), "component_payload_unverified")
-        return result
-
     def component_snapshot(self):
         require(not os.path.lexists(self.path("/etc/default/agent-bridge-bot")), "unexpected_legacy_host_component_layout")
         links = {}
@@ -821,43 +717,17 @@ print(h.hexdigest())"""
                     "unmanaged_component_link")
             target = path.resolve(strict=True)
             require(target.is_relative_to(namespace) and target != namespace, "component_target_unverified")
-            payload = namespace / target.relative_to(namespace).parts[0]
-            links[name] = {"target": os.readlink(path), "digest": self.payload_digest(payload, uid)}
-        voice_models = {}
-        voice = self.path("/opt/agent-bridge/host-components/voice-stt")
-        for path in (voice / "current", voice / "previous"):
-            if links[str(path)]:
-                m = read(path.resolve(strict=True) / "manifest.json")
-                name = m["model"]
-                require(Path(name).name == name and sha(m.get("modelSha256"), 64), "voice_model_unverified")
-                model = trusted(voice / "models" / name)
-                require(digest(model) == m["modelSha256"], "voice_model_unverified")
-                voice_models[name] = m["modelSha256"]
+            links[name] = os.readlink(path)
         shared = trusted(self.path("/etc/default/agent-bridge-shared"))
         assignments = [line for line in shared.read_text().splitlines() if line.startswith("AGENT_BRIDGE_STT_ROOT=")]
-        require(assignments in ([], ["AGENT_BRIDGE_STT_ROOT=" + str(voice)]), "ambiguous_voice_environment")
-        return {"links": links, "voiceModels": voice_models,
-                "voiceAssignment": assignments[0] if assignments else None}
-
-    def verify_component_snapshot(self, snapshot):
-        require(set(snapshot["links"]) == self.component_links().keys(), "component_inventory_unverified")
-        for name, item in snapshot["links"].items():
-            if item:
-                namespace, uid = self.component_links()[name]
-                target = (Path(name).parent / item["target"]).resolve(strict=True)
-                require(target.is_relative_to(namespace) and target != namespace, "retained_component_target_unverified")
-                payload = namespace / target.relative_to(namespace).parts[0]
-                require(self.payload_digest(payload, uid) == item["digest"], "retained_component_payload_changed")
-        for name, expected in snapshot["voiceModels"].items():
-            require(Path(name).name == name and sha(expected, 64) and
-                    digest(trusted(self.path("/opt/agent-bridge/host-components/voice-stt/models") / name)) == expected,
-                    "retained_voice_models_changed")
+        require(assignments in ([], ["AGENT_BRIDGE_STT_ROOT=" + str(self.path("/opt/agent-bridge/host-components/voice-stt"))]), "ambiguous_voice_environment")
+        return {"links": links, "voiceAssignment": assignments[0] if assignments else None}
 
     def restore_components(self, meta):
+        # Component versions are installed side by side and never removed here,
+        # so putting the recorded links back restores the previous selection.
         snapshot = meta["components"]
-        self.verify_component_snapshot(snapshot)
-        # The previous flat release need not have a preparation receipt. Do
-        # not bypass the release-activate commit gate: restore recorded links.
+        require(set(snapshot["links"]) == self.component_links().keys(), "component_inventory_unverified")
         program = """import os,pathlib,sys,uuid
 p=pathlib.Path(sys.argv[1]);present=sys.argv[2]=='1'
 assert p.parent.resolve()==p.parent and (not os.path.lexists(p) or p.is_symlink())
@@ -874,7 +744,7 @@ if p.parent.exists():
                 continue
             _, uid = self.component_links()[name]
             args = [self.path("/usr/bin/python3"), "-I", "-B", "-c", program, name,
-                    "1" if item else "0", item["target"] if item else ""]
+                    "1" if item else "0", item or ""]
             if uid:
                 args = [self.path("/usr/sbin/runuser"), "-u", self.account().pw_name, "--", *args]
             self.command(args)
@@ -909,19 +779,9 @@ if p.parent.exists():
         data = self.manifest(previous)
         require(read(previous / "package.json").get("version") == data["release"]["compatibility_version"],
                 "prior_release_stamp_unverified")
+        # Public artifact metadata: the unprivileged ACP verifier must read it.
         path = trusted(previous / "manifest.json")
-        before = digest(path)
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            old, named = os.fstat(fd), path.lstat()
-            require((old.st_dev, old.st_ino) == (named.st_dev, named.st_ino), "prior_manifest_replaced")
-            # Only make public artifact metadata readable for the non-root
-            # private/ordinary ACP verifier; preserve root ownership and bytes.
-            os.fchmod(fd, stat.S_IMODE(old.st_mode) | 0o044)
-            os.fsync(fd)
-            require(path.lstat().st_ino == old.st_ino and digest(path) == before, "prior_manifest_changed")
-        finally:
-            os.close(fd)
+        path.chmod(stat.S_IMODE(path.stat().st_mode) | 0o044)
 
     def transaction(self, previous, legacy, names, cohort, checksum):
         require(self.inspect_environment() == self.env_default_digest, "bridge_environment_changed")
@@ -1026,8 +886,7 @@ if p.parent.exists():
         self.advance("verifying")
         self.unfence(candidate, tx, names)
         self.start_units(units)
-        self.probe(candidate)
-        self.health(candidate, names, units)
+        self.health(candidate, names, units, probe=True)
         self.accept(commit, "deployed")
         self.cleanup(tx, commit, self.old)
         return 0, "installed", None
@@ -1079,19 +938,32 @@ if p.parent.exists():
     def cohort_or_empty(self):
         return sorted(u for u, s in self.units().items() if u in UNITS and s["ActiveState"] == "active")
 
+    def discard(self, path, commit):
+        shutil.rmtree(directory(path))
+        (self.releases / f".{commit}.staging-provenance.json").unlink(missing_ok=True)
+        (self.releases / ".host-components-prepared" / f"{commit}.json").unlink(missing_ok=True)
+
     def cleanup(self, tx, current, previous):
         try:
             shutil.rmtree(directory(tx, private=True))
             for path in self.releases.iterdir():
                 commit = path.name.removeprefix(".legacy-")
                 if sha(commit) and commit not in {current, previous} and (previous or commit == self.target):
-                    shutil.rmtree(directory(path))
-                    (self.releases / f".{commit}.staging-provenance.json").unlink(missing_ok=True)
-                    (self.releases / ".host-components-prepared" / f"{commit}.json").unlink(missing_ok=True)
+                    self.discard(path, commit)
             sync(self.releases)
             sync(self.log)
         except (OSError, RuntimeError):
             print("guest installer cleanup incomplete", file=sys.stderr)
+
+    def nothing_pending(self):
+        # Every bridge service requires the recovery unit. Answer without the
+        # lock, or a service that crashes during another holder's long, harmless
+        # preparation would fail its dependency and stay down.
+        try:
+            self.receipt = self.read_receipt()
+        except Exception:
+            return False
+        return self.receipt is None or self.receipt["phase"] == "accepted"
 
     def run(self, args):
         inherited = os.environ.pop(HANDOFF, None)
@@ -1104,6 +976,9 @@ if p.parent.exists():
             require(args.action == "install" and Path(sys.argv[0]).resolve() == self.releases / args.commit / SCRIPT,
                     "invalid_handoff")
             self.start = float(os.environ.pop(HANDOFF + "_START"))
+        if args.action == "recover" and self.nothing_pending():
+            notify_ready()
+            return 0, "no_op", None
         if not self.acquire(int(inherited) if inherited is not None else None):
             return 3, "locked", "transaction_lock_busy"
         try:
@@ -1134,11 +1009,16 @@ if p.parent.exists():
             return 2, "refused", reason
         finally:
             if self.receipt is None or self.receipt["phase"] == "accepted":
-                if self.stage_dir.is_dir():
-                    try:
+                try:
+                    if self.stage_dir.is_dir():
                         shutil.rmtree(directory(self.stage_dir, private=True))
-                    except (OSError, RuntimeError):
-                        print("guest installer staging cleanup incomplete", file=sys.stderr)
+                    # A deferred or refused candidate must not stay behind:
+                    # repeated attempts would fill the disk.
+                    active = self.receipt["activeCommit"] if self.receipt else self.old
+                    if self.old and self.target not in {None, self.old, active} and (self.releases / self.target).is_dir():
+                        self.discard(self.releases / self.target, self.target)
+                except (OSError, RuntimeError):
+                    print("guest installer staging cleanup incomplete", file=sys.stderr)
 
 
 class Parser(argparse.ArgumentParser):
