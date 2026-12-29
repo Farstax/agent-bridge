@@ -93,6 +93,10 @@ jobs:
           AGENT_BRIDGE_QUALIFY_SCOPE: nspawn
           AGENT_BRIDGE_TEST_REPORT: "${{ runner.temp }}/vitest-timings.json"
 
+      # Installs Bridge units under their real names, so only on this disposable VM.
+      - name: Qualify the requesting Run through a managed drain on real systemd
+        run: sudo env "PATH=$PATH" RUNNER_ENVIRONMENT=github-hosted timeout 900 python3 -I scripts/qualification/initiator-systemd.py
+
       - name: Retain per-file test timings
         if: always()
         uses: actions/upload-artifact@v4
