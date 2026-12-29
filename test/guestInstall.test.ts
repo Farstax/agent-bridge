@@ -24,3 +24,21 @@ describe("small guest installer command boundary", () => {
     },
   );
 });
+
+describe("guest transaction crash boundaries with temporary files and real SQLite", () => {
+  it.each([
+    "normal", "legacy_normal", "legacy_health_failure", "health_failure", "migration_failure",
+    "busy", "racing_run", "holder", "same_version",
+    "kill_publish:draining", "kill_stop", "kill_contain", "kill_publish:contained",
+    "kill_run_db:checkpoint", "kill_backup", "kill_publish:backed_up", "kill_run_db:migrate",
+    "kill_run_db:reconcile", "kill_run_db:validate", "kill_activate", "kill_publish:verifying",
+    "kill_unfence", "kill_start_units", "kill_health", "kill_probe", "kill_publish:accepted",
+    "double_recovery",
+  ])("preserves the previous data unless accepted: %s", (scenario) => {
+    const result = spawnSync("python3", ["-I", "-B", resolve("test/support/guestInstallFixture.py"), installer, scenario], {
+      encoding: "utf8", timeout: 30_000,
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("verified " + scenario);
+  }, 40_000);
+});

@@ -1,0 +1,258 @@
+"""Temporary filesystem/real SQLite crash-boundary tests; external systemd and
+release-owned runtime tools are fakes. No guest admission or health qualification."""
+import argparse
+import base64
+import fcntl
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import pwd
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+INSTALLER = Path(sys.argv[1]).resolve()
+CASE = sys.argv[2]
+PRIOR, TARGET, CHECKSUM = "a" * 40, "b" * 40, "c" * 64
+SPEC = importlib.util.spec_from_file_location("guest_installer", INSTALLER)
+M = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(M)
+PID_UNIT = M.WORKER
+REPO = INSTALLER.parent.parent
+REAL_SLEEP = time.sleep
+
+
+def put(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+def create_release(path, commit, tag):
+    path.mkdir(parents=True)
+    # Existing release-activation entry point, mocked at the external boundary.
+    put(path / "scripts/release-activate.py", """
+import argparse, os
+from pathlib import Path
+def commit_prepared_host_components(*args, **kwargs): pass
+if __name__ == '__main__':
+ p=argparse.ArgumentParser(); p.add_argument('--release-root'); p.add_argument('--current')
+ p.add_argument('--expected-commit'); p.add_argument('--prepare-host-components',action='store_true'); a=p.parse_args()
+ if not a.prepare_host_components:
+  Path(a.current).unlink(missing_ok=True); Path(a.current).symlink_to(a.expected_commit)
+""")
+    put(path / "src/rolloutAdmissionGate.ts", "gate")
+    records = [{"path": str(f.relative_to(path)), "sha256": M.digest(f), "size": f.stat().st_size}
+               for f in path.rglob("*") if f.is_file()]
+    put(path / "manifest.json", json.dumps({"schema_version": 1, "commit": commit, "release": {
+        "tag": tag, "compatibility_version": tag.removeprefix("release-").replace(".01", ".1")}, "files": records}))
+
+
+def initialize(root, legacy):
+    a = M.GuestInstaller(root)
+    a.releases.mkdir(parents=True)
+    a.log.mkdir(parents=True, mode=0o700)
+    a.db_dir.mkdir(parents=True)
+    a.control.parent.mkdir(parents=True)
+    (root / "apps").mkdir()
+    previous = a.alias if legacy else a.releases / PRIOR
+    create_release(previous, PRIOR, "release-2026.01.01-1")
+    create_release(a.releases / TARGET, TARGET, "release-2026.01.01-2")
+    if not legacy:
+        a.current.symlink_to(PRIOR)
+        a.alias.symlink_to("agent-bridge/releases/current")
+    put(a.releases / f".{TARGET}.staging-provenance.json", json.dumps({"commit": TARGET, "archive_sha256": CHECKSUM}))
+    put(a.control.parent / "bridge.env", "example")
+    if not legacy:
+        a.adopt_legacy_receipt(PRIOR)
+    with sqlite3.connect(a.db_dir / "interactive.sqlite") as db:
+        db.executescript("CREATE TABLE data(value TEXT); INSERT INTO data VALUES('before'); CREATE TABLE busy(value INTEGER); INSERT INTO busy VALUES(0);")
+    state = root / "systemctl.json"
+    put(state, json.dumps({"active": True, "pid": 100, "stops": 0, "starts": 0}))
+    fake = root / "usr/bin/systemctl"
+    put(fake, f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+path=Path({str(state)!r}); s=json.loads(path.read_text()); args=sys.argv[1:]
+if 'list-units' in args: print({PID_UNIT!r},'loaded', 'active' if s['active'] else 'inactive','running')
+elif 'show' in args:
+ if args[-1]=={PID_UNIT!r}: print('LoadState=loaded\\nActiveState='+('active' if s['active'] else 'inactive')+'\\nMainPID='+str(s['pid'] if s['active'] else 0)+'\\nControlGroup=\\nRequires=')
+ else: print('LoadState=not-found\\nActiveState=inactive\\nMainPID=0\\nControlGroup=\\nRequires=')
+elif 'stop' in args: s.update(active=False,stops=s['stops']+1)
+elif 'start' in args: s.update(active=True,pid=s['pid']+1,starts=s['starts']+1)
+elif 'is-active' in args: sys.exit(0)
+path.write_text(json.dumps(s))
+""")
+    fake.chmod(0o700)
+    (root / 'usr/bin/python3').symlink_to(sys.executable)
+
+
+class FixtureInstaller(M.GuestInstaller):
+    def __init__(self, root, fault):
+        super().__init__(root)
+        self.fault = fault
+        self.idle_checks = 0
+        self.writer = None
+
+    def account(self):
+        return pwd.getpwuid(os.geteuid())
+
+    def install_recovery(self, candidate):
+        pass  # actual host unit and recovery service are covered only in a guest
+
+    def prepare(self, candidate):
+        pass  # no external host components in this fixture
+
+    def verify_provenance(self, release, names, identity):
+        assert identity == "11111111-2222-4333-8444-555555555555"
+
+    def start_delayed_writer(self):
+        started = threading.Event()
+        def writer():
+            with sqlite3.connect(self.db_dir / "interactive.sqlite") as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE busy SET value=1")
+                started.set()
+                REAL_SLEEP(.3)
+        self.writer = threading.Thread(target=writer)
+        self.writer.start()
+        assert started.wait(2)
+
+    def run_node(self, release, args, **kwargs):
+        # Execute the actual BEGIN IMMEDIATE program against real SQLite rather
+        # than replacing the write lock with an assertion on its source text.
+        if args[0] == "-e":
+            return subprocess.run([shutil.which("node"), *args], cwd=REPO, capture_output=True, check=True, timeout=5)
+        with sqlite3.connect(self.db_dir / "interactive.sqlite") as db:
+            if "scripts/idle-maintenance.ts" in args:
+                self.idle_checks += 1
+                busy = bool(db.execute("SELECT value FROM busy").fetchone()[0])
+                if self.fault == "busy" or busy:
+                    return subprocess.CompletedProcess(args, 75)
+                if self.fault == "racing_run" and self.idle_checks == 1:
+                    self.start_delayed_writer()
+                return subprocess.CompletedProcess(args, 0)
+            op = args[args.index("scripts/rollout-db.ts") + 1]
+            if op == "migrate":
+                db.execute("UPDATE data SET value='after'")
+                if self.fault == "migration_failure":
+                    db.commit()
+                    raise M.Refusal("migration_failed")
+            if op == "validate":
+                assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            return subprocess.CompletedProcess(args, 0)
+
+    def contain(self, release, tx, names, *, allow_holder=False):
+        if self.fault == "holder" and not allow_holder:
+            raise M.Refusal("database_writer_uncontained")
+
+    def unfence(self, release, tx, names):
+        pass
+
+    def backup(self, release, tx, names):
+        for n in names:
+            shutil.copyfile(self.db_dir / n, tx / n)
+        M.dump(tx / "complete_backup.json", {n: M.digest(tx / n) for n in names})
+        return M.digest(tx / "complete_backup.json")
+
+    def restore_databases(self, release, tx, names, backup_hash):
+        assert M.digest(tx / "complete_backup.json") == backup_hash
+        for n, expected in M.read(tx / "complete_backup.json").items():
+            assert M.digest(tx / n) == expected
+            shutil.copyfile(tx / n, self.db_dir / n)
+
+    def restore_components(self, previous, candidate, meta):
+        pass
+
+    def probe(self, release):
+        if self.fault.endswith("health_failure") and release.name == TARGET:
+            raise M.Refusal("candidate_probe_failure")
+
+    def probe_previous(self, previous, meta):
+        self.probe(previous)
+
+
+def child():
+    root, action, fault = Path(sys.argv[3]), sys.argv[4], sys.argv[5]
+    a = FixtureInstaller(root, CASE if action == "install" else "")
+    M.time.sleep = lambda _: None
+    # Each observed boundary calls the actual state transition or external
+    # fixture operation before abruptly exiting without a finally block.
+    def wrap(name):
+        original = getattr(a, name)
+        def observed(*args, **kwargs):
+            result = original(*args, **kwargs)
+            label = name
+            if name == "publish":
+                label += ":" + args[0]["phase"]
+            if name == "run_db":
+                label += ":" + args[1]
+            if label == fault:
+                os._exit(137)
+            return result
+        setattr(a, name, observed)
+    for name in ("publish", "stop", "contain", "run_db", "backup", "activate", "unfence", "start_units", "health", "probe", "restore_databases"):
+        wrap(name)
+    sys.stdin = io.TextIOWrapper(io.BytesIO(b"11111111-2222-4333-8444-555555555555\n"))
+    if action == "install":
+        fd = os.open(a.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.environ[M.HANDOFF] = str(fd)
+        os.environ[M.HANDOFF + "_START"] = str(time.monotonic())
+        target = PRIOR if CASE == "same_version" else TARGET
+        sys.argv[0] = str(a.releases / target / M.SCRIPT)
+        result = a.run(argparse.Namespace(action=action, archive=root / "unused.tar.gz", commit=target, sha256=CHECKSUM))
+    else:
+        result = a.run(argparse.Namespace(action=action))
+    if a.writer:
+        a.writer.join()
+    print(json.dumps(result))
+    return result[0]
+
+
+def check():
+    with tempfile.TemporaryDirectory(prefix="guest-install-test-") as temp:
+        root = Path(temp)
+        legacy = CASE.startswith("legacy_")
+        initialize(root, legacy)
+        a = M.GuestInstaller(root)
+        def run(action, crash=""):
+            return subprocess.run([sys.executable, "-I", "-B", __file__, str(INSTALLER), CASE, str(root), action, crash],
+                                  capture_output=True, text=True, timeout=15)
+        crash = CASE.removeprefix("kill_") if CASE.startswith("kill_") else ""
+        if CASE == "double_recovery":
+            crash = "run_db:migrate"
+        first = run("install", crash)
+        expected = 0 if CASE in ("normal", "legacy_normal", "same_version") else 75 if CASE in ("busy", "racing_run") else 137 if crash else 5
+        assert first.returncode == expected, (first.returncode, first.stdout, first.stderr)
+        if crash:
+            if CASE == "double_recovery":
+                second = run("recover", "restore_databases")
+                assert second.returncode == 137, (second.returncode, second.stdout, second.stderr)
+            restored = run("recover")
+            assert restored.returncode == (0 if crash == "publish:accepted" else 5), (restored.returncode, restored.stdout, restored.stderr)
+        successful = CASE in ("normal", "legacy_normal", "kill_publish:accepted")
+        active, layout = a.active()
+        assert a.manifest(active)["commit"] == (TARGET if successful else PRIOR)
+        assert layout == (legacy and not successful)
+        receipt = a.read_receipt()
+        if receipt:
+            assert receipt["phase"] == "accepted"
+        with sqlite3.connect(a.db_dir / "interactive.sqlite") as db:
+            assert db.execute("SELECT value FROM data").fetchone()[0] == ("after" if successful else "before")
+        state = json.loads((root / "systemctl.json").read_text())
+        assert state["active"]
+        if CASE in ("busy", "racing_run", "kill_publish:draining", "same_version"):
+            assert state["stops"] == 0
+        print("verified", CASE)
+
+
+if len(sys.argv) > 3:
+    sys.exit(child())
+check()

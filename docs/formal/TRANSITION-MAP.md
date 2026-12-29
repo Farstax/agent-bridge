@@ -253,3 +253,20 @@ passive history-fetch race, active Stop and shutdown joining through the
 real gateway/REST path with hermetic transport. Shared management mutations,
 native metadata/launch quiescence and the root transaction owner have separate
 activation proof requirements. No new reset receipt or replay path is introduced.
+
+
+**Small isolated guest installer.** The existing RolloutFence transitions
+remain the abstract contract: CloseGate is the durable draining receipt;
+Fence(r) is the completed SQLite writer barrier and idle read for each known
+role, not another legacy trigger. Stop requires the durable restart cohort
+after that recheck; Contain requires real systemd cgroup retirement and the
+existing SQLite holder proof. Offline cannot migrate until the completed
+backup manifest digest is bound in the backed_up receipt. Verify leaves
+admission closed until release and service evidence agree; Accept is the
+durable accepted receipt. Recovery never restores visible acceptance. The
+temporary-files/SQLite fixture in `test/guestInstall.test.ts` exercises
+interruption before/after these boundaries with fake external service and
+component tools, including an uncommitted preclosure writer. Hosted guest
+boot, prior component custody, private initialize, applied migration and
+rollback remain separate acceptance boundaries. TLC checks the same abstract
+model, not the new owner's implementation or power-loss durability.

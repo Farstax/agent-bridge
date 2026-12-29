@@ -31,7 +31,10 @@ shared = os.environ.get("SHARED_EVIDENCE")
 if shared == "backup": os.chmod(os.path.dirname(backup_set), 0o750)
 if shared == "artifact": os.chmod(os.path.dirname(manifest), 0o750)
 if os.environ.get("GUEST_FIXTURE") == "1":
-    module.backup_databases(manifest, backup_set, record, lock_fd, dbs, guest=True)
+    if os.environ.get("GUEST_NO_INHERIT") == "1":
+        module.backup_databases(manifest, backup_set, record, lock_fd, dbs, guest=True, inherit_lock=False)
+    else:
+        module.backup_databases(manifest, backup_set, record, lock_fd, dbs, guest=True)
 else:
     module.backup_databases(manifest, backup_set, record, lock_fd, dbs)
 assert all(os.stat(db).st_mode & 0o777 == 0 for db in dbs)
@@ -114,6 +117,23 @@ describe.skipIf(process.getuid?.() === 0)("private same-owner byte backup", () =
     expect(refused.status).not.toBe(0);
     expect(refused.stderr).toContain("rollout lock identity");
     expect(existsSync(wrong.backupSet)).toBe(false);
+  });
+
+  it("keeps the guest systemd-owned install lock out of the bounded copy child", () => {
+    const f = fixture(true);
+    f.executable(`#!/usr/bin/python3
+import os, sys
+lock = ${JSON.stringify(f.lock)}
+for name in os.listdir("/proc/self/fd"):
+    try:
+        if os.readlink("/proc/self/fd/" + name) == lock: sys.exit(70)
+    except FileNotFoundError: pass
+os.execv("/usr/bin/cp", ["/usr/bin/cp", *sys.argv[1:]])
+`);
+    const result = f.run({ GUEST_NO_INHERIT: "1" });
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(f.manifest)).toBe(true);
+    expect(f.sources.map(sha)).toEqual(f.initial);
   });
 
   it("does not publish a complete manifest or reopen source modes on a later copy failure", () => {
