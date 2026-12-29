@@ -48,6 +48,8 @@ if __name__ == '__main__':
   Path(a.current).unlink(missing_ok=True); Path(a.current).symlink_to(a.expected_commit)
 """)
     put(path / "src/rolloutAdmissionGate.ts", "gate")
+    put(path / "dist/acpServer/stdio.js", "entry")
+    put(path / "package.json", json.dumps({"version":tag.removeprefix("release-").replace(".01", ".1")}))
     records = [{"path": str(f.relative_to(path)), "sha256": M.digest(f), "size": f.stat().st_size}
                for f in path.rglob("*") if f.is_file()]
     put(path / "manifest.json", json.dumps({"schema_version": 1, "commit": commit, "release": {
@@ -61,6 +63,7 @@ def initialize(root, legacy):
     a.db_dir.mkdir(parents=True)
     a.control.parent.mkdir(parents=True)
     (root / "apps").mkdir()
+    (root / "sys/fs/cgroup/system.slice").mkdir(parents=True)
     previous = a.alias if legacy else a.releases / PRIOR
     create_release(previous, PRIOR, "release-2026.01.01-1")
     create_release(a.releases / TARGET, TARGET, "release-2026.01.01-2")
@@ -82,7 +85,7 @@ from pathlib import Path
 path=Path({str(state)!r}); s=json.loads(path.read_text()); args=sys.argv[1:]
 if 'list-units' in args: print({PID_UNIT!r},'loaded', 'active' if s['active'] else 'inactive','running')
 elif 'show' in args:
- if args[-1]=={PID_UNIT!r}: print('LoadState=loaded\\nActiveState='+('active' if s['active'] else 'inactive')+'\\nMainPID='+str(s['pid'] if s['active'] else 0)+'\\nControlGroup=\\nRequires=')
+ if args[-1]=={PID_UNIT!r}: print('LoadState=loaded\\nActiveState='+('active' if s['active'] else 'inactive')+'\\nMainPID='+str(s['pid'] if s['active'] else 0)+'\\nControlPID=0\\nSubState='+('running' if s['active'] else 'dead')+'\\nTransient=no\\nExecMainStartTimestampMonotonic='+str(s['pid'])+'\\nControlGroup=\\nRequires=')
  else: print('LoadState=not-found\\nActiveState=inactive\\nMainPID=0\\nControlGroup=\\nRequires=')
 elif 'stop' in args: s.update(active=False,stops=s['stops']+1)
 elif 'start' in args: s.update(active=True,pid=s['pid']+1,starts=s['starts']+1)
@@ -167,7 +170,7 @@ class FixtureInstaller(M.GuestInstaller):
             assert M.digest(tx / n) == expected
             shutil.copyfile(tx / n, self.db_dir / n)
 
-    def restore_components(self, previous, candidate, meta):
+    def restore_components(self, meta):
         pass
 
     def probe(self, release):

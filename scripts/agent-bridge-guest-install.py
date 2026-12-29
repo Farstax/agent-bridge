@@ -151,6 +151,7 @@ class GuestInstaller:
         self.runtime = None
         self.recovering = False
         self.recovery_tx = None
+        self.components = {}
 
     def path(self, name):
         return self.root / name.lstrip("/")
@@ -305,7 +306,7 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
     def stage(self, archive, commit, checksum, previous, names):
         require(not archive.resolve().is_relative_to(self.stage_dir), "archive_inside_staging")
         directory(self.releases, create=True)
-        directory(self.log, private=True, create=True)
+        directory(self.log, create=True)
         if os.path.lexists(self.stage_dir):
             shutil.rmtree(directory(self.stage_dir, private=True))
         self.stage_dir.mkdir(mode=0o700)
@@ -363,7 +364,7 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         return path
 
     def units(self):
-        lines = self.systemctl("list-units", "--all", "--plain", "--no-legend", "--type=service",
+        lines = self.systemctl("list-units", "--all", "--plain", "--full", "--no-pager", "--no-legend", "--type=service",
                                "agent-bridge-*.service").stdout.decode().splitlines()
         result = {}
         for line in lines:
@@ -374,16 +375,18 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             require(unit in UNITS or DESK.fullmatch(unit) or state["ActiveState"] in {"inactive", "failed"},
                     "unknown_active_bridge_unit")
             if unit in UNITS or DESK.fullmatch(unit):
+                require(state["Transient"] == ("yes" if DESK.fullmatch(unit) else "no")
+                        and state["ControlGroup"] in {"", "/system.slice/" + unit}, "unit_custody_unverified")
                 result[unit] = state
         return result
 
     def unit_state(self, unit):
-        properties = "LoadState,ActiveState,MainPID,ControlGroup,Requires"
+        properties = "LoadState,ActiveState,SubState,MainPID,ControlPID,ControlGroup,Requires,Transient,ExecMainStartTimestampMonotonic"
         result = self.systemctl("show", "--property=" + properties, unit, check=False)
         state = dict(line.split("=", 1) for line in result.stdout.decode().splitlines() if "=" in line)
         if state.get("LoadState") == "not-found":
-            return {"ActiveState": "inactive", "MainPID": "0", "ControlGroup": "", "Requires": ""}
-        require(result.returncode == 0 and {"ActiveState", "MainPID", "ControlGroup", "Requires"} <= state.keys(), "unit_state_unverified")
+            return {"ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ControlPID": "0", "ControlGroup": "", "Requires": "", "Transient": "no", "ExecMainStartTimestampMonotonic": "0"}
+        require(result.returncode == 0 and {"ActiveState", "SubState", "MainPID", "ControlPID", "ControlGroup", "Requires", "Transient", "ExecMainStartTimestampMonotonic"} <= state.keys(), "unit_state_unverified")
         return state
 
     def cohort(self):
@@ -394,13 +397,17 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
 
     def prove_empty(self, unit, group):
         state = self.unit_state(unit)
-        require(state["ActiveState"] in {"inactive", "failed"} and state["MainPID"] == "0", "unit_not_stopped")
-        if group:
-            require(group.startswith("/") and Path(group).name == unit and ".." not in Path(group).parts,
-                    "invalid_unit_cgroup")
-            path = self.path("/sys/fs/cgroup" + group)
-            if path.exists():
-                require("populated 0" in (path / "cgroup.events").read_text().splitlines(), "unit_cgroup_not_empty")
+        require((state["ActiveState"], state["SubState"]) in {("inactive", "dead"), ("inactive", "exited"), ("failed", "dead"), ("failed", "failed")}
+                and state["MainPID"] == state["ControlPID"] == "0", "unit_not_stopped")
+        canonical = "/system.slice/" + unit
+        require(group in {"", canonical}, "invalid_unit_cgroup")
+        path = self.path("/sys/fs/cgroup" + canonical)
+        require(path.parent.is_dir() and path.parent.resolve() == path.parent, "unit_cgroup_parent_unverified")
+        try:
+            require(path.lstat() and path.resolve() == path and "populated 0" in (path / "cgroup.events").read_text().splitlines(),
+                    "unit_cgroup_not_empty")
+        except FileNotFoundError:
+            require(not os.path.lexists(path) and not state["ControlGroup"], "unit_cgroup_unverified")
 
     def stop(self):
         states = self.units()
@@ -409,8 +416,10 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             self.systemctl("stop", *names, timeout=30)
         for unit, state in states.items():
             self.prove_empty(unit, state["ControlGroup"])
-        require(all(s["ActiveState"] in {"inactive", "failed"} and s["MainPID"] == "0"
-                    for s in self.units().values()), "new_writer_unit")
+        after = self.units()
+        require(after.keys() <= states.keys(), "new_writer_unit")
+        for unit, state in after.items():
+            self.prove_empty(unit, state["ControlGroup"])
 
     def contain(self, release, tx, names, *, allow_holder=False):
         paths = self.db_paths(names)
@@ -469,7 +478,7 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
             result = [self.unit_state(u) for u in units]
             require(all(s["ActiveState"] == "active" and s["MainPID"].isdigit() and int(s["MainPID"]) > 0 for s in result),
                     "service_unhealthy")
-            return [s["MainPID"] for s in result]
+            return [(s["MainPID"], s["ExecMainStartTimestampMonotonic"]) for s in result]
         before = pids()
         time.sleep(10)
         require(pids() == before, "service_restarted")
@@ -486,15 +495,18 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
 
     def prepare(self, candidate):
         trusted(self.path("/etc/agent-bridge/bridge.env"))
-        previous, legacy = self.active()
-        # A prior flat root lacks the existing phase owner's immutable
-        # preparation proof. Do not close admission without rollback custody.
-        require(not legacy, "legacy_component_rollback_unverified")
+        previous, _ = self.active()
+        supported = {"voice-stt", "agy-acp", "cursor-acp", "opencode-acp", "outward-capacity"}
         for release in (previous, candidate):
-            self.command([self.path("/usr/bin/python3"), "-I", "-B", self.bound(candidate, "scripts/release-activate.py"),
-                          "--release-root", self.releases, "--current", self.current, "--expected-commit", release.name,
-                          "--prepare-host-components"],
-                         env={"NODE_BIN": str(self.node), "AGENT_BRIDGE_RUNTIME_USER": self.account().pw_name}, timeout=3600)
+            components = self.manifest(release).get("host_components")
+            require(isinstance(components, list) and all(c.get("id") in supported and c.get("phase_protocol") == 1 for c in components),
+                    "unknown_host_component")
+        self.components = self.component_snapshot()
+        self.command([self.path("/usr/bin/python3"), "-I", "-B", self.bound(candidate, "scripts/release-activate.py"),
+                      "--release-root", self.releases, "--current", self.current, "--expected-commit", candidate.name,
+                      "--prepare-host-components"],
+                     env={"NODE_BIN": str(self.node), "AGENT_BRIDGE_RUNTIME_USER": self.account().pw_name}, timeout=3600)
+        require(self.component_snapshot() == self.components, "component_preparation_changed_prior_custody")
 
     def switch_pointer(self, commit):
         require(sha(commit), "current_commit_unverified")
@@ -508,10 +520,9 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
 
     def apply_dropin(self):
         directory(self.dropin.parent, create=True)
-        atomic(self.dropin, (f"[Service]\nEnvironment=NODE_BIN={self.node}\n"
-                            f"Environment=BRIDGE_CURRENT_RELEASE_DIR={self.current}\n"
-                            "Environment=INTERACTIVE_DEFAULT_CLI=codex\n"
-                            "Environment=INTERACTIVE_CLI_CHAIN=codex,claude,grok,antigravity\n").encode(), 0o644)
+        previous = trusted(self.dropin).read_text() if os.path.lexists(self.dropin) else ""
+        atomic(self.dropin, (previous.rstrip() + f"\n[Service]\nEnvironment=NODE_BIN={self.node}\n"
+                            f"Environment=BRIDGE_CURRENT_RELEASE_DIR={self.current}\n").encode(), 0o644)
         self.systemctl("daemon-reload")
 
     def probe(self, release):
@@ -605,16 +616,117 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         self.systemctl("daemon-reload")
         return previous
 
-    def restore_components(self, previous, candidate, meta):
-        # Reuse only the existing prepared-commit gate. The legacy component
-        # custody path remains subject to proof before enabling adoption.
-        program = """import importlib.util,sys
-from pathlib import Path
-s=importlib.util.spec_from_file_location('activation',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
-m.commit_prepared_host_components(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4])"""
-        self.command([self.path("/usr/bin/python3"), "-I", "-B", "-c", program,
-                      self.bound(candidate, "scripts/release-activate.py"), self.releases, previous, self.old],
-                     env={"NODE_BIN": str(self.node), "AGENT_BRIDGE_RUNTIME_USER": self.account().pw_name})
+
+    def component_links(self):
+        home = Path(self.account().pw_dir)
+        host = self.path("/opt/agent-bridge/host-components")
+        return {
+            str(host / "voice-stt/current"): (host / "voice-stt/components", 0),
+            str(host / "voice-stt/previous"): (host / "voice-stt/components", 0),
+            str(self.path("/usr/local/bin/agy")): (host / "agy-acp/components", 0),
+            str(self.path("/usr/local/bin/opencode")): (host / "opencode-acp/components", 0),
+            str(home / ".local/bin/cursor-agent"): (home / ".local/share/agent-bridge/cursor-acp/versions", self.account().pw_uid),
+        }
+
+    def payload_digest(self, root, uid):
+        # User-owned Cursor payloads must never be opened with root authority.
+        # The same inspection runs as their owner, including directory walks.
+        program = """import hashlib,json,pathlib,sys
+root=pathlib.Path(sys.argv[1])
+assert root.resolve(strict=True)==root and root.is_dir()
+h=hashlib.sha256()
+for path in sorted(root.rglob('*')):
+ assert path.resolve().is_relative_to(root)
+ info=path.lstat()
+ if path.is_symlink(): value=path.readlink().as_posix()
+ elif path.is_file():
+  with path.open('rb') as f: value=hashlib.file_digest(f,'sha256').hexdigest()
+ else:
+  assert path.is_dir()
+  value=''
+ h.update(json.dumps([str(path.relative_to(root)),info.st_mode,value]).encode())
+print(h.hexdigest())"""
+        args = [self.path("/usr/bin/python3"), "-I", "-B", "-c", program, root]
+        if uid:
+            args = [self.path("/usr/sbin/runuser"), "-u", self.account().pw_name, "--", *args]
+        result = self.command(args, timeout=120).stdout.decode().strip()
+        require(sha(result, 64), "component_payload_unverified")
+        return result
+
+    def component_snapshot(self):
+        require(not os.path.lexists(self.path("/etc/default/agent-bridge-bot")), "unexpected_legacy_host_component_layout")
+        links = {}
+        for name, (namespace, uid) in self.component_links().items():
+            path = Path(name)
+            if not os.path.lexists(path):
+                links[name] = None
+                continue
+            require(path.is_symlink() and path.lstat().st_uid == uid and path.parent.resolve() == path.parent,
+                    "unmanaged_component_link")
+            target = path.resolve(strict=True)
+            require(target.is_relative_to(namespace) and target != namespace, "component_target_unverified")
+            payload = namespace / target.relative_to(namespace).parts[0]
+            links[name] = {"target": os.readlink(path), "digest": self.payload_digest(payload, uid)}
+        voice_models = {}
+        voice = self.path("/opt/agent-bridge/host-components/voice-stt")
+        for path in (voice / "current", voice / "previous"):
+            if links[str(path)]:
+                m = read(path.resolve(strict=True) / "manifest.json")
+                name = m["model"]
+                require(Path(name).name == name and sha(m.get("modelSha256"), 64), "voice_model_unverified")
+                model = trusted(voice / "models" / name)
+                require(digest(model) == m["modelSha256"], "voice_model_unverified")
+                voice_models[name] = m["modelSha256"]
+        shared = trusted(self.path("/etc/default/agent-bridge-shared"))
+        assignments = [line for line in shared.read_text().splitlines() if line.startswith("AGENT_BRIDGE_STT_ROOT=")]
+        require(assignments in ([], ["AGENT_BRIDGE_STT_ROOT=" + str(voice)]), "ambiguous_voice_environment")
+        return {"links": links, "voiceModels": voice_models,
+                "voiceAssignment": assignments[0] if assignments else None}
+
+    def verify_component_snapshot(self, snapshot):
+        require(set(snapshot["links"]) == self.component_links().keys(), "component_inventory_unverified")
+        for name, item in snapshot["links"].items():
+            if item:
+                namespace, uid = self.component_links()[name]
+                target = (Path(name).parent / item["target"]).resolve(strict=True)
+                require(target.is_relative_to(namespace) and target != namespace, "retained_component_target_unverified")
+                payload = namespace / target.relative_to(namespace).parts[0]
+                require(self.payload_digest(payload, uid) == item["digest"], "retained_component_payload_changed")
+        for name, expected in snapshot["voiceModels"].items():
+            require(Path(name).name == name and sha(expected, 64) and
+                    digest(trusted(self.path("/opt/agent-bridge/host-components/voice-stt/models") / name)) == expected,
+                    "retained_voice_models_changed")
+
+    def restore_components(self, meta):
+        snapshot = meta["components"]
+        self.verify_component_snapshot(snapshot)
+        # The previous flat release need not have a preparation receipt. Do
+        # not bypass the release-activate commit gate: restore recorded links.
+        program = """import os,pathlib,sys,uuid
+p=pathlib.Path(sys.argv[1]);present=sys.argv[2]=='1'
+assert p.parent.resolve()==p.parent and (not os.path.lexists(p) or p.is_symlink())
+if present:
+ q=p.with_name('.guest-link-'+uuid.uuid4().hex);q.symlink_to(sys.argv[3])
+ try:os.replace(q,p)
+ finally:q.unlink(missing_ok=True)
+else:p.unlink(missing_ok=True)
+if p.parent.exists():
+ fd=os.open(p.parent,os.O_DIRECTORY|os.O_NOFOLLOW);os.fsync(fd);os.close(fd)"""
+        for name, item in snapshot["links"].items():
+            path = Path(name)
+            if item is None and not os.path.lexists(path):
+                continue
+            _, uid = self.component_links()[name]
+            args = [self.path("/usr/bin/python3"), "-I", "-B", "-c", program, name,
+                    "1" if item else "0", item["target"] if item else ""]
+            if uid:
+                args = [self.path("/usr/sbin/runuser"), "-u", self.account().pw_name, "--", *args]
+            self.command(args)
+        shared = trusted(self.path("/etc/default/agent-bridge-shared"))
+        lines = [line for line in shared.read_text().splitlines() if not line.startswith("AGENT_BRIDGE_STT_ROOT=")]
+        if snapshot["voiceAssignment"]:
+            lines.append(snapshot["voiceAssignment"])
+        atomic(shared, ("\n".join(lines) + "\n").encode(), stat.S_IMODE(shared.stat().st_mode), shared.stat().st_gid)
 
     def probe_previous(self, previous, meta):
         if not meta["legacy"]:
@@ -636,12 +748,32 @@ m.commit_prepared_host_components(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4
         finally:
             self.restore_layout(meta)
 
+    def readable_prior_manifest(self, previous):
+        self.bound(previous, "dist/acpServer/stdio.js")
+        data = self.manifest(previous)
+        require(read(previous / "package.json").get("version") == data["release"]["compatibility_version"],
+                "prior_release_stamp_unverified")
+        path = trusted(previous / "manifest.json")
+        before = digest(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            old, named = os.fstat(fd), path.lstat()
+            require((old.st_dev, old.st_ino) == (named.st_dev, named.st_ino), "prior_manifest_replaced")
+            # Only make public artifact metadata readable for the non-root
+            # private/ordinary ACP verifier; preserve root ownership and bytes.
+            os.fchmod(fd, stat.S_IMODE(old.st_mode) | 0o044)
+            os.fsync(fd)
+            require(path.lstat().st_ino == old.st_ino and digest(path) == before, "prior_manifest_changed")
+        finally:
+            os.close(fd)
+
     def transaction(self, previous, legacy, names, cohort, checksum):
         txid = str(uuid.uuid4())
         tx = self.log / ("transaction-" + txid)
         tx.mkdir(mode=0o700)
         metadata = {"format": "small-guest-install-v1", "legacy": legacy, "databases": names, "units": cohort,
                     "previousReceipt": self.receipt, "previousManifest": digest(previous / "manifest.json"),
+                    "components": self.components,
                     "candidateManifest": digest(self.releases / self.target / "manifest.json"),
                     "dropin": {"bytes": base64.b64encode(trusted(self.dropin).read_bytes()).decode(),
                                "mode": stat.S_IMODE(self.dropin.stat().st_mode), "gid": self.dropin.stat().st_gid}
@@ -703,6 +835,8 @@ m.commit_prepared_host_components(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4
         idle = self.idle(previous, names)
         if idle:
             return idle, "busy" if idle == 75 else "refused", "not_idle"
+        if legacy:
+            self.readable_prior_manifest(previous)
         if self.receipt is None:
             self.receipt = self.adopt_legacy_receipt(self.old)
         tx, meta = self.transaction(previous, legacy, names, units, checksum)
@@ -753,15 +887,16 @@ m.commit_prepared_host_components(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4
             previous, legacy = self.active()
             require(legacy == meta["legacy"] and digest(previous / "manifest.json") == meta["previousManifest"],
                     "untouched_prior_unverified")
-            if self.cohort_or_empty() != units:
+            observed = self.cohort_or_empty()
+            if observed != units:
                 self.start_units(units)
+                self.health(previous, names, units)
             else:
                 notify_ready()
-            self.health(previous, names, units)
             self.publish(meta["previousReceipt"])
         else:
             require(read(tx / "restart-cohort.json", private=True) == units, "restart_cohort_unverified")
-            self.down = time.monotonic()
+            self.down = self.down or time.monotonic()
             self.stop()
             backup_hash = self.receipt["backupManifestSha256"]
             self.contain(candidate, tx, names, allow_holder=not backup_hash)
@@ -770,7 +905,7 @@ m.commit_prepared_host_components(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4
             previous = self.restore_layout(meta)
             require(digest(previous / "manifest.json") == meta["previousManifest"], "prior_manifest_changed")
             if backup_hash:
-                self.restore_components(previous, candidate, meta)
+                self.restore_components(meta)
             self.unfence(candidate, tx, names)
             self.probe_previous(previous, meta)
             self.start_units(units)
@@ -788,7 +923,7 @@ m.commit_prepared_host_components(Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4
             shutil.rmtree(directory(tx, private=True))
             for path in self.releases.iterdir():
                 commit = path.name.removeprefix(".legacy-")
-                if sha(commit) and commit not in {current, previous}:
+                if sha(commit) and commit not in {current, previous} and (previous or commit == self.target):
                     shutil.rmtree(directory(path))
                     (self.releases / f".{commit}.staging-provenance.json").unlink(missing_ok=True)
                     (self.releases / ".host-components-prepared" / f"{commit}.json").unlink(missing_ok=True)
