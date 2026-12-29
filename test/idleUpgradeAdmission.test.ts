@@ -8,6 +8,7 @@ import {
   releaseIdleUpgrade, tryAdmitIdleUpgrade, reconcileContainedLegacyCapacityClaims, reconcileContainedMixedCollaboration,
   readIdleUpgradeRolesState, releaseIdleUpgradeRoles, tryAdmitIdleUpgradeRoles, recoverIdleUpgradeRoles,
 } from "../src/idleUpgradeAdmission.js";
+import { currentBootId } from "../src/runOwnedProcesses.js";
 
 let dir: string;
 let path: string;
@@ -47,23 +48,34 @@ function continuation(id: string, state: "pending" | "claimed" | "completed"): s
 }
 
 describe("atomic generic idle-only upgrade admission (#1161)", () => {
-  it("tells the initiating Run's own work apart from anyone else's, without ever admitting it", () => {
+  it("tells the requester's own Run apart from anyone else's by the process that started the request", () => {
+    const boot = currentBootId();
+    const started = (runId: string, pid: number) => db.raw.prepare(
+      "INSERT INTO bridge_events (id, run_id, seq, type, timestamp, payload_json) VALUES (?, ?, 1, 'run.started', ?, ?)",
+    ).run(`e-${runId}`, runId, event.received_at, JSON.stringify({ process: { pid, startTicks: "77" } }));
+    const mine = [`${boot}/501/9`, `${boot}/500/77`];
     db.insertRun("initiator", identity, "claude");
+    started("initiator", 500);
     expect(db.acquireLock(identity.surfaceIdentity, identity.chatKey)).toBeTruthy();
     db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "current turn", chatId: "isolated", chatType: "acp" });
     db.raw.prepare("UPDATE pending_messages SET state = 'claimed'").run();
     expect(readIdleUpgradeState(path)).toBe("deferred_busy");
-    expect(readIdleUpgradeState(path, "initiator")).toBe("initiator_only");
-    expect(readIdleUpgradeRolesState([path], "initiator")).toBe("initiator_only");
-    expect(readIdleUpgradeState(path, "not-a-run")).toBe("deferred_busy");
+    expect(readIdleUpgradeRolesState([path], mine)).toBe("initiator_only");
+    // A reused PID, another boot, or an unrelated caller is nobody's Run.
+    for (const chain of [[`${boot}/500/78`], ["00000000-0000-0000-0000-000000000000/500/77"], [`${boot}/999/77`], []]) {
+      expect(readIdleUpgradeRolesState([path], chain)).toBe("deferred_busy");
+    }
     expect(tryAdmitIdleUpgrade(path)).toEqual(expect.objectContaining({ state: "deferred_busy" }));
 
     const other = { surfaceIdentity: "acp:outward", chatKey: "someone-else" };
     db.insertRun("other", other, "claude");
-    expect(readIdleUpgradeState(path, "initiator")).toBe("deferred_busy");
+    started("other", 600);
+    expect(readIdleUpgradeRolesState([path], mine)).toBe("deferred_busy");
+    // Two Runs in one ancestry identify neither.
+    expect(readIdleUpgradeRolesState([path], [...mine, `${boot}/600/77`])).toBe("deferred_busy");
     db.raw.prepare("UPDATE bridge_runs SET status = 'done' WHERE run_id = 'other'").run();
     expect(db.acquireLock(other.surfaceIdentity, other.chatKey)).toBeTruthy();
-    expect(readIdleUpgradeState(path, "initiator")).toBe("deferred_busy");
+    expect(readIdleUpgradeRolesState([path], mine)).toBe("deferred_busy");
   });
 
   it("serializes the idle check with older Run, queue, capacity and receipt writers", () => {

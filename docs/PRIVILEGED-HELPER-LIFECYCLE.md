@@ -73,7 +73,7 @@ For a release that changes `agent-bridge-deploy.py` or `release-stage.py`, boots
 
 ## The Run that requested a managed rollout
 
-`--handoff` records the calling Run (`AGENT_BRIDGE_RUN_ID`, read from the caller's process ancestry) beside the accepted request. While draining, admission is already closed:
+`--handoff` records the caller's kernel process ancestry beside the accepted request. The requesting Run is the single running Run whose recorded provider process is in that ancestry; nothing the caller asserts (environment, arguments) is read. A console, SSH or detached caller, or two matches, is nobody's Run and gets ordinary busy deferral. This is not a boundary against the runtime account itself, which owns the database. While draining, admission is already closed:
 
 - if anyone else's work is still active after the usual drain budget, the rollout reopens the old release and defers; the retry has the same accepted request;
 - if only the requesting Run remains, the deployer waits up to ten minutes for it to finish, then continues to containment, which stops it and reconciles it as interrupted. Nothing is replayed.

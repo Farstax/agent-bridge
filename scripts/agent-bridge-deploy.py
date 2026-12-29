@@ -1719,45 +1719,45 @@ def require_legacy_sentinel_absent(profile: dict) -> None:
     require_sentinel_absent(Path(profile["values"]["log_dir"]) / ".rollout-in-progress")
 
 
-RUN_IDENTITY = re.compile(r"[A-Za-z0-9_.:-]{1,200}")
+PROCESS_INSTANCE = re.compile(r"[0-9a-f-]{36}/[1-9][0-9]{0,9}/[0-9]{1,20}")
 
 
-def calling_run_id(proc: Path = Path("/proc")) -> str | None:
-    # sudo drops the Run's environment, so read the nearest ancestor that
-    # still carries it. Absent for scheduled or console callers.
-    pid = os.getppid()
-    for _ in range(32):
-        if pid <= 1:
-            break
-        try:
-            for item in (proc / str(pid) / "environ").read_bytes().split(b"\0"):
-                key, _, value = item.partition(b"=")
-                if key == b"AGENT_BRIDGE_RUN_ID":
-                    identity = value.decode("ascii", "replace")
-                    return identity if RUN_IDENTITY.fullmatch(identity) else None
-            pid = int((proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
-            break
-    return None
+def calling_process_chain(proc: Path = Path("/proc")) -> list[str]:
+    # What the kernel says started this request, as <boot>/<pid>/<startTicks>.
+    # Nothing here is read from the caller's environment or arguments: the idle
+    # readback matches it against the provider process each running Run recorded.
+    chain: list[str] = []
+    try:
+        boot = (proc / "sys/kernel/random/boot_id").read_text().strip().lower()
+        pid = os.getppid()
+        while pid > 1 and len(chain) < 64:
+            fields = (proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+            chain.append(f"{boot}/{pid}/{fields[19]}")
+            pid = int(fields[1])
+    except (OSError, ValueError, IndexError):
+        return []
+    return chain if all(PROCESS_INSTANCE.fullmatch(item) for item in chain) else []
 
 
-def record_initiating_run(directory: Path, run_id: str | None) -> None:
-    if run_id:
-        write_handoff_json(directory, "initiator.json", {"runId": run_id})
+def record_initiator(directory: Path, chain: list[str]) -> None:
+    if chain:
+        write_handoff_json(directory, "initiator.json", {"processes": chain})
     else:
         (directory / "initiator.json").unlink(missing_ok=True)
 
 
-def read_initiating_run(directory: Path, production: bool) -> str | None:
+def read_initiator(directory: Path, production: bool) -> list[str]:
     path = directory / "initiator.json"
     if not path.exists():
-        return None
-    run_id = json.loads(secure_file(path, production)).get("runId")
-    return run_id if isinstance(run_id, str) and RUN_IDENTITY.fullmatch(run_id) else None
+        return []
+    chain = json.loads(secure_file(path, production)).get("processes")
+    if not isinstance(chain, list) or len(chain) > 64:
+        return []
+    return [item for item in chain if isinstance(item, str) and PROCESS_INSTANCE.fullmatch(item)]
 
 
 def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: float,
-                          initiating_run: str | None = None) -> tuple[int, dict]:
+                          initiator: list[str] | None = None) -> tuple[int, dict]:
     # Actual previous artifact status owner only. No acquire, release,
     # interrupt-active or recovery command and no root descriptors in runtime.
     profile = owner.profile
@@ -1782,9 +1782,9 @@ def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: fl
             str(tsx), str(tool), "status"]
     if identities:
         args.append("--owner-identity")
-    if initiating_run:
+    for process in initiator or []:
         # A previous release without this flag ignores it and reports busy.
-        args.extend(("--initiating-run", initiating_run))
+        args.extend(("--initiating-process", process))
     for database in profile["databases"]:
         args.extend(("--db", database))
     try:
@@ -1870,7 +1870,7 @@ def abandon_untouched_drain(owner, receipt: dict) -> None:
 
 
 def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float = 1,
-                       initiating_run: str | None = None, initiator_seconds: float = 600) -> None:
+                       initiator: list[str] | None = None, initiator_seconds: float = 600) -> None:
     receipt = owner.read()
     if not receipt:
         raise RolloutReceiptError("managed drain requires closed receipt")
@@ -1886,10 +1886,10 @@ def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float
         if remaining <= 0:
             raise RolloutReceiptError("managed drain status unverified")
         status, value = managed_idle_readback(owner, receipt["previousCommit"], identities=False,
-                                              timeout=min(max(remaining, 1),10), initiating_run=initiating_run)
+                                              timeout=min(max(remaining, 1),10), initiator=initiator)
         if status == 0 and value == {"state": "idle"}:
             return
-        if initiating_run and status == 75 and value == {"state": "initiator_only"}:
+        if initiator and status == 75 and value == {"state": "initiator_only"}:
             # Admission is closed, so nothing else can start. Give the
             # requesting Run time to finish; after that the containment owner
             # that follows stops it and reconciles it as interrupted.
@@ -2936,7 +2936,7 @@ def handoff_readback(owner, commit: str, sha256: str, production: bool) -> bool:
 
 
 def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str, *, adoption_fd: int | None = None,
-                                initiating_run: str | None = None) -> str:
+                                initiator: list[str] | None = None) -> str:
     # Single fixed transaction owner: an interrupted nonterminal generation
     # recovers before any new preparation, never replays migration.
     current = owner.read()
@@ -2961,7 +2961,7 @@ def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_s
         require_held_flock(adoption_fd)
     owner.begin(prepared["previousCommit"], candidate, artifact_sha256, prepared)
     try:
-        wait_managed_drain(owner, initiating_run=initiating_run)
+        wait_managed_drain(owner, initiator=initiator)
         restore_owner = contain_managed_transaction(owner)
         backup_managed_transaction(owner, restore_owner)
         boundary = migrate_and_start_managed_candidate(owner, restore_owner)
@@ -3765,7 +3765,7 @@ def accept_handoff(
             release_copy = directory / "release.tar.gz"
             if not secure_handoff_archive(release_copy, sha256, production):
                 fail("accepted handoff archive is missing or has changed")
-            record_initiating_run(directory, calling_run_id())
+            record_initiator(directory, calling_process_chain())
             update_handoff_result(directory, "accepted", commit, sha256)
             command = detached_command(release_copy, None, None, unit)
             command.remove("--wait")
@@ -3843,7 +3843,7 @@ def accept_handoff(
                     clean_verified_archive(release_copy)
                     retire_superseded_failures()
                     return f"verified {commit} {sha256} unit={unit}"
-        record_initiating_run(directory, calling_run_id())
+        record_initiator(directory, calling_process_chain())
         update_handoff_result(directory, "accepted", commit, sha256, approval_reference=approval_reference)
         retire_superseded_failures()
         command = detached_command(release_copy, approved_copy, owner_copy, unit)
@@ -3972,7 +3972,7 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
                     if first and not candidate_supports_managed_transaction(verified):
                         fail("managed adoption candidate compatibility changed")
                     managed_outcome = execute_managed_transaction(managed_owner,archive,commit,sha256,adoption_fd=adoption_fd,
-                                                                  initiating_run=read_initiating_run(directory, production))
+                                                                  initiator=read_initiator(directory, production))
                     if managed_outcome == "rolled_back":
                         fail("managed deployment rolled back after verification or recovery")
                     if managed_outcome not in ("deployed","no_op"):

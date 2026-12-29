@@ -218,6 +218,27 @@ function armInterruptedWorkstreamRecovery(db: Database.Database, nowMs: number):
 
 interface InitiatingRun { runId: string; surface: string; chatKey: string }
 
+/** Running Runs whose recorded provider process is one of these kernel process
+ * instances (`<boot>/<pid>/<startTicks>`), which the root deployer read from the
+ * requester's own ancestry. A caller cannot choose its ancestors, so this needs
+ * no identity the caller asserts. */
+function runsStartedBy(db: Database.Database, processes: readonly string[]): InitiatingRun[] {
+  const boot = currentBootId();
+  const ancestors = new Set(processes);
+  const rows = db.prepare(`
+    SELECT r.run_id AS runId, r.surface_identity AS surface, r.chat_id AS chatKey, e.payload_json AS payload
+    FROM bridge_runs r JOIN bridge_events e ON e.run_id = r.run_id AND e.type = 'run.started'
+    WHERE r.status = 'running'
+  `).all() as Array<InitiatingRun & { payload: string }>;
+  const matched = new Map<string, InitiatingRun>();
+  for (const { payload, ...run } of rows) {
+    let child: { pid?: unknown; startTicks?: unknown } | undefined;
+    try { child = (JSON.parse(payload) as { process?: typeof child }).process; } catch { continue; }
+    if (child && ancestors.has(`${boot}/${child.pid}/${child.startTicks}`)) matched.set(run.runId, run);
+  }
+  return [...matched.values()];
+}
+
 /** ACTIVE_QUERIES without the initiating Run, its chat lane and its receipt. */
 function otherWorkIsActive(db: Database.Database, run: InitiatingRun): boolean {
   const lane = [run.surface, run.chatKey];
@@ -354,15 +375,17 @@ function withImmediate<T>(db: Database.Database, fn: () => T): T {
 }
 
 /** Read-only, fail-closed status; does not create a database or migrate schema. */
-export function readIdleUpgradeState(dbPath: string, initiatingRunId?: string): IdleUpgradeReadState {
+export function readIdleUpgradeState(dbPath: string): IdleUpgradeState {
+  return readStateSettingAside(dbPath) as IdleUpgradeState;
+}
+
+function readStateSettingAside(dbPath: string, initiator?: InitiatingRun): IdleUpgradeReadState {
   let db: Database.Database | undefined;
   try {
     db = openExisting(dbPath, true);
     const state = idleState(db);
-    if (state !== "deferred_busy" || !initiatingRunId || storedFence(db).exists) return state;
-    const run = db.prepare("SELECT run_id AS runId, surface_identity AS surface, chat_id AS chatKey FROM bridge_runs WHERE run_id = ? AND status = 'running'")
-      .get(initiatingRunId) as InitiatingRun | undefined;
-    return run && idleState(db, {}, run) === "idle" ? "initiator_only" : state;
+    if (state !== "deferred_busy" || !initiator || storedFence(db).exists) return state;
+    return idleState(db, {}, initiator) === "idle" ? "initiator_only" : state;
   } catch {
     return "unknown";
   } finally { db?.close(); }
@@ -666,9 +689,17 @@ function distinctRolePaths(dbPaths: readonly string[]): string[] {
   return paths.sort();
 }
 
-export function readIdleUpgradeRolesState(dbPaths: readonly string[], initiatingRunId?: string): IdleUpgradeReadState {
+export function readIdleUpgradeRolesState(dbPaths: readonly string[], initiatingProcesses: readonly string[] = []): IdleUpgradeReadState {
   try {
-    const states = distinctRolePaths(dbPaths).map((dbPath) => readIdleUpgradeState(dbPath, initiatingRunId));
+    const paths = distinctRolePaths(dbPaths);
+    // Exactly one running Run across every role, or nobody is the requester.
+    const requesters = initiatingProcesses.length === 0 ? [] : paths.flatMap((path) => {
+      const db = openExisting(path, true);
+      try { return runsStartedBy(db, initiatingProcesses).map((run) => ({ path, run })); } finally { db.close(); }
+    });
+    const initiator = requesters.length === 1 ? requesters[0] : undefined;
+    // Only the requester's own database may set its Run and chat lane aside.
+    const states = paths.map((path) => readStateSettingAside(path, initiator?.path === path ? initiator.run : undefined));
     if (states.includes("unknown")) return "unknown";
     if (states.includes("deferred_busy")) return "deferred_busy";
     return states.includes("initiator_only") ? "initiator_only" : "idle";
