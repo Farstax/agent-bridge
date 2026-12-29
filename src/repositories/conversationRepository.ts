@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { OUTWARD_USER_TURN_REPLY_PREFIX, parseReplyTarget, projectReplyText, readReplyReference, replyReference, type OutwardReplyReference } from "../outwardReplyReference.js";
 import { projectOutwardAttachmentMetadata, type OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 
 export const OUTWARD_USER_TURN_OPERATION_PREFIX = "outward-user-turn-operation:v1:";
@@ -266,9 +267,49 @@ export class ConversationRepository {
       .all(...scopeParams, limit) as ConvTurnRow[];
   }
 
+  /** Exact retained outward assistant group; no positional IDs or cross-conversation reads. */
+  resolveOutwardReply(chatKey: string, id: string): OutwardReplyReference | undefined {
+    const range = parseReplyTarget(id);
+    if (!range) return undefined;
+    // A read transaction pins group rows and both neighbouring boundaries.
+    return this.db.transaction(() => {
+      const scope = "chat_key = ? AND (surface_identity = 'acp:outward' OR surface_identity IS NULL)";
+      type Row = { id: number; role: string; text: string; surface_identity: string | null };
+      const rows = this.db.prepare(`SELECT id, role, text, surface_identity FROM conversation_turns
+        WHERE ${scope} AND id BETWEEN ? AND ? ORDER BY id`)
+        .all(chatKey, range.firstId, range.lastId) as Row[];
+      if (rows[0]?.id !== range.firstId || rows.at(-1)?.id !== range.lastId ||
+          rows.some(row => row.role !== "assistant" || row.surface_identity !== "acp:outward")) return undefined;
+      const before = this.db.prepare(`SELECT id, role, surface_identity FROM conversation_turns
+        WHERE ${scope} AND id < ? ORDER BY id DESC LIMIT 1`).get(chatKey, range.firstId) as Row | undefined;
+      const after = this.db.prepare(`SELECT role FROM conversation_turns
+        WHERE ${scope} AND id > ? ORDER BY id LIMIT 1`).get(chatKey, range.lastId) as Row | undefined;
+      if (before?.role !== "user" || before.surface_identity !== "acp:outward" ||
+          (after && after.role !== "user")) return undefined;
+      const reference = replyReference(before.id, rows);
+      return reference?.id === id ? reference : undefined;
+    })();
+  }
+
+  /** Display-only snapshot is written with the accepted user turn. */
+  private getOutwardReply(turnId: number): OutwardReplyReference | undefined {
+    const row = this.db.prepare("SELECT value FROM settings WHERE key = ?")
+      .get(OUTWARD_USER_TURN_REPLY_PREFIX + turnId) as { value: string } | undefined;
+    try { return row ? readReplyReference(JSON.parse(row.value)) : undefined; }
+    catch { return undefined; }
+  }
+
+  /** Legacy session/load is display replay, not a provider context seed. */
+  getOutwardReplay(chatKey: string, limit: number) {
+    return this.getRecentConvTurns(chatKey, limit, undefined, "acp:outward").map(turn => ({
+      role: turn.role as "user" | "assistant",
+      text: turn.role === "user" ? projectReplyText(turn.text, this.getOutwardReply(turn.id)) : turn.text,
+    }));
+  }
+
   /** Read-only keyset pages of complete outward Workstream exchanges. Cursor is an exclusive durable row ID. */
   getConvHistoryPage(chatKey: string, limit: number, beforeId?: number, surfaceIdentity?: string): {
-    turns: Array<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin; attachments?: OutwardAttachmentMetadata[] }>;
+    turns: Array<{ id: number; role: "user" | "assistant"; text: string; createdAt: string; ordinal: number; operationId?: string; collaborationOrigin?: CollaborationPromptOrigin; attachments?: OutwardAttachmentMetadata[]; replyTarget?: OutwardReplyReference; replyTo?: OutwardReplyReference }>;
     nextCursor: number | null;
     turnCount: number;
   } {
@@ -292,6 +333,28 @@ export class ConversationRepository {
     const rows = this.db.prepare(`SELECT id, role, text, created_at, surface_identity FROM conversation_turns
       WHERE ${scope} AND id >= ? AND id < ?
       ORDER BY id ASC`).all(...args, firstId, ceiling) as Array<{ id: number; role: string; text: string; created_at: string; surface_identity: string | null }>;
+    // A page starts/ends on a user boundary. Mark only complete strict-scope
+    // assistant groups; legacy or ambiguous rows do not gain reply authority.
+    const targets = new Map<number, OutwardReplyReference>();
+    if (surface === "acp:outward") {
+      let rootId: number | undefined;
+      let group: typeof rows = [];
+      const finish = () => {
+        if (rootId !== undefined && group.length && group.every(row => row.surface_identity === surface)) {
+          const reference = replyReference(rootId, group);
+          if (reference) targets.set(group.at(-1)!.id, reference);
+        }
+        group = [];
+      };
+      for (const row of rows) {
+        if (row.role === "user") {
+          finish();
+          rootId = row.surface_identity === surface ? row.id : undefined;
+        } else if (row.role === "assistant") group.push(row);
+        else { finish(); rootId = undefined; }
+      }
+      finish();
+    }
     let ordinal = previous.n - 1;
     const readOperation = this.db.prepare("SELECT value FROM settings WHERE key = ?");
     const turns = rows.map((row) => {
@@ -312,9 +375,13 @@ export class ConversationRepository {
       if (savedAttachments) {
         try { attachments = projectOutwardAttachmentMetadata(JSON.parse(savedAttachments)); } catch { /* legacy/unreadable metadata remains absent */ }
       }
-      return { id: row.id, role: row.role as "user" | "assistant", text: row.text,
+      const replyTo = row.role === "user" && surface === "acp:outward" && row.surface_identity === surface
+        ? this.getOutwardReply(row.id) : undefined;
+      const replyTarget = targets.get(row.id);
+      return { id: row.id, role: row.role as "user" | "assistant", text: projectReplyText(row.text, replyTo),
         createdAt: row.created_at, ordinal, ...(operationId ? { operationId } : {}),
-        ...(collaborationOrigin ? { collaborationOrigin } : {}), ...(attachments ? { attachments } : {}) };
+        ...(collaborationOrigin ? { collaborationOrigin } : {}), ...(attachments ? { attachments } : {}),
+        ...(replyTarget ? { replyTarget } : {}), ...(replyTo ? { replyTo } : {}) };
     });
     return { turns, nextCursor: roots.length > limit ? firstId : null, turnCount: total.n };
   }

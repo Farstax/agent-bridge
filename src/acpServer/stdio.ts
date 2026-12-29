@@ -168,12 +168,7 @@ try {
       conversationId, limit, beforeId, OUTWARD_ACP_SURFACE,
     ),
     queuedDisplay: (sessionId) => listQueuedDisplay(db, sessionId),
-    history: (conversationId) => db.getRecentConvTurns(
-      conversationId,
-      OUTWARD_ACP_HISTORY_LIMIT,
-      undefined,
-      OUTWARD_ACP_SURFACE,
-    ).map((turn) => ({ role: turn.role as "user" | "assistant", text: turn.text })),
+    history: (conversationId) => db.getOutwardReplay(conversationId, OUTWARD_ACP_HISTORY_LIMIT),
     userTurnOffset: (conversationId) => {
       const recent = db.getRecentConvTurns(conversationId, OUTWARD_ACP_HISTORY_LIMIT, undefined, OUTWARD_ACP_SURFACE);
       const total = db.getConvHistoryPage(conversationId, 1, undefined, OUTWARD_ACP_SURFACE).turnCount;
