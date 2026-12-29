@@ -125,9 +125,8 @@ const connection = createOutwardAcpAgent({
   sessions: {
     create: (s) => sessions.create(s), get: (id) => sessions.get(id), list: (cwd, o) => sessions.list(cwd, o),
     update: (id, c) => sessions.update(id, c),
-    history: (conversationId) => db.getRecentConvTurns(conversationId, 50, undefined, OUTWARD_ACP_SURFACE)
-      .map((t) => ({ role: t.role as "user" | "assistant", text: t.text })),
-    historyPage: (conversationId, beforeId) => db.getConvHistoryPage(conversationId, 50, beforeId, OUTWARD_ACP_SURFACE),
+    history: (conversationId) => db.getOutwardReplay(conversationId, 50),
+    historyPage: (conversationId, beforeId, limit = 50) => db.getConvHistoryPage(conversationId, limit, beforeId, OUTWARD_ACP_SURFACE),
     queuedDisplay: (sessionId) => listQueuedDisplay(db, sessionId),
     isCompletedRun: (conversationId, runId) => {
       const run = db.getRun(runId);

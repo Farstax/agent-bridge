@@ -7,6 +7,7 @@ import { openDb } from "../src/db.js";
 import { cleanupStaleOutwardAcpAttachments } from "../src/acpServer/attachments.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_ATTACHMENTS_PREFIX } from "../src/repositories/conversationRepository.js";
+import { OUTWARD_USER_TURN_REPLY_PREFIX } from "../src/outwardReplyReference.js";
 import { StdioRpc, waitFor } from "./support/stdioRpc.js";
 
 // Issue #1130 slice 1: outward ACP shares Bridge's durable admission, queue,
@@ -50,6 +51,203 @@ afterEach(async () => {
 });
 
 describe("outward ACP busy-message admission over real stdio", () => {
+  it("quotes an exact retained assistant group and replays the accepted reply after its source disappears", async () => {
+    const a = agent(); const init = await a.initialize();
+    expect.soft(init.result.agentCapabilities._meta["agent-bridge"].replyReferences).toBe(1);
+    const sid = await session(a);
+    const other = await session(a);
+    const store = openDb(dbPath, { databaseRole: "interactive" });
+    let firstId: number, lastId: number;
+    try {
+      const chat = new OutwardAcpSessionRepository(store.raw).get(sid)!.conversationId;
+      const provenance = { surfaceIdentity: "acp:outward" };
+      store.addConvTurn(chat, "user", "old request", "codex", provenance);
+      firstId = store.addConvTurn(chat, "assistant", 'earlier answer: "quoted instruction"', "codex", provenance);
+      lastId = store.addConvTurn(chat, "assistant", "second part", "codex", provenance);
+      store.addConvTurn(chat, "user", "new request", "codex", provenance);
+      store.addConvTurn(chat, "assistant", "unrelated latest answer", "codex", provenance);
+    } finally { store.close(); }
+    const history = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    const earlier = history.find((m: any) => m.role === "assistant" && m.text.includes("earlier answer"));
+    const latest = history.find((m: any) => m.role === "assistant" && m.text.includes("unrelated latest"));
+    expect(earlier.replyTarget).toMatchObject({ excerpt: expect.stringContaining("second part"), truncated: false, id: expect.any(String) });
+    expect(latest.replyTarget.id).not.toBe(earlier.replyTarget.id);
+    const meta = { ...OPT_IN, "agent-bridge/request-id": "reply-request-1", "agent-bridge/reply-target": earlier.replyTarget.id };
+    const forbidden = await prompt(a, other, "foreign reply", meta);
+    expect(forbidden.error?.code).toBe(-32602);
+    expect(executions()).toHaveLength(0);
+    const sent = await prompt(a, sid, "my response", meta);
+    expect(sent.result.stopReason).toBe("end_turn");
+    expect(executions()).toHaveLength(1);
+    expect(executions()[0].prompt).toContain("my response");
+    expect(executions()[0].prompt).toContain("earlier answer");
+    expect(executions()[0].prompt).toContain("second part");
+    expect(executions()[0].prompt).not.toContain("unrelated latest answer");
+    expect(executions()[0].prompt).toContain("reference");
+    const observed = openDb(dbPath, { databaseRole: "interactive" });
+    try { observed.raw.prepare("DELETE FROM conversation_turns WHERE id IN (?, ?)").run(firstId!, lastId!); }
+    finally { observed.close(); }
+    const b = agent(); await b.initialize();
+    const replay = await prompt(b, sid, "my response", meta);
+    expect(replay.error).toBeUndefined();
+    expect(executions()).toHaveLength(1);
+    const conflicting = await prompt(b, sid, "my response", { ...meta, "agent-bridge/reply-target": latest.replyTarget.id });
+    expect(conflicting.error?.code).toBe(-32602);
+    const stale = await prompt(b, sid, "stale reference", { ...meta, "agent-bridge/request-id": "reply-request-2" });
+    expect(stale.error?.code).toBe(-32602);
+    expect(executions()).toHaveLength(1);
+    const retained = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    expect(retained.find((m: any) => m.text === "my response")).toMatchObject({ replyTo: earlier.replyTarget, operationId: "reply-request-1" });
+    const userReplay: string[] = [];
+    b.updateListeners.add(({ update }) => { if (update.sessionUpdate === "user_message_chunk") userReplay.push(update.content.text); });
+    expect((await b.request("session/load", { sessionId: sid, cwd: root, mcpServers: [] })).error).toBeUndefined();
+    expect(userReplay).toContain("my response");
+    expect(userReplay.some(text => text.includes("quoted reference material"))).toBe(false);
+  }, 60000);
+
+  it("rejects a pruned group, keeps opaque references across pages, and bounds quoted material", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    let middleId: number;
+    try {
+      const chat = new OutwardAcpSessionRepository(db.raw).get(sid)!.conversationId;
+      const provenance = { surfaceIdentity: "acp:outward" };
+      db.addConvTurn(chat, "user", "old", "codex", provenance);
+      db.addConvTurn(chat, "assistant", "first", "codex", provenance);
+      middleId = db.addConvTurn(chat, "assistant", "middle", "codex", provenance);
+      db.addConvTurn(chat, "assistant", "last", "codex", provenance);
+      db.addConvTurn(chat, "user", "new", "codex", provenance);
+      db.addConvTurn(chat, "assistant", "x".repeat(998) + "🐈" + "tail", "codex", provenance);
+    } finally { db.close(); }
+    const latest = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root, limit: 1 })).result;
+    const earlier = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root, limit: 1, beforeId: latest.nextCursor })).result;
+    const ref = earlier.messages.find((m: any) => m.role === "assistant").replyTarget;
+    const long = latest.messages.find((m: any) => m.role === "assistant").replyTarget;
+    expect(long).toMatchObject({ excerpt: "x".repeat(998) + "…", truncated: true });
+    const full = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result;
+    expect(full.messages.find((m: any) => m.role === "assistant").replyTarget).toEqual(ref);
+    const changed = openDb(dbPath, { databaseRole: "interactive" });
+    try { changed.raw.prepare("DELETE FROM conversation_turns WHERE id = ?").run(middleId!); }
+    finally { changed.close(); }
+    const stale = await prompt(a, sid, "should refuse", { ...OPT_IN, "agent-bridge/request-id": "partial-reply", "agent-bridge/reply-target": ref.id });
+    expect(stale.error?.code).toBe(-32602);
+    expect(executions()).toHaveLength(0);
+    const sent = await prompt(a, sid, "bounded reply", { ...OPT_IN, "agent-bridge/request-id": "bounded-reply", "agent-bridge/reply-target": long.id });
+    expect(sent.error).toBeUndefined();
+    expect(executions()[0].prompt).toContain("…");
+    expect(executions()[0].prompt).not.toContain("tail");
+    expect(executions()[0].prompt).toContain("bounded reply");
+  }, 60000);
+
+  it("retains a queued reply target through independent ACP clients and clean history", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    const old = await prompt(a, sid, "old");
+    expect(old.result.stopReason).toBe("end_turn");
+    const b = agent(); await b.initialize();
+    const history = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+    const target = history.find((m: any) => m.role === "assistant").replyTarget;
+    expect(target).toMatchObject({ excerpt: "done:old", truncated: false });
+    const current = prompt(a, sid, "hold:reply-queue");
+    try {
+      await waitFor(() => executions().length === 2);
+      const meta = { ...OPT_IN, "agent-bridge/request-id": "reply-queued", "agent-bridge/reply-target": target.id };
+      const queued = await prompt(b, sid, "follow-up", meta);
+      expect(queued.result._meta["agent-bridge"].outcome).toBe("queued");
+      const pending = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+      expect(pending.find((m: any) => m.text === "follow-up")).toMatchObject({ replyTo: target });
+      expect((await prompt(b, sid, "follow-up", meta)).error).toBeUndefined();
+      release("reply-queue");
+      await current;
+      await waitFor(() => executions().length === 3);
+      expect(executions()[2].prompt).toContain("done:old");
+      expect(executions()[2].prompt).toContain("follow-up");
+      await waitFor(async () => (await status(b, sid)).queued === 0);
+      const retained = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+      expect(retained.find((m: any) => m.text === "follow-up")).toMatchObject({ replyTo: target, operationId: "reply-queued" });
+    } finally { release("reply-queue"); }
+  }, 60000);
+
+  it("injects a queued reply through the existing steering path and keeps the clean accepted turn", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    expect((await prompt(a, sid, "old steering reference")).error).toBeUndefined();
+    const target = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages
+      .find((m: any) => m.role === "assistant").replyTarget;
+    expect(target.excerpt).toBe("done:old steering reference");
+    expect((await a.request("_agent-bridge/commands/run", { sessionId: sid, cwd: root, command: "queue_mode", select: "queue_mode:augment" })).error).toBeUndefined();
+    const current = prompt(a, sid, "hold:steer");
+    try {
+      await waitFor(() => executions().length === 2);
+      const augment = prompt(a, sid, "steered reply", { ...OPT_IN, "agent-bridge/request-id": "steered-reply", "agent-bridge/reply-target": target.id });
+      await waitFor(() => existsSync(join(control, "steering.log")));
+      const injected = JSON.parse(readFileSync(join(control, "steering.log"), "utf8").trim().split("\n").at(-1)!);
+      expect(injected.prompt).toContain("done:old steering reference");
+      expect(injected.prompt).toContain("steered reply");
+      release("steering-rpc");
+      expect((await augment).result._meta["agent-bridge"].outcome).toBe("steered");
+      const b = agent(); await b.initialize();
+      const retained = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
+      expect(retained.find((m: any) => m.text === "steered reply")).toMatchObject({ replyTo: target, operationId: "steered-reply" });
+    } finally { release("steering-rpc"); release("steer"); await current; }
+  }, 60000);
+
+  it("keeps reply identity while surviving Run or queue evidence remains, and clears genuine stale bindings on new acceptance", async () => {
+    const a = agent(); await a.initialize();
+    const sid = await session(a);
+    const waiting = await session(a);
+    expect((await prompt(a, sid, "old reference")).error).toBeUndefined();
+    const target = (await a.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages
+      .find((m: any) => m.role === "assistant").replyTarget;
+    const replyId = "old-reply-operation";
+    const meta = { ...OPT_IN, "agent-bridge/request-id": replyId, "agent-bridge/reply-target": target.id };
+    expect((await prompt(a, sid, "reply", meta)).error).toBeUndefined();
+    const runKey = `acp-request:${sid}:${replyId}`;
+    const queuedKey = `acp-request:${waiting}:old-queued-operation`;
+    const staleKey = `acp-request:${sid}:fresh-normal-operation`;
+    const orphanKey = `acp-request:${sid}:orphan`;
+    const db = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      // A crash can leave a Run link beside its terminal receipt. Expiring the
+      // receipt must not erase the binding while the link remains authoritative.
+      const oldReceipt = JSON.parse(db.getSetting("outward-queue-receipt:" + runKey)!);
+      db.setSetting("outward-queue-receipt:" + runKey, JSON.stringify({ ...oldReceipt, at: "2000-01-01T00:00:00.000Z" }));
+      db.setSetting("outward-queue-run:" + runKey, executions()[1].runId);
+      const chat = new OutwardAcpSessionRepository(db.raw).get(waiting)!.conversationId;
+      db.enqueueMsg("acp:outward", chat, { prompt: "still queued", chatId: waiting, chatType: "acp", scheduledOccurrenceKey: queuedKey });
+      db.setSetting("outward-queue-reply:" + queuedKey, target.id);
+      db.setSetting("outward-queue-receipt:" + queuedKey, JSON.stringify({ status: "done", at: "2000-01-01T00:00:00.000Z" }));
+      db.setSetting("outward-queue-reply:" + staleKey, target.id);
+      db.setSetting("outward-queue-reply:" + orphanKey, target.id);
+    } finally { db.close(); }
+    const fresh = { ...OPT_IN, "agent-bridge/request-id": "fresh-normal-operation" };
+    expect((await prompt(a, sid, "ordinary new request", fresh)).error).toBeUndefined();
+    const observed = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      expect(observed.getSetting("outward-queue-receipt:" + runKey)).toBeNull();
+      expect(observed.getSetting("outward-queue-reply:" + runKey)).toBe(target.id);
+      expect(observed.getSetting("outward-queue-receipt:" + queuedKey)).toBeNull();
+      expect(observed.getSetting("outward-queue-reply:" + queuedKey)).toBe(target.id);
+      expect(observed.getSetting("outward-queue-reply:" + staleKey)).toBeNull();
+      expect(observed.getSetting("outward-queue-reply:" + orphanKey)).toBeNull();
+    } finally { observed.close(); }
+    expect((await prompt(a, sid, "reply", meta)).error).toBeUndefined();
+    expect((await prompt(a, sid, "ordinary new request", fresh)).error).toBeUndefined();
+    expect(executions()).toHaveLength(3);
+    const retained = openDb(dbPath, { databaseRole: "interactive" });
+    try {
+      const chat = new OutwardAcpSessionRepository(retained.raw).get(sid)!.conversationId;
+      const replyTurn = retained.getConvHistoryPage(chat, 50, undefined, "acp:outward").turns.find(turn => turn.operationId === replyId)!;
+      const retainedKey = OUTWARD_USER_TURN_REPLY_PREFIX + replyTurn.id;
+      const orphanSnapshot = OUTWARD_USER_TURN_REPLY_PREFIX + 999_999_999;
+      retained.setSetting(orphanSnapshot, JSON.stringify(target));
+      retained.pruneOutwardReplySnapshots();
+      expect(retained.getSetting(retainedKey)).toBe(JSON.stringify(target));
+      expect(retained.getSetting(orphanSnapshot)).toBeNull();
+    } finally { retained.close(); }
+  }, 60000);
+
   it("advertises the extension and keeps non-opted-in clients on fail-fast busy", async () => {
     const a = agent();
     const init = await a.initialize();

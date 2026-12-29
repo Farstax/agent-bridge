@@ -10,7 +10,7 @@ export type OutwardReleaseIdentity = ReturnType<typeof readInstalledReleaseIdent
  * promising a capability the current wiring cannot satisfy.
  */
 export function bridgeAgentCapabilities(
-  options: { loadSession: boolean; attachmentEnvelope?: boolean; workstreams?: boolean; workstreamEvents?: boolean; commands?: boolean; deferredCapacity?: boolean; ordinaryContinuations?: boolean; busyMessages?: boolean; historyPages?: boolean; artifacts?: boolean; schedules?: boolean; releaseIdentity?: OutwardReleaseIdentity },
+  options: { loadSession: boolean; attachmentEnvelope?: boolean; workstreams?: boolean; workstreamEvents?: boolean; commands?: boolean; deferredCapacity?: boolean; ordinaryContinuations?: boolean; busyMessages?: boolean; historyPages?: boolean; replyReferences?: boolean; artifacts?: boolean; schedules?: boolean; releaseIdentity?: OutwardReleaseIdentity },
 ): AgentCapabilities {
   // Extension controls are advertised only when wired (#1101).
   const bridge = {
@@ -26,6 +26,7 @@ export function bridgeAgentCapabilities(
     ...(options.ordinaryContinuations ? { ordinaryContinuations: 1 } : {}),
     ...(options.busyMessages ? { busyMessages: 1 } : {}),
     ...(options.historyPages ? { historyPages: 1 } : {}),
+    ...(options.replyReferences ? { replyReferences: 1 } : {}),
     ...(options.artifacts ? { artifacts: 1 } : {}),
   };
   return {

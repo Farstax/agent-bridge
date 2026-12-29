@@ -36,6 +36,7 @@ import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord, OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
 import { withIdleOutwardWorkstreamLane, selectedOutwardWorkstreamProvider, selectOutwardWorkstreamProvider, updateOutwardWorkstream, cleanupArchivedWorkstream, autoRotateOutwardProviderSession } from "./workstreamLifecycle.js";
+import { withReplyReference, type OutwardReplyReference } from "../outwardReplyReference.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX, OUTWARD_USER_TURN_ATTACHMENTS_PREFIX } from "../repositories/conversationRepository.js";
 import { projectOutwardAttachmentMetadata, type OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
@@ -49,7 +50,7 @@ import type { BotKind, BridgeConfig, RouteableBotKind } from "../types.js";
 import { QUEUED_ATTACHMENT_MARKER, readRetainedOutwardAcpAttachments, retainOutwardAcpAttachmentsForWait, releaseRetainedOutwardAcpAttachments } from "./attachments.js";
 import { recordWorkstreamStateChange, workstreamRunState, type WorkstreamState } from "../workstreamChangeProjection.js";
 import { queuedHistoryRevisions } from "../repositories/workstreamHistoryRevision.js";
-import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedPromptMetadata, recordOutwardPromptOrigin } from "./queuedDisplay.js";
+import { rememberQueuedDisplay, settleQueuedDisplay, retireQueuedDisplay, readQueuedPromptMetadata, recordOutwardPromptOrigin, recordOutwardReply, queueReplyTargetKey, bindOutwardReplyRequest, pruneOutwardReplyBindings } from "./queuedDisplay.js";
 import { resolveLaneBusyMessageMode } from "../busyMessageMode.js";
 import { cleanupExpiredDeskArtifacts, discardDeskRunArtifacts, stagedDeskRunArtifacts, retainDeskArtifacts } from "./artifacts.js";
 import { hasPendingCapacityWait, acceptedContinuationObjective, ordinaryWakeBindingAuthorised, outwardSelectionRevision, listRunContinuations, linkCapacityContinuationRun, linkRunContinuationRun, RUN_CONTINUATION_PREFIX, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, rolloutRecoveryProviderAuthority, cancelPendingRunContinuation, deferCapacityBeforeAdmission, requeueClaimedOrdinaryWake, requeueContinuationAfterCapacity, settleRunContinuation, ordinaryContinuationAdmission, bindOrdinaryContinuationQueue, continuationRequiresInspection, type RunContinuation } from "../runContinuation.js";
@@ -99,6 +100,9 @@ export interface OutwardAcpPromptExecutionInput {
   attachments?: string[];
   /** Display metadata only, derived from validated embedded ingress. */
   attachmentMetadata?: OutwardAttachmentMetadata[];
+  /** Browser/ACP supplies only the retained group ID; replyTo is Bridge-owned. */
+  replyTarget?: string;
+  replyTo?: OutwardReplyReference;
   runId?: string;
   signal: AbortSignal;
   onUpdate: (update: OutwardUpdate) => void | Promise<void>;
@@ -142,6 +146,7 @@ export interface OutwardAcpPromptExecutor {
   readonly supportsDeferredCapacity?: boolean;
   readonly supportsOrdinaryContinuations?: boolean;
   readonly supportsBusyMessages?: boolean;
+  readonly supportsReplyReferences?: boolean;
 }
 
 /** Truthful Workstream state, derived only from durable Run records (#1101). */
@@ -336,6 +341,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
   }
   get supportsSchedules(): boolean { return this.supportsOrdinaryContinuations; }
   readonly supportsBusyMessages = true;
+  readonly supportsReplyReferences = true;
   private closing = false;
 
   private identity(session: OutwardAcpSessionRecord) {
@@ -855,8 +861,13 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const optedIn = input.busyMessages === true && !input.capacityResume;
     const conversationId = input.session.conversationId;
     if (optedIn && input.requestId) {
-      const replay = this.replayRequest(input.session, input.requestId);
+      const replay = this.replayRequest(input.session, input.requestId, input.replyTarget ?? null);
       if (replay) return replay;
+    }
+    if (input.replyTarget && !input.replyTo) {
+      const replyTo = db.resolveOutwardReply(conversationId, input.replyTarget);
+      if (!replyTo) throw acp.RequestError.invalidParams({ field: "_meta.agent-bridge/reply-target" }, "reply reference unavailable");
+      input = { ...input, replyTo, prompt: withReplyReference(input.prompt, replyTo) };
     }
     if (db.getSetting(stopFenceKey(conversationId))) {
       // A Stop caller may have disconnected while cancellation was pending.
@@ -922,7 +933,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
 
   /** Answer a repeated client request from durable state; never admit it twice. */
   private replayRequest(
-    session: OutwardAcpSessionRecord, requestId: string | undefined,
+    session: OutwardAcpSessionRecord, requestId: string | undefined, replyTarget: string | null,
     key = requestKey(session, requestId ?? ""), mode = this.busyMode(session),
     acceptedQueueId?: number,
     admitted?: NonNullable<ReturnType<BridgeDb["queuedRequestEvidence"]>>,
@@ -933,6 +944,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // admission remains evidence if the row/receipt has since been retired.
       const evidence = db.queuedRequestEvidence(OUTWARD_ACP_SURFACE, session.conversationId, key,
         queueReceiptKey(key), queueRunLinkKey(key)) ?? admitted;
+      if ((evidence || acceptedQueueId !== undefined) && db.getSetting(queueReplyTargetKey(key)) !== replyTarget) {
+        throw acp.RequestError.invalidParams({ field: "_meta.agent-bridge/reply-target" }, "request ID already accepted with a different reply target");
+      }
       const accepted = acceptedQueueId === undefined ? undefined : { queueId: acceptedQueueId, mode };
       if (evidence?.kind === "receipt") return this.storedQueueReceipt(evidence.value, requestId, accepted);
       if (evidence?.kind === "run") {
@@ -1224,6 +1238,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
         // point can never replay a prompt whose execution may have started.
         if (idempotencyKey) {
           db.setSetting(queueRunLinkKey(idempotencyKey), runId);
+          if (!queued && !input.capacityResume && !input.ordinaryResume) bindOutwardReplyRequest(db, idempotencyKey, input.replyTo);
           if (reservationToken) clearSetting(db, queueReservationKey(idempotencyKey));
         }
         if (input.ordinaryResume) {
@@ -1255,6 +1270,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           // later filesystem read. Resumed Runs never append the user again.
           const attachmentMetadata = queuedMetadata ? queuedMetadata.attachments : projectOutwardAttachmentMetadata(input.attachmentMetadata);
           if (attachmentMetadata) db.setSetting(OUTWARD_USER_TURN_ATTACHMENTS_PREFIX + turnId, JSON.stringify(attachmentMetadata));
+          recordOutwardReply(db, turnId, queuedMetadata ? queuedMetadata.replyTo : input.replyTo);
           // Persist the real client operation ID in the same transaction as
           // the user turn. This metadata is for Desk reconciliation only and
           // never changes provider context, transcript text or execution.
@@ -1649,7 +1665,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       // that durable winner, not an execution error for an unstarted attempt.
       // Never mask failure once this attempt has its own persisted Run.
       if (!queued && idempotencyKey && input.requestId && !db.getRun(runId)) {
-        const accepted = this.replayRequest(input.session, input.requestId);
+        const accepted = this.replayRequest(input.session, input.requestId, input.replyTarget ?? null);
         if (accepted) return accepted;
       }
       if (error instanceof Error && error.name === "WorkspaceLockBusyError") {
@@ -1822,7 +1838,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const replayMode = queueOnly ? "queue" : this.busyMode(session);
     const key = input.ordinaryResume ? `${RUN_CONTINUATION_PREFIX}${input.ordinaryResume.id}`
       : input.requestId ? requestKey(session, input.requestId) : `acp-queue:${randomUUID()}`;
-    const replay = this.replayRequest(session, input.requestId, key, replayMode);
+    const replay = this.replayRequest(session, input.requestId, input.replyTarget ?? null, key, replayMode);
     if (replay) return replay;
     const attachments = input.attachments ?? [];
     // Each contender owns a private snapshot. The database transaction below
@@ -1862,7 +1878,8 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             throw new Error("ordinary continuation queue authority lost");
           }
           if (input.requestId && !input.ordinaryResume) {
-            rememberQueuedDisplay(db, session.sessionId, input.requestId, input.prompt, attachments.length, input.mcpOrigin, input.attachmentMetadata);
+            bindOutwardReplyRequest(db, key, input.replyTo);
+            rememberQueuedDisplay(db, session.sessionId, input.requestId, input.prompt, attachments.length, input.mcpOrigin, input.attachmentMetadata, input.replyTo);
           }
           if (input.ordinaryResume || (input.ordinaryContinuations && this.supportsOrdinaryContinuations)) {
             db.setSetting(ordinaryConsentKey(key), "1");
@@ -1886,7 +1903,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           { sessionId: session.sessionId });
       }
       if (admission.kind === "reserved") return this.resolveDirectReservation(input, key);
-      return this.replayRequest(session, input.requestId, key, mode, undefined, admission)!;
+      return this.replayRequest(session, input.requestId, input.replyTarget ?? null, key, mode, undefined, admission)!;
     }
     const queueId = admission.id;
     if (action === "interrupt") await this.cancelRun(session, "user", actionRunId);
@@ -1898,7 +1915,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
     }
     this.scheduleDrain(session);
-    return this.replayRequest(session, input.requestId, key, mode, queueId)!;
+    return this.replayRequest(session, input.requestId, input.replyTarget ?? null, key, mode, queueId)!;
   }
 
   /** ACP owns wire receipts and private snapshots, not steering policy. */
@@ -1923,7 +1940,9 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             const acceptedKey = injected.scheduledOccurrenceKey;
             if (acceptedKey) {
               const turnId = turnIds[index]!;
-              recordOutwardPromptOrigin(db, turnId, "mcp", readQueuedPromptMetadata(db, acceptedKey).mcpOrigin);
+              const metadata = readQueuedPromptMetadata(db, acceptedKey);
+              recordOutwardPromptOrigin(db, turnId, "mcp", metadata.mcpOrigin);
+              recordOutwardReply(db, turnId, metadata.replyTo);
               recordOutwardUserOperation(db, session, turnId, acceptedKey);
             }
           });
@@ -1999,6 +2018,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       }
       db.raw.prepare(`DELETE FROM settings WHERE key LIKE 'outward-queue-receipt:%'
         AND json_valid(value) AND json_extract(value, '$.at') < ?`).run(new Date(now - QUEUE_RECEIPT_RETENTION_MS).toISOString());
+      pruneOutwardReplyBindings(db);
     });
   }
 
@@ -2012,7 +2032,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     const { db } = this.options;
     const deadline = Date.now() + 2_000;
     while (Date.now() < deadline) {
-      const replay = input.requestId ? this.replayRequest(input.session, input.requestId) : null;
+      const replay = input.requestId ? this.replayRequest(input.session, input.requestId, input.replyTarget ?? null) : null;
       if (replay) return replay;
       const reserved = db.getSetting(queueReservationKey(key));
       if (!reserved || !db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, input.session.conversationId)) {
@@ -2026,7 +2046,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     // behind. Attempt the existing exact-owner recovery once; only an absent
     // owner with a settled Run can release the lane for safe replay.
     db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
-    const accepted = input.requestId ? this.replayRequest(input.session, input.requestId) : null;
+    const accepted = input.requestId ? this.replayRequest(input.session, input.requestId, input.replyTarget ?? null) : null;
     if (accepted) return accepted;
     if (!db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE, input.session.conversationId)) {
       return this.execute(input);

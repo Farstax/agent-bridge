@@ -104,6 +104,27 @@ collision prefix) and decoded byte size. Entries preserve order, including
 duplicate names. No file body, URI, path or thumbnail is stored in this metadata;
 provider-facing transcript text and staging/retirement remain unchanged.
 Historical messages without this evidence omit the field rather than infer it.
+
+`agentCapabilities._meta["agent-bridge"].replyReferences = 1` additionally
+advertises retained assistant reply references. A complete retained outward
+assistant group in `history_page` can include `replyTarget: { id, excerpt,
+truncated }`. The opaque ID binds the exact assistant row group and its user
+root, not the display ordinal or native provider session; the excerpt is
+bounded to 1,000 UTF-16 units (including its ellipsis). Legacy/unproven or
+display-only rows have no target. A client submits only the ID in
+`session/prompt` metadata `agent-bridge/reply-target`, with the advertised
+busy-message opt-in and stable request ID. Bridge resolves it within that
+same outward Workstream, rejects stale, partial or mismatched references, and
+serializes the bounded quote as reference material, not new instructions.
+An accepted request replays the original receipt before source revalidation;
+reuse of its request ID with a different target refuses. Queue, steering,
+fallback and ordinary provider context retain the accepted quote. The
+accepted user history message carries the immutable snapshot as `replyTo`,
+and its text is the original human message; legacy `session/load` also
+projects clean text. The snapshot belongs to the accepted turn and the
+request binding follows normal receipt retention. Old clients need no new
+fields; a client must not submit a reply to a guest that doesn't advertise
+the capability.
 Scheduled and manual routine occurrences admitted on outward ACP carry
 `collaborationOrigin: { kind: "routine", title }` in their accepted user-turn
 projection. The name is captured with the verified queued occurrence and

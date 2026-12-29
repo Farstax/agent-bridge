@@ -1000,6 +1000,18 @@ export class BridgeDb {
     return this.conversations.getRecentConvTurns(chatKey, limit, sinceId, surfaceIdentity);
   }
 
+  resolveOutwardReply(chatKey: string, id: string) {
+    return this.conversations.resolveOutwardReply(chatKey, id);
+  }
+
+  pruneOutwardReplySnapshots(): void {
+    this.conversations.pruneOutwardReplySnapshots();
+  }
+
+  getOutwardReplay(chatKey: string, limit: number) {
+    return this.conversations.getOutwardReplay(chatKey, limit);
+  }
+
   getConvHistoryPage(chatKey: string, limit: number, beforeId?: number, surfaceIdentity?: string) {
     return this.conversations.getConvHistoryPage(chatKey, limit, beforeId, surfaceIdentity);
   }
