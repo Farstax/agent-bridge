@@ -22,7 +22,7 @@ import {
 
 /** A real, separately owned successor Run is the only proof of completion. */
 export async function resumeOutwardCapacityWait(
-  db: BridgeDb,
+  _db: BridgeDb,
   lookup: (id: string) => OutwardAcpSessionRecord | null,
   executor: OutwardAcpPromptExecutor,
   wait: RunContinuation,

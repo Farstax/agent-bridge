@@ -367,7 +367,6 @@ async function handleMessage(d: any): Promise<void> {
   console.log("[discord-interactive] update.received", JSON.stringify(describeDiscordMessageForLog(d)));
 
   const channelId = String(d.channel_id ?? "");
-  const chatKey = channelId;
 
   const turn = adaptDiscordMessage(d, "discord:interactive");
   if (!turn) return;

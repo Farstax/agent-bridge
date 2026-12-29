@@ -6,8 +6,7 @@
  * LOGIC: Spawns platform-specific CLI shells, applies strict timeouts, processes stdout streams with regex to isolate message content, and parses logs for session IDs.
  */
 
-import { homedir } from "node:os";
-import type { CliOptions, CliResult, BotKind, RouteableBotKind } from "./types.js";
+import type { CliOptions, CliResult, RouteableBotKind } from "./types.js";
 import type { ProviderInvocation, ProviderInvocationRequest } from "./providers/types.js";
 import { randomUUID } from "node:crypto";
 import { resolveTimeoutsForKind } from "./timeouts.js";
@@ -129,13 +128,11 @@ export function buildCliInvocation({
   model,
   executionMode = "safe",
   outputFormat = null,
-  logFile = null,
   soulContext = null,
   includeResponseContract = true,
   attachments = [],
   outputDir = null,
   effort = null,
-  homeDir = homedir(),
   toolMode = "default",
   includeExecutionContract = false,
   compactExecutionContract = false,

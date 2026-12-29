@@ -25,7 +25,7 @@ export function normalizeSetupUserIds(raw: string, surface: "discord" | "slack")
   return ids.join(",");
 }
 function q(value: string): string { return JSON.stringify(value); }
-export function surfaceSourceDbPath(projectDir: string, surface: "discord" | "slack"): string {
+export function surfaceSourceDbPath(projectDir: string, _surface: "discord" | "slack"): string {
   return join(resolve(projectDir), ".data", "bridge.sqlite");
 }
 export function renderSurfaceSetupEnv(input: {

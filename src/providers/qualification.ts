@@ -619,7 +619,7 @@ async function executeNativeQualificationCheck({
   model: string | null;
 }): Promise<{ sessionId: string | null }> {
   const bot = providerBotKind(providerId);
-  const adapter = getProviderAdapter(providerId);
+  getProviderAdapter(providerId);
   const invocation = buildQualificationInvocation({
     providerId,
     executable,

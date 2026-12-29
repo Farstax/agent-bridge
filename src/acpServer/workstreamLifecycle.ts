@@ -2,7 +2,6 @@ import * as acp from "@agentclientprotocol/sdk/unstable";
 import { randomUUID } from "node:crypto";
 import { deleteConversationDirectory, ensureConversationDirectory } from "../conversationDirectory.js";
 import type { OutwardAcpSessionRecord, NewOutwardAcpSession } from "../repositories/outwardAcpSessionRepository.js";
-import type { ConversationIdentity } from "../conversationIdentity.js";
 import type { RunContextOccupancy } from "../repositories/runRepository.js";
 import { WorkstreamChangeLog, type AutoRotateReason } from "../repositories/workstreamChangeLog.js";
 import type { BridgeDb } from "../db.js";
