@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { nodeStdioStream, runAcpSessionSetup } from "../acp/index.js";
 import { replaceAcpSessionConfigSnapshot, type AcpSessionConfigOptionSnapshot } from "../acp/sessionConfig.js";
 import { runSupervisedStdioSession } from "../cliSupervisor.js";
-import type { BotKind, CliOptions, RouteableBotKind } from "../types.js";
+import type { CliOptions, RouteableBotKind } from "../types.js";
 import { getAcpProviderPolicy, providerIdForBotName } from "./registry.js";
 import { resolveProviderRuntime } from "./acpRuntime.js";
 import type { ProviderInvocationRequest } from "./types.js";

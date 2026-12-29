@@ -165,7 +165,7 @@ function spawnOwnedChild(
   return { child, processRunId, oomBaseline };
 }
 
-export function killChildTree(child: ChildProcess, graceMs: number = defaultKillGraceMs(), runId?: string | null): Promise<void> {
+export function killChildTree(child: ChildProcess, graceMs: number = defaultKillGraceMs(), _runId?: string | null): Promise<void> {
   const pid = child.pid;
   const running = child.exitCode === null && child.signalCode === null;
   const streamsClosed = !running && child.stdio.every((stream) => !stream || stream.closed);
@@ -383,15 +383,6 @@ export async function abortCliProcessAndWait(chatId: number | string, graceMs?: 
     const state = await active.cancellationCleanup;
     if (state !== "absent") throw new Error(`Run cancellation cleanup is ${state}; detached work may remain`);
   }
-  return true;
-}
-
-/** A newly owned lane has not started a provider for its first Run yet. */
-function firstLifecycleAttempt(options: CliOptions): boolean {
-  if (options.chatId == null || !options.eventContext?.runId) return false;
-  const active = activeExecutions.get(options.chatId);
-  if (!active?.lifecycleToken || active.child || active.runId !== null) return false;
-  active.runId = options.eventContext.runId;
   return true;
 }
 

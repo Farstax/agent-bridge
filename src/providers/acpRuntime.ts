@@ -14,7 +14,7 @@ import { cleanOutputDir } from "../fileOutput.js";
 import { appendAttachmentAnnotations, appendOutputDirInstruction, stableBridgeInstructions, wrapPromptContext } from "../promptWrapping.js";
 import { mimeTypeFromExtension } from "../fileDownload.js";
 import type { RunActivity } from "../runActivity.js";
-import type { BotKind, CliOptions, CliResult, RouteableBotKind, RunTelemetry } from "../types.js";
+import type { CliOptions, CliResult, RouteableBotKind, RunTelemetry } from "../types.js";
 import { type as bridgeEventType, type BridgeEvent } from "../events/types.js";
 import {
   getProviderApiKeySecretValues,

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { BotKind, RouteableBotKind, RunTelemetry, RunTelemetryFallback } from "./types.js";
+import type { RouteableBotKind, RunTelemetry, RunTelemetryFallback } from "./types.js";
 
 interface RunAttemptState {
   firstProvider: RouteableBotKind;

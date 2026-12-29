@@ -77,7 +77,6 @@ function isTelegramMessageNotModified(error: unknown): boolean {
 
 export async function sendTelegramMessage({
   client,
-  kind,
   chatId,
   body,
 }: {

@@ -39,7 +39,7 @@ export interface ProviderRuntimeEnvironmentFile {
  * ACP providers share this service environment; later files take precedence.
  */
 export function providerRuntimeEnvironmentFiles(
-  providerId: ProviderId,
+  _providerId: ProviderId,
   directory = "/etc/default",
 ): ProviderRuntimeEnvironmentFile[] {
   return [

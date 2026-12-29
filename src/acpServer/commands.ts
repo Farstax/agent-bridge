@@ -1,5 +1,5 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
-import { handleCommand, normalizeCommand } from "../commands.js";
+import { handleCommand } from "../commands.js";
 import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, resolveLaneBusyMessageMode, setLaneBusyMessageMode } from "../busyMessageMode.js";
 import type { BridgeDb } from "../db.js";
 import { WorkstreamChangeLog, type RotateInitiator } from "../repositories/workstreamChangeLog.js";
@@ -162,8 +162,6 @@ const DEFINITIONS: readonly Definition[] = [
   },
   { name: "autonomy", description: "Autonomy controls", route: "run", unavailable: () => NOT_ON_OUTWARD },
 ];
-
-const BY_NAME = new Map(DEFINITIONS.map((definition) => [definition.name, definition]));
 
 export class AcpCommands {
   constructor(private readonly options: AcpCommandOptions) {}

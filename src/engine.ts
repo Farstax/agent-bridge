@@ -33,16 +33,13 @@ import {
   completeExecutionLifecycle,
   toUserMessage,
   scrubOutputDir,
-  CliTimeoutError,
-  ProviderStallError,
 } from "./cli.js";
 import { isShutdownRequested } from "./cliSupervisor.js";
 import { MissingAcpAnswerError, supportsProvisionalAnswers } from "./providers/acpRuntime.js";
-import { isAcpBackedBot, providerIdForBotName, supportsReadOnlyBtw } from "./providers/registry.js";
+import { isAcpBackedBot, supportsReadOnlyBtw } from "./providers/registry.js";
 import { isOpenRouterModelMode } from "./providers/openrouterModels.js";
 import { isInvalidProviderSessionError, type ProviderFallbackReason } from "./providers/recoveryVerdict.js";
 import {
-  attachProviderFailureEvidence,
   readProviderFailureEvidence,
 } from "./providers/failureEvidence.js";
 import { lookupProviderSession, persistProviderSession } from "./providers/sessionRuntime.js";
@@ -83,7 +80,6 @@ import { MAX_QUEUE_DEPTH, WORKSTREAM_COLLABORATION_PREFIX, BTW_PENDING_OCCURRENC
 import type { ExecutionCapacityClaim } from "./repositories/executionCapacityRepository.js";
 import { ProviderExecutionCapacityError, acquireRunExecutionCapacity, withExecutionCapacity, type RunExecutionCapacity } from "./executionCapacity.js";
 import { linkScheduledOccurrenceRun, SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
-import { resolveTimeoutsForKind } from "./timeouts.js";
 import { OUTCOME_FORMS, SCRATCHPAD_GUIDANCE, prependAugmentContinuation, prependHandoffModel, prependProviderFallbackContinuation } from "./promptWrapping.js";
 import {
   executionLaneCoordinator,
@@ -298,14 +294,14 @@ function isRouteableKind(kind: string): kind is RouteableBotKind {
   return ROUTEABLE_KINDS.has(kind);
 }
 
-function topicChatKey(chatId: number | string, chatType: string, threadId?: number | string): string {
+function topicChatKey(chatId: number | string, threadId?: number | string): string {
   return threadId != null ? `${chatId}:${threadId}` : String(chatId);
 }
 
 function telegramUpdateChatKey(update: TelegramUpdate): string | null {
   const source = update.message ?? update.callback_query?.message;
   if (!source?.chat) return null;
-  return topicChatKey(source.chat.id, source.chat.type ?? "private", source.message_thread_id);
+  return topicChatKey(source.chat.id, source.message_thread_id);
 }
 
 function hookContext(chatId: number | string, chatKey: string, threadId?: number | string): HookContext {
@@ -647,7 +643,7 @@ export class BridgeEngine {
   async handleMessages(messages: TelegramMessage[], providedChatKey?: string): Promise<ExecutionOutcome> {
     const first = messages[0];
     if (!first?.chat) return "failed";
-    const chatKey = providedChatKey ?? topicChatKey(first.chat.id, first.chat.type ?? "private", first.message_thread_id);
+    const chatKey = providedChatKey ?? topicChatKey(first.chat.id, first.message_thread_id);
     const turns = messages.map((message) => adaptTelegramMessage(message, this.surfaceIdentity, chatKey)).filter((turn): turn is InteractiveTurnInput => turn !== null);
     if (turns.length > 0) return await this.handleInteractiveMessages(turns);
     return "failed";
@@ -3119,7 +3115,7 @@ export class BridgeEngine {
         });
         return;
       }
-      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, callbackQuery.message?.chat?.type ?? "private", threadId) };
+      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, threadId) };
       const { value, providerDefault } = readModelPreference(this.db, this.kind, identity);
       await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
       await this.client.editMessageText({
@@ -3185,7 +3181,7 @@ export class BridgeEngine {
         });
         return;
       }
-      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, callbackQuery.message?.chat?.type ?? "private", threadId) };
+      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, threadId) };
       applyModelSelection(this.db, this.kind, next, identity);
       const page = findModelKeyboardPage(this.kind, next);
       await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
@@ -3214,10 +3210,9 @@ export class BridgeEngine {
       const value = targetKind.trim();
       const chatId = callbackQuery.message?.chat?.id;
       const messageId = callbackQuery.message?.message_id;
-      const chatType = callbackQuery.message?.chat?.type ?? "private";
       const threadId = callbackQuery.message?.message_thread_id;
       if (!chatId || !messageId || !isBusyMessageModeSelection(value)) return;
-      const chatKey = providedChatKey ?? topicChatKey(chatId, chatType, threadId);
+      const chatKey = providedChatKey ?? topicChatKey(chatId, threadId);
       let effective;
       try {
         effective = setLaneBusyMessageMode(this.db, this.surfaceIdentity, chatKey, value, this.opts.busyMessageMode ?? "augment");

@@ -45,7 +45,7 @@ export const agyAcpPolicy: AcpProviderPolicy = {
   },
   resolveExecutable: resolveAgyAcpCommand,
   resolveArgs: (env, entry) => resolveAgyAcpArgs(env, entry),
-  validateRuntime: (runtime, env) => {
+  validateRuntime: (runtime) => {
     assertAgyAcpVersion(runtime.executable, runtime.selectedVersion);
   },
   qualificationEnvKeys: AGY_QUALIFICATION_ENV_KEYS,

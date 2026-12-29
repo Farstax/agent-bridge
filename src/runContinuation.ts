@@ -1,5 +1,5 @@
 import { IDLE_UPGRADE_FENCE_KEY, rolloutAllowsAdmission, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
-import { listRunContinuations, parseRunContinuation as parse, RUN_CONTINUATION_PREFIX, type RunContinuation, type RolloutProvenance } from "./repositories/runContinuationRecord.js";
+import { listRunContinuations, parseRunContinuation as parse, RUN_CONTINUATION_PREFIX, type RunContinuation } from "./repositories/runContinuationRecord.js";
 export { listRunContinuations, type RunContinuation, type RunContinuationState, type RolloutProvenance } from "./repositories/runContinuationRecord.js";
 import { outwardEventSession, recordWorkstreamStateChange } from "./workstreamChangeProjection.js";
 /**

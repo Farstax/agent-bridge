@@ -205,14 +205,14 @@ async function notifyNative(channel: string, thread: string | undefined, text: s
   await client.sendMessage({ chat_id: channel, ...(thread ? { message_thread_id: thread } : {}), text })
     .catch((error) => console.warn(`${TAG} notice delivery failed`, safeSlackErrorCode(error)));
 }
-const dispatchDeps = (channel: string, thread: string | undefined, chatKey: string) => ({
+const dispatchDeps = (channel: string, thread: string | undefined) => ({
   surfaceIdentity, engines, fallbackChain, deferCapacity: true, fetchCodexCapacityResetAt, db,
   notify: async (msg: string) => { await notifyNative(channel, thread, msg); },
 });
 
 for (const engine of Object.values(engines)) {
   engine.setQueuedMessageHandler(async (queued) =>
-    dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, dispatchDeps(String(queued.chatId), queued.threadId == null ? undefined : String(queued.threadId), queued.chatKey)));
+    dispatchClaimedInteractiveWithFallback(queued, queued.chatKey, dispatchDeps(String(queued.chatId), queued.threadId == null ? undefined : String(queued.threadId))));
 }
 
 // ── Admission, dispatch, recovery ────────────────────────────────────────────
@@ -229,7 +229,7 @@ const receiptRuntime = createSlackReceiptRuntime({
   handleCommand: handleCliAlias,
   context: verifiedContext,
   authorityScope: `slack:${identity.teamId}:${identity.appId}`,
-  dispatch: (turn) => dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId, turn.chatKey)),
+  dispatch: (turn) => dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId)),
   notify: notifyNative,
   log: (message) => console.log(`${TAG} ${message}`),
   onAdmissionDegraded: (reason) => status.transition("connected", reason === "storage" ? "database_unavailable" : "socket_error"),
@@ -248,7 +248,7 @@ if (scheduledOwnerKey) {
   scheduledRoutineRunner = new ScheduledRoutineRunner(db, surfaceIdentity, async (routine, intendedAt, occurrenceKey) => {
     if (routine.ownerKey !== scheduledOwnerKey || routine.kind !== "companion") return;
     const turn = buildScheduledInteractiveTurn(routine, intendedAt, scheduledActorId, occurrenceKey);
-    return await dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId, routine.chatKey));
+    return await dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId));
   });
 }
 runContinuationRunner = new RunContinuationRunner(db, surfaceIdentity, async (continuation) => {
@@ -259,7 +259,7 @@ runContinuationRunner = new RunContinuationRunner(db, surfaceIdentity, async (co
   if (!engines[provider]) throw new Error(`continuation provider is unavailable: ${provider}`);
   fallbackChain.setActiveCli(continuation.chatKey, provider);
   const turn = buildTelegramRunContinuationTurn(continuation, scheduledActorId);
-  return dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId, continuation.chatKey));
+  return dispatchInteractiveTurnWithFallback(turn, dispatchDeps(String(turn.delivery.chatId), turn.threadId));
 }, undefined, {
   recoverPendingQueue: (chatKey) => engines.codex.recoverPendingQueue(chatKey),
   recoverPendingQueues: () => engines.codex.recoverPendingQueues(),
