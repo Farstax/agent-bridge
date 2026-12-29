@@ -1,0 +1,18 @@
+[Unit]
+Description=Recover an interrupted Agent Bridge guest installation
+Before=agent-bridge-bot.service agent-bridge-interactive.service agent-bridge-telegram.service agent-bridge-discord-interactive.service agent-bridge-slack-interactive.service agent-bridge-outward-capacity.service agent-bridge-worker-bot.service agent-bridge-health.service
+
+[Service]
+# Bounded transaction, not a daemon. Notify only after the old runtime is safe
+# to start; a oneshot would deadlock while starting its own ordered dependents.
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/libexec/agent-bridge-guest-install recover
+KillMode=control-group
+TimeoutStartSec=1800
+TimeoutStopSec=10
+SuccessExitStatus=2 3 5 75
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=agent-bridge-bot.service agent-bridge-interactive.service agent-bridge-telegram.service agent-bridge-discord-interactive.service agent-bridge-slack-interactive.service agent-bridge-outward-capacity.service agent-bridge-worker-bot.service agent-bridge-health.service

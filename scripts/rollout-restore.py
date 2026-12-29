@@ -726,12 +726,14 @@ def trusted_fixed_copy(path: str) -> bool:
     return False
 
 
-def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd: int, databases: list[str], *, guest: bool = False) -> None:
+def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd: int, databases: list[str], *, guest: bool = False, inherit_lock: bool = True) -> None:
     """Copy the contained checkpoint's byte images; publish only a complete verified manifest."""
     paths = [manifest, backup_set, fence_record, *databases]
     if not databases or len(set(databases)) != len(databases) or not all(canonical(path) for path in paths):
         fail("invalid canonical backup-set inventory")
     owner = validation_owner(paths)
+    if not inherit_lock and not guest:
+        fail("only the guest systemd transaction may omit copy-child lock inheritance")
     # Production uses only the fixed system copy command and already-owned
     # rollout lock. The existing non-root fixture supplies its own fixed cp.
     fixture = os.environ.get("AGENT_BRIDGE_ROLLOUT_TEST_ROOT", "") if owner != 0 else ""
@@ -797,8 +799,13 @@ def backup_databases(manifest: str, backup_set: str, fence_record: str, lock_fd:
                 fail(f"database changed before backup: {source}")
             # Pass the caller's already-held exact flock description to the
             # bounded copy child, even if its transaction parent is killed.
+            # The small guest install unit instead retires its entire cgroup
+            # before recovery, so its children must not keep the lock alive.
+            quiet_guest = guest and not inherit_lock
             result = subprocess.run([cp, "--preserve=all", "--no-dereference", "--", source, backup],
-                                    pass_fds=(lock_fd,))
+                                    pass_fds=(lock_fd,) if inherit_lock else (),
+                                    stdout=subprocess.DEVNULL if quiet_guest else None,
+                                    stderr=subprocess.DEVNULL if quiet_guest else None)
             if result.returncode != 0:
                 fail(f"backup copy failed: {source}")
             current, parent_now = os.lstat(source), os.lstat(parent)

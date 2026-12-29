@@ -83,6 +83,19 @@ describe("CI qualification ownership policy", () => {
     expect(release.on.pull_request_target).toBeUndefined();
   });
 
+  it("keeps the disposable guest artifact on a separate non-publishing smoke boundary", () => {
+    const release = parse(readFixtureFile(".github/workflows/release-artifact.yml"));
+    const candidate = parse(readFileSync(join(repoRoot, ".github/workflows/guest-installer-candidate.yml"), "utf8"));
+    expect(release.on.push.branches).toEqual(["main"]);
+    expect(release.on.workflow_call.inputs.guest_qualification).toEqual({ type: "boolean", default: false });
+    expect(candidate.on.push.branches).toEqual(["feature/small-guest-installer"]);
+    expect(candidate.jobs.candidate.with).toEqual({ smoke_only: true, guest_qualification: true });
+    const disposable = release.jobs.build.steps.find((step: { name: string }) => step.name === "Upload small guest installer qualification artifact");
+    expect(disposable.if).toContain("inputs.smoke_only && inputs.guest_qualification");
+    expect(disposable.if).toContain("refs/heads/feature/small-guest-installer");
+    expect(disposable.with.name).toContain("agent-bridge-guest-qualification-");
+  });
+
   it("keeps hosted PR CI at the two-worker default because four workers failed 2 of 5 exact-SHA runs (#1318)", () => {
     const ci = readFixtureFile(".github/workflows/ci.yml");
     const releaseArtifact = readFixtureFile(".github/workflows/release-artifact.yml");
