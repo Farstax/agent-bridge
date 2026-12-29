@@ -33,7 +33,7 @@ describe("guest transaction crash boundaries with temporary files and real SQLit
     "kill_run_db:checkpoint", "kill_backup", "kill_publish:backed_up", "kill_run_db:migrate",
     "kill_run_db:reconcile", "kill_run_db:validate", "kill_activate", "kill_publish:verifying",
     "kill_unfence", "kill_start_units", "kill_health", "kill_probe", "kill_publish:accepted",
-    "double_recovery",
+    "double_recovery", "two_failed_upgrades",
   ])("preserves the previous data unless accepted: %s", (scenario) => {
     const result = spawnSync("python3", ["-I", "-B", resolve("test/support/guestInstallFixture.py"), installer, scenario], {
       encoding: "utf8", timeout: 30_000,

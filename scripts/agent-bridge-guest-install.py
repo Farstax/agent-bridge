@@ -634,10 +634,17 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         program = """import hashlib,json,pathlib,sys
 root=pathlib.Path(sys.argv[1])
 assert root.resolve(strict=True)==root and root.is_dir()
+import os,stat
+def custody(path):
+ info=path.lstat()
+ assert info.st_uid==0 and (stat.S_ISLNK(info.st_mode) or not info.st_mode & 0o022)
+if os.geteuid()==0:
+ for parent in (root,*root.parents): custody(parent)
 h=hashlib.sha256()
 for path in sorted(root.rglob('*')):
  assert path.resolve().is_relative_to(root)
  info=path.lstat()
+ if os.geteuid()==0: custody(path)
  if path.is_symlink(): value=path.readlink().as_posix()
  elif path.is_file():
   with path.open('rb') as f: value=hashlib.file_digest(f,'sha256').hexdigest()
@@ -911,8 +918,9 @@ if p.parent.exists():
             self.start_units(units)
             self.health(previous, names, units)
             self.accept(self.old, "rolled_back")
-        prior = meta["previousReceipt"].get("previousCommit")
-        self.cleanup(tx, self.old, prior if sha(prior) else None)
+        # Rollback must never retire an older healthy retained tree. Only the
+        # failed candidate is disposable; successful activation owns pruning.
+        self.cleanup(tx, self.old, None)
         return 5, "rolled_back", None
 
     def cohort_or_empty(self):

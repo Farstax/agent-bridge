@@ -174,7 +174,7 @@ class FixtureInstaller(M.GuestInstaller):
         pass
 
     def probe(self, release):
-        if self.fault.endswith("health_failure") and release.name == TARGET:
+        if (self.fault.endswith("health_failure") or self.fault == "two_failed_upgrades") and release.name == TARGET:
             raise M.Refusal("candidate_probe_failure")
 
     def probe_previous(self, previous, meta):
@@ -231,9 +231,19 @@ def check():
         crash = CASE.removeprefix("kill_") if CASE.startswith("kill_") else ""
         if CASE == "double_recovery":
             crash = "run_db:migrate"
+        retained = a.releases / ("d" * 40)
+        if CASE == "two_failed_upgrades":
+            create_release(retained, retained.name, "release-2025.01.01-1")
         first = run("install", crash)
         expected = 0 if CASE in ("normal", "legacy_normal", "same_version") else 75 if CASE in ("busy", "racing_run") else 137 if crash else 5
         assert first.returncode == expected, (first.returncode, first.stdout, first.stderr)
+        if CASE == "two_failed_upgrades":
+            assert retained.is_dir(), "retained release retired after first rollback"
+            create_release(a.releases / TARGET, TARGET, "release-2026.01.01-2")
+            put(a.releases / f".{TARGET}.staging-provenance.json", json.dumps({"commit": TARGET, "archive_sha256": CHECKSUM}))
+            second = run("install")
+            assert second.returncode == 5, (second.returncode, second.stdout, second.stderr)
+            assert retained.is_dir(), "retained release retired after second rollback"
         if crash:
             if CASE == "double_recovery":
                 second = run("recover", "restore_databases")
