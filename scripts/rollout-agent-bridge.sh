@@ -944,10 +944,13 @@ managed_rollout_capacity() (
   fi
   # The deployer calls this readback with PATH=/usr/bin:/bin, so component
   # installers, including the previous release's, cannot look Node up there.
-  # Hand them the configured binary.
-  configured_node="$(/usr/bin/sed -n 's/^node_bin=//p' "$capacity_config")" || die "rollout config is unreadable for capacity readback"
-  [[ "$configured_node" == /* && -x "$configured_node" ]] || die "configured Node binary is unavailable for capacity readback"
-  export NODE_BIN="$configured_node"
+  # Hand them the configured binary. The isolated guest profile has no rollout
+  # config and keeps its own lookup.
+  if [[ -e "$capacity_config" ]]; then
+    configured_node="$(/usr/bin/sed -n 's/^node_bin=//p' "$capacity_config")" || die "rollout config is unreadable for capacity readback"
+    [[ "$configured_node" == /* && -x "$configured_node" ]] || die "configured Node binary is unavailable for capacity readback"
+    export NODE_BIN="$configured_node"
+  fi
   databases=()
   declare -A migration_growth_by_database=()
   while (( $# )); do
