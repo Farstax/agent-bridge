@@ -5,6 +5,7 @@ import { reapManagedConversationArtifacts } from "../conversationJanitor.js";
 import { OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
 import { cleanupStaleOutwardAcpAttachments, referencedQueuedAttachmentDirs } from "./attachments.js";
 import { WorkstreamChangeLog } from "../repositories/workstreamChangeLog.js";
+import { pruneOutwardReplyBindings } from "./queuedDisplay.js";
 import { OUTWARD_ACP_SURFACE } from "./recovery.js";
 
 const dbPath = process.env.DB_PATH || process.env.BRIDGE_DB_PATH;
@@ -29,6 +30,8 @@ try {
   if (!dryRun && dailyMaintenance) {
     db.pruneExpiredSessions();
     new WorkstreamChangeLog(db.raw).prune();
+    db.pruneOutwardReplySnapshots();
+    pruneOutwardReplyBindings(db);
     // Earlier releases cleared these coordination keys by writing NULL, leaving one
     // dead row per Run. A NULL value is already treated as absent, so this is lossless.
     db.raw.prepare("DELETE FROM settings WHERE value IS NULL AND (key LIKE 'outward-cancel:%' OR key LIKE 'outward-queue-%')").run();
