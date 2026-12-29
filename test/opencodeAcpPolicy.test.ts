@@ -69,6 +69,61 @@ describe("OpenCode ACP policy", () => {
       .toEqual({ OPENROUTER_API_KEY: "", CREDENTIALS_DIRECTORY: "" });
   });
 
+  it("projects only supported user-global MCP registrations into trusted OpenRouter prompts", () => {
+    const home = mkdtempSync(join(tmpdir(), "opencode-mcp-"));
+    try {
+      const global = join(home, ".config", "opencode");
+      const project = join(home, "project");
+      const alternate = join(home, "alternate", "opencode");
+      for (const path of [global, project, alternate]) mkdirSync(path, { recursive: true });
+      const local = { type: "local", command: ["node", "/usr/local/bin/agent-bridge-mcp-adapter.cjs", "--socket", "/run/agent-bridge/managed-mcp/conn_test.sock"] };
+      const owned = { type: "local", command: ["node", "server.js"], environment: { LOG_LEVEL: "info" } };
+      const remote = { type: "remote", url: "https://example.test/mcp", oauth: false, headers: { "X-Test": "fixture" } };
+      const configPath = join(global, "opencode.json");
+      writeFileSync(configPath, JSON.stringify({
+        providers: { openai: {} }, plugins: ["unwanted"], policies: [{ action: "provider.use", resource: "*", effect: "allow" }],
+        mcp: { servers: { local, owned, remote,
+          off: { ...local, disabled: true },
+          malformed: { type: "local", command: ["", 1] },
+          badUrl: { type: "remote", url: "file:///tmp/mcp" },
+          credentialUrl: { type: "remote", url: "https://user:password@example.test/mcp" },
+          invalidEnv: { ...owned, environment: { LOG_LEVEL: 1 } },
+          invalidHeader: { ...remote, headers: { Bad: false } },
+          override: { ...remote, policies: [] },
+        }, timeout: { catalog: 1 } },
+      }));
+      writeFileSync(join(project, "opencode.json"), JSON.stringify({ mcp: { servers: { project: remote } } }));
+      writeFileSync(join(alternate, "opencode.json"), JSON.stringify({ mcp: { servers: { alternate: remote } } }));
+      const localEnv = { ...env, HOME: home, XDG_CONFIG_HOME: join(home, "alternate") };
+      const trustedRequest = { ...request, executionMode: "trusted" as const };
+      const child = opencodeAcpPolicy.buildChildEnv!(trustedRequest, localEnv, project);
+      const config = JSON.parse(child.OPENCODE_CONFIG_CONTENT);
+      expect(config.mcp).toEqual({ servers: { local, owned, remote } });
+      expect(config.policies).toEqual([
+        { action: "provider.use", resource: "*", effect: "deny" },
+        { action: "provider.use", resource: "openrouter", effect: "allow" },
+      ]);
+      expect(config.providers).toBeUndefined();
+      expect(config.plugins).toBeUndefined();
+      expect(child.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("1");
+      expect(child.XDG_CONFIG_HOME).toContain("empty-config");
+      const safe = JSON.parse(opencodeAcpPolicy.buildChildEnv!(request, localEnv, project).OPENCODE_CONFIG_CONTENT);
+      expect(safe.mcp).toBeUndefined();
+      expect(safe.policies).toContainEqual({ action: "mcp.use", resource: "*", effect: "deny" });
+      const discovery = JSON.parse(opencodeAcpPolicy.buildChildEnv!({ ...trustedRequest, prompt: "" }, localEnv, project).OPENCODE_CONFIG_CONTENT);
+      expect(discovery.mcp).toBeUndefined();
+      expect(opencodeAcpPolicy.buildChildEnv!({ ...trustedRequest, model: "openai/gpt" }, localEnv, project))
+        .toEqual({ OPENROUTER_API_KEY: "", CREDENTIALS_DIRECTORY: "" });
+      // Fresh turns must observe removal, not retain a cached registration.
+      writeFileSync(configPath, "{}");
+      expect(JSON.parse(opencodeAcpPolicy.buildChildEnv!(trustedRequest, localEnv, project).OPENCODE_CONFIG_CONTENT).mcp).toBeUndefined();
+      writeFileSync(configPath, "{malformed");
+      expect(JSON.parse(opencodeAcpPolicy.buildChildEnv!(trustedRequest, localEnv, project).OPENCODE_CONFIG_CONTENT).mcp).toBeUndefined();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("isolates the OpenRouter database even when the native account uses OPENCODE_DB", () => {
     const nativeDb = "/home/test/native/opencode.db";
     const child = opencodeAcpPolicy.buildChildEnv!(request, { ...env, OPENCODE_DB: nativeDb });
