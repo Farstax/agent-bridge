@@ -213,7 +213,8 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
   const supportsLoad = Boolean(sessions?.get && sessions?.history);
   const workstreams = options.workstreams;
   const supportsWorkstreams = Boolean(workstreams && sessions?.get && sessions.list && sessions.update);
-  const supportsReplyReferences = supportsWorkstreams && Boolean(sessions?.historyPage) && options.promptExecutor?.supportsReplyReferences === true;
+  const supportsReplyReferences = supportsWorkstreams && Boolean(sessions?.historyPage) && options.promptExecutor?.supportsBusyMessages === true
+    && options.promptExecutor.supportsReplyReferences === true;
   const supportsSchedules = supportsWorkstreams && workstreams?.supportsSchedules === true && Boolean(workstreams.listSchedules && workstreams.manageSchedule);
   let app = acp.agent({ name: "agent-bridge" }).onRequest(acp.methods.agent.initialize, () => ({
     protocolVersion: bridgeAgentProtocolVersion(),
