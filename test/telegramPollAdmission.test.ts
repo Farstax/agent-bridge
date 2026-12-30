@@ -274,8 +274,24 @@ it("settles an old leftover hand-off without messaging anyone", async () => {
   const { receipt } = admitInteractivePolledUpdate(db, pollKind, makeUpdate(83));
   db.claimEventReceiptDispatch(receipt.id);
   const notify = vi.fn(async () => undefined);
-  await reportLostInteractivePollReceipts(db, notify, Date.now() + 25 * 60 * 60_000);
+  await reportLostInteractivePollReceipts(db, notify, Date.now() + 8 * 24 * 60 * 60_000);
   expect(notify).not.toHaveBeenCalled();
+  expect(db.getEventReceipt(receipt.id)?.status).toBe("ambiguous");
+  db.close();
+});
+
+it("tells the sender at the next start when the restart notice could not be sent", async () => {
+  const db = openDb(":memory:");
+  const { receipt } = admitInteractivePolledUpdate(db, pollKind, makeUpdate(84));
+  db.claimEventReceiptDispatch(receipt.id);
+  const quiet = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  await reportLostInteractivePollReceipts(db, async () => { throw new Error("network down"); });
+  quiet.mockRestore();
+  expect(db.getEventReceipt(receipt.id)?.status).toBe("dispatching");
+  const statusWhenTold: Array<string | undefined> = [];
+  const notify = vi.fn(async () => { statusWhenTold.push(db.getEventReceipt(receipt.id)?.status); });
+  await reportLostInteractivePollReceipts(db, notify, Date.now() + 2 * 24 * 60 * 60_000);
+  expect(statusWhenTold).toEqual(["dispatching"]);
   expect(db.getEventReceipt(receipt.id)?.status).toBe("ambiguous");
   db.close();
 });

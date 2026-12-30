@@ -422,6 +422,61 @@ describe("the release's own deployer runs the upgrade ", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain("checked");
   });
+
+  it.each([1, 2, 3])("finishes a publish whose worker was killed after file %i of 3", (killedAfter) => {
+    const result = probe([
+      ...release(),
+      "module.accept_handoff(archive, None, None)",
+      "module.update_handoff_result(directory, 'activating', commit, sha256)",
+      "installed = root / 'installed'",
+      "module.BOOTSTRAP_REFRESH_MAP = tuple((source, str(installed / target.lstrip('/')), pin) for source, target, pin in module.BOOTSTRAP_REFRESH_MAP)",
+      "targets = [pathlib.Path(target) for _, target, _ in module.BOOTSTRAP_REFRESH_MAP]",
+      "for target in targets:",
+      "    target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(b'old'); target.chmod(0o700)",
+      "source = root / 'releases' / commit / 'scripts'; source.mkdir(parents=True)",
+      "(source / 'agent-bridge-deploy.py').write_bytes(installer)",
+      "(source / 'release-stage.py').write_bytes(stage)",
+      "config = root / 'rollout.conf'; config.write_text('environment=test\\nrelease_stage_sha256=' + hashlib.sha256(b'old').hexdigest() + '\\n')",
+      "module.ROLLOUT_CONFIG = config",
+      "publish = module.publish_staged_file",
+      "count = [0]",
+      "def killed(*args):",
+      "    publish(*args); count[0] += 1",
+      `    if count[0] == ${killedAfter}: os.kill(os.getpid(), 9)`,
+      "child = os.fork()",
+      "if child == 0:",
+      "    module.publish_staged_file = killed",
+      "    module.publish_release_installer(root / 'releases' / commit, config)",
+      "    os._exit(0)",
+      "assert os.WTERMSIG(os.waitpid(child, 0)[1]) == 9",
+      "assert targets[0].read_bytes() == installer, 'the repairing deployer must be first'",
+      "import contextlib",
+      "class Owner:",
+      "    profile = {'release_root': root / 'releases', 'bound': None}",
+      "    receipt = {'phase': 'accepted', 'activeCommit': commit}",
+      "    def read(self): return self.receipt",
+      "owner = Owner()",
+      "module.handoff_deployment_lock = lambda production: contextlib.nullcontext(owner)",
+      "module.read_transaction_profile = lambda path: {**Owner.profile, 'bound': hashlib.sha256(path.read_bytes()).hexdigest()}",
+      "def pinned(*args):",
+      "    assert 'release_stage_sha256=' + hashlib.sha256(targets[1].read_bytes()).hexdigest() in config.read_text(), 'pin mismatch'",
+      "    assert owner.profile['bound'] == hashlib.sha256(config.read_bytes()).hexdigest(), 'stale profile'",
+      "    return True",
+      "module.require_managed_handoff_target = pinned",
+      "module.handoff_readback = pinned",
+      "assert module.resume_pending_handoff().startswith('verified ' + commit)",
+      "assert [target.read_bytes() for target in targets] == [installer, stage]",
+      "for target in targets: target.write_bytes(b'kept')",
+      "owner.receipt = {'phase': 'accepted', 'activeCommit': 'b' * 40}",
+      "module.repair_release_installer(owner, commit)",
+      "owner.receipt = {'phase': 'verifying', 'activeCommit': commit}",
+      "module.repair_release_installer(owner, commit)",
+      "assert [target.read_bytes() for target in targets] == [b'kept', b'kept'], 'published an unaccepted release'",
+      "print('checked')",
+    ].join("\n"));
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("checked");
+  });
 });
 
 describe("terminally failed handoff retirement", () => {

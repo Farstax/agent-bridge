@@ -3687,6 +3687,21 @@ def publish_release_installer(release_dir: Path, config: Path, install_root: Pat
         print(f"agent-bridge-deploy: installed deployer not updated: {error}", file=sys.stderr)
 
 
+def repair_release_installer(owner, commit: str) -> None:
+    """Finish a publish that a killed worker left half done.
+
+    The deployer is replaced first, so any mixed state is found by this code.
+    Runs before anything checks the staging helper against its pin, and only
+    for a pending request whose release the managed transaction accepted.
+    """
+    receipt = owner.read() if owner is not None else None
+    if not receipt or receipt["phase"] != "accepted" or receipt["activeCommit"] != commit:
+        return
+    publish_release_installer(owner.profile["release_root"] / commit, ROLLOUT_CONFIG)
+    # The pin lives in the configuration this owner's profile is bound to.
+    owner.profile = read_transaction_profile(ROLLOUT_CONFIG)
+
+
 def accept_handoff(
     archive: Path, approval: Path | None, owner_request: Path | None, supersede_failed: bool = False,
 ) -> str:
@@ -3708,6 +3723,9 @@ def accept_handoff(
         secure_handoff_directory(root, production, create=False)
         directory = root / identity
         if managed_owner is not None:
+            if ((directory / "result.json").exists() and not directory.is_symlink()
+                    and read_handoff_result(directory, production).get("status") in ("accepted", "activating", "deferred", "failed")):
+                repair_release_installer(managed_owner, commit)
             require_managed_handoff_target(managed_owner, commit, sha256)
         if directory.is_symlink():
             fail("deployment handoff identity is a symlink")
@@ -3892,6 +3910,7 @@ def resume_pending_handoff() -> str:
         directory = pending[0]
         commit, sha256 = directory.name.split("-", 1)
         if managed_owner is not None:
+            repair_release_installer(managed_owner, commit)
             require_managed_handoff_target(managed_owner, commit, sha256)
         archive = directory / "release.tar.gz"
         if not secure_handoff_archive(archive, sha256, production):

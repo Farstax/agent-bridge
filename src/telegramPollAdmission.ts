@@ -115,16 +115,22 @@ export async function reportLostInteractivePollReceipts(
     .all(`${EVENT_RECEIPT_CORRELATION_PREFIX}%`) as Array<{ key: string }>).flatMap((row) => eventReceiptIds(row.key)));
   for (const receipt of db.listEventReceipts(INTERACTIVE_POLL_RECEIPT_SOURCE, ["dispatching"])) {
     if (receipt.run_id || queued.has(receipt.id)) continue;
-    db.finishEventReceipt(receipt.id, { status: "ambiguous", error_class: "restart_interrupted" });
-    // Old leftovers are settled quietly.
-    if (nowMs - Date.parse(receipt.received_at) > 24 * 60 * 60_000) continue;
     let message: TelegramUpdate["message"];
     try {
       const update = JSON.parse(receipt.payload_json) as TelegramUpdate;
       message = update.message ?? update.callback_query?.message;
-    } catch { continue; }
-    if (message?.chat?.id === undefined) continue;
-    await notify(message.chat.id, message.message_thread_id, TELEGRAM_RESTART_NOTICE)
-      .catch((error) => console.error("[interactive] restart notice failed", error));
+    } catch { /* An unreadable update names nobody to tell. */ }
+    // Leftovers older than a week are settled quietly.
+    if (message?.chat?.id !== undefined && nowMs - Date.parse(receipt.received_at) <= 7 * 24 * 60 * 60_000) {
+      try {
+        await notify(message.chat.id, message.message_thread_id, TELEGRAM_RESTART_NOTICE);
+      } catch (error) {
+        // Still unsettled, so the next start tells them. Never lost silently.
+        console.error("[interactive] restart notice failed", error);
+        continue;
+      }
+    }
+    // Settled only once told: a crash here can repeat the notice, not drop it.
+    db.finishEventReceipt(receipt.id, { status: "ambiguous", error_class: "restart_interrupted" });
   }
 }
