@@ -89,7 +89,7 @@ describe("interactive Telegram poll receipt boundary (#1221)", () => {
 import { BridgeEngine } from "../src/engine.js";
 import { TELEGRAM_SURFACE_CAPABILITIES } from "../src/platform.js";
 import { adaptTelegramUpdate, EVENT_RECEIPT_CORRELATION_PREFIX } from "../src/interactiveIngress.js";
-import { dispatchInteractivePollReceipt, recoverReceivedInteractivePollReceipts } from "../src/telegramPollAdmission.js";
+import { dispatchInteractivePollReceipt, recoverReceivedInteractivePollReceipts, reportLostInteractivePollReceipts, TELEGRAM_RESTART_NOTICE } from "../src/telegramPollAdmission.js";
 import { IDLE_UPGRADE_FENCE_KEY, RolloutAdmissionError } from "../src/rolloutAdmissionGate.js";
 import { tryAdmitIdleUpgrade, releaseIdleUpgrade } from "../src/idleUpgradeAdmission.js";
 
@@ -242,4 +242,40 @@ it("keeps native received work closed until the legacy fence is released, includ
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(db.getEventReceipt(receipt.id)?.status).toBe("completed");
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("tells the sender once about a message the restart caught mid hand-off, and leaves queued work to the queue (#2109)", async () => {
+  const db = openDb(":memory:");
+  const claim = (id: number) => {
+    const { receipt } = admitInteractivePolledUpdate(db, pollKind, makeUpdate(id));
+    expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
+    return receipt.id;
+  };
+  const lost = claim(81);
+  const queued = claim(82);
+  db.enqueueMsg("telegram:interactive", "100", {
+    prompt: "instruction-82", chatId: 100, chatType: "private", userId: 42, attachments: [],
+    scheduledOccurrenceKey: EVENT_RECEIPT_CORRELATION_PREFIX + queued,
+  });
+  const notify = vi.fn(async () => undefined);
+  await reportLostInteractivePollReceipts(db, notify);
+  await reportLostInteractivePollReceipts(db, notify);
+  expect(notify.mock.calls).toEqual([[100, undefined, TELEGRAM_RESTART_NOTICE]]);
+  expect(db.getEventReceipt(lost)?.status).toBe("ambiguous");
+  expect(db.getEventReceipt(queued)?.status).toBe("dispatching");
+  // Telegram redelivering it must not run it: the sender was asked to resend.
+  expect(admitInteractivePolledUpdate(db, pollKind, makeUpdate(81)).created).toBe(false);
+  expect(db.claimEventReceiptDispatch(lost)).toBe(false);
+  db.close();
+});
+
+it("settles an old leftover hand-off without messaging anyone", async () => {
+  const db = openDb(":memory:");
+  const { receipt } = admitInteractivePolledUpdate(db, pollKind, makeUpdate(83));
+  db.claimEventReceiptDispatch(receipt.id);
+  const notify = vi.fn(async () => undefined);
+  await reportLostInteractivePollReceipts(db, notify, Date.now() + 25 * 60 * 60_000);
+  expect(notify).not.toHaveBeenCalled();
+  expect(db.getEventReceipt(receipt.id)?.status).toBe("ambiguous");
+  db.close();
 });

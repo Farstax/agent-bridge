@@ -339,6 +339,91 @@ describe("durable independent OSS deployer handoff (#1347)", () => {
   });
 });
 
+describe("the release's own deployer runs the upgrade (#2109)", () => {
+  // A real archive whose manifest names the deployer it carries.
+  const release = (manifestSha = "hashlib.sha256(installer).hexdigest()") => [
+    "import io, tarfile",
+    "installer = b'#!/usr/bin/env python3\\n# deployer of the new release\\n'",
+    "stage = b'#!/usr/bin/env python3\\n# staging helper of the new release\\n'",
+    "with tarfile.open(archive, 'w:gz') as bundle:",
+    "    member = tarfile.TarInfo('scripts/agent-bridge-deploy.py'); member.size = len(installer)",
+    "    bundle.addfile(member, io.BytesIO(installer))",
+    "sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()",
+    "def with_files(path, *args):",
+    "    module.VERIFIED_MANIFESTS[sha256] = {'commit': commit, '_staging_footprint': (4096, 2, path.stat().st_size),",
+    `        'files': [{'path': 'scripts/agent-bridge-deploy.py', 'sha256': ${manifestSha}}]}`,
+    "    return (commit, sha256, None)",
+    "module.validate_archive = with_files",
+    "identity = commit + '-' + sha256",
+    "directory = root / 'handoffs' / identity",
+  ];
+
+  it("starts the verified deployer from the accepted release", () => {
+    const result = probe([
+      ...release(),
+      "module.accept_handoff(archive, None, None)",
+      "staged = directory / 'agent-bridge-deploy.py'",
+      "assert staged.read_bytes() == installer and staged.stat().st_mode & 0o777 == 0o700",
+      "assert calls[0][calls[0].index('/usr/bin/python3') + 1] == str(staged)",
+      "assert module.resume_pending_handoff() != 'none'",
+      "assert calls[-1][calls[-1].index('/usr/bin/python3') + 1] == str(staged)",
+      "print('checked')",
+    ].join("\n"));
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("checked");
+  });
+
+  it("refuses a deployer that does not match the release manifest", () => {
+    const result = probe([
+      ...release("'0' * 64"),
+      "try:",
+      "    module.accept_handoff(archive, None, None)",
+      "    raise AssertionError('unverified deployer accepted')",
+      "except RuntimeError as error:",
+      "    assert 'does not match its manifest' in str(error)",
+      "assert not calls and not (directory / 'agent-bridge-deploy.py').exists()",
+      "print('checked')",
+    ].join("\n"));
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("checked");
+  });
+
+  it.each(["accepted", "deferred", "failed"])("updates the installed deployer and staging helper only after acceptance (%s)", (outcome) => {
+    const result = probe([
+      ...release(),
+      "module.accept_handoff(archive, None, None)",
+      "installed = root / 'installed'",
+      "targets = [installed / destination.lstrip('/') for _, destination, _ in module.BOOTSTRAP_REFRESH_MAP]",
+      "for target in targets:",
+      "    target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(b'old'); target.chmod(0o700)",
+      "source = root / 'releases' / commit / 'scripts'; source.mkdir(parents=True)",
+      "(source / 'agent-bridge-deploy.py').write_bytes(installer)",
+      "(source / 'release-stage.py').write_bytes(stage)",
+      "config = root / 'rollout.conf'; config.write_text('environment=test\\nrelease_stage_sha256=old\\n')",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_HELPER_ROOT'] = str(installed)",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG'] = str(config)",
+      "os.environ['AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT'] = str(root / 'releases')",
+      `outcome = ${JSON.stringify(outcome)}`,
+      "def deploy(*args):",
+      "    if outcome == 'deferred': raise module.DeploymentDeferred('disk_headroom_insufficient')",
+      "    if outcome == 'failed': raise RuntimeError('rolled back')",
+      "    return 'deployed'",
+      "module.run_deployment = deploy",
+      "try: module.finish_handoff_worker(identity, directory / 'release.tar.gz', None, None)",
+      "except RuntimeError: assert outcome != 'accepted'",
+      "if outcome == 'accepted':",
+      "    assert [target.read_bytes() for target in targets] == [installer, stage]",
+      "    assert 'release_stage_sha256=' + hashlib.sha256(stage).hexdigest() in config.read_text()",
+      "else:",
+      "    assert [target.read_bytes() for target in targets] == [b'old', b'old']",
+      "    assert 'release_stage_sha256=old' in config.read_text()",
+      "print('checked')",
+    ].join("\n"));
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("checked");
+  });
+});
+
 describe("terminally failed handoff retirement", () => {
   it("refuses a replacement while a failed receipt remains unless explicitly superseded", () => {
     const result = probe([
