@@ -3333,3 +3333,65 @@ describe("outward ACP durable queue ownership", () => {
   }, 12_000);
 
 });
+
+describe("delegated work stopped by an upgrade", () => {
+  it("resumes once and still reports back to the Workstream that delegated it", async () => {
+    const f = fixture();
+    const { delegateWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const { tryAdmitIdleUpgrade, releaseIdleUpgrade } = await import("../src/idleUpgradeAdmission.js");
+    const { claimDueRunContinuation } = await import("../src/runContinuation.js");
+    const chief = new OutwardAcpSessionRepository(f.db.raw).create({ sessionId: "chief", conversationId: "acp:chief", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: chief.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    new EventStore(f.db, origin, "origin-run").admitRun("origin-run", origin.chatKey, "codex", { handle: lane, ids: [] });
+    try {
+      const task = delegateWorkstream(f.db, { runId: "origin-run", provider: "codex", lane, sessionId: chief.sessionId }, {
+        operationId: "interrupted-task", targetSessionId: f.session.sessionId, prompt: "review", resumeOn: "report",
+      });
+      f.db.updateRunCompleted("origin-run", "delegated", "origin-native");
+      f.db.unlock(lane);
+      let release!: () => void;
+      f.hold(new Promise<void>((resolve) => { release = resolve; }));
+      const draining = f.executor.drainAllQueued();
+      await waitFor(() => f.ran.length === 1);
+      const runId = (f.db.raw.prepare("SELECT run_id AS id FROM bridge_runs WHERE status = 'running'").get() as { id: string }).id;
+      const fence = tryAdmitIdleUpgrade(join(f.root, "bridge.sqlite"), process.pid, { interruptActive: true });
+      if (fence.state !== "admitted") throw new Error("expected admission");
+      const shutdown = f.executor.shutdown();
+      release();
+      await Promise.all([draining, shutdown]);
+      expect(f.db.getRun(runId).status).toBe("running");
+      f.db.reconcileControlledRollout({ reason: "interrupted_by_controlled_rollout", isProcessAlive: () => false });
+      expect(releaseIdleUpgrade(join(f.root, "bridge.sqlite"), fence.fence.token)).toBe(true);
+
+      const sessions = new OutwardAcpSessionRepository(f.db.raw);
+      const resumed: string[] = [];
+      let worker!: BridgeOutwardAcpPromptExecutor;
+      const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
+        (key, disposition) => worker.projectQueueDisposition(key, disposition));
+      worker = new BridgeOutwardAcpPromptExecutor({
+        db: f.db, providerChain: ["codex"], lookupSession: (id) => sessions.get(id),
+        createEngine: () => ({
+          executeSurfaceNeutralTurn: async (input) => {
+            resumed.push(input.chatKey);
+            recordRunOutcome(f.db, { runId: input.runId, surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.chatKey,
+              provider: "codex", status: "complete", detail: "reviewed", lock: input.laneHandle });
+            input.collect(eventType.runCompleted({ runId: input.runId, bot: "codex", chatId: String(input.chatId), chatKey: input.chatKey, text: "reviewed", sessionId: "p" }));
+            return { text: "reviewed", sessionId: "p", stopReason: "end_turn" };
+          },
+          recoverPendingQueue: (chatKey) => core.recoverPendingQueue(chatKey),
+        }),
+      });
+      await worker.drainAllQueued();
+      const wake = claimDueRunContinuation(f.db, runId, Date.now() + 15_000, { isProcessAlive: () => false });
+      await resumeOutwardOrdinaryContinuation(f.db, (id) => sessions.get(id), worker, wake!);
+      await worker.drainAllQueued();
+      expect(resumed.filter((chatKey) => chatKey === f.session.conversationId)).toHaveLength(1);
+      expect(claimDueRunContinuation(f.db, runId, Date.now() + 30_000)).toBeNull();
+      expect(f.db.getEventReceipt(task.id)?.status).toBe("completed");
+      expect(listCollaborationMessages(f.db, chief).map((message) => message.text).join("\n")).toContain("reviewed");
+      expect(listCollaborationMessages(f.db, chief)).toHaveLength(1);
+      await worker.shutdown();
+    } finally { f.cleanup(); }
+  });
+});

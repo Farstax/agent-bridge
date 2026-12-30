@@ -77,7 +77,7 @@ function deskTarget(db: Database.Database, run: InterruptedRunRow, parents: Read
     link = setting(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + id);
   }
   if (!/^[1-9][0-9]*$/.test(link)) return null;
-  const turn = new ConversationRepository(db).getAcceptedOutwardTurn(run.chatKey, run.provider, Number(link));
+  const turn = new ConversationRepository(db).getLinkedOutwardUserTurn(run.chatKey, Number(link));
   if (!turn || /^\/(?:stop|cancel|reset)(?:\s|$)/i.test(turn.text)) return null;
   return { outwardSessionId: session.id, rolloutRecoveryOnly: true, recoveryOriginalTurnId: turn.id };
 }

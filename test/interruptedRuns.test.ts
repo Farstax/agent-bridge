@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,14 @@ import {
 } from "../src/runContinuation.js";
 
 import { nativeConversationId } from "../src/conversationIdentity.js";
+import { releaseIdleUpgrade, tryAdmitIdleUpgrade } from "../src/idleUpgradeAdmission.js";
+import { BridgeEngine } from "../src/engine.js";
+import { shutdownCliProcessesAndWait } from "../src/cliSupervisor.js";
+import { BridgeOutwardAcpPromptExecutor } from "../src/acpServer/execution.js";
+import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
+import { SAFE_SURFACE_CAPABILITIES } from "../src/platform.js";
+import { buildTelegramRunContinuationTurn, requestRunContinuation, scanRunContinuations } from "../src/runContinuation.js";
+import { getBundledRolloutDb } from "./support/rolloutDbBundled.js";
 
 const paths: string[] = [];
 function setup() {
@@ -87,4 +96,150 @@ describe("armInterruptedRuns", () => {
     expect(armInterruptedRuns(db.raw)).toEqual([]);
     db.close();
   });
+});
+
+describe("an upgrade that stops a working Run", () => {
+  it("resumes it after a message that arrived while it was working, but not after a stop command", () => {
+    for (const [later, resumes] of [["And add a test", true], ["/stop", false]] as const) {
+      const db = setup();
+      const turn = deskRun(db, "run-1");
+      db.addConvTurn(chat, "user", later, "codex", { surfaceIdentity: "acp:outward" });
+      if (later === "/stop") db.setSetting(`outward-stop-fence:${chat}`, "1");
+      expect(armInterruptedRuns(db.raw)).toEqual(resumes ? ["run-1"] : []);
+      settle(db);
+      // The queued message has run by the time the resume is claimed.
+      db.addConvTurn(chat, "user", "A further request", "codex", { surfaceIdentity: "acp:outward" });
+      if (resumes) expect(acceptedRecoveryTurn(db, claim(db, "run-1")!)).toMatchObject({ id: turn });
+      else expect(claim(db, "run-1")).toBeNull();
+      db.close();
+    }
+  });
+
+  it("keeps the follow-up a continuation-started Run had already asked for", () => {
+    const db = setup();
+    const turn = deskRun(db, "run-1");
+    continued(db, "run-1", "run-2", 1);
+    requestRunContinuation(db, { ...desk, originRunId: "run-2", provider: "codex", reason: "Check the deploy", afterSeconds: 5, outwardSessionId: "session-1" });
+    expect(armInterruptedRuns(db.raw)).toEqual([]);
+    settle(db);
+    expect(claim(db, "run-2")).toMatchObject({ reason: "Check the deploy", recoveryOriginalTurnId: turn });
+    expect(claim(db, "run-2")).toBeNull();
+    db.close();
+  });
+
+  it("records the resume from the installer's arm step", () => {
+    const db = setup();
+    deskRun(db, "run-1");
+    const path = paths.at(-1)!;
+    db.close();
+    const arm = () => JSON.parse(execFileSync(process.execPath, [getBundledRolloutDb(), "arm", "--db", path], { encoding: "utf8" }));
+    expect(arm()).toEqual({ armed: 1 });
+    expect(arm()).toEqual({ armed: 0 });
+  }, 60_000);
+
+  it("leaves a stopped Desk Run running so that it is settled by the upgrade and resumed once", async () => {
+    const db = setup();
+    const path = paths.at(-1)!;
+    const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "session-1", conversationId: chat, cwd: process.cwd() });
+    let entered!: () => void;
+    const working = new Promise<void>((resolve) => { entered = resolve; });
+    let stop!: () => void;
+    const stopped = new Promise<void>((resolve) => { stop = resolve; });
+    const executor = new BridgeOutwardAcpPromptExecutor({
+      db, providerChain: ["codex"] as const, runId: () => "run-1",
+      createEngine: () => ({
+        executeSurfaceNeutralTurn: async () => { entered(); await stopped; return { text: "", sessionId: null, stopReason: "cancelled" as const }; },
+      }),
+    });
+    const running = executor.execute({ session, prompt: "Finish the change", signal: new AbortController().signal, onUpdate: () => undefined });
+    await working;
+    const fence = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
+    if (fence.state !== "admitted") throw new Error("expected admission");
+    const shutdown = executor.shutdown();
+    stop();
+    await Promise.all([running, shutdown]);
+    expect(db.getRun("run-1").status).toBe("running");
+    settle(db);
+    expect(releaseIdleUpgrade(path, fence.fence.token)).toBe(true);
+    expect(claim(db, "run-1")).toMatchObject({ state: "claimed", rolloutRecoveryOnly: true });
+    expect(claim(db, "run-1")).toBeNull();
+    db.close();
+  });
+
+  it.each([
+    ["resumes a chat's first Run once, in a new provider session, without a contradicting notice", true, false],
+    ["resumes a Run started from the queue once, without calling it abandoned or replaying it", true, true],
+    ["does not resume for a sender who has since been removed", false, false],
+  ])("%s", async (_name, allowed, queued) => {
+    const db = setup();
+    const path = paths.at(-1)!;
+    const chatKey = "12345";
+    const said: string[] = [];
+    const calls: Array<{ prompt: string; sessionId: string | null }> = [];
+    let entered!: () => void;
+    const working = new Promise<void>((resolve) => { entered = resolve; });
+    let kill!: (error: Error) => void;
+    const engine = (allowedUserIds: string[]) => new BridgeEngine({
+      kind: "codex", surfaceIdentity: "telegram:interactive", botConfig: { command: "codex", modelPreference: ["m"] },
+      allowedUserIds: new Set(allowedUserIds), executionMode: "safe", pollIntervalMs: 1000, workingDir: process.cwd(),
+      hooks: { onCommand: async (command) => command === "/help" ? { text: "help" } : null },
+    }, db, {
+      capabilities: SAFE_SURFACE_CAPABILITIES,
+      async sendMessage(body: { text?: string }) { said.push(body.text ?? ""); return {}; }, async editMessageText() { return {}; },
+      async sendChatAction() { return {}; }, async answerCallbackQuery() { return {}; }, async setMyCommands() { return {}; },
+      async sendDocument() {}, async sendPhoto() {},
+    }, {
+      runProviderInvocation: async (_provider, _invocation, _cwd, _options, request) => {
+        calls.push({ prompt: request.prompt, sessionId: request.sessionId });
+        if (calls.length > 1) return { text: "finished", sessionId: "s2", stopReason: "end_turn" as const };
+        entered();
+        return new Promise<never>((_resolve, reject) => { kill = reject; });
+      },
+    });
+    const turn = (messageId: string, text: string) => ({
+      surfaceIdentity: "telegram:interactive", chatKey, actorId: chatKey, messageId, text,
+      delivery: { chatId: chatKey, chatType: "private" as const }, attachments: [],
+    });
+    vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", chatKey);
+    try {
+      const first = engine([chatKey]);
+      await first.handleInteractiveTurn(turn("1", "/help"));
+      if (queued) db.enqueueMsg("telegram:interactive", chatKey, {
+        prompt: "Finish the change", chatId: Number(chatKey), chatType: "private", userId: Number(chatKey), attachments: [],
+      });
+      const running: Promise<unknown> = queued ? first.recoverPendingQueue(chatKey)
+        : first.handleInteractiveTurn(turn("2", "Finish the change"));
+      await working;
+      const fence = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
+      if (fence.state !== "admitted") throw new Error("expected admission");
+      said.length = 0;
+      const stopping = shutdownCliProcessesAndWait();
+      kill(new Error("provider killed by the service stop"));
+      await Promise.all([running, stopping]);
+      const runId = (db.raw.prepare("SELECT run_id AS id FROM bridge_runs WHERE status = 'running'").get() as { id: string }).id;
+      settle(db);
+      expect(releaseIdleUpgrade(path, fence.fence.token)).toBe(true);
+
+      const restarted = engine(allowed ? [chatKey] : []);
+      const dispatch = async () => {
+        await restarted.recoverPendingQueues();
+        await scanRunContinuations(db, "telegram:interactive",
+          (wake) => restarted.handleInteractiveTurn(buildTelegramRunContinuationTurn(wake, chatKey)), Date.now() + 15_000);
+        await restarted.recoverPendingQueues();
+      };
+      await dispatch();
+      await dispatch();
+      expect(said.filter((text) => text !== "finished" && text !== "help")).toEqual([]);
+      expect(calls).toHaveLength(allowed ? 2 : 1);
+      expect(db.pendingMsgCount("telegram:interactive", chatKey)).toBe(0);
+      if (allowed) {
+        expect(calls[1].sessionId).toBeNull();
+        expect(calls[1].prompt).toContain("Before acting, inspect");
+      }
+      expect(db.getRun(runId)).toMatchObject({ status: "failed", error: "interrupted_by_controlled_rollout" });
+    } finally {
+      vi.unstubAllEnvs();
+      db.close();
+    }
+  }, 30_000);
 });

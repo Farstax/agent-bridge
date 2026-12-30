@@ -1123,7 +1123,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       lane, runId, pendingIds: queued ? [queued.id] : [],
       correlationKeys,
       claimToken: input.ordinaryResume?.claimToken, terminal, stopped,
-      project, projectDeferred,
+      project, projectDeferred, interrupted: () => this.closing,
       retainedArtifacts: retainedArtifactEvidence,
       // A capacity wait keeps its original deferred receipt; a direct wake has none.
       projectReceipt: (key, disposition) => { if (key === idempotencyKey) this.projectQueueDisposition(key, disposition); },
@@ -1526,6 +1526,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
           clearSetting(db, OUTWARD_RUN_ACCEPTED_TURN_PREFIX + runId);
         }
       });
+      if (settled.kind === "held") return { stopReason: "cancelled" };
       if (settled.kind !== "terminal") throw new Error("outward ACP terminal Run state was not persisted");
       cancelled = settled.status === "cancelled";
       if (cancelled) {
@@ -1645,6 +1646,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
             await retainOutwardAcpAttachmentsForWait(input.session.cwd, input.attachments ?? [], continuationId, queued?.retainedId ?? undefined);
           }
           disposition = settleFailure(true);
+          if (disposition.kind === "held") return { stopReason: "cancelled" };
         } catch (persistError) {
           settleFailure(false, EventStore.mayDeferCapacity(db, runId, capacity)
             ? "The agent could not schedule a provider-capacity retry. Inspect prior results before continuing."

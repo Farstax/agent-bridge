@@ -43,7 +43,7 @@ afterEach(() => {
 });
 
 describe("controlled self-rollout continuation recovery (issue #964)", () => {
-  it("preserves continuation across controlled rollout and dispatches post-rollout verification", async () => {
+  it("preserves continuation across controlled rollout and dispatches the outstanding work", async () => {
     const { db, path } = setup();
     const runId = "rollout-run-1";
     const surfaceIdentity = "telegram:interactive";
@@ -87,11 +87,8 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
     const dispatch = vi.fn(async (claimed) => {
       const turn = buildTelegramRunContinuationTurn(claimed, "actor-1");
       expect(turn.text).toContain("Deploy of release-2026.10.10-1 was started");
-      expect(turn.text).toContain("[Agent Bridge post-rollout verification]");
-      expect(turn.text).toContain("read-only verification of current service health");
-      expect(turn.text).not.toContain("continue the original objective");
-      expect(turn.executionMode).toBe("safe");
-      expect(turn.verificationOnly).toBe(true);
+      expect(turn.text).toContain("Before acting, inspect");
+      expect(turn.executionMode).toBeUndefined();
       expect(turn.queueOnly).toBe(true);
       admitSuccessor(restartedDb, claimed);
     });
@@ -236,7 +233,7 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
     db.close();
   });
 
-  it("reuses the only pending agent wake and never arms an ambiguous accepted user turn", () => {
+  it("reuses the only pending agent wake and arms a Run that has a later message waiting", () => {
     const { db, path } = setup("interactive");
     const workstream = "two-input-workstream";
     db.raw.prepare("INSERT INTO outward_acp_sessions (session_id, conversation_id, cwd) VALUES (?, ?, ?)")
@@ -275,7 +272,8 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
     const admitted2 = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
     expect(admitted2.state).toBe("admitted");
     if (admitted2.state !== "admitted") throw new Error("expected admission");
-    expect(listRunContinuations(db, "acp:outward")).toHaveLength(1);
+    expect(listRunContinuations(db, "acp:outward").find((wake) => wake.id === "ambiguous-run"))
+      .toMatchObject({ recoveryOriginalTurnId: first });
     expect(releaseIdleUpgrade(path, admitted2.fence.token)).toBe(true);
     db.close();
   });
@@ -679,7 +677,7 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
     db.close();
   });
 
-  it("enforces verification-only read-only turn contract and suppresses mutation instructions for rollout continuations", () => {
+  it("gives rollout continuations an inspection-first instruction to finish the outstanding work", () => {
     const rolloutContinuation = {
       version: 1 as const,
       id: "rollout-turn-test",
@@ -706,27 +704,18 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
 
     // Telegram turn
     const telegramTurn = buildTelegramRunContinuationTurn(rolloutContinuation, "actor-1");
-    expect(telegramTurn.text).toContain("[Agent Bridge post-rollout verification]");
-    expect(telegramTurn.text).toContain("Perform bounded read-only verification of current service health");
-    expect(telegramTurn.text).toContain("Do not repeat completed side effects, apply mutations, or replay previous operations.");
-    expect(telegramTurn.text).not.toContain("continue the original objective");
-    expect(telegramTurn.executionMode).toBe("safe");
-    expect(telegramTurn.verificationOnly).toBe(true);
-    expect(telegramTurn.queueOnly).toBe(true);
-
     // Discord turn
-    const discordContinuation = {
+    const discordTurn = buildDiscordRunContinuationTurn({
       ...rolloutContinuation,
       surfaceIdentity: "discord:guild-1",
       delivery: { chatId: "1234567890", chatType: "channel" },
-    };
-    const discordTurn = buildDiscordRunContinuationTurn(discordContinuation, "actor-2");
-    expect(discordTurn.text).toContain("[Agent Bridge post-rollout verification]");
-    expect(discordTurn.text).toContain("Perform bounded read-only verification of current service health");
-    expect(discordTurn.text).toContain("Do not repeat completed side effects, apply mutations, or replay previous operations.");
-    expect(discordTurn.text).not.toContain("continue the original objective");
-    expect(discordTurn.executionMode).toBe("safe");
-    expect(discordTurn.verificationOnly).toBe(true);
-    expect(discordTurn.queueOnly).toBe(true);
+    }, "actor-2");
+    for (const turn of [telegramTurn, discordTurn]) {
+      expect(turn.text).toContain("Before acting, inspect");
+      expect(turn.text).toContain("Do not replay the previous mutating request");
+      expect(turn.text).toContain("Continue only the outstanding authorised work");
+      expect(turn.executionMode).toBeUndefined();
+      expect(turn.queueOnly).toBe(true);
+    }
   });
 });

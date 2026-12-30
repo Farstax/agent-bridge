@@ -17,12 +17,13 @@ import { assertDatabaseForeignKeyIntegrity } from "../src/db/roleAssignmentsMigr
 import { applyRoleSchema, canonicalSchemaTablesForRole, type DatabaseRole } from "../src/db/schemaContract.js";
 import { isolateRecoveryCopyDatabase } from "../src/db/recoveryCopyIsolation.js";
 import { sha256File } from "../src/fileDigest.js";
+import { armInterruptedRuns } from "../src/interruptedRuns.js";
 import { reconcileContainedLegacyCapacityClaims, reconcileContainedMixedCollaboration } from "../src/idleUpgradeAdmission.js";
 
 /** The active database roles. */
 const VALID_ROLES = new Set(["shared", "discord", "health", "interactive", "slack"]);
 
-type Mode = "inspect" | "checkpoint" | "prune" | "compact" | "migrate" | "validate" | "reconcile" | "growth" | "relocate" | "bootstrap" | "isolate-recovery-copy";
+type Mode = "inspect" | "checkpoint" | "prune" | "compact" | "migrate" | "validate" | "reconcile" | "arm" | "growth" | "relocate" | "bootstrap" | "isolate-recovery-copy";
 
 interface Options {
   mode: Mode;
@@ -109,8 +110,8 @@ const CURRENT_LOCK_COLUMNS = new Set([...PRE_ADMISSION_LOCK_COLUMNS, "admitted_r
 
 function parseArgs(argv: string[]): Options {
   const mode = argv.shift() as Mode | undefined;
-  if (!mode || !["inspect", "checkpoint", "prune", "compact", "migrate", "validate", "reconcile", "growth", "relocate", "isolate-recovery-copy"].includes(mode)) {
-    throw new Error("usage: rollout-db.ts <inspect|checkpoint|prune|compact|migrate|validate|reconcile|isolate-recovery-copy> --db PATH [--offline-staged] [options]");
+  if (!mode || !["inspect", "checkpoint", "prune", "compact", "migrate", "validate", "reconcile", "arm", "growth", "relocate", "isolate-recovery-copy"].includes(mode)) {
+    throw new Error("usage: rollout-db.ts <inspect|checkpoint|prune|compact|migrate|validate|reconcile|arm|isolate-recovery-copy> --db PATH [--offline-staged] [options]");
   }
   const databases: string[] = [];
   let evidencePath: string | null = null;
@@ -1247,6 +1248,20 @@ async function main(): Promise<void> {
     const legacyQueues = evidence.reduce((sum, database) => sum + database.legacyQueueCount, 0);
     if (legacyQueues !== 0) throw new Error(`legacy queue count is nonzero: ${legacyQueues}`);
     writeEvidence(options.evidencePath, options.mode, evidence);
+    return;
+  }
+  if (options.mode === "arm") {
+    // Candidate code on the previous release's schema, so no schema check.
+    let armed = 0;
+    for (const path of options.databases) {
+      const raw = new Database(path, { fileMustExist: true });
+      try {
+        raw.pragma("foreign_keys = ON");
+        armed += raw.transaction(() => raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_runs'").get()
+          ? armInterruptedRuns(raw).length : 0).immediate();
+      } finally { raw.close(); }
+    }
+    console.log(JSON.stringify({ armed }));
     return;
   }
   if (options.mode === "reconcile") {

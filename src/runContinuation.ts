@@ -363,11 +363,13 @@ function reconcileLinkedCapacitySuccessor(db: BridgeDb, wait: RunContinuation, n
   settleCollaborationWake(db, wait, state, failure ? `successor Run ${failure}; inspect before re-execution` : undefined);
 }
 
-/** Accept only one exact persisted user turn with no later instructions. */
+/** The accepted turn an interrupted Run was working on. A later message queues
+ * behind it and does not withdraw it; Stop, cancel and reset do. */
 export function acceptedRecoveryTurn(db: BridgeDb, wake: Pick<RunContinuation,
   "surfaceIdentity" | "chatKey" | "provider" | "recoveryOriginalTurnId">): { id: number; text: string } | null {
   if (!wake.recoveryOriginalTurnId || wake.surfaceIdentity !== "acp:outward") return null;
-  return db.getAcceptedOutwardTurn(wake.chatKey, wake.provider, wake.recoveryOriginalTurnId);
+  const turn = db.getLinkedOutwardUserTurn(wake.chatKey, wake.recoveryOriginalTurnId);
+  return turn && !isAbortCommand(turn.text) ? turn : null;
 }
 
 /**
@@ -444,6 +446,11 @@ export function settleCollaborationTask(
 ): void {
   if (receipt.source !== "workstream-collaboration") return;
   const run = runId ? db.getRun(runId) : null;
+  // An upgrade stopped this Run and its resume is still owed, so the task stays open.
+  if (status === "failed" && run?.error === "interrupted_by_controlled_rollout") {
+    const resume = parse(db.getSetting(key(runId!)) ?? "");
+    if (resume?.state === "pending" || resume?.state === "claimed") return;
+  }
   if (status === "done" && run?.outcome_status === "continue") {
     const wake = parse(db.getSetting(key(runId!)) ?? "");
     if (wake && !wake.capacityWait && wake.originRunId === runId &&
@@ -535,8 +542,10 @@ export function acceptedContinuationObjective(db: BridgeDb, wake: RunContinuatio
   const link = runId ? db.getSetting(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + runId) : null;
   if (!link || !/^[1-9][0-9]*$/.test(link)) return null;
   const turn = db.getLinkedOutwardUserTurn(wake.chatKey, Number(link));
-  return turn && !/^\/(?:stop|cancel|reset)(?:\s|$)/i.test(turn.text) ? turn : null;
+  return turn && !isAbortCommand(turn.text) ? turn : null;
 }
+
+const isAbortCommand = (text: string): boolean => /^\/(?:stop|cancel|reset)(?:\s|$)/i.test(text);
 
 /** Retire accepted-turn provenance once no live ordinary wake still traces to it. */
 function retireAcceptedObjectiveLink(db: BridgeDb, settled: RunContinuation): void {
@@ -546,16 +555,6 @@ function retireAcceptedObjectiveLink(db: BridgeDb, settled: RunContinuation): vo
     !wake.capacityWait && wake.chatKey === settled.chatKey && (wake.state === "pending" || wake.state === "claimed") &&
     acceptedObjectiveRunId(db, wake) === rootRunId);
   if (!live) db.raw.prepare("DELETE FROM settings WHERE key = ?").run(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + rootRunId);
-}
-
-/** Strictly attribute an interrupted Run to exactly one accepted user turn. */
-function originalAcceptedTurnId(db: BridgeDb, origin: { run_id: string },
-  wake: Pick<RunContinuation, "chatKey" | "provider">): number | null {
-  const linked = db.raw.prepare("SELECT value FROM settings WHERE key = ?")
-    .get(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + origin.run_id) as { value: string } | undefined;
-  if (!linked || !/^[1-9][0-9]*$/.test(linked.value)) return null;
-  const id = Number(linked.value);
-  return db.getAcceptedOutwardTurn(wake.chatKey, wake.provider, id)?.id ?? null;
 }
 
 /**
@@ -804,7 +803,7 @@ export function claimDueRunContinuation(
         // time and the same unique continuation record.
         const originalId = !current.rolloutRecoveryOnly && current.outwardSessionId
           && current.surfaceIdentity === "acp:outward"
-          ? originalAcceptedTurnId(db, originRun, current) : null;
+          ? acceptedContinuationObjective(db, current)?.id ?? null : null;
         const eligible = current.rolloutRecoveryOnly || originalId !== null;
         const recoveryWake: RunContinuation = originalId === null ? current
           : { ...current, rolloutRecoveryOnly: true, recoveryOriginalTurnId: originalId };
@@ -1453,22 +1452,12 @@ export class RunContinuationRunner {
   }
 }
 
-export function buildPostRolloutVerificationTurnText(reason: string): string {
-  return [
-    "[Agent Bridge post-rollout verification]",
-    "The previous service was restarted by a controlled rollout.",
-    "Perform bounded read-only verification of current service health and external state for the requested check.",
-    "Do not repeat completed side effects, apply mutations, or replay previous operations.",
-    `Verification reason: ${reason}`,
-  ].join("\n");
-}
-
 /** Shared instruction for unfinished objectives; never replay the original user request. */
 export function buildRunContinuationInstruction(continuation: RunContinuation): string {
-  if (continuation.rolloutRecoveryOnly) {
+  if (continuation.rolloutRecoveryOnly || continuation.rolloutProvenance) {
     return [
       "[Agent Bridge continuation]",
-      "A previously accepted Workstream objective has no verified final outcome.",
+      "A previously accepted objective has no verified final outcome.",
       "Before acting, inspect the conversation, current files and commits, queued work, durable receipts and any external operations.",
       "Determine what has actually completed. Do not replay the previous mutating request or duplicate external side effects.",
       "Continue only the outstanding authorised work. Report normal meaningful progress, a verified result or a genuine blocker.",
@@ -1498,7 +1487,6 @@ export function buildTelegramRunContinuationTurn(
   // parse them back out of chatKey itself.
   const delivery = continuation.delivery ?? parse(JSON.stringify(continuation))?.delivery;
   if (!delivery) throw new Error("run continuation has no Telegram delivery coordinates");
-  const isRollout = Boolean(continuation.rolloutProvenance);
   return {
     surfaceIdentity: continuation.surfaceIdentity,
     chatKey: continuation.chatKey,
@@ -1506,15 +1494,11 @@ export function buildTelegramRunContinuationTurn(
     messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
     scheduledOccurrenceKey: `${RUN_CONTINUATION_PREFIX}${continuation.id}`,
     ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
-    text: isRollout
-      ? buildPostRolloutVerificationTurnText(continuation.reason)
-      : buildRunContinuationInstruction(continuation),
+    text: buildRunContinuationInstruction(continuation),
     ...(delivery.threadId === undefined ? {} : { threadId: String(delivery.threadId) }),
     delivery,
     queueOnly: true,
     attachments: [],
-    executionMode: isRollout ? "safe" : undefined,
-    verificationOnly: isRollout ? true : undefined,
   };
 }
 
@@ -1524,7 +1508,6 @@ export function buildDiscordRunContinuationTurn(
 ): InteractiveTurnInput {
   const delivery = continuation.delivery ?? parse(JSON.stringify(continuation))?.delivery;
   if (!delivery) throw new Error("run continuation has no Discord delivery coordinates");
-  const isRollout = Boolean(continuation.rolloutProvenance);
   return {
     surfaceIdentity: continuation.surfaceIdentity,
     chatKey: continuation.chatKey,
@@ -1532,15 +1515,11 @@ export function buildDiscordRunContinuationTurn(
     messageId: `continuation:${continuation.id}${continuation.claimToken ? ":" + continuation.claimToken : ""}`,
     scheduledOccurrenceKey: `${RUN_CONTINUATION_PREFIX}${continuation.id}`,
     ...(continuation.claimToken ? { continuationClaimToken: continuation.claimToken } : {}),
-    text: isRollout
-      ? buildPostRolloutVerificationTurnText(continuation.reason)
-      : buildRunContinuationInstruction(continuation),
+    text: buildRunContinuationInstruction(continuation),
     delivery,
     surroundingContext: [],
     queueOnly: true,
     attachments: [],
-    executionMode: isRollout ? "safe" : undefined,
-    verificationOnly: isRollout ? true : undefined,
   };
 }
 

@@ -53,8 +53,6 @@ export interface InteractiveTurnInput {
   queueOnly?: boolean;
   /** Mechanical execution mode override for the turn. */
   executionMode?: "safe" | "trusted";
-  /** Whether the turn is strictly verification-only (suppressing execution contract). */
-  verificationOnly?: boolean;
 }
 
 function safeAttachmentName(value: unknown, fallback: string): string {
