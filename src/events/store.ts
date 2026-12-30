@@ -7,6 +7,7 @@ import { RunRepository } from "../repositories/runRepository.js";
 import { clearRunTelemetry, finalizeRunTelemetry } from "../runTelemetry.js";
 import type { BridgeEvent } from "./types.js";
 import type { ConversationIdentity } from "../conversationIdentity.js";
+import { rolloutAllowsNativeDispatch } from "../rolloutAdmissionGate.js";
 import { cancelOriginatingOrdinaryContinuation, listRunContinuations, requestRunContinuation, requeueContinuationAfterCapacity, settleCollaborationTask, type RequestRunContinuationInput, type RunContinuation } from "../runContinuation.js";
 import { providerCapacityWaitPolicy, type CapacityRetryOpportunity } from "../providers/capacityRetryTiming.js";
 import type { RouteableBotKind } from "../types.js";
@@ -45,6 +46,8 @@ interface AcceptedRunSettlement {
   /** Domain receipt/goal projection of the actual terminal CAS, including a prior cancellation. */
   projectTerminal?: (status: SettledStatus) => void;
   projectReceipt?: QueueProjection;
+  /** This process is shutting down, so the Run's ending is not its own. */
+  interrupted?: () => boolean;
   projectDeferred?: (wait: RunContinuation | null) => void;
   retainedArtifacts?: readonly Pick<DeskArtifact, "id" | "runId" | "mimeType" | "size">[];
 }
@@ -52,6 +55,8 @@ interface AcceptedRunSettlement {
 type AcceptedRunResult =
   /** `retained`: no Run was admitted. `fenced`: Stop or recovery owns the input. */
   | { kind: "retained" | "fenced" }
+  /** An upgrade stopped this Run: it stays running for the upgrade to resume and settle. */
+  | { kind: "held" }
   | { kind: "terminal"; status: SettledStatus }
   | { kind: "deferred"; wait: RunContinuation | null };
 
@@ -221,6 +226,8 @@ export class EventStore {
         return recordWorkstreamStateChange(db, session, () => {
           const stopReason = input.stopped?.() ?? null;
           const terminal = stopReason ? { status: "cancelled" as const, reason: stopReason } : input.terminal;
+          if (run.status === "running" && terminal.status !== "done" && stopReason !== "user"
+              && input.interrupted?.() && !rolloutAllowsNativeDispatch(db.raw)) return { kind: "held" };
           const ids = [...new Set(input.pendingIds)];
           const owned = ids.filter((id) => db.ownsPendingClaim(lane, id));
           // Only Stop may have retired this Run's accepted rows before it settled.

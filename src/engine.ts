@@ -892,7 +892,7 @@ export class BridgeEngine {
         return await this._executeAndSend({
           rawPrompt: prompt, chatId, chatKey, chatType: primaryMessage.delivery.chatType, threadId, userId, hookCtx,
           attachments, queueOnly: primaryMessage.queueOnly === true, scheduledOccurrenceKeys, preProviderScope,
-          executionMode: primaryMessage.executionMode, verificationOnly: primaryMessage.verificationOnly === true,
+          executionMode: primaryMessage.executionMode,
           ordinaryClaimToken: primaryMessage.continuationClaimToken, routing,
         });
       } finally {
@@ -1050,7 +1050,6 @@ export class BridgeEngine {
     scheduledOccurrenceKeys?: string[];
     preProviderScope?: PreProviderIngressScope | null;
     executionMode?: "safe" | "trusted";
-    verificationOnly?: boolean;
     capacityContinuation?: { id: string; claimToken: string; reconciliationUsed?: true };
     ordinaryReconciliationUsed?: true;
     ordinaryClaimToken?: string;
@@ -1060,7 +1059,7 @@ export class BridgeEngine {
       rawPrompt, chatId, chatKey, chatType, threadId, userId, hookCtx, attachments,
       drainOnCompletion = true, manageLifecycle = true, queueOnly = true,
       claimedPendingIds = [], scheduledOccurrenceKeys = [], preProviderScope = null,
-      executionMode, verificationOnly = false, capacityContinuation, ordinaryReconciliationUsed, ordinaryClaimToken, routing,
+      executionMode, capacityContinuation, ordinaryReconciliationUsed, ordinaryClaimToken, routing,
     } = input;
     let laneHandle = input.laneHandle ?? null;
     const identity = { surfaceIdentity: this.surfaceIdentity, chatKey };
@@ -1134,7 +1133,7 @@ export class BridgeEngine {
       const admit = () => this.db.runInTransaction(() => {
         if (ordinaryId && !ordinaryContinuationAdmission(this.db, identity, ordinaryId, ordinaryClaimToken)) return null;
         const policy = messageAdmissionPolicy(this.db, this.surfaceIdentity, chatKey, this.opts.busyMessageMode ?? "augment",
-          queueOnly || verificationOnly || scheduledOccurrenceKeys.some(key => requiresIndependentQueueRun(key) || key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)));
+          queueOnly || scheduledOccurrenceKeys.some(key => requiresIndependentQueueRun(key) || key.startsWith(SCHEDULED_OCCURRENCE_PREFIX)));
         const result = this.db.admitMessage(this.surfaceIdentity, chatKey, {
           prompt, chatId, threadId, chatType, userId, attachments,
           scheduledOccurrenceKey: scheduledOccurrenceKeys[0],
@@ -1238,13 +1237,14 @@ export class BridgeEngine {
           terminal,
           stopped: () => this.laneCoordinator.isAborted(executionLane) ? "user" : null,
           project: (status) => { if (status === "done") options.commitResult?.(); },
+          interrupted: isShutdownRequested,
         });
       } catch (error) {
         if (error instanceof ExecutionLockLostError) throw new LostExecutionLeaseError();
         throw error;
       }
       if (settled.kind === "fenced" && throwOnFenced) throw new LostExecutionLeaseError();
-      if (settled.kind === "terminal") runSettled = true;
+      if (settled.kind === "terminal" || settled.kind === "held") runSettled = true;
       return settled;
     };
     const fenced = () => this._isCancelling(executionLane) || !this.db.ownsLock(laneHandle!);
@@ -1322,13 +1322,14 @@ export class BridgeEngine {
       });
       const result = await this._executeAndDeliverTurn({
         prompt, sessionId, chatId, chatKey, threadId, attachments, laneHandle, runId, eventContext, collect,
-        executionCapacity: lease, executionMode, verificationOnly, turn,
+        executionCapacity: lease, executionMode, turn,
         providerPrompt: augmentContext
           ? prependAugmentContinuation(augmentContext.activePrompt, prompt)
           : capacityContinuation || reconciliation.requiresInspection ? prependProviderFallbackContinuation(prompt) : undefined,
-        requireBoundProviderSession: Boolean(ordinaryId && !verificationOnly || taskExecution?.resumeProvider),
+        // A first Run in a chat may have saved no provider session before an upgrade stopped it.
+        requireBoundProviderSession: Boolean(ordinaryId && !ordinaryWake?.rolloutProvenance || taskExecution?.resumeProvider),
         taskSelection, collaborationAuthorised: collaborationKey ? collaborationAuthorised : undefined,
-        routing: verificationOnly ? undefined : routing,
+        routing,
         commitDeliveredResult: (result, provider) => {
           try {
             settle({ status: "done", store }, { commitResult: () => this._commitResultState(laneHandle!, turn, result, runId, provider, bindingChatKey) });
@@ -1449,6 +1450,8 @@ export class BridgeEngine {
           } : undefined,
         },
       });
+      // The resume answers for this Run, so say nothing that would contradict it.
+      if (disposition.kind === "held") return outcome = "deferred";
       if (disposition.kind === "deferred") {
         capacityPendingHeld = claimedPendingIds.length === 0;
         if (disposition.wait && retry && claimCapacityWaitNotice(this.db, disposition.wait.id)) {
@@ -1563,7 +1566,6 @@ export class BridgeEngine {
     executionCapacity?: RunExecutionCapacity;
     turn: SteeredTurn;
     executionMode?: "safe" | "trusted";
-    verificationOnly?: boolean;
     requireBoundProviderSession?: boolean;
     taskSelection?: SurfaceNeutralTurnInput["taskSelection"];
     collaborationAuthorised?: () => boolean;
@@ -1627,7 +1629,6 @@ export class BridgeEngine {
                     executionCapacityClaim: turn.executionCapacityClaim,
                     onProviderExecutionSettled: turn.onProviderExecutionSettled,
                     executionMode: input.executionMode,
-                    verificationOnly: input.verificationOnly,
                     requireBoundProviderSession: turn.requireBoundProviderSession,
                     taskSelection: turn.taskSelection,
                     collaborationAuthorised: input.collaborationAuthorised,
@@ -1940,7 +1941,10 @@ export class BridgeEngine {
           for (const row of claimed) this.db.releasePendingClaim(handle, row.id);
           for (const { row, disposition } of admitted.retired) {
             deleteQueuedAttachments(row.attachments);
-            if (disposition.status !== "done") void this.sendText(row.chatId, {
+            // A Run an upgrade stopped is resumed, so do not also call it abandoned.
+            if (disposition.status !== "done" && !(disposition.status === "failed" && disposition.reason === "interrupted_by_controlled_rollout"
+              && listRunContinuations(this.db, this.surfaceIdentity).some(wake => wake.originRunId === disposition.runId
+                && ["pending", "claimed", "completed"].includes(wake.state)))) void this.sendText(row.chatId, {
               text: disposition.status === "uncertain"
                 ? "I could not confirm whether your added instruction reached the running task, so it was not sent again. Check the result before repeating it."
                 : "A previously admitted request was interrupted or failed. Its outcome cannot be safely retried automatically. Inspect prior results before repeating work.",
@@ -2127,7 +2131,6 @@ export class BridgeEngine {
       laneHandle: next.laneHandle, drainOnCompletion: false, manageLifecycle: !next.laneLifecycleManaged,
       claimedPendingIds: next.pendingIds ?? [next.id],
       scheduledOccurrenceKeys: next.scheduledOccurrenceKeys ?? (next.scheduledOccurrenceKey ? [next.scheduledOccurrenceKey] : []),
-      executionMode: wake?.rolloutProvenance ? "safe" : undefined, verificationOnly: Boolean(wake?.rolloutProvenance),
       capacityContinuation: next.capacityContinuation, ordinaryClaimToken: next.ordinaryWake?.claimToken, routing,
       ordinaryReconciliationUsed: next.ordinaryWake?.wake.reconciliationUsed,
     });
@@ -2571,7 +2574,6 @@ export class BridgeEngine {
 
     const logFile: string | null = null;
     const executionMode = (body as { executionMode?: "safe" | "trusted" }).executionMode ?? this.opts.executionMode;
-    const isVerificationOnly = (body as { verificationOnly?: boolean }).verificationOnly === true;
     const ordinaryWorkstreamId = this.surfaceIdentity === "acp:outward"
       ? (body as { ordinaryWorkstreamId?: string }).ordinaryWorkstreamId : undefined;
     const contextWorkstreamId = this.surfaceIdentity === "acp:outward"
@@ -2602,14 +2604,14 @@ export class BridgeEngine {
     // The outward adapter can create a fresh Engine for each attempt. Only
     // already-settled Runs for this exact native binding prove a full seed.
     const trackExecutionContract = runId !== null && authorisedOutcome
-      && this.kind !== "autonomous" && !isVerificationOnly && !selection?.sessionChatKey;
+      && this.kind !== "autonomous" && !selection?.sessionChatKey;
     const compactExecutionContract = Boolean(trackExecutionContract && nativeSessionMode === "resume" && sessionId
       && compactExecutionContractEnabled() && canUseExecutionReminder(
       this.db.contiguousSessionRunTelemetry({ surfaceIdentity: this.surfaceIdentity, chatKey: bindingChatKey },
         executionKind, sessionId),
     ));
     // Read-only verification turns get no scratch helper: its write and clear are mutations.
-    const promptForCli = await this._buildPromptForCli(chatKey, prompt, nativeSessionMode, model, runId, executionKind, chatId, threadId, isVerificationOnly ? undefined : laneHandle, authorisedOutcome && !isVerificationOnly && this.kind !== "autonomous" && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath), ordinaryWorkstreamId, contextWorkstreamId, selection, compactExecutionContract);
+    const promptForCli = await this._buildPromptForCli(chatKey, prompt, nativeSessionMode, model, runId, executionKind, chatId, threadId, laneHandle, authorisedOutcome && this.kind !== "autonomous" && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath), ordinaryWorkstreamId, contextWorkstreamId, selection, compactExecutionContract);
     const invocation = buildCliInvocation({
       bot: executionKind,
       command: this.opts.botConfig.command,
@@ -2629,7 +2631,7 @@ export class BridgeEngine {
       // their Goal/Episode/Cycle authority contract and must not also
       // receive operator delegation posture. Post-rollout verification turns
       // are strictly read-only and must never receive mutation instructions.
-      includeExecutionContract: !isVerificationOnly && this.kind !== "autonomous",
+      includeExecutionContract: this.kind !== "autonomous",
       compactExecutionContract,
     });
     const executionLane = this._executionLane(chatKey);
@@ -2767,7 +2769,7 @@ export class BridgeEngine {
       // Run missing its outcome gets one *additional prompt within the same
       // admitted Run/session*. Reuse this output directory: re-entering the
       // entire execute/deliver path would lose files and the original answer.
-      const eligibleOutcome = runId !== null && !isVerificationOnly && this.kind !== "autonomous"
+      const eligibleOutcome = runId !== null && this.kind !== "autonomous"
         && authorisedOutcome && dispositionEligible && Boolean(this.opts.fullConfig?.dbPath);
       const primaryOutcome = eligibleOutcome ? readRunOutcome(this.db, runId!) : null;
       const outcomeMissingAtPrimaryEnd = promptForCli.contextEnv?.AGENT_BRIDGE_OUTCOME_COMMAND ? !primaryOutcome : undefined;

@@ -983,9 +983,6 @@ export class BridgeDb {
     return this.conversations.getLinkedOutwardUserTurn(chatKey, turnId);
   }
 
-  getAcceptedOutwardTurn(chatKey: string, provider: string, turnId: number): { id: number; text: string } | null {
-    return this.conversations.getAcceptedOutwardTurn(chatKey, provider, turnId);
-  }
 
   addConvTurn(chatKey: string, role: "user" | "assistant", text: string, cli?: string, provenance?: ConversationTurnProvenance, createdAt?: string): number {
     return this.conversations.addConvTurn(chatKey, role, text, cli, provenance, createdAt);
@@ -1376,7 +1373,10 @@ export class BridgeDb {
         if (rows.length !== wanted.size) return [];
       }
       // Independent operations carry their own authority and cannot be merged.
-      const boundary = rows.findIndex((row) => requiresIndependentQueueRun(row.scheduledOccurrenceKey));
+      // A routine runs as the owner, so its Run never includes a sender's message.
+      // A retained set was already admitted as one Run and stays whole.
+      const boundary = rows.findIndex((row) => requiresIndependentQueueRun(row.scheduledOccurrenceKey)
+        || (!onlyIds && row.scheduledOccurrenceKey?.startsWith(SCHEDULED_OCCURRENCE_PREFIX)));
       if (boundary >= 0) rows.splice(boundary === 0 ? 1 : boundary);
       // Coalescing must never assign another actor's input to this Run.
       const actorBoundary = rows.findIndex(row => row.userId !== rows[0]?.userId);
