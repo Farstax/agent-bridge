@@ -48,36 +48,6 @@ function continuation(id: string, state: "pending" | "claimed" | "completed"): s
 }
 
 describe("atomic generic idle-only upgrade admission (#1161)", () => {
-  it("tells the requester's own Run apart from anyone else's by the process that started the request", () => {
-    const boot = currentBootId();
-    const started = (runId: string, pid: number) => db.raw.prepare(
-      "INSERT INTO bridge_events (id, run_id, seq, type, timestamp, payload_json) VALUES (?, ?, 1, 'run.started', ?, ?)",
-    ).run(`e-${runId}`, runId, event.received_at, JSON.stringify({ process: { pid, startTicks: "77" } }));
-    const mine = [`${boot}/501/9`, `${boot}/500/77`];
-    db.insertRun("initiator", identity, "claude");
-    started("initiator", 500);
-    expect(db.acquireLock(identity.surfaceIdentity, identity.chatKey)).toBeTruthy();
-    db.enqueueMsg(identity.surfaceIdentity, identity.chatKey, { prompt: "current turn", chatId: "isolated", chatType: "acp" });
-    db.raw.prepare("UPDATE pending_messages SET state = 'claimed'").run();
-    expect(readIdleUpgradeState(path)).toBe("deferred_busy");
-    expect(readIdleUpgradeRolesState([path], mine)).toBe("initiator_only");
-    // A reused PID, another boot, or an unrelated caller is nobody's Run.
-    for (const chain of [[`${boot}/500/78`], ["00000000-0000-0000-0000-000000000000/500/77"], [`${boot}/999/77`], []]) {
-      expect(readIdleUpgradeRolesState([path], chain)).toBe("deferred_busy");
-    }
-    expect(tryAdmitIdleUpgrade(path)).toEqual(expect.objectContaining({ state: "deferred_busy" }));
-
-    const other = { surfaceIdentity: "acp:outward", chatKey: "someone-else" };
-    db.insertRun("other", other, "claude");
-    started("other", 600);
-    expect(readIdleUpgradeRolesState([path], mine)).toBe("deferred_busy");
-    // Two Runs in one ancestry identify neither.
-    expect(readIdleUpgradeRolesState([path], [...mine, `${boot}/600/77`])).toBe("deferred_busy");
-    db.raw.prepare("UPDATE bridge_runs SET status = 'done' WHERE run_id = 'other'").run();
-    expect(db.acquireLock(other.surfaceIdentity, other.chatKey)).toBeTruthy();
-    expect(readIdleUpgradeRolesState([path], mine)).toBe("deferred_busy");
-  });
-
   it("serializes the idle check with older Run, queue, capacity and receipt writers", () => {
     expect(readIdleUpgradeState(path)).toBe("idle");
     const fence = admit();
@@ -142,10 +112,8 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     expect(db.acquireLock(identity.surfaceIdentity, identity.chatKey)).not.toBeNull();
     db.raw.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("run-continuation:v1:c1", continuation("c1", "claimed"));
     expect(tryAdmitIdleUpgrade(path)).toEqual({ state: "deferred_busy" });
-    // Transient dispatch/capacity states are not reconciled by a controlled rollout: they still defer.
+    // A hand-off in progress does not defer either: the stop settles it.
     db.raw.prepare("INSERT INTO settings (key, value) VALUES (?, ?)").run("outward-queue-reservation:x", "{}");
-    expect(tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true })).toEqual({ state: "deferred_busy", reason: "outward_reservation" });
-    db.raw.prepare("DELETE FROM settings WHERE key = ?").run("outward-queue-reservation:x");
     const result = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
     expect(result.state).toBe("admitted");
     expect(() => db.insertRun("run-2", identity, "claude")).toThrow("agent_bridge_idle_maintenance_deferred_busy");
@@ -278,50 +246,16 @@ describe("atomic generic idle-only upgrade admission (#1161)", () => {
     },
   );
 
-  it("still defers an uncorrelated same-surface collaboration task claim", () => {
-    const receipt = db.createEventReceipt({
-      ...event, source: "workstream-collaboration", event_kind: "task",
-      event_id: "unproven", idempotency_key: "workstream-collaboration:v1:unproven",
-      authority_scope: dir,
-      payload_json: JSON.stringify({
-        source: { surfaceIdentity: identity.surfaceIdentity, chatKey: "origin", sessionId: "origin-session" },
-        destination: { ...identity, sessionId: "destination-session" },
-      }),
-    });
-    expect(db.claimEventReceiptDispatch(receipt.id)).toBe(true);
-    expect(tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true }))
-      .toEqual({ state: "deferred_busy", reason: "event_dispatch" });
-  });
-
-  it("preserves live capacity claims even after expiry, and ambiguous dispatch", () => {
-    const options = { interruptActive: true };
+  it("does not defer an interrupting upgrade to capacity claims, reservations or dispatching receipts", () => {
     const claim = db.acquireExecutionCapacity(2, "execution", "acquisition");
     expect(claim).not.toBeNull();
-    expect(tryAdmitIdleUpgrade(path, process.pid, options))
-      .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
-    // Expiry does not establish containment of a live owner.
-    db.raw.prepare("UPDATE execution_capacity_claims SET lease_expires_at = ? WHERE claim_id = ?")
-      .run("invalid-expiry", claim!.claimId);
-    expect(tryAdmitIdleUpgrade(path, process.pid, options))
-      .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
-    db.raw.prepare("UPDATE execution_capacity_claims SET lease_expires_at = ? WHERE claim_id = ?")
-      .run("2000-01-01T00:00:00.000Z", claim!.claimId);
-    expect(tryAdmitIdleUpgrade(path, process.pid, options))
-      .toEqual({ state: "deferred_busy", reason: "capacity_claim" });
-    expect(db.releaseExecutionCapacity(claim!)).toBe(true);
-
     db.setSetting("outward-queue-reservation:test", "{}");
-    expect(tryAdmitIdleUpgrade(path, process.pid, options))
-      .toEqual({ state: "deferred_busy", reason: "outward_reservation" });
-    db.raw.prepare("DELETE FROM settings WHERE key = ?").run("outward-queue-reservation:test");
-
     db.createEventReceipt(event);
-    db.raw.prepare("UPDATE event_receipts SET status = 'dispatching' WHERE idempotency_key = ?")
-      .run(event.idempotency_key);
-    expect(tryAdmitIdleUpgrade(path, process.pid, options))
-      .toEqual({ state: "deferred_busy", reason: "event_dispatch" });
-    expect(db.raw.prepare("SELECT status FROM event_receipts WHERE idempotency_key = ?")
-      .get(event.idempotency_key)).toMatchObject({ status: "dispatching" });
+    db.raw.prepare("UPDATE event_receipts SET status = 'dispatching' WHERE idempotency_key = ?").run(event.idempotency_key);
+    expect(tryAdmitIdleUpgrade(path)).toEqual({ state: "deferred_busy" });
+    const result = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
+    expect(result.state).toBe("admitted");
+    if (result.state === "admitted") expect(releaseIdleUpgrade(path, result.fence.token)).toBe(true);
   });
 
   it("retains expired legacy capacity until the guarded offline reconciliation", () => {

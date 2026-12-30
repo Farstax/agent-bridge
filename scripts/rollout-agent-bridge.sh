@@ -1308,6 +1308,10 @@ managed_offline_database_phase() (
     [[ "$boundary" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$ ]] || die "invalid managed restart boundary"
     sqlite_fence_active=0
     run_db_tool validate --restart-boundary "$boundary" --evidence - "${db_args[@]:1}" > "$artifact_dir/post-start-evidence.json" || return 1
+  elif [[ "$phase" == arm ]]; then
+    run_db_tool arm "${db_args[@]}" > "$artifact_dir/arm-evidence.json" || return 1
+  elif [[ "$phase" == settle ]]; then
+    run_db_tool reconcile --reason interrupted_by_controlled_rollout --evidence - "${db_args[@]}" > "$artifact_dir/reconciliation-evidence.json" || return 1
   elif [[ "$phase" == checkpoint ]]; then
     run_db_tool inspect --evidence - "${db_args[@]}" > "$artifact_dir/stopped-evidence.json" || return 1
     validate_sqlite_sidecars
@@ -1318,7 +1322,6 @@ managed_offline_database_phase() (
     # of DB acceptance. The existing scheduled cleanup owns configured
     # interactive retention; do not extend the closed window to prune.
     run_db_tool migrate --evidence - "${db_args[@]}" > "$artifact_dir/migration-evidence.json" || return 1
-    run_db_tool reconcile --reason interrupted_by_controlled_rollout --evidence - "${db_args[@]}" > "$artifact_dir/reconciliation-evidence.json" || return 1
     run_db_tool validate --evidence - "${db_args[@]}" > "$artifact_dir/validation-evidence.json" || return 1
   else
     die "invalid fixed offline database phase"
@@ -1792,6 +1795,106 @@ managed_candidate_start() (
   restart_boundary="$(/usr/bin/date -u '+%Y-%m-%dT%H:%M:%S.%3NZ')"
   start_and_smoke_rollout_services >&2
   printf '%s\n' "$restart_boundary"
+)
+
+rollout_artifact_has_last_phase() {
+  local dir="$1" pattern="$2" ledger="$1/phase-ledger.log" last
+  [[ -f "$ledger" && ! -L "$ledger" && -f "$ledger.sha256" && ! -L "$ledger.sha256" ]] || return 1
+  /usr/bin/sha256sum -c "$ledger.sha256" >/dev/null 2>&1 || return 1
+  last="$(/usr/bin/grep '^phase=' "$ledger" | /usr/bin/tail -n 1 || true)"
+  [[ "$last" =~ ^phase=($pattern)\  ]]
+}
+
+rollout_artifact_is_terminal() {
+  rollout_artifact_has_last_phase "$1" 'COMPLETE|FAILED_RESTORED|PRE_BACKUP_RECOVERED'
+}
+
+remove_named_child_directory() {
+  local root="$1" name="$2" target canonical root_canonical
+  target="$root/$name"
+  [[ -d "$target" && ! -L "$target" ]] || return 1
+  canonical="$(/usr/bin/realpath -e -- "$target")"
+  root_canonical="$(/usr/bin/realpath -e -- "$root")"
+  [[ "$canonical" == "$root_canonical/$name" ]] || return 1
+  /usr/bin/rm -rf -- "$canonical"
+}
+
+# The active pointer is the only rollback baseline for this transaction.  The
+# target has already been staged and is needed for activation.  Every other
+# immutable release is disposable only when it proves its own identity and is
+# not referenced by an in-progress host-component preparation receipt.
+# A host-component preparation receipt protects its release while a rollout
+# is in progress. After acceptance only the new active release and the
+# rollback release can be activated again, so other receipts are retired and
+# their releases become reclaimable (#1100). Without this every activated
+# release kept its receipt and immutable release retention never pruned.
+retire_superseded_host_component_receipts() {
+  (( release_mode == 1 )) || return 0
+  local receipts="$release_root/.host-components-prepared" entry name retired=0
+  [[ -d "$receipts" && ! -L "$receipts" ]] || { echo "host component receipt retirement retired=0"; return 0; }
+  while IFS= read -r entry; do
+    name="$(/usr/bin/basename -- "$entry" .json)"
+    [[ "$(/usr/bin/basename -- "$entry")" == "$name.json" && "$name" =~ ^[0-9a-f]{40}$ ]] || continue
+    [[ "$name" != "$expected_commit" && "$name" != "$previous_pointer_target" ]] || continue
+    [[ -f "$entry" && ! -L "$entry" ]] || continue
+    /usr/bin/rm -f -- "$entry" || return 1
+    retired=$((retired + 1))
+  done < <(/usr/bin/find "$receipts" -mindepth 1 -maxdepth 1 -type f -name '*.json' -print | /usr/bin/sort)
+  echo "host component receipt retirement retired=${retired} retained_active=${expected_commit} retained_rollback=${previous_pointer_target}"
+}
+
+prune_immutable_release_retention() {
+  (( release_mode == 1 )) || return 0
+  local entry name manifest receipt manifest_commit unsafe_entry unsafe_owner pruned=0
+  while IFS= read -r entry; do
+    [[ -d "$entry" && ! -L "$entry" ]] || continue
+    name="$(/usr/bin/basename -- "$entry")"
+    [[ "$name" =~ ^[0-9a-f]{40}$ ]] || continue
+    [[ "$name" != "$pointer_target" && "$name" != "$expected_commit" ]] || continue
+    receipt="$release_root/.host-components-prepared/$name.json"
+    [[ ! -e "$receipt" && ! -L "$receipt" ]] || continue
+    manifest="$entry/manifest.json"
+    [[ -f "$manifest" && ! -L "$manifest" ]] || continue
+    manifest_commit="$(/usr/bin/grep -m1 -oE '"commit"[[:space:]]*:[[:space:]]*"[0-9a-f]{40}"' "$manifest" | /usr/bin/sed -E 's/.*"([0-9a-f]{40})"/\1/')"
+    [[ "$manifest_commit" == "$name" ]] || continue
+    unsafe_entry="$(/usr/bin/find "$entry" \( -type f -o -type d \) -perm /222 -print -quit)"
+    unsafe_owner="$(/usr/bin/find "$entry" \( -type f -o -type d \) ! -uid "$secure_owner_uid" -print -quit)"
+    [[ -z "$unsafe_entry" && -z "$unsafe_owner" ]] || continue
+    /usr/bin/chmod -R u+w -- "$entry" || die "failed to make immutable release removable: $name"
+    remove_named_child_directory "$release_root" "$name" || die "failed to prune unreferenced immutable release: $name"
+    local provenance="$release_root/.${name}.staging-provenance.json"
+    if [[ -e "$provenance" || -L "$provenance" ]]; then
+      [[ -f "$provenance" && ! -L "$provenance" ]] || die "unsafe staging provenance for pruned release: $name"
+      /usr/bin/rm -f -- "$provenance" || die "failed to prune provenance for immutable release: $name"
+    fi
+    pruned=$((pruned + 1))
+  done < <(/usr/bin/find "$release_root" -mindepth 1 -maxdepth 1 -type d -print | /usr/bin/sort)
+  echo "immutable release retention pruned=${pruned} retained_active=${pointer_target} retained_target=${expected_commit}"
+}
+
+# A managed acceptance keeps that release, its rollback target and that
+# transaction's backup. No transaction is pending when this runs; a legacy
+# cohort without terminal evidence is still unfinished and is preserved.
+managed_prune_retention() (
+  set -Eeuo pipefail
+  (( $# == 7 )) || die "invalid fixed retention context"
+  release_root="$1"; current_pointer="$2"; expected_commit="$3"; previous_pointer_target="$4"
+  log_dir="$5"; backup_dir="$6"; local accepted="$7" held name
+  release_mode=1; secure_owner_uid="$EUID"; pointer_target="$previous_pointer_target"
+  [[ "$(/usr/bin/readlink -- "$current_pointer")" == "$expected_commit" && -d "$release_root/$previous_pointer_target" ]] \
+    || die "retention release pins are ambiguous"
+  retire_superseded_host_component_receipts && prune_immutable_release_retention
+  [[ -d "$backup_dir/$accepted" && ! -L "$backup_dir/$accepted" ]] || die "accepted transaction backup is missing"
+  for held in "$backup_dir"/*; do
+    [[ -d "$held" && ! -L "$held" ]] || continue
+    name="$(/usr/bin/basename -- "$held")"
+    [[ "$name" != "$accepted" ]] || continue
+    if [[ "$name" =~ ^transaction-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] \
+      || { [[ "$name" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{40}$ ]] && rollout_artifact_is_terminal "$log_dir/$name"; }; then
+      remove_named_child_directory "$backup_dir" "$name" || die "failed to prune superseded backup: $name"
+      echo "rollout retention pruned_backup=$name"
+    fi
+  done
 )
 
 # Definitions only when the exact verified artifact is sourced.
@@ -2802,28 +2905,6 @@ record_phase() {
 ROLLOUT_TERMINAL_RETENTION_COUNT=1
 rollout_disk_budgets
 
-rollout_artifact_has_last_phase() {
-  local dir="$1" pattern="$2" ledger="$1/phase-ledger.log" last
-  [[ -f "$ledger" && ! -L "$ledger" && -f "$ledger.sha256" && ! -L "$ledger.sha256" ]] || return 1
-  /usr/bin/sha256sum -c "$ledger.sha256" >/dev/null 2>&1 || return 1
-  last="$(/usr/bin/grep '^phase=' "$ledger" | /usr/bin/tail -n 1 || true)"
-  [[ "$last" =~ ^phase=($pattern)\  ]]
-}
-
-rollout_artifact_is_terminal() {
-  rollout_artifact_has_last_phase "$1" 'COMPLETE|FAILED_RESTORED|PRE_BACKUP_RECOVERED'
-}
-
-remove_named_child_directory() {
-  local root="$1" name="$2" target canonical root_canonical
-  target="$root/$name"
-  [[ -d "$target" && ! -L "$target" ]] || return 1
-  canonical="$(/usr/bin/realpath -e -- "$target")"
-  root_canonical="$(/usr/bin/realpath -e -- "$root")"
-  [[ "$canonical" == "$root_canonical/$name" ]] || return 1
-  /usr/bin/rm -rf -- "$canonical"
-}
-
 prune_rollout_retention() {
   local retention_count="$ROLLOUT_TERMINAL_RETENTION_COUNT"
   [[ -n "${AGENT_BRIDGE_ROLLOUT_RETENTION_COUNT:-}" ]] && retention_count="$AGENT_BRIDGE_ROLLOUT_RETENTION_COUNT"
@@ -2898,59 +2979,6 @@ prune_rollout_retention() {
     fi
   done
   echo "rollout retention protected_ambiguous_count=${protected_count}"
-}
-
-# The active pointer is the only rollback baseline for this transaction.  The
-# target has already been staged and is needed for activation.  Every other
-# immutable release is disposable only when it proves its own identity and is
-# not referenced by an in-progress host-component preparation receipt.
-# A host-component preparation receipt protects its release while a rollout
-# is in progress. After acceptance only the new active release and the
-# rollback release can be activated again, so other receipts are retired and
-# their releases become reclaimable (#1100). Without this every activated
-# release kept its receipt and immutable release retention never pruned.
-retire_superseded_host_component_receipts() {
-  (( release_mode == 1 )) || return 0
-  local receipts="$release_root/.host-components-prepared" entry name retired=0
-  [[ -d "$receipts" && ! -L "$receipts" ]] || { echo "host component receipt retirement retired=0"; return 0; }
-  while IFS= read -r entry; do
-    name="$(/usr/bin/basename -- "$entry" .json)"
-    [[ "$(/usr/bin/basename -- "$entry")" == "$name.json" && "$name" =~ ^[0-9a-f]{40}$ ]] || continue
-    [[ "$name" != "$expected_commit" && "$name" != "$previous_pointer_target" ]] || continue
-    [[ -f "$entry" && ! -L "$entry" ]] || continue
-    /usr/bin/rm -f -- "$entry" || return 1
-    retired=$((retired + 1))
-  done < <(/usr/bin/find "$receipts" -mindepth 1 -maxdepth 1 -type f -name '*.json' -print | /usr/bin/sort)
-  echo "host component receipt retirement retired=${retired} retained_active=${expected_commit} retained_rollback=${previous_pointer_target}"
-}
-
-prune_immutable_release_retention() {
-  (( release_mode == 1 )) || return 0
-  local entry name manifest receipt manifest_commit unsafe_entry unsafe_owner pruned=0
-  while IFS= read -r entry; do
-    [[ -d "$entry" && ! -L "$entry" ]] || continue
-    name="$(/usr/bin/basename -- "$entry")"
-    [[ "$name" =~ ^[0-9a-f]{40}$ ]] || continue
-    [[ "$name" != "$pointer_target" && "$name" != "$expected_commit" ]] || continue
-    receipt="$release_root/.host-components-prepared/$name.json"
-    [[ ! -e "$receipt" && ! -L "$receipt" ]] || continue
-    manifest="$entry/manifest.json"
-    [[ -f "$manifest" && ! -L "$manifest" ]] || continue
-    manifest_commit="$(/usr/bin/grep -m1 -oE '"commit"[[:space:]]*:[[:space:]]*"[0-9a-f]{40}"' "$manifest" | /usr/bin/sed -E 's/.*"([0-9a-f]{40})"/\1/')"
-    [[ "$manifest_commit" == "$name" ]] || continue
-    unsafe_entry="$(/usr/bin/find "$entry" \( -type f -o -type d \) -perm /222 -print -quit)"
-    unsafe_owner="$(/usr/bin/find "$entry" \( -type f -o -type d \) ! -uid "$secure_owner_uid" -print -quit)"
-    [[ -z "$unsafe_entry" && -z "$unsafe_owner" ]] || continue
-    /usr/bin/chmod -R u+w -- "$entry" || die "failed to make immutable release removable: $name"
-    remove_named_child_directory "$release_root" "$name" || die "failed to prune unreferenced immutable release: $name"
-    local provenance="$release_root/.${name}.staging-provenance.json"
-    if [[ -e "$provenance" || -L "$provenance" ]]; then
-      [[ -f "$provenance" && ! -L "$provenance" ]] || die "unsafe staging provenance for pruned release: $name"
-      /usr/bin/rm -f -- "$provenance" || die "failed to prune provenance for immutable release: $name"
-    fi
-    pruned=$((pruned + 1))
-  done < <(/usr/bin/find "$release_root" -mindepth 1 -maxdepth 1 -type d -print | /usr/bin/sort)
-  echo "immutable release retention pruned=${pruned} retained_active=${pointer_target} retained_target=${expected_commit}"
 }
 
 prune_host_component_retention() {

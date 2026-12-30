@@ -6,8 +6,10 @@ import { rolloutAllowsNativeDispatch, isRolloutAdmissionRefusal } from "./rollou
  */
 import type { BridgeDb, EventReceipt } from "./db.js";
 import type { BotKind, TelegramUpdate } from "./types.js";
+import { EVENT_RECEIPT_CORRELATION_PREFIX, eventReceiptIds } from "./interactiveIngress.js";
 
 export const INTERACTIVE_POLL_RECEIPT_SOURCE = "telegram";
+export const TELEGRAM_RESTART_NOTICE = "Agent Bridge restarted while handling this message and could not confirm it finished. It was not re-run. Send it again if you still need it.";
 
 export function admitInteractivePolledUpdate(
   db: BridgeDb,
@@ -95,5 +97,34 @@ export async function recoverReceivedInteractivePollReceipts(
   for (const receipt of db.listEventReceipts(INTERACTIVE_POLL_RECEIPT_SOURCE, ["received"])) {
     if (!rolloutAllowsNativeDispatch(db.raw)) return;
     await dispatchInteractivePollReceipt(db, receipt, processUpdate);
+  }
+}
+
+/**
+ * Startup only, before this process dispatches anything: a claimed receipt with
+ * no Run and no queued row lost its owner mid hand-off. It may have had effects,
+ * so it is never re-run; the sender is told. Linked or queued work is left to
+ * its own Run and queue owners.
+ */
+export async function reportLostInteractivePollReceipts(
+  db: BridgeDb,
+  notify: (chatId: number, threadId: number | undefined, text: string) => Promise<unknown>,
+  nowMs = Date.now(),
+): Promise<void> {
+  const queued = new Set((db.raw.prepare("SELECT scheduled_occurrence_key AS key FROM pending_messages WHERE scheduled_occurrence_key LIKE ?")
+    .all(`${EVENT_RECEIPT_CORRELATION_PREFIX}%`) as Array<{ key: string }>).flatMap((row) => eventReceiptIds(row.key)));
+  for (const receipt of db.listEventReceipts(INTERACTIVE_POLL_RECEIPT_SOURCE, ["dispatching"])) {
+    if (receipt.run_id || queued.has(receipt.id)) continue;
+    db.finishEventReceipt(receipt.id, { status: "ambiguous", error_class: "restart_interrupted" });
+    // Old leftovers are settled quietly.
+    if (nowMs - Date.parse(receipt.received_at) > 24 * 60 * 60_000) continue;
+    let message: TelegramUpdate["message"];
+    try {
+      const update = JSON.parse(receipt.payload_json) as TelegramUpdate;
+      message = update.message ?? update.callback_query?.message;
+    } catch { continue; }
+    if (message?.chat?.id === undefined) continue;
+    await notify(message.chat.id, message.message_thread_id, TELEGRAM_RESTART_NOTICE)
+      .catch((error) => console.error("[interactive] restart notice failed", error));
   }
 }

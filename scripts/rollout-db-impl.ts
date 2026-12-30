@@ -1257,8 +1257,12 @@ async function main(): Promise<void> {
       const raw = new Database(path, { fileMustExist: true });
       try {
         raw.pragma("foreign_keys = ON");
-        armed += raw.transaction(() => raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_runs'").get()
-          ? armInterruptedRuns(raw).length : 0).immediate();
+        armed += raw.transaction(() => {
+          if (!raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bridge_runs'").get()) return 0;
+          // Every writer is stopped, so a hand-off reservation has no owner.
+          raw.prepare("DELETE FROM settings WHERE key LIKE 'outward-queue-reservation:%'").run();
+          return armInterruptedRuns(raw).length;
+        }).immediate();
       } finally { raw.close(); }
     }
     console.log(JSON.stringify({ armed }));

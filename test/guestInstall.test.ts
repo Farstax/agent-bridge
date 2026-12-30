@@ -28,16 +28,16 @@ describe("small guest installer command boundary", () => {
 describe("guest transaction crash boundaries with temporary files and real SQLite", () => {
   it.each([
     "normal", "legacy_normal", "legacy_health_failure", "health_failure", "migration_failure",
-    "busy", "racing_run", "holder", "same_version", "recover_while_locked", "recover_locked_pending",
+    "legacy_fence", "racing_fence", "holder", "same_version", "recover_while_locked", "recover_locked_pending",
     "kill_publish:draining", "kill_stop", "kill_contain", "kill_publish:contained",
     "kill_run_db:checkpoint", "kill_backup", "kill_publish:backed_up", "kill_run_db:migrate",
-    "kill_run_db:reconcile", "kill_run_db:validate", "kill_activate", "kill_publish:verifying",
+    "kill_run_db:arm", "kill_run_db:reconcile", "kill_run_db:validate", "kill_activate", "kill_publish:verifying",
     "kill_unfence", "kill_start_units", "kill_health", "kill_probe", "kill_publish:accepted",
     "double_recovery", "two_failed_upgrades", "unknown_containment",
     "database_metadata", "database_metadata_unknown", "database_metadata_symlink", "database_metadata_public", "dropin_idempotent",
     "stage_env_defaults", "environment_no_clobber",
     "nonempty_wal", "unsafe_wal", "hardlink_wal", "unfenced_wal", "backup_reason",
-    "legacy_env_success", "legacy_env_health_failure", "legacy_env_refused", "legacy_env_invalid", "legacy_env_busy", "legacy_env_kill_activate",
+    "legacy_env_success", "legacy_env_health_failure", "legacy_env_refused", "legacy_env_invalid", "legacy_env_kill_activate",
   ])("preserves the previous data unless accepted: %s", (scenario) => {
     const result = spawnSync("python3", ["-I", "-B", resolve("test/support/guestInstallFixture.py"), installer, scenario], {
       encoding: "utf8", timeout: 30_000,

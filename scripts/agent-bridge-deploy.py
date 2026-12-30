@@ -101,6 +101,13 @@ HELPER_REFRESH_MAP = (
 )
 
 
+# Converged only after a release is accepted: the files that verify the next one.
+BOOTSTRAP_REFRESH_MAP = (
+    ("scripts/agent-bridge-deploy.py", "/usr/local/sbin/agent-bridge-deploy", None),
+    ("scripts/release-stage.py", "/usr/local/libexec/agent-bridge-release-stage", "release_stage_sha256"),
+)
+
+
 def staging_module(helper: Path, expected_sha256: str | None = None):
     loader = importlib.machinery.SourceFileLoader("agent_bridge_release_stage", str(helper))
     spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -784,7 +791,8 @@ def helper_commit_fail_after() -> int:
     return value
 
 
-def refresh_privileged_helpers(release_dir: Path, config: Path, install_root: Path | None = None) -> dict[str, str]:
+def refresh_privileged_helpers(release_dir: Path, config: Path, install_root: Path | None = None,
+                               helper_map: tuple = HELPER_REFRESH_MAP) -> dict[str, str]:
     """Publish the release-owned helper cohort and its pins as one rollback
     transaction.
 
@@ -803,7 +811,7 @@ def refresh_privileged_helpers(release_dir: Path, config: Path, install_root: Pa
     mutation_started = False
     original_error: Exception | None = None
     try:
-        for relative_source, destination_str, pin_key in HELPER_REFRESH_MAP:
+        for relative_source, destination_str, pin_key in helper_map:
             source = release_dir / relative_source
             destination = Path(destination_str)
             if install_root is not None:
@@ -819,7 +827,7 @@ def refresh_privileged_helpers(release_dir: Path, config: Path, install_root: Pa
                 "pin_key": pin_key,
             })
 
-        pins = {str(item["pin_key"]): str(item["replacement_sha256"]) for item in staged}
+        pins = {str(item["pin_key"]): str(item["replacement_sha256"]) for item in staged if item["pin_key"]}
         config_backup, config_backup_sha256 = stage_snapshot(config)
         config_new, config_new_sha256 = staged_config_with_pins(config, pins)
 
@@ -1719,45 +1727,7 @@ def require_legacy_sentinel_absent(profile: dict) -> None:
     require_sentinel_absent(Path(profile["values"]["log_dir"]) / ".rollout-in-progress")
 
 
-PROCESS_INSTANCE = re.compile(r"[0-9a-f-]{36}/[1-9][0-9]{0,9}/[0-9]{1,20}")
-
-
-def calling_process_chain(proc: Path = Path("/proc")) -> list[str]:
-    # What the kernel says started this request, as <boot>/<pid>/<startTicks>.
-    # Nothing here is read from the caller's environment or arguments: the idle
-    # readback matches it against the provider process each running Run recorded.
-    chain: list[str] = []
-    try:
-        boot = (proc / "sys/kernel/random/boot_id").read_text().strip().lower()
-        pid = os.getppid()
-        while pid > 1 and len(chain) < 64:
-            fields = (proc / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
-            chain.append(f"{boot}/{pid}/{fields[19]}")
-            pid = int(fields[1])
-    except (OSError, ValueError, IndexError):
-        return []
-    return chain if all(PROCESS_INSTANCE.fullmatch(item) for item in chain) else []
-
-
-def record_initiator(directory: Path, chain: list[str]) -> None:
-    if chain:
-        write_handoff_json(directory, "initiator.json", {"processes": chain})
-    else:
-        (directory / "initiator.json").unlink(missing_ok=True)
-
-
-def read_initiator(directory: Path, production: bool) -> list[str]:
-    path = directory / "initiator.json"
-    if not path.exists():
-        return []
-    chain = json.loads(secure_file(path, production)).get("processes")
-    if not isinstance(chain, list) or len(chain) > 64:
-        return []
-    return [item for item in chain if isinstance(item, str) and PROCESS_INSTANCE.fullmatch(item)]
-
-
-def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: float,
-                          initiator: list[str] | None = None) -> tuple[int, dict]:
+def managed_idle_readback(owner, previous: str) -> tuple[int, dict]:
     # Actual previous artifact status owner only. No acquire, release,
     # interrupt-active or recovery command and no root descriptors in runtime.
     profile = owner.profile
@@ -1779,16 +1749,11 @@ def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: fl
             raise RolloutReceiptError("managed idle readback requires root")
         runuser = str(Path(test_root) / "bin/runuser")
     args = [runuser, "--user", profile["values"]["runtime_user"], "--", profile["values"]["node_bin"],
-            str(tsx), str(tool), "status"]
-    if identities:
-        args.append("--owner-identity")
-    for process in initiator or []:
-        # A previous release without this flag ignores it and reports busy.
-        args.extend(("--initiating-process", process))
+            str(tsx), str(tool), "status", "--owner-identity"]
     for database in profile["databases"]:
         args.extend(("--db", database))
     try:
-        result = subprocess.run(args, env=environment, check=False, capture_output=True, timeout=timeout)
+        result = subprocess.run(args, env=environment, check=False, capture_output=True, timeout=10)
         if not 0 < len(result.stdout) <= TRANSACTION_MAX_BYTES:
             raise RolloutReceiptError("managed drain status unverified")
         value = json.loads(result.stdout, object_pairs_hook=no_duplicate_keys)
@@ -1801,7 +1766,7 @@ def managed_idle_readback(owner, previous: str, *, identities: bool, timeout: fl
 
 def require_legacy_fences_clear(owner, previous: str) -> None:
     require_legacy_sentinel_absent(owner.profile)
-    status, value = managed_idle_readback(owner, previous, identities=True, timeout=10)
+    status, value = managed_idle_readback(owner, previous)
     expected = [{"dbPath": database, "fenced": False} for database in owner.profile["databases"]]
     if status != 0 or value != {"roles": expected}:
         raise RolloutReceiptError("legacy idle fence is present or unverified")
@@ -1867,51 +1832,6 @@ def abandon_untouched_drain(owner, receipt: dict) -> None:
     reprove_managed_effective_inventory(owner, receipt, manifest)
     require_untouched_drain(owner, receipt)
     owner.accept(previous, rolled_back=True)
-
-
-def wait_managed_drain(owner, *, budget_seconds: float = 45, poll_seconds: float = 1,
-                       initiator: list[str] | None = None, initiator_seconds: float = 600) -> None:
-    receipt = owner.read()
-    if not receipt:
-        raise RolloutReceiptError("managed drain requires closed receipt")
-    require_untouched_drain(owner, receipt)
-    if not 0 < poll_seconds <= budget_seconds <= 60:
-        raise RolloutReceiptError("invalid managed drain budget")
-    started = time.monotonic()
-    deadline = started + budget_seconds
-    initiator_deadline = started + max(initiator_seconds, budget_seconds)
-    initiator_only = False
-    while True:
-        remaining = (initiator_deadline if initiator_only else deadline) - time.monotonic()
-        if remaining <= 0:
-            raise RolloutReceiptError("managed drain status unverified")
-        # Never cut a probe down to what is left of the budget: one that times
-        # out reads as unknown and rolls back, not as the busy deferral it is.
-        status, value = managed_idle_readback(owner, receipt["previousCommit"], identities=False,
-                                              timeout=10, initiator=initiator)
-        if status == 0 and value == {"state": "idle"}:
-            return
-        if initiator and status == 75 and value == {"state": "initiator_only"}:
-            # Admission is closed, so nothing else can start. Give the
-            # requesting Run time to finish; after that the containment owner
-            # that follows stops it and reconciles it as interrupted.
-            initiator_only = True
-            if time.monotonic() + poll_seconds >= initiator_deadline:
-                print("initiating Run did not finish; containment will stop it", file=sys.stderr)
-                return
-            time.sleep(poll_seconds)
-            continue
-        initiator_only = False
-        remaining = deadline - time.monotonic()
-        if status != 75 or value != {"state": "deferred_busy"}:
-            raise RolloutReceiptError("managed drain status unverified")
-        if remaining <= poll_seconds:
-            time.sleep(max(0, remaining))
-            # Only an observed busy timeout and exact untouched/healthy old
-            # proof may reopen. Unknown status remains closed for recovery.
-            abandon_untouched_drain(owner, receipt)
-            raise DeploymentDeferred("provider_sessions_active")
-        time.sleep(poll_seconds)
 
 
 def prepare_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str) -> dict:
@@ -2091,11 +2011,13 @@ def managed_runtime_lock_fds(owner):
 
 def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boundary: str | None = None, previous: bool = False) -> None:
     receipt = owner.read()
-    required = {"checkpoint": ("contained",), "migrate": ("switching",),
+    required = {"arm": ("contained",), "settle": ("contained",),
+                "checkpoint": ("contained",), "migrate": ("switching",),
                 "inspect_previous": ("draining", "contained", "backed_up", "switching", "verifying"),
                 "post_start": ("draining", "contained", "backed_up", "verifying")}
     if (not receipt or phase not in required or receipt["phase"] not in required[phase]
-            or (phase == "inspect_previous" and not previous)
+            or (phase in ("inspect_previous", "settle") and not previous)
+            or (phase == "arm" and previous)
             or (phase == "post_start") != (boundary is not None)):
         raise RolloutReceiptError("invalid managed database phase")
     manifest = owner.private_manifest()
@@ -2131,8 +2053,9 @@ def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boun
         raise RolloutReceiptError(f"managed offline {phase} unverified")
     # Preserve actual tool evidence for later acceptance, without retaining
     # another lifecycle ledger. The backup manifest has its own digest.
-    names = {"checkpoint": ("stopped-evidence", "checkpoint-evidence"),
-             "migrate": ("migration-evidence","reconciliation-evidence","validation-evidence"),
+    names = {"arm": ("arm-evidence",), "settle": ("reconciliation-evidence",),
+             "checkpoint": ("stopped-evidence", "checkpoint-evidence"),
+             "migrate": ("migration-evidence","validation-evidence"),
              "inspect_previous": ("recovery-stopped-evidence",), "post_start": ("post-start-evidence",)}[phase]
     directory = Path(manifest["artifactDir"])
     for name in names:
@@ -2147,6 +2070,14 @@ def run_managed_offline_database_phase(owner, restore_owner, phase: str, *, boun
         finally:
             os.close(fd)
     fsync_directory(directory)
+
+
+def settle_interrupted_runs(owner, restore_owner) -> None:
+    # Before the backup, so a rollback restores the resume as well. The
+    # candidate records one resume per running Run; the previous release,
+    # whose schema still matches, then settles those Runs.
+    run_managed_offline_database_phase(owner, restore_owner, "arm")
+    run_managed_offline_database_phase(owner, restore_owner, "settle", previous=True)
 
 
 def checkpoint_managed_transaction(owner, restore_owner) -> None:
@@ -2857,6 +2788,15 @@ def recover_managed_transaction(owner) -> None:
         # Contain again, preserving original evidence; no backup invented.
         run_managed_containment(owner, manifest, helper, restore_owner, "recovery-containment-evidence.json")
         require_managed_original_modes(owner, manifest, restore_owner)
+        if receipt["phase"] == "draining":
+            owner.advance("contained")
+        if receipt["phase"] != "backed_up":
+            # Without this the restarted services would settle these Runs as
+            # crashed. Reopening the previous release matters more.
+            try:
+                settle_interrupted_runs(owner, restore_owner)
+            except RolloutReceiptError as error:
+                print(f"agent-bridge-deploy: could not record resumes: {error}", file=sys.stderr)
     receipt = owner.read()
     manifest = owner.private_manifest()
     helper, restore_owner = verified_managed_containment_helpers(owner, receipt, manifest)
@@ -2937,8 +2877,7 @@ def handoff_readback(owner, commit: str, sha256: str, production: bool) -> bool:
     return True
 
 
-def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str, *, adoption_fd: int | None = None,
-                                initiator: list[str] | None = None) -> str:
+def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_sha256: str, *, adoption_fd: int | None = None) -> str:
     # Single fixed transaction owner: an interrupted nonterminal generation
     # recovers before any new preparation, never replays migration.
     current = owner.read()
@@ -2963,16 +2902,11 @@ def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_s
         require_held_flock(adoption_fd)
     owner.begin(prepared["previousCommit"], candidate, artifact_sha256, prepared)
     try:
-        wait_managed_drain(owner, initiator=initiator)
         restore_owner = contain_managed_transaction(owner)
+        settle_interrupted_runs(owner, restore_owner)
         backup_managed_transaction(owner, restore_owner)
         boundary = migrate_and_start_managed_candidate(owner, restore_owner)
         accept_managed_started(owner, restore_owner, boundary)
-        return "deployed"
-    except DeploymentDeferred:
-        # The known busy drain owner already proved untouched old/readiness
-        # and durably reopened. Do not stop it or rewrite the acceptance.
-        raise
     except Exception:
         # Uncertain helper/descendant outcomes leave via SystemExit and
         # become recovery work for the exact collected successor instead.
@@ -2981,6 +2915,28 @@ def execute_managed_transaction(owner, archive: Path, candidate: str, artifact_s
             raise
         recover_managed_transaction(owner)
         return "rolled_back"
+    prune_after_acceptance(owner, prepared["previousCommit"], candidate)
+    return "deployed"
+
+
+def prune_after_acceptance(owner, previous: str, candidate: str) -> None:
+    # Only the protected host: a guest's releases and backups are Platform's.
+    # The release is already accepted, so nothing here may change the result.
+    try:
+        profile = owner.profile
+        if "guestSnapshot" in profile:
+            return
+        helper = managed_containment_source(profile["release_root"] / candidate)
+        result = subprocess.run([
+            "/usr/bin/bash", "-c", 'set -Eeuo pipefail; source "$1"; shift; managed_prune_retention "$@"',
+            "bash", str(helper), str(profile["release_root"]), str(profile["current"]), candidate, previous,
+            profile["values"]["log_dir"], profile["values"]["backup_dir"], "transaction-" + owner.read()["transactionId"],
+        ], env=managed_readback_environment(owner), check=False, timeout=600, stdout=sys.stderr,
+            pass_fds=tuple(fd for _, fd in owner.locked))
+        if result.returncode:
+            raise RolloutReceiptError(f"retention exited {result.returncode}")
+    except Exception as error:
+        print(f"agent-bridge-deploy: post-acceptance retention deferred: {error}", file=sys.stderr)
 
 
 TRANSACTION_MAX_BYTES=16384
@@ -3692,6 +3648,48 @@ def clean_verified_archive(path: Path) -> None:
         print("verified deployment archive cleanup deferred", file=sys.stderr)
 
 
+HANDOFF_INSTALLER = "agent-bridge-deploy.py"
+
+
+def stage_handoff_installer(release_copy: Path, directory: Path, manifest: dict) -> Path | None:
+    """The deployer shipped in the accepted release, verified against its manifest."""
+    name = "scripts/" + HANDOFF_INSTALLER
+    records = [entry for entry in manifest.get("files", []) if entry.get("path") == name]
+    if not records:
+        return None
+    with tarfile.open(release_copy, "r:gz") as bundle:
+        members = [m for m in bundle.getmembers() if m.name.removeprefix("./") == name]
+        if len(members) != 1 or not members[0].isfile() or members[0].size > 4 * 1024 * 1024:
+            fail("release deployer is unverified")
+        content = bundle.extractfile(members[0]).read()
+    if hashlib.sha256(content).hexdigest() != records[0].get("sha256"):
+        fail("release deployer does not match its manifest")
+    installer = directory / HANDOFF_INSTALLER
+    persist_handoff_file(installer, content)
+    installer.chmod(0o700)
+    return installer
+
+
+def handoff_installer(directory: Path, production: bool) -> Path | None:
+    installer = directory / HANDOFF_INSTALLER
+    if not os.path.lexists(installer):
+        return None
+    secure_file(installer, production)
+    return installer
+
+
+def publish_release_installer(release_dir: Path, config: Path, install_root: Path | None = None) -> None:
+    """Converge the bootstrap files from an accepted release, never otherwise.
+
+    A failure leaves the previous pair installed and does not change the
+    result of the deployment that was already accepted.
+    """
+    try:
+        refresh_privileged_helpers(release_dir, config, install_root, BOOTSTRAP_REFRESH_MAP)
+    except Exception as error:
+        print(f"agent-bridge-deploy: installed deployer not updated: {error}", file=sys.stderr)
+
+
 def accept_handoff(
     archive: Path, approval: Path | None, owner_request: Path | None, supersede_failed: bool = False,
 ) -> str:
@@ -3767,9 +3765,8 @@ def accept_handoff(
             release_copy = directory / "release.tar.gz"
             if not secure_handoff_archive(release_copy, sha256, production):
                 fail("accepted handoff archive is missing or has changed")
-            record_initiator(directory, calling_process_chain())
             update_handoff_result(directory, "accepted", commit, sha256)
-            command = detached_command(release_copy, None, None, unit)
+            command = detached_command(release_copy, None, None, unit, script=handoff_installer(directory, production))
             command.remove("--wait")
             command.append("--handoff-id=" + identity)
             outcome = subprocess.run(command, check=False)
@@ -3845,10 +3842,10 @@ def accept_handoff(
                     clean_verified_archive(release_copy)
                     retire_superseded_failures()
                     return f"verified {commit} {sha256} unit={unit}"
-        record_initiator(directory, calling_process_chain())
         update_handoff_result(directory, "accepted", commit, sha256, approval_reference=approval_reference)
         retire_superseded_failures()
-        command = detached_command(release_copy, approved_copy, owner_copy, unit)
+        installer = stage_handoff_installer(release_copy, directory, VERIFIED_MANIFESTS[sha256])
+        command = detached_command(release_copy, approved_copy, owner_copy, unit, script=installer)
         command.remove("--wait")
         command.append("--handoff-id=" + identity)
         outcome = subprocess.run(command, check=False)
@@ -3915,7 +3912,7 @@ def resume_pending_handoff() -> str:
             clean_verified_archive(archive)
             return f"verified {commit} {sha256} unit={unit}"
         update_handoff_result(directory, "accepted", commit, sha256)
-        command = detached_command(archive, None, None, unit)
+        command = detached_command(archive, None, None, unit, script=handoff_installer(directory, production))
         command.remove("--wait")
         command.append("--handoff-id=" + directory.name)
         outcome = subprocess.run(command, check=False)
@@ -3973,8 +3970,7 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
                     verified=validate_durable_handoff_manifest(archive,commit,sha256,managed_owner.profile["values"]["environment"])
                     if first and not candidate_supports_managed_transaction(verified):
                         fail("managed adoption candidate compatibility changed")
-                    managed_outcome = execute_managed_transaction(managed_owner,archive,commit,sha256,adoption_fd=adoption_fd,
-                                                                  initiator=read_initiator(directory, production))
+                    managed_outcome = execute_managed_transaction(managed_owner,archive,commit,sha256,adoption_fd=adoption_fd)
                     if managed_outcome == "rolled_back":
                         fail("managed deployment rolled back after verification or recovery")
                     if managed_outcome not in ("deployed","no_op"):
@@ -3988,8 +3984,16 @@ def finish_handoff_worker(identity: str, archive: Path, approval: Path | None, o
                             or os.readlink(managed_owner.profile["current"])!=commit):
                         fail("managed deployment acceptance unverified")
                     outcome = f"{managed_outcome} {commit} {sha256}"
+                # Still under the deploy lock, and only for an accepted release.
+                publish_release_installer(
+                    Path(configured_value(ROLLOUT_CONFIG, "release_root")) / commit, ROLLOUT_CONFIG)
         else:
             outcome = run_deployment(archive, None, None, receipt.get("approvalReference"))
+            test_helper_root = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_HELPER_ROOT")
+            test_config = os.environ.get("AGENT_BRIDGE_DEPLOY_TEST_ROLLOUT_CONFIG")
+            if test_helper_root and test_config:
+                publish_release_installer(
+                    Path(os.environ["AGENT_BRIDGE_DEPLOY_TEST_RELEASE_ROOT"]) / commit, Path(test_config), Path(test_helper_root))
         update_handoff_result(directory, "verified", commit, sha256)
         # Archive bytes have been consumed and the immutable installed release
         # is accepted. Keep only the small durable receipt, not a redundant
@@ -4742,9 +4746,6 @@ def main() -> int:
     elif args.internal_worker:
         fail("internal deployment worker requires a root transient systemd unit")
     if args.handoff_id:
-        # The initiating Run can finish before the detached worker checks
-        # stop-set admission. No session is killed or silently considered idle.
-        time.sleep(20)
         print(finish_handoff_worker(args.handoff_id, args.release, args.approval, args.owner_request))
     else:
         print(run_deployment(args.release, args.approval, args.owner_request))
