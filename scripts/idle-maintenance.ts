@@ -15,7 +15,7 @@ import {
 const args = process.argv.slice(2);
 const action = args[0];
 const usage = [
-  "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-identity (status; stored fence owner per role, never tokens)] [--initiating-process <boot>/<pid>/<startTicks> ... (status; report initiator_only when the Run that started these is the only work)] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]",
+  "Usage: idle-maintenance <status|acquire|release|recover> --db <existing-db> [--db <next-db> ...] [--owner-identity (status; stored fence owner per role, never tokens)] [--owner-pid <live-maintenance-pid> (acquire)] [--interrupt-active (acquire; admit with Runs in progress, caller must contain writers)] [--token <exact-token> ... (release)] [--containment-verified (root-only recover)]",
   "       idle-maintenance recover-accepted --identity <owner-record> --containment-verified (root-only; release only fences installed by the recorded owner, after it exited)",
 ].join("\n");
 const actions = ["status", "acquire", "release", "recover", "recover-accepted"];
@@ -39,7 +39,7 @@ try {
   if (action === "status" && args.includes("--owner-identity")) {
     console.log(JSON.stringify({ roles: readIdleUpgradeRoleOwners(dbPaths) }));
   } else if (action === "status") {
-    const state = readIdleUpgradeRolesState(dbPaths, values("--initiating-process"));
+    const state = readIdleUpgradeRolesState(dbPaths);
     console.log(JSON.stringify({ state }));
     if (state !== "idle") process.exitCode = state === "unknown" ? 2 : 75;
   } else if (action === "acquire") {

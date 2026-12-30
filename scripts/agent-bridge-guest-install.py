@@ -305,18 +305,23 @@ try{assertDatabaseInstallationProvenance(db,args[i],process.env.AGENT_BRIDGE_INS
         self.run_node(release, ["--input-type=module", "-e", program, *argv],
                       env={"AGENT_BRIDGE_INSTALLATION_ID": installation_id})
 
-    def idle(self, release, names, *, barrier=False):
-        paths = self.db_paths(names)
-        if barrier:
-            # Wait out admissions that evaluated the old gate inside an uncommitted
-            # SQLite write before receipt closure. Subsequent admissions see closed.
-            program = """const Database=require('better-sqlite3');
-for(const p of process.argv.slice(1)){const db=new Database(p,{fileMustExist:true,timeout:3000});
-try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
-            self.run_node(release, ["-e", program, *paths])
-        args = [item for p in paths for item in ("--db", p)]
-        code = self.run_node(release, ["./node_modules/tsx/dist/cli.mjs", "scripts/idle-maintenance.ts", "status", *args], check=False).returncode
-        return 0 if code == 0 else 75 if code == 75 else 2
+    def require_unfenced(self, release, names):
+        # A legacy idle fence belongs to another maintenance owner.
+        program = """const Database=require('better-sqlite3');
+for(const p of process.argv.slice(1)){const db=new Database(p,{readonly:true,fileMustExist:true,timeout:3000});
+try{if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").get()
+&&db.prepare("SELECT 1 FROM settings WHERE key='agent-bridge:idle-maintenance:v1'").get())process.exit(3);}finally{db.close();}}"""
+        require(self.run_node(release, ["-e", program, *self.db_paths(names)], check=False).returncode == 0,
+                "idle_fence_present_or_unverified")
+
+    def interrupt_runs(self, candidate, previous, tx, names):
+        # Before the backup, so a rollback restores the resume as well. The
+        # candidate records one resume per running Run; the previous release,
+        # whose schema still matches, then settles those Runs.
+        self.run_db(candidate, "arm", names)
+        self.contain(candidate, tx, names)
+        self.run_db(previous, "reconcile", names, "--reason", "interrupted_by_controlled_rollout")
+        self.contain(candidate, tx, names)
 
     def env_defaults(self, path):
         # Written by the root caller, which owns the contents. Copied, never interpreted.
@@ -446,7 +451,8 @@ try{db.exec('BEGIN IMMEDIATE');db.exec('ROLLBACK');}finally{db.close();}}"""
         states = self.units()
         names = [u for u, s in states.items() if s["ActiveState"] != "inactive" or s["ControlGroup"]]
         if names:
-            self.systemctl("stop", *names, timeout=30)
+            # Running work is stopped, so allow systemd its own stop timeout.
+            self.systemctl("stop", *names, timeout=120)
         for unit, state in states.items():
             self.prove_empty(unit, state["ControlGroup"])
         after = self.units()
@@ -851,23 +857,21 @@ if p.parent.exists():
         require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", identity), "installation_identity_required")
         self.verify_provenance(previous, names, identity)
         del identity
-        idle = self.idle(previous, names)
-        if idle:
-            return idle, "busy" if idle == 75 else "refused", "not_idle"
+        self.require_unfenced(previous, names)
         if legacy:
             self.readable_prior_manifest(previous)
         if self.receipt is None:
             self.receipt = self.adopt_legacy_receipt(self.old)
         tx, meta = self.transaction(previous, legacy, names, units, checksum)
         try:
-            idle = self.idle(previous, names, barrier=True)
+            self.require_unfenced(previous, names)
             unchanged = self.database_inventory() == names and self.cohort() == units
         except Exception:
-            idle, unchanged = 2, False
-        if idle or not unchanged:
+            unchanged = False
+        if not unchanged:
             self.publish(meta["previousReceipt"])
             shutil.rmtree(tx)
-            return (75, "busy", "not_idle") if idle == 75 else (2, "refused", "idle_or_inventory_unverified")
+            return 2, "refused", "idle_fence_or_inventory_unverified"
         # This durable cohort marker is the authority to stop; absent means
         # recovery can reopen the untouched prior receipt without stopping a Run.
         dump(tx / "restart-cohort.json", units)
@@ -875,12 +879,13 @@ if p.parent.exists():
         self.stop()
         self.contain(candidate, tx, names)
         self.advance("contained")
+        self.interrupt_runs(candidate, previous, tx, names)
         self.run_db(previous, "checkpoint", names)
         self.contain(candidate, tx, names)
         self.clear_stale_sidecars(names)
         self.advance("backed_up", backupManifestSha256=self.backup(candidate, tx, names))
-        for step in ("migrate", "reconcile", "validate"):
-            self.run_db(candidate, step, names, *(["--reason", "guest_release"] if step == "reconcile" else []))
+        for step in ("migrate", "validate"):
+            self.run_db(candidate, step, names)
             self.contain(candidate, tx, names)
         self.activate(candidate, legacy, meta)
         self.advance("verifying")
@@ -919,6 +924,16 @@ if p.parent.exists():
             self.stop()
             backup_hash = self.receipt["backupManifestSha256"]
             self.contain(candidate, tx, names, allow_holder=not backup_hash)
+            if not backup_hash:
+                # The pointer has not moved yet. Without this the restarted
+                # services would settle these Runs as crashed. Reopening the
+                # previous release matters more than the resume.
+                try:
+                    # Never write over a surviving database holder.
+                    self.contain(candidate, tx, names)
+                    self.interrupt_runs(candidate, self.active()[0], tx, names)
+                except Exception:
+                    print("guest installer could not record resumes", file=sys.stderr)
             if backup_hash:
                 self.restore_databases(candidate, tx, names, backup_hash)
             previous = self.restore_layout(meta)

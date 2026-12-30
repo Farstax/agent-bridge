@@ -158,7 +158,9 @@ migration, pointer activation, restart, acceptance and rollback sequencing.
 6. Acquire the exclusive rollout lock and capture durable preflight evidence.
 7. Stop the configured services and prove `MainPID=0`, `ControlPID=0` and empty
    service cgroups. No provider-CLI process classification is required after
-   containment.
+   containment. A managed (protected) upgrade then records one resume per
+   stopped Run and settles those Runs with the previous release, before the
+   backup and migration; see the privileged helper lifecycle.
 8. Checkpoint WALs, verify integrity/foreign keys/schema, and create complete
    byte-exact verified backups of all five databases. Never delete a non-empty
    WAL.
@@ -260,6 +262,8 @@ evidence ledger is complete, data first and evidence last. It reports
 `reclaimed_backup_bytes`. A cohort without complete terminal evidence is never
 deleted. It is named as `protected_backup=<id> reason=terminal_evidence_missing_or_invalid`
 for a bounded recovery audit. Retention below one cohort is refused.
+A managed acceptance also removes superseded releases and backups; see the
+privileged helper lifecycle.
 
 ### Same-surface Workstream cutover
 

@@ -25,18 +25,11 @@ import { conversationDirectorySettingKey } from "./conversationDirectory.js";
 import { IDLE_UPGRADE_FENCE_KEY } from "./rolloutAdmissionGate.js";
 export { IDLE_UPGRADE_FENCE_KEY } from "./rolloutAdmissionGate.js";
 export type IdleUpgradeState = "idle" | "deferred_busy" | "unknown";
-/** `initiator_only`: the sole remaining work belongs to the Run that asked for
- * this release. Only a status readback reports it; admission never does. */
-export type IdleUpgradeReadState = IdleUpgradeState | "initiator_only";
-export type IdleUpgradeDeferralReason =
-  | "existing_fence" | "capacity_claim" | "outward_reservation"
-  | "event_dispatch" | "claimed_continuation" | "sqlite_busy" | "unknown";
+export type IdleUpgradeDeferralReason = "existing_fence" | "sqlite_busy" | "unknown";
 /**
- * `interruptActive` admits a protected release that will interrupt in-process
- * Runs: the durable fence and triggers still stop every NEW Run/claim, but
- * existing running-Run, lock, claimed-message and claimed-wake rows no longer
- * defer it (the controlled-rollout reconciliation resolves them after writer
- * containment). Transient capacity/reservation/dispatch states still defer.
+ * `interruptActive` admits a release that will stop whatever is running: the
+ * durable fence still refuses every NEW Run and claim, and nothing in progress
+ * defers it. Only an existing or unreadable fence, or a busy database, refuses.
  */
 export interface IdleUpgradeAdmissionOptions { interruptActive?: boolean }
 export interface IdleUpgradeFence {
@@ -83,18 +76,8 @@ const GATED_TABLES = [
   ["continuation_update", "settings", "UPDATE", "NEW.key LIKE 'run-continuation:v1:%' OR NEW.key LIKE 'outward-queue-reservation:%'"],
 ] as const;
 
-// Active work the controlled-rollout reconciliation (db.reconcileControlledRollout)
-// explicitly handles after writers are contained: running Runs, execution locks
-// and claimed queue messages. An interruptible release does not defer to these.
-const INTERRUPTIBLE_QUERIES = [
-  "SELECT 1 FROM bridge_runs WHERE status = 'running' LIMIT 1",
-  "SELECT 1 FROM execution_locks LIMIT 1",
-  "SELECT 1 FROM pending_messages WHERE state <> 'queued' LIMIT 1",
-] as const;
-
 // Legacy mixed obligations and unconfirmed deliveries are reconciled only by
-// the contained release owner. Durable same-surface questions, queues and
-// wakes are preserved; unrelated transient ingress still defers admission.
+// the contained release owner.
 const mixedCollaboration = (alias: string) => `${alias}.source = 'workstream-collaboration'
   AND json_extract(${alias}.payload_json, '$.source.surfaceIdentity') <> json_extract(${alias}.payload_json, '$.destination.surfaceIdentity')`;
 const mixedDeliveryKey = (alias: string) => `'workstream-collaboration:v1:' || json_array('delivery',
@@ -102,36 +85,13 @@ const mixedDeliveryKey = (alias: string) => `'workstream-collaboration:v1:' || j
   'collaboration-' || CASE WHEN ${alias}.event_kind = 'question' THEN 'question:' ELSE 'report:' END || ${alias}.id)`;
 const reservationQuery = "SELECT 1 FROM settings WHERE key LIKE 'outward-queue-reservation:%' LIMIT 1";
 const dispatchQuery = "SELECT 1 FROM event_receipts WHERE status IN ('dispatching', 'run_created') LIMIT 1";
-const TRANSIENT_QUERIES = [
+const ACTIVE_QUERIES = [
+  "SELECT 1 FROM bridge_runs WHERE status = 'running' LIMIT 1",
+  "SELECT 1 FROM execution_locks LIMIT 1",
+  "SELECT 1 FROM pending_messages WHERE state <> 'queued' LIMIT 1",
   reservationQuery,
-  `SELECT 1 FROM event_receipts e WHERE e.status IN ('dispatching', 'run_created')
-    AND NOT COALESCE((
-      ${mixedCollaboration("e")}
-      OR (e.source = 'workstream-collaboration' AND (
-        -- Delivery is never replayed; the contained owner records ambiguity.
-        e.event_kind = 'delivery'
-        OR (json_extract(e.payload_json, '$.source.surfaceIdentity') = json_extract(e.payload_json, '$.destination.surfaceIdentity')
-          AND (
-            -- An unanswered question has no running dispatch or queue claim.
-            (e.event_kind = 'question' AND e.status = 'dispatching' AND e.run_id IS NULL)
-            OR (e.event_kind IN ('task','reply','resume') AND (
-              EXISTS (SELECT 1 FROM pending_messages p
-                WHERE p.scheduled_occurrence_key = 'workstream-collaboration:v1:' || e.id
-                  AND p.surface = json_extract(e.payload_json, '$.destination.surfaceIdentity')
-                  AND p.chat_key = json_extract(e.payload_json, '$.destination.chatKey'))
-              OR (e.status = 'run_created' AND EXISTS (SELECT 1 FROM settings w
-                WHERE w.key LIKE 'run-continuation:v1:%'
-                  AND json_extract(w.value, '$.state') IN ('pending','claimed')
-                  AND json_extract(w.value, '$.surfaceIdentity') = json_extract(e.payload_json, '$.destination.surfaceIdentity')
-                  AND json_extract(w.value, '$.chatKey') = json_extract(e.payload_json, '$.destination.chatKey')
-                  AND e.run_id IN (json_extract(w.value, '$.originRunId'), json_extract(w.value, '$.successorRunId'))))
-            ))
-          ))
-      ))
-    ), 0)
-    LIMIT 1`,
+  dispatchQuery,
 ] as const;
-const ACTIVE_QUERIES = [...INTERRUPTIBLE_QUERIES, reservationQuery, dispatchQuery] as const;
 
 function openExisting(path: string, readonly: boolean, busyTimeoutMs = 2_000): Database.Database {
   if (!path || path === ":memory:") throw new Error("a persistent existing Bridge database is required");
@@ -162,48 +122,11 @@ function storedFence(db: Database.Database): { exists: boolean; fence: IdleUpgra
   return { exists: !!row, fence: parseFence(row?.value ?? null) };
 }
 
-interface InitiatingRun { runId: string; surface: string; chatKey: string }
-
-/** Running Runs whose recorded provider process is one of these kernel process
- * instances (`<boot>/<pid>/<startTicks>`), which the root deployer read from the
- * requester's own ancestry. A caller cannot choose its ancestors, so this needs
- * no identity the caller asserts. */
-function runsStartedBy(db: Database.Database, processes: readonly string[]): InitiatingRun[] {
-  const boot = currentBootId();
-  const ancestors = new Set(processes);
-  const rows = db.prepare(`
-    SELECT r.run_id AS runId, r.surface_identity AS surface, r.chat_id AS chatKey, e.payload_json AS payload
-    FROM bridge_runs r JOIN bridge_events e ON e.run_id = r.run_id AND e.type = 'run.started'
-    WHERE r.status = 'running'
-  `).all() as Array<InitiatingRun & { payload: string }>;
-  const matched = new Map<string, InitiatingRun>();
-  for (const { payload, ...run } of rows) {
-    let child: { pid?: unknown; startTicks?: unknown } | undefined;
-    try { child = (JSON.parse(payload) as { process?: typeof child }).process; } catch { continue; }
-    if (child && ancestors.has(`${boot}/${child.pid}/${child.startTicks}`)) matched.set(run.runId, run);
-  }
-  return [...matched.values()];
-}
-
-/** ACTIVE_QUERIES without the initiating Run, its chat lane and its receipt. */
-function otherWorkIsActive(db: Database.Database, run: InitiatingRun): boolean {
-  const lane = [run.surface, run.chatKey];
-  return !!(db.prepare("SELECT 1 FROM bridge_runs WHERE status = 'running' AND run_id <> ? LIMIT 1").get(run.runId)
-    ?? db.prepare("SELECT 1 FROM execution_locks WHERE NOT (surface = ? AND chat_key = ?) LIMIT 1").get(...lane)
-    ?? db.prepare("SELECT 1 FROM pending_messages WHERE state <> 'queued' AND NOT (surface = ? AND chat_key = ?) LIMIT 1").get(...lane)
-    ?? db.prepare(reservationQuery).get()
-    ?? db.prepare(`${dispatchQuery.replace(" LIMIT 1", "")} AND COALESCE(run_id, '') <> ? LIMIT 1`).get(run.runId));
-}
-
-function idleState(db: Database.Database, options: IdleUpgradeAdmissionOptions = {}, initiator?: InitiatingRun): IdleUpgradeState {
+function idleState(db: Database.Database): IdleUpgradeState {
   const marker = storedFence(db);
   if (marker.exists) return marker.fence ? "deferred_busy" : "unknown";
-  if (hasUncontainedCapacityClaims(db, options.interruptActive === true, initiator?.runId)) return "deferred_busy";
-  if (initiator) {
-    if (otherWorkIsActive(db, initiator)) return "deferred_busy";
-  } else {
-    for (const sql of options.interruptActive ? TRANSIENT_QUERIES : ACTIVE_QUERIES) if (db.prepare(sql).get()) return "deferred_busy";
-  }
+  if (hasUncontainedCapacityClaims(db)) return "deferred_busy";
+  for (const sql of ACTIVE_QUERIES) if (db.prepare(sql).get()) return "deferred_busy";
   const continuationRows = db.prepare(
     "SELECT value FROM settings WHERE key LIKE 'run-continuation:v1:%'",
   ).all() as Array<{ value: string | null }>;
@@ -220,11 +143,7 @@ function idleState(db: Database.Database, options: IdleUpgradeAdmissionOptions =
         if (!parseRunContinuation(value)) return "unknown";
         continue;
       }
-      if (state === "claimed") {
-        const wake = continuation as { claimRunId?: unknown; successorRunId?: unknown };
-        if (options.interruptActive || (initiator && wake.successorRunId === initiator.runId)) continue;
-        return "deferred_busy";
-      }
+      if (state === "claimed") return "deferred_busy";
       if (!["completed", "failed", "expired", "cancelled"].includes(String(state))) return "unknown";
     } catch { return "unknown"; }
   }
@@ -282,18 +201,6 @@ export function canReapConversationArtifacts(db: Database.Database, directoryKey
   return true;
 }
 
-/** Read-only, non-sensitive explanation; never changes admission authority. */
-function interruptibleDeferralReason(db: Database.Database): IdleUpgradeDeferralReason {
-  const marker = storedFence(db);
-  if (marker.exists) return marker.fence ? "existing_fence" : "unknown";
-  if (hasUncontainedCapacityClaims(db, true)) return "capacity_claim";
-  const reasons = ["outward_reservation", "event_dispatch"] as const;
-  for (let i = 0; i < TRANSIENT_QUERIES.length; i++) {
-    if (db.prepare(TRANSIENT_QUERIES[i]).get()) return reasons[i];
-  }
-  return "unknown";
-}
-
 function installGuard(db: Database.Database): void {
   for (const [name, table, event, predicate] of GATED_TABLES) {
     const condition = predicate ? `(${predicate}) AND ` : "";
@@ -322,16 +229,10 @@ function withImmediate<T>(db: Database.Database, fn: () => T): T {
 
 /** Read-only, fail-closed status; does not create a database or migrate schema. */
 export function readIdleUpgradeState(dbPath: string): IdleUpgradeState {
-  return readStateSettingAside(dbPath) as IdleUpgradeState;
-}
-
-function readStateSettingAside(dbPath: string, initiator?: InitiatingRun): IdleUpgradeReadState {
   let db: Database.Database | undefined;
   try {
     db = openExisting(dbPath, true);
-    const state = idleState(db);
-    if (state !== "deferred_busy" || !initiator || storedFence(db).exists) return state;
-    return idleState(db, {}, initiator) === "idle" ? "initiator_only" : state;
+    return idleState(db);
   } catch {
     return "unknown";
   } finally { db?.close(); }
@@ -371,10 +272,15 @@ export function tryAdmitIdleUpgrade(dbPath: string, ownerPid = process.pid, opti
       stage = "begin_immediate";
       return withImmediate(db, () => {
         stage = "transaction";
-        const state = idleState(db, options);
-        if (state !== "idle") return options.interruptActive && state === "deferred_busy"
-          ? { state, reason: interruptibleDeferralReason(db) }
-          : { state };
+        if (options.interruptActive) {
+          const marker = storedFence(db);
+          if (marker.exists) return marker.fence
+            ? { state: "deferred_busy" as const, reason: "existing_fence" as const }
+            : { state: "unknown" as const, reason: "unknown" as const };
+        } else {
+          const state = idleState(db);
+          if (state !== "idle") return { state };
+        }
         const fence: IdleUpgradeFence = {
           version: 1, token: randomUUID(), pid: ownerPid,
           startTicks, bootId, acquiredAt: new Date().toISOString(),
@@ -635,20 +541,11 @@ function distinctRolePaths(dbPaths: readonly string[]): string[] {
   return paths.sort();
 }
 
-export function readIdleUpgradeRolesState(dbPaths: readonly string[], initiatingProcesses: readonly string[] = []): IdleUpgradeReadState {
+export function readIdleUpgradeRolesState(dbPaths: readonly string[]): IdleUpgradeState {
   try {
-    const paths = distinctRolePaths(dbPaths);
-    // Exactly one running Run across every role, or nobody is the requester.
-    const requesters = initiatingProcesses.length === 0 ? [] : paths.flatMap((path) => {
-      const db = openExisting(path, true);
-      try { return runsStartedBy(db, initiatingProcesses).map((run) => ({ path, run })); } finally { db.close(); }
-    });
-    const initiator = requesters.length === 1 ? requesters[0] : undefined;
-    // Only the requester's own database may set its Run and chat lane aside.
-    const states = paths.map((path) => readStateSettingAside(path, initiator?.path === path ? initiator.run : undefined));
+    const states = distinctRolePaths(dbPaths).map(readIdleUpgradeState);
     if (states.includes("unknown")) return "unknown";
-    if (states.includes("deferred_busy")) return "deferred_busy";
-    return states.includes("initiator_only") ? "initiator_only" : "idle";
+    return states.includes("deferred_busy") ? "deferred_busy" : "idle";
   } catch { return "unknown"; }
 }
 

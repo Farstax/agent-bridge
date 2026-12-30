@@ -3335,11 +3335,10 @@ describe("outward ACP durable queue ownership", () => {
 });
 
 describe("delegated work stopped by an upgrade", () => {
-  it("resumes once and still reports back to the Workstream that delegated it", async () => {
+  it.each([false, true])("resumes once and still reports back to the Workstream that delegated it (already on a continuation: %s)", async (continued) => {
     const f = fixture();
     const { delegateWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
     const { tryAdmitIdleUpgrade, releaseIdleUpgrade } = await import("../src/idleUpgradeAdmission.js");
-    const { claimDueRunContinuation } = await import("../src/runContinuation.js");
     const chief = new OutwardAcpSessionRepository(f.db.raw).create({ sessionId: "chief", conversationId: "acp:chief", cwd: f.root });
     const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: chief.conversationId };
     const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
@@ -3351,20 +3350,51 @@ describe("delegated work stopped by an upgrade", () => {
       f.db.updateRunCompleted("origin-run", "delegated", "origin-native");
       f.db.unlock(lane);
       let release!: () => void;
-      f.hold(new Promise<void>((resolve) => { release = resolve; }));
-      const draining = f.executor.drainAllQueued();
-      await waitFor(() => f.ran.length === 1);
-      const runId = (f.db.raw.prepare("SELECT run_id AS id FROM bridge_runs WHERE status = 'running'").get() as { id: string }).id;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const sessions = new OutwardAcpSessionRepository(f.db.raw);
+      let calls = 0;
+      let working = "";
+      let first!: BridgeOutwardAcpPromptExecutor;
+      const firstQueue = coreQueueOwner(f.db, message => first.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
+        (key, disposition) => first.projectQueueDisposition(key, disposition));
+      first = new BridgeOutwardAcpPromptExecutor({
+        db: f.db, providerChain: ["codex"], lookupSession: (id) => sessions.get(id),
+        createEngine: () => ({
+          executeSurfaceNeutralTurn: async (input) => {
+            if (continued && ++calls === 1) {
+              // The delegated Run asks to be continued and ends; its successor is the one stopped.
+              requestRunContinuation(f.db, { originRunId: input.runId, surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.chatKey,
+                provider: "codex", reason: "check again", afterSeconds: 5, outwardSessionId: f.session.sessionId });
+              recordRunOutcome(f.db, { runId: input.runId, surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: input.chatKey,
+                provider: "codex", status: "continue", detail: "check again", lock: input.laneHandle });
+              return { text: "waiting", sessionId: "p", stopReason: "end_turn" };
+            }
+            working = input.runId;
+            await gate;
+            return { text: "", sessionId: null, stopReason: "cancelled" };
+          },
+          recoverPendingQueue: (chatKey) => firstQueue.recoverPendingQueue(chatKey),
+        }),
+      });
+      const draining = first.drainAllQueued();
+      let successor: Promise<unknown> = Promise.resolve();
+      if (continued) {
+        await draining;
+        const pending = listRunContinuations(f.db).find((item) => item.state === "pending")!;
+        const due = claimDueRunContinuation(f.db, pending.id, Date.parse(pending.dueAt) + 1)!;
+        successor = resumeOutwardOrdinaryContinuation(f.db, (id) => sessions.get(id), first, due);
+      }
+      await waitFor(() => working !== "");
+      const runId = working;
       const fence = tryAdmitIdleUpgrade(join(f.root, "bridge.sqlite"), process.pid, { interruptActive: true });
       if (fence.state !== "admitted") throw new Error("expected admission");
-      const shutdown = f.executor.shutdown();
+      const shutdown = first.shutdown();
       release();
-      await Promise.all([draining, shutdown]);
+      await Promise.all([draining, successor, shutdown]);
       expect(f.db.getRun(runId).status).toBe("running");
       f.db.reconcileControlledRollout({ reason: "interrupted_by_controlled_rollout", isProcessAlive: () => false });
       expect(releaseIdleUpgrade(join(f.root, "bridge.sqlite"), fence.fence.token)).toBe(true);
 
-      const sessions = new OutwardAcpSessionRepository(f.db.raw);
       const resumed: string[] = [];
       let worker!: BridgeOutwardAcpPromptExecutor;
       const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),

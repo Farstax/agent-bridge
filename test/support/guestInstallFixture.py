@@ -84,7 +84,7 @@ def initialize(root, legacy):
     if not legacy:
         a.adopt_legacy_receipt(PRIOR)
     with sqlite3.connect(a.db_dir / "interactive.sqlite") as db:
-        db.executescript("CREATE TABLE data(value TEXT); INSERT INTO data VALUES('before'); CREATE TABLE busy(value INTEGER); INSERT INTO busy VALUES(0);")
+        db.executescript("CREATE TABLE data(value TEXT); INSERT INTO data VALUES('before'); CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE runs(status TEXT); INSERT INTO runs VALUES('running'); CREATE TABLE resumes(value INTEGER);")
     state = root / "systemctl.json"
     put(state, json.dumps({"active": True, "pid": 100, "stops": 0, "starts": 0}))
     fake = root / "usr/bin/systemctl"
@@ -109,8 +109,7 @@ class FixtureInstaller(M.GuestInstaller):
     def __init__(self, root, fault):
         super().__init__(root)
         self.fault = fault
-        self.idle_checks = 0
-        self.writer = None
+        self.fence_checks = 0
 
     def account(self):
         return pwd.getpwuid(os.geteuid())
@@ -124,33 +123,24 @@ class FixtureInstaller(M.GuestInstaller):
     def verify_provenance(self, release, names, identity):
         assert identity == "11111111-2222-4333-8444-555555555555"
 
-    def start_delayed_writer(self):
-        started = threading.Event()
-        def writer():
-            with sqlite3.connect(self.db_dir / "interactive.sqlite") as db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute("UPDATE busy SET value=1")
-                started.set()
-                REAL_SLEEP(.3)
-        self.writer = threading.Thread(target=writer)
-        self.writer.start()
-        assert started.wait(2)
-
     def run_node(self, release, args, **kwargs):
-        # Execute the actual BEGIN IMMEDIATE program against real SQLite rather
-        # than replacing the write lock with an assertion on its source text.
+        # Run the actual fence program against real SQLite.
         if args[0] == "-e":
-            return subprocess.run([shutil.which("node"), *args], cwd=REPO, capture_output=True, check=True, timeout=5)
+            self.fence_checks += 1
+            if self.fault == "legacy_fence" or (self.fault == "racing_fence" and self.fence_checks == 2):
+                with sqlite3.connect(self.db_dir / "interactive.sqlite") as db:
+                    db.execute("INSERT OR IGNORE INTO settings VALUES('agent-bridge:idle-maintenance:v1','{}')")
+            return subprocess.run([shutil.which("node"), *args], cwd=REPO, capture_output=True, check=False, timeout=5)
         with sqlite3.connect(self.db_dir / "interactive.sqlite") as db:
-            if "scripts/idle-maintenance.ts" in args:
-                self.idle_checks += 1
-                busy = bool(db.execute("SELECT value FROM busy").fetchone()[0])
-                if self.fault in {"busy", "legacy_env_busy"} or busy:
-                    return subprocess.CompletedProcess(args, 75)
-                if self.fault == "racing_run" and self.idle_checks == 1:
-                    self.start_delayed_writer()
-                return subprocess.CompletedProcess(args, 0)
             op = args[args.index("scripts/rollout-db.ts") + 1]
+            # Which release ran each phase: the order and owner are the contract.
+            with (self.root / "phases").open("a") as log:
+                log.write(f"{release.name[:1]}:{op}\n")
+            if op == "arm":
+                db.execute("INSERT INTO resumes SELECT 1 FROM runs WHERE status='running' AND NOT EXISTS (SELECT 1 FROM resumes)")
+            if op == "reconcile":
+                assert args[args.index("--reason") + 1] == "interrupted_by_controlled_rollout"
+                db.execute("UPDATE runs SET status='failed'")
             if op == "migrate":
                 db.execute("UPDATE data SET value='after'")
                 if self.fault == "migration_failure":
@@ -209,7 +199,7 @@ def child():
                 os._exit(137)
             return result
         setattr(a, name, observed)
-    for name in ("publish", "stop", "contain", "run_db", "backup", "activate", "unfence", "start_units", "health", "probe", "restore_databases"):
+    for name in ("interrupt_runs", "publish", "stop", "contain", "run_db", "backup", "activate", "unfence", "start_units", "health", "probe", "restore_databases"):
         wrap(name)
     sys.stdin = io.TextIOWrapper(io.BytesIO(b"11111111-2222-4333-8444-555555555555\n"))
     if action == "install":
@@ -222,8 +212,6 @@ def child():
         result = a.run(argparse.Namespace(action=action, archive=root / "unused.tar.gz", commit=target, sha256=CHECKSUM))
     else:
         result = a.run(argparse.Namespace(action=action))
-    if a.writer:
-        a.writer.join()
     print(json.dumps(result))
     return result[0]
 
@@ -443,7 +431,7 @@ def check():
         if CASE == "two_failed_upgrades":
             create_release(retained, retained.name, "release-2025.01.01-1")
         first = run("install", crash)
-        expected = 0 if CASE in ("normal", "legacy_normal", "same_version", "legacy_env_success") else 75 if CASE in ("busy", "racing_run", "legacy_env_busy") else 2 if CASE in ("legacy_env_refused", "legacy_env_invalid") else 137 if crash else 5
+        expected = 0 if CASE in ("normal", "legacy_normal", "same_version", "legacy_env_success") else 2 if CASE in ("legacy_fence", "racing_fence", "legacy_env_refused", "legacy_env_invalid") else 137 if crash else 5
         assert first.returncode == expected, (first.returncode, first.stdout, first.stderr)
         if CASE == "two_failed_upgrades":
             assert retained.is_dir(), "retained release retired after first rollback"
@@ -474,9 +462,16 @@ def check():
             assert db.execute("SELECT value FROM data").fetchone()[0] == ("after" if successful else "before")
         state = json.loads((root / "systemctl.json").read_text())
         assert state["active"]
-        if CASE in ("busy", "racing_run", "kill_publish:draining", "same_version", "legacy_env_busy", "legacy_env_refused", "legacy_env_invalid"):
+        # Once services were stopped, success or rollback leaves the Run settled
+        # with exactly one resume; untouched services leave it running with none.
+        with sqlite3.connect(a.db_dir / "interactive.sqlite") as db:
+            observed = (db.execute("SELECT status FROM runs").fetchone()[0], db.execute("SELECT count(*) FROM resumes").fetchone()[0])
+        assert observed == (("failed", 1) if state["stops"] and CASE != "holder" else ("running", 0)), (observed, state)
+        if successful and state["stops"] and not crash:
+            assert (root / "phases").read_text().split()[:4] == ["b:arm", "a:reconcile", "a:checkpoint", "b:migrate"]
+        if CASE in ("legacy_fence", "racing_fence", "kill_publish:draining", "same_version", "legacy_env_refused", "legacy_env_invalid"):
             assert state["stops"] == 0
-        if CASE in ("busy", "racing_run", "legacy_env_busy", "legacy_env_refused"):
+        if CASE in ("legacy_fence", "racing_fence", "legacy_env_refused"):
             assert not (a.releases / TARGET).exists(), "deferred candidate left on disk"
         if CASE == "same_version":
             assert (a.releases / PRIOR).is_dir()

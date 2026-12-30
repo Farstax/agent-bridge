@@ -960,6 +960,10 @@ export class BridgeDb {
         `).run(claim.id).changes;
         if (changed !== 1) throw new ReconciliationLostRace();
       }
+      // Every lane owner is gone, so no message hand-off is still in flight.
+      if (runs.every((run) => !isAliveFn(run.run_id))) {
+        this.raw.prepare("DELETE FROM settings WHERE key LIKE 'outward-queue-reservation:%'").run();
+      }
       for (const lock of locks) {
         const released = this.raw.prepare(`
           DELETE FROM execution_locks

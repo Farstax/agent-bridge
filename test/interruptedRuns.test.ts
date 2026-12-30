@@ -233,6 +233,45 @@ describe("an upgrade that stops a working Run", () => {
     db.close();
   });
 
+  it("lets a Desk message stopped before its Run existed run once when the client retries, with no reservation left", async () => {
+    const db = setup();
+    const path = paths.at(-1)!;
+    const session = new OutwardAcpSessionRepository(db.raw).create({ sessionId: "session-1", conversationId: chat, cwd: process.cwd() });
+    const key = "acp-request:session-1:mid-hand-off";
+    // The service holds the lane and its reservation; no Run exists yet.
+    const owner = openDb(path, { ownerProcess: "00000000-0000-4000-8000-000000000000/1/1", databaseRole: "interactive" });
+    expect(owner.acquireLaneForIdempotentRequest("acp:outward", chat, key, `outward-queue-reservation:${key}`,
+      `outward-queue-receipt:${key}`, `outward-queue-run:${key}`, "stopped-owner")).not.toBeNull();
+    owner.close();
+    const fence = tryAdmitIdleUpgrade(path, process.pid, { interruptActive: true });
+    if (fence.state !== "admitted") throw new Error("a hand-off in progress must not defer the upgrade");
+    execFileSync(process.execPath, [getBundledRolloutDb(), "arm", "--db", path], { encoding: "utf8" });
+    settle(db);
+    expect(releaseIdleUpgrade(path, fence.fence.token)).toBe(true);
+    expect(db.getSetting(`outward-queue-reservation:${key}`)).toBeNull();
+
+    const prompts: string[] = [];
+    const executor = new BridgeOutwardAcpPromptExecutor({
+      db, providerChain: ["codex"] as const,
+      createEngine: () => ({
+        executeSurfaceNeutralTurn: async (input) => {
+          prompts.push(input.prompt);
+          return { text: "done", sessionId: "p", stopReason: "end_turn" as const };
+        },
+      }),
+    });
+    const retry = () => executor.execute({
+      session, prompt: "Finish the change", requestId: "mid-hand-off", busyMessages: true,
+      signal: new AbortController().signal, onUpdate: () => undefined,
+    });
+    await retry();
+    await retry();
+    expect(prompts).toEqual(["Finish the change"]);
+    expect(db.getSetting(`outward-queue-reservation:${key}`)).toBeNull();
+    await executor.shutdown();
+    db.close();
+  }, 60_000);
+
   it.each([
     ["resumes a chat's first Run once, in a new provider session, without a contradicting notice", true, false],
     ["resumes a Run started from the queue once, without calling it abandoned or replaying it", true, true],

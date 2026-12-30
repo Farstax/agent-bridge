@@ -69,7 +69,7 @@ import {
 } from "./runContinuation.js";
 import { fetchCodexCapacityResetAt } from "./codexUsage.js";
 import { recoveryCopySurfaceIdentity } from "./db/recoveryCopyIsolation.js";
-import { admitInteractivePolledUpdate, dispatchInteractivePollReceipt, recoverReceivedInteractivePollReceipts, INTERACTIVE_POLL_RECEIPT_SOURCE } from "./telegramPollAdmission.js";
+import { admitInteractivePolledUpdate, dispatchInteractivePollReceipt, recoverReceivedInteractivePollReceipts, reportLostInteractivePollReceipts, INTERACTIVE_POLL_RECEIPT_SOURCE } from "./telegramPollAdmission.js";
 
 loadInteractiveEnvFile();
 
@@ -756,6 +756,7 @@ if (uncertainPollReceipts.length > 0) {
   console.warn(`[interactive] ${uncertainPollReceipts.length} interrupted Telegram receipt(s) need authoritative Run/queue reconciliation; refusing duplicate automatic execution`);
 }
 
+let lostReceiptsReported = false;
 for (;;) {
   if (shutdownPromise) return;
   try {
@@ -765,6 +766,12 @@ for (;;) {
     if (!rolloutAllowsNativeDispatch(db.raw)) {
       await new Promise(r => setTimeout(r, 5000));
       continue;
+    }
+    if (!lostReceiptsReported) {
+      await reportLostInteractivePollReceipts(db, (chatId, threadId, text) => client.sendMessage({
+        chat_id: chatId, text, ...(threadId === undefined ? {} : { message_thread_id: threadId }),
+      }));
+      lostReceiptsReported = true;
     }
     await recoverReceivedInteractivePollReceipts(db, processAdmittedInteractiveUpdate);
     if (!rolloutAllowsNativeDispatch(db.raw)) continue;
