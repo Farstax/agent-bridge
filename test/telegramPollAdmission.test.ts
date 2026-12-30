@@ -244,7 +244,7 @@ it("keeps native received work closed until the legacy fence is released, includ
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-it("tells the sender once about a message the restart caught mid hand-off, and leaves queued work to the queue (#2109)", async () => {
+it("tells the sender once about a message the restart caught mid hand-off, and leaves queued work to the queue ", async () => {
   const db = openDb(":memory:");
   const claim = (id: number) => {
     const { receipt } = admitInteractivePolledUpdate(db, pollKind, makeUpdate(id));

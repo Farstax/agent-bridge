@@ -339,7 +339,7 @@ describe("durable independent OSS deployer handoff (#1347)", () => {
   });
 });
 
-describe("the release's own deployer runs the upgrade (#2109)", () => {
+describe("the release's own deployer runs the upgrade ", () => {
   // A real archive whose manifest names the deployer it carries.
   const release = (manifestSha = "hashlib.sha256(installer).hexdigest()") => [
     "import io, tarfile",

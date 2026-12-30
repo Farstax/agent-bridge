@@ -45,7 +45,7 @@ function host() {
   return { releases, backups, logs, prune, present };
 }
 
-describe("retention after an accepted managed upgrade (#2109)", () => {
+describe("retention after an accepted managed upgrade ", () => {
   it("keeps the rollback target, the accepted backup and unfinished evidence", () => {
     const h = host();
     const result = h.prune();
