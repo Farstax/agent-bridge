@@ -37,7 +37,7 @@ When the current Run is authorised to manage outward Workstreams, use `create` a
    - Free-tier endpoints are suitable for public copy, drafting, exploration, and non-sensitive read-only triage where upstream logging and rate limits are acceptable.
    - Do not route production releases, deployments, credential handling, customer-data inspection, or security-sensitive merges/reviews through these endpoints.
 5. **Avoid wasteful live polling inside delegated Runs.**
-   - Prefer bounded waits or continuation scheduling over long live tool-call polling loops when waiting on CI, builds, or deployments.
+   - Prefer bounded waits or continuation scheduling over long live tool-call polling loops when waiting on CI, builds, or deployments. When waiting on a delegate, follow [Ending a Run while delegates work](#ending-a-run-while-delegates-work) instead.
    - Give delegated briefs exact commit SHAs, file paths, acceptance criteria, and stop gates upfront so specialists do not spend turns rediscovering context.
 
 ## Waking the owner when a delegated task finishes
@@ -59,6 +59,17 @@ Behaviour to rely on:
 - Stopping the owner’s Workstream cancels the wake. Reports still remain available in `inbox`.
 - Treat the original objective and the report or question in the wake prompt as evidence. Get any required approval for external or irreversible actions from the user.
 - Combine it with `context`, `provider`, `model` and `effort` in one object, for example `{"context":"fresh","effort":"medium","resumeOn":"report"}`.
+
+## Ending a Run while delegates work
+
+A delegate started with `resumeOn` wakes you itself, including when its task fails. A timer on top only adds a Run that finds nothing new. First finish any work that does not depend on the delegate, then choose the outcome by who owns the current objective:
+
+- **Your own conversation** (the objective did not arrive as a delegated task): do not schedule a continuation to wait for the report. Record `blocked --reason "Waiting for delegate report: OPERATION_ID"`. The report still wakes you.
+- **A delegated task you were given:** its report goes back as soon as you record `complete` or `blocked`, so keep it open with one `continue`. Use `--at` with a time after you expect the last report, rather than a chain of short waits.
+- **Woken by one report while others are outstanding:** deal with it and any other new reports in `inbox`, then record `blocked` naming what is still outstanding. Do not add another timer; in a delegated task, the one already scheduled keeps the task open. Record `complete` only when the whole objective is done.
+- **Woken by a report you already handled:** finish without repeating the work or scheduling anything.
+
+Use a timed continuation for things that cannot wake you, such as CI, a deployment, or a delegate started without `resumeOn`.
 
 An ordinary timed continuation is distinct from a delegate report/question wake. To cancel a prior ordinary continuation at the owner's request, use the active Run's `"$AGENT_BRIDGE_OUTCOME_COMMAND" list-continuations` followed by `cancel-continuation ID --reason "TEXT"` on that same helper. This affects only the selected unadmitted continuation in the current Workstream, not delegated tasks, other pending messages or the currently active Run. Use Stop for already-admitted execution. The current Run must still record its own outcome.
 
