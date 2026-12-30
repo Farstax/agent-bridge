@@ -98,6 +98,11 @@ function nativeTarget(db: Database.Database, run: InterruptedRunRow, parents: Re
   } catch { /* An unreadable binding identifies nobody. */ }
   const routine = db.prepare(`SELECT 1 FROM settings WHERE key LIKE ?
     AND CASE WHEN json_valid(value) THEN json_extract(value, '$.runId') END = ? LIMIT 1`);
+  // Earlier releases could queue a routine and a sender's message into one Run.
+  // The Run still holds its claimed rows; that message has no owner authority.
+  if (db.prepare(`SELECT 1 FROM pending_messages WHERE surface = ? AND chat_key = ? AND state = 'claimed'
+    AND COALESCE(scheduled_occurrence_key, '') NOT LIKE ? AND COALESCE(scheduled_occurrence_key, '') NOT LIKE ? LIMIT 1`)
+    .get(run.surface, run.chatKey, `${SCHEDULED_OCCURRENCE_PREFIX}%`, `${RUN_CONTINUATION_PREFIX}%`)) return null;
   const seen = new Set<string>();
   for (let id = run.runId; !seen.has(id);) {
     seen.add(id);
