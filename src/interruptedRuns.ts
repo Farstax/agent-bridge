@@ -83,8 +83,10 @@ function deskTarget(db: Database.Database, run: InterruptedRunRow, parents: Read
 }
 
 /** The Run's own authenticated binding. The sender allow-list lives in the
- * service environment, so it is checked when the resume is dispatched. */
-function nativeTarget(run: InterruptedRunRow, setting: (key: string) => string | undefined): Target {
+ * service environment, so it is checked when the resume is dispatched. Without
+ * a verified sender there is no resume: dispatch would fall back to another
+ * allowed user's authority. */
+function nativeTarget(run: InterruptedRunRow, setting: (key: string) => string | undefined): Target | null {
   try {
     const bound = JSON.parse(setting(`collaboration-run:${nativeConversationId(run.surface, run.chatKey)}`) ?? "null") as
       { runId?: unknown; actorId?: string; workspace?: string; delivery?: RunContinuation["delivery"] } | null;
@@ -92,5 +94,5 @@ function nativeTarget(run: InterruptedRunRow, setting: (key: string) => string |
       return { nativeActor: { actorId: bound.actorId, workspace: bound.workspace }, delivery: bound.delivery };
     }
   } catch { /* An unreadable binding identifies nobody. */ }
-  return {};
+  return null;
 }

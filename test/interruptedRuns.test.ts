@@ -85,6 +85,36 @@ describe("armInterruptedRuns", () => {
     db.close();
   });
 
+  it.each(["done", "cancelled", "failed"] as const)("drops the resume of a messaging Run that ended %s before the upgrade stopped it", (ending) => {
+    const db = setup();
+    const chatKey = "42";
+    db.insertRun("run-1", { surfaceIdentity: "telegram:interactive", chatKey }, "claude");
+    db.setSetting("collaboration-run:" + nativeConversationId("telegram:interactive", chatKey),
+      JSON.stringify({ runId: "run-1", actorId: "42", workspace: "/apps/x", delivery: { chatId: "42", chatType: "private" } }));
+    expect(armInterruptedRuns(db.raw)).toEqual(["run-1"]);
+    if (ending === "done") db.updateRunCompleted("run-1", "Finished", null);
+    else if (ending === "cancelled") db.updateRunCancelled("run-1", "user");
+    else db.updateRunFailed("run-1", "provider error");
+    expect(claim(db, "run-1")).toBeNull();
+    expect(listRunContinuations(db)).toMatchObject([{ state: "cancelled" }]);
+    db.close();
+  });
+
+  it("does not resume a messaging Run whose sender it cannot verify", () => {
+    for (const surfaceIdentity of ["telegram:interactive", "discord:interactive"]) {
+      const binding = "collaboration-run:" + nativeConversationId(surfaceIdentity, "42");
+      const valid = { actorId: "42", workspace: "/apps/x", delivery: { chatId: "42", chatType: "private" } };
+      for (const bound of [null, "{not json", JSON.stringify({ ...valid, runId: "an-earlier-run" }), JSON.stringify({ ...valid, runId: "run-1", actorId: "" })]) {
+        const db = setup();
+        db.insertRun("run-1", { surfaceIdentity, chatKey: "42" }, "claude");
+        if (bound !== null) db.setSetting(binding, bound);
+        expect(armInterruptedRuns(db.raw)).toEqual([]);
+        expect(listRunContinuations(db)).toEqual([]);
+        db.close();
+      }
+    }
+  });
+
   it("leaves alone work that is stopped, finished, unaddressable or owned elsewhere", () => {
     const db = setup();
     deskRun(db, "stopped");
