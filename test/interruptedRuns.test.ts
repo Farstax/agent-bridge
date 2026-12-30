@@ -11,6 +11,7 @@ import {
 } from "../src/runContinuation.js";
 
 import { nativeConversationId } from "../src/conversationIdentity.js";
+import { encodeScheduledOccurrenceEvidence, SCHEDULED_OCCURRENCE_PREFIX } from "../src/scheduledRunCorrelation.js";
 import { releaseIdleUpgrade, tryAdmitIdleUpgrade } from "../src/idleUpgradeAdmission.js";
 import { BridgeEngine } from "../src/engine.js";
 import { shutdownCliProcessesAndWait } from "../src/cliSupervisor.js";
@@ -113,6 +114,23 @@ describe("armInterruptedRuns", () => {
         db.close();
       }
     }
+  });
+
+  it("resumes a scheduled routine, and its follow-up, under the owner authority it already had", () => {
+    const db = setup();
+    const lane = { surfaceIdentity: "telegram:interactive", chatKey: "42" };
+    db.setSetting(SCHEDULED_OCCURRENCE_PREFIX + "legacy", "2026-01-01T00:00:00.000Z");
+    db.setSetting(SCHEDULED_OCCURRENCE_PREFIX + "daily", encodeScheduledOccurrenceEvidence(new Date().toISOString(), "routine", "running"));
+    db.insertRun("routine", lane, "claude");
+    expect(armInterruptedRuns(db.raw)).toEqual(["routine"]);
+    expect(listRunContinuations(db)[0].nativeActor).toBeUndefined();
+    db.updateRunCompleted("routine", "Waiting", null);
+    db.setSetting(RUN_CONTINUATION_PREFIX + "routine", JSON.stringify({
+      ...listRunContinuations(db)[0], state: "claimed", claimToken: "t", successorRunId: "follow-up",
+    }));
+    db.insertRun("follow-up", lane, "claude");
+    expect(armInterruptedRuns(db.raw)).toEqual(["follow-up"]);
+    db.close();
   });
 
   it("leaves alone work that is stopped, finished, unaddressable or owned elsewhere", () => {
