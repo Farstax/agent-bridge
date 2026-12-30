@@ -56,6 +56,21 @@ describe("BridgeDb ordinary Run state", () => {
     expect(db.unlock(lane)).toBe(true);
   });
 
+  it("runs a queued scheduled routine separately from the same person's messages", () => {
+    const surface = "telegram:interactive", chat = "chat-1";
+    const lane = db.acquireLock(surface, chat)!;
+    const enqueue = (scheduledOccurrenceKey?: string) =>
+      db.enqueueMsg(surface, chat, { prompt: "input", chatId: 1, chatType: "private", userId: "111", scheduledOccurrenceKey });
+    const before = [enqueue(), enqueue("event-receipt:1")];
+    const routine = enqueue("scheduled-routine-occurrence:v1:daily:2026-01-01T00:00:00.000Z");
+    const after = [enqueue(), enqueue()];
+    for (const expected of [before, [routine], after]) {
+      expect(db.claimPendingMsgs(lane).map(row => row.id)).toEqual(expected);
+      expect(db.completePendingMsgs(lane, expected)).toBe(true);
+    }
+    expect(db.unlock(lane)).toBe(true);
+  });
+
   it("does not coalesce or steer another authenticated actor's shared-chat input into a Run", () => {
     const surface = "telegram:interactive", chat = "shared-chat";
     const lane = db.acquireLock(surface, chat)!;
