@@ -1,17 +1,21 @@
 # Privileged helper lifecycle
 
-`agent-bridge-deploy` has two bootstrap trust anchors and five release-converged helpers.
+`agent-bridge-deploy` has two bootstrap files and five release-converged helpers.
 
-## Bootstrap trust anchors
+## Bootstrap files
 
-These files are installed explicitly by an operator and are **not** self-updated during the deployment they validate:
+An operator installs these explicitly once:
 
 - `/usr/local/sbin/agent-bridge-deploy` from `scripts/agent-bridge-deploy.py`
 - `/usr/local/libexec/agent-bridge-release-stage` from `scripts/release-stage.py`
 
-This boundary is deliberate. The installed `release-stage` helper validates and stages the archive before any code from that archive is trusted. Therefore a release cannot safely replace the validator that is being used to establish trust in that same release.
+The **installed** `release-stage` helper validates the archive before any code from it is trusted, so a release never replaces the validator that is establishing trust in it.
 
-A source change to either bootstrap trust anchor requires an explicit bootstrap installation of that file before relying on the new behavior. Do not describe a changed `release-stage.py` as deployed merely because the file exists in a newly published release.
+For a handed-off deployment, once the installed helper has verified the archive, the deployer also extracts `scripts/agent-bridge-deploy.py` from it, checks it against the verified manifest and runs that copy (root, `0700`) as the worker. The release's own deployer therefore performs its upgrade, and must keep accepting `--internal-worker` and `--handoff-id` from older deployers.
+
+After that release is accepted, and only then, both installed files and the `release_stage_sha256` pin are published from it in one rollback transaction under the deployment lock. A refused, failed or rolled-back deployment changes neither. A publication failure leaves the previous pair installed, is logged, and does not change the accepted result.
+
+This starts with the release after the one that introduces it: the first upgrade onto it still runs the previously installed deployer.
 
 The stage helper advertising `DURABLE_STAGING_SUPPORTED` returns successful
 staging only after the verified immutable payload files, nested directory
@@ -69,15 +73,14 @@ A host failure that also prevents rollback itself is reported as a compound refr
 
 For ordinary releases, no manual helper refresh is required: the five release-converged helpers update automatically before rollout begins.
 
-For a release that changes `agent-bridge-deploy.py` or `release-stage.py`, bootstrap the changed trust-anchor file explicitly first, then run the normal guarded deployment. The remaining five helpers still converge automatically from the verified release.
+A release that changes `agent-bridge-deploy.py` or `release-stage.py` needs no manual bootstrap once the installed deployer has the behaviour above.
 
-## The Run that requested a managed rollout
+## Running work is stopped, then resumed
 
-`--handoff` records the caller's kernel process ancestry beside the accepted request. The requesting Run is the single running Run whose recorded provider process is in that ancestry; nothing the caller asserts (environment, arguments) is read. A console, SSH or detached caller, or two matches, is nobody's Run and gets ordinary busy deferral. This is not a boundary against the runtime account itself, which owns the database. While draining, admission is already closed:
+A managed upgrade does not wait for work. It closes admission, stops and contains the services, records one resume for each Run it stopped (candidate code), settles those Runs with the previous release, and only then captures evidence and backs up the databases, so a rollback restores the resume too. The original message is never replayed. A resume needs the *previous* release to support it.
 
-- if anyone else's work is still active after the usual drain budget, the rollout reopens the old release and defers; the retry has the same accepted request;
-- if only the requesting Run remains, the deployer waits up to ten minutes for it to finish, then continues to containment, which stops it and reconciles it as interrupted. Nothing is replayed.
+## Retention after acceptance
 
-The distinction comes from the *previous* release's idle readback, so it applies from the second rollout after this is installed. An older previous release reports busy and the rollout defers.
+On the protected host an accepted managed upgrade keeps the current and previous releases and that transaction's backup. Older releases and superseded backups are removed; a legacy backup cohort without terminal evidence is kept. Nothing is removed after a failure or rollback, and a retention failure is logged without changing the result. Guest releases and backups belong to Platform.
 
 A refused first adoption names the failed Platform precondition in the journal and in the request's `result.json` detail.

@@ -87,11 +87,8 @@ FENCE_RECOVERY_HELPER_TIMEOUT_SECONDS = 15 * 60
 SUDO_CHECK_TIMEOUT_SECONDS = 5
 
 # These helpers are safe to converge only after the release archive has been
-# verified and staged by the bootstrap trust base. release-stage.py is
-# intentionally absent: the installed release-stage helper is what verifies
-# and stages the release before any release-owned helper bytes are trusted, so
-# a change to release-stage itself requires the same explicit bootstrap action
-# as a change to agent-bridge-deploy.py.
+# verified and staged by the installed bootstrap pair. The deployer and
+# release-stage are converged separately, after acceptance (BOOTSTRAP_REFRESH_MAP).
 HELPER_REFRESH_MAP = (
     ("scripts/rollout-agent-bridge.sh", "/usr/local/sbin/rollout-agent-bridge", "rollout_helper_sha256"),
     ("scripts/release-activate.py", "/usr/local/libexec/agent-bridge-release-activate", "activation_helper_sha256"),
