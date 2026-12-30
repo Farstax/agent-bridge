@@ -8,6 +8,7 @@ import { ConversationRepository } from "./repositories/conversationRepository.js
 import { parseRunContinuation, RUN_CONTINUATION_PREFIX, type RunContinuation } from "./repositories/runContinuationRecord.js";
 import { OUTWARD_RUN_ACCEPTED_TURN_PREFIX } from "./runContinuation.js";
 import { nativeConversationId } from "./conversationIdentity.js";
+import { SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 
 const NATIVE_SURFACE = /^(?:telegram|discord|slack):/;
 
@@ -35,7 +36,7 @@ export function armInterruptedRuns(db: Database.Database, nowMs = Date.now()): s
     // A follow-up the Run already asked for keeps its own time and reason.
     if (existing?.state === "pending" || existing?.state === "claimed") continue;
     const target = run.surface === "acp:outward" ? deskTarget(db, run, parents, setting)
-      : NATIVE_SURFACE.test(run.surface) ? nativeTarget(run, setting) : null;
+      : NATIVE_SURFACE.test(run.surface) ? nativeTarget(db, run, parents, setting) : null;
     if (!target) continue;
     const value = JSON.stringify({
       version: 1, id: run.runId, originRunId: run.runId,
@@ -84,9 +85,10 @@ function deskTarget(db: Database.Database, run: InterruptedRunRow, parents: Read
 
 /** The Run's own authenticated binding. The sender allow-list lives in the
  * service environment, so it is checked when the resume is dispatched. Without
- * a verified sender there is no resume: dispatch would fall back to another
- * allowed user's authority. */
-function nativeTarget(run: InterruptedRunRow, setting: (key: string) => string | undefined): Target | null {
+ * a verified sender there is no resume: dispatch would fall back to the owner's
+ * authority, which only a scheduled routine already runs under. */
+function nativeTarget(db: Database.Database, run: InterruptedRunRow, parents: ReadonlyMap<string, RunContinuation>,
+  setting: (key: string) => string | undefined): Target | null {
   try {
     const bound = JSON.parse(setting(`collaboration-run:${nativeConversationId(run.surface, run.chatKey)}`) ?? "null") as
       { runId?: unknown; actorId?: string; workspace?: string; delivery?: RunContinuation["delivery"] } | null;
@@ -94,5 +96,15 @@ function nativeTarget(run: InterruptedRunRow, setting: (key: string) => string |
       return { nativeActor: { actorId: bound.actorId, workspace: bound.workspace }, delivery: bound.delivery };
     }
   } catch { /* An unreadable binding identifies nobody. */ }
+  const routine = db.prepare(`SELECT 1 FROM settings WHERE key LIKE ?
+    AND CASE WHEN json_valid(value) THEN json_extract(value, '$.runId') END = ? LIMIT 1`);
+  const seen = new Set<string>();
+  for (let id = run.runId; !seen.has(id);) {
+    seen.add(id);
+    if (routine.get(`${SCHEDULED_OCCURRENCE_PREFIX}%`, id)) return {};
+    const parent = parents.get(id);
+    if (!parent || parent.nativeActor || parent.chatKey !== run.chatKey) break;
+    id = parent.originRunId;
+  }
   return null;
 }
