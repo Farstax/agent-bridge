@@ -133,6 +133,25 @@ describe("armInterruptedRuns", () => {
     db.close();
   });
 
+  it.each([undefined, "event-receipt:1"])("does not resume a routine that an earlier release merged with a sender's message (%s)", (messageKey) => {
+    const db = setup();
+    const lane = { surfaceIdentity: "telegram:interactive", chatKey: "42" };
+    const routine = SCHEDULED_OCCURRENCE_PREFIX + "daily";
+    db.setSetting(routine, encodeScheduledOccurrenceEvidence(new Date().toISOString(), "mixed", "running"));
+    db.insertRun("mixed", lane, "claude");
+    const handle = db.acquireLock(lane.surfaceIdentity, lane.chatKey)!;
+    const enqueue = (scheduledOccurrenceKey?: string) =>
+      db.enqueueMsg(lane.surfaceIdentity, lane.chatKey, { prompt: "input", chatId: 42, chatType: "private", userId: "42", scheduledOccurrenceKey });
+    const ids = [enqueue(routine), enqueue(messageKey)];
+    // A message still waiting its turn is not part of the Run.
+    expect(db.claimPendingMsgs(handle, [ids[0]])).toHaveLength(1);
+    expect(armInterruptedRuns(db.raw)).toEqual(["mixed"]);
+    db.raw.prepare("DELETE FROM settings WHERE key LIKE ?").run(`${RUN_CONTINUATION_PREFIX}%`);
+    expect(db.claimPendingMsgs(handle, ids)).toHaveLength(2);
+    expect(armInterruptedRuns(db.raw)).toEqual([]);
+    db.close();
+  });
+
   it("leaves alone work that is stopped, finished, unaddressable or owned elsewhere", () => {
     const db = setup();
     deskRun(db, "stopped");
