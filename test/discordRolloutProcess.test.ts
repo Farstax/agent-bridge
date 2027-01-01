@@ -52,7 +52,7 @@ global.fetch=async(url,options)=>{
  const path=new URL(String(url)).pathname+new URL(String(url)).search;
  const method=options?.method||"GET", body=options?.body?JSON.parse(options.body):null;
  fs.appendFileSync(output,JSON.stringify({path,method,body})+"\\n");
- if(path.includes("/interactions/reset-race/") && body?.type===5){fs.writeFileSync(${JSON.stringify(ackHeld)},"held");while(!fs.existsSync(${JSON.stringify(ackRelease)}))await delay(20);}
+ if(path.includes("/interactions/reset-race/") && body?.type===4){fs.writeFileSync(${JSON.stringify(ackHeld)},"held");while(!fs.existsSync(${JSON.stringify(ackRelease)}))await delay(20);}
  if(method==="GET"&&path.includes("before=ordinary-race")){fs.writeFileSync(${JSON.stringify(historyHeld)},"held");while(!fs.existsSync(${JSON.stringify(historyRelease)}))await delay(20);}
  if(method==="GET"&&path.includes("before=shutdown-race")){fs.writeFileSync(${JSON.stringify(shutdownHeld)},"held");while(!fs.existsSync(${JSON.stringify(shutdownRelease)}))await delay(20);}
  return new Response(JSON.stringify(method==="GET"?[]:{id:"fixture",channel_id:"100"}),{headers:{"content-type":"application/json"}});
@@ -64,7 +64,7 @@ global.fetch=async(url,options)=>{
   const child=spawn(process.execPath,["--import","tsx","src/index-discord-interactive.ts"],{cwd:process.cwd(),env:{...process.env,NODE_ENV:"test",HOME:root,BRIDGE_PROJECT_DIR:root,BRIDGE_ENV_FILE:join(root,"missing"),DB_PATH:dbPath,
     DISCORD_BOT_TOKEN:"fixture",DISCORD_APPLICATION_ID:"fixture",DISCORD_ALLOWED_USER_IDS:"42",INTERACTIVE_CLI_CHAIN:"codex",CODEX_ACP_COMMAND:process.execPath,
     CODEX_ACP_ARGS:"--import "+join(process.cwd(),"node_modules/tsx/dist/loader.mjs")+" "+join(process.cwd(),"test/support/fakeAcpAgent.ts"),
-    FAKE_ACP_REPORT_OUTCOME:"handler",FAKE_ACP_STORE:join(root,"provider.json"),FAKE_ACP_STARTED_FILE:started,FAKE_ACP_RELEASE_FILE:release,NODE_OPTIONS:`--require=${gate.preload} --require=${preload}`},stdio:["ignore","pipe","pipe"]});
+    FAKE_ACP_MODELS:"1",FAKE_ACP_CONFIG_LOG:join(root,"config.jsonl"),FAKE_ACP_REPORT_OUTCOME:"handler",FAKE_ACP_STORE:join(root,"provider.json"),FAKE_ACP_STARTED_FILE:started,FAKE_ACP_RELEASE_FILE:release,NODE_OPTIONS:`--require=${gate.preload} --require=${preload}`},stdio:["ignore","pipe","pipe"]});
   let processOutput="",seq=1;
   child.stdout?.on("data",c=>processOutput+=c);child.stderr?.on("data",c=>processOutput+=c);
   const exited=new Promise(resolve=>child.once("exit",resolve));
@@ -118,6 +118,42 @@ global.fetch=async(url,options)=>{
     gate.publish("verifying");writeFileSync(historyRelease,"release");
     await waitFor(()=>notices().filter(text=>/updat|rollout/i.test(text)).length>=2,"racing ordinary refused");expect(rows()).toEqual([]);
     gate.publish("accepted");
+    slash("open-models","models");
+    await waitFor(()=>calls().some(call=>call.method==="PATCH" && call.path.endsWith("/messages/@original")),"model menu completes its original interaction");
+    expect(callback("open-models")?.body.type).toBe(5);
+    const menu=calls().find(call=>call.method==="PATCH"&&call.path.endsWith("/messages/@original"))!;
+    expect(menu.body.content).toContain("Fixture Model 1");
+    expect(menu.body.components.length).toBeLessThanOrEqual(5);
+    const controls=menu.body.components.flatMap((row:any)=>row.components);
+    expect(controls.every((button:any)=>button.custom_id.length<=100 && button.label.length<=80)).toBe(true);
+    const selected=controls.find((button:any)=>button.label==="Fixture Model 1").custom_id;
+    const click=(id:string,channel:string,custom_id:string)=>push("INTERACTION_CREATE",{type:3,id,token:"fixture",channel_id:channel,user:{id:"42"},data:{custom_id}});
+    const modelKey='model:codex:'+JSON.stringify(["discord:interactive","100"]);
+    const next=controls.find((button:any)=>button.label.includes("Next")).custom_id;
+    click("next-page","100",next);
+    await waitFor(()=>!!callback("next-page"),"page selected");
+    expect(callback("next-page")?.body.data.content).toContain("page 2/2");
+    click("forged-model","100",selected+"changed");
+    await waitFor(()=>!!callback("forged-model"),"forged choice rejected");
+    expect(callback("forged-model")?.body.type).toBe(4);
+    click("cross-channel","999",selected);
+    await waitFor(()=>!!callback("cross-channel"),"cross channel rejected");
+    expect(callback("cross-channel")?.body.type).toBe(4);
+    expect(setting(modelKey)).toBeUndefined();
+    gate.publish("verifying");
+    click("rollout-model","100",selected);
+    await waitFor(()=>!!callback("rollout-model"),"rollout model selection rejected");
+    expect(callback("rollout-model")?.body.type).toBe(4);
+    expect(setting(modelKey)).toBeUndefined();
+    gate.publish("accepted");
+    click("model-selected","100",selected);
+    await waitFor(()=>!!callback("model-selected"),"model selected");
+    expect(callback("model-selected")?.body.type).toBe(7);
+    expect(setting(modelKey)).toBe("fixture-model-1");
+    expect(setting("codex")).toBeUndefined();
+    expect(notices().filter(text=>text.includes("model settings"))).toEqual([]);
+
+    expect(rows()).toEqual([]);
     message("held-run","WAIT_FOR_RELEASE");await waitFor(()=>existsSync(started)&&rows().some(row=>row.status==="running"),"active provider");
     slash("reset-race","reset");await waitFor(()=>existsSync(ackHeld),"reset deferred ACK in flight");
     gate.publish("verifying");writeFileSync(ackRelease,"release");
@@ -125,11 +161,12 @@ global.fetch=async(url,options)=>{
     expect(rows()).toEqual([{status:"running",outcome_status:null}]);
     writeFileSync(release,"release");await waitFor(()=>rows()[0]?.status==="done","prior Run settles while closed");
     expect(rows()[0].outcome_status).toBe("complete");
+    expect(readFileSync(join(root,"config.jsonl"),"utf8")).toContain("fixture-model-1");
     gate.publish("accepted");rmSync(started);rmSync(release);
     message("stop-run","WAIT_FOR_RELEASE");await waitFor(()=>existsSync(started)&&rows()[1]?.status==="running","second Run admitted");
     gate.publish("verifying");slash("stop-closed","stop");
     await waitFor(()=>rows()[1]?.status==="cancelled","explicit Stop during closure");
-    expect(callback("stop-closed")?.body.type).toBe(5);
+    expect(callback("stop-closed")?.body.type).toBe(4);
     expect(rows()).toHaveLength(2);
     gate.publish("accepted");message("shutdown-race","held before shutdown");
     await waitFor(()=>existsSync(shutdownHeld),"update handler joined by shutdown");

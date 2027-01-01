@@ -19,13 +19,15 @@
 
 import dotenv from "dotenv";
 import { isRolloutAdmissionRefusal, rolloutAllowsNativeDispatch } from "./rolloutAdmissionGate.js";
-import { getBridgeProjectDir } from "./bridge.js";
+import { applyInteractiveModelControl, buildModelsText, buildModelKeyboard, readModelPreference, getBridgeProjectDir } from "./bridge.js";
 import { openProductionDb } from "./db.js";
 import { isShutdownRequested, requestServiceShutdown, shutdownCliProcessesAndWait } from "./cliSupervisor.js";
 import { loadBotsConfig, resolveBusyMessageMode, resolveExecutionMode, resolveExecutionCapacityConfig, validateBusyMessageModeEnv } from "./config.js";
 import { openExecutionCapacityCoordinator } from "./executionCapacity.js";
-import { DiscordClient, type DiscordUpdate } from "./discord.js";
+import { DiscordClient, discordModelComponents, resolveDiscordModelControl, MAX_DISCORD_MESSAGE_LENGTH, type DiscordUpdate } from "./discord.js";
 import { BridgeEngine } from "./engine.js";
+import { prepareInteractiveAcpConfigControl } from "./interactiveAcpConfig.js";
+import { getAcpSessionConfigOption } from "./acp/sessionConfig.js";
 import { defaultSoulPath, loadSoulContext, normalizeSoulMode } from "./soul.js";
 import { ProviderFallbackChain } from "./providerFallback.js";
 import "./interactiveCliAuthStartup.js";
@@ -398,6 +400,23 @@ async function refuseInteraction(d: any): Promise<void> {
     data: { content: UPDATE_REFUSAL, flags: 64 } });
 }
 
+function selectedModelProvider(channelId: string): CliKind | null {
+  const preferred = getUserCliPreference(db, { surfaceIdentity: "discord:interactive", chatKey: channelId });
+  const available = fallbackChain.getChain();
+  if (preferred === "opencode") return available.includes(preferred) ? preferred : null;
+  return (available.includes(preferred) ? preferred : available.find(kind => kind !== "opencode")) as CliKind | undefined ?? null;
+}
+
+function modelMenu(kind: CliKind, channelId: string, userId: string, page = 0, filter?: string) {
+  const identity = { surfaceIdentity: "discord:interactive", chatKey: channelId };
+  const { value, providerDefault } = readModelPreference(db, kind, identity);
+  const markup = getAcpSessionConfigOption(kind, "model")
+    ? buildModelKeyboard(kind, [], value, providerDefault, false, { page, filter })
+    : { inline_keyboard: [] };
+  const text = buildModelsText(kind, { db, config, identity, page, filter });
+  return { content: text.slice(0, MAX_DISCORD_MESSAGE_LENGTH), components: discordModelComponents(markup, token!, userId, channelId) };
+}
+
 async function handleInteraction(d: any): Promise<void> {
   const interactionType = d.type as number;
 
@@ -407,6 +426,28 @@ async function handleInteraction(d: any): Promise<void> {
     if (!allowedUserIds.has(userId)) return;
     const channelId = String(d.channel_id ?? "");
     if (!rolloutAllowsNativeDispatch(db.raw)) { await refuseInteraction(d); return; }
+    if (customId.startsWith("m:")) {
+      const refusal = async (content: string) => client.answerCallbackQuery({
+        interaction_id: d.id, interaction_token: d.token, type: 4, data: { content, flags: 64 },
+      });
+      const data = resolveDiscordModelControl(customId, token!, userId, channelId);
+      const kind = selectedModelProvider(channelId);
+      if (!data || !kind) { await refusal("This model control has expired. Run /models again."); return; }
+      let result;
+      try {
+        result = db.runInTransaction(() => {
+          if (!rolloutAllowsNativeDispatch(db.raw)) throw new Error(UPDATE_REFUSAL);
+          return applyInteractiveModelControl(db, kind, { surfaceIdentity: "discord:interactive", chatKey: channelId }, data);
+        });
+      } catch {
+        await refusal("Model settings could not be confirmed. Run /models again.");
+        return;
+      }
+      if (!result || "error" in result) { await refusal(result?.error ?? "Invalid model choice."); return; }
+      await client.answerCallbackQuery({ interaction_id: d.id, interaction_token: d.token, type: 7,
+        data: modelMenu(kind, channelId, userId, result.page, result.filter) });
+      return;
+    }
     if (customId.startsWith("queue_mode:")) {
       const value = customId.slice("queue_mode:".length);
       if (!isBusyMessageModeSelection(value)) return;
@@ -491,6 +532,26 @@ async function handleInteraction(d: any): Promise<void> {
       return;
     }
 
+    if (commandName === "models") {
+      await client.answerCallbackQuery({ interaction_id: d.id, interaction_token: d.token, type: 5 });
+      let data;
+      try {
+        const kind = selectedModelProvider(channelId);
+        if (!kind) throw new Error("No configured provider");
+        await prepareInteractiveAcpConfigControl({
+          kind, commandText: "/models", surfaceIdentity: "discord:interactive", chatKey: channelId, db,
+          executionMode: resolveExecutionMode(kind, process.env),
+        });
+        data = rolloutAllowsNativeDispatch(db.raw) && selectedModelProvider(channelId) === kind
+          ? modelMenu(kind, channelId, userId)
+          : { content: "Settings changed or workspace update in progress. Run /models again.", components: [] };
+      } catch {
+        data = { content: "Unable to load live provider model settings. Run /models again.", components: [] };
+      }
+      await client.completeOriginalInteraction(String(d.token), data);
+      return;
+    }
+
     if (commandName === "start") {
       const resolution = resolveDiscordStartInteraction(d, {
         surfaceIdentity: "discord:interactive",
@@ -511,8 +572,8 @@ async function handleInteraction(d: any): Promise<void> {
       await client.answerCallbackQuery({
         interaction_id: d.id,
         interaction_token: d.token,
-        type: 5,
-      }).catch((err) => console.warn("[discord-interactive] /start ACK failed", err));
+        type: 4, data: { content: "Request received. Updates will follow in this channel.", flags: 64 },
+      }).catch(() => console.warn("[discord-interactive] /start ACK failed"));
       if (!rolloutAllowsNativeDispatch(db.raw)) {
         await client.sendMessage({ chat_id: channelId, text: UPDATE_REFUSAL });
         return;
@@ -531,8 +592,8 @@ async function handleInteraction(d: any): Promise<void> {
     await client.answerCallbackQuery({
       interaction_id: d.id,
       interaction_token: d.token,
-      type: 5,
-    }).catch((err) => console.warn("[discord-interactive] slash ACK failed", err));
+      type: 4, data: { content: "Request received. Updates will follow in this channel.", flags: 64 },
+    }).catch(() => console.warn("[discord-interactive] slash ACK failed"));
 
     const promptText = d.data?.options?.[0]?.value as string | undefined ?? commandName;
     const chatKey = channelId;

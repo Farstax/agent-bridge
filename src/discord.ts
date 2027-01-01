@@ -13,6 +13,7 @@
  *   - Slash commands: must ACK within 3 seconds with deferred response
  */
 
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { DISCORD_SURFACE_CAPABILITIES, type MessagingPlatform } from "./platform.js";
@@ -91,6 +92,27 @@ export function boundDiscordSurroundingContext(
   }
 
   return bounded.reverse();
+}
+
+/** Bind native controls to the authenticated actor and channel without storing tickets. */
+function modelControlSignature(secret: string, actor: string, channel: string, data: string): string {
+  return createHmac("sha256", secret).update(JSON.stringify([actor, channel, data])).digest("base64url").slice(0, 22);
+}
+
+export function discordModelComponents(markup: { inline_keyboard: { text: string; callback_data: string }[][] }, secret: string, actor: string, channel: string) {
+  const buttons = markup.inline_keyboard.flat().map(button => ({
+    type: 2, style: 2, label: button.text.slice(0, 80),
+    custom_id: `m:${modelControlSignature(secret, actor, channel, button.callback_data)}:${button.callback_data}`,
+  }));
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 5) rows.push({ type: 1, components: buttons.slice(i, i + 5) });
+  return rows;
+}
+
+export function resolveDiscordModelControl(customId: string, secret: string, actor: string, channel: string): string | null {
+  const match = /^m:([^:]+):(.+)$/.exec(customId);
+  if (!match || match[1] !== modelControlSignature(secret, actor, channel, match[2])) return null;
+  return match[2];
 }
 
 export class DiscordClient implements MessagingPlatform {
@@ -207,6 +229,18 @@ export class DiscordClient implements MessagingPlatform {
       );
     }
     return null;
+  }
+
+  /** Complete a bounded model interaction; never log the webhook token or replay. */
+  async completeOriginalInteraction(interactionToken: string, data: object): Promise<void> {
+    try {
+      const res = await this.fetchFn(`${DISCORD_API}/webhooks/${encodeURIComponent(this.opts.applicationId)}/${encodeURIComponent(interactionToken)}/messages/@original`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+      });
+      if (!res.ok) throw new Error("Discord interaction response refused");
+    } catch {
+      throw new Error("Discord original interaction response could not be confirmed");
+    }
   }
 
   /**

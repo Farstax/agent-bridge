@@ -3,7 +3,9 @@ import {
   clearAcpSessionConfigSnapshot,
   replaceAcpSessionConfigSnapshot,
 } from "../src/acp/sessionConfig.js";
-import { buildModelKeyboard } from "../src/bridge.js";
+import { buildModelKeyboard, applyInteractiveModelControl, readModelPreference } from "../src/bridge.js";
+import { discordModelComponents, resolveDiscordModelControl } from "../src/discord.js";
+import { openDb } from "../src/db.js";
 import { buildEffortKeyboard } from "../src/effort.js";
 import {
   buildAcpTelegramConfigCallbackData,
@@ -16,6 +18,29 @@ describe("ACP Telegram config callbacks", () => {
   afterEach(() => {
     clearAcpSessionConfigSnapshot("claude");
     clearAcpSessionConfigSnapshot("codex");
+  });
+
+  it("shares current Claude catalogue selection with scoped Discord controls and rejects stale/provider/actor choices", () => {
+    const db = openDb(":memory:");
+    const identity = { surfaceIdentity: "discord:interactive", chatKey: "123" };
+    const option = { id: "model", category: "model", type: "select" as const, currentValue: "first", options: [{ value: "first", name: "First" }, { value: "second", name: "Second" }] };
+    try {
+      replaceAcpSessionConfigSnapshot("claude", [option]);
+      const controls = discordModelComponents(buildModelKeyboard("claude", []), "test", "actor", "123").flatMap(row => row.components);
+      const button = controls.find(item => item.label === "Second")!;
+      expect(resolveDiscordModelControl(button.custom_id, "test", "other", "123")).toBeNull();
+      const data = resolveDiscordModelControl(button.custom_id, "test", "actor", "123")!;
+      expect(applyInteractiveModelControl(db, "codex", identity, data)).toHaveProperty("error");
+      expect(applyInteractiveModelControl(db, "claude", identity, data)).toMatchObject({ selected: "second" });
+      expect(readModelPreference(db, "claude", identity).value).toBe("second");
+      expect(readModelPreference(db, "claude", { ...identity, chatKey: "456" }).value).toBeNull();
+      replaceAcpSessionConfigSnapshot("claude", [{ ...option, options: [option.options[0]] }]);
+      expect(applyInteractiveModelControl(db, "claude", identity, data)).toHaveProperty("error");
+      expect(readModelPreference(db, "claude", identity).value).toBe("second");
+      const reset = controls.find(item => item.label.includes("Use provider default"))!;
+      expect(applyInteractiveModelControl(db, "claude", identity, resolveDiscordModelControl(reset.custom_id, "test", "actor", "123")!)).toMatchObject({ selected: null });
+      expect(readModelPreference(db, "claude", identity).providerDefault).toBe(true);
+    } finally { db.close(); }
   });
 
   it("keeps opaque reset-like and long model values out of callback_data", () => {
