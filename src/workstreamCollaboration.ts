@@ -710,7 +710,7 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string, now
       // Leave terminal reports durable but unqueued while the recipient owns
       // a lane. The existing discovery tick admits them once the lane is free.
       // Questions retain their existing independent and urgent admission.
-      if (db.getEventReceipt(payload.questionId)?.event_kind !== "question" &&
+      if (db.getEventReceipt(payload.questionId!)?.event_kind !== "question" &&
           (db.hasExecutionLaneLock(surface, payload.destination.chatKey) ||
            db.listRunningRuns(surface).some(run => run.chat_id === payload.destination.chatKey))) return;
       if (!db.claimEventReceiptDispatch(receipt.id)) return;
