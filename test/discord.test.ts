@@ -133,6 +133,22 @@ describe("DiscordClient", () => {
     });
   });
 
+  it("rejects a failed native acknowledgement without leaking or replaying the interaction token", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({}) });
+    const client = new DiscordClient(baseOpts, fetchMock);
+    await expect(client.answerCallbackQuery({ interaction_id: "interaction", interaction_token: "secret-token", type: 5 }))
+      .rejects.toThrow(/^Discord interaction acknowledgement could not be confirmed$/);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("rejects an expired original interaction edit without leaking or replaying its token", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 404, json: async () => ({}) });
+    const client = new DiscordClient(baseOpts, fetchMock);
+    await expect(client.completeOriginalInteraction("secret-token", { content: "menu", components: [] }))
+      .rejects.toThrow(/^Discord original interaction response could not be confirmed$/);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   describe("sendChatAction (typing indicator)", () => {
     it("posts to /channels/{id}/typing", async () => {
       const fetchMock = vi.fn().mockResolvedValue({

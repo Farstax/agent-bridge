@@ -37,7 +37,6 @@ import {
 import { isShutdownRequested } from "./cliSupervisor.js";
 import { MissingAcpAnswerError, supportsProvisionalAnswers } from "./providers/acpRuntime.js";
 import { isAcpBackedBot, supportsReadOnlyBtw } from "./providers/registry.js";
-import { isOpenRouterModelMode } from "./providers/openrouterModels.js";
 import { isInvalidProviderSessionError, type ProviderFallbackReason } from "./providers/recoveryVerdict.js";
 import {
   readProviderFailureEvidence,
@@ -52,17 +51,16 @@ import { deleteQueuedAttachments, downloadSurfaceAttachment } from "./fileDownlo
 import { cleanOutputDir, prepareOutputDir, uploadOutputFiles } from "./fileOutput.js";
 import { createPollErrorState, planPollError, notePollSuccess } from "./polling.js";
 import { sendSurfaceMessage, sendMessageWithProgress, PreviewCleanupError } from "./messageDelivery.js";
-import { applyModelSelection, buildModelKeyboard, buildModelsText, findModelKeyboardPage, getCliWorkingDir, readModelPreference } from "./bridge.js";
+import { applyInteractiveModelControl, applyModelSelection, buildModelKeyboard, buildModelsText, getCliWorkingDir, readModelPreference } from "./bridge.js";
 import { handleCommand, normalizeCommand, buildTelegramCommands, isAntigravityNarrationVisible, type CommandResult } from "./commands.js";
 import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, setLaneBusyMessageMode } from "./busyMessageMode.js";
 import { applyEffortSelection, buildEffortKeyboard, buildEffortText, resolveDefaultEffort, resolveEffortPreference, storeEffortPreference, type EffortLevel } from "./effort.js";
 import {
-  getAcpSessionConfigOption,
   hasAcpSessionConfigSnapshot,
   readPersistedAcpSessionConfigSnapshot,
   replaceAcpSessionConfigSnapshot,
 } from "./acp/sessionConfig.js";
-import { resolveAcpTelegramConfigCallback, resolveAcpTelegramModelPageCallback } from "./acp/telegramConfigCallback.js";
+import { resolveAcpTelegramConfigCallback } from "./acp/telegramConfigCallback.js";
 import { getCodexUsageText } from "./codexUsage.js";
 import { clearHandoffRequired, isProviderFallbackHandoffRequired } from "./handoffState.js";
 import { createSurfaceNeutralProviderRouter, type NativeProviderFailureReport, type AlternateProviderModel } from "./surfaceNeutralProviderRouter.js";
@@ -3103,47 +3101,33 @@ export class BridgeEngine {
       if (persisted) replaceAcpSessionConfigSnapshot(this.kind, persisted.options, [], persisted.savedAt);
     }
 
-    const pageNav = resolveAcpTelegramModelPageCallback(data);
-    if (pageNav) {
-      if (pageNav.providerId !== this.kind) return;
+    {
       const messageId = callbackQuery.message?.message_id;
       const chatId = callbackQuery.message?.chat?.id;
       const threadId = callbackQuery.message?.message_thread_id;
       if (!chatId || !messageId) return;
-      if (!getAcpSessionConfigOption(this.kind, "model")) {
-        await this.client.answerCallbackQuery({
-          callback_query_id: callbackQuery.id,
-          text: "That model list has expired. Run /models again.",
+      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, threadId) };
+      const control = applyInteractiveModelControl(this.db, this.kind, identity, data);
+      if (control) {
+        if ("error" in control) {
+          await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id, text: control.error });
+          return;
+        }
+        const { value, providerDefault } = readModelPreference(this.db, this.kind, identity);
+        await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
+        await this.client.editMessageText({
+          chat_id: chatId, message_id: messageId,
+          text: buildModelsText(this.kind, { db: this.db, config: this.opts.fullConfig, identity, ...control }),
+          reply_markup: buildModelKeyboard(this.kind, this.opts.botConfig.modelPreference, value, providerDefault, false, control),
+        });
+        if ("selected" in control) await this.sendText(chatId, {
+          text: `✓ Model set to ${control.selected ?? "provider default"}`, message_thread_id: threadId,
         });
         return;
       }
-      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, threadId) };
-      const { value, providerDefault } = readModelPreference(this.db, this.kind, identity);
-      await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
-      await this.client.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: buildModelsText(this.kind, {
-          db: this.db,
-          config: this.opts.fullConfig,
-          identity,
-          page: pageNav.page,
-          filter: pageNav.filter,
-        }),
-        reply_markup: buildModelKeyboard(
-          this.kind,
-          this.opts.botConfig.modelPreference,
-          value,
-          providerDefault,
-          false,
-          { page: pageNav.page, filter: pageNav.filter },
-        ),
-      });
-      return;
     }
-
     const acpSelection = resolveAcpTelegramConfigCallback(data);
-    if (acpSelection) {
+    if (acpSelection?.category === "thought_level") {
       if (acpSelection.providerId !== this.kind) return;
       const messageId = callbackQuery.message?.message_id;
       const chatId = callbackQuery.message?.chat?.id;
@@ -3157,51 +3141,18 @@ export class BridgeEngine {
         return;
       }
 
-      if (acpSelection.category === "thought_level") {
-        const next = acpSelection.useProviderDefault ? null : acpSelection.value!;
-        storeEffortPreference(this.db, this.kind, next);
-        const displayEffort = next ?? resolveDefaultEffort(this.kind);
-        await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
-        await this.client.editMessageText({
-          chat_id: chatId,
-          message_id: messageId,
-          text: buildEffortText(this.kind, displayEffort, acpSelection.useProviderDefault),
-          reply_markup: buildEffortKeyboard(this.kind, displayEffort, acpSelection.useProviderDefault),
-        });
-        await this.sendText(chatId, {
-          text: `✓ Effort set to ${acpSelection.useProviderDefault ? "provider default" : next}`,
-          message_thread_id: threadId,
-        });
-        return;
-      }
-
       const next = acpSelection.useProviderDefault ? null : acpSelection.value!;
-      if (isOpenRouterModelMode(this.kind) && (!next || !next.startsWith("openrouter/"))) {
-        await this.client.answerCallbackQuery({
-          callback_query_id: callbackQuery.id,
-          text: "OpenRouter requires selecting an advertised OpenRouter model. Run /models again.",
-        });
-        return;
-      }
-      const identity = { surfaceIdentity: this.surfaceIdentity, chatKey: providedChatKey ?? topicChatKey(chatId, threadId) };
-      applyModelSelection(this.db, this.kind, next, identity);
-      const page = findModelKeyboardPage(this.kind, next);
+      storeEffortPreference(this.db, this.kind, next);
+      const displayEffort = next ?? resolveDefaultEffort(this.kind);
       await this.client.answerCallbackQuery({ callback_query_id: callbackQuery.id });
       await this.client.editMessageText({
         chat_id: chatId,
         message_id: messageId,
-        text: buildModelsText(this.kind, { db: this.db, config: this.opts.fullConfig, identity, page }),
-        reply_markup: buildModelKeyboard(
-          this.kind,
-          this.opts.botConfig.modelPreference,
-          next,
-          acpSelection.useProviderDefault,
-          false,
-          { page },
-        ),
+        text: buildEffortText(this.kind, displayEffort, acpSelection.useProviderDefault),
+        reply_markup: buildEffortKeyboard(this.kind, displayEffort, acpSelection.useProviderDefault),
       });
       await this.sendText(chatId, {
-        text: `✓ Model set to ${acpSelection.useProviderDefault ? "provider default" : next}`,
+        text: `✓ Effort set to ${acpSelection.useProviderDefault ? "provider default" : next}`,
         message_thread_id: threadId,
       });
       return;
