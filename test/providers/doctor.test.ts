@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { runDoctor } from "../../src/providers/doctor.js";
+import { formatDoctorReport, runDoctor } from "../../src/providers/doctor.js";
 
 const allFound = () => true;
 const noneFound = () => false;
@@ -203,6 +203,35 @@ describe("doctor diagnostics", () => {
       inspectVoiceRuntime: () => ({ status: "unavailable", reasonCode: "voice_transcription_disabled" }),
     });
     expect(report.ok).toBe(true);
+  });
+
+  it("reports the missing bwrap prerequisite for Codex on a restricted userns host without disabling trusted runs", () => {
+    const report = runDoctor({
+      env: { INTERACTIVE_CLI_CHAIN: "codex" },
+      commandExists: executable => executable !== "bwrap",
+      inspectVersion: acpInspectVersion,
+      inspectVoiceRuntime: voiceReady,
+      appArmorUsernsRestricted: () => true,
+    });
+    expect(report.ok).toBe(true);
+    expect(report.providers.find(p => p.id === "codex")?.status).toBe("available");
+    expect(formatDoctorReport(report)).toContain("Codex read-only sandbox may fail: AppArmor restricts unprivileged user namespaces and bwrap was not found on PATH");
+    expect(formatDoctorReport(report)).toContain("docs/CODEX-SANDBOX-UBUNTU.md");
+  });
+
+  it.each([
+    { restricted: false, bwrap: false, codex: true },
+    { restricted: true, bwrap: true, codex: true },
+    { restricted: true, bwrap: false, codex: false },
+  ])("does not imply a sandbox problem from unrelated or incomplete evidence (%j)", ({ restricted, bwrap, codex }) => {
+    const report = runDoctor({
+      env: { INTERACTIVE_CLI_CHAIN: "claude" },
+      commandExists: executable => executable === "bwrap" ? bwrap : executable.includes("codex-acp") ? codex : true,
+      inspectVersion: acpInspectVersion,
+      inspectVoiceRuntime: voiceReady,
+      appArmorUsernsRestricted: () => restricted,
+    });
+    expect(formatDoctorReport(report)).not.toContain("Codex read-only sandbox may fail");
   });
 
   it("checks the managed ACP adapter for Codex", () => {

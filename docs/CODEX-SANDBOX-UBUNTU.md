@@ -6,6 +6,10 @@ retry.
 
 ## Confirm the executable and policy first
 
+`npm run doctor` warns when restricted user namespaces and a missing `bwrap`
+on the runtime PATH are observed. This is not a provider-unavailable decision or
+proof that a present executable has a working profile.
+
 Codex uses the first `bwrap` executable on `PATH`. Check this as the Agent
 Bridge runtime user, with the same environment as the Codex ACP process:
 
@@ -21,6 +25,13 @@ If `command -v` returns `/usr/bin/bwrap`, Codex uses Ubuntu's system
 a workaround. Confirm why the process environment differs and correct the
 intended `PATH` owner. Codex's bundled helper is a fallback when no `bwrap` is
 available on `PATH`.
+
+If no executable is found on the intended runtime PATH, check whether the
+Ubuntu `bubblewrap` package is installed. With the deployment operator's
+approval, install a missing package with `sudo apt-get install bubblewrap`,
+then repeat `command -v bwrap` as the runtime user. Ensure it resolves to
+`/usr/bin/bwrap` before continuing. Do not install packages or load AppArmor
+policy automatically during Bridge startup or a release.
 
 Before changing policy, inspect both the loaded profile list and files that
 attach to `/usr/bin/bwrap`:

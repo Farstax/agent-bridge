@@ -6,6 +6,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { inspectVoiceRuntimeReadiness, type VoiceRuntimeReadiness } from "../voiceRuntimeReadiness.js";
 import { resolveProviderRuntime, type ResolvedProviderRuntime } from "./acpRuntime.js";
 import { hasCustomAcpConfiguration } from "./externalAcpLaunch.js";
@@ -59,14 +60,24 @@ export interface DoctorReport {
   chains: ChainCheck[];
   env: EnvCheck[];
   voiceTranscription: VoiceRuntimeReadiness;
+  codexSandboxWarning?: string;
 }
 
-export function defaultCommandExists(executable: string): boolean {
+export function defaultCommandExists(executable: string, path = process.env.PATH): boolean {
   try {
-    execFileSync("which", [executable], { stdio: "ignore" });
+    execFileSync("which", [executable], { stdio: "ignore", env: { ...process.env, PATH: path } });
     return true;
   } catch {
     return false;
+  }
+}
+
+function isAppArmorUsernsRestricted(): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    return readFileSync("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "utf8").trim() === "1";
+  } catch {
+    return false; // Not an observed restriction (absent or unreadable).
   }
 }
 
@@ -158,15 +169,17 @@ function inspectProvider(
 export function runDoctor({
   env = process.env,
   requiredEnv = [],
-  commandExists = defaultCommandExists,
+  commandExists = executable => defaultCommandExists(executable, env.PATH),
   inspectVersion = defaultInspectVersion,
   inspectVoiceRuntime = inspectVoiceRuntimeReadiness,
+  appArmorUsernsRestricted = isAppArmorUsernsRestricted,
 }: {
   env?: Record<string, string | undefined>;
   requiredEnv?: string[];
   commandExists?: (executable: string) => boolean;
   inspectVersion?: (executable: string, versionArgs: readonly string[]) => string | null;
   inspectVoiceRuntime?: (env: Record<string, string | undefined>) => VoiceRuntimeReadiness;
+  appArmorUsernsRestricted?: () => boolean;
 } = {}): DoctorReport {
   const providers: ProviderCheck[] = getRouteableProviderAdapters().map((adapter) =>
     inspectProvider(adapter.id, env, commandExists, inspectVersion));
@@ -212,7 +225,14 @@ export function runDoctor({
     envChecks.every((e) => e.present) &&
     voiceOk;
 
-  return { ok, providers, chains, env: envChecks, voiceTranscription };
+  // A missing system bwrap on a restricted Ubuntu runtime path can make Codex's
+  // bundled fallback unusable in read-only mode. Warn, but do not mark a trusted
+  // provider unavailable or infer confinement from bwrap's presence.
+  const codexSandboxWarning = providers.some(p => p.id === "codex" && p.status === "available")
+    && appArmorUsernsRestricted() && !commandExists("bwrap")
+    ? "Codex read-only sandbox may fail: AppArmor restricts unprivileged user namespaces and bwrap was not found on PATH. See docs/CODEX-SANDBOX-UBUNTU.md to check the runtime PATH and distro profile; do not approve an unsandboxed retry."
+    : undefined;
+  return { ok, providers, chains, env: envChecks, voiceTranscription, codexSandboxWarning };
 }
 
 export function formatDoctorReport(report: DoctorReport): string {
@@ -224,6 +244,7 @@ export function formatDoctorReport(report: DoctorReport): string {
     const reason = p.reason ? ` (${p.reason})` : "";
     lines.push(`provider ${p.id} (${p.executable})${runtime}${identity}: ${p.status}${version}${reason}`);
   }
+  if (report.codexSandboxWarning) lines.push(`warning: ${report.codexSandboxWarning}`);
   for (const c of report.chains) {
     if (!c.set) {
       lines.push(`chain ${c.name}: not set (effective: ${c.entries.join(", ")})`);
