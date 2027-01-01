@@ -1535,6 +1535,61 @@ mod.syncBuiltinESMExports();
     }
   });
 
+  it("finishes an accepted Run that keeps logging after both client pipes have closed", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-acp-closed-pipes-"));
+    const dbPath = join(root, "bridge.sqlite");
+    const [started, logged, release, readerPid, provider] = ["started", "logged", "release", "reader", "provider.sh"].map((name) => join(root, name));
+    openDb(dbPath, { databaseRole: "interactive" }).close();
+    // Keeps writing to stderr after the disconnect; each line is forwarded to the server's own stderr.
+    writeFileSync(provider, `#!/bin/bash
+( until [ -e "$FAKE_ACP_STARTED_FILE.closed" ]; do sleep 0.05; done
+  for line in 1 2 3 4 5; do echo "provider diagnostic $line" >&2; sleep 0.1; done; touch "${logged}" ) &
+exec "${process.execPath}" "${join(process.cwd(), "node_modules/tsx/dist/cli.mjs")}" "${fakeAgent}"
+`, { mode: 0o755 });
+    // spawn() pipes are sockets. Production uses kernel pipes, whose closed-reader errors differ.
+    const child = spawn("/bin/bash", ["-c", `exec "$@" 2> >(echo $BASHPID > "${readerPid}"; exec cat > /dev/null)`, "bash",
+      process.execPath, "--import", "tsx", "src/acpServer/stdio.ts"], {
+      env: {
+        ...outwardProcessEnv(), HOME: authHome, DB_PATH: dbPath, BRIDGE_PROJECT_DIR: root, NODE_ENV: "test", AGENT_BRIDGE_INSTALLATION_ID: "",
+        ...providerEnv(join(root, "provider-sessions.json"), {
+          CODEX_ACP_COMMAND: provider, CODEX_ACP_ARGS: "", FAKE_ACP_STARTED_FILE: started, FAKE_ACP_RELEASE_FILE: release,
+        }),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const output = createInterface({ input: child.stdout });
+    const server: RunningOutwardAcp = { child, output, lines: output[Symbol.asyncIterator](), stderr: () => "" };
+    const until = async (path: string) => {
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(path) && Date.now() < deadline) await delay(20);
+      expect(existsSync(path)).toBe(true);
+    };
+    try {
+      await initialize(server, 1);
+      const sessionId = (await newSession(server, 2, root)).result!.sessionId!;
+      const conversationId = conversationIdForSession(dbPath, sessionId);
+      writePromptSession(server, 3, sessionId, "WAIT_FOR_RELEASE");
+      await until(started);
+      child.stdin.end();
+      child.stdout.destroy();
+      process.kill(Number(readFileSync(readerPid, "utf8")));
+      writeFileSync(`${started}.closed`, "");
+      const logDeadline = Date.now() + 10_000;
+      while (!existsSync(logged) && !processExited(child) && Date.now() < logDeadline) await delay(20);
+      writeFileSync(release, "continue");
+      await waitForExit(server, 10_000);
+      expect(child.exitCode).toBe(0);
+      const db = openDb(dbPath, { databaseRole: "interactive" });
+      expect(db.raw.prepare("SELECT status FROM bridge_runs WHERE chat_id = ?").all(conversationId)).toEqual([{ status: "done" }]);
+      expect(db.raw.prepare("SELECT COUNT(*) AS count FROM conversation_turns WHERE chat_key = ? AND role = 'assistant'")
+        .get(conversationId)).toEqual({ count: 1 });
+      db.close();
+    } finally {
+      await stopProcess(server);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 40_000);
+
   it("finishes an accepted Run and retains its answer after the ACP client disconnects", async () => {
     const root = mkdtempSync(join(tmpdir(), "agent-bridge-outward-acp-disconnect-"));
     const dbPath = join(root, "bridge.sqlite");
