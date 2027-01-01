@@ -20,6 +20,10 @@ Inspect the relevant current implementation first so assumptions match live code
    - **U (User validation, exception):** Owner observation only when an agent cannot establish it; state why.
 5. **Security and authority (only when relevant):** For auth, identity, credentials, permissions, or destructive lifecycle changes, trace `actor -> authentication -> selection -> durable state -> credential -> target -> operation` and prove effective authority at the final consequential operation.
 
+## Challenge material decisions
+
+Before implementing a consequential architectural decision (new ownership, irreversible authority, concurrency/rollback semantics or competing designs with a material tradeoff), independently challenge the proposed decision against the outcome, simplest viable alternative, accepted risks and intended proof. Prefer a brief read-only review by an existing reviewer when independent judgement materially helps; otherwise separate this judgement from design in a fresh review phase. Resolve concrete findings and record the decision and rationale in the existing issue or PR. This is not an additional approval gate, does not replace exact-head source review, and is unnecessary for routine fixes or behavior-neutral changes.
+
 ## Selective delegation
 
 Default to one agent. Delegate only when independent execution, specialist expertise, or independent judgement materially benefits the outcome. Use existing native subagents or Workstreams as appropriate.

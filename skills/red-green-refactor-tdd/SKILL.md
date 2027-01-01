@@ -21,6 +21,10 @@ Separate pushed RED/GREEN commits are optional. Do not create Git or CI choreogr
 - Check directly related callers for the same bug. If sibling fixes pull in separate modules or significantly widen the PR, log a follow-up issue instead of expanding scope unless it is an active security or data-corruption defect.
 - Give each invariant one durable test owner. Assert observable behavior rather than source shape when possible; do not copy production logic into test oracles or mock the behavior being proved.
 
+## Generated lifecycle tests (conditional)
+
+For consequential durable or concurrent state-machine changes, consider bounded deterministic generated action sequences when interactions or reorderings can violate an invariant that isolated examples may miss. Exercise the actual owning API and SQLite/process boundary, with controlled interleavings and an oracle derived independently from the agreed invariant or relevant model, not implementation logic. Reuse the existing test runner and fixtures; record the seed and failing action sequence, reduce discoveries to a small durable regression, and keep concrete restart, crash and external-effect tests where generation cannot prove them. No blanket generation requirement or new framework.
+
 ## Verification
 
 Use focused local tests during iteration, or the repository's supported focused hosted run when local execution is unavailable (recording commit SHA, selected files, run ID, and observed failure/pass). Exact-head CI owns the full regression gate; do not routinely run the full suite on every intermediate edit.

@@ -19,7 +19,7 @@ For changes to critical durable or concurrent lifecycle behaviour—Run/Stop, cl
 
    Run each **affected** configuration and record checker identity, commit SHA, finite configuration, state counts and violations in the PR evidence. No new CI job or mandatory model for every change.
 4. Map **model action → actual guard/SQL or OS boundary → executable regression → limitation** in [TRANSITION-MAP.md](TRANSITION-MAP.md). Keep real-process, SQLite/WAL, provider, Stop, rollback, restart and delivery tests when a model cannot prove those boundaries.
-5. Existing [TDD and release-readiness guidance](../../AGENTS.md) owns implementation and review. Bounded TLC does **not** prove implementation refinement, liveness, continuous OS exclusion or exactly-once external effects. Do not create a second state manager, approval gate or verification framework.
+5. The [TDD Skill](../../skills/red-green-refactor-tdd/SKILL.md#generated-lifecycle-tests-conditional) owns conditional generated lifecycle tests to challenge model/implementation drift; [release-readiness guidance](../../AGENTS.md) owns source review. Bounded TLC does **not** prove implementation refinement, liveness, continuous OS exclusion or exactly-once external effects. Do not create a second state manager, approval gate or verification framework.
 
 ## #1169 model revisions
 
