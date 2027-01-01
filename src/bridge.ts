@@ -27,6 +27,8 @@ import {
 import {
   buildAcpTelegramConfigCallbackData,
   buildAcpTelegramModelPageCallbackData,
+  resolveAcpTelegramConfigCallback,
+  resolveAcpTelegramModelPageCallback,
 } from "./acp/telegramConfigCallback.js";
 import { isCursorRouteable } from "./providers/cursorAvailability.js";
 import { isGrokRouteable } from "./providers/grokAvailability.js";
@@ -78,7 +80,7 @@ function isAcpConfigKind(kind: string): boolean {
 
 /** Workstream model preferences are scoped; OpenCode model authority is always conversation-scoped. */
 export function modelPreferenceKey(kind: string, identity?: ConversationIdentity): string {
-  return identity && (kind === "opencode" || identity.surfaceIdentity === "acp:outward")
+  return identity && (kind === "opencode" || identity.surfaceIdentity === "acp:outward" || identity.surfaceIdentity === "discord:interactive")
     ? `model:${kind}:${JSON.stringify([identity.surfaceIdentity, identity.chatKey])}`
     : kind;
 }
@@ -94,8 +96,29 @@ export function applyModelSelection(
   value: string | null | undefined,
   identity?: ConversationIdentity,
 ): void {
-  const next = value === "reset" && kind !== "opencode" && identity?.surfaceIdentity !== "acp:outward" ? null : value;
+  const next = value === "reset" && kind !== "opencode" && identity?.surfaceIdentity !== "acp:outward" && identity?.surfaceIdentity !== "discord:interactive" ? null : value;
   storeConfigPreference(db, kind, "model", modelPreferenceKey(kind, identity), next);
+}
+
+/** Resolve current provider-owned model controls for native messaging surfaces.
+ * Caller authenticates the actor and supplies the selected provider and lane. */
+export function applyInteractiveModelControl(db: BridgeDb, kind: string, identity: ConversationIdentity, data: string):
+  | { page: number; filter?: string; selected?: string | null }
+  | { error: string } | null {
+  const nav = resolveAcpTelegramModelPageCallback(data);
+  const selection = resolveAcpTelegramConfigCallback(data);
+  if (!nav && selection?.category !== "model") return null;
+  if ((nav ?? selection)?.providerId !== kind) return { error: "Provider changed. Run /models again." };
+  const option = getAcpSessionConfigOption(kind, "model");
+  if (!option) return { error: "That model list has expired. Run /models again." };
+  if (nav) return { page: nav.page, filter: nav.filter };
+  const next = selection!.value;
+  if (!selection!.useProviderDefault && (next === null || isAcpSessionConfigValueStale(kind, "model", next)))
+    return { error: "That provider option is no longer available. Open the settings again." };
+  if (isOpenRouterModelMode(kind) && (!next || !next.startsWith("openrouter/")))
+    return { error: "OpenRouter requires selecting an advertised OpenRouter model. Run /models again." };
+  applyModelSelection(db, kind, next, identity);
+  return { page: findModelKeyboardPage(kind, next), selected: next };
 }
 
 export const TELEGRAM_MODELS_PAGE_SIZE = 10;
