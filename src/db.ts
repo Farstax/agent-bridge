@@ -908,8 +908,13 @@ export class BridgeDb {
       `).all() as Array<Record<string, unknown>>;
       // The offline owner must contain the entire cohort. Never retire a
       // surviving or unverified Run's claims/locks when its settlement is skipped.
+      const runIds = new Set([
+        ...runs.map(run => run.run_id),
+        ...locks.flatMap(lock => [lock.admitted_run_id, this.getRun(lock.run_id) ? lock.run_id : null]),
+        ...claims.map(claim => claim.claim_run_id),
+      ].filter((id): id is string => typeof id === "string" && id.length > 0));
       const assertContained = () => {
-        if (runs.some(run => isAliveFn(run.run_id))) throw new Error("controlled rollout Run containment is unproven");
+        if ([...runIds].some(isAliveFn)) throw new Error("controlled rollout Run containment is unproven");
       };
       assertContained();
       const auditIds: string[] = [];

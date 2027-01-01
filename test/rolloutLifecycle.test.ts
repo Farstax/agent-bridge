@@ -210,6 +210,30 @@ describe("controlled rollout lifecycle reconciliation", () => {
       .toEqual([{subject_id: "absent-run"}, {subject_id: "live-run"}]);
   });
 
+  it.each(["admitted lock", "claimed message", "legacy lock"] as const)("preserves a live terminal Run referenced by a %s", (kind) => {
+    const bridge = open();
+    const runId = "terminal-but-live";
+    bridge.insertRun(runId, { surfaceIdentity: "telegram:interactive", chatKey: "chat-1" }, "codex");
+    bridge.raw.prepare("UPDATE bridge_runs SET status = 'done' WHERE run_id = ?").run(runId);
+    const lane = bridge.acquireLock("telegram:interactive", "chat-1")!;
+    if (kind === "admitted lock") bridge.raw.prepare("UPDATE execution_locks SET admitted_run_id = ?").run(runId);
+    if (kind === "legacy lock") bridge.raw.prepare("UPDATE execution_locks SET run_id = ?").run(runId);
+    if (kind === "claimed message") {
+      bridge.enqueueMsg("telegram:interactive", "chat-1", { prompt: "preserve", chatId: 1, chatType: "private" });
+      bridge.raw.prepare("UPDATE pending_messages SET state = 'claimed', claim_run_id = ?, claim_acquisition_id = ?").run(runId, lane.acquisitionId);
+    }
+    const reason = "interrupted_by_controlled_rollout";
+    expect(() => bridge.reconcileControlledRollout({ reason, isProcessAlive: id => id === runId })).toThrow(/containment/);
+    expect(bridge.getRun(runId).status).toBe("done");
+    expect(bridge.raw.prepare("SELECT count(*) AS count FROM reconciliation_audit").get()).toEqual({ count: 0 });
+    expect(bridge.raw.prepare("SELECT count(*) AS count FROM execution_locks").get()).toEqual({ count: 1 });
+    expect(bridge.raw.prepare("SELECT count(*) AS count FROM pending_messages WHERE state = 'claimed'").get())
+      .toEqual({ count: kind === "claimed message" ? 1 : 0 });
+    expect(bridge.reconcileControlledRollout({ reason, isProcessAlive: () => false }))
+      .toMatchObject({ reconciledRunIds: [], releasedLockCount: 1, requeuedClaimCount: kind === "claimed message" ? 1 : 0 });
+    expect(bridge.raw.prepare("SELECT count(*) AS count FROM reconciliation_audit WHERE kind = 'run'").get()).toEqual({ count: 0 });
+  });
+
   it("refuses real rollout CLI reconciliation of a live marked process, then returns only actual settlement", async () => {
     const root = mkdtempSync(join(tmpdir(), "rollout-reconciliation-"));
     const path = join(root, "bridge.sqlite");
