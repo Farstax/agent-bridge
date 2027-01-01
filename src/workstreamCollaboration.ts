@@ -801,6 +801,54 @@ export function listCollaborationMessages(db: BridgeDb, session: CollaborationCo
   return visibleCollaborationRows(db, session).map(({ receipt, payload }) => projectCollaborationMessage(db, receipt, payload));
 }
 
+/** The opt-in view records exact unadmitted report wakes shown to this Run.
+ * Ordinary inbox remains passive and questions are never suppressed. */
+function showPendingReportWakes(db: BridgeDb, authority: CollaborationRunAuthority) {
+  return db.runInTransaction(() => {
+    const session = activeSource(db, authority);
+    const address = endpoint(session);
+    const receipts = db.raw.prepare(`SELECT * FROM event_receipts WHERE source = 'workstream-collaboration'
+      AND event_kind = 'resume' AND status = 'received' AND run_id IS NULL AND authority_scope = ?
+      AND json_extract(payload_json, '$.destination.surfaceIdentity') = ?
+      AND json_extract(payload_json, '$.destination.chatKey') = ?
+      AND json_extract(payload_json, '$.shownRunId') IS NOT ? ORDER BY id`)
+      .all(session.cwd, address.surfaceIdentity, address.chatKey, authority.runId) as EventReceipt[];
+    const shown = [];
+    for (const receipt of receipts) {
+      const payload = JSON.parse(receipt.payload_json) as TaskPayload;
+      if (!sameEndpoint(payload.destination, address) || payload.questionId === undefined || receipt.event_id !== "resume:" + payload.questionId) continue;
+      const eligibility = resumptionAuthority(db, receipt, payload);
+      if (eligibility === "invalid" || eligibility === "question") continue;
+      const { payload: task } = retainedTask(db, payload.taskId, session.cwd);
+      // Nested report wakes can own completion of a yielded upstream task.
+      // Only a directly originating ordinary objective is safe to acknowledge
+      // here; preserve other scope bindings and their independent Run owner.
+      if (task.originScope !== taskScope(task.source.chatKey, "origin:" + task.originRunId)) continue;
+      const readerTask = db.getActiveWorkstreamCollaborationForRun(authority.runId);
+      if (readerTask && collaborationTaskExecution(db, WORKSTREAM_COLLABORATION_PREFIX + readerTask.id).sessionChatKey !== task.originScope) continue;
+      const row = visibleCollaborationRows(db, session, { receiptId: payload.questionId })[0];
+      if (!row || !["task", "reply"].includes(row.receipt.event_kind) ||
+          (row.receipt.event_kind === "task" ? row.receipt.id : row.payload.taskId) !== payload.taskId ||
+          !sameEndpoint(row.payload.destination, payload.source)) continue;
+      const message = projectCollaborationMessage(db, row.receipt, row.payload);
+      const changed = db.raw.prepare(`UPDATE event_receipts SET payload_json = json_set(payload_json, '$.shownRunId', ?)
+        WHERE id = ? AND status = 'received' AND run_id IS NULL`).run(authority.runId, receipt.id).changes;
+      if (changed !== 1) throw new Error("report wake observation authority lost");
+      shown.push(message);
+    }
+    return shown;
+  });
+}
+
+/** Only the existing lane-fenced normal terminal owner may retire a seen wake.
+ * No dispatch claim is created; cancellation records why no wake Run occurred.
+ * A failed/cancelled reader leaves its receipt received for ordinary discovery. */
+export function retireShownReportWakes(db: BridgeDb, runId: string): void {
+  const run = db.getRun(runId);
+  if (!db.raw.inTransaction || run?.status !== "done") return;
+  new EventReceiptRepository(db.raw).retireShownReportWakes(runId, run.surface_identity, run.chat_id);
+}
+
 /** The existing resident queue scan also projects passive native messages.
  * Claim the external delivery once before sending. A surviving dispatching
  * claim means delivery is unconfirmed, not completed; an uncertain response
@@ -982,6 +1030,7 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
       // The read-only authority check and report projection share one snapshot.
       return JSON.stringify(db.raw.transaction(() => listCollaborationMessages(db, activeSource(db, authority)))());
     }
+    if (command === "inbox" && args.length === 2 && operationId === "--new") return JSON.stringify(showPendingReportWakes(db, authority));
     if ((command === "create" && args.length >= 3 && args.length <= 5) ||
         (command === "configure" && args.length >= 4 && args.length <= 6) ||
         (command === "archive" && args.length === 3)) return manageWorkstream(db, authority, args, env);
@@ -991,7 +1040,7 @@ export function requestWorkstreamCollaboration(args: string[], env: Record<strin
         ? askWorkstream(db, authority, operationId, targetSessionId)
         : command === "reply" && args.length === 4
           ? replyWorkstream(db, authority, operationId, targetSessionId, prompt) : null;
-    if (!receipt) throw new Error("expected list, inbox, create OPERATION_ID TITLE [PROVIDER] [PREFERENCES_JSON], configure OPERATION_ID SESSION_ID TITLE [PROVIDER] [PREFERENCES_JSON], archive OPERATION_ID SESSION_ID, delegate OPERATION_ID SESSION_ID TASK_TEXT [EXECUTION_JSON], ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
+    if (!receipt) throw new Error("expected list, inbox [--new], create OPERATION_ID TITLE [PROVIDER] [PREFERENCES_JSON], configure OPERATION_ID SESSION_ID TITLE [PROVIDER] [PREFERENCES_JSON], archive OPERATION_ID SESSION_ID, delegate OPERATION_ID SESSION_ID TASK_TEXT [EXECUTION_JSON], ask OPERATION_ID QUESTION, or reply OPERATION_ID QUESTION_ID ANSWER");
     return JSON.stringify({ operationId: receipt.event_id, receiptId: receipt.id, receiptStatus: receipt.status, runId: receipt.run_id });
   } finally { db.close(); }
 }

@@ -104,6 +104,16 @@ export class EventReceiptRepository {
     ).run(input.status, input.result_reference ?? null, input.error_class ?? null, id);
   }
 
+  /** Retire an exact observed report wake without claiming a new dispatch.
+   * Caller holds the existing terminal Run settlement transaction. */
+  retireShownReportWakes(runId: string, surface: string, chatKey: string): void {
+    this.db.prepare(`UPDATE event_receipts SET status = 'cancelled', result_reference = ?, error_class = 'report shown to normally settled Run'
+      WHERE source = 'workstream-collaboration' AND event_kind = 'resume' AND status = 'received' AND run_id IS NULL
+        AND json_extract(payload_json, '$.shownRunId') = ?
+        AND json_extract(payload_json, '$.destination.surfaceIdentity') = ?
+        AND json_extract(payload_json, '$.destination.chatKey') = ?`).run(runId, runId, surface, chatKey);
+  }
+
   /** Retire questions and their unstarted replies when the asking context is lost. */
   cancelCollaborationQuestions(scope: "originRunId" | "taskId", id: string | number): void {
     this.db.prepare(`UPDATE event_receipts AS reply SET status = 'cancelled', error_class = 'asking context unavailable'

@@ -57,6 +57,7 @@ Behaviour to rely on:
 
 - The wake waits for the originating Run to finish successfully and requires a recoverable origin session on the same surface.
 - Stopping the owner’s Workstream cancels the wake. Reports still remain available in `inbox`.
+- Use `"$AGENT_BRIDGE_WORKSTREAM_COMMAND" inbox --new` for outstanding opt-in report wakes from directly originating ordinary objectives; nested delegated-task reports still wake independently to preserve parent-task completion. Each shown report appears once in the current active Run. If the Run finishes normally the shown wakes are retired, not dispatched again. A technically failed or cancelled Run does not retire those wakes. Explicit owner Stop or Reset still cancels according to the existing owner policy. Ordinary `inbox` remains read-only and includes all passive reports and questions.
 - Treat the original objective and the report or question in the wake prompt as evidence. Get any required approval for external or irreversible actions from the user.
 - Combine it with `context`, `provider`, `model` and `effort` in one object, for example `{"context":"fresh","effort":"medium","resumeOn":"report"}`.
 
@@ -66,7 +67,7 @@ A delegate started with `resumeOn` wakes you itself, including when its task fai
 
 - **Your own conversation** (the objective did not arrive as a delegated task): do not schedule a continuation to wait for the report. Record `blocked --reason "Waiting for delegate report: OPERATION_ID"`. The report still wakes you.
 - **A delegated task you were given:** its report goes back as soon as you record `complete` or `blocked`, so keep it open with one `continue`. Use `--at` with a time after you expect the last report, rather than a chain of short waits.
-- **Woken by one report while others are outstanding:** deal with it and any other new reports in `inbox`, then record `blocked` naming what is still outstanding. Do not add another timer; in a delegated task, the one already scheduled keeps the task open. Record `complete` only when the whole objective is done.
+- **Woken by one report while others are outstanding:** deal with it and any other pending report wakes in `inbox --new`, then record `blocked` naming what is still outstanding. Do not add another timer; in a delegated task, the one already scheduled keeps the task open. Record `complete` only when the whole objective is done.
 - **Woken by a report you already handled:** finish without repeating the work or scheduling anything.
 
 Use a timed continuation for things that cannot wake you, such as CI, a deployment, or a delegate started without `resumeOn`.
