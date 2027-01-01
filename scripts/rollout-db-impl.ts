@@ -1280,20 +1280,22 @@ async function main(): Promise<void> {
       raw.pragma("foreign_keys = ON");
       const db = new BridgeDb(raw, { serviceId: "rollout:controlled-reconciliation", runId: "rollout:controlled-reconciliation", leaseMs: 90_000 });
       const auditIdsBefore = new Set((raw.prepare("SELECT id FROM reconciliation_audit").all() as Array<{ id: string }>).map((row) => row.id));
+      let reconciledRunIds: string[];
       try {
-        db.runInTransaction(() => {
+        reconciledRunIds = db.runInTransaction(() => {
           reconcileContainedLegacyCapacityClaims(raw, options.reason!);
-          db.reconcileControlledRollout({
+          const result = db.reconcileControlledRollout({
             reason: options.reason!,
           });
           reconcileContainedMixedCollaboration(db, options.reason!);
+          return result.reconciledRunIds;
         });
       } finally {
         db.close();
       }
       const result = inspectDatabase(path, true, unitsFor(path), roleFor(path));
       result.lifecycle.reconciliation.audits = result.lifecycle.reconciliation.audits.filter((audit) => !auditIdsBefore.has(String(audit.id)));
-      result.lifecycle.reconciliation.runs = result.lifecycle.reconciliation.audits.filter((audit) => audit.kind === "run").map((audit) => String(audit.subject_id));
+      result.lifecycle.reconciliation.runs = reconciledRunIds;
       result.lifecycle.reconciliation.locks = result.lifecycle.reconciliation.audits.filter((audit) => audit.kind === "lock").map((audit) => String(audit.subject_id));
       result.lifecycle.reconciliation.lockSnapshots = result.lifecycle.reconciliation.lockSnapshots.filter((snapshot) => !auditIdsBefore.has(String(snapshot.id)));
       results.push(result);
