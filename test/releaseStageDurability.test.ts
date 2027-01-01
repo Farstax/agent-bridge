@@ -29,7 +29,7 @@ provenance = m.provenance_path(release_root, commit)
 archive = root / "release.tar.gz"
 os.environ["AGENT_BRIDGE_RELEASE_STAGE_TEST"] = "1"
 def sha(data): return hashlib.sha256(data).hexdigest()
-payload, lock = b"executable fixture\n", b"lock\n"
+payload, lock = (b"x" * (2 * 1024**2) if mode=="sequential" else b"executable fixture\n"), b"lock\n"
 files = [{"path":name,"sha256":sha(data),"size":len(data)} for name,data in
     (("package-lock.json",lock),("bin/runtime.js",payload),("bin/alias",payload))]
 files.append({"path":"bin/link","type":"symlink","target":"runtime.js"})
@@ -38,11 +38,38 @@ manifest = json.dumps({"schema_version":1,"commit":commit,"tree":"2"*40,"files":
 if not archive.exists():
     with tarfile.open(archive, "w:gz") as bundle:
         for name,data,perm in (("manifest.json",manifest,0o644),("package-lock.json",lock,0o644),("bin/runtime.js",payload,0o755)):
+            if mode=="manifest-mismatch" and name=="bin/runtime.js": data=b"tampered content\n"
             info=tarfile.TarInfo(name);info.size=len(data);info.mode=perm;bundle.addfile(info,io.BytesIO(data))
         info=tarfile.TarInfo("empty");info.type=tarfile.DIRTYPE;bundle.addfile(info)
         info=tarfile.TarInfo("bin/alias");info.type=tarfile.LNKTYPE;info.linkname="bin/runtime.js";bundle.addfile(info)
         info=tarfile.TarInfo("bin/link");info.type=tarfile.SYMTYPE;info.linkname="runtime.js";bundle.addfile(info)
-digest=sha(archive.read_bytes())
+        if mode=="late-unsafe":
+            info=tarfile.TarInfo("../outside");info.size=1;bundle.addfile(info,io.BytesIO(b"x"))
+        if mode=="late-duplicate":
+            info=tarfile.TarInfo("bin/runtime.js");info.size=1;bundle.addfile(info,io.BytesIO(b"x"))
+        if mode=="late-hardlink":
+            info=tarfile.TarInfo("bin/forward");info.type=tarfile.LNKTYPE;info.linkname="bin/not-present";bundle.addfile(info)
+        if mode=="late-symlink":
+            info=tarfile.TarInfo("bin/escape");info.type=tarfile.SYMTYPE;info.linkname="../../outside";bundle.addfile(info)
+        if mode=="late-device":
+            info=tarfile.TarInfo("unsafe-device");info.type=tarfile.CHRTYPE;bundle.addfile(info)
+        if mode=="late-unlisted":
+            info=tarfile.TarInfo("extra");info.size=1;bundle.addfile(info,io.BytesIO(b"x"))
+digest="0"*64 if mode=="wrong-digest" else sha(archive.read_bytes())
+if mode=="snapshot-mutated": os.environ["AGENT_BRIDGE_RELEASE_STAGE_TEST_MUTATE_ARCHIVE"]="1"
+if mode=="sequential":
+    # Assert actual reverse reads of the verified compressed snapshot.
+    class NoRewind:
+        def __init__(self, source): self.source=source
+        def read(self, *args): return self.source.read(*args)
+        def tell(self): return self.source.tell()
+        def seek(self, offset, whence=0):
+            before=self.tell()
+            result=self.source.seek(offset,whence)
+            if result < before: raise OSError("compressed snapshot rewind")
+            return result
+    extract=m.extract_archive
+    m.extract_archive=lambda source,destination: extract(NoRewind(source),destination)
 events=[]
 real_sync,real_rename,real_link,real_scandir=os.fsync,os.rename,os.link,os.scandir
 verified=False
@@ -118,6 +145,42 @@ function index(events: Event[], predicate: (event: Event) => boolean) {
 }
 
 describe("verified staged payload durability", () => {
+  it("extracts the verified compressed snapshot without rewinding it", () => {
+    const f = fixture();
+    const staged = f.observe("sequential");
+    expect(staged.error).toBeNull();
+    expect(staged.result).toBe(`staged ${COMMIT}`);
+    expect(staged.release).toBe(true);
+    expect(staged.provenance).toBe(true);
+  });
+
+  it("extracts only the verified snapshot if the source archive is mutated after hashing", () => {
+    const f = fixture();
+    const staged = f.observe("snapshot-mutated");
+    expect(staged.error).toBeNull();
+    expect(staged.result).toBe(`staged ${COMMIT}`);
+    expect(staged.release).toBe(true);
+    expect(staged.provenance).toBe(true);
+  });
+
+  it.each([
+    ["late-unsafe", /unsafe archive path/],
+    ["late-duplicate", /duplicate archive member/],
+    ["late-hardlink", /hardlink target must precede link/],
+    ["late-symlink", /symlink escaped release root/],
+    ["late-unlisted", /release file is not in the manifest/],
+    ["late-device", /unsupported archive member/],
+    ["manifest-mismatch", /release file hash or size mismatch/],
+    ["wrong-digest", /archive SHA-256 does not match/],
+  ] as const)("refuses %s without publishing or retaining a partial staging tree", (mode, expected) => {
+    const f = fixture();
+    const staged = f.observe(mode);
+    expect(staged.error).toMatch(expected);
+    expect(staged.release).toBe(false);
+    expect(staged.provenance).toBe(false);
+    expect(staged.temporary).toEqual([]);
+  });
+
   it("syncs immutable payload and nested directory names before publication and provenance before the root barrier", () => {
     const f = fixture();
     const staged = f.observe("stage");
