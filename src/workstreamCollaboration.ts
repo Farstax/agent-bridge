@@ -491,7 +491,10 @@ function authorisedCollaboration(
     const source = conversation(db, payload.source.sessionId, payload.source.actorId);
     const target = conversation(db, payload.destination.sessionId, payload.destination.actorId);
     const origin = db.getRun(payload.originRunId);
-    if (receipt.event_kind === "resume" && resumptionAuthority(db, receipt, payload) !== "authorised") return false;
+    if (receipt.event_kind === "resume") {
+      const authority = resumptionAuthority(db, receipt, payload);
+      if (authority === "waiting" || authority === "invalid") return false;
+    }
     if (receipt.event_kind === "reply") {
       const question = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.questionId);
       if (!question || question.event_kind !== "question" || question.status !== "completed" ||
@@ -568,7 +571,7 @@ export function requestCollaborationResumption(db: BridgeDb, event: EventReceipt
     payload_json: JSON.stringify(payload), authority_scope: task.authority_scope });
 }
 
-function resumptionAuthority(db: BridgeDb, receipt: EventReceipt, payload: TaskPayload): "waiting" | "authorised" | "invalid" {
+function resumptionAuthority(db: BridgeDb, receipt: EventReceipt, payload: TaskPayload): "waiting" | "question" | "report" | "invalid" {
   const task = db.getWorkstreamCollaborationReceipt(WORKSTREAM_COLLABORATION_PREFIX + payload.taskId);
   if (!task || task.event_kind !== "task" || task.authority_scope !== receipt.authority_scope || task.payload_json === "{}") return "invalid";
   const root = JSON.parse(task.payload_json) as TaskPayload;
@@ -584,7 +587,8 @@ function resumptionAuthority(db: BridgeDb, receipt: EventReceipt, payload: TaskP
     origin.chat_id === root.source.chatKey && origin.surface_identity === root.source.surfaceIdentity &&
     sameEndpoint(root.source, payload.destination) && sameEndpoint(root.destination, payload.source) &&
     (event.id === task.id || JSON.parse(event.payload_json).taskId === task.id) &&
-    lookupProviderSession(db, { surfaceIdentity: root.source.surfaceIdentity, chatKey: root.originScope }, origin.bot) ? "authorised" : "invalid";
+    lookupProviderSession(db, { surfaceIdentity: root.source.surfaceIdentity, chatKey: root.originScope }, origin.bot)
+    ? (event.event_kind === "question" ? "question" : "report") : "invalid";
 }
 
 /** Capture the actual origin session before another ordinary Run can change
@@ -701,7 +705,7 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string, now
       const authority = resumptionAuthority(db, current, payload);
       if (authority === "waiting") return;
       const target = conversation(db, payload.destination.sessionId, payload.destination.actorId);
-      if (authority !== "authorised" || !target || target.archivedAt || !sameEndpoint(endpoint(target), payload.destination)) {
+      if (authority === "invalid" || !target || target.archivedAt || !sameEndpoint(endpoint(target), payload.destination)) {
         if (db.claimEventReceiptDispatch(receipt.id)) db.finishEventReceipt(receipt.id, { status: "cancelled", error_class: "originating context unavailable", preservePayload: true });
         return;
       }
@@ -710,7 +714,7 @@ export function admitCollaborationResumptions(db: BridgeDb, surface: string, now
       // Leave terminal reports durable but unqueued while the recipient owns
       // a lane. The existing discovery tick admits them once the lane is free.
       // Questions retain their existing independent and urgent admission.
-      if (db.getEventReceipt(payload.questionId!)?.event_kind !== "question" &&
+      if (authority === "report" &&
           (db.hasExecutionLaneLock(surface, payload.destination.chatKey) ||
            db.listRunningRuns(surface).some(run => run.chat_id === payload.destination.chatKey))) return;
       if (!db.claimEventReceiptDispatch(receipt.id)) return;
