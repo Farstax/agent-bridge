@@ -7,6 +7,7 @@
 
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { commandExistsOnPath } from "../interactiveCliAuth.js";
 import { inspectVoiceRuntimeReadiness, type VoiceRuntimeReadiness } from "../voiceRuntimeReadiness.js";
 import { resolveProviderRuntime, type ResolvedProviderRuntime } from "./acpRuntime.js";
 import { hasCustomAcpConfiguration } from "./externalAcpLaunch.js";
@@ -63,9 +64,9 @@ export interface DoctorReport {
   codexSandboxWarning?: string;
 }
 
-export function defaultCommandExists(executable: string, path = process.env.PATH): boolean {
+export function defaultCommandExists(executable: string): boolean {
   try {
-    execFileSync("which", [executable], { stdio: "ignore", env: { ...process.env, PATH: path } });
+    execFileSync("which", [executable], { stdio: "ignore" });
     return true;
   } catch {
     return false;
@@ -169,7 +170,7 @@ function inspectProvider(
 export function runDoctor({
   env = process.env,
   requiredEnv = [],
-  commandExists = executable => defaultCommandExists(executable, env.PATH),
+  commandExists = defaultCommandExists,
   inspectVersion = defaultInspectVersion,
   inspectVoiceRuntime = inspectVoiceRuntimeReadiness,
   appArmorUsernsRestricted = isAppArmorUsernsRestricted,
@@ -229,8 +230,8 @@ export function runDoctor({
   // bundled fallback unusable in read-only mode. Warn, but do not mark a trusted
   // provider unavailable or infer confinement from bwrap's presence.
   const codexSandboxWarning = providers.some(p => p.id === "codex" && p.status === "available")
-    && appArmorUsernsRestricted() && !commandExists("bwrap")
-    ? "Codex read-only sandbox may fail: AppArmor restricts unprivileged user namespaces and bwrap was not found on PATH. See docs/CODEX-SANDBOX-UBUNTU.md to check the runtime PATH and distro profile; do not approve an unsandboxed retry."
+    && appArmorUsernsRestricted() && !commandExistsOnPath("bwrap", env.PATH)
+    ? "Codex read-only sandbox may fail: AppArmor restricts unprivileged user namespaces and could not find an executable bwrap on PATH. See docs/CODEX-SANDBOX-UBUNTU.md to check the runtime PATH and distro profile; do not approve an unsandboxed retry."
     : undefined;
   return { ok, providers, chains, env: envChecks, voiceTranscription, codexSandboxWarning };
 }
