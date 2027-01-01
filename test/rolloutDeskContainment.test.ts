@@ -1062,13 +1062,14 @@ with tempfile.TemporaryDirectory(prefix="protected-transfer-test-",dir="/run") a
     prior_sha=staged(prior); candidate_sha=staged(candidate)
     current.symlink_to(prior)
     config={"release_root":str(releases),"current_pointer":str(current),"release_stage_sha256":m.digest(m.RELEASE_STAGE_HELPER),
-        "activation_helper_sha256":m.digest(m.RELEASE_ACTIVATE_HELPER),"environment":"fixture","log_dir":str(root/"logs")}
-    logs=root/"logs"; logs.mkdir(mode=0o700); sentinel=logs/".rollout-in-progress"
+        "activation_helper_sha256":m.digest(m.RELEASE_ACTIVATE_HELPER),"environment":"fixture","log_dir":str(root/"var-log"/"logs")}
+    # Ubuntu ships /var/log group-writable (root:syslog 0775).
+    logs=root/"var-log"/"logs"; logs.parent.mkdir(); logs.parent.chmod(0o775); logs.mkdir(mode=0o700); sentinel=logs/".rollout-in-progress"
     def set_config(managed):
         values=dict(config)
         if managed:
             values.update({"runtime_user":account.pw_name,"node_bin":str(pathlib.Path("/usr/bin/true").resolve(strict=True)),"backup_dir":str(root/"backups"),
-                "log_dir":str(root/"logs"),"unit":"agent-bridge-bot.service","database":str(root/"data.db")})
+                "log_dir":str(logs),"unit":"agent-bridge-bot.service","database":str(root/"data.db")})
             for key in ("release_root","node_bin","backup_dir","log_dir","database"):
                 assert os.path.realpath(values[key])==values[key],f"noncanonical fixture {key}"
             for _,_,pin in m.HELPER_REFRESH_MAP: values.setdefault(pin,"d"*64)
@@ -1115,6 +1116,9 @@ result=m.read_quiescent_protected_rollout_transfer(int(sys.argv[3]),int(sys.argv
     sentinel.write_text("pending"); read(success=False); sentinel.unlink()
     sentinel.symlink_to(logs/"absent"); read(success=False); sentinel.unlink()
     logs.rmdir(); read(success=False); logs.mkdir(mode=0o700)
+    logs.chmod(0o770); read(success=False); logs.chmod(0o700)
+    os.chown(logs,account.pw_uid,-1); read(success=False); os.chown(logs,0,-1)
+    moved=logs.with_name("moved"); logs.rename(moved); logs.symlink_to(moved); read(success=False); logs.unlink(); moved.rename(logs)
     other.parent.mkdir(); missing=root/"temporarily-missing"; releases.rename(missing); read(success=False); missing.rename(other)
     assert read()==dict(baseline,releaseRoot=str(other))
     releases.mkdir(); read(success=False); releases.rmdir()

@@ -4352,8 +4352,11 @@ def read_quiescent_protected_rollout_transfer(deploy_fd: int, rollout_fd: int) -
             or str(logical) != logical_value or current_value != str(logical / "current")):
         fail("invalid protected release layout")
     previous_root = logical.parent.with_name(logical.parent.name + ".previous") / logical.name
+    # Ancestors may be group-writable (Ubuntu's /var/log is root:syslog 0775).
+    # require_sentinel_absent proves the log directory itself is private.
     sentinel = rollout_sentinel(True)
-    validate_root_directory(sentinel.parent)
+    if not sentinel.is_absolute() or ".." in sentinel.parts:
+        fail("protected transfer log directory must be absolute and canonical")
     if any(sentinel.parent.is_relative_to(root.parent) for root in (logical, previous_root)):
         fail("protected transfer log directory must remain outside the appliance roots")
     require_sentinel_absent(sentinel)
