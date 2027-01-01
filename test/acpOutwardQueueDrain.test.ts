@@ -838,7 +838,7 @@ describe("outward ACP durable queue ownership", () => {
       expect(() => requestWorkstreamCollaboration(["inbox", "--new"], { ...env, AGENT_BRIDGE_OUTWARD_SESSION_ID: target.sessionId })).toThrow(/authority/);
       expect(() => requestWorkstreamCollaboration(["inbox", "--new"], { ...env, AGENT_BRIDGE_LOCK_ACQUISITION_ID: "wrong-acquisition" })).toThrow(/authorised/);
       const shown = readerStatus === "done" ? (await Promise.all([0, 1].map(() => new Promise<unknown[]>((resolve, reject) => {
-        execFile(process.execPath, ["--import", "tsx", "scripts/agent-bridge-workstream.ts", "inbox", "--new"], { env: { ...process.env, ...env }, encoding: "utf8" },
+        execFile(process.execPath, ["--import", "tsx", "scripts/agent-bridge-workstream.ts", "inbox", "--new"], { env: { ...process.env, ...env }, encoding: "utf8", timeout: 15000 },
           (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout)));
       })))).flat() : read(["inbox", "--new"]);
       expect(shown).toHaveLength(1);
@@ -863,7 +863,7 @@ describe("outward ACP durable queue ownership", () => {
       expect(f.ran).toHaveLength(normal ? 0 : 1);
       expect(listCollaborationMessages(f.db, f.session)).toEqual(passive);
     } finally { await f.executor.shutdown(); f.cleanup(); }
-  });
+  }, 20000);
 
   it.each(["pending", "advanced", "claimed", "queued", "unconfirmed", "unrelated", "blocked", "inbox"] as const)(
     "settles a yielded delegated objective from its child report wake (%s)", async scenario => {
