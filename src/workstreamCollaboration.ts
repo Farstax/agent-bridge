@@ -819,6 +819,13 @@ function showPendingReportWakes(db: BridgeDb, authority: CollaborationRunAuthori
       if (!sameEndpoint(payload.destination, address) || payload.questionId === undefined || receipt.event_id !== "resume:" + payload.questionId) continue;
       const eligibility = resumptionAuthority(db, receipt, payload);
       if (eligibility === "invalid" || eligibility === "question") continue;
+      const { payload: task } = retainedTask(db, payload.taskId, session.cwd);
+      // Nested report wakes can own completion of a yielded upstream task.
+      // Only a directly originating ordinary objective is safe to acknowledge
+      // here; preserve other scope bindings and their independent Run owner.
+      if (task.originScope !== taskScope(task.source.chatKey, "origin:" + task.originRunId)) continue;
+      const readerTask = db.getActiveWorkstreamCollaborationForRun(authority.runId);
+      if (readerTask && collaborationTaskExecution(db, WORKSTREAM_COLLABORATION_PREFIX + readerTask.id).sessionChatKey !== task.originScope) continue;
       const row = visibleCollaborationRows(db, session, { receiptId: payload.questionId })[0];
       if (!row || !["task", "reply"].includes(row.receipt.event_kind) ||
           (row.receipt.event_kind === "task" ? row.receipt.id : row.payload.taskId) !== payload.taskId ||

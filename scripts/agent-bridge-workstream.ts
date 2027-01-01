@@ -8,7 +8,7 @@ if (requestsCliHelp(args, ["list", "inbox", "create", "configure", "archive", "d
   console.log([
     "Usage: agent-bridge-workstream <command> [arguments]",
     "  list | inbox [--new]",
-    "  --new shows outstanding opt-in report wakes once per active Run; normal settlement retires them.",
+    "  --new shows outstanding ordinary-objective opt-in report wakes once per active Run; normal settlement retires them.",
     "  create OPERATION_ID TITLE [PROVIDER] [PREFERENCES_JSON]",
     "  configure OPERATION_ID SESSION_ID TITLE [PROVIDER] [PREFERENCES_JSON]",
     "  archive OPERATION_ID SESSION_ID",

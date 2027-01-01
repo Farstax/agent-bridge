@@ -57,7 +57,7 @@ Behaviour to rely on:
 
 - The wake waits for the originating Run to finish successfully and requires a recoverable origin session on the same surface.
 - Stopping the owner’s Workstream cancels the wake. Reports still remain available in `inbox`.
-- Use `"$AGENT_BRIDGE_WORKSTREAM_COMMAND" inbox --new` for outstanding opt-in report wakes; each appears once in the current active Run. If the Run finishes normally the shown wakes are retired, not dispatched again. A technically failed or cancelled Run does not retire those wakes. Explicit owner Stop or Reset still cancels according to the existing owner policy. Ordinary `inbox` remains read-only and includes all passive reports and questions.
+- Use `"$AGENT_BRIDGE_WORKSTREAM_COMMAND" inbox --new` for outstanding opt-in report wakes from directly originating ordinary objectives; nested delegated-task reports still wake independently to preserve parent-task completion. Each shown report appears once in the current active Run. If the Run finishes normally the shown wakes are retired, not dispatched again. A technically failed or cancelled Run does not retire those wakes. Explicit owner Stop or Reset still cancels according to the existing owner policy. Ordinary `inbox` remains read-only and includes all passive reports and questions.
 - Treat the original objective and the report or question in the wake prompt as evidence. Get any required approval for external or irreversible actions from the user.
 - Combine it with `context`, `provider`, `model` and `effort` in one object, for example `{"context":"fresh","effort":"medium","resumeOn":"report"}`.
 

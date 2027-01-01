@@ -10,7 +10,7 @@ import { MissingAcpAnswerError } from "../src/providers/acpRuntime.js";
 import { mkdirSync, mkdtempSync, realpathSync, readdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { EventStore } from "../src/events/store.js";
 import type { QueueProjection } from "../src/queueDisposition.js";
@@ -837,14 +837,25 @@ describe("outward ACP durable queue ownership", () => {
       expect(passive).toHaveLength(2);
       expect(() => requestWorkstreamCollaboration(["inbox", "--new"], { ...env, AGENT_BRIDGE_OUTWARD_SESSION_ID: target.sessionId })).toThrow(/authority/);
       expect(() => requestWorkstreamCollaboration(["inbox", "--new"], { ...env, AGENT_BRIDGE_LOCK_ACQUISITION_ID: "wrong-acquisition" })).toThrow(/authorised/);
-      const shown = read(["inbox", "--new"]);
+      const shown = readerStatus === "done" ? (await Promise.all([0, 1].map(() => new Promise<unknown[]>((resolve, reject) => {
+        execFile(process.execPath, ["--import", "tsx", "scripts/agent-bridge-workstream.ts", "inbox", "--new"], { env: { ...process.env, ...env }, encoding: "utf8" },
+          (error, stdout) => error ? reject(error) : resolve(JSON.parse(stdout)));
+      })))).flat() : read(["inbox", "--new"]);
       expect(shown).toHaveLength(1);
       expect(shown[0].text).toContain("waking");
       expect(read(["inbox", "--new"])).toEqual([]);
       expect(read(["inbox"])).toEqual(passive);
       const normal = readerStatus === "done" || readerStatus === "origin-done";
       if (normal) reader.queueCompleted(eventType.runCompleted({ runId: readerId, bot: "codex", chatId: f.session.sessionId, chatKey: origin.chatKey, text: "handled", sessionId: "reader-native" }));
-      expect(EventStore.settleAcceptedRun(f.db, { lane: readerLane, runId: readerId, pendingIds: [], correlationKeys: [], terminal: readerStatus === "failed" || readerStatus === "cancelled" ? { status: readerStatus, reason: "technical failure" } : { status: "done", store: reader } }).kind).toBe("terminal");
+      const settle = () => EventStore.settleAcceptedRun(f.db, { lane: readerLane, runId: readerId, pendingIds: [], correlationKeys: [], terminal: readerStatus === "failed" || readerStatus === "cancelled" ? { status: readerStatus, reason: "technical failure" } : { status: "done", store: reader } });
+      if (readerStatus === "done") {
+        f.db.raw.exec(`CREATE TRIGGER fail_seen_report AFTER UPDATE ON event_receipts WHEN NEW.error_class = 'report shown to normally settled Run' BEGIN SELECT RAISE(ABORT, 'injected report retirement failure'); END`);
+        expect(settle).toThrow(/injected report retirement failure/);
+        expect(f.db.getRun(readerId).status).toBe("running");
+        expect(f.db.listEventReceipts("workstream-collaboration", ["received"]).filter(r => r.event_kind === "resume")).toHaveLength(1);
+        f.db.raw.exec("DROP TRIGGER fail_seen_report");
+      }
+      expect(settle().kind).toBe("terminal");
       await f.db.settleLaneRun(readerLane, readerId);
       f.db.unlock(readerLane);
       expect(() => read(["inbox", "--new"])).toThrow(/authorised/);
@@ -854,16 +865,17 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it.each(["pending", "advanced", "claimed", "queued", "unconfirmed", "unrelated", "blocked"] as const)(
+  it.each(["pending", "advanced", "claimed", "queued", "unconfirmed", "unrelated", "blocked", "inbox"] as const)(
     "settles a yielded delegated objective from its child report wake (%s)", async scenario => {
     const f = fixture();
-    const { delegateWorkstream, listCollaborationMessages } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, listCollaborationMessages, requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
     const sessions = new OutwardAcpSessionRepository(f.db.raw);
     const parent = sessions.create({ sessionId: "parent", conversationId: "acp:parent", cwd: f.root });
     const child = sessions.create({ sessionId: "child", conversationId: "acp:child", cwd: f.root });
     let parentTaskId = 0;
     let parentRun = "";
     let reportRun = "";
+    let readerRun = "";
     const calls: string[] = [];
     let worker!: BridgeOutwardAcpPromptExecutor;
     const core = coreQueueOwner(f.db, message => worker.executeQueuedMessage(sessions.get(String(message.chatId))!, message),
@@ -895,6 +907,12 @@ describe("outward ACP durable queue ownership", () => {
               if ((scenario === "unrelated") === (turn.prompt === "different objective")) {
                 delegateWorkstream(f.db, authority, { operationId: "child", targetSessionId: child.sessionId, prompt: "child task", resumeOn: "report" });
               }
+            } else if (turn.prompt === "reader objective") {
+              readerRun = turn.runId;
+              const lane = turn.laneHandle;
+              const env = { AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"), AGENT_BRIDGE_RUN_ID: turn.runId, AGENT_BRIDGE_PROVIDER: provider, AGENT_BRIDGE_OUTWARD_SESSION_ID: parent.sessionId, AGENT_BRIDGE_SURFACE_IDENTITY: lane.surface, AGENT_BRIDGE_CHAT_KEY: lane.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId };
+              expect(JSON.parse(requestWorkstreamCollaboration(["inbox"], env))).toHaveLength(1);
+              expect(JSON.parse(requestWorkstreamCollaboration(["inbox", "--new"], env))).toEqual([]);
             } else if (turn.prompt.startsWith("[Correlated Workstream report;") && session.sessionId === parent.sessionId) {
               reportRun = turn.runId;
               text = "Actual final report";
@@ -934,6 +952,10 @@ describe("outward ACP durable queue ownership", () => {
       const claimed = scenario === "claimed" || scenario === "queued" ? claimDueRunContinuation(f.db, wake.id, Date.parse(wake.dueAt) + 1) : null;
       if (claimed || scenario === "claimed" || scenario === "queued") expect(claimed?.state).toBe("claimed");
       await core.recoverPendingQueue(child.conversationId);
+      if (scenario === "inbox") {
+        await worker.execute(base(parent, "reader objective", { ordinaryContinuations: true }));
+        expect(f.db.getRun(readerRun)?.status).toBe("done");
+      }
       if (scenario === "queued") {
         const { admitCollaborationResumptions } = await import("../src/workstreamCollaboration.js");
         admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
@@ -1029,9 +1051,9 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await worker.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 
-  it("continues a native resumed Run with its own negotiated model, effort and isolated binding", async () => {
+  it.each([false, true])("native report wake uses scoped continuation or inbox retirement (seen=%s)", async readReport => {
     const f = fixture();
-    const { delegateWorkstream } = await import("../src/workstreamCollaboration.js");
+    const { delegateWorkstream, requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
     const { getActiveLaneHandle } = await import("../src/cli.js");
     const { buildTelegramRunContinuationTurn } = await import("../src/runContinuation.js");
     const { lookupProviderSession } = await import("../src/providers/sessionRuntime.js");
@@ -1054,6 +1076,11 @@ describe("outward ACP durable queue ownership", () => {
         if (calls.length === 1) {
           delegateWorkstream(f.db, {runId: identities.runId, provider, lane, sessionId: nativeSession},
             {operationId: "native-review", targetSessionId, prompt: "review", resumeOn: "report"});
+        } else if (calls.length === 2 && readReport) {
+          const env = { AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"), AGENT_BRIDGE_RUN_ID: identities.runId, AGENT_BRIDGE_PROVIDER: provider, AGENT_BRIDGE_SURFACE_IDENTITY: lane.surface, AGENT_BRIDGE_CHAT_KEY: lane.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: lane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: lane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: lane.acquisitionId };
+          expect(() => requestWorkstreamCollaboration(["inbox", "--new"], { ...env, AGENT_BRIDGE_CHAT_KEY: targetChatKey })).toThrow(/authorised/);
+          expect(JSON.parse(requestWorkstreamCollaboration(["inbox", "--new"], env))).toEqual([expect.objectContaining({ text: expect.stringContaining("native-review") })]);
+          expect(JSON.parse(requestWorkstreamCollaboration(["inbox", "--new"], env))).toEqual([]);
         } else if (calls.length === 2) {
           requestRunContinuation(f.db, {originRunId: identities.runId, ...native, provider, reason: "finish review", afterSeconds: 60});
           recordRunOutcome(f.db, {runId: identities.runId, ...native, provider, status: "continue", detail: "finish review", lock: lane});
@@ -1081,6 +1108,13 @@ describe("outward ACP durable queue ownership", () => {
         expect(f.db.pendingMsgCount(native.surfaceIdentity, native.chatKey)).toBe(0);
         expect(f.db.listEventReceipts("workstream-collaboration", ["received"]).filter(r => r.event_kind === "resume")).toHaveLength(1);
       } finally { f.db.unlock(busyLane); }
+      if (readReport) {
+        await engine.handleInteractiveTurn(turn("reader", "Read pending reports"));
+        await engine.recoverPendingQueues();
+        expect(calls).toHaveLength(2);
+        expect(f.db.listEventReceipts("workstream-collaboration", ["cancelled"]).filter(r => r.event_kind === "resume")).toHaveLength(1);
+        return;
+      }
       await engine.recoverPendingQueues();
       expect(calls).toHaveLength(2);
       expect(calls[1]).toMatchObject({provider: "codex", model: "gpt-5.4", effort: "low", sessionId: "ordinary-origin"});
