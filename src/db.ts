@@ -19,7 +19,8 @@ import { ExecutionCapacityRepository, type ExecutionCapacityClaim } from "./repo
 export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 /** Occurrence key marking a /btw side question held for execution capacity. */
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
-import { RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
+import { armInterruptedRuns } from "./interruptedRuns.js";
+import { OWNER_LOST_AUDIT_REASON, OWNER_LOST_RUN_ERROR, RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
 export { RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
 /** Collaboration operations have independent task authority, even in augment mode. */
 export const WORKSTREAM_COLLABORATION_PREFIX = "workstream-collaboration:v1:";
@@ -451,12 +452,14 @@ export class BridgeDb {
     });
   }
 
-  private _settleInterruptedRun(run: RunningRun, expectedStatus: "running" | "done" = "running", errorMessage = "Process interrupted by bridge restart"): void {
+  private _settleInterruptedRun(run: RunningRun, expectedStatus: "running" | "done" = "running", errorMessage = OWNER_LOST_RUN_ERROR): void {
     const now = new Date().toISOString();
     const session = outwardEventSession(this, run.surface_identity, run.chat_id);
     recordWorkstreamStateChange(this, session, () => {
+      // Nobody else will pick this Desk Run up, so its resume commits with its settlement.
+      if (run.surface_identity === "acp:outward" && expectedStatus === "running") armInterruptedRuns(this.raw, Date.parse(now), run.run_id);
       if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
-        reason: "interrupted_owner", errorMessage,
+        reason: OWNER_LOST_AUDIT_REASON, errorMessage,
         reconciledAt: now, processState: "absent", lockState: "absent",
       }, expectedStatus)) throw new ReconciliationLostRace();
       this.cancelCollaborationQuestions("originRunId", run.run_id);

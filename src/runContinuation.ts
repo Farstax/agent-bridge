@@ -1,5 +1,5 @@
 import { IDLE_UPGRADE_FENCE_KEY, rolloutAllowsAdmission, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
-import { listRunContinuations, parseRunContinuation as parse, RUN_CONTINUATION_PREFIX, type RunContinuation } from "./repositories/runContinuationRecord.js";
+import { listRunContinuations, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, parseRunContinuation as parse, resumableInterruption, RUN_CONTINUATION_PREFIX, type RunContinuation } from "./repositories/runContinuationRecord.js";
 export { listRunContinuations, type RunContinuation, type RunContinuationState, type RolloutProvenance } from "./repositories/runContinuationRecord.js";
 import { outwardEventSession, recordWorkstreamStateChange } from "./workstreamChangeProjection.js";
 /**
@@ -18,8 +18,7 @@ import { requestCollaborationResumption, parentTaskForReportWake, collaborationB
 import { getRunOwnedProcessState } from "./runOwnedProcesses.js";
 import { HOST_CAPACITY_RETRY_SECONDS, providerCapacityRetrySeconds, type CapacityRetryOpportunity } from "./providers/capacityRetryTiming.js";
 
-export { RUN_CONTINUATION_PREFIX };
-export const OUTWARD_RUN_ACCEPTED_TURN_PREFIX = "outward-run-accepted-turn:v1:";
+export { OUTWARD_RUN_ACCEPTED_TURN_PREFIX, RUN_CONTINUATION_PREFIX };
 
 function writeContinuation(db: BridgeDb, continuation: RunContinuation, create?: "owned" | "legacy"): void {
   const session = outwardEventSession(db, continuation.surfaceIdentity, continuation.chatKey);
@@ -391,7 +390,7 @@ export function rolloutRecoveryProviderAuthority(
   if (db.raw.prepare("SELECT 1 FROM settings WHERE key IN (?, ?) LIMIT 1")
     .get(`outward-stop-fence:${wake.chatKey}`, `outward-cancel:${wake.originRunId}`)) return null;
   const origin = db.getRun(wake.originRunId);
-  if (!origin || origin.status !== "failed" || origin.error !== "interrupted_by_controlled_rollout"
+  if (!origin || !resumableInterruption(origin)
     || origin.surface_identity !== wake.surfaceIdentity
     || origin.chat_id !== wake.chatKey || origin.bot !== wake.provider) return null;
   const bound = lookupProviderSession(db, collaborationBindingIdentity(db, {
@@ -446,8 +445,8 @@ export function settleCollaborationTask(
 ): void {
   if (receipt.source !== "workstream-collaboration") return;
   const run = runId ? db.getRun(runId) : null;
-  // An upgrade stopped this Run and its resume is still owed, so the task stays open.
-  if (status === "failed" && run?.error === "interrupted_by_controlled_rollout") {
+  // This Run was interrupted and its resume is still owed, so the task stays open.
+  if (status === "failed" && run && resumableInterruption(run)) {
     const resume = parse(db.getSetting(key(runId!)) ?? "");
     if (resume?.state === "pending" || resume?.state === "claimed") return;
   }
@@ -565,12 +564,15 @@ function retireAcceptedObjectiveLink(db: BridgeDb, settled: RunContinuation): vo
  */
 function provenPostRolloutAudit(db: BridgeDb, originRunId: string): { id: string; completedAt: string } | null {
   if (db.raw.prepare("SELECT 1 FROM settings WHERE key = ?").get(IDLE_UPGRADE_FENCE_KEY)) return null;
+  const origin = db.getRun(originRunId);
+  const reason = origin ? resumableInterruption(origin) : null;
+  if (!reason) return null;
   const audits = db.raw.prepare(`
     SELECT id, completed_at AS completedAt, before_json AS beforeJson
     FROM reconciliation_audit WHERE kind = 'run' AND subject_id = ?
-      AND status = 'completed' AND reason = 'interrupted_by_controlled_rollout'
+      AND status = 'completed' AND reason = ?
     ORDER BY created_at DESC LIMIT 2
-  `).all(originRunId) as Array<{ id: string; completedAt: string | null; beforeJson: string }>;
+  `).all(originRunId, reason) as Array<{ id: string; completedAt: string | null; beforeJson: string }>;
   if (audits.length !== 1 || !audits[0].completedAt || !Number.isFinite(Date.parse(audits[0].completedAt))) return null;
   try {
     const proof = JSON.parse(audits[0].beforeJson) as { containmentState?: unknown; processState?: unknown };
@@ -639,15 +641,16 @@ export function claimDueRunContinuation(
 
     const originRun = db.getRun(current.originRunId);
     if (!originRun) return null;
-    if (current.outwardSessionId && originRun.status === "failed"
-      && originRun.error === "interrupted_by_controlled_rollout"
+    const interruption = resumableInterruption(originRun);
+    // A resume recorded by the interruption itself still owes the missing report.
+    if (current.outwardSessionId && !current.rolloutRecoveryOnly && interruption
       && (originRun.outcome_status === "complete" || originRun.outcome_status === "blocked")) {
       return cancel("originating objective already has a terminal provider disposition");
     }
     if (current.rolloutRecoveryOnly && originRun.status === "done") return cancel("originating objective completed normally");
     if (current.rolloutRecoveryOnly && (originRun.status === "cancelled"
-      || (originRun.status === "failed" && originRun.error !== "interrupted_by_controlled_rollout"))) {
-      return cancel("originating objective was cancelled or not interrupted by controlled rollout");
+      || (originRun.status === "failed" && !interruption))) {
+      return cancel("originating objective was cancelled or not interrupted");
     }
     if (originRun.status === "running") {
       if (current.rolloutProvenance) {
@@ -700,13 +703,12 @@ export function claimDueRunContinuation(
     // audit proof. An unverified fence or missing/ambiguous audit leaves work
     // dormant; no successor can be admitted without this exact proof.
     let rolloutProvenance = current.rolloutProvenance;
-    if (!rolloutProvenance && originRun.status === "failed"
-      && originRun.error === "interrupted_by_controlled_rollout") {
+    if (!rolloutProvenance && interruption) {
       const audit = provenPostRolloutAudit(db, current.originRunId);
       if (!audit) return null;
       rolloutProvenance = {
         reconciledAt: audit.completedAt,
-        reason: "interrupted_by_controlled_rollout",
+        reason: interruption,
         reconciliationAuditId: audit.id,
         originRunId: current.originRunId,
         surfaceIdentity: current.surfaceIdentity,
@@ -730,15 +732,14 @@ export function claimDueRunContinuation(
           || prov.surfaceIdentity !== current.surfaceIdentity
           || prov.chatKey !== current.chatKey
           || prov.provider !== current.provider
-          || prov.reason !== "interrupted_by_controlled_rollout"
+          || !interruption
+          || prov.reason !== interruption
         ) {
           return cancel("invalid rollout provenance metadata")();
         }
 
         if (
-          originRun.status !== "failed"
-          || originRun.error !== "interrupted_by_controlled_rollout"
-          || originRun.surface_identity !== current.surfaceIdentity
+          originRun.surface_identity !== current.surfaceIdentity
           || originRun.chat_id !== current.chatKey
           || originRun.bot !== current.provider
         ) {
@@ -763,7 +764,7 @@ export function claimDueRunContinuation(
           || auditRow.kind !== "run"
           || auditRow.subject_id !== current.originRunId
           || auditRow.status !== "completed"
-          || auditRow.reason !== "interrupted_by_controlled_rollout"
+          || auditRow.reason !== interruption
         ) {
           return cancel("reconciliation audit evidence missing or invalid")();
         }
