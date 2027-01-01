@@ -1,7 +1,7 @@
 import { outwardEventSession, recordWorkstreamStateChange, workstreamEventFacts } from "../workstreamChangeProjection.js";
 import { WorkstreamChangeLog } from "../repositories/workstreamChangeLog.js";
 import type { DeskArtifact } from "../acpServer/artifacts.js";
-import { captureCollaborationOriginSession } from "../workstreamCollaboration.js";
+import { captureCollaborationOriginSession, retireShownReportWakes } from "../workstreamCollaboration.js";
 import type { BridgeDb, ExecutionLaneHandle } from "../db.js";
 import { RunRepository } from "../repositories/runRepository.js";
 import { clearRunTelemetry, finalizeRunTelemetry } from "../runTelemetry.js";
@@ -248,7 +248,10 @@ export class EventStore {
           if (defer) return { kind: "deferred", wait: EventStore.transferToCapacityWait(db, input, capacity!, run.bot, owned) };
           const status: SettledStatus = db.getRun(runId).status;
           input.projectTerminal?.(status);
-          if (status === "done") captureCollaborationOriginSession(db, runId);
+          if (status === "done") {
+            captureCollaborationOriginSession(db, runId);
+            retireShownReportWakes(db, runId);
+          }
           for (const key of input.correlationKeys) {
             // Settle first: an absent projection must never skip the durable origin.
             const disposition = settleQueueCorrelation(db, key, {

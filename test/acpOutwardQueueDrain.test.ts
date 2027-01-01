@@ -799,6 +799,61 @@ describe("outward ACP durable queue ownership", () => {
     } finally { await f.executor.shutdown(); f.cleanup(); }
   });
 
+  it.each(["done", "failed", "cancelled", "origin-done"] as const)("retires only report wakes shown to a normally settled inbox Run (%s)", async readerStatus => {
+    const f = fixture();
+    const { delegateWorkstream, listCollaborationMessages, requestWorkstreamCollaboration } = await import("../src/workstreamCollaboration.js");
+    const { settleQueueCorrelation } = await import("../src/queueDisposition.js");
+    const target = new OutwardAcpSessionRepository(f.db.raw).create({ sessionId: "reader-specialist", conversationId: "acp:reader-specialist", cwd: f.root });
+    const origin = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const dest = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: target.conversationId };
+    const lane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+    const store = new EventStore(f.db, origin, "origin-inbox");
+    store.admitRun("origin-inbox", origin.chatKey, "codex", { handle: lane, ids: [] });
+    try {
+      const authority = { runId: "origin-inbox", provider: "codex", lane, sessionId: f.session.sessionId };
+      delegateWorkstream(f.db, authority, { operationId: "waking", targetSessionId: target.sessionId, prompt: "review", resumeOn: "report" });
+      delegateWorkstream(f.db, authority, { operationId: "passive", targetSessionId: target.sessionId, prompt: "review" });
+      const targetLane = f.db.acquireLock(dest.surfaceIdentity, dest.chatKey)!;
+      for (let i = 0; i < 2; i++) {
+        const row = f.db.claimNextPendingMsg(targetLane)!;
+        settleQueueCorrelation(f.db, row.scheduledOccurrenceKey!, { status: "failed", reason: "not run" });
+        f.db.completePendingMsgs(targetLane, [row.id]);
+      }
+      f.db.unlock(targetLane);
+      const readingOrigin = readerStatus === "origin-done";
+      const readerId = readingOrigin ? "origin-inbox" : "reader-inbox";
+      if (!readingOrigin) {
+        store.queueCompleted(eventType.runCompleted({ runId: "origin-inbox", bot: "codex", chatId: f.session.sessionId, chatKey: origin.chatKey, text: "delegated", sessionId: "origin-native" }));
+        expect(EventStore.settleAcceptedRun(f.db, { lane, runId: "origin-inbox", pendingIds: [], correlationKeys: [], terminal: { status: "done", store } }).kind).toBe("terminal");
+        await f.db.settleLaneRun(lane, "origin-inbox");
+        f.db.unlock(lane);
+      }
+      const readerLane = readingOrigin ? lane : f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+      const reader = readingOrigin ? store : new EventStore(f.db, origin, readerId);
+      if (!readingOrigin) reader.admitRun(readerId, origin.chatKey, "codex", { handle: readerLane, ids: [] });
+      const env = { AGENT_BRIDGE_CONTEXT_DB: join(f.root, "bridge.sqlite"), AGENT_BRIDGE_RUN_ID: readerId, AGENT_BRIDGE_PROVIDER: "codex", AGENT_BRIDGE_OUTWARD_SESSION_ID: f.session.sessionId, AGENT_BRIDGE_SURFACE_IDENTITY: readerLane.surface, AGENT_BRIDGE_CHAT_KEY: readerLane.chatKey, AGENT_BRIDGE_LOCK_SERVICE_ID: readerLane.serviceId, AGENT_BRIDGE_LOCK_RUN_ID: readerLane.runId, AGENT_BRIDGE_LOCK_ACQUISITION_ID: readerLane.acquisitionId };
+      const read = (args: string[]) => JSON.parse(requestWorkstreamCollaboration(args, env));
+      const passive = read(["inbox"]);
+      expect(passive).toHaveLength(2);
+      expect(() => requestWorkstreamCollaboration(["inbox", "--new"], { ...env, AGENT_BRIDGE_OUTWARD_SESSION_ID: target.sessionId })).toThrow(/authority/);
+      expect(() => requestWorkstreamCollaboration(["inbox", "--new"], { ...env, AGENT_BRIDGE_LOCK_ACQUISITION_ID: "wrong-acquisition" })).toThrow(/authorised/);
+      const shown = read(["inbox", "--new"]);
+      expect(shown).toHaveLength(1);
+      expect(shown[0].text).toContain("waking");
+      expect(read(["inbox", "--new"])).toEqual([]);
+      expect(read(["inbox"])).toEqual(passive);
+      const normal = readerStatus === "done" || readerStatus === "origin-done";
+      if (normal) reader.queueCompleted(eventType.runCompleted({ runId: readerId, bot: "codex", chatId: f.session.sessionId, chatKey: origin.chatKey, text: "handled", sessionId: "reader-native" }));
+      expect(EventStore.settleAcceptedRun(f.db, { lane: readerLane, runId: readerId, pendingIds: [], correlationKeys: [], terminal: readerStatus === "failed" || readerStatus === "cancelled" ? { status: readerStatus, reason: "technical failure" } : { status: "done", store: reader } }).kind).toBe("terminal");
+      await f.db.settleLaneRun(readerLane, readerId);
+      f.db.unlock(readerLane);
+      expect(() => read(["inbox", "--new"])).toThrow(/authorised/);
+      await f.executor.drainAllQueued();
+      expect(f.ran).toHaveLength(normal ? 0 : 1);
+      expect(listCollaborationMessages(f.db, f.session)).toEqual(passive);
+    } finally { await f.executor.shutdown(); f.cleanup(); }
+  });
+
   it.each(["pending", "advanced", "claimed", "queued", "unconfirmed", "unrelated", "blocked"] as const)(
     "settles a yielded delegated objective from its child report wake (%s)", async scenario => {
     const f = fixture();
