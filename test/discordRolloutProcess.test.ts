@@ -61,8 +61,9 @@ global.fetch=async(url,options)=>{
   const bootstrap=spawnSync(process.execPath,["--import","tsx","scripts/rollout-db.ts","bootstrap","--db",dbPath,"--role","interactive","--confirm-new-role",dbPath],{cwd:process.cwd(),encoding:"utf8"});
   expect(bootstrap.status, bootstrap.stderr).toBe(0);
   mkdirSync(join(root,".codex"));writeFileSync(join(root,".codex","auth.json"),"{}");
+  mkdirSync(join(root,".claude"));writeFileSync(join(root,".claude",".credentials.json"),"{}");
   const child=spawn(process.execPath,["--import","tsx","src/index-discord-interactive.ts"],{cwd:process.cwd(),env:{...process.env,NODE_ENV:"test",HOME:root,BRIDGE_PROJECT_DIR:root,BRIDGE_ENV_FILE:join(root,"missing"),DB_PATH:dbPath,
-    DISCORD_BOT_TOKEN:"fixture",DISCORD_APPLICATION_ID:"fixture",DISCORD_ALLOWED_USER_IDS:"42",INTERACTIVE_CLI_CHAIN:"codex",CODEX_ACP_COMMAND:process.execPath,
+    DISCORD_BOT_TOKEN:"fixture",DISCORD_APPLICATION_ID:"fixture",DISCORD_ALLOWED_USER_IDS:"42",INTERACTIVE_CLI_CHAIN:"codex,claude",CLAUDE_ACP_COMMAND:process.execPath,CODEX_ACP_COMMAND:process.execPath,
     CODEX_ACP_ARGS:"--import "+join(process.cwd(),"node_modules/tsx/dist/loader.mjs")+" "+join(process.cwd(),"test/support/fakeAcpAgent.ts"),
     FAKE_ACP_MODELS:"1",FAKE_ACP_CONFIG_LOG:join(root,"config.jsonl"),FAKE_ACP_REPORT_OUTCOME:"handler",FAKE_ACP_STORE:join(root,"provider.json"),FAKE_ACP_STARTED_FILE:started,FAKE_ACP_RELEASE_FILE:release,NODE_OPTIONS:`--require=${gate.preload} --require=${preload}`},stdio:["ignore","pipe","pipe"]});
   let processOutput="",seq=1;
@@ -146,6 +147,16 @@ global.fetch=async(url,options)=>{
     expect(callback("rollout-model")?.body.type).toBe(4);
     expect(setting(modelKey)).toBeUndefined();
     gate.publish("accepted");
+    const switchCli=(id:string,to:string)=>push("INTERACTION_CREATE",{type:2,id,token:"fixture",channel_id:"100",user:{id:"42"},data:{name:"cli",options:[{name:"to",value:to}]}});
+    switchCli("switch-to-claude","claude");
+    await waitFor(()=>!!callback("switch-to-claude"),"provider switched");
+    expect(preference()).toBe("claude");
+    click("old-provider-model","100",selected);
+    await waitFor(()=>!!callback("old-provider-model"),"old provider control refused");
+    expect(callback("old-provider-model")?.body.type).toBe(4);
+    expect(setting(modelKey)).toBeUndefined();
+    switchCli("switch-to-codex","codex");
+    await waitFor(()=>!!callback("switch-to-codex"),"provider restored");
     click("model-selected","100",selected);
     await waitFor(()=>!!callback("model-selected"),"model selected");
     expect(callback("model-selected")?.body.type).toBe(7);

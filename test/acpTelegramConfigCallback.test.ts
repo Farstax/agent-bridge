@@ -20,6 +20,18 @@ describe("ACP Telegram config callbacks", () => {
     clearAcpSessionConfigSnapshot("codex");
   });
 
+  it("fits opaque value, default and longest supported page/filter IDs into Discord's component limit", () => {
+    const encoded = [
+      buildAcpTelegramConfigCallbackData("custom-acp", "model", "opaque:" + "x".repeat(400)),
+      buildAcpTelegramConfigCallbackData("custom-acp", "model", null),
+      buildAcpTelegramModelPageCallbackData("custom-acp", 123, "x".repeat(43))!,
+    ];
+    const rows = discordModelComponents({ inline_keyboard: encoded.map(callback_data => [{ text: "x".repeat(150), callback_data }]) }, "fixture", "a", "c");
+    const controls = rows.flatMap(row => row.components);
+    expect(controls.every(control => control.custom_id.length <= 100 && control.label.length <= 80)).toBe(true);
+    expect(controls.map(control => resolveDiscordModelControl(control.custom_id, "fixture", "a", "c"))).toEqual(encoded);
+  });
+
   it("shares current Claude catalogue selection with scoped Discord controls and rejects stale/provider/actor choices", () => {
     const db = openDb(":memory:");
     const identity = { surfaceIdentity: "discord:interactive", chatKey: "123" };

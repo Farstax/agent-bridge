@@ -56,7 +56,6 @@ import { handleCommand, normalizeCommand, buildTelegramCommands, isAntigravityNa
 import { buildBusyMessageModeKeyboard, isBusyMessageModeSelection, setLaneBusyMessageMode } from "./busyMessageMode.js";
 import { applyEffortSelection, buildEffortKeyboard, buildEffortText, resolveDefaultEffort, resolveEffortPreference, storeEffortPreference, type EffortLevel } from "./effort.js";
 import {
-  getAcpSessionConfigOption,
   hasAcpSessionConfigSnapshot,
   readPersistedAcpSessionConfigSnapshot,
   replaceAcpSessionConfigSnapshot,
@@ -3126,7 +3125,6 @@ export class BridgeEngine {
         });
         return;
       }
-
     }
     const acpSelection = resolveAcpTelegramConfigCallback(data);
     if (acpSelection?.category === "thought_level") {

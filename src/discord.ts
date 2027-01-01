@@ -223,10 +223,14 @@ export class DiscordClient implements MessagingPlatform {
     if (body.interaction_id && body.interaction_token) {
       const responseType = body.type ?? 4; // CHANNEL_MESSAGE_WITH_SOURCE
       const responseData = body.data ?? (body.text ? { content: truncate(body.text) } : {});
-      return this._restPost(
-        `/interactions/${body.interaction_id}/${body.interaction_token}/callback`,
-        { type: responseType, data: responseData },
-      );
+      try {
+        return await this._restPost(
+          `/interactions/${body.interaction_id}/${body.interaction_token}/callback`,
+          { type: responseType, data: responseData }, true,
+        );
+      } catch {
+        throw new Error("Discord interaction acknowledgement could not be confirmed");
+      }
     }
     return null;
   }
@@ -236,6 +240,7 @@ export class DiscordClient implements MessagingPlatform {
     try {
       const res = await this.fetchFn(`${DISCORD_API}/webhooks/${encodeURIComponent(this.opts.applicationId)}/${encodeURIComponent(interactionToken)}/messages/@original`, {
         method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+        signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) throw new Error("Discord interaction response refused");
     } catch {

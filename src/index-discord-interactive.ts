@@ -431,21 +431,24 @@ async function handleInteraction(d: any): Promise<void> {
         interaction_id: d.id, interaction_token: d.token, type: 4, data: { content, flags: 64 },
       });
       const data = resolveDiscordModelControl(customId, token!, userId, channelId);
-      const kind = selectedModelProvider(channelId);
-      if (!data || !kind) { await refusal("This model control has expired. Run /models again."); return; }
-      let result;
+      if (!data) { await refusal("This model control has expired. Run /models again."); return; }
+      let applied;
       try {
-        result = db.runInTransaction(() => {
+        applied = db.runInTransaction(() => {
           if (!rolloutAllowsNativeDispatch(db.raw)) throw new Error(UPDATE_REFUSAL);
-          return applyInteractiveModelControl(db, kind, { surfaceIdentity: "discord:interactive", chatKey: channelId }, data);
+          const kind = selectedModelProvider(channelId);
+          if (!kind) return null;
+          const result = applyInteractiveModelControl(db, kind, { surfaceIdentity: "discord:interactive", chatKey: channelId }, data);
+          return { kind, result };
         });
       } catch {
         await refusal("Model settings could not be confirmed. Run /models again.");
         return;
       }
-      if (!result || "error" in result) { await refusal(result?.error ?? "Invalid model choice."); return; }
+      if (!applied?.result) { await refusal("Invalid model choice."); return; }
+      if ("error" in applied.result) { await refusal(applied.result.error); return; }
       await client.answerCallbackQuery({ interaction_id: d.id, interaction_token: d.token, type: 7,
-        data: modelMenu(kind, channelId, userId, result.page, result.filter) });
+        data: modelMenu(applied.kind, channelId, userId, applied.result.page, applied.result.filter) });
       return;
     }
     if (customId.startsWith("queue_mode:")) {
