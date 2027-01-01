@@ -646,6 +646,13 @@ describe("outward ACP durable queue ownership", () => {
         expect(JSON.stringify(event)).not.toMatch(/Which criterion|Which scope/);
       }
       let queuedOrdinary = 0;
+      if (resumeOn === "question") {
+        const heldLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+        try {
+          admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
+          expect(f.db.pendingMsgCount(origin.surfaceIdentity, origin.chatKey)).toBe(2);
+        } finally { f.db.unlock(heldLane); }
+      }
       if (resumeOn === "both") {
         const { MAX_QUEUE_DEPTH } = await import("../src/db.js");
         const heldLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
@@ -748,6 +755,32 @@ describe("outward ACP durable queue ownership", () => {
         expect(wakeStatuses()).toEqual([{ status: "cancelled" }]);
         expect(listCollaborationMessages(f.db, f.session)[0]?.text).toBe(report);
         return;
+      }
+      const busyLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+      try {
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
+        expect(wakeStatuses()).toEqual([{ status: "received" }]);
+        expect(f.db.pendingMsgCount(origin.surfaceIdentity, origin.chatKey)).toBe(0);
+      } finally { f.db.unlock(busyLane); }
+      if (outcome === "failed") {
+        // The supervised owner considers lane/Run evidence even when the
+        // waiting report has no pending_messages row to drive recovery.
+        const { OutwardRecoveryGate, outwardRecoveryEvidence } = await import("../src/acpServer/continuationWorker.js");
+        const gate = new OutwardRecoveryGate();
+        const stale = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
+        f.db.raw.prepare("UPDATE execution_locks SET lease_expires_at = ? WHERE surface = ? AND chat_key = ?")
+          .run(new Date(0).toISOString(), origin.surfaceIdentity, origin.chatKey);
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
+        expect(wakeStatuses()).toEqual([{ status: "received" }]);
+        expect(gate.shouldReconcile(outwardRecoveryEvidence(f.db))).toBe(true);
+        f.db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
+        expect(f.db.ownsLock(stale)).toBe(false);
+        f.db.insertRun("orphaned-recipient-run", origin, "codex");
+        admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
+        expect(wakeStatuses()).toEqual([{ status: "received" }]);
+        expect(gate.shouldReconcile(outwardRecoveryEvidence(f.db))).toBe(true);
+        f.db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE);
+        expect(f.db.getRun("orphaned-recipient-run").status).toBe("failed");
       }
       admitCollaborationResumptions(f.db, OUTWARD_ACP_SURFACE);
       const heldLane = f.db.acquireLock(origin.surfaceIdentity, origin.chatKey)!;
@@ -985,7 +1018,14 @@ describe("outward ACP durable queue ownership", () => {
       await engine.handleInteractiveTurn({ ...turn("authenticate-target", "/help"), chatKey: targetChatKey,
         delivery: { chatId: targetChatKey, chatType: "private" } });
       await engine.handleInteractiveTurn(turn("initial", "Delegate the review"));
-      await engine.recoverPendingQueue(targetChatKey);
+      const busyLane = f.db.acquireLock(native.surfaceIdentity, native.chatKey)!;
+      try {
+        await engine.recoverPendingQueue(targetChatKey);
+        await engine.recoverPendingQueues();
+        expect(calls).toHaveLength(1);
+        expect(f.db.pendingMsgCount(native.surfaceIdentity, native.chatKey)).toBe(0);
+        expect(f.db.listEventReceipts("workstream-collaboration", ["received"]).filter(r => r.event_kind === "resume")).toHaveLength(1);
+      } finally { f.db.unlock(busyLane); }
       await engine.recoverPendingQueues();
       expect(calls).toHaveLength(2);
       expect(calls[1]).toMatchObject({provider: "codex", model: "gpt-5.4", effort: "low", sessionId: "ordinary-origin"});
