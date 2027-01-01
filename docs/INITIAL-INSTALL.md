@@ -45,6 +45,14 @@ sudo env \
 
 The platform may safely extract the installer and its sibling staging helper from the already resolved release archive, then invoke the command against the original archive. The installer independently verifies the archive manifest, every payload entry and the embedded qualification identity before changing the host.
 
+## Codex on Ubuntu with restricted user namespaces
+
+For installations that use Codex, check the runtime user's PATH and AppArmor
+policy using [Codex sandbox on Ubuntu](CODEX-SANDBOX-UBUNTU.md). A missing system
+`bubblewrap` can break read-only turns even when the Codex adapter launches.
+The host operator owns the distribution package/profile setup; successful Bridge
+installation is not proof that the sandbox works.
+
 ## Optional interactive Telegram credential
 
 A deployment owner can supply the interactive Telegram token with a systemd credential instead of leaving it in `/etc/default/agent-bridge-interactive`.

@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { runDoctor } from "../../src/providers/doctor.js";
+import { formatDoctorReport, runDoctor } from "../../src/providers/doctor.js";
 
 const allFound = () => true;
 const noneFound = () => false;
@@ -203,6 +206,49 @@ describe("doctor diagnostics", () => {
       inspectVoiceRuntime: () => ({ status: "unavailable", reasonCode: "voice_transcription_disabled" }),
     });
     expect(report.ok).toBe(true);
+  });
+
+  it("reports the missing bwrap prerequisite for Codex on a restricted userns host without disabling trusted runs", () => {
+    const path = mkdtempSync(join(tmpdir(), "doctor-bwrap-"));
+    try {
+      const options = {
+        env: { INTERACTIVE_CLI_CHAIN: "codex", PATH: path },
+        commandExists: allFound,
+        inspectVersion: acpInspectVersion,
+        inspectVoiceRuntime: voiceReady,
+        appArmorUsernsRestricted: () => true,
+      };
+      const report = runDoctor(options);
+      expect(report.ok).toBe(true);
+      expect(report.providers.find(p => p.id === "codex")?.status).toBe("available");
+      expect(formatDoctorReport(report)).toContain("Codex read-only sandbox may fail: AppArmor restricts unprivileged user namespaces and could not find an executable bwrap on PATH");
+      expect(formatDoctorReport(report)).toContain("docs/CODEX-SANDBOX-UBUNTU.md");
+      // The effective PATH has bwrap but no which. Probe file presence only,
+      // never launch a sandbox helper in Doctor or claim confinement from it.
+      writeFileSync(join(path, "bwrap"), "not an actual sandbox", { mode: 0o755 });
+      expect(formatDoctorReport(runDoctor(options))).not.toContain("Codex read-only sandbox may fail");
+    } finally {
+      rmSync(path, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { restricted: false, codex: true },
+    { restricted: true, codex: false },
+  ])("does not imply a sandbox problem from unrelated or incomplete evidence (%j)", ({ restricted, codex }) => {
+    const path = mkdtempSync(join(tmpdir(), "doctor-bwrap-"));
+    try {
+      const report = runDoctor({
+        env: { INTERACTIVE_CLI_CHAIN: "claude", PATH: path },
+        commandExists: executable => executable.includes("codex-acp") ? codex : true,
+        inspectVersion: acpInspectVersion,
+        inspectVoiceRuntime: voiceReady,
+        appArmorUsernsRestricted: () => restricted,
+      });
+      expect(formatDoctorReport(report)).not.toContain("Codex read-only sandbox may fail");
+    } finally {
+      rmSync(path, { recursive: true, force: true });
+    }
   });
 
   it("checks the managed ACP adapter for Codex", () => {
