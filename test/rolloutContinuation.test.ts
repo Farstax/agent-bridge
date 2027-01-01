@@ -349,6 +349,29 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
     restartedDb.close();
   });
 
+  it("preserves a pending continuation through ambiguous containment and later genuine reconciliation", () => {
+    const { db } = setup();
+    const runId = "ambiguous-rollout-run";
+    const surfaceIdentity = "telegram:interactive";
+    const chatKey = "123";
+    db.insertRun(runId, { surfaceIdentity, chatKey }, "codex");
+    requestRunContinuation(db, {
+      originRunId: runId, surfaceIdentity, chatKey, provider: "codex",
+      reason: "inspect after restart", afterSeconds: 10,
+    }, 1_000);
+    const state = vi.spyOn(runOwnedProcesses, "getRunOwnedProcessState").mockReturnValue("ambiguous");
+    const reason = "interrupted_by_controlled_rollout";
+    expect(() => db.reconcileControlledRollout({ reason, nowMs: 2_000 })).toThrow(/containment/);
+    expect(db.getRun(runId).status).toBe("running");
+    expect(db.raw.prepare("SELECT count(*) AS count FROM reconciliation_audit").get()).toEqual({ count: 0 });
+    expect(listRunContinuations(db)[0].state).toBe("pending");
+    state.mockReturnValue("absent");
+    expect(db.reconcileControlledRollout({ reason, nowMs: 3_000 }).reconciledRunIds).toEqual([runId]);
+    expect(claimDueRunContinuation(db, runId, 11_000, { isProcessAlive: () => false }))
+      .toMatchObject({ state: "claimed", rolloutProvenance: { originRunId: runId } });
+    db.close();
+  });
+
   it("fails closed when provider process or descendant is still alive", () => {
     const { db } = setup();
     const runId = "alive-proc-run";
@@ -367,11 +390,12 @@ describe("controlled self-rollout continuation recovery (issue #964)", () => {
     }, 1_000);
 
     // If liveness check fails during rollout reconciliation, provenance is withheld
-    db.reconcileControlledRollout({
+    expect(() => db.reconcileControlledRollout({
       reason: "interrupted_by_controlled_rollout",
       nowMs: 2_000,
       isProcessAlive: (id) => id === runId,
-    });
+    })).toThrow(/containment/);
+    expect(db.raw.prepare("SELECT count(*) AS count FROM reconciliation_audit").get()).toEqual({ count: 0 });
 
     expect(listRunContinuations(db)[0].rolloutProvenance).toBeUndefined();
 

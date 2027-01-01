@@ -270,3 +270,23 @@ component tools, including an uncommitted preclosure writer. Hosted guest
 boot, prior component custody, private initialize, applied migration and
 rollback remain separate acceptance boundaries. TLC checks the same abstract
 model, not the new owner's implementation or power-loss durability.
+
+
+### Controlled rollout reconciliation evidence (#1604)
+
+RolloutFence's existing Contain/Offline guards require the contained cohort.
+The implementation reads its Run, lock and claim cohort inside the immediate
+transaction, refuses before any mutation if a running or ownership-referenced Run
+process is present or ambiguous, and rechecks the same cohort before retiring claims and locks.
+Changed evidence rolls back settlement and every audit. The rollout DB CLI
+uses the exact returned settled Run IDs; historical audit rows are unchanged
+and continuation still requires unique proven audit evidence.
+`test/rolloutLifecycle.test.ts` covers mixed cohorts, changing observations,
+real subprocess CLI refusal/retry and original ownership retention;
+`test/rolloutContinuation.test.ts` covers ambiguous refusal followed by genuine
+reconciliation and post-fence admission. No abstract transition changes:
+the model does not establish continuous OS process exclusion, which remains
+the offline owner's existing responsibility. Atomicity is per SQLite database;
+all-role writer containment and abort/recovery on a failing database remain
+with the existing outer rollout owner. The CLI does not return success on a
+partially processed multi-database invocation.
