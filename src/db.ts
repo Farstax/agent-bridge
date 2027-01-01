@@ -19,7 +19,8 @@ import { ExecutionCapacityRepository, type ExecutionCapacityClaim } from "./repo
 export type { ExecutionLaneHandle } from "./repositories/lockRepository.js";
 /** Occurrence key marking a /btw side question held for execution capacity. */
 export const BTW_PENDING_OCCURRENCE_KEY = "agent-bridge:btw";
-import { RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
+import { armInterruptedRuns } from "./interruptedRuns.js";
+import { OWNER_LOST_AUDIT_REASON, OWNER_LOST_RUN_ERROR, RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
 export { RUN_CONTINUATION_PREFIX } from "./repositories/runContinuationRecord.js";
 /** Collaboration operations have independent task authority, even in augment mode. */
 export const WORKSTREAM_COLLABORATION_PREFIX = "workstream-collaboration:v1:";
@@ -451,12 +452,14 @@ export class BridgeDb {
     });
   }
 
-  private _settleInterruptedRun(run: RunningRun, expectedStatus: "running" | "done" = "running", errorMessage = "Process interrupted by bridge restart"): void {
+  private _settleInterruptedRun(run: RunningRun, expectedStatus: "running" | "done" = "running", errorMessage = OWNER_LOST_RUN_ERROR): void {
     const now = new Date().toISOString();
     const session = outwardEventSession(this, run.surface_identity, run.chat_id);
     recordWorkstreamStateChange(this, session, () => {
+      // Nobody else will pick this Desk Run up, so its resume commits with its settlement.
+      if (run.surface_identity === "acp:outward" && expectedStatus === "running") armInterruptedRuns(this.raw, Date.parse(now), run.run_id);
       if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
-        reason: "interrupted_owner", errorMessage,
+        reason: OWNER_LOST_AUDIT_REASON, errorMessage,
         reconciledAt: now, processState: "absent", lockState: "absent",
       }, expectedStatus)) throw new ReconciliationLostRace();
       this.cancelCollaborationQuestions("originRunId", run.run_id);
@@ -896,27 +899,35 @@ export class BridgeDb {
     if (!options.reason.trim()) throw new Error("reconciliation reason is required");
     const nowMs = options.nowMs ?? Date.now();
     const now = new Date(nowMs).toISOString();
-    const runs = this.runs.listRunningRuns();
-    const locks = this.locks.listLocks();
-    const claims = this.raw.prepare(`
-      SELECT id, surface, chat_key, state, claim_run_id, claim_acquisition_id, claimed_at
-      FROM pending_messages
-      WHERE state = 'claimed' OR claim_run_id IS NOT NULL OR claim_acquisition_id IS NOT NULL
-      ORDER BY id
-    `).all() as Array<Record<string, unknown>>;
     const isAliveFn = options.isProcessAlive ?? ((runId: string) => getRunOwnedProcessState(runId) !== "absent");
-    const auditIds: string[] = [];
-    const reconciledRunIds = this.runInTransaction(() => {
+    return this.runInTransaction(() => {
+      const runs = this.runs.listRunningRuns();
+      const locks = this.locks.listLocks();
+      const claims = this.raw.prepare(`
+        SELECT id, surface, chat_key, state, claim_run_id, claim_acquisition_id, claimed_at
+        FROM pending_messages
+        WHERE state = 'claimed' OR claim_run_id IS NOT NULL OR claim_acquisition_id IS NOT NULL
+        ORDER BY id
+      `).all() as Array<Record<string, unknown>>;
+      // The offline owner must contain the entire cohort. Never retire a
+      // surviving or unverified Run's claims/locks when its settlement is skipped.
+      const runIds = new Set([
+        ...runs.map(run => run.run_id),
+        ...locks.flatMap(lock => [lock.admitted_run_id, this.getRun(lock.run_id) ? lock.run_id : null]),
+        ...claims.map(claim => claim.claim_run_id),
+      ].filter((id): id is string => typeof id === "string" && id.length > 0));
+      const assertContained = () => {
+        if ([...runIds].some(isAliveFn)) throw new Error("controlled rollout Run containment is unproven");
+      };
+      assertContained();
+      const auditIds: string[] = [];
       for (const run of runs) {
         const auditId = randomUUID();
         auditIds.push(auditId);
-        const alive = isAliveFn(run.run_id);
-        const processState = alive ? "live" : "absent";
-        const containmentState = alive ? "unproven" : "proven";
         this.raw.prepare(`INSERT INTO reconciliation_audit
           (id, kind, subject_id, status, reason, before_json, created_at)
           VALUES (?, 'run', ?, 'started', ?, ?, ?)`)
-          .run(auditId, run.run_id, options.reason, JSON.stringify({ status: "running", processState, containmentState }), now);
+          .run(auditId, run.run_id, options.reason, JSON.stringify({ status: "running", processState: "absent", containmentState: "proven" }), now);
       }
       for (const lock of locks) {
         const auditId = randomUUID();
@@ -935,12 +946,7 @@ export class BridgeDb {
           .run(auditId, String(claim.id), options.reason, JSON.stringify(claim), now);
       }
       const reconciled: string[] = [];
-      for (let i = 0; i < runs.length; i++) {
-        const run = runs[i];
-        const auditId = auditIds[i];
-        if (isAliveFn(run.run_id)) {
-          continue;
-        }
+      for (const run of runs) {
         if (!this.runs.reconcileOrphanedRun(run.run_id, now, {
           reason: options.reason, reconciledAt: now, processState: "absent", lockState: "absent",
         })) throw new ReconciliationLostRace();
@@ -952,6 +958,9 @@ export class BridgeDb {
         // the completed audit as durable evidence; the existing continuation
         // claimant attaches it in its own post-fence transaction.
       }
+      // Recheck before retiring ownership; changed evidence rolls back the
+      // entire transaction, including started audits and Run settlement.
+      assertContained();
       for (const claim of claims) {
         const changed = this.raw.prepare(`
           UPDATE pending_messages
@@ -960,10 +969,7 @@ export class BridgeDb {
         `).run(claim.id).changes;
         if (changed !== 1) throw new ReconciliationLostRace();
       }
-      // Every lane owner is gone, so no message hand-off is still in flight.
-      if (runs.every((run) => !isAliveFn(run.run_id))) {
-        this.raw.prepare("DELETE FROM settings WHERE key LIKE 'outward-queue-reservation:%'").run();
-      }
+      this.raw.prepare("DELETE FROM settings WHERE key LIKE 'outward-queue-reservation:%'").run();
       for (const lock of locks) {
         const released = this.raw.prepare(`
           DELETE FROM execution_locks
@@ -976,9 +982,8 @@ export class BridgeDb {
           SET status = 'completed', after_json = ?, completed_at = ? WHERE id = ?`)
           .run(JSON.stringify({ reason: options.reason, reconciled: true }), now, auditId);
       }
-      return reconciled;
+      return { reconciledRunIds: reconciled, releasedLockCount: locks.length, requeuedClaimCount: claims.length };
     });
-    return { reconciledRunIds, releasedLockCount: locks.length, requeuedClaimCount: claims.length };
   }
 
   // ── Conversation turns ──────────────────────────────────────────────────

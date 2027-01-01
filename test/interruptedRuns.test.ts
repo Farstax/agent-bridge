@@ -4,7 +4,7 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb } from "../src/db.js";
-import { armInterruptedRuns } from "../src/interruptedRuns.js";
+import { armInterruptedRuns, MAX_CONSECUTIVE_OWNER_LOST_RESUMES } from "../src/interruptedRuns.js";
 import {
   acceptedRecoveryTurn, claimDueRunContinuation, listRunContinuations, OUTWARD_RUN_ACCEPTED_TURN_PREFIX,
   reconcileRunContinuations, rolloutRecoveryProviderAuthority, RUN_CONTINUATION_PREFIX,
@@ -18,7 +18,7 @@ import { shutdownCliProcessesAndWait } from "../src/cliSupervisor.js";
 import { BridgeOutwardAcpPromptExecutor } from "../src/acpServer/execution.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { SAFE_SURFACE_CAPABILITIES } from "../src/platform.js";
-import { buildTelegramRunContinuationTurn, requestRunContinuation, scanRunContinuations } from "../src/runContinuation.js";
+import { buildRunContinuationInstruction, buildTelegramRunContinuationTurn, requestRunContinuation, scanRunContinuations } from "../src/runContinuation.js";
 import { getBundledRolloutDb } from "./support/rolloutDbBundled.js";
 
 const paths: string[] = [];
@@ -161,6 +161,95 @@ describe("armInterruptedRuns", () => {
     db.insertRun("finished", { surfaceIdentity: "telegram:interactive", chatKey: "5" }, "claude");
     db.raw.prepare("UPDATE bridge_runs SET outcome_status = 'complete' WHERE run_id = 'finished'").run();
     expect(armInterruptedRuns(db.raw)).toEqual([]);
+    db.close();
+  });
+});
+
+describe("a Desk Run whose process was lost", () => {
+  /** No lane lock and no live provider: the state a crashed ACP process leaves once its lease is released. */
+  const recover = (db: Db) => db.recoverSurfaceLanes("acp:outward").map((run) => run.run_id);
+  const outcome = (db: Db, runId: string, status: string) => db.raw
+    .prepare("UPDATE bridge_runs SET outcome_status = ?, outcome_detail = 'Deployed release 7' WHERE run_id = ?").run(status, runId);
+
+  it("is resumed exactly once against the original message", () => {
+    // The process table is really scanned here, so the id must not be one another test file runs.
+    const db = setup();
+    const turn = deskRun(db, "lost-desk-run");
+    expect(recover(db)).toEqual(["lost-desk-run"]);
+    expect(recover(db)).toEqual([]);
+    expect(db.getRun("lost-desk-run")).toMatchObject({ status: "failed", error: "Process interrupted by bridge restart" });
+    const claimed = claim(db, "lost-desk-run");
+    expect(claimed).toMatchObject({ state: "claimed", recoveryOriginalTurnId: turn, outwardSessionId: "session-1",
+      rolloutProvenance: { reason: "interrupted_owner" } });
+    expect(rolloutRecoveryProviderAuthority(db, claimed!)).toEqual({ rolloutRecovery: true });
+    expect(claim(db, "lost-desk-run")).toBeNull();
+    expect(listRunContinuations(db)).toHaveLength(1);
+    db.close();
+  });
+
+  it.each(["complete", "blocked"])("delivers only the lost report when the work was already recorded as %s", (status) => {
+    for (const upgrade of [false, true]) {
+      const db = setup();
+      deskRun(db, "run-1");
+      outcome(db, "run-1", status);
+      if (upgrade) { expect(armInterruptedRuns(db.raw)).toEqual(["run-1"]); settle(db); }
+      else expect(recover(db)).toEqual(["run-1"]);
+      const instruction = buildRunContinuationInstruction(claim(db, "run-1")!);
+      expect(instruction).toContain(`already recorded as ${status}`);
+      expect(instruction).toContain("do not repeat the work");
+      expect(instruction).toContain("Deployed release 7");
+      db.close();
+    }
+  });
+
+  it("keeps the follow-up the Run had already asked for", () => {
+    const db = setup();
+    const turn = deskRun(db, "run-1");
+    requestRunContinuation(db, { ...desk, originRunId: "run-1", provider: "codex", reason: "Check the deploy", afterSeconds: 5, outwardSessionId: "session-1" });
+    outcome(db, "run-1", "continue");
+    expect(recover(db)).toEqual(["run-1"]);
+    expect(claim(db, "run-1")).toMatchObject({ reason: "Check the deploy", recoveryOriginalTurnId: turn });
+    db.close();
+  });
+
+  it.each([`outward-stop-fence:${chat}`, "outward-cancel:run-1"])("is not resumed after the user stopped it (%s)", (key) => {
+    const before = setup();
+    deskRun(before, "run-1");
+    before.setSetting(key, "1");
+    expect(recover(before)).toEqual(["run-1"]);
+    expect(listRunContinuations(before)).toEqual([]);
+    before.close();
+    const after = setup();
+    deskRun(after, "run-1");
+    recover(after);
+    after.setSetting(key, "1");
+    expect(claim(after, "run-1")).toBeNull();
+    expect(listRunContinuations(after)).toMatchObject([{ state: "cancelled" }]);
+    after.close();
+  });
+
+  it("stops resuming work that keeps losing its process", () => {
+    const db = setup();
+    deskRun(db, "run-1");
+    for (let attempt = 1; attempt <= MAX_CONSECUTIVE_OWNER_LOST_RESUMES; attempt += 1) {
+      expect(recover(db)).toEqual([`run-${attempt}`]);
+      const claimed = claim(db, `run-${attempt}`);
+      expect(claimed).toMatchObject({ state: "claimed", depth: 1 });
+      db.insertRun(`run-${attempt + 1}`, desk, "codex");
+      db.setSetting(RUN_CONTINUATION_PREFIX + claimed!.id, JSON.stringify({ ...claimed, successorRunId: `run-${attempt + 1}` }));
+    }
+    expect(recover(db)).toEqual([`run-${MAX_CONSECUTIVE_OWNER_LOST_RESUMES + 1}`]);
+    expect(listRunContinuations(db)).toHaveLength(MAX_CONSECUTIVE_OWNER_LOST_RESUMES);
+    db.close();
+  });
+
+  it("leaves a messaging Run to its existing restart notice", () => {
+    const db = setup();
+    db.insertRun("run-1", { surfaceIdentity: "telegram:interactive", chatKey: "42" }, "claude");
+    db.setSetting("collaboration-run:" + nativeConversationId("telegram:interactive", "42"),
+      JSON.stringify({ runId: "run-1", actorId: "42", workspace: "/apps/x", delivery: { chatId: "42", chatType: "private" } }));
+    expect(db.recoverSurfaceLanes("telegram:interactive")).toHaveLength(1);
+    expect(listRunContinuations(db)).toEqual([]);
     db.close();
   });
 });

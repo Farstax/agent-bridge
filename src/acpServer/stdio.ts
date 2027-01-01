@@ -33,6 +33,12 @@ const OUTWARD_ACP_HISTORY_LIMIT = 200;
 console.log = (...args: unknown[]) => console.error(...args);
 console.info = (...args: unknown[]) => console.error(...args);
 
+// Both streams belong to the client connection. Losing it must not end an
+// accepted Run: the second write to a closed pipe is otherwise an uncaught error.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") throw error; });
+}
+
 // Independent Workstreams share one Git worktree lock. Report a held worktree as
 // busy after a short bound instead of waiting silently behind another Run.
 process.env.BRIDGE_WORKSPACE_LOCK_WAIT_SECONDS ??= "5";

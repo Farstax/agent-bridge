@@ -3,6 +3,20 @@ import type { BridgeDb } from "../db.js";
 import type { RouteableBotKind } from "../types.js";
 
 export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
+export const OUTWARD_RUN_ACCEPTED_TURN_PREFIX = "outward-run-accepted-turn:v1:";
+
+export const CONTROLLED_ROLLOUT_INTERRUPTION = "interrupted_by_controlled_rollout";
+/** Recorded when recovery proves that a Run's owning process has gone. */
+export const OWNER_LOST_RUN_ERROR = "Process interrupted by bridge restart";
+export const OWNER_LOST_AUDIT_REASON = "interrupted_owner";
+
+/** The audit reason proving why an interrupted Run may be resumed, or null if it may not.
+ * A lost owner resumes Desk Runs only; messaging surfaces tell the user instead. */
+export function resumableInterruption(run: { status: string; error?: string | null; surface_identity?: string | null }): string | null {
+  if (run.status !== "failed") return null;
+  if (run.error === CONTROLLED_ROLLOUT_INTERRUPTION) return CONTROLLED_ROLLOUT_INTERRUPTION;
+  return run.error === OWNER_LOST_RUN_ERROR && run.surface_identity === "acp:outward" ? OWNER_LOST_AUDIT_REASON : null;
+}
 
 export type RunContinuationState = "pending" | "claimed" | "completed" | "failed" | "expired" | "cancelled";
 

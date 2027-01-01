@@ -66,6 +66,12 @@ function effortConfigOption(currentValue: string): acp.SessionConfigOption {
   };
 }
 
+function fakeModelOptions(currentValue = "fixture-model-0"): acp.SessionConfigOption[] {
+  if (!process.env.FAKE_ACP_MODELS) return [];
+  return [{ id: "model", name: "Model", category: "model", type: "select", currentValue,
+    options: Array.from({ length: 15 }, (_, index) => ({ value: `fixture-model-${index}`, name: `Fixture Model ${index}` })) }];
+}
+
 function restoreSessions(): Map<string, FakeSession> {
   const path = process.env.FAKE_ACP_STORE;
   const sessions = new Map<string, FakeSession>();
@@ -124,7 +130,7 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         // Advertised so Bridge's per-provider effort session config (real
         // claude-acp requires this) can be applied against this fixture
         // regardless of which provider identity is driving it.
-        configOptions: [effortConfigOption("medium")],
+        configOptions: [effortConfigOption("medium"), ...fakeModelOptions()],
       };
     })
     .onRequest(acp.methods.agent.session.load, async (ctx) => {
@@ -154,15 +160,16 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
             { id: "agent", name: "Agent" },
           ],
         },
-        configOptions: [effortConfigOption("medium")],
+        configOptions: [effortConfigOption("medium"), ...fakeModelOptions()],
       };
     })
     .onRequest(acp.methods.agent.session.setMode, async () => {
       return {};
     })
-    .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => ({
-      configOptions: [effortConfigOption(ctx.params.value)],
-    }))
+    .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
+      if (process.env.FAKE_ACP_CONFIG_LOG) appendFileSync(process.env.FAKE_ACP_CONFIG_LOG, JSON.stringify(ctx.params) + "\n");
+      return { configOptions: [effortConfigOption(ctx.params.value), ...fakeModelOptions(ctx.params.value)] };
+    })
     .onRequest(acp.methods.agent.session.resume, async (ctx) => {
       options.onSessionSystemPrompt?.(ctx.params.systemPrompt);
       // ACP v1: session/resume never replays previous messages, unlike
