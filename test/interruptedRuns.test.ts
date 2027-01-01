@@ -172,16 +172,17 @@ describe("a Desk Run whose process was lost", () => {
     .prepare("UPDATE bridge_runs SET outcome_status = ?, outcome_detail = 'Deployed release 7' WHERE run_id = ?").run(status, runId);
 
   it("is resumed exactly once against the original message", () => {
+    // The process table is really scanned here, so the id must not be one another test file runs.
     const db = setup();
-    const turn = deskRun(db, "run-1");
-    expect(recover(db)).toEqual(["run-1"]);
+    const turn = deskRun(db, "lost-desk-run");
+    expect(recover(db)).toEqual(["lost-desk-run"]);
     expect(recover(db)).toEqual([]);
-    expect(db.getRun("run-1")).toMatchObject({ status: "failed", error: "Process interrupted by bridge restart" });
-    const claimed = claim(db, "run-1");
+    expect(db.getRun("lost-desk-run")).toMatchObject({ status: "failed", error: "Process interrupted by bridge restart" });
+    const claimed = claim(db, "lost-desk-run");
     expect(claimed).toMatchObject({ state: "claimed", recoveryOriginalTurnId: turn, outwardSessionId: "session-1",
       rolloutProvenance: { reason: "interrupted_owner" } });
     expect(rolloutRecoveryProviderAuthority(db, claimed!)).toEqual({ rolloutRecovery: true });
-    expect(claim(db, "run-1")).toBeNull();
+    expect(claim(db, "lost-desk-run")).toBeNull();
     expect(listRunContinuations(db)).toHaveLength(1);
     db.close();
   });
