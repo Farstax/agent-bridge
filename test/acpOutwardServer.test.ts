@@ -1764,6 +1764,52 @@ it("starts the hosted socket fixture fake agent and reaches its bounded prompt m
   }
 }, 20_000);
 
+const socketFixtureInstancePattern = /^agent-bridge-desk-acp@[0-9][0-9_-]*(?:-unknown)?\.service$/;
+interface StoppedSocketFixtureRecord {
+  activeState: string;
+  subState: string;
+  mainPid: string;
+  controlPid: string;
+  controlGroup: string;
+  cgroupExists: boolean;
+}
+
+function assertObservedSocketFixtureUnit(unit: string, allowed: ReadonlySet<string>): void {
+  expect(unit).toMatch(socketFixtureInstancePattern);
+  expect(allowed.has(unit), "unexpected retained socket instance").toBe(true);
+}
+
+function assertStoppedSocketFixtureRecord(unit: string, allowed: ReadonlySet<string>, record: StoppedSocketFixtureRecord): string {
+  assertObservedSocketFixtureUnit(unit, allowed);
+  // A retained failed record (e.g. ExecStartPre interrupted during stop)
+  // is not a surviving process. Match the rollout owner's terminal pairs.
+  expect(record.activeState === "inactive" && ["dead", "exited"].includes(record.subState) ||
+    record.activeState === "failed" && ["dead", "failed"].includes(record.subState)).toBe(true);
+  expect(record.mainPid).toBe("0");
+  expect(record.controlPid).toBe("0");
+  expect(record.controlGroup).toBe("");
+  expect(record.cgroupExists).toBe(false);
+  return record.activeState;
+}
+
+it("accepts only exact terminal socket fixture records with no surviving processes or cgroup", () => {
+  const unit = "agent-bridge-desk-acp@1-234-1001.service";
+  const observed = new Set([unit]);
+  const stopped = { activeState: "failed", subState: "failed", mainPid: "0", controlPid: "0", controlGroup: "", cgroupExists: false };
+  expect(assertStoppedSocketFixtureRecord(unit, observed, stopped)).toBe("failed");
+  expect(assertStoppedSocketFixtureRecord(unit, observed, { ...stopped, activeState: "inactive", subState: "dead" })).toBe("inactive");
+  expect(() => assertStoppedSocketFixtureRecord("agent-bridge-desk-acp@2-345-1001.service", observed, stopped)).toThrow();
+  const malformed = "agent-bridge-desk-acp@unexpected.service";
+  expect(() => assertStoppedSocketFixtureRecord(malformed, new Set([malformed]), stopped)).toThrow();
+  for (const changed of [
+    { activeState: "active", subState: "running" }, { subState: "running" },
+    { mainPid: "123" }, { controlPid: "456" },
+    { controlGroup: "/system.slice/" + unit }, { cgroupExists: true },
+  ]) {
+    expect(() => assertStoppedSocketFixtureRecord(unit, observed, { ...stopped, ...changed })).toThrow();
+  }
+});
+
 // Real socket transport and the existing containment owner. The isolated
 // fixture uses the raw ACP entry from a workspace cwd; installed release and
 // launch identity are tested separately. Never run on a self-hosted machine.
@@ -1794,7 +1840,7 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
     const rootCommand = (program: string, ...args: string[]) =>
       execFileSync("sudo", ["-n", program, ...args], { encoding: "utf8", timeout: 10_000 });
     const systemctl = (...args: string[]) => rootCommand("/usr/bin/systemctl", ...args);
-    const instancePattern = new RegExp("^" + prefix + "@[0-9][0-9_-]*(?:-unknown)?\\.service$");
+    const instancePattern = socketFixtureInstancePattern;
     const instances = () => systemctl("list-units", "--all", "--type=service", "--plain", "--no-legend", "--no-pager")
       .split("\n").map(line => line.trim().split(/\s+/)[0])
       .filter(name => name.startsWith(prefix + "@"));
@@ -1810,6 +1856,7 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
       throw new Error(message);
     };
 
+    const observedInstances = new Set<string>();
     const unitPropertyEvidence = (name: string) => {
       // AF_UNIX instance naming varies by systemd version: counter, PID, UID,
       // and newer versions may include peer cookie and pidfd identifiers.
@@ -1820,9 +1867,31 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
         Transient: "no", TriggeredBy: socketUnit, FragmentPath: join(unitDir, serviceTemplate),
         DropInPaths: "", ControlGroup: "/system.slice/" + name,
       });
+      observedInstances.add(name);
       console.log("socket instance proof", name, JSON.stringify(evidence));
       return evidence.ControlGroup;
     };
+    const awaitCollection = async (allowed: ReadonlySet<string>) => {
+      const inventory = () => {
+        const remaining = instances();
+        for (const unit of remaining) assertObservedSocketFixtureUnit(unit, allowed);
+        return remaining;
+      };
+      let remaining = inventory();
+      const deadline = Date.now() + 2_000;
+      while (remaining.length && Date.now() < deadline) {
+        await delay(50);
+        remaining = inventory();
+      }
+      return remaining;
+    };
+    const assertStoppedRecord = (unit: string, allowed: ReadonlySet<string>) =>
+      assertStoppedSocketFixtureRecord(unit, allowed, {
+        activeState: show(unit, "ActiveState"), subState: show(unit, "SubState"),
+        mainPid: show(unit, "MainPID"), controlPid: show(unit, "ControlPID"),
+        controlGroup: show(unit, "ControlGroup"),
+        cgroupExists: existsSync("/sys/fs/cgroup/system.slice/" + unit),
+      });
     // A separate proxy process stands in for Desk. Killing it closes the only
     // client FD; the accepted systemd service has no parent-death dependency.
     const connect = () => {
@@ -1989,7 +2058,7 @@ TimeoutStopSec=3`));
       expect(readRun(conversationId)).toEqual([{ run_id: initial[0].run_id, status: "done" }]);
       const [idleUnit] = instances();
       expect(instances()).toHaveLength(1);
-      const idleGroup = "/system.slice/" + idleUnit;
+      const idleGroup = unitPropertyEvidence(idleUnit);
 
       // Create an activating service that has registered but has not started
       // its ACP process yet. A listener stop must not miss that exact writer.
@@ -1999,7 +2068,7 @@ TimeoutStopSec=3`));
         readdirSync(root).some(name => name.startsWith("starting-")));
       expect(instances()).toHaveLength(2);
       const delayedUnit = instances().find(name => name !== idleUnit)!;
-      const delayedGroup = "/system.slice/" + delayedUnit;
+      const delayedGroup = unitPropertyEvidence(delayedUnit);
       expect(show(delayedUnit, "ActiveState")).toBe("activating");
       expect(show(delayedUnit, "MainPID")).toBe("0");
       const excess = connect();
@@ -2037,8 +2106,13 @@ stop_and_verify_all_services
       const evidence = JSON.parse(readFileSync(join(root, "containment-evidence.json"), "utf8"));
       expect(evidence.units.map((row: { unit: string }) => row.unit).sort()).toEqual([idleUnit, delayedUnit].sort());
       expect(evidence.units.every((row: { remainingCgroupPids: number[] }) => row.remainingCgroupPids.length === 0)).toBe(true);
+      // The fixture hook proves the containment owner reached its holder
+      // check; actual SQLite holder inspection is covered separately.
       expect(existsSync(join(root, "holder-proof"))).toBe(true);
-      expect(instances()).toEqual([]);
+      const expectedStopped = new Set([idleUnit, delayedUnit]);
+      for (const unit of await awaitCollection(expectedStopped)) {
+        assertStoppedRecord(unit, expectedStopped);
+      }
       expect(existsSync("/sys/fs/cgroup" + idleGroup)).toBe(false);
       expect(existsSync("/sys/fs/cgroup" + delayedGroup)).toBe(false);
       expect(readRun(conversationId)).toEqual([{ run_id: initial[0].run_id, status: "done" }]);
@@ -2079,6 +2153,17 @@ stop_and_verify_all_services
       }
       for (const client of clients) {
         try { await stopProcess(client); } catch (error) { cleanupErrors.push(error); }
+      }
+      if (fixtureStarted) {
+        try {
+          // Client FDs are closed and the exact units stopped. Remove only
+          // retained failed fixture records, after independently verifying
+          // their terminal state; never reset an unknown or live unit.
+          for (const unit of await awaitCollection(observedInstances)) {
+            if (assertStoppedRecord(unit, observedInstances) === "failed") systemctl("reset-failed", unit);
+          }
+          expect(await awaitCollection(observedInstances), "fixture socket instances were not collected").toEqual([]);
+        } catch (error) { cleanupErrors.push(error); }
       }
       if (installedUnits.length) {
         cleanup(() => rootCommand("/usr/bin/rm", "-f", ...installedUnits.map(unit => join(unitDir, unit))));
