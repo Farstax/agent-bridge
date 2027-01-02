@@ -198,6 +198,7 @@ async function qualifyBuiltDesk(basePath: string, width: number, managedFixture 
   const promptRequests: Array<{ operationId: string; url: string }> = [];
   const evidenceRequests: string[] = [];
   const remoteResponses: string[] = [];
+  const artifactResponses: Array<{ path: string; status: number; mime: string }> = [];
   type SavedReply = { targetId: string; operation: { id: string; fingerprint: string; text: string; replyTargetId: string; fileCount: number } };
   try {
     const launched = await openChrome(join(fixture.root, "chrome-ui"));
@@ -218,8 +219,12 @@ async function qualifyBuiltDesk(basePath: string, width: number, managedFixture 
       if (request.method === "GET" && request.url.includes("/request-evidence/")) evidenceRequests.push(request.url);
     });
     browser.on("Network.responseReceived", params => {
-      const response = params.response as { url?: string } | undefined;
+      const response = params.response as { url?: string; status?: number; mimeType?: string } | undefined;
       if (response?.url?.startsWith("https://example.invalid/")) remoteResponses.push(response.url);
+      if (response?.url?.startsWith(desk.origin + prefix + "/api/workstreams/") && response.url.includes("/artifacts/")) {
+        const parsed = new URL(response.url);
+        artifactResponses.push({ path: parsed.pathname + parsed.search, status: response.status ?? 0, mime: response.mimeType ?? "" });
+      }
     });
     const yes = async (expression: string, description: string) => eventually(async () => await browser.evaluate<boolean>(expression) ? true : undefined, description, 45_000);
     const pairing = () => yes(managedFixture ? "!!document.querySelector('#managed-signin')" : "!!document.querySelector('#pairing-form')", "real host sign-in page");
@@ -297,16 +302,28 @@ async function qualifyBuiltDesk(basePath: string, width: number, managedFixture 
     await yes("Array.from(document.querySelectorAll('.image-fallback')).some(node=>node.getAttribute('aria-label')==='remote tracker')", "blocked tracker fallback");
     assert.equal(await browser.evaluate("window.__deskCsp.some(event=>event.directive==='img-src' && event.blocked.startsWith('https://example.invalid/'))"), true);
     assert.deepEqual(remoteResponses, []);
-    await yes("Array.from(document.querySelectorAll('.desk-artifact-image img')).some(img=>img.alt==='fixture-image.png' && img.naturalWidth>0)", "authorized local artifact image rendered");
+    try {
+      await yes("Array.from(document.querySelectorAll('.desk-artifact-image img')).some(img=>img.alt==='fixture-image.png' && img.naturalWidth>0)", "authorized local artifact image rendered");
+    } catch (cause) {
+      // Diagnostics only on failure: report the authorized fixture inventory and
+      // rendered card/image state, never browser credentials or prompt text.
+      const state = await browser.evaluate(`({cards:Array.from(document.querySelectorAll('.desk-artifact')).map(card=>card.textContent),images:Array.from(document.querySelectorAll('.desk-artifact img')).map(img=>({name:img.alt,complete:img.complete,width:img.naturalWidth})),csp:window.__deskCsp.filter(event=>event.directive==='img-src')})`).catch(() => null);
+      const inventory = await browser.evaluate(`fetch(${JSON.stringify(prefix + "/api/workstreams/" + encodeURIComponent(workstreamId) + "/artifacts")}).then(async r=>({status:r.status,artifacts:(await r.json()).artifacts?.map(a=>({name:a.name,mime:a.mimeType,size:a.size,availability:a.availability}))}))`, 30_000).catch(() => null);
+      throw new Error("Private artifact preview not rendered: " + JSON.stringify({ state, inventory, responses: artifactResponses }), { cause });
+    }
     const previewUrl = await browser.evaluate<string>("Array.from(document.querySelectorAll('.desk-artifact-image img')).find(img=>img.alt==='fixture-image.png').src");
     assert.equal(new URL(previewUrl).origin, desk.origin);
     assert.ok(new URL(previewUrl).pathname.startsWith(prefix + "/api/workstreams/"));
     assert.equal(new URL(previewUrl).search, "?preview=1");
+    const previewProof = await browser.evaluate<{ status: number; mime: string; bytes: number[] }>(`fetch(${JSON.stringify(previewUrl)},{cache:'no-store',redirect:'error'}).then(async r=>({status:r.status,mime:r.headers.get('content-type'),bytes:Array.from(new Uint8Array(await r.arrayBuffer()))}))`, 30_000);
+    assert.equal(previewProof.status, 200); assert.equal(previewProof.mime.split(";")[0], "image/png");
+    const previewBytes = Buffer.from(previewProof.bytes);
+    assert.equal(previewBytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
     const downloadDir = join(fixture.root, "downloads"); await mkdir(downloadDir);
     await browser.call("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloadDir });
     await browser.evaluate("document.querySelector('.desk-artifact-image').click()");
     const downloaded = await eventually(async () => await readFile(join(downloadDir, "fixture-image.png")), "verified attachment download");
-    assert.equal(downloaded.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    assert.deepEqual(downloaded, previewBytes); // the actual authorized download is the same image bytes
 
     // Lose the actual admission response after the independent fake native Run
     // has started. The browser retains the exact submitted reply evidence.

@@ -94,6 +94,10 @@ describe("CI qualification ownership policy", () => {
     expect(releaseBuild.run).toBe(ciBuild.run);
     expect(JSON.stringify(ci.jobs["test-shard"].steps)).not.toContain("npm --prefix desk ci");
     expect(JSON.stringify(ci.jobs["nspawn-qualification"].steps)).not.toContain("npm --prefix desk ci");
+    const vitest = readFixtureFile("vitest.config.ts");
+    expect(vitest).toMatch(/exclude:\s*\[\.\.\.configDefaults\.exclude,\s*"desk\/test\/\*\*"\]/);
+    const staticBrowser = ci.jobs.static.steps.find((step: { name: string }) => step.name === "Qualify native local Desk pairing in Chrome");
+    expect(staticBrowser.run).toContain("npm --prefix desk run test");
     const browser = releaseSteps.find((step: { name: string }) => step.name === "Qualify native local Desk pairing in Chrome");
     const gate = releaseSteps.find((step: { name: string }) => step.name === "Run repository qualification gate");
     expect(browser.if).toBe(gate.if);

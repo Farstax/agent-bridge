@@ -69,8 +69,11 @@ describe("actual standalone Desk host",()=>{
       const me=await (await read(prefix+"/api/auth/session")).json() as {sessionId:string};await ownerRequest(f.ownerSocket,"revoke",me.sessionId);expect((await read(api)).status).toBe(401);
       // Existing 5-second authorization heartbeat closes the idle stream; no
       // newer provider event and no cancellation are needed to revoke delivery.
-      const eof=await Promise.race([(async()=>{for(;;){const part=await live.read();if(part.done)return true}})(),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),8000))]);
-      expect(eof).toBe(true);
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const eof=await Promise.race([(async()=>{for(;;){const part=await live.read();if(part.done)return true}})(),new Promise<boolean>(resolve=>{deadline=setTimeout(()=>resolve(false),8000)})]);
+        expect(eof).toBe(true);
+      } finally { if(deadline!==undefined)clearTimeout(deadline); }
       const running=openDb(f.dbPath,{databaseRole:"interactive"});try{const chat=new OutwardAcpSessionRepository(running.raw).get(id)!.conversationId;
         expect(running.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs WHERE chat_id=? AND status='running'").get(chat)).toEqual({n:1});}finally{running.close()}
       await pair();writeFileSync(f.release,"continue");
