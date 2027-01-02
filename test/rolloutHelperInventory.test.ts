@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   readlinkSync,
@@ -33,6 +34,68 @@ import {
 afterEach(cleanupRoots);
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
+  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment"])("checks sole outward worker ownership (%s)", (kind) => {
+    const fixture = createFixture();
+    const worker = "agent-bridge-outward-capacity.service";
+    const database = join(fixture.root, "databases", "interactive", "bridge.sqlite");
+    mkdirSync(dirname(database), { recursive: true });
+    copyFileSync(fixture.dbPaths[3], database);
+    const selectedDatabase = kind === "wrong database" ? fixture.dbPaths[3] : database;
+    const template = readFileSync(join(process.cwd(), "systemd", worker), "utf8");
+    writeFileSync(join(fixture.project, "systemd", worker), template);
+    const fragment = join(fixture.root, "systemd", worker);
+    mkdirSync(dirname(fragment), { recursive: true });
+    writeFileSync(fragment, template.replaceAll("BRIDGE_USER", "rollout-test") + (kind === "tampered" ? "\n# changed\n" : ""));
+    const immutable = kind === "source rollout" ? undefined : prepareImmutableRelease(fixture, fixture.previousCommit);
+    writeFileSync(join(fixture.envDir, worker.replace(/\.service$/, "")), `DB_PATH=${selectedDatabase}\n`, { mode: 0o600 });
+    rewriteConfig(fixture, (lines) => [
+      ...lines.filter((line) => !line.startsWith("unit=") && !line.startsWith("database=")),
+      `unit=${worker}`,
+      `database=${selectedDatabase}`,
+    ]);
+    writeFileSync(fixture.stateFile, worker + "\n");
+    if (kind !== "missing receipt") {
+      writeFileSync(join(fixture.root, "databases", "installation-result.json"), kind === "malformed receipt" ? "invalid-json" : JSON.stringify({
+        schema_version: 1, status: "installed", runtime_user: "rollout-test",
+        environment: "production-content-crawler", commit: fixture.previousCommit,
+        archive_sha256: "a".repeat(64), units: kind === "native receipt" ? ["agent-bridge-interactive.service", worker] : [worker],
+        databases: [selectedDatabase],
+      }), { mode: kind === "non-private receipt" ? 0o644 : 0o600 });
+    }
+    if (kind === "native fragment") writeFileSync(join(fixture.root, "systemd", "agent-bridge-interactive.service"), "stale native unit");
+    if (kind === "native loaded" || kind === "native active without fragment") writeFileSync(fixture.stateFile, worker + "\nagent-bridge-interactive.service\n");
+    if (kind === "managed readback") {
+      const { currentPointer, releaseDir } = immutable!;
+      const result = spawnSync("bash", ["-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_inventory "$@"',
+        "bash", helperPath, currentPointer, join(dirname(currentPointer), fixture.previousCommit), releaseDir,
+        "rollout-test", join(fixture.logDir, "managed-readback"), "1", worker, selectedDatabase],
+        { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root } });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("outward worker must share the selected interactive database");
+      expect(actions(fixture)).not.toContain("systemctl:stop");
+      return;
+    }
+    const result = runRollout(fixture, kind === "rollback" ? "cleanup-timer" : undefined, undefined, { FAKE_OUTWARD_ONLY_INVENTORY: kind === "native active without fragment" ? "removed-fragment" : "1" });
+    if (kind === "rollback") {
+      expect(result.status, result.stdout + result.stderr).not.toBe(0);
+      expect(result.stdout + result.stderr).toContain("FAILED_RESTORED");
+      expect(actions(fixture)).toContain(`systemctl:stop ${worker}`);
+      expect(readFileSync(fixture.stateFile, "utf8"), result.stdout + result.stderr).toContain(worker);
+      expect(readlinkSync(immutable!.currentPointer)).toBe(fixture.previousCommit);
+    } else if (kind === "valid") {
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(actions(fixture)).toContain(`systemctl:stop ${worker}`);
+      const artifacts = readFileSync(join(fixture.logDir, "latest"), "utf8").trim();
+      const evidence = JSON.parse(readFileSync(join(artifacts, "post-start-evidence.json"), "utf8"));
+      expect(evidence.databases).toEqual([expect.objectContaining({
+        path: database, role: "interactive", resolvingUnits: [worker],
+      })]);
+    } else {
+      expect(result.status).not.toBe(0);
+      expect(actions(fixture)).not.toContain("systemctl:stop");
+    }
+  }, 15_000);
+
   it("can be sourced for trusted inventory readback without performing any rollout effect", () => {
     const fixture = createFixture();
     const result = spawnSync("bash", ["-c", String.raw`
