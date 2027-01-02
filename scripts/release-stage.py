@@ -237,8 +237,9 @@ def verify_manifest(root: Path, manifest: dict) -> None:
 def extract_archive(archive: BinaryIO, destination: Path) -> None:
     seen: set[str] = set()
     with tarfile.open(fileobj=archive, mode="r:gz") as bundle:
-        members = bundle.getmembers()
-        for member in members:
+        # Validate each member before writing it. The destination remains unpublished
+        # until every member and the manifest pass; pre-listing rewinds gzip.
+        for member in bundle:
             if member.name in (".", "./"):
                 continue
             relative = safe_relative(member.name)
