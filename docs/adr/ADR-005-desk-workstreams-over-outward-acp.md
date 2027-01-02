@@ -18,7 +18,7 @@ ACP v1 equivalent use the ACP extension-method namespace and are advertised in
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `_agent-bridge/workstreams/list` | `cwd`, `includeArchived?` | `workstreams[]` with `status` |
+| `_agent-bridge/workstreams/list` | `cwd`, `includeArchived?`, `includeProviders?` | `workstreams[]` with `status`, optional `providers[]` |
 | `_agent-bridge/workstreams/update` | `sessionId`, `cwd`, `title?`, `archived?` | `workstream` |
 | `_agent-bridge/workstreams/status` | `sessionId`, `cwd` | `workstream`, `status` |
 | `_agent-bridge/workstreams/select_provider` | `sessionId`, `cwd`, `provider` | `workstream`, `status` |
@@ -50,6 +50,14 @@ explicitly leaves that field provider-controlled. Task-specific choices take
 precedence without changing persisted preferences. OpenCode model choices remain
 explicit conversation-scoped spending authority and never inherit a workspace
 model.
+
+For first-use provider discovery without a Workstream, callers may set
+`includeProviders: true`. The top-level `providers` list uses the same configured
+chain and availability snapshot as Workstream status, even when the Workstream
+list is empty. This is advisory availability, not execution or sign-in
+authority. Older peers may omit the field; absence is not evidence that a
+provider is available or unconfigured. Without the request flag, legacy
+empty-list reads need no provider probe.
 
 ### Provider-targeted choice reads
 
