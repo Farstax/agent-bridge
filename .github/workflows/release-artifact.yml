@@ -184,6 +184,21 @@ jobs:
       - name: Compile runtime
         run: npm run build
 
+      - name: Compile standalone Desk assets
+        run: |
+          npm --prefix desk ci
+          npm --prefix desk run build
+        env:
+          NODE_OPTIONS: "--max-old-space-size=3072"
+
+      - name: Qualify native local Desk pairing in Chrome
+        if: ${{ !inputs.smoke_only && (github.event_name != 'push' || steps.reuse.outputs.reuse != 'true') && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true') }}
+        run: |
+          npm --prefix desk run test
+          command -v google-chrome
+          google-chrome --version
+          node --import tsx scripts/verify-desk-auth-browser.ts
+
       - name: Export immutable host-component registry data
         run: node_modules/.bin/tsx scripts/exportAcpRegistry.ts --output dist/providers/acpRegistry.locked.json
 
@@ -221,6 +236,16 @@ jobs:
           fi
           mkdir -p "$root"
           cp -a dist src package.json package-lock.json node_modules "$root/"
+          # The standalone Desk is served from the same immutable release. Ship
+          # built browser assets and their notices, not a frontend dev checkout.
+          mkdir -p "$root/desk"
+          cp -a desk/dist "$root/desk/"
+          test -s "$root/desk/dist/index.html"
+          test -s "$root/desk/dist/THIRD-PARTY-NOTICES.txt"
+          test -d "$root/desk/dist/assets"
+          test -z "$(find "$root/desk" -type l -print -quit)"
+          test -z "$(find "$root/desk" -type f -name '*.map' -print -quit)"
+          du -sh "$root/desk"
           mkdir -p "$root/scripts" "$root/bin" "$root/skills"
           cp -a scripts/verify-provider-api-key.ts scripts/rollout-db.ts scripts/rollout-db-impl.ts scripts/idle-maintenance.ts scripts/upgrade.sh scripts/provider-qualification.ts scripts/agent-bridge-context.ts scripts/agent-bridge-routines.ts scripts/agent-bridge-wait.ts scripts/agent-bridge-outcome.ts scripts/agent-bridge-scratch.ts scripts/agent-bridge-sensors.ts scripts/agent-bridge-inspect.ts scripts/agent-bridge-workstream.ts scripts/skill-manager.ts scripts/autonomous-goal-operator.ts scripts/release-stage.py scripts/rollout-restore.py scripts/agent-bridge-guest-install.py "$root/scripts/"
           cp -a scripts/agent-bridge-install.py scripts/agent-bridge-deploy.py scripts/rollout-agent-bridge.sh scripts/host-component-retention.sh scripts/rollout-sentinel-clear.sh scripts/release-activate.py scripts/rollout-authorization.py scripts/rollout-acceptance.py scripts/install-voice-stt.sh scripts/install-agy-acp.sh scripts/install-cursor-acp.sh scripts/install-opencode-acp.sh scripts/install-outward-capacity.sh "$root/scripts/"
@@ -325,6 +350,14 @@ jobs:
           test -f "$verify_root/systemd/agent-bridge-guest-install-recover.service"
           test -f "$verify_root/systemd/agent-bridge-desk-acp.socket"
           test -f "$verify_root/systemd/agent-bridge-desk-acp@.service"
+          test -f "$verify_root/desk/dist/index.html"
+          test -s "$verify_root/desk/dist/THIRD-PARTY-NOTICES.txt"
+          test -d "$verify_root/desk/dist/assets"
+          test ! -e "$verify_root/desk/node_modules"
+          test ! -e "$verify_root/desk/src"
+          test -z "$(find "$verify_root/desk" -type l -print -quit)"
+          test -z "$(find "$verify_root/desk" -type f -name '*.map' -print -quit)"
+          env -i PATH="$PATH" node "$verify_root/dist/desk/localAuthCli.js" --help
           env -i PATH=/usr/bin:/bin python3 -I -B "$verify_root/scripts/agent-bridge-guest-install.py" --help
           env -i PATH=/usr/bin:/bin python3 -I -B "$verify_root/scripts/agent-bridge-guest-install.py" -h
           # Exercise each shipped Run command from the extracted production-only tree.
@@ -409,6 +442,22 @@ jobs:
             const digest = createHash("sha256").update(readFileSync(`${root}${component.installer}`)).digest("hex");
             if (file.sha256 !== digest) throw new Error(`archived ${component.id} installer is not hash-bound`);
           }
+          NODE
+          node --input-type=module - "$verify_root" <<'NODE'
+          import assert from "node:assert/strict";
+          import { realpathSync } from "node:fs";
+          import { join } from "node:path";
+          import { pathToFileURL } from "node:url";
+          const root = realpathSync(process.argv[2]);
+          const { loadDeskAssets } = await import(pathToFileURL(join(root, "dist/desk/localAssets.js")));
+          const assets = loadDeskAssets(root);
+          const html = assets.html("release-smoke", "/release-smoke/desk");
+          assert.match(html, /data-installation-id="release-smoke"/);
+          assert.match(html, /data-api-base="\/release-smoke\/desk"/);
+          assert.match(html, /src="\/release-smoke\/desk\/assets\/[^"]+\.js"/);
+          assert.ok(assets.asset("THIRD-PARTY-NOTICES.txt")?.bytes.length);
+          assert.equal(assets.asset("../package.json"), null);
+          console.log("Archived standalone Desk asset loader: PASS");
           NODE
           python3 - "$verify_root" <<'PY'
           # Execute the archived health markers through the archived parser.

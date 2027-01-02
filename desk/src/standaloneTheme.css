@@ -1,0 +1,46 @@
+/* The standalone host supplies the shared Desk's theme tokens, not brand fonts or assets. */
+:root {
+  color-scheme: light;
+  --paper: #efeee6;
+  --surface: #f8f6ef;
+  --surface-subtle: #e4e0d6;
+  --ink: #15191c;
+  --muted: #5c554b;
+  --line: #d2cdc1;
+  --moss: #3e5c52;
+  --moss-strong: #314a42;
+  --ember: #e7a75c;
+  --purple: #65507c;
+  --danger: #9b1c1c;
+  --success: #356545;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #111416;
+  --surface: #1a1f22;
+  --surface-subtle: #232a2e;
+  --ink: #fafafa;
+  --muted: #b7b0a4;
+  --line: #3a4043;
+  --moss: #91b2a7;
+  --moss-strong: #b3ccc3;
+  --ember: #e7a75c;
+  --danger: #f08b83;
+  --success: #8fc79d;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #111416;
+    --surface: #1a1f22;
+    --surface-subtle: #232a2e;
+    --ink: #fafafa;
+    --muted: #b7b0a4;
+    --line: #3a4043;
+    --moss: #91b2a7;
+    --moss-strong: #b3ccc3;
+    --ember: #e7a75c;
+    --danger: #f08b83;
+    --success: #8fc79d;
+  }
+}
