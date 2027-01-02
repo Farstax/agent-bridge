@@ -145,6 +145,7 @@ read_env_key() {
 }
 
 discover_rollout_inventory() {
+  local allow_outward_only="${2:-0}"
   declare -gA selected_units=()
   for unit in "${units[@]}"; do
     is_allowed_unit "$unit" || die "unit is not in the compiled allowlist: $unit"
@@ -326,6 +327,58 @@ discover_rollout_inventory() {
       capacity_owner="agent-bridge-interactive.service"
     elif [[ -n "${selected_units[agent-bridge-bot.service]:-}" ]]; then
       capacity_owner="agent-bridge-bot.service"
+    elif [[ "$allow_outward_only" == 1 && "$release_mode" == 1 && "${#units[@]}" == 1 && "${#databases[@]}" == 1 ]]; then
+      # A fresh public outward-only install has one canonical interactive DB and
+      # the unmodified worker unit. Managed inventory readback never opts in.
+      local worker="agent-bridge-outward-capacity.service"
+      local worker_fragment="$systemd_unit_dir/$worker" worker_template="$active_release_dir/systemd/$worker"
+      local worker_database="/var/lib/agent-bridge/interactive/bridge.sqlite"
+      if (( test_mode == 1 )); then worker_database="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/databases/interactive/bridge.sqlite"; fi
+      local worker_state_root="${worker_database%/interactive/bridge.sqlite}"
+      local install_result="$worker_state_root/installation-result.json" native_unit native_state
+      local ancestor="$worker_state_root"
+      while :; do
+        validate_secure_path "$ancestor" directory
+        [[ "$ancestor" == / || ( "$test_mode" == 1 && "$ancestor" == "$test_root" ) ]] && break
+        ancestor="$(/usr/bin/dirname -- "$ancestor")"
+      done
+      validate_secure_path "$install_result" file private
+      # The successful initial-install receipt is immutable to the runtime
+      # user. Its commit identifies the original install, not later upgrades.
+      /usr/bin/python3 - "$install_result" "$worker" "$worker_database" "$runtime_user" "$environment_identity" <<'PY_INSTALL_RESULT' ||
+import json, re, sys
+path, unit, database, owner, environment = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as stream:
+        result = json.load(stream)
+    if not (type(result["schema_version"]) is int and result["schema_version"] == 1
+            and result["status"] == "installed" and result["runtime_user"] == owner
+            and result["environment"] == environment and result["units"] == [unit]
+            and result["databases"] == [database] and re.fullmatch(r"[0-9a-f]{40}", result["commit"])
+            and re.fullmatch(r"[0-9a-f]{64}", result["archive_sha256"])):
+        sys.exit(1)
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+PY_INSTALL_RESULT
+        die "outward-only worker lacks matching successful initial-install evidence"
+      for native_unit in agent-bridge-interactive.service agent-bridge-discord-interactive.service \
+          agent-bridge-slack-interactive.service agent-bridge-bot.service agent-bridge-health.service agent-bridge-remote-mcp.service; do
+        native_state="$("$systemctl_cmd" show "$native_unit" --property=LoadState --property=ActiveState --value)" ||
+          die "outward-only writer absence could not be verified"
+        # A removed fragment can still have running processes. Prove both
+        # absence of the installed unit and lack of a running service.
+        [[ ! -e "$systemd_unit_dir/$native_unit" && ! -L "$systemd_unit_dir/$native_unit" &&
+           ( "$native_state" == $'not-found\ninactive' || "$native_state" == $'inactive\nnot-found' ) ]] ||
+          die "outward-only inventory has another installed native or remote MCP writer"
+      done
+      validate_secure_path "$worker_fragment" file
+      validate_secure_path "$worker_template" file
+      [[ "$(< "$worker_fragment")" == "$(/usr/bin/sed "s|BRIDGE_USER|$runtime_user|g" "$worker_template")" &&
+         -z "$(< "$systemd_inventory_dir/${worker%.service}.drop-in-paths")" &&
+         "$(< "$systemd_inventory_dir/${worker%.service}.environment-files")" == "$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$defaults_dir/${worker%.service} (ignore_errors=no)" &&
+         "${unit_databases[$worker]}" == "$worker_database" && "${databases[0]}" == "$worker_database" ]] ||
+        die "outward-only worker must match the installed release template and canonical interactive database"
+      capacity_owner="$worker"
     fi
     [[ -n "$capacity_owner" &&
        "${unit_databases[agent-bridge-outward-capacity.service]}" == "${unit_databases[$capacity_owner]}" ]] ||
@@ -2466,7 +2519,7 @@ if (( test_mode == 0 || release_mode == 1 )); then
 fi
 [[ -z "$rollout_restore_sha256" || "$restore_installed_hash" == "$rollout_restore_sha256" ]] || die "pinned rollout-restore SHA-256 mismatch"
 
-discover_rollout_inventory "$log_dir/systemd-inventory-${expected_commit}-$$"
+discover_rollout_inventory "$log_dir/systemd-inventory-${expected_commit}-$$" 1
 
 restore_standalone_native_actors() {
   local rollback="$artifact_dir/native-actor-rollback" name destination
