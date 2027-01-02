@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { openDb } from "../src/db.js";
 import { armInterruptedRuns, MAX_CONSECUTIVE_OWNER_LOST_RESUMES } from "../src/interruptedRuns.js";
 import {
-  acceptedRecoveryTurn, claimDueRunContinuation, listRunContinuations, OUTWARD_RUN_ACCEPTED_TURN_PREFIX,
+  outwardSelectionRevisionKey, acceptedRecoveryTurn, claimDueRunContinuation, listRunContinuations, OUTWARD_RUN_ACCEPTED_TURN_PREFIX,
   reconcileRunContinuations, rolloutRecoveryProviderAuthority, RUN_CONTINUATION_PREFIX,
 } from "../src/runContinuation.js";
 
@@ -53,6 +53,17 @@ const settle = (db: Db) => db.reconcileControlledRollout({ reason: "interrupted_
 const claim = (db: Db, id: string) => claimDueRunContinuation(db, id, Date.now() + 15_000, { isProcessAlive: () => false });
 
 describe("armInterruptedRuns", () => {
+  it("does not arm a recovery under a malformed selection generation", () => {
+    const db = setup();
+    try {
+      deskRun(db, "run-1");
+      db.setSetting(outwardSelectionRevisionKey(chat), "invalid");
+      expect(() => db.runInTransaction(() => armInterruptedRuns(db.raw))).toThrow("invalid outward selection revision");
+      expect(listRunContinuations(db)).toEqual([]);
+      expect(db.getRun("run-1").status).toBe("running");
+    } finally { db.close(); }
+  });
+
   it("resumes a Run that a chain of continuations started, once, against the original message", () => {
     const db = setup();
     const turn = deskRun(db, "run-1");

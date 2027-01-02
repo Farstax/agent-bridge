@@ -946,7 +946,7 @@ export function settleRunContinuation(
       // Commit it with the exact claimed wake's terminal disposition.
       if (session && !session.archivedAt && session.sessionId === current.outwardSessionId) {
         db.addConvTurn(current.chatKey, "assistant",
-          "Automatic resume stopped because the interrupted work could not be safely resumed. Your previous work is retained. Send a message to continue after inspecting what was completed.",
+          "Automatic resume stopped because the interrupted work could not be safely resumed. Its outcome is unconfirmed. Review what completed before sending another message.",
           undefined, { surfaceIdentity: current.surfaceIdentity });
       }
     }

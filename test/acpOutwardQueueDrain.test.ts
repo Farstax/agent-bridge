@@ -2966,7 +2966,7 @@ describe("outward ACP durable queue ownership", () => {
       const answers = f.db.getRecentConvTurns(identity.chatKey, 10, undefined, OUTWARD_ACP_SURFACE).filter(t => t.role === "assistant").map(t => t.text);
       expect(calls).toEqual(refuses || stop ? [] : ["claude"]);
       expect(settled.state).toBe(stop ? "cancelled" : refuses ? "failed" : "completed");
-      expect(answers).toEqual(stop ? [] : refuses ? [expect.stringMatching(/resume.*stopped/i)] : ["Resume completed."]);
+      expect(answers).toEqual(stop ? [] : refuses ? [expect.stringMatching(/resume.*stopped.*outcome is unconfirmed/i)] : ["Resume completed."]);
       if (refuses || stop) expect(settled.successorRunId).toBeUndefined();
       else expect(f.db.getRun(settled.successorRunId!)).toMatchObject({ bot: "claude", status: "done" });
       if (change) expect(f.db.getSetting("outward-selection-revision:v1:" + JSON.stringify(identity.chatKey))).toBe(changeBack ? "3" : "2");
