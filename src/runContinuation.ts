@@ -1,5 +1,5 @@
 import { IDLE_UPGRADE_FENCE_KEY, rolloutAllowsAdmission, RolloutAdmissionError } from "./rolloutAdmissionGate.js";
-import { listRunContinuations, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, parseRunContinuation as parse, resumableInterruption, RUN_CONTINUATION_PREFIX, type RunContinuation } from "./repositories/runContinuationRecord.js";
+import { listRunContinuations, OUTWARD_RUN_ACCEPTED_TURN_PREFIX, parseRunContinuation as parse, readOutwardSelectionRevision, resumableInterruption, RUN_CONTINUATION_PREFIX, type RunContinuation } from "./repositories/runContinuationRecord.js";
 export { listRunContinuations, type RunContinuation, type RunContinuationState, type RolloutProvenance } from "./repositories/runContinuationRecord.js";
 import { outwardEventSession, recordWorkstreamStateChange } from "./workstreamChangeProjection.js";
 /**
@@ -75,17 +75,10 @@ export interface RequestRunContinuationInput {
   outwardSessionId?: string;
 }
 
-/** Existing Workstream binding generation: deliberate selection or an eligible same-provider rotation. */
-export function outwardSelectionRevisionKey(chatKey: string): string {
-  return `outward-selection-revision:v1:${JSON.stringify(chatKey)}`;
-}
+export { outwardSelectionRevisionKey } from "./repositories/runContinuationRecord.js";
 
 export function outwardSelectionRevision(db: BridgeDb, chatKey: string): number {
-  const raw = db.getSetting(outwardSelectionRevisionKey(chatKey));
-  if (raw === null || raw === undefined) return 0;
-  const revision = Number(raw);
-  if (!/^(0|[1-9][0-9]*)$/.test(raw) || !Number.isSafeInteger(revision) || revision < 0) throw new Error("invalid outward selection revision");
-  return revision;
+  return readOutwardSelectionRevision(key => db.getSetting(key), chatKey);
 }
 
 function key(id: string): string {
@@ -384,6 +377,11 @@ export function rolloutRecoveryProviderAuthority(
 ): { providerSessionId?: string; rolloutRecovery: true } | null {
   if (!wake.rolloutRecoveryOnly || !wake.rolloutProvenance || !acceptedRecoveryTurn(db, wake)
     || wake.state !== "claimed" || !wake.claimToken || wake.surfaceIdentity !== "acp:outward") return null;
+  // Recovery resumes the actual interrupted provider, not the stored preference.
+  // A later deliberate selection must not silently execute that older authority.
+  // Legacy receipts without a generation still use ACP's conservative selection check.
+  if (wake.selectionRevision !== undefined &&
+      outwardSelectionRevision(db, wake.chatKey) !== wake.selectionRevision) return null;
   const audit = provenPostRolloutAudit(db, wake.originRunId);
   if (!audit || audit.id !== wake.rolloutProvenance.reconciliationAuditId
     || getRunOwnedProcessState(wake.originRunId) !== "absent") return null;
@@ -942,6 +940,16 @@ export function settleRunContinuation(
       completedAt: new Date(nowMs).toISOString(),
       ...(outcome === "failed" && error ? { error: error.slice(0, 500) } : {}),
     };
+    if (outcome === "failed" && current.rolloutRecoveryOnly && current.rolloutProvenance && !current.successorRunId) {
+      const session = outwardEventSession(db, current.surfaceIdentity, current.chatKey);
+      // A bridge-authored notice, not a fabricated provider Run or outcome.
+      // Commit it with the exact claimed wake's terminal disposition.
+      if (session && !session.archivedAt && session.sessionId === current.outwardSessionId) {
+        db.addConvTurn(current.chatKey, "assistant",
+          "Automatic resume stopped because the interrupted work could not be safely resumed. Your previous work is retained. Send a message to continue after inspecting what was completed.",
+          undefined, { surfaceIdentity: current.surfaceIdentity });
+      }
+    }
     if (current.outwardSessionId && !current.capacityWait) retireAcceptedObjectiveLink(db, current);
     writeContinuation(db, settled);
     settleCollaborationWake(db, settled, outcome, error);

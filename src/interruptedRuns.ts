@@ -6,14 +6,14 @@
  */
 import type Database from "better-sqlite3";
 import { ConversationRepository } from "./repositories/conversationRepository.js";
-import { OUTWARD_RUN_ACCEPTED_TURN_PREFIX, OWNER_LOST_RUN_ERROR, parseRunContinuation, RUN_CONTINUATION_PREFIX, type RunContinuation } from "./repositories/runContinuationRecord.js";
+import { OUTWARD_RUN_ACCEPTED_TURN_PREFIX, OWNER_LOST_RUN_ERROR, parseRunContinuation, readOutwardSelectionRevision, RUN_CONTINUATION_PREFIX, type RunContinuation } from "./repositories/runContinuationRecord.js";
 import { nativeConversationId } from "./conversationIdentity.js";
 import { SCHEDULED_OCCURRENCE_PREFIX } from "./scheduledRunCorrelation.js";
 
 const NATIVE_SURFACE = /^(?:telegram|discord|slack):/;
 
 interface InterruptedRunRow { runId: string; surface: string; chatKey: string; provider: string; outcome: string | null; detail: string | null }
-type Target = Pick<RunContinuation, "outwardSessionId" | "rolloutRecoveryOnly" | "recoveryOriginalTurnId" | "nativeActor" | "delivery">;
+type Target = Pick<RunContinuation, "outwardSessionId" | "rolloutRecoveryOnly" | "recoveryOriginalTurnId" | "nativeActor" | "delivery" | "selectionRevision">;
 
 /** A Run that keeps losing its process is resumed at most this many times in a row. */
 export const MAX_CONSECUTIVE_OWNER_LOST_RESUMES = 3;
@@ -101,7 +101,8 @@ function deskTarget(db: Database.Database, run: InterruptedRunRow, parents: Read
   if (!/^[1-9][0-9]*$/.test(link)) return null;
   const turn = new ConversationRepository(db).getLinkedOutwardUserTurn(run.chatKey, Number(link));
   if (!turn || /^\/(?:stop|cancel|reset)(?:\s|$)/i.test(turn.text)) return null;
-  return { outwardSessionId: session.id, rolloutRecoveryOnly: true, recoveryOriginalTurnId: turn.id };
+  return { outwardSessionId: session.id, rolloutRecoveryOnly: true, recoveryOriginalTurnId: turn.id,
+    selectionRevision: readOutwardSelectionRevision(setting, run.chatKey) };
 }
 
 /** The Run's own authenticated binding. The sender allow-list lives in the
