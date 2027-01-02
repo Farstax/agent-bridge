@@ -13,6 +13,7 @@ import pwd
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -216,9 +217,129 @@ def child():
     return result[0]
 
 
+def check_release_ancestry(root):
+    a = M.GuestInstaller(root)
+    opt = a.lock_path.parent
+    opt.mkdir()
+    if CASE in {"root_writable", "root_symlink", "root_secure_leaf", "root_unsafe_leaf"}:
+        parent = a.releases.parent
+        if CASE == "root_symlink":
+            target = root / "outside"
+            target.mkdir()
+            opt.rmdir()
+            opt.symlink_to(target, target_is_directory=True)
+        elif CASE == "root_writable":
+            opt.chmod(0o777)
+        elif CASE == "root_secure_leaf":
+            a.releases.mkdir(parents=True)
+            parent.chmod(0o777)
+        else:
+            a.releases.mkdir(parents=True)
+            a.releases.chmod(0o777)
+        before = {str(p.relative_to(root)): (p.lstat().st_mode, p.lstat().st_uid)
+                  for p in root.rglob("*")}
+        try:
+            a.acquire()
+        except M.Refusal:
+            pass
+        else:
+            if a.lock is not None:
+                os.close(a.lock)
+            raise AssertionError("unsafe release ancestry admitted")
+        after = {str(p.relative_to(root)): (p.lstat().st_mode, p.lstat().st_uid)
+                 for p in root.rglob("*")}
+        assert after == before, (before, after)
+        assert not a.lock_path.exists()
+        return
+
+    # Legacy installs have no immutable root before staging. Exercise the
+    # real archive-bound stage helper; only the test's temporary root uses
+    # its existing fixture mode, never a production CLI override.
+    create_release(a.alias, PRIOR, "release-2026.01.01-1")
+    a.log.mkdir(parents=True, mode=0o700)
+    a.db_dir.mkdir(parents=True)
+    put(a.bridge_env, "example")
+    python = root / "usr/bin/python3"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    stage_helper = (REPO / "scripts/release-stage.py").read_bytes()
+    lock_data = b"lock\n"
+    lock_sha = hashlib.sha256(lock_data).hexdigest()
+    files = {"scripts/release-stage.py": stage_helper, "package-lock.json": lock_data}
+    manifest = {"schema_version": 1, "commit": TARGET, "tree": "d" * 40,
+                "release": {"tag": "release-2026.01.01-2"},
+                "package_lock_sha256": lock_sha,
+                "files": [{"path": name, "sha256": hashlib.sha256(data).hexdigest(),
+                           "size": len(data)} for name, data in files.items()]}
+    files["manifest.json"] = json.dumps(manifest).encode()
+    archive = root / "incoming.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        for name, data in files.items():
+            item = tarfile.TarInfo(name)
+            item.size = len(data)
+            item.mode = 0o644
+            bundle.addfile(item, io.BytesIO(data))
+    if CASE == "root_missing_acl":
+        payload = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, 7, uid) for tag, uid in
+            ((1, 0xffffffff), (2, os.getuid()+1), (4, 0xffffffff), (16, 0xffffffff), (32, 0xffffffff)))
+        os.setxattr(opt, "system.posix_acl_default", payload)
+    if CASE == "root_capacity_refused":
+        checked = []
+        def disk_usage(path):
+            checked.append(path)
+            return argparse.Namespace(free=0)
+        original_disk_usage = shutil.disk_usage
+        shutil.disk_usage = disk_usage
+        try:
+            assert a.acquire()
+            try:
+                a.stage(archive, TARGET, M.digest(archive), a.alias, [])
+            except M.Refusal as error:
+                assert str(error) == "insufficient_disk_space"
+            else:
+                raise AssertionError("insufficient capacity admitted")
+            assert checked == [opt]
+            assert not a.releases.parent.exists()
+        finally:
+            shutil.disk_usage = original_disk_usage
+            if a.lock is not None:
+                os.close(a.lock)
+        return
+    command = a.command
+    def invoke_stage(args, **kwargs):
+        assert not a.releases.parent.exists(), "caller created release root before trusted helper"
+        kwargs["env"] = {**kwargs.get("env", {}), "AGENT_BRIDGE_RELEASE_STAGE_TEST": "1"}
+        return command(args, **kwargs)
+    a.command = invoke_stage
+    mask = os.umask(0o000 if CASE == "root_missing_000" else 0o077)
+    try:
+        assert a.acquire()
+        a.stage(archive, TARGET, M.digest(archive), a.alias, [])
+        assert a.releases.parent.stat().st_mode & 0o777 == 0o755
+        assert a.releases.stat().st_mode & 0o777 == 0o755
+        assert (a.releases / TARGET / "manifest.json").is_file()
+        if CASE == "root_missing_acl":
+            assert os.getxattr(a.releases.parent, "system.posix_acl_default") == payload
+        assert not a.current.exists() and not a.alias.is_symlink()
+    finally:
+        os.umask(mask)
+        if a.lock is not None:
+            os.close(a.lock)
+        # TemporaryDirectory must be able to remove the immutable fixture.
+        if a.releases.exists():
+            for path in a.releases.rglob("*"):
+                if path.is_dir():
+                    path.chmod(0o755)
+
+
 def check():
     with tempfile.TemporaryDirectory(prefix="guest-install-test-") as temp:
         root = Path(temp)
+        if CASE.startswith("root_"):
+            check_release_ancestry(root)
+            print("verified", CASE)
+            return
         legacy = CASE.startswith("legacy_")
         initialize(root, legacy)
         a = M.GuestInstaller(root)

@@ -36,6 +36,8 @@ describe("guest transaction crash boundaries with temporary files and real SQLit
     "double_recovery", "two_failed_upgrades", "unknown_containment",
     "database_metadata", "database_metadata_unknown", "database_metadata_symlink", "database_metadata_public", "dropin_idempotent",
     "stage_env_defaults", "environment_no_clobber",
+    "root_writable", "root_symlink", "root_secure_leaf", "root_unsafe_leaf",
+    "root_missing_000", "root_missing_077", "root_missing_acl", "root_capacity_refused",
     "nonempty_wal", "unsafe_wal", "hardlink_wal", "unfenced_wal", "backup_reason",
     "legacy_env_success", "legacy_env_health_failure", "legacy_env_refused", "legacy_env_invalid", "legacy_env_kill_activate",
   ])("preserves the previous data unless accepted: %s", (scenario) => {

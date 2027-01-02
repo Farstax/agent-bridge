@@ -178,7 +178,20 @@ class GuestInstaller:
     def systemctl(self, *args, **kwargs):
         return self.command([self.path("/usr/bin/systemctl"), *args], **kwargs)
 
+    def release_ancestor(self):
+        # Validate the existing canonical ancestry before even creating the
+        # transaction lock. Missing release directories belong to the
+        # archive-bound staging helper, not this transaction owner.
+        directory(self.root)
+        ancestor = directory(self.lock_path.parent)
+        for path in (self.releases.parent, self.releases):
+            if not os.path.lexists(path):
+                break
+            ancestor = directory(path)
+        return ancestor
+
     def acquire(self, inherited=None):
+        self.release_ancestor()
         fd = inherited if inherited is not None else os.open(
             self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         self.lock = fd
@@ -338,7 +351,7 @@ try{if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sett
 
     def stage(self, archive, commit, checksum, previous, names):
         require(not archive.resolve().is_relative_to(self.stage_dir), "archive_inside_staging")
-        directory(self.releases, create=True)
+        release_ancestor = self.release_ancestor()
         directory(self.log, create=True)
         if os.path.lexists(self.stage_dir):
             shutil.rmtree(directory(self.stage_dir, private=True))
@@ -357,7 +370,7 @@ try{if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sett
             require(m.get("commit") == commit and tag(m) > tag(self.manifest(previous)), "wrong_commit_or_downgrade")
             database_size = sum(p.stat().st_size for p in self.db_dir.glob("*.sqlite*"))
             reserve = 2 * info.st_size + unpacked + 2 * database_size + 512 * 1024**2
-            require(all(shutil.disk_usage(path).free >= reserve for path in (self.releases, self.log, self.db_dir)),
+            require(all(shutil.disk_usage(path).free >= reserve for path in (release_ancestor, self.log, self.db_dir)),
                     "insufficient_disk_space")
             original.seek(0)
             with archive_copy.open("xb") as target:
