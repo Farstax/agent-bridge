@@ -159,7 +159,8 @@ async function qualify(basePath: string, installationId: string) {
     cdp?.close();
     if (chrome) await closeChrome(chrome);
     await preview?.close();
-    await rm(dir, { recursive: true, force: true });
+    // Chrome child processes can finish profile cleanup just after the browser exits.
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 

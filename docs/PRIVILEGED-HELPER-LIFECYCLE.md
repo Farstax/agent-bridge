@@ -27,6 +27,16 @@ provenance still refuses. This is a capability of the explicitly bootstrapped
 and pinned helper, not a reason to self-update it, and not a claim that an
 installed filesystem has been power-loss qualified.
 
+Release staging and activation require an absolute, root-controlled,
+non-symlink release-root ancestry with no group/world write permissions.
+Fresh staging creates each missing directory with explicit safe permissions,
+including runtime traversal, irrespective of a restrictive umask or an
+inherited permissive default ACL. Existing unsafe directories are refused,
+not repaired; the operator must establish a trusted layout before using the
+helper. Prior-release readback is read-only. The bootstrap pin must identify
+the helper that actually enforces these checks, not merely a target release
+containing them.
+
 ## Release-converged helpers
 
 After the bootstrap `release-stage` helper has validated the archive and staged it into an immutable commit-addressed release directory, `agent-bridge-deploy` converges these five installed helpers to the exact staged release bytes:
