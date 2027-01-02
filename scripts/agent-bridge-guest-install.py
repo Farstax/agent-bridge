@@ -7,6 +7,7 @@ import datetime
 import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -394,7 +395,15 @@ try{if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sett
             helpers = [m for m in bundle.getmembers() if m.name.removeprefix("./") == "scripts/release-stage.py"]
             require(len(helpers) == 1 and helpers[0].isfile() and helpers[0].size <= 1024**2, "stage_helper_unverified")
             atomic(self.stage_dir / "release-stage.py", bundle.extractfile(helpers[0]).read())
-        self.command([self.path("/usr/bin/python3"), "-I", "-B", self.stage_dir / "release-stage.py", "--archive", archive_copy,
+        helper = self.stage_dir / "release-stage.py"
+        if release_ancestor != self.releases:
+            # The old helper recursively mkdir'd missing roots without
+            # checking ancestry or inherited ACLs. Existing trusted roots
+            # remain compatible; missing ones require the hardened interface.
+            validator = getattr(module(helper), "validate_release_root", None)
+            require(validator and "create" in inspect.signature(validator).parameters,
+                    "release_root_staging_helper_too_old")
+        self.command([self.path("/usr/bin/python3"), "-I", "-B", helper, "--archive", archive_copy,
                       "--release-root", self.releases, "--expected-commit", commit, "--archive-sha256", checksum],
                      env={"TMPDIR": str(self.stage_dir)}, timeout=600)
         return archive_copy

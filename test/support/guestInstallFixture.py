@@ -263,6 +263,21 @@ def check_release_ancestry(root):
     python.parent.mkdir(parents=True)
     python.symlink_to(sys.executable)
     stage_helper = (REPO / "scripts/release-stage.py").read_bytes()
+    if CASE.startswith("root_old_helper"):
+        # Model the prior helper API and its unsafe recursive mkdir. The
+        # current installer must not execute that path for a missing root.
+        stage_helper = b"""import sys
+from pathlib import Path
+def validate_release_root(release_root):
+    release_root.mkdir(parents=True, exist_ok=True)
+    return release_root
+if __name__ == '__main__':
+    root = validate_release_root(Path(sys.argv[sys.argv.index('--release-root')+1]))
+    (root / 'old-helper-ran').touch()
+"""
+        if CASE == "root_old_helper_existing":
+            a.releases.mkdir(parents=True)
+
     lock_data = b"lock\n"
     lock_sha = hashlib.sha256(lock_data).hexdigest()
     files = {"scripts/release-stage.py": stage_helper, "package-lock.json": lock_data}
@@ -284,6 +299,24 @@ def check_release_ancestry(root):
             struct.pack("<HHI", tag, 7, uid) for tag, uid in
             ((1, 0xffffffff), (2, os.getuid()+1), (4, 0xffffffff), (16, 0xffffffff), (32, 0xffffffff)))
         os.setxattr(opt, "system.posix_acl_default", payload)
+    if CASE.startswith("root_old_helper"):
+        try:
+            assert a.acquire()
+            if CASE == "root_old_helper_existing":
+                a.stage(archive, TARGET, M.digest(archive), a.alias, [])
+                assert (a.releases / "old-helper-ran").is_file()
+            else:
+                try:
+                    a.stage(archive, TARGET, M.digest(archive), a.alias, [])
+                except M.Refusal as error:
+                    assert str(error) == "release_root_staging_helper_too_old", str(error)
+                else:
+                    raise AssertionError("old helper admitted for a missing release root")
+                assert not a.releases.parent.exists()
+        finally:
+            if a.lock is not None:
+                os.close(a.lock)
+        return
     if CASE == "root_capacity_refused":
         checked = []
         def disk_usage(path):
