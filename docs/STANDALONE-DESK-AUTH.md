@@ -1,14 +1,19 @@
-# Standalone Desk: local authentication preview (#1102)
+# Standalone Desk: local authentication (#1102)
 
-This is an opt-in authentication subsystem, **not yet a usable Desk**.
-The preview provides a native browser pairing page and an authenticated sign-out
-placeholder only. No ACP, conversation, provider, messaging or managed Platform
-endpoints are exposed by the preview command. No new persistent credential
-database is introduced.
+Standalone Desk is optional on the canonical outward-only installation.
+It uses the shared Desk conversation UI and ACP transport with one existing
+Core execution owner. No browser or HTTP listener is started by default.
+The root deployment owner's fixed enable action is described in
+[Initial installation](INITIAL-INSTALL.md). No new persistent credential
+database is introduced. Installed browser and provider qualification remain
+separate from source and fixture tests.
 
 The installer must supply a stable installation identity, not a hostname or
 URL-derived identity. The runtime does not manufacture one. The HTTP listener
-binds only to 127.0.0.1 and accepts the exact host and port. A foreign Origin,
+binds only to 127.0.0.1 and accepts the exact host and port. The owner can
+choose an initial canonical URL base (default `/desk`, root `/` or slash-
+separated ASCII segments) through the fixed enable command; retries must use
+that same base. A foreign Origin,
 duplicate Host/Origin, traversal target or mutation without the exact local
 Origin and X-Desk-Request: 1 is refused; no CORS permission is granted. The
 pairing and sign-out endpoints expect bounded JSON. Reverse proxy and remote
@@ -24,19 +29,20 @@ paths rather than overwriting them. On a crash, stop any remaining owner process
 installing user remove a confirmed stale socket before restarting. A clean
 shutdown removes its own socket.
 
-Owner command example (set the installation ID from the installation authority):
+After explicit enablement, run these owner commands as the configured non-root
+Agent Bridge runtime account, using its configured Node binary (shown here
+as `node`):
 
-    export BRIDGE_DESK_ENABLED=1
-    export BRIDGE_DESK_INSTALLATION_ID=<installer-issued-id>
-    export BRIDGE_DESK_SOCKET=<private-owner-dir>/desk.sock
-    npm run desk:auth-preview -- serve
-    npm run desk:auth-preview -- pair
-    npm run desk:auth-preview -- sessions
-    npm run desk:auth-preview -- revoke <session-id>
+    node /opt/agent-bridge/releases/current/dist/desk/localAuthCli.js pair
+    node /opt/agent-bridge/releases/current/dist/desk/localAuthCli.js sessions
+    node /opt/agent-bridge/releases/current/dist/desk/localAuthCli.js revoke <session-id>
+
+The commands use the fixed private owner socket; they do not need the
+root-owned service defaults or an environment-file copy.
 
 Use a separate terminal for owner commands. Open the local URL printed by the
 owner command, enter the pairing code into the masked browser field, and use
-Sign out on the paired preview. Codes are sent in a same-origin JSON POST,
+Sign out on the paired Desk. Codes are sent in a same-origin JSON POST,
 never in the page URL or persisted browser storage. The page permits only its
 nonce-bound script and same-origin fetch; no external resources. The ordinary
 public OSS CI also checks pairing, sign-out, revocation and expiry through Chrome
@@ -54,15 +60,15 @@ The browser must pair again after a Desk restart.
 Loopback HTTP cannot promise confidentiality against other local users or
 software. Cookies are not isolated by TCP port; a different service (including
 one run by another local UID) serving the same loopback host and path can
-receive them. This preview is for trusted local machines only; use no remote
+receive them. This local mode is for trusted local machines only; use no remote
 forwarding, untrusted local users or services, or shared browser profile.
 A future remote mode needs explicit HTTPS authority and a protected origin.
 Do not weaken exact Host/Origin admission to accommodate a proxy.
 
-The request authority exposes a predicate for future stream owners to check
-current authorisation on each delivery and idle heartbeat, independently of
-accepted Core execution. Session revocation must stop observation and new
-requests, not cancel already accepted work. The preview does not yet implement
-that ACP integration or demonstrate Run survival. Subsequent engineering must
-prove pairing through real browser, prompt/receipt, restart, reconnect and
-open-stream revocation through shared Desk before installation qualification.
+The shared request authority rechecks browser session and exact runtime
+ownership on each consequential dispatch and stream delivery/idle heartbeat.
+Session revocation stops observation and new requests, not already accepted
+Core execution. An HTTP process restart destroys browser sessions and its
+client connections, but does not cancel accepted ACP work. Installed
+qualification must verify pairing, prompt/receipt, restart, reconnect and
+open-stream revocation through the actual Desk before claiming it works live.
