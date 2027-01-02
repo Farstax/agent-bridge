@@ -1717,6 +1717,53 @@ exec "${process.execPath}" "${join(process.cwd(), "node_modules/tsx/dist/cli.mjs
   });
 });
 
+function writeSocketFixtureProvider(provider: string, loader: string): void {
+  writeFileSync(provider, `#!/usr/bin/env -S node --import ${loader}
+import { startFakeAcpStdioServer } from ${JSON.stringify(fakeAgent)};
+startFakeAcpStdioServer();
+`, { mode: 0o700 });
+}
+
+async function boundedSocketFixtureOperation<T>(operation: Promise<T>, description: string, timeoutMs = 12_000): Promise<T> {
+  const controller = new AbortController();
+  try {
+    return await Promise.race([operation, delay(timeoutMs, undefined, { signal: controller.signal })
+      .then(() => { throw new Error(description + " timed out"); })]);
+  } finally { controller.abort(); }
+}
+
+// Exercise the same shebang entry used by the hosted mechanism fixture. This
+// does not need systemd, credentials, a provider account, or a Bridge Run.
+it("starts the hosted socket fixture fake agent and reaches its bounded prompt marker", async () => {
+  const root = mkdtempSync(join(tmpdir(), "desk-socket-provider-entry-"));
+  const provider = join(root, "provider.mjs");
+  const started = join(root, "started");
+  const release = join(root, "release");
+  writeSocketFixtureProvider(provider, join(process.cwd(), "node_modules/tsx/dist/loader.mjs"));
+  const child = spawn(provider, [], {
+    cwd: root, env: { HOME: root, PATH: dirname(process.execPath) + ":/usr/bin:/bin",
+      FAKE_ACP_STARTED_FILE: started, FAKE_ACP_RELEASE_FILE: release },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const output = createInterface({ input: child.stdout });
+  const server: RunningOutwardAcp = { child, output, lines: output[Symbol.asyncIterator](), stderr: () => stderr };
+  try {
+    expect((await boundedSocketFixtureOperation(initialize(server, 1), "fixture initialize", 4_000)).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+    const session = (await boundedSocketFixtureOperation(newSession(server, 2, root), "fixture session/new", 4_000)).result!.sessionId!;
+    writePromptSession(server, 3, session, "WAIT_FOR_RELEASE");
+    const deadline = Date.now() + 4_000;
+    while (!existsSync(started) && Date.now() < deadline) await delay(20);
+    expect(existsSync(started), server.stderr()).toBe(true);
+    writeFileSync(release, "continue");
+    expect((await boundedSocketFixtureOperation(readThroughResponse(server, 3), "fixture prompt response", 4_000)).response.result?.stopReason).toBe("end_turn");
+  } finally {
+    await stopProcess(server);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
 // Real socket transport and the existing containment owner. The isolated
 // fixture uses the raw ACP entry from a workspace cwd; installed release and
 // launch identity are tested separately. Never run on a self-hosted machine.
@@ -1737,6 +1784,11 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
     const dbPath = join(root, "bridge.sqlite");
     const providerStarted = join(root, "provider-started");
     const providerRelease = join(root, "provider-release");
+    const nodeDir = join(root, "node-bin");
+    const decoyDir = join(root, "decoy");
+    const nodeCalls = join(root, "node-calls");
+    const decoyMarker = join(root, "decoy-used");
+    const provider = join(root, "provider.mjs");
     const hold = join(root, "hold-activation");
     const clients: RunningOutwardAcp[] = [];
     const rootCommand = (program: string, ...args: string[]) =>
@@ -1757,13 +1809,7 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
       }
       throw new Error(message);
     };
-    async function bounded<T>(operation: Promise<T>, description: string): Promise<T> {
-      const controller = new AbortController();
-      try {
-        return await Promise.race([operation, delay(12_000, undefined, { signal: controller.signal })
-          .then(() => { throw new Error(description + " timed out"); })]);
-      } finally { controller.abort(); }
-    }
+
     const unitPropertyEvidence = (name: string) => {
       // AF_UNIX instance naming varies by systemd version: counter, PID, UID,
       // and newer versions may include peer cookie and pidfd identifiers.
@@ -1824,20 +1870,17 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
       expect(instances()).toEqual([]);
 
       openDb(dbPath, { databaseRole: "interactive" }).close();
-      const nodeDir = join(root, "node-bin");
-      const decoyDir = join(root, "decoy");
-      const nodeCalls = join(root, "node-calls");
-      const provider = join(root, "provider.mjs");
       const loader = join(process.cwd(), "node_modules/tsx/dist/loader.mjs");
       mkdirSync(nodeDir); mkdirSync(decoyDir);
       writeFileSync(join(nodeDir, "node"), `#!/usr/bin/bash
 printf '%s\\n' "$*" >> "${nodeCalls}"
 exec "${process.execPath}" "$@"
 `, { mode: 0o700 });
-      writeFileSync(join(decoyDir, "node"), "#!/usr/bin/bash\nexit 67\n", { mode: 0o700 });
-      writeFileSync(provider, `#!/usr/bin/env -S node --import ${loader}
-await import(${JSON.stringify(fakeAgent)});
+      writeFileSync(join(decoyDir, "node"), `#!/usr/bin/bash
+touch "${decoyMarker}"
+exit 67
 `, { mode: 0o700 });
+      writeSocketFixtureProvider(provider, loader);
       const env = {
         ...providerEnv(join(root, "provider-sessions.json"), {
           CODEX_ACP_COMMAND: provider, CODEX_ACP_ARGS: "",
@@ -1894,8 +1937,8 @@ TimeoutStopSec=3`));
       expect(instances()).toEqual([]);
 
       const prompt = connect();
-      expect((await bounded(initialize(prompt, 1), "first initialize")).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
-      const sessionId = (await bounded(newSession(prompt, 2, root), "session/new")).result!.sessionId!;
+      expect((await boundedSocketFixtureOperation(initialize(prompt, 1), "first initialize")).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+      const sessionId = (await boundedSocketFixtureOperation(newSession(prompt, 2, root), "session/new")).result!.sessionId!;
       const conversationId = conversationIdForSession(dbPath, sessionId);
       const [promptUnit] = instances();
       expect(instances()).toHaveLength(1);
@@ -1910,6 +1953,7 @@ TimeoutStopSec=3`));
       await waitForRunningRun(dbPath, conversationId, 10_000);
       await until("fake provider did not start", () => existsSync(providerStarted));
       expect(readFileSync(nodeCalls, "utf8").trim().split("\n").some(line => line.endsWith(" " + provider))).toBe(true);
+      expect(existsSync(decoyMarker)).toBe(false);
       const initial = readRun(conversationId) as Array<{ run_id: string; status: string }>;
       expect(initial).toEqual([{ run_id: expect.any(String), status: "running" }]);
       const mainPid = show(promptUnit, "MainPID");
@@ -1937,8 +1981,8 @@ TimeoutStopSec=3`));
       } finally { persisted.close(); }
 
       const idle = connect();
-      expect((await bounded(initialize(idle, 4), "reconnected initialize")).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
-      const loaded = await bounded(loadSession(idle, 5, sessionId, root), "recovered session/load");
+      expect((await boundedSocketFixtureOperation(initialize(idle, 4), "reconnected initialize")).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+      const loaded = await boundedSocketFixtureOperation(loadSession(idle, 5, sessionId, root), "recovered session/load");
       expect(loaded.response).toMatchObject({ jsonrpc: "2.0", id: 5, result: {} });
       expect(JSON.stringify(loaded.notifications)).toContain("WAIT_FOR_RELEASE");
       expect(JSON.stringify(loaded.notifications)).toContain("continue");
@@ -2005,8 +2049,26 @@ stop_and_verify_all_services
       // other unit data. Preserve primary failure even if diagnostics fail.
       if (fixtureStarted) {
         try {
-          console.error("fixture failure state", show(socketUnit, "ActiveState"), instances()
+          const units = instances().filter(name => instancePattern.test(name));
+          console.error("fixture failure state", show(socketUnit, "ActiveState"), units
             .map(unit => ({ unit, state: show(unit, "ActiveState"), result: show(unit, "Result") })));
+          const calls = existsSync(nodeCalls) ? readFileSync(nodeCalls, "utf8").trim().split("\n").slice(-20) : [];
+          // Only counts/statuses and categorical error evidence from fixture
+          // units. Never emit raw environment, journal lines, argv, prompts,
+          // record IDs or other unit data.
+          const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+          const runStates = db.prepare("SELECT status,COUNT(*) AS count FROM bridge_runs GROUP BY status").all();
+          db.close();
+          console.error("fixture provider evidence", {
+            configuredNodeCalls: calls.length,
+            providerNodeCalls: calls.filter(line => line.endsWith(" " + provider)).length,
+            decoyUsed: existsSync(decoyMarker), providerStarted: existsSync(providerStarted), runStates,
+          });
+          for (const unit of units) {
+            const journal = rootCommand("/usr/bin/journalctl", "--unit", unit, "--lines=20", "--no-pager", "--output=cat");
+            const categories = journal.match(/\b(?:ERR_[A-Z_]+|ENOENT|EPERM|EACCES|SyntaxError|ReferenceError|TypeError|Parse error|connection closed|closed before responding|Permission denied|invalid option)\b/gi) ?? [];
+            console.error("fixture journal categories", unit, [...new Set(categories)].slice(0, 12));
+          }
         } catch { /* primary failure is authoritative */ }
       }
       throw error;
