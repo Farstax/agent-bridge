@@ -51,7 +51,7 @@ function runQualify(env: Record<string, string>) {
   const result = spawnSync("bash", [qualifyLocal], {
     encoding: "utf8",
     // Hosted shard jobs export these variables; never inherit them here.
-    env: { ...process.env, AGENT_BRIDGE_QUALIFY_SCOPE: "", AGENT_BRIDGE_TEST_SHARD: "", RUN_NSPAWN_QUALIFICATION: "", AGENT_BRIDGE_TEST_REPORT: "", PATH: `${bin}:${process.env.PATH}`, ...env },
+    env: { ...process.env, AGENT_BRIDGE_QUALIFY_SCOPE: "", AGENT_BRIDGE_TEST_SHARD: "", RUN_NSPAWN_QUALIFICATION: "", AGENT_BRIDGE_TEST_REPORT: "", GITHUB_ACTIONS: "", RUNNER_ENVIRONMENT: "", GITHUB_REPOSITORY: "", PATH: `${bin}:${process.env.PATH}`, ...env },
   });
   let calls: string[] = [];
   try { calls = readFileSync(log, "utf8").trim().split("\n"); } catch { /* no npm calls */ }
@@ -129,13 +129,16 @@ describe("qualify-local scopes (#1318)", () => {
   it("runs only the requested Vitest shard for the tests scope", () => {
     const { result, calls } = runQualify({ AGENT_BRIDGE_QUALIFY_SCOPE: "tests", AGENT_BRIDGE_TEST_SHARD: "2/4" });
     expect(result.status, result.stderr).toBe(0);
-    expect(calls).toEqual(["npm test -- --shard=2/4 --exclude test/recoveryCopyIsolation.test.ts --exclude test/cliSupervisorOom.test.ts --exclude test/rolloutDeskContainment.test.ts --exclude test/guestRolloutExclusion.test.ts --exclude test/guestRolloutHolderVisibility.test.ts"]);
+    expect(calls).toEqual(["npm test -- --shard=2/4 --exclude test/recoveryCopyIsolation.test.ts --exclude test/cliSupervisorOom.test.ts --exclude test/rolloutDeskContainment.test.ts --exclude test/guestRolloutExclusion.test.ts --exclude test/guestRolloutHolderVisibility.test.ts --exclude test/acpOutwardServer.test.ts"]);
   });
 
-  it("runs all dedicated nspawn files only, preserving the real runtime opt-in and report", () => {
-    const { result, calls } = runQualify({ AGENT_BRIDGE_QUALIFY_SCOPE: "nspawn", RUN_NSPAWN_QUALIFICATION: "1", AGENT_BRIDGE_TEST_REPORT: "/tmp/timings.json" });
+  it.each(["", "github-hosted", "self-hosted"])("runs all dedicated nspawn files once, serially with one report (%s)", (runner) => {
+    const { result, calls } = runQualify({
+      AGENT_BRIDGE_QUALIFY_SCOPE: "nspawn", RUN_NSPAWN_QUALIFICATION: "1", AGENT_BRIDGE_TEST_REPORT: "/tmp/timings.json",
+      GITHUB_ACTIONS: runner ? "true" : "", RUNNER_ENVIRONMENT: runner, GITHUB_REPOSITORY: "Farstax/agent-bridge",
+    });
     expect(result.status, result.stderr).toBe(0);
-    expect(calls).toEqual(["npm test -- test/recoveryCopyIsolation.test.ts test/cliSupervisorOom.test.ts test/rolloutDeskContainment.test.ts test/guestRolloutExclusion.test.ts test/guestRolloutHolderVisibility.test.ts --reporter=default --reporter=json --outputFile.json=/tmp/timings.json"]);
+    expect(calls).toEqual(["npm test -- --maxWorkers=1 test/recoveryCopyIsolation.test.ts test/cliSupervisorOom.test.ts test/rolloutDeskContainment.test.ts test/guestRolloutExclusion.test.ts test/guestRolloutHolderVisibility.test.ts test/acpOutwardServer.test.ts --reporter=default --reporter=json --outputFile.json=/tmp/timings.json"]);
     expect(runQualify({ AGENT_BRIDGE_QUALIFY_SCOPE: "nspawn" }).result.status).not.toBe(0);
   });
 

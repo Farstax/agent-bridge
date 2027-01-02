@@ -39,7 +39,7 @@ if [[ "$scope" != static ]]; then
   test_args=()
   # The dedicated real-runtime job and ordinary shards partition these same
   # files exactly once; default local/release qualification stays unfiltered.
-  nspawn_files=(test/recoveryCopyIsolation.test.ts test/cliSupervisorOom.test.ts test/rolloutDeskContainment.test.ts test/guestRolloutExclusion.test.ts test/guestRolloutHolderVisibility.test.ts)
+  nspawn_files=(test/recoveryCopyIsolation.test.ts test/cliSupervisorOom.test.ts test/rolloutDeskContainment.test.ts test/guestRolloutExclusion.test.ts test/guestRolloutHolderVisibility.test.ts test/acpOutwardServer.test.ts)
   if [[ "$scope" == tests ]]; then
     shard="${AGENT_BRIDGE_TEST_SHARD:-}"
     if [[ ! "$shard" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
@@ -55,7 +55,10 @@ if [[ "$scope" != static ]]; then
       echo "qualify:local: nspawn scope requires RUN_NSPAWN_QUALIFICATION=1" >&2
       exit 2
     fi
-    test_args+=("${nspawn_files[@]}")
+    # Real transient and socket-activated ACP containment tests enumerate
+    # the same systemd manager/Desk unit inventory. Run these files in one
+    # worker so neither fixture can observe or stop another fixture's units.
+    test_args+=(--maxWorkers=1 "${nspawn_files[@]}")
   fi
   if [[ -n "${AGENT_BRIDGE_TEST_REPORT:-}" ]]; then
     test_args+=(--reporter=default --reporter=json "--outputFile.json=${AGENT_BRIDGE_TEST_REPORT}")
@@ -67,11 +70,6 @@ if [[ "$scope" != static ]]; then
   else
     npm test
   fi
-fi
-
-if [[ "$scope" == nspawn && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
-      "${GITHUB_REPOSITORY:-}" == Farstax/agent-bridge ]]; then
-  npm test -- test/acpOutwardServer.test.ts -t "contains native Desk socket instances"
 fi
 
 if [[ "$scope" == tests || "$scope" == nspawn ]]; then
