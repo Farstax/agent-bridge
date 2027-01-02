@@ -303,11 +303,17 @@ async function qualifyBuiltDesk(basePath: string, width: number, managedFixture 
     assert.equal(await browser.evaluate("window.__deskCsp.some(event=>event.directive==='img-src' && event.blocked.startsWith('https://example.invalid/'))"), true);
     assert.deepEqual(remoteResponses, []);
     try {
+      // The reader intentionally does not chase a growing answer. Bring the
+      // real lazy preview into the scroll viewport as a reader would; do not
+      // force eager loading or bypass the authenticated image URL.
+      await yes("Array.from(document.querySelectorAll('.desk-artifact-image img')).some(img=>img.alt==='fixture-image.png')", "retained private artifact card");
+      await browser.evaluate("Array.from(document.querySelectorAll('.desk-artifact-image img')).find(img=>img.alt==='fixture-image.png').closest('.desk-artifact').scrollIntoView({block:'center',inline:'nearest'})");
+      await yes("(()=>{const card=Array.from(document.querySelectorAll('.desk-artifact-image img')).find(img=>img.alt==='fixture-image.png')?.closest('.desk-artifact');const scroll=document.querySelector('.chat-scroll');if(!card||!scroll)return false;const r=card.getBoundingClientRect(),v=scroll.getBoundingClientRect();return r.bottom>v.top&&r.top<v.bottom&&r.bottom>0&&r.top<innerHeight})()", "private artifact card brought into visible chat viewport");
       await yes("Array.from(document.querySelectorAll('.desk-artifact-image img')).some(img=>img.alt==='fixture-image.png' && img.naturalWidth>0)", "authorized local artifact image rendered");
     } catch (cause) {
       // Diagnostics only on failure: report the authorized fixture inventory and
       // rendered card/image state, never browser credentials or prompt text.
-      const state = await browser.evaluate(`({cards:Array.from(document.querySelectorAll('.desk-artifact')).map(card=>card.textContent),images:Array.from(document.querySelectorAll('.desk-artifact img')).map(img=>({name:img.alt,complete:img.complete,width:img.naturalWidth})),csp:window.__deskCsp.filter(event=>event.directive==='img-src')})`).catch(() => null);
+      const state = await browser.evaluate(`({cards:Array.from(document.querySelectorAll('.desk-artifact')).map(card=>card.textContent),images:Array.from(document.querySelectorAll('.desk-artifact img')).map(img=>({name:img.alt,complete:img.complete,width:img.naturalWidth,rect:img.getBoundingClientRect().toJSON()})),scroll:document.querySelector('.chat-scroll')?.getBoundingClientRect().toJSON(),csp:window.__deskCsp.filter(event=>event.directive==='img-src')})`).catch(() => null);
       const inventory = await browser.evaluate(`fetch(${JSON.stringify(prefix + "/api/workstreams/" + encodeURIComponent(workstreamId) + "/artifacts")}).then(async r=>({status:r.status,artifacts:(await r.json()).artifacts?.map(a=>({name:a.name,mime:a.mimeType,size:a.size,availability:a.availability}))}))`, 30_000).catch(() => null);
       throw new Error("Private artifact preview not rendered: " + JSON.stringify({ state, inventory, responses: artifactResponses }), { cause });
     }
