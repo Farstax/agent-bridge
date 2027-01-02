@@ -122,8 +122,11 @@ bounded to 1,000 UTF-16 units (including its ellipsis). Legacy/unproven or
 display-only rows have no target. A client submits only the ID in
 `session/prompt` metadata `agent-bridge/reply-target`, with the advertised
 busy-message opt-in and stable request ID. Bridge resolves it within that
-same outward Workstream, rejects stale, partial or mismatched references, and
-serializes the bounded quote as reference material, not new instructions.
+same outward Workstream. Later assistant rows may extend the displayed answer;
+the exact original prefix retains its original quote when its root, row
+range and content digest still agree. Missing, changed, cross-boundary or
+mismatched selected rows refuse. The bounded quote is serialized as reference
+material, not new instructions.
 An accepted request replays the original receipt before source revalidation;
 reuse of its request ID with a different target refuses. Queue, steering,
 fallback and ordinary provider context retain the accepted quote. The

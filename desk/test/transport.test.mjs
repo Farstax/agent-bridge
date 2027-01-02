@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createDeskTransport } from "../src/transport.ts";
+import { createDeskTransport, isRecoverableDeskConnectionFailure } from "../src/transport.ts";
 
 test("explicit same-origin API path and real guarded requests", async () => {
   globalThis.location = new URL("http://127.0.0.1:1234/desk");
@@ -74,4 +74,20 @@ test("only the local receipt capability makes a bounded, exact, read-only eviden
     assert.deepEqual(await local.readRequestEvidence("session", operationId, replyTarget), { operationId, admission: "unknown" });
   }
   assert.equal(calls.length, 5);
+});
+
+test("only a complete typed reply-refusal stream is a definite rejection", async () => {
+  globalThis.location = new URL("http://127.0.0.1:1234/desk");
+  const refusal = 'data: {"type":"error","code":"reply_reference_unavailable","message":"Choose another reply"}\n\n';
+  const complete = 'data: {"type":"complete"}\n\n';
+  const transport = createDeskTransport("installation", "/desk");
+  for (const [payload, recoverable] of [[refusal, true], [refusal + complete, false]]) {
+    globalThis.fetch = async () => new Response(payload, { headers: { "Content-Type": "text/event-stream" } });
+    await assert.rejects(transport.prompt("session", "reply", [], "operation", () => {}, undefined, "1.2." + "a".repeat(64)),
+      error => {
+        assert.equal(isRecoverableDeskConnectionFailure(error), recoverable);
+        if (!recoverable) assert.equal(error.code, "reply_reference_unavailable");
+        return true;
+      });
+  }
 });

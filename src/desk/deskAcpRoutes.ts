@@ -1606,9 +1606,10 @@ export function createDeskAcpApi<ProviderEvidence>(options: {
           reportFirstAssistant("failure");
           trace.connectionId ??= deskAcpConnectionId(error);
           trace.outcome = dispatchRevoked ? "session_revoked" : deskAcpDiagnosticCode(error);
-          promptAdmissionFence?.finish(sessionId, operationId, "unknown");
           const failureCode = deskAcpDiagnosticCode(error);
-          if (failureCode === "acp_reply_reference_unavailable" && prompt.replyTarget && !trace.acceptedObserved) {
+          const replyRefused = failureCode === "acp_reply_reference_unavailable" && prompt.replyTarget && !trace.acceptedObserved;
+          promptAdmissionFence?.finish(sessionId, operationId, replyRefused ? "failed" : "unknown");
+          if (replyRefused) {
             publish(runEvents, { type: "error", code: "reply_reference_unavailable", message: "This earlier reply is no longer available. Choose another reply or remove the quote; your draft is preserved." });
             publish(runEvents, { type: "complete" });
             if (!closed) res.end();
@@ -1648,7 +1649,7 @@ export function createDeskAcpApi<ProviderEvidence>(options: {
             workspaceId: input.workspaceId, workstreamId: sessionId, operationId,
             ...(trace.connectionId ? { connectionId: trace.connectionId } : {}),
             phase: trace.acceptedObserved ? "accepted" : trace.connectionId && trace.outcome !== "session_revoked" ? "dispatched" : "pre_dispatch",
-            acceptance: trace.acceptedObserved ? "observed" : "unknown",
+            acceptance: trace.acceptedObserved ? "observed" : trace.outcome === "acp_reply_reference_unavailable" && prompt.replyTarget ? "refused" : "unknown",
             ...(trace.acceptedRunId ? { runId: trace.acceptedRunId } : {}),
             ...(trace.acceptedMs !== undefined ? { acceptedMs: trace.acceptedMs } : {}),
             ...(trace.firstActivityMs !== undefined ? { firstActivityMs: trace.firstActivityMs } : {}),

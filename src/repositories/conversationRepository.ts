@@ -250,11 +250,13 @@ export class ConversationRepository {
       .all(...scopeParams, limit) as ConvTurnRow[];
   }
 
-  /** Exact retained outward assistant group; no positional IDs or cross-conversation reads. */
+  /** Exact retained outward assistant range anchored at its user turn. */
   resolveOutwardReply(chatKey: string, id: string): OutwardReplyReference | undefined {
     const range = parseReplyTarget(id);
     if (!range) return undefined;
-    // A read transaction pins group rows and both neighbouring boundaries.
+    // A read transaction pins selected rows and the preceding user boundary.
+    // Later assistant rows may extend the displayed answer; they are not
+    // part of an already selected content-bound reference.
     return this.db.transaction(() => {
       const scope = "chat_key = ? AND (surface_identity = 'acp:outward' OR surface_identity IS NULL)";
       type Row = { id: number; role: string; text: string; surface_identity: string | null };
@@ -265,10 +267,7 @@ export class ConversationRepository {
           rows.some(row => row.role !== "assistant" || row.surface_identity !== "acp:outward")) return undefined;
       const before = this.db.prepare(`SELECT id, role, surface_identity FROM conversation_turns
         WHERE ${scope} AND id < ? ORDER BY id DESC LIMIT 1`).get(chatKey, range.firstId) as Row | undefined;
-      const after = this.db.prepare(`SELECT role FROM conversation_turns
-        WHERE ${scope} AND id > ? ORDER BY id LIMIT 1`).get(chatKey, range.lastId) as Row | undefined;
-      if (before?.role !== "user" || before.surface_identity !== "acp:outward" ||
-          (after && after.role !== "user")) return undefined;
+      if (before?.role !== "user" || before.surface_identity !== "acp:outward") return undefined;
       const reference = replyReference(before.id, rows);
       return reference?.id === id ? reference : undefined;
     })();

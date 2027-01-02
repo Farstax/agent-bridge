@@ -14,7 +14,7 @@ import { claimDueRunContinuation, linkRunContinuationRun, listRunContinuations, 
 import { createScheduledRoutine, listScheduledRoutines, outwardRoutineOwnerKey, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../src/repositories/conversationRepository.js";
-import { replyReference } from "../src/outwardReplyReference.js";
+import { replyReference, type OutwardReplyReference } from "../src/outwardReplyReference.js";
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpAgentOptions, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import type { BotKind } from "../src/types.js";
@@ -62,6 +62,7 @@ function executor(db: BridgeDb, attempts: Attempt[], options: {
   availableProviders?: () => ReadonlySet<BotKind>;
   failCapacityOnce?: BotKind;
   onContextWorkstreamId?: (value: string | undefined) => void;
+  onPrompt?: (prompt: string) => void;
 } = {}) {
   let n = 0;
   let capacityPending = options.failCapacityOnce;
@@ -75,6 +76,7 @@ function executor(db: BridgeDb, attempts: Attempt[], options: {
     createEngine: (_session, attemptProvider) => ({
       executeSurfaceNeutralTurn: async (input) => {
         options.onContextWorkstreamId?.(input.contextWorkstreamId);
+        options.onPrompt?.(input.prompt);
         const attempt: Attempt = { provider: attemptProvider };
         attempts.push(attempt);
         input.collect(eventType.runStarted({
@@ -115,6 +117,73 @@ async function call<T>(app: ReturnType<typeof createOutwardAcpAgent>, method: st
 }
 
 describe("outward ACP Workstreams (#1101)", () => {
+  it("preserves the exact selected quote after a continuation appends to the assistant group", async () => {
+    const f = fixture();
+    const session = f.repo.create({ sessionId: "reply-growing", conversationId: "acp:reply-growing", cwd: f.root });
+    const other = f.repo.create({ sessionId: "reply-foreign", conversationId: "acp:reply-foreign", cwd: f.root });
+    f.sessions.historyPage = (conversationId, beforeId, limit = 50) =>
+      f.db.getConvHistoryPage(conversationId, limit, beforeId, OUTWARD_ACP_SURFACE);
+    const prompts: string[] = [], attempts: Attempt[] = [];
+    const exec = executor(f.db, attempts, { onPrompt: prompt => prompts.push(prompt) });
+    const app = agent(f, { promptExecutor: exec, workstreams: exec });
+    const provenance = { surfaceIdentity: OUTWARD_ACP_SURFACE };
+    const chat = session.conversationId;
+    const user = f.db.addConvTurn(chat, "user", "earlier question", "codex", provenance);
+    const first = f.db.addConvTurn(chat, "assistant", "original first", "codex", provenance);
+    const second = f.db.addConvTurn(chat, "assistant", "original second", "codex", provenance);
+    const history = () => call<{ messages: Array<{ role: string; text: string; replyTarget?: OutwardReplyReference; replyTo?: OutwardReplyReference; operationId?: string }> }>(
+      app, WORKSTREAM_METHODS.historyPage, { sessionId: session.sessionId, cwd: f.root });
+    const old = (await history()).messages.find(m => m.role === "assistant")!.replyTarget!;
+    expect(old.excerpt).toContain("original second");
+    const continuation = f.db.addConvTurn(chat, "assistant", "later continuation", "codex", provenance);
+    const current = (await history()).messages.find(m => m.role === "assistant")!.replyTarget!;
+    expect(current.id).not.toBe(old.id);
+    expect(current.excerpt).toContain("later continuation");
+    const send = (requestId: string, target: string, sessionId = session.sessionId) =>
+      connectWithAcpInitialization(acp.client({ name: "quote-growth" }), app, peer =>
+        peer.request(acp.methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text: requestId }],
+          _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": requestId, "agent-bridge/reply-target": target } }));
+    const refuse = (requestId: string, target: string, sessionId = session.sessionId) =>
+      expect(send(requestId, target, sessionId)).rejects.toMatchObject({ code: -32602,
+        data: { field: "_meta.agent-bridge/reply-target" } });
+
+    // A hash for a suffix, fabricated range, altered digest or another
+    // Workstream cannot acquire the selected source's authority.
+    const suffix = replyReference(user, [{ id: second, text: "original second" }])!;
+    await refuse("suffix", suffix.id);
+    await refuse("range", old.id.replace(first + "." + second + ".", first + "." + continuation + "."));
+    await refuse("digest", old.id.slice(0, -64) + "0".repeat(64));
+    await refuse("foreign", old.id, other.sessionId);
+    const nextUser = f.db.addConvTurn(chat, "user", "another question", "codex", provenance);
+    const ambiguous = f.db.addConvTurn(chat, "assistant", "legacy ambiguous row", "codex");
+    const strictTail = f.db.addConvTurn(chat, "assistant", "strict tail", "codex", provenance);
+    const cross = replyReference(user, [{ id: first, text: "original first" }, { id: second, text: "original second" },
+      { id: continuation, text: "later continuation" }, { id: nextUser, text: "another question" }])!;
+    await refuse("cross-user", cross.id);
+    const ambiguousRef = replyReference(nextUser, [{ id: ambiguous, text: "legacy ambiguous row" }, { id: strictTail, text: "strict tail" }])!;
+    await refuse("ambiguous", ambiguousRef.id);
+    expect(attempts).toHaveLength(0);
+
+    // Both projections refer to the retained text actually selected. The old
+    // ID must never silently bind the expanded group.
+    await send("old-selection", old.id);
+    await send("new-selection", current.id);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain(JSON.stringify(old));
+    expect(prompts[0]).not.toContain("later continuation");
+    expect(prompts[1]).toContain(JSON.stringify(current));
+    expect((await history()).messages.filter(m => m.operationId === "old-selection" || m.operationId === "new-selection")
+      .map(m => m.replyTo)).toEqual([old, current]);
+
+    f.db.raw.prepare("UPDATE conversation_turns SET text = ? WHERE id = ?").run("mutated", second);
+    await refuse("mutated", old.id);
+    f.db.raw.prepare("UPDATE conversation_turns SET text = ? WHERE id = ?").run("original second", second);
+    f.db.raw.prepare("DELETE FROM conversation_turns WHERE id = ?").run(second);
+    await refuse("pruned", old.id);
+    await refuse("pruned-current", current.id);
+    expect(attempts).toHaveLength(2);
+  });
+
   it("reads the exact durable reply-target ID from accepted request evidence without readmitting work", async () => {
     const f = fixture();
     const session = f.repo.create({ sessionId: "reply-owner", conversationId: "acp:reply-owner", cwd: f.root });
