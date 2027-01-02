@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1
 # AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5
+# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -378,6 +379,7 @@ PY_INSTALL_RESULT
          "$(< "$systemd_inventory_dir/${worker%.service}.environment-files")" == "$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$defaults_dir/${worker%.service} (ignore_errors=no)" &&
          "${unit_databases[$worker]}" == "$worker_database" && "${databases[0]}" == "$worker_database" ]] ||
         die "outward-only worker must match the installed release template and canonical interactive database"
+      outward_only_inventory_verified=1
       capacity_owner="$worker"
     fi
     [[ -n "$capacity_owner" &&
@@ -1061,20 +1063,101 @@ unfence_sqlite_files() {
   sqlite_fence_active=0
 }
 
-# The trusted Desk launcher creates these exact v4 UUID transient service
-# names. Enumeration is read-only; only individually validated names reach
-# the existing stop owner. Include activating units even before any DB FD.
+# The optional standalone listener is not a selected unit/DB writer. Its exact
+# installed pair belongs only to the verified public sole-worker inventory.
+# Published artifacts ship the inert templates; a later explicit Desk install
+# must register them under the existing release/deployment lock.
+validate_desk_socket_installation() {
+  desk_socket_installed=0
+  desk_socket_enabled=0
+  desk_socket_stopped=0
+  local socket=agent-bridge-desk-acp.socket template=agent-bridge-desk-acp@.service
+  local unit fragment source target state fragment_path drop_ins reload generation
+  if [[ ! -e "$systemd_unit_dir/$socket" && ! -L "$systemd_unit_dir/$socket" &&
+        ! -e "$systemd_unit_dir/$template" && ! -L "$systemd_unit_dir/$template" ]]; then return 0; fi
+  [[ "${outward_only_inventory_verified:-0}" == 1 ]] || die "Desk socket requires verified standalone outward-only inventory"
+  if (( test_mode == 0 )); then
+    [[ "$release_root" == /opt/agent-bridge/releases && "$log_dir" == /var/lib/agent-bridge-rollouts ]] ||
+      die "Desk socket requires canonical standalone release and rollout roots"
+  fi
+  validate_secure_path "$systemd_unit_dir" directory
+  # The legacy authorized direct rollout entry may be invoked without the
+  # deployer's archive-stream gate. Both retained and target immutable helpers
+  # must advertise the same capability at their exact, fixed headers.
+  for generation in "$active_release_dir" "$release_dir"; do
+    validate_secure_path "$generation/scripts/rollout-agent-bridge.sh" file
+    validate_secure_path "$generation/scripts/agent-bridge-deploy.py" file
+    [[ "$(/usr/bin/sed -n '1,4p' "$generation/scripts/rollout-agent-bridge.sh")" == \
+       $'#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5\n# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1' &&
+       "$(/usr/bin/sed -n '1,2p' "$generation/scripts/agent-bridge-deploy.py")" == \
+       $'#!/usr/bin/env python3\n# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1' ]] ||
+      die "Desk socket release compatibility floor requires socket-aware deployer and rollout helper"
+  done
+  for unit in "$socket" "$template"; do
+    fragment="$systemd_unit_dir/$unit"; source="$active_release_dir/systemd/$unit"; target="$release_dir/systemd/$unit"
+    validate_secure_path "$fragment" file
+    validate_secure_path "$source" file
+    validate_secure_path "$target" file
+    /usr/bin/cmp -s "$fragment" <(/usr/bin/sed "s|BRIDGE_USER|$runtime_user|g" "$source") &&
+    /usr/bin/cmp -s "$source" "$target" || die "Desk socket installed pair or release compatibility mismatch"
+  done
+  fragment_path="$("$systemctl_cmd" show "$socket" --property=FragmentPath --value)" &&
+  drop_ins="$("$systemctl_cmd" show "$socket" --property=DropInPaths --value)" &&
+  reload="$("$systemctl_cmd" show "$socket" --property=NeedDaemonReload --value)" &&
+  [[ "$fragment_path" == "$systemd_unit_dir/$socket" && -z "$drop_ins" && "$reload" == no ]] ||
+    die "Desk socket effective listener authority unverified"
+  state="$("$systemctl_cmd" show "$socket" --property=UnitFileState --value)" || die "Desk socket enablement unverified"
+  case "$state" in
+    enabled) desk_socket_enabled=1 ;;
+    disabled) : ;;
+    *) die "Desk socket unexpected enablement" ;;
+  esac
+  desk_socket_installed=1
+}
+
+close_standalone_desk_listener() {
+  [[ "${desk_socket_installed:-0}" == 1 ]] || return 0
+  "$systemctl_cmd" stop agent-bridge-desk-acp.socket || return 1
+  [[ "$("$systemctl_cmd" show agent-bridge-desk-acp.socket --property=ActiveState --value)" == inactive &&
+     "$("$systemctl_cmd" show agent-bridge-desk-acp.socket --property=SubState --value)" == dead &&
+     ! -e /run/agent-bridge-desk-acp/acp.sock && ! -L /run/agent-bridge-desk-acp/acp.sock ]] || return 1
+  desk_socket_stopped=1
+}
+
+reopen_standalone_desk_listener() {
+  [[ "${desk_socket_stopped:-0}" == 1 && "${desk_socket_enabled:-0}" == 1 ]] || return 0
+  # Acceptance and exact idle-fence release plus sentinel removal have already
+  # succeeded. Failure to reopen a nonessential listener must never trigger
+  # DB rollback or imply the listener is healthy.
+  if ! "$systemctl_cmd" start agent-bridge-desk-acp.socket ||
+     [[ "$("$systemctl_cmd" show agent-bridge-desk-acp.socket --property=SubState --value)" != listening ]]; then
+    echo "Desk socket unavailable after verified release recovery; operator review required" >&2
+  fi
+  return 0
+}
+
+# The trusted Platform launcher creates v4 UUID transient units. Native systemd
+# socket activation creates numeric peer-derived instance names (v255/v259),
+# not UUIDs. Enumerate both with the same exact containment owner; reject an
+# unowned instance or a still-listening stale socket rather than missing one.
 list_managed_desk_units() {
   local inventory unit load active sub description
   local -A seen=()
-  inventory="$("$systemctl_cmd" list-units --all --type=service --plain --full --no-legend --no-pager)" || return 1
+  inventory="$("$systemctl_cmd" list-units --all --type=service,socket --plain --full --no-legend --no-pager)" || return 1
   while read -r unit load active sub description; do
     [[ -n "$unit" ]] || continue
-    [[ "$unit" == *.service && "$load" =~ ^[a-z][a-z0-9-]*$ &&
+    [[ ( "$unit" == *.service || "$unit" == *.socket ) && "$load" =~ ^[a-z][a-z0-9-]*$ &&
        "$active" =~ ^[a-z][a-z0-9-]*$ && "$sub" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
-    [[ "$unit" == agent-bridge-desk-acp-* ]] || continue
-    [[ "$unit" =~ ^agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service$ &&
-       "$load" == loaded && -z "${seen[$unit]:-}" ]] || return 1
+    if [[ "$unit" == agent-bridge-desk-acp.socket ]]; then
+      [[ "${desk_socket_installed:-0}" == 1 && "$active" == inactive && "$sub" == dead ]] || return 1
+      continue
+    elif [[ "$unit" == agent-bridge-desk-acp@* ]]; then
+      [[ "${desk_socket_installed:-0}" == 1 && "$unit" =~ ^agent-bridge-desk-acp@[0-9][0-9_-]*(-unknown)?\.service$ ]] || return 1
+    elif [[ "$unit" == agent-bridge-desk-acp-* ]]; then
+      [[ "$unit" =~ ^agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service$ ]] || return 1
+    else continue
+    fi
+    [[ "$load" == loaded && -z "${seen[$unit]:-}" ]] || return 1
     seen[$unit]=1
     printf '%s\n' "$unit"
   done <<< "$inventory"
@@ -1103,9 +1186,13 @@ stop_and_verify_all_services() {
       containment_units+=("agent-bridge-outward-capacity.service")
     fi
   fi
-  local desk_inventory desk_transient desk_group cgroup_to_check collected allow_absent
+  local desk_inventory desk_transient desk_group desk_trigger desk_fragment desk_drop_ins desk_reload cgroup_to_check collected allow_absent
   local desk_post_ok=1
   local -A desk_units=() desk_after=()
+  if ! close_standalone_desk_listener; then
+    echo "Standalone Desk ACP listener closure could not be verified" >&2
+    return 1
+  fi
   if ! desk_inventory="$(list_managed_desk_units)"; then
     echo "Managed Desk ACP unit inventory could not be verified" >&2
     return 1
@@ -1114,9 +1201,20 @@ stop_and_verify_all_services() {
     [[ -n "$unit" ]] || continue
     if ! desk_transient="$("$systemctl_cmd" show "$unit" --property=Transient --value 2>/dev/null)" ||
        ! desk_group="$("$systemctl_cmd" show "$unit" --property=ControlGroup --value 2>/dev/null)" ||
-       [[ "$desk_transient" != yes || ( -n "$desk_group" && "$desk_group" != "/system.slice/$unit" ) ]]; then
+       [[ -n "$desk_group" && "$desk_group" != "/system.slice/$unit" ]]; then
       echo "Managed Desk ACP transient unit authority could not be verified" >&2
       return 1
+    fi
+    if [[ "$unit" == agent-bridge-desk-acp@* ]]; then
+      desk_trigger="$("$systemctl_cmd" show "$unit" --property=TriggeredBy --value)" &&
+      desk_fragment="$("$systemctl_cmd" show "$unit" --property=FragmentPath --value)" &&
+      desk_drop_ins="$("$systemctl_cmd" show "$unit" --property=DropInPaths --value)" &&
+      desk_reload="$("$systemctl_cmd" show "$unit" --property=NeedDaemonReload --value)" &&
+      [[ "$desk_transient" == no && "$desk_trigger" == agent-bridge-desk-acp.socket &&
+         "$desk_fragment" == "$systemd_unit_dir/agent-bridge-desk-acp@.service" && -z "$desk_drop_ins" && "$desk_reload" == no ]] || {
+        echo "Standalone Desk ACP socket instance authority could not be verified" >&2; return 1; }
+    elif [[ "$desk_transient" != yes ]]; then
+      echo "Managed Desk ACP transient unit authority could not be verified" >&2; return 1
     fi
     desk_units[$unit]=1
     containment_units+=("$unit")
@@ -1286,6 +1384,10 @@ managed_stop_and_contain() (
   fi
   retiring_health=0; health_relocation_source=""; health_relocation_target=""
   sqlite_fence_active=0
+  for unit in agent-bridge-desk-acp.socket agent-bridge-desk-acp@.service; do
+    [[ ! -e "$systemd_unit_dir/$unit" && ! -L "$systemd_unit_dir/$unit" ]] ||
+      die "standalone Desk socket is not supported by managed containment"
+  done
   if stop_and_verify_all_services "$evidence_name"; then return 0; else return 1; fi
 )
 
@@ -2520,6 +2622,7 @@ fi
 [[ -z "$rollout_restore_sha256" || "$restore_installed_hash" == "$rollout_restore_sha256" ]] || die "pinned rollout-restore SHA-256 mismatch"
 
 discover_rollout_inventory "$log_dir/systemd-inventory-${expected_commit}-$$" 1
+validate_desk_socket_installation
 
 restore_standalone_native_actors() {
   local rollback="$artifact_dir/native-actor-rollback" name destination
@@ -3327,6 +3430,7 @@ on_exit() {
     fi
     sentinel_removable=1
     if remove_sentinel_if_removable; then
+      reopen_standalone_desk_listener
       return 0
     fi
     echo "rollout completed successfully but automatic sentinel cleanup failed; manual review required before the next rollout" >&2
@@ -3460,6 +3564,8 @@ on_exit() {
   if ! remove_sentinel_if_removable; then
     echo "automatic sentinel cleanup also failed; manual review required in addition to the failure above" >&2
     status=1
+  elif (( sentinel_removable == 1 )); then
+    reopen_standalone_desk_listener
   fi
   # Only a proven pre-stop refusal with completed cleanup is retryable.
   # Emit the legacy-readable marker last, never on a cleanup/rollback failure.

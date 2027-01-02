@@ -119,6 +119,15 @@ The separate transport dispatch/receipt paths remain; they must not decide diffe
    starts after the final snapshot still require the installed active and
    retained rollback launcher/inner runtime generation floor; no proof
    of arbitrary same-UID manual writers or installed live cutover.
+   The optional standalone AF_UNIX listener must be stopped before that same
+   Contain inventory. Accepted socket activation instances (including
+   activating before DB open) are verified against the fixed template,
+   TriggeredBy listener and canonical cgroup; post-stop inventory still
+   refuses newly observed writers. Reopening follows existing accepted or
+   verified-rollback fence and sentinel release. This refines the same
+   Contain/Offline/Release guards and adds no modeled transition or state.
+   The real native socket regression proves the same accepted Run survives
+   proxy death and settles once; it does not claim installed Desk readiness.
 
 5. Writer exclusion: `contain_sqlite_writers` sets every managed database and sidecar to mode 000 (original modes recorded in `sqlite-fence-modes.json`) before scanning holders, so a process that opens after the scan is denied. Each `rollout-db.ts` invocation lifts the fence for its own run and restores it on exit; `run_db_tool` then re-scans holders and fails closed if any appeared inside that window. Backup records the original mode; the fence is released immediately before service start and last in `on_exit`. Regressions: independent late writer, respawning writer, caller late-open (not killed) in `test/rolloutHelper.test.ts`.
 6. **Test consolidation:** the old in-memory `createEventReceipt` duplicate test was removed only after transferring both of its assertions (same ID on repeated create, and lookup by idempotency key) into the new two-connection regression. No process, WAL, Stop, rollback or transport integration test was removed. No shared state-machine runtime, new table, public API or CI framework was introduced.

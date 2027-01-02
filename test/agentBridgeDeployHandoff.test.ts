@@ -136,6 +136,8 @@ describe("durable independent OSS deployer handoff (#1347)", () => {
       "module.require_existing_upgrade_current=lambda production: current_checks.append(production)",
       "module.handoff_unit_is_active=lambda actual,production: busy[0] if actual==unit and production else (_ for _ in ()).throw(AssertionError('unexpected unit'))",
       "module.verify_handoff_readback=lambda *args: health_calls.append(args) or True",
+      "old_run=module.subprocess.run",
+      "module.subprocess.run=lambda argv,*args,**kw: types.SimpleNamespace(returncode=0,stdout='') if argv[:2]==['/usr/bin/systemctl','list-units'] else old_run(argv,*args,**kw)",
       "assert 'pending' in module.accept_handoff(archive,None,None)",
       "assert 'pending' in module.resume_pending_handoff()",
       "assert copied.exists() and len(calls)==1 and not health_calls and not current_checks",
@@ -923,13 +925,18 @@ describe("accepted idle fence release self-heal", () => {
 
   it("retries a failed guarded sentinel clear after the fences are released", () => {
     run([
+      "opens=[]",
+      "def reopen(production):",
+      "    assert not sentinel.exists() and health['ok'] and len(helper_calls)==2",
+      "    opens.append(production)",
+      "module.reopen_recovered_desk_socket=reopen",
       "helper.extend([None, None])",
       "clear_ok['ok'] = False",
       "assert worker() == f'recovering {commit} {sha256} detail=readback_pending attempts=1'",
-      "assert sentinel.exists() and len(timers()) == 1",
+      "assert sentinel.exists() and len(timers()) == 1 and not opens",
       "clear_ok['ok'] = True",
       "assert module.recover_accepted_handoff(identity) == f'verified {commit} {sha256} detail=fence_recovered attempts=2'",
-      "assert len(cleared) == 2 and not sentinel.exists()",
+      "assert len(cleared) == 2 and not sentinel.exists() and len(opens)==1",
     ]);
   });
 

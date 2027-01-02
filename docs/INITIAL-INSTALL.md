@@ -80,6 +80,42 @@ a deliberate service restart (not an upgrade), use
 native-messaging restart helper. A service-active check verifies only the
 capacity worker, not provider access or an interactive client.
 
+### Standalone Desk socket prerequisite (inert release assets)
+
+The release includes the fixed `agent-bridge-desk-acp.socket` and
+`agent-bridge-desk-acp@.service` templates for a future explicit local Desk
+install. The current initial installer **does not register, enable or start
+them**. It refuses an existing socket or instance as a stale writer, and the
+ordinary native and managed installations are unchanged.
+
+A dedicated local Desk installer must prove the existing canonical outward-only
+profile and current release provenance, verify the installed deployer and
+rollout helper bytes against that immutable manifest, hold the existing
+deployment/rollout locks, and refuse unresolved handoffs or an interrupted
+rollout before registering the exact rendered pair. It must verify effective
+systemd properties, no drop-ins, the root-controlled parent and owner-only
+`0600` socket before enabling. There is no public TCP ACP port or privileged
+client launcher. The fixed service runs as the existing runtime account with
+the same no-new-privileges setting as the capacity worker; its environment and
+database are the existing outward-only ones. The future Desk transport opens
+only the private AF_UNIX path.
+
+Registering the pair establishes a rollback compatibility floor: target
+artifacts (including a requested older release) must contain the exact same
+manifest-bound templates and the socket-containment API marker in both hashed
+helper headers. Merely retaining the assets cannot let an older deployer or
+containment helper replace this owner. Merely including the inert assets in a release does not
+change the floor. The existing public rollout locks/fence and sentinel remain
+authoritative. The owner closes the listener before listing accepted native
+socket service instances; exact systemd unit and independent cgroup/SQLite
+containment proof are still required before backup or migration. It reopens
+only an enabled listener after verified acceptance or verified rollback and
+fence/sentinel cleanup. Ambiguous recovery leaves it closed. Optional listener
+startup failure is reported as Desk unavailable, not a reason to restore an
+already accepted database. The managed receipt and Platform transient UUID
+launch paths are not changed. Installed local Desk qualification remains
+separate from these release assets and the disposable systemd regression.
+
 ## Codex on Ubuntu with restricted user namespaces
 
 For installations that use Codex, check the runtime user's PATH and AppArmor

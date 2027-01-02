@@ -69,6 +69,11 @@ if [[ "$scope" != static ]]; then
   fi
 fi
 
+if [[ "$scope" == nspawn && "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted &&
+      "${GITHUB_REPOSITORY:-}" == Farstax/agent-bridge ]]; then
+  npm test -- test/acpOutwardServer.test.ts -t "contains native Desk socket instances"
+fi
+
 if [[ "$scope" == tests || "$scope" == nspawn ]]; then
   echo "qualify:local: $scope ok"
   exit 0
