@@ -1353,6 +1353,11 @@ with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run")
 );
 
 
+it("enables the existing supervised schedule capability in the fixed standalone ACP socket template", () => {
+  const template = readFileSync(join(process.cwd(), "systemd/agent-bridge-desk-acp@.service"), "utf8");
+  expect(template).toMatch(/^Environment=BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED=1$/m);
+});
+
 it("runs the socket service and env-node tool under the configured runtime Node PATH", () => {
   const root = mkdtempSync(join(tmpdir(), "desk-socket-node-path-"));
   roots.push(root);

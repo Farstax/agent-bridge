@@ -233,7 +233,7 @@ describe("actual standalone Desk host",()=>{
     const root=realpathSync(mkdtempSync(join(tmpdir(),"desk-controls-fixture-")));
     let f: Awaited<ReturnType<typeof createLocalDeskCoreFixture>> | undefined;
     try {
-      f=await createLocalDeskCoreFixture(distFixture(root),{models:true});
+      f=await createLocalDeskCoreFixture(distFixture(root),{models:true,schedules:true});
       const fixture=f, desk=await fixture.startDesk(), origin=desk.origin, base="/desk", api=base+"/api/workstreams";
       const issued=await ownerRequest(fixture.ownerSocket,"pair") as {code:string};
       const paired=await fetch(origin+base+"/api/auth/pair",{method:"POST",headers:{Origin:origin,"X-Desk-Request":"1","Content-Type":"application/json"},body:JSON.stringify({code:issued.code})});
@@ -261,6 +261,7 @@ describe("actual standalone Desk host",()=>{
       await models({select:choice!.token});
       expect((await models()).options?.find(option=>option.selected)?.token).toBe(choice!.token);
 
+      expect((await snapshot()).schedules).toEqual({continuations:[],routines:[]});
       // Routines originate in Core, not the Desk transport. Seed via its normal
       // durable owner, then exercise only the authenticated public controls.
       const db=openDb(fixture.dbPath,{databaseRole:"interactive"});

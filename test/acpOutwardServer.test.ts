@@ -2003,6 +2003,8 @@ exit 67
         BRIDGE_ROOT_DIR: root, NODE_BIN: join(nodeDir, "node"), PATH: decoyDir + ":/usr/bin:/bin",
       };
       // No inherited runner environment/secrets; every input is synthetic.
+      // The schedule capability comes only from the fixed machine unit.
+      expect(env).not.toHaveProperty("BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED");
       const envLines = Object.entries(env).map(([name, value]) => `Environment=${JSON.stringify(name + "=" + value)}`).join("\n");
       // All paths and commands fixed by this isolated fixture; no browser or
       // arbitrary request arguments can become systemd unit parameters.
@@ -2022,7 +2024,7 @@ fi
         .replace("/etc/agent-bridge/rollout-transaction", join(root, "managed-receipt")));
       writeFileSync(join(root, serviceTemplate), serviceSource.replaceAll("BRIDGE_USER", String(uid))
         .replace("WorkingDirectory=/opt/agent-bridge/releases/current", "WorkingDirectory=" + root)
-        .replace(/^Environment(?:File)?=.*$\n/gm, "")
+        .replace(/^Environment(?:File)?=(?!BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED=1$).*\n/gm, "")
         .replace(/^ExecStart=.*$/m, line => `ExecStartPre=/usr/bin/bash "${pre}" %i
 ${line.replace("./dist/acpServer/stdio.js", `--import "${loader}" "${join(process.cwd(), "src/acpServer/stdio.ts")}"`)}
 ${envLines}
@@ -2080,7 +2082,12 @@ listener.listen(0, "127.0.0.1", () => fs.writeFileSync(${JSON.stringify(httpRead
       expect(instances()).toEqual([]);
 
       const prompt = connect();
-      expect((await boundedSocketFixtureOperation(initialize(prompt, 1), "first initialize")).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+      const initialized = await boundedSocketFixtureOperation(initialize(prompt, 1), "first initialize");
+      expect(initialized.result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+      expect((initialized.result?.agentCapabilities?._meta as
+        Record<string, Record<string, unknown>> | undefined)?.["agent-bridge"]).toMatchObject({
+        deferredCapacity: 1, ordinaryContinuations: 1, schedules: 1,
+      });
       const sessionId = (await boundedSocketFixtureOperation(newSession(prompt, 2, root), "session/new")).result!.sessionId!;
       const conversationId = conversationIdForSession(dbPath, sessionId);
       const [promptUnit] = instances();
