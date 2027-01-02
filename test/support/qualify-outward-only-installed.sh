@@ -40,7 +40,7 @@ trap cleanup EXIT
 # after this job; we never remove or overwrite an existing installation.
 sudo -n /usr/bin/python3 -I -B - <<'PY'
 from pathlib import Path
-import os, subprocess
+import os, platform, subprocess
 fixed = (
     "/etc/agent-bridge", "/opt/agent-bridge", "/var/lib/agent-bridge",
     "/var/backups/agent-bridge", "/var/lib/agent-bridge-rollouts",
@@ -59,10 +59,18 @@ for command in (
     ["list-units", "--all", "--plain", "--no-legend", "--no-pager"],
     ["list-unit-files", "--no-legend", "--no-pager"],
 ):
-    result = subprocess.run(["/usr/bin/systemctl", *command, "agent-bridge-*"],
+    # No-match glob status varies by systemd version. Enumerate the actual
+    # successful inventory and check the unit-name column, not descriptions.
+    result = subprocess.run(["/usr/bin/systemctl", *command],
                             check=True, text=True, capture_output=True)
-    if result.stdout.strip():
-        raise SystemExit("refused: pre-existing Bridge systemd units")
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0] == "●":
+            fields = fields[1:]
+        if fields and fields[0].startswith("agent-bridge-"):
+            raise SystemExit("refused: pre-existing Bridge systemd units")
+systemd = subprocess.run(["/usr/bin/systemctl", "--version"], check=True, text=True, capture_output=True)
+print(f"disposable runner: {platform.freedesktop_os_release()['PRETTY_NAME']}; Python {platform.python_version()}; {systemd.stdout.splitlines()[0]}")
 PY
 echo "clean dedicated disposable VM: verified"
 
