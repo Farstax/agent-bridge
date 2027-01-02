@@ -14,7 +14,10 @@ TLS access are deliberately unsupported here.
 
 Only a process with filesystem access as the installing user can reach the
 owner control socket, in a real owner-owned 0700 directory, with socket mode
-0600. The command refuses unsafe or pre-existing socket paths rather than
+0600. Every ancestor must be a real directory owned by root or the installing
+UID, not writable by other users (except root-owned sticky directories such
+as /tmp, which protect trusted child entries from other UIDs). Use a trusted
+service runtime directory. The command refuses unsafe or pre-existing socket paths rather than
 overwriting them. On a crash, stop any remaining owner process and have the
 installing user remove a confirmed stale socket before restarting. A clean
 shutdown removes its own socket.
@@ -38,11 +41,11 @@ configured Desk base) with eight-hour absolute expiry. Code/session counts
 are bounded. Pairing and sessions are held in memory and expire on restart.
 The browser must pair again after a Desk restart.
 
-Loopback HTTP cannot promise confidentiality against other software running
-as the local user. Cookies are not isolated by TCP port; another service
-serving the same loopback host and path can receive them. This preview assumes
-the installing user and software running under that account are trusted;
-use no remote forwarding, untrusted local software or shared browser profile.
+Loopback HTTP cannot promise confidentiality against other local users or
+software. Cookies are not isolated by TCP port; a different service (including
+one run by another local UID) serving the same loopback host and path can
+receive them. This preview is for trusted local machines only; use no remote
+forwarding, untrusted local users or services, or shared browser profile.
 A future remote mode needs explicit HTTPS authority and a protected origin.
 Do not weaken exact Host/Origin admission to accommodate a proxy.
 

@@ -93,9 +93,28 @@ async function stop(server: Server): Promise<void> {
 
 async function verifySocketDirectory(socketPath: string): Promise<void> {
   const directory = dirname(socketPath);
+  const uid = process.getuid?.();
+  if (uid === undefined || !isAbsolute(socketPath) || normalize(socketPath) !== socketPath) {
+    throw new Error("Desk owner socket requires a real owner-only (0700) directory");
+  }
+  // Walk root first so no untrusted ancestor can rename a descendant after
+  // inspection. A root-owned sticky directory (e.g. /tmp) may contain trusted
+  // children: its sticky bit prevents another UID from replacing those entries.
+  const ancestors: string[] = [];
+  for (let path = dirname(directory); ; path = dirname(path)) {
+    ancestors.unshift(path);
+    if (dirname(path) === path) break;
+  }
+  for (const path of ancestors) {
+    const info = await lstat(path);
+    const writableByOthers = (info.mode & 0o022) !== 0;
+    const rootSticky = info.uid === 0 && (info.mode & 0o1000) !== 0;
+    if (!info.isDirectory() || (info.uid !== 0 && info.uid !== uid) ||
+        (writableByOthers && !rootSticky)) throw new Error("Desk owner socket requires trusted ancestors");
+  }
   const info = await lstat(directory);
-  if (process.getuid === undefined || !info.isDirectory() || info.uid !== process.getuid() ||
-      (info.mode & 0o777) !== 0o700 || await realpath(directory) !== directory) {
+  if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o777) !== 0o700 ||
+      await realpath(directory) !== directory) {
     throw new Error("Desk owner socket requires a real owner-only (0700) directory");
   }
 }

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, chmod, lstat, rm } from "node:fs/promises";
+import { mkdtemp, chmod, lstat, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { request } from "node:http";
+import { request, createServer } from "node:http";
 import { spawnSync } from "node:child_process";
 import { createLocalDeskPreview, ownerRequest, readLocalDeskConfig } from "../src/desk/localAuth.js";
 
@@ -32,9 +32,9 @@ async function pair(desk: Awaited<ReturnType<typeof start>>, code: string, heade
     body: JSON.stringify({ code }),
   });
 }
-function rawHost(origin: string, host: string) {
+function rawRequest(origin: string, path: string, headers: string[]) {
   return new Promise<number>((resolve, reject) => {
-    const r = request(origin + "/desk/api/auth/session", { headers: { Host: host } }, res => {
+    const r = request(origin, { path, headers }, res => {
       res.resume(); res.on("end", () => resolve(res.statusCode!));
     });
     r.on("error", reject); r.end();
@@ -61,7 +61,13 @@ describe("standalone local Desk authority", () => {
     expect((await lstat(desk.socketPath)).mode & 0o777).toBe(0o600);
     const grant = await mint(desk);
     expect(grant.url).toBe(desk.origin + "/desk");
-    expect(await rawHost(desk.origin, "localhost")).toBe(403);
+    const host = new URL(desk.origin).host;
+    const sessionPath = "/desk/api/auth/session";
+    expect(await rawRequest(desk.origin, sessionPath, ["Host", "localhost"])).toBe(403);
+    expect(await rawRequest(desk.origin, sessionPath, ["Host", host, "Host", host])).toBe(403);
+    expect(await rawRequest(desk.origin, sessionPath, ["Host", host, "Origin", desk.origin, "Origin", desk.origin])).toBe(403);
+    expect(await rawRequest(desk.origin, "/desk/%2e%2e/api/auth/session", ["Host", host])).toBe(403);
+    expect(await rawRequest(desk.origin, "/desk/%2fapi/auth/session", ["Host", host])).toBe(403);
     expect((await pair(desk, grant.code, { origin: "https://evil.invalid" })).status).toBe(403);
     expect((await pair(desk, grant.code, { "x-desk-request": "" })).status).toBe(403);
     const replies = await Promise.all([pair(desk, grant.code), pair(desk, grant.code)]);
@@ -112,6 +118,35 @@ describe("standalone local Desk authority", () => {
     const restarted = await createLocalDeskPreview(desk.config);
     cleanups.push(() => restarted.close());
     expect((await fetch(restarted.origin + "/desk/api/auth/session", { headers: { cookie: old } })).status).toBe(401);
+  });
+  it("refuses an owner-only directory under a writable nonsticky ancestor before opening the socket", async () => {
+    const ancestor = await mkdtemp(join(tmpdir(), "desk-auth-"));
+    cleanups.push(() => rm(ancestor, { recursive: true, force: true }));
+    await chmod(ancestor, 0o777);
+    const dir = join(ancestor, "private");
+    await mkdir(dir, { mode: 0o700 });
+    const socketPath = join(dir, "owner.sock");
+    await writeFile(socketPath, "sentinel", { mode: 0o600 });
+    await expect(ownerRequest(socketPath, "sessions")).rejects.toThrow("trusted ancestors");
+    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath })).rejects.toThrow("trusted ancestors");
+  });
+  it("leaves a pre-existing real owner socket and its listener intact", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "desk-auth-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const socketPath = join(dir, "owner.sock");
+    const existing = createServer((_req, res) => res.end(JSON.stringify({ original: true })));
+    await new Promise<void>((resolve, reject) => {
+      existing.once("error", reject);
+      existing.listen(socketPath, resolve);
+    });
+    cleanups.push(() => new Promise<void>(resolve => existing.close(() => resolve())));
+    await chmod(socketPath, 0o600);
+    const before = await lstat(socketPath);
+    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath })).rejects.toThrow();
+    const after = await lstat(socketPath);
+    expect(after.ino).toBe(before.ino);
+    expect(after.dev).toBe(before.dev);
+    expect(await ownerRequest(socketPath, "sessions")).toEqual({ original: true });
   });
   it("rejects unsafe owner directory", async () => {
     const dir = await mkdtemp(join(tmpdir(), "desk-auth-"));
