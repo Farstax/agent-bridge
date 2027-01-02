@@ -366,6 +366,8 @@ echo "systemctl:$*" >> "${fixture.actionLog}"
     for property in "\${properties[@]}"; do
       case "$property" in
         LoadState)
+          if [ "\${FAKE_OUTWARD_ONLY_INVENTORY:-}" = removed-fragment ] && [ "$unit" != agent-bridge-outward-capacity.service ] && [[ "$unit" == agent-bridge-*.service ]] && [ ! -e "${fixture.root}/systemd/$unit" ]; then echo not-found; continue; fi
+          if [ "\${FAKE_OUTWARD_ONLY_INVENTORY:-}" = 1 ] && [ "$unit" != agent-bridge-outward-capacity.service ] && [[ "$unit" == agent-bridge-*.service ]] && ! grep -Fxq "$unit" "${fixture.stateFile}" && [ ! -e "${fixture.root}/systemd/$unit" ]; then echo not-found; continue; fi
           if [ "\${FAKE_ABSENT_HEALTH:-}" = 1 ] && [ "$unit" = agent-bridge-health.service ]; then echo not-found; else echo loaded; fi
           ;;
         EnvironmentFiles)

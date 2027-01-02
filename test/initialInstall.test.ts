@@ -399,6 +399,84 @@ with tempfile.TemporaryDirectory() as directory:
     expect(result.calls).toEqual([[expect.stringContaining("/etc/agent-bridge"), 0, 1001]]);
   });
 
+  it("provisions only the existing outward worker and interactive database with explicit outward-only install", () => {
+    const result = probe(`
+import pwd
+module.os.chown = lambda *args: None
+with tempfile.TemporaryDirectory() as directory:
+  root = pathlib.Path(directory)
+  module.DEFAULTS_DIR = root / "defaults"
+  module.SYSTEMD_DIR = root / "units"
+  module.ROLLOUT_CONFIG = root / "config" / "rollout.conf"
+  module.HELPERS = tuple((src, root / "helpers" / dest.name, key) for src,dest,key in module.HELPERS)
+  args = module.parse_args(["--release", "archive", "--runtime-user", "fixture", "--node-bin", "/usr/bin/node", "--outward-only"])
+  env = {"CODEX_MODEL_PREFERENCE": "test-model", "AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS": "2"}
+  services = module.selected_services(env, args.outward_only)
+  units, databases = module.configure_host(pathlib.Path.cwd(), pwd.getpwuid(os.getuid()), pathlib.Path("/usr/bin/node"),
+      services, env, root / "releases", root / "state", root / "backups", root / "logs", "test")
+  files = {path.name: path.read_text() for path in module.DEFAULTS_DIR.iterdir() if path.is_file()}
+  print(json.dumps({"files": files, "units": units, "databases": [str(path.relative_to(root / "state")) for path in databases],
+      "config": module.ROLLOUT_CONFIG.read_text(), "fragments": sorted(path.name for path in module.SYSTEMD_DIR.iterdir())}))
+`) as { files: Record<string, string>; units: string[]; databases: string[]; config: string; fragments: string[] };
+    expect(result.units).toEqual(["agent-bridge-outward-capacity.service"]);
+    expect(result.databases).toEqual(["interactive/bridge.sqlite"]);
+    expect(result.files["agent-bridge-outward-capacity"]).toContain("CODEX_MODEL_PREFERENCE=test-model");
+    expect(result.files["agent-bridge-shared"]).toContain("AGENT_BRIDGE_EXECUTION_COORDINATION_DB_PATH=");
+    expect(Object.values(result.files).join("\n")).not.toMatch(/(?:_TOKEN|_ALLOWED_USER_IDS?|_ACTOR_FILES)=/);
+    expect(result.fragments).not.toContain("agent-bridge-interactive.service");
+    expect(result.config.match(/^unit=.*$/gm)).toEqual(["unit=agent-bridge-outward-capacity.service"]);
+    expect(result.config.match(/^database=.*$/gm)).toHaveLength(1);
+  });
+
+  it.each(["TELEGRAM_BOT_TOKEN_INTERACTIVE", "DISCORD_APPLICATION_ID", "SLACK_APP_TOKEN_FILE", "TELEGRAM_ALLOWED_USER_IDS"])(
+    "refuses partial or conflicting native configuration (%s) in outward-only mode", key => {
+      const result = probe(`
+try:
+  module.selected_services({${JSON.stringify(key)}: "fixture"}, True)
+except Exception as error:
+  print(json.dumps(str(error)))
+else:
+  print(json.dumps("not refused"))
+`);
+      expect(result).toMatch(/outward-only.*messaging/i);
+    },
+  );
+
+  it.each(["clean", "native fragment", "native loaded", "native active without fragment"])("checks outward-only fresh native writer absence (%s)", (kind) => {
+    const result = probe(`
+with tempfile.TemporaryDirectory() as directory:
+  module.SYSTEMD_DIR = pathlib.Path(directory)
+  kind = ${JSON.stringify(kind)}
+  if kind == "native fragment":
+    (module.SYSTEMD_DIR / "agent-bridge-interactive.service").write_text("stale unit")
+  def fake_systemctl(*args):
+    loaded = kind == "native loaded" and args[1] == "agent-bridge-interactive.service"
+    active = kind == "native active without fragment" and args[1] == "agent-bridge-interactive.service"
+    values = {"--property=LoadState": "loaded" if loaded else "not-found", "--property=ActiveState": "active" if active else "inactive"}
+    return type("Result", (), {"stdout": "\\n".join(values[arg] for arg in args if arg in values)})()
+  module.systemctl = fake_systemctl
+  try:
+    module.require_outward_only_fresh_host()
+  except RuntimeError as error:
+    print(json.dumps(str(error)))
+  else:
+    print(json.dumps("accepted"))
+`);
+    if (kind === "clean") expect(result).toBe("accepted");
+    else expect(result).toMatch(/outward-only.*native/);
+  });
+
+  it("still requires a service token without explicit outward-only selection", () => {
+    expect(probe(`
+try:
+  module.selected_services({})
+except Exception as error:
+  print(json.dumps(str(error)))
+else:
+  print(json.dumps("not refused"))
+`)).toMatch(/service token/);
+  });
+
   it("generates one readable native allowlist without changing credential permissions", () => {
     const result = probe(`
 import pwd
@@ -505,7 +583,7 @@ print(json.dumps({"units": [service[0] for service in services], "values": value
     expect(result.values.HEALTH_DB_PATH).toBeUndefined();
   });
 
-  it("bootstraps every selected fresh database with its fixed database role", () => {
+  it.each([false, true])("bootstraps every selected fresh database with its fixed database role (outward-only=%s)", (outwardOnly) => {
     const result = probe(`
 calls = []
 def fake_run(command, **kwargs):
@@ -513,11 +591,11 @@ def fake_run(command, **kwargs):
   return None
 module.subprocess.run = fake_run
 account = type("Account", (), {"pw_name": "agentbridge"})()
-services = module.selected_services({
+services = module.selected_services({} if ${outwardOnly ? "True" : "False"} else {
   "TELEGRAM_BOT_TOKEN_INTERACTIVE": "interactive-token",
   "DISCORD_BOT_TOKEN": "discord-token",
   "DISCORD_APPLICATION_ID": "application-id",
-})
+}, ${outwardOnly ? "True" : "False"})
 paths = list(dict.fromkeys(module.database_path(pathlib.Path("/var/lib/agent-bridge"), service) for service in services))
 with tempfile.TemporaryDirectory() as directory:
   release = pathlib.Path(directory) / "release"

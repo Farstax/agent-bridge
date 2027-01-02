@@ -28,7 +28,7 @@ The initial installer requires:
 
 The runtime account's existing unrestricted passwordless sudo rule is an installation invariant. The installer verifies it with a non-cached `sudo -k -n true` check and does not create, narrow or replace the rule.
 
-At least one configured messaging surface is required. A service is installed only when its required credentials are supplied. The supported fresh-host selection includes optional Slack-only installation, using two **pre-existing, runtime-user-owned mode-0600** token files. For example, a Telegram interactive-only installation can use:
+By default at least one configured messaging surface is required. A service is installed only when its required credentials are supplied. The supported fresh-host selection includes optional Slack-only installation, using two **pre-existing, runtime-user-owned mode-0600** token files. For example, a Telegram interactive-only installation can use:
 
 ```bash
 sudo env \
@@ -44,6 +44,37 @@ sudo env \
 ```
 
 The platform may safely extract the installer and its sibling staging helper from the already resolved release archive, then invoke the command against the original archive. The installer independently verifies the archive manifest, every payload entry and the embedded qualification identity before changing the host.
+
+## Optional outward-only installation
+
+For a fresh host that will use local outward ACP without a messaging account,
+run the same installer with `--outward-only`. Supply the normal trusted release,
+runtime account, Node binary and environment name, but no Telegram, Discord or
+Slack tokens, actor IDs or ingress settings. Mixed or partial native messaging
+configuration and an already installed or loaded native writer are rejected;
+the default installer still requires a messaging surface. Only the existing `agent-bridge-outward-capacity.service` is installed
+and started as a primary service (the normal cleanup timer is retained). No browser or HTTP listener is installed by this option.
+
+The installation uses the normal `/var/lib/agent-bridge/interactive/bridge.sqlite`
+database and bootstrap's `agent_bridge_installation_id` and
+`agent_bridge_database_provenance` settings. Its one root-owned rollout inventory
+entry identifies the existing outward worker and interactive database; no fake
+native actor or extra identity is generated. The public guarded release
+deployer accepts this inventory only when the root-owned successful initial
+installation result identifies the same sole worker and database, no native
+writer is installed or loaded, and the unmodified active-release unit template
+and environment match with no systemd drop-ins. The original installation
+commit remains evidence of the initial profile, not the current release.
+Managed rollout inventory and source-oriented rollout do not accept it.
+
+Use the same guarded deployer for subsequent compatible releases. The first
+outward-only release is the compatibility floor: an older rollout helper that
+requires a native primary will reject this inventory before stopping services.
+Normal rollback to the retained compatible previous release is unchanged. For
+a deliberate service restart (not an upgrade), use
+`sudo systemctl restart agent-bridge-outward-capacity.service`, not the
+native-messaging restart helper. A service-active check verifies only the
+capacity worker, not provider access or an interactive client.
 
 ## Codex on Ubuntu with restricted user namespaces
 

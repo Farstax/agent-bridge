@@ -154,7 +154,15 @@ def load_module(name: str, path: Path):
     return module
 
 
-def selected_services(env: Mapping[str, str]) -> list[tuple[str, str, tuple[str, ...], str]]:
+OUTWARD_SERVICE = ("agent-bridge-outward-capacity.service", "agent-bridge-outward-capacity", (), "interactive")
+
+
+def selected_services(env: Mapping[str, str], outward_only: bool = False) -> list[tuple[str, str, tuple[str, ...], str]]:
+    if outward_only:
+        native_prefixes = ("TELEGRAM_", "DISCORD_", "SLACK_", "BRIDGE_TELEGRAM_", "BRIDGE_DISCORD_", "BRIDGE_SLACK_", "BRIDGE_RUN_INGRESS_")
+        if any(key.startswith(native_prefixes) and value.strip() for key, value in env.items()):
+            fail("outward-only installation cannot contain native messaging configuration")
+        return [OUTWARD_SERVICE]
     if env.get("SLACK_BOT_TOKEN", "").strip() or env.get("SLACK_APP_TOKEN", "").strip():
         fail("Production Slack credentials must be supplied as private token files, not env tokens")
     slack_fields = ("SLACK_BOT_TOKEN_FILE", "SLACK_APP_TOKEN_FILE", "SLACK_ALLOWED_USER_IDS")
@@ -603,6 +611,20 @@ def service_values(
     return values
 
 
+def capacity_values(settings: Mapping[str, str]) -> dict[str, str]:
+    return {
+        key: value for key, value in settings.items()
+        if (
+            key in ("DB_PATH", "INTERACTIVE_DEFAULT_CLI", "INTERACTIVE_CLI_CHAIN")
+            or re.fullmatch(
+                r"(?:CODEX|CLAUDE|GROK|ANTIGRAVITY|AGY|CURSOR)_"
+                r"(?:COMMAND|ARGS|ACP_COMMAND|ACP_ARGS|MODEL_PREFERENCE|EFFORT|PROJECT_DIR|EXECUTION_MODE)",
+                key,
+            )
+        )
+    }
+
+
 def configure_host(
     release: Path,
     account: pwd.struct_passwd,
@@ -643,10 +665,12 @@ def configure_host(
     selected_adapters = {service[3].replace("-interactive", "") if service[3] != "interactive" else "telegram" for service in selected}
     actors = {key: env[key] for key in NATIVE_ACTOR_KEYS
               if key.split("_", 1)[0].lower() in selected_adapters and env.get(key, "") != ""}
-    if not actors:
+    outward_only = list(selected) == [OUTWARD_SERVICE]
+    if not actors and not outward_only:
         fail("an allowed Telegram, Discord or Slack user ID must be configured")
     actors_path = DEFAULTS_DIR / "agent-bridge-native-actors"
-    safe_write(actors_path, render_env(actors), 0o644)
+    if not outward_only:
+        safe_write(actors_path, render_env(actors), 0o644)
     safe_write(DEFAULTS_DIR / "agent-bridge-shared", render_env(shared), 0o600)
     safe_write(DEFAULTS_DIR / "agent-bridge-release", render_env({"BRIDGE_CURRENT_RELEASE_DIR": str(current)}), 0o600)
 
@@ -661,8 +685,11 @@ def configure_host(
         os.chmod(db_path.parent, 0o750)
         defaults_path = DEFAULTS_DIR / defaults_name
         settings = service_values(env, defaults_path, db_path, token_keys)
-        adapter = "TELEGRAM" if db_name == "interactive" else db_name.removesuffix("-interactive").upper()
-        settings[f"BRIDGE_{adapter}_ACTOR_FILES"] = str(actors_path)
+        if unit == OUTWARD_SERVICE[0]:
+            settings = capacity_values(settings)
+        else:
+            adapter = "TELEGRAM" if db_name == "interactive" else db_name.removesuffix("-interactive").upper()
+            settings[f"BRIDGE_{adapter}_ACTOR_FILES"] = str(actors_path)
         if db_name == "slack-interactive":
             settings["SLACK_STATUS_FILE"] = str(db_path.parent / "slack-status.json")
         safe_write(defaults_path, render_env(settings), 0o600)
@@ -673,21 +700,10 @@ def configure_host(
         units.append(unit)
         if db_path not in databases:
             databases.append(db_path)
-        if db_name == "interactive":
+        if db_name == "interactive" and unit != OUTWARD_SERVICE[0]:
             # Outward ACP continuations share the interactive database, but
             # need no Telegram/Discord/Slack secrets or new database/runtime.
-            capacity_defaults = {
-                key: value for key, value in settings.items()
-                if (
-                    key in ("DB_PATH", "INTERACTIVE_DEFAULT_CLI", "INTERACTIVE_CLI_CHAIN")
-                    or re.fullmatch(
-                        r"(?:CODEX|CLAUDE|GROK|ANTIGRAVITY|AGY|CURSOR)_"
-                        r"(?:COMMAND|ARGS|ACP_COMMAND|ACP_ARGS|MODEL_PREFERENCE|EFFORT|PROJECT_DIR|EXECUTION_MODE)",
-                        key,
-                    )
-                )
-            }
-            safe_write(DEFAULTS_DIR / "agent-bridge-outward-capacity", render_env(capacity_defaults), 0o600)
+            safe_write(DEFAULTS_DIR / "agent-bridge-outward-capacity", render_env(capacity_values(settings)), 0o600)
             capacity_unit = "agent-bridge-outward-capacity.service"
             capacity_source = release / "systemd" / capacity_unit
             if capacity_source.is_symlink() or not capacity_source.is_file():
@@ -732,6 +748,19 @@ def configure_host(
 
 def systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["/usr/bin/systemctl", *args], check=check, capture_output=True, text=True)
+
+
+def require_outward_only_fresh_host() -> None:
+    # Fresh means no independently installed native writer, even when its
+    # service was omitted from an attempted install's selected inventory.
+    units = [service[0] for service in SERVICES] + [
+        "agent-bridge-bot.service", "agent-bridge-health.service", "agent-bridge-remote-mcp.service",
+    ]
+    for unit in units:
+        fragment = SYSTEMD_DIR / unit
+        states = systemctl("show", unit, "--property=LoadState", "--property=ActiveState", "--value").stdout.splitlines()
+        if fragment.exists() or fragment.is_symlink() or sorted(states) != ["inactive", "not-found"]:
+            fail("outward-only installation requires absence of existing native or remote MCP writers")
 
 
 def accept(units: Sequence[str], databases: Sequence[Path], timeout: int, state_root: Path | None = None) -> None:
@@ -805,6 +834,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--backup-dir", type=Path, default=DEFAULT_BACKUP_DIR)
     parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
     parser.add_argument("--acceptance-timeout", type=int, default=30)
+    parser.add_argument("--outward-only", action="store_true", help="Install the outward ACP worker without a native messaging service")
     return parser.parse_args(argv)
 
 
@@ -895,9 +925,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _install_locked(args: argparse.Namespace) -> int:
     node_bin = args.node_bin.absolute()
     account = validate_host(args.runtime_user, node_bin)
-    selected = selected_services(os.environ)
+    selected = selected_services(os.environ, args.outward_only)
     release_root = args.release_root.absolute()
     state_root = args.state_root.absolute()
+    if args.outward_only:
+        if state_root != DEFAULT_STATE_ROOT or state_root.resolve() != state_root:
+            fail("outward-only installation requires the canonical state root")
+        # The same root-controlled, runtime-traversable ancestry invariant
+        # used for the admitted temporary Node copy also protects the receipt.
+        validate_runtime_temp_root(state_root if state_root.exists() else state_root.parent, account)
     backup_dir = args.backup_dir.absolute()
     log_dir = args.log_dir.absolute()
     for path, label in ((state_root, "state"), (backup_dir, "backup"), (log_dir, "log")):
@@ -906,6 +942,8 @@ def _install_locked(args: argparse.Namespace) -> int:
     current = release_root / "current"
     if current.exists() or current.is_symlink():
         fail("an active release already exists; use agent-bridge-deploy for upgrades")
+    if args.outward_only:
+        require_outward_only_fresh_host()
     validate_slack_credentials(os.environ, account, release_root)
     require_fresh_database_targets(state_root, selected, os.environ)
 
