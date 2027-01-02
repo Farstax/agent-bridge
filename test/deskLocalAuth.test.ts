@@ -1,0 +1,122 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtemp, chmod, lstat, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { request } from "node:http";
+import { spawnSync } from "node:child_process";
+import { createLocalDeskPreview, ownerRequest, readLocalDeskConfig } from "../src/desk/localAuth.js";
+
+const cleanups: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+async function start(now = () => Date.now(), basePath = "/desk") {
+  const dir = await mkdtemp(join(tmpdir(), "desk-auth-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const socketPath = join(dir, "owner.sock");
+  const config = { installationId: "install-test-001", basePath, port: 0, socketPath };
+  const desk = await createLocalDeskPreview(config, {
+    now,
+    authenticatedHandler(req, res, access) {
+      res.end(JSON.stringify({ allowed: access.allows(req) }));
+    },
+  });
+  cleanups.push(() => desk.close());
+  return { ...desk, config, socketPath };
+}
+const json = { "content-type": "application/json", "x-desk-request": "1" };
+async function mint(desk: Awaited<ReturnType<typeof start>>) {
+  return ownerRequest(desk.socketPath, "pair") as Promise<{ code: string; expiresAt: number; url: string }>;
+}
+async function pair(desk: Awaited<ReturnType<typeof start>>, code: string, headers: Record<string,string> = {}) {
+  return fetch(desk.origin + desk.config.basePath + "/api/auth/pair", {
+    method: "POST", headers: { ...json, origin: desk.origin, ...headers },
+    body: JSON.stringify({ code }),
+  });
+}
+function rawHost(origin: string, host: string) {
+  return new Promise<number>((resolve, reject) => {
+    const r = request(origin + "/desk/api/auth/session", { headers: { Host: host } }, res => {
+      res.resume(); res.on("end", () => resolve(res.statusCode!));
+    });
+    r.on("error", reject); r.end();
+  });
+}
+describe("standalone local Desk authority", () => {
+  it("requires explicit opt-in and installation identity", () => {
+    expect(() => readLocalDeskConfig({})).toThrow();
+    expect(() => readLocalDeskConfig({ BRIDGE_DESK_ENABLED: "1" })).toThrow();
+  });
+  it("prints help without credentials or listener configuration", () => {
+    for (const flag of ["--help", "-h"]) {
+      const result = spawnSync(process.execPath, ["--import", "tsx", "src/desk/localAuthCli.ts", "serve", flag], {
+        env: { ...process.env, BRIDGE_DESK_ENABLED: "", BRIDGE_DESK_INSTALLATION_ID: "", BRIDGE_DESK_SOCKET: "" },
+        encoding: "utf8",
+      });
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("Usage: agent-bridge-desk-auth");
+      expect(result.stderr).toBe("");
+    }
+  });
+  it("pairs once over real HTTP with owner-only socket, rejects foreign origins and host aliases", async () => {
+    const desk = await start();
+    expect((await lstat(desk.socketPath)).mode & 0o777).toBe(0o600);
+    const grant = await mint(desk);
+    expect(grant.url).toBe(desk.origin + "/desk");
+    expect(await rawHost(desk.origin, "localhost")).toBe(403);
+    expect((await pair(desk, grant.code, { origin: "https://evil.invalid" })).status).toBe(403);
+    expect((await pair(desk, grant.code, { "x-desk-request": "" })).status).toBe(403);
+    const replies = await Promise.all([pair(desk, grant.code), pair(desk, grant.code)]);
+    expect(replies.map(r => r.status).sort()).toEqual([200,401]);
+    const accepted = replies.find(r => r.status === 200)!;
+    const fullCookie = accepted.headers.get("set-cookie")!;
+    expect(fullCookie).toContain("HttpOnly");
+    expect(fullCookie).toContain("SameSite=Strict");
+    expect(fullCookie).toContain("Path=/desk");
+    const cookie = fullCookie.split(";")[0];
+    const sessionUrl = desk.origin + "/desk/api/auth/session";
+    expect((await fetch(sessionUrl)).status).toBe(401);
+    const session = await (await fetch(sessionUrl, { headers: { cookie } })).json();
+    expect(session.installationId).toBe("install-test-001");
+    expect(await (await fetch(desk.origin + "/desk/api/work", { headers: { cookie } })).json()).toEqual({ allowed: true });
+    expect((await fetch(desk.origin + "/pair", { method: "POST", headers: { ...json, origin: desk.origin }, body: "{}" })).status).toBe(404);
+    const visible = JSON.stringify(await ownerRequest(desk.socketPath, "sessions"));
+    expect(visible).toContain(session.sessionId);
+    expect(visible).not.toContain(cookie.split("=")[1]);
+    expect(visible).not.toContain(grant.code);
+    const signOutUrl = desk.origin + "/desk/api/auth/sign-out";
+    expect((await fetch(signOutUrl, { method: "POST", headers: { ...json, cookie }, body: "{}" })).status).toBe(403);
+    expect((await fetch(signOutUrl, { method: "POST", headers: { ...json, cookie, origin: "http://127.0.0.1:9999" }, body: "{}" })).status).toBe(403);
+    const signedOut = await fetch(signOutUrl, { method: "POST", headers: { ...json, cookie, origin: desk.origin }, body: "{}" });
+    expect(signedOut.status).toBe(200);
+    expect(signedOut.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect((await fetch(sessionUrl, { headers: { cookie } })).status).toBe(401);
+    const second = await pair(desk, (await mint(desk)).code);
+    const secondCookie = second.headers.get("set-cookie")!.split(";")[0];
+    const secondSession = await second.json();
+    await ownerRequest(desk.socketPath, "revoke", secondSession.sessionId);
+    expect((await fetch(sessionUrl, { headers: { cookie: secondCookie } })).status).toBe(401);
+  });
+  it("expires pairing and session, and re-pairs after restart", async () => {
+    let now = 100000;
+    const desk = await start(() => now);
+    const expired = await mint(desk);
+    now = expired.expiresAt + 1;
+    expect((await pair(desk, expired.code)).status).toBe(401);
+    const accepted = await pair(desk, (await mint(desk)).code);
+    const cookie = accepted.headers.get("set-cookie")!.split(";")[0];
+    const session = await accepted.json();
+    now = session.expiresAt + 1;
+    expect((await fetch(desk.origin + "/desk/api/auth/session", { headers: { cookie } })).status).toBe(401);
+    const stillValid = await pair(desk, (await mint(desk)).code);
+    const old = stillValid.headers.get("set-cookie")!.split(";")[0];
+    await desk.close();
+    const restarted = await createLocalDeskPreview(desk.config);
+    cleanups.push(() => restarted.close());
+    expect((await fetch(restarted.origin + "/desk/api/auth/session", { headers: { cookie: old } })).status).toBe(401);
+  });
+  it("rejects unsafe owner directory", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "desk-auth-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await chmod(dir, 0o755);
+    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath: join(dir,"owner.sock") })).rejects.toThrow();
+  });
+});
