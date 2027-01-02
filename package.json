@@ -37,6 +37,7 @@
     ]
   },
   "scripts": {
+    "desk:auth-preview": "tsx src/desk/localAuthCli.ts",
     "start": "tsx src/index-interactive.ts",
     "setup": "tsx src/setupCli.ts",
     "acp:serve": "tsx src/acpServer/stdio.ts",
