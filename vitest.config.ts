@@ -1,9 +1,12 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import { existsSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 
 export default defineConfig({
   test: {
+    // Standalone Desk's Node-native tests run in the mandatory static gate.
+    // Do not discover them a second time with Vitest's different test runner.
+    exclude: [...configDefaults.exclude, "desk/test/**"],
     env: {
       BRIDGE_SKIP_MEMORY_IMPORT: "1",
       BRIDGE_LEGACY_MEMORY_COMPACTION_ENABLED: "true",

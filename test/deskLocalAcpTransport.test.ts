@@ -5,13 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import { describe, expect, it } from "vitest";
-import { connectLocalAcpForTest, type LocalAcpSocketStat } from "../src/desk/localAcpTransport.js";
+import { connectLocalAcpForTest, currentLocalAcpSocketIdentityForTest, sameLocalAcpSocketIdentity, type LocalAcpSocketStat } from "../src/desk/localAcpTransport.js";
 
 const path = "/run/agent-bridge-desk-acp/acp.sock";
 const parent = "/run/agent-bridge-desk-acp";
 const runtimeUid = 1001;
 const metadata = (kind: "directory" | "socket" | "symlink" | "file", uid: number, mode: number, ino: number | bigint): LocalAcpSocketStat => ({
-  dev: 1n, ino: BigInt(ino), uid: BigInt(uid), gid: BigInt(uid), mode: BigInt(mode),
+  dev: 1n, ino: BigInt(ino), uid: BigInt(uid), gid: BigInt(uid), mode: BigInt(mode), ctimeNs: 1n,
   isDirectory: () => kind === "directory", isSocket: () => kind === "socket",
 });
 
@@ -69,6 +69,26 @@ describe("standalone Desk local ACP transport", () => {
     expect(late).toEqual(terminal);
     transport.close(); transport.close();
     expect(terminal).toHaveLength(1);
+  });
+
+  it("captures the verified socket identity and refuses endpoint reuse after a content-time change", async () => {
+    const f = fixture();
+    const transport = await f.connect();
+    expect(transport.socketIdentity).toBeDefined();
+    expect(Object.isFrozen(transport.socketIdentity)).toBe(true);
+    const current = () => currentLocalAcpSocketIdentityForTest(f.options, name => {
+      const stat = f.files.get(name);
+      if (!stat) throw new Error("missing");
+      return stat;
+    });
+    expect(sameLocalAcpSocketIdentity(transport.socketIdentity, current())).toBe(true);
+    f.files.set("/run", { ...f.files.get("/run")!, ctimeNs: 99n });
+    expect(sameLocalAcpSocketIdentity(transport.socketIdentity, current())).toBe(true);
+    f.files.set(path, { ...f.files.get(path)!, ctimeNs: 2n });
+    expect(sameLocalAcpSocketIdentity(transport.socketIdentity, current())).toBe(false);
+    f.files.set(path, { ...f.files.get(path)!, mode: 0o140660n });
+    expect(current()).toBeNull();
+    transport.close();
   });
 
   it("replays closure even when no subscriber was registered before the terminal event", async () => {

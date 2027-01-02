@@ -129,8 +129,16 @@ jobs:
           NODE_OPTIONS: "--max-old-space-size=3072"
           AGENT_BRIDGE_QUALIFY_SCOPE: static
 
+      - name: Compile standalone Desk assets
+        run: |
+          npm --prefix desk ci
+          npm --prefix desk run build
+        env:
+          NODE_OPTIONS: "--max-old-space-size=3072"
+
       - name: Qualify native local Desk pairing in Chrome
         run: |
+          npm --prefix desk run test
           command -v google-chrome
           google-chrome --version
           node --import tsx scripts/verify-desk-auth-browser.ts

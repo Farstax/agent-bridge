@@ -1,7 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync, realpathSync, statSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 
 
@@ -259,6 +259,14 @@ export function createFakeAcpAgent(options: FakeAcpAgentOptions = {}): acp.Agent
         return { stopReason: "cancelled" };
       }
 
+      if (process.env.FAKE_ACP_DESK_ARTIFACT === "1" && text.includes("DESK_FIXTURE_ARTIFACT")) {
+        // Only the real Run-specific delivery folder advertised by Bridge;
+        // never a user-supplied path or an arbitrary absolute fixture path.
+        const marker = /If you are explicitly asked to share or generate a file for the user, save it to (\/tmp\/bridge-out\/[^\s/]+) (?:—|\(the Bridge delivery folder)/.exec(text);
+        const folder=marker?.[1], runId=process.env.AGENT_BRIDGE_RUN_ID;
+        if(!folder || !runId || !folder.endsWith("-"+runId) || realpathSync(folder)!==folder || !statSync(folder).isDirectory()) throw new Error("Desk fixture delivery folder not proved");
+        writeFileSync(folder+"/fixture-image.png", Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=","base64"));
+      }
       if (text.includes("EMPTY_END_TURN")) {
         return { stopReason: "end_turn" };
       }

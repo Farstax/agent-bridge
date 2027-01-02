@@ -83,6 +83,33 @@ describe("CI qualification ownership policy", () => {
     expect(release.on.pull_request_target).toBeUndefined();
   });
 
+  it("builds the opted-in Desk bundle for Chrome qualification and the immutable archive without installing frontend dependencies on ordinary test shards", () => {
+    const ci = parse(readFixtureFile(".github/workflows/ci.yml"));
+    const release = parse(readFixtureFile(".github/workflows/release-artifact.yml"));
+    const ciBuild = ci.jobs.static.steps.find((step: { name: string }) => step.name === "Compile standalone Desk assets");
+    const releaseSteps = release.jobs.build.steps;
+    const releaseBuild = releaseSteps.find((step: { name: string }) => step.name === "Compile standalone Desk assets");
+    expect(ciBuild.run).toContain("npm --prefix desk ci");
+    expect(ciBuild.run).toContain("npm --prefix desk run build");
+    expect(releaseBuild.run).toBe(ciBuild.run);
+    expect(JSON.stringify(ci.jobs["test-shard"].steps)).not.toContain("npm --prefix desk ci");
+    expect(JSON.stringify(ci.jobs["nspawn-qualification"].steps)).not.toContain("npm --prefix desk ci");
+    const vitest = readFixtureFile("vitest.config.ts");
+    expect(vitest).toMatch(/exclude:\s*\[\.\.\.configDefaults\.exclude,\s*"desk\/test\/\*\*"\]/);
+    const staticBrowser = ci.jobs.static.steps.find((step: { name: string }) => step.name === "Qualify native local Desk pairing in Chrome");
+    expect(staticBrowser.run).toContain("npm --prefix desk run test");
+    const browser = releaseSteps.find((step: { name: string }) => step.name === "Qualify native local Desk pairing in Chrome");
+    const gate = releaseSteps.find((step: { name: string }) => step.name === "Run repository qualification gate");
+    expect(browser.if).toBe(gate.if);
+    expect(browser.run).toContain("scripts/verify-desk-auth-browser.ts");
+    const assemble = releaseSteps.find((step: { name: string }) => step.name === "Assemble and hash release artifact");
+    expect(assemble.run).toContain('cp -a desk/dist "$root/desk/"');
+    expect(assemble.run).toContain('test -f "$verify_root/desk/dist/index.html"');
+    expect(assemble.run).toContain('test -s "$verify_root/desk/dist/THIRD-PARTY-NOTICES.txt"');
+    expect(assemble.run).toContain('test ! -e "$verify_root/desk/node_modules"');
+    expect(assemble.run).toContain('loadDeskAssets(root)');
+  });
+
   it("keeps the disposable guest artifact on a separate non-publishing smoke boundary", () => {
     const release = parse(readFixtureFile(".github/workflows/release-artifact.yml"));
     const candidate = parse(readFileSync(join(repoRoot, ".github/workflows/guest-installer-candidate.yml"), "utf8"));

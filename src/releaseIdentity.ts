@@ -29,9 +29,13 @@ export function releaseManifestCommit(root: string): string | null {
 
 /** Only report the identity of the artifact containing this runtime, not the active workspace. */
 export function readInstalledReleaseIdentity(root = installRoot, managedEntry?: string) {
+  return readIdentity(root, managedEntry, 0);
+}
+
+function readIdentity(root: string, managedEntry: string | undefined, trustedUid: number) {
   // A managed launch additionally proves the actual loaded entry against the
   // root-owned artifact. Ordinary public identity reporting stays unchanged.
-  if (managedEntry && !trustedManagedFiles(root, managedEntry)) return null;
+  if (managedEntry && !trustedManagedFiles(root, managedEntry, trustedUid)) return null;
   const manifest = readManifest(root);
   if (managedEntry && !manifestBindsEntry(root, managedEntry, manifest)) return null;
   const commit = manifestCommit(manifest?.commit);
@@ -49,17 +53,22 @@ export function readInstalledReleaseIdentity(root = installRoot, managedEntry?: 
 }
 
 
-function trustedManagedFiles(root: string, entry: string): boolean {
+/** @internal Exercise actual manifest/entry proof in a disposable non-root fixture. */
+export function readInstalledReleaseIdentityForTest(root: string, entry: string, fixtureUid: number) {
+  return readIdentity(root, entry, fixtureUid);
+}
+
+function trustedManagedFiles(root: string, entry: string, trustedUid: number): boolean {
   try {
     const name = relative(root, entry);
     if (!["src/acpServer/stdio.ts", "dist/acpServer/stdio.js"].includes(name) || realpathSync(entry) !== entry) return false;
     for (const path of [root, dirname(dirname(entry)), dirname(entry)]) {
       const info = lstatSync(path);
-      if (!info.isDirectory() || info.uid !== 0 || (info.mode & 0o022) !== 0) return false;
+      if (!info.isDirectory() || info.uid !== trustedUid || (info.mode & 0o022) !== 0) return false;
     }
     for (const path of [entry, join(root, "manifest.json"), join(root, "package.json")]) {
       const info = lstatSync(path);
-      if (!info.isFile() || info.uid !== 0 || (info.mode & 0o022) !== 0) return false;
+      if (!info.isFile() || info.uid !== trustedUid || (info.mode & 0o022) !== 0) return false;
     }
     return true;
   } catch { return false; }

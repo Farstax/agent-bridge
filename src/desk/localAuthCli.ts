@@ -1,8 +1,8 @@
-import { createLocalDeskPreview, ownerRequest, readLocalDeskConfig } from "./localAuth.js";
-import { localAuthPreviewPageHandlers } from "./localAuthPage.js";
+import { ownerRequest, readLocalDeskConfig } from "./localAuth.js";
+import { createLocalDeskHost } from "./localHost.js";
 
 const HELP = `Usage: agent-bridge-desk-auth <serve|pair|sessions|revoke SESSION_ID>
-  serve      Start the opt-in, loopback-only local auth preview (no conversation routes).
+  serve      Start the opt-in, loopback-only standalone Desk.
   pair       Issue a single-use, five-minute pairing code over the private owner socket.
   sessions   List currently authorised browser session IDs and expiry times.
   revoke     Revoke the named browser session.
@@ -24,8 +24,8 @@ async function main(args: string[]): Promise<void> {
     sessionId !== undefined || !["serve", "pair", "sessions"].includes(command))) throw new Error("Invalid command; see --help");
   const config = readLocalDeskConfig(process.env);
   if (command === "serve") {
-    const preview = await createLocalDeskPreview(config, localAuthPreviewPageHandlers(config.basePath));
-    process.stdout.write("Local Desk auth preview listening at " + preview.origin + config.basePath + "\n");
+    const preview = await createLocalDeskHost(config);
+    process.stdout.write("Local Desk listening at " + preview.origin + config.basePath + "\n");
     const shutdown = () => { void preview.close().catch(() => { process.exitCode = 1; }); };
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
