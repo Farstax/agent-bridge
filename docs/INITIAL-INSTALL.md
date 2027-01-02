@@ -1,5 +1,9 @@
 # Initial production installation
 
+Installing Desk for the first time? Follow the [Desk getting-started guide](GETTING-STARTED-DESK.md)
+for a verified release download, outward-only setup, pairing, first provider
+message and upgrading. This document is the detailed operator reference.
+
 Initial installation and guarded rollout have separate responsibilities:
 
 - `agent-bridge-install.py` turns a fresh host into an Agent Bridge installation once.
@@ -23,7 +27,8 @@ The initial installer requires:
 - an exact qualified `agent-bridge-<commit>.tar.gz` release archive;
 - `scripts/agent-bridge-install.py` and `scripts/release-stage.py` from the same trusted commit, placed together;
 - an existing non-root runtime account;
-- an absolute, regular Node.js 24+ binary;
+- an absolute, executable regular non-symlink Node binary admitted by the
+  release (currently Node 24.22.1+ in the 24 line or 26.12.1+ in the 26 line);
 - the environment variables for each service that should be installed.
 
 The runtime account's existing unrestricted passwordless sudo rule is an installation invariant. The installer verifies it with a non-cached `sudo -k -n true` check and does not create, narrow or replace the rule.
@@ -87,6 +92,11 @@ The release includes inert `agent-bridge-desk-acp.socket`,
 The initial installer does **not** register or start them. After a qualified
 canonical outward-only install of an HTTP-aware release, or a canonical native
 installation qualified for coexistence (#1647), the owner may run:
+
+Native coexistence requires a qualifying **published release containing #1650**;
+the `release-2027.01.02-2` walkthrough is outward-only. See the
+[existing native installation path](GETTING-STARTED-DESK.md#add-desk-to-an-existing-native-installation)
+before using this action on a native host.
 
 ```bash
 sudo /usr/local/sbin/agent-bridge-deploy --enable-standalone-desk
@@ -246,10 +256,16 @@ If bootstrap, startup, or acceptance fails, the installer stops the selected uni
 After the first successful installation, use only the guarded deployer:
 
 ```bash
-sudo agent-bridge-deploy --release agent-bridge-<next-commit>.tar.gz
+sudo agent-bridge-deploy \
+  --release /absolute/path/to/verified-release.tar.gz \
+  --approval /root/production-approval.json
 ```
 
-The initial installer refuses to overwrite an existing active pointer, so it cannot become an accidental second upgrade path. It acquires the existing deploy lock and then the rollout mutation lock before host validation and throughout installation or ordinary failure cleanup. A genuinely absent control directory remains valid for first installation; once the managed rollout receipt directory exists, the initializer refuses regardless of the receipt's contents. The locks coordinate this live legacy installer; they are not a recovery guarantee for orphaned subprocesses after abrupt termination.
+Use the [guarded rollout input contract](GUARDED-ROLLOUT.md#deployment-inputs)
+for the real target-bound approval (or alternative authenticated owner request).
+For an enabled Desk, choose a compatible Desk-aware target and preserve its
+registered profile and retained rollback release. The initial installer refuses
+to overwrite an existing active pointer, so it cannot become an accidental second upgrade path. It acquires the existing deploy lock and then the rollout mutation lock before host validation and throughout installation or ordinary failure cleanup. A genuinely absent control directory remains valid for first installation; once the managed rollout receipt directory exists, the initializer refuses regardless of the receipt's contents. The locks coordinate this live legacy installer; they are not a recovery guarantee for orphaned subprocesses after abrupt termination.
 
 ### One-time native actor authority transition (#1350)
 

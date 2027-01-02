@@ -1,5 +1,9 @@
 # Standalone Desk: local authentication (#1102)
 
+For initial installation, pairing and upgrades see the [Desk getting-started
+guide](GETTING-STARTED-DESK.md). This page defines the authentication and
+browser-authority boundary.
+
 Standalone Desk is optional on the canonical outward-only installation or a
 qualified canonical native installation with its existing outward capacity worker
 (#1647; see the exact compatibility requirements in [Initial installation](INITIAL-INSTALL.md)).
@@ -72,6 +76,8 @@ Use lowercase ASCII DNS labels only; internationalized names, IP literals,
 numeric shorthand, default-port suffix, paths, userinfo, query, fragment and
 trailing slash are not accepted. The URL base is configured separately.
 
+For a worked [Caddy HTTPS example and phone pairing steps](GETTING-STARTED-DESK.md#optional-remote-desk-phone-or-another-machine),
+including return to local-only mode, follow the getting-started guide.
 The owner must configure their existing external TLS reverse proxy with a
 valid certificate and route only the registered Desk base to
 `http://127.0.0.1:8765`. Preserve the original exact Host (including any
