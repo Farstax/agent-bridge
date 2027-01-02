@@ -119,12 +119,15 @@ The separate transport dispatch/receipt paths remain; they must not decide diffe
    starts after the final snapshot still require the installed active and
    retained rollback launcher/inner runtime generation floor; no proof
    of arbitrary same-UID manual writers or installed live cutover.
-   The optional standalone AF_UNIX listener must be stopped before that same
-   Contain inventory. Accepted socket activation instances (including
+   The optional standalone AF_UNIX listener and its nonwriter HTTP service
+   must be stopped before that same Contain inventory; registered HTTP has
+   exact unit and canonical cgroup proof but adds no DB role. Accepted socket activation instances (including
    activating before DB open) are verified against the fixed template,
    TriggeredBy listener and canonical cgroup; post-stop inventory still
    refuses newly observed writers. Reopening follows existing accepted or
-   verified-rollback fence and sentinel release. This refines the same
+   verified-rollback fence and sentinel release; the enabled listener's weak
+   systemd wants link restarts HTTP independently of accepted ACP instances.
+   This refines the same
    Contain/Offline/Release guards and adds no modeled transition or state.
    The real native socket regression proves the same accepted Run survives
    proxy death and settles once; it does not claim installed Desk readiness.

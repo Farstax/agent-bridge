@@ -764,13 +764,13 @@ def require_outward_only_fresh_host() -> None:
     # An independently supervised Desk socket can survive fragment removal;
     # this is a new install, not authority to adopt or stop its writers.
     if any(os.path.lexists(SYSTEMD_DIR / unit) for unit in
-           ("agent-bridge-desk-acp.socket", "agent-bridge-desk-acp@.service")):
+           ("agent-bridge-desk-acp.socket", "agent-bridge-desk-acp@.service", "agent-bridge-desk.service")) or os.path.lexists(DEFAULTS_DIR / "agent-bridge-desk"):
         fail("outward-only installation requires absence of existing Bridge writers")
     inventory = systemctl("list-units", "--all", "--type=service,socket", "--plain",
                           "--full", "--no-legend", "--no-pager").stdout
     for row in inventory.splitlines():
         name = row.split()[0] if row.strip() else ""
-        if name == "agent-bridge-desk-acp.socket" or name.startswith("agent-bridge-desk-acp@"):
+        if name in ("agent-bridge-desk-acp.socket", "agent-bridge-desk.service") or name.startswith("agent-bridge-desk-acp@"):
             fail("outward-only installation requires absence of existing Bridge writers")
 
 

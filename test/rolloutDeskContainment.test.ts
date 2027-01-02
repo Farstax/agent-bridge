@@ -170,17 +170,22 @@ describe("managed Desk transient writer containment", () => {
 
 
 describe("private Desk socket writer containment", () => {
-  it.each(["valid", "late", "wrong-fragment", "unowned", "listener-still-active"])(
+  it.each(["valid", "late", "wrong-fragment", "unowned", "listener-still-active", "http valid", "http survives", "http unowned"])(
     "contains exactly the registered socket instances only after listener closure (%s)", (mode) => {
       const f = harness();
       const socket = "agent-bridge-desk-acp.socket";
       const template = "agent-bridge-desk-acp@.service";
+      const http = "agent-bridge-desk.service";
       const instance = "agent-bridge-desk-acp@0-123-1000.service";
       const later = "agent-bridge-desk-acp@1-124-1000.service";
       mkdirSync(join(f.cgroups, "system.slice", instance), { recursive: true });
       mkdirSync(join(f.cgroups, "ordinary"), { recursive: true });
       writeFileSync(join(f.cgroups, "system.slice", instance, "cgroup.procs"), "4321\n");
       writeFileSync(join(f.cgroups, "ordinary", "cgroup.procs"), "");
+      if (mode.startsWith("http ")) {
+        mkdirSync(join(f.cgroups, "system.slice", http), { recursive: true });
+        writeFileSync(join(f.cgroups, "system.slice", http, "cgroup.procs"), "9999\n");
+      }
       writeFileSync(f.manager, `#!/usr/bin/bash
 set -euo pipefail
 echo "$*" >> "${f.log}"
@@ -188,6 +193,7 @@ case "$1" in
   list-units)
     printf '%s loaded active running ordinary\\n' "${unit}"
     if [[ ! -e "${f.root}/listener-stopped" ]]; then printf '%s loaded active listening socket\\n' "${socket}"; fi
+    if [[ "${mode}" == http* && ! -e "${f.root}/http-stopped" ]]; then printf '%s loaded active running http\\n' "${http}"; fi
     if [[ ! -e "${f.root}/instance-stopped" ]]; then printf '%s loaded activating start instance\\n' "${instance}"
     elif [[ "${mode}" == late ]]; then printf '%s loaded activating start late\\n' "${later}"; fi ;;
   stop)
@@ -195,6 +201,7 @@ case "$1" in
     for u in "$@"; do
       case "$u" in
         "${socket}") touch "${f.root}/listener-stopped" ;;
+        "${http}") if [[ "${mode}" != "http survives" ]]; then touch "${f.root}/http-stopped"; rm -rf "${f.cgroups}/system.slice/${http}"; fi ;;
         "${instance}") touch "${f.root}/instance-stopped"; rm -rf "${f.cgroups}/system.slice/${instance}" ;;
         "${unit}") : ;;
         *) exit 99 ;;
@@ -206,6 +213,15 @@ case "$1" in
       case "$property" in
         ActiveState) [[ "${mode}" == listener-still-active ]] && echo active || echo inactive ;;
         SubState) echo dead ;;
+        *) exit 2 ;;
+      esac
+    elif [[ "$u" == "${http}" ]]; then
+      case "$property" in
+        ActiveState) [[ -e "${f.root}/http-stopped" ]] && echo inactive || echo active ;;
+        SubState) [[ -e "${f.root}/http-stopped" ]] && echo dead || echo running ;;
+        Result) echo success ;;
+        MainPID|ControlPID|ExecMainCode|ExecMainStatus) echo 0 ;;
+        ControlGroup) [[ -e "${f.root}/http-stopped" ]] && echo "" || echo "/system.slice/${http}" ;;
         *) exit 2 ;;
       esac
     elif [[ "$u" == "${instance}" ]]; then
@@ -238,20 +254,25 @@ source "$1"
 artifact_dir="$2"; cgroup_root="$3"; systemctl_cmd="$4"; systemd_unit_dir="$2"
 units=("${unit}"); declare -A selected_units=(["${unit}"]=1); remote_mcp_installed=0
 desk_socket_installed=${mode === "unowned" ? 0 : 1}
+desk_http_installed=${mode === "http valid" || mode === "http survives" ? 1 : 0}
 contain_sqlite_writers() { echo holder-proof >> "$artifact_dir/actions"; }
 if stop_and_verify_all_services; then echo backup-allowed >> "$artifact_dir/actions"; else exit 1; fi
 `, "--", helper, f.root, f.cgroups, f.manager], { encoding: "utf8", timeout: 10_000 });
       const actions = f.actions();
-      if (mode === "valid") {
+      if (mode === "valid" || mode === "http valid") {
         expect(result.status, result.stderr).toBe(0);
         expect(actions.indexOf("stop " + socket)).toBeGreaterThanOrEqual(0);
         expect(actions.indexOf("stop " + socket)).toBeLessThan(actions.indexOf("list-units"));
-        expect(actions).toContain("stop " + unit + " " + instance);
+        if (mode === "http valid") {
+          expect(actions.indexOf("stop " + http)).toBeGreaterThan(actions.indexOf("stop " + socket));
+          expect(actions.indexOf("stop " + http)).toBeLessThan(actions.indexOf("list-units"));
+          expect(actions).toContain("stop " + unit + " " + http + " " + instance);
+        } else expect(actions).toContain("stop " + unit + " " + instance);
         expect(actions).toContain("holder-proof\nbackup-allowed");
       } else {
         expect(result.status).not.toBe(0);
         expect(actions).not.toContain("backup-allowed");
-        if (mode === "wrong-fragment" || mode === "unowned" || mode === "listener-still-active")
+        if (mode === "wrong-fragment" || mode === "unowned" || mode === "listener-still-active" || mode === "http unowned")
           expect(actions).not.toContain("stop " + unit);
       }
     },
@@ -1331,6 +1352,11 @@ with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run")
   },35_000,
 );
 
+
+it("enables the existing supervised schedule capability in the fixed standalone ACP socket template", () => {
+  const template = readFileSync(join(process.cwd(), "systemd/agent-bridge-desk-acp@.service"), "utf8");
+  expect(template).toMatch(/^Environment=BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED=1$/m);
+});
 
 it("runs the socket service and env-node tool under the configured runtime Node PATH", () => {
   const root = mkdtempSync(join(tmpdir(), "desk-socket-node-path-"));

@@ -1822,8 +1822,13 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
     const prefix = "agent-bridge-desk-acp";
     const socketUnit = `${prefix}.socket`;
     const serviceTemplate = `${prefix}@.service`;
+    const httpUnit = "agent-bridge-desk.service";
     const runDir = `/run/bridge-socket-fixture-${randomUUID().replaceAll("-", "")}`;
     const socketPath = `${runDir}/acp.sock`;
+    const httpRunName = `${runDir.slice("/run/".length)}-owner`;
+    const httpRunDir = `/run/${httpRunName}`;
+    const httpReady = join(root, "http-ready.json");
+    const httpDefaults = join(root, "http-defaults");
     const unitDir = "/run/systemd/system";
     const uid = process.getuid!();
     const gid = process.getgid!();
@@ -1920,7 +1925,36 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
         return db.raw.prepare("SELECT run_id, status FROM bridge_runs WHERE chat_id = ?").all(conversationId);
       } finally { db.close(); }
     }
+    const readHttpReady = () => {
+      try {
+        const ready = JSON.parse(readFileSync(httpReady, "utf8")) as { pid: number; port: number };
+        return Number.isSafeInteger(ready.pid) && ready.pid > 0 && Number.isSafeInteger(ready.port) &&
+          ready.port > 0 && ready.port <= 65535 && String(ready.pid) === show(httpUnit, "MainPID") ? ready : undefined;
+      } catch { return undefined; }
+    };
+    const assertFixtureHttpReady = async (previousPid?: number) => {
+      await until("weak Wants did not start the fixture HTTP service", () => {
+        const ready = readHttpReady();
+        return !!ready && ready.pid !== previousPid && show(httpUnit, "ActiveState") === "active";
+      });
+      const ready = readHttpReady()!;
+      expect(show(httpUnit, "ControlGroup")).toBe(`/system.slice/${httpUnit}`);
+      expect(show(httpUnit, "FragmentPath")).toBe(join(unitDir, httpUnit));
+      expect(show(httpUnit, "DropInPaths")).toBe("");
+      expect(lstatSync(httpRunDir)).toMatchObject({ uid, gid });
+      expect(lstatSync(httpRunDir).mode & 0o777).toBe(0o700);
+      const status = readFileSync(`/proc/${ready.pid}/status`, "utf8");
+      for (const [field, id] of [["Uid", uid], ["Gid", gid]] as const) {
+        const identities = status.match(new RegExp("^" + field + ":\\s*(.*)$", "m"))?.[1].trim().split(/\s+/).map(Number);
+        expect(identities).toEqual([id, id, id, id]);
+      }
+      const response = await fetch(`http://127.0.0.1:${ready.port}/fixture/api/auth/session`, { signal: AbortSignal.timeout(2000) });
+      expect(response.status).toBe(401); await response.text();
+      return ready.pid;
+    };
+    const enableLinks = [join(unitDir, `${socketUnit}.wants`, httpUnit), join(unitDir, "sockets.target.wants", socketUnit)];
     let fixtureStarted = false;
+    const enabledUnits: string[] = [];
     let directoryOwned = false;
     const installedUnits: string[] = [];
     const cleanupErrors: unknown[] = [];
@@ -1932,6 +1966,16 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
       expect(uid).not.toBe(0);
       expect(uid).not.toBe(65534);
       expect(existsSync(runDir)).toBe(false);
+      expect(existsSync(httpRunDir)).toBe(false);
+      expect(existsSync(join(unitDir, httpUnit))).toBe(false);
+      expect(existsSync("/etc/systemd/system/" + httpUnit)).toBe(false);
+      for (const link of enableLinks) {
+        expect(() => lstatSync(link)).toThrow();
+        expect(() => lstatSync(link.replace(unitDir, "/etc/systemd/system"))).toThrow();
+      }
+      const loadedServices = systemctl("list-units", "--all", "--type=service", "--plain", "--full", "--no-legend", "--no-pager")
+        .split("\n").map(line => line.trim().split(/\s+/)[0]);
+      expect(loadedServices).not.toContain(httpUnit);
       expect(existsSync(join(unitDir, socketUnit))).toBe(false);
       expect(existsSync("/etc/systemd/system/" + socketUnit)).toBe(false);
       expect(existsSync("/etc/systemd/system/" + serviceTemplate)).toBe(false);
@@ -1959,6 +2003,8 @@ exit 67
         BRIDGE_ROOT_DIR: root, NODE_BIN: join(nodeDir, "node"), PATH: decoyDir + ":/usr/bin:/bin",
       };
       // No inherited runner environment/secrets; every input is synthetic.
+      // The schedule capability comes only from the fixed machine unit.
+      expect(env).not.toHaveProperty("BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED");
       const envLines = Object.entries(env).map(([name, value]) => `Environment=${JSON.stringify(name + "=" + value)}`).join("\n");
       // All paths and commands fixed by this isolated fixture; no browser or
       // arbitrary request arguments can become systemd unit parameters.
@@ -1978,19 +2024,49 @@ fi
         .replace("/etc/agent-bridge/rollout-transaction", join(root, "managed-receipt")));
       writeFileSync(join(root, serviceTemplate), serviceSource.replaceAll("BRIDGE_USER", String(uid))
         .replace("WorkingDirectory=/opt/agent-bridge/releases/current", "WorkingDirectory=" + root)
-        .replace(/^Environment(?:File)?=.*$\n/gm, "")
+        .replace(/^Environment(?:File)?=(?!BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED=1$).*\n/gm, "")
         .replace(/^ExecStart=.*$/m, line => `ExecStartPre=/usr/bin/bash "${pre}" %i
 ${line.replace("./dist/acpServer/stdio.js", `--import "${loader}" "${join(process.cwd(), "src/acpServer/stdio.ts")}"`)}
 ${envLines}
 TimeoutStopSec=3`));
+      // Real rendered HTTP unit/dependency only. A synthetic inert HTTP
+      // entry exercises the manager's lifecycle, not production auth or
+      // immutable installed release checks (which must reject this fixture).
+      const httpSource = readFileSync(join(process.cwd(), "systemd", httpUnit), "utf8");
+      writeFileSync(join(root, httpUnit), httpSource.replaceAll("BRIDGE_USER", String(uid))
+        .replace("/run/agent-bridge-desk-acp/acp.sock", socketPath)
+        .replace("WorkingDirectory=/opt/agent-bridge/releases/current", "WorkingDirectory=" + root)
+        .replace("EnvironmentFile=/etc/default/agent-bridge-desk", "EnvironmentFile=" + httpDefaults)
+        .replace("RuntimeDirectory=agent-bridge-desk-owner", "RuntimeDirectory=" + httpRunName));
+      mkdirSync(join(root, "dist/desk"), { recursive: true });
+      writeFileSync(join(root, "dist/desk/localAuthCli.js"), `
+const http = require("node:http");
+const fs = require("node:fs");
+if (process.argv[2] !== "serve" || process.env.BRIDGE_DESK_BASE_PATH !== "/fixture") process.exit(2);
+const listener = http.createServer((req, res) => {res.writeHead(401); res.end();});
+listener.listen(0, "127.0.0.1", () => fs.writeFileSync(${JSON.stringify(httpReady)}, JSON.stringify({pid: process.pid, port: listener.address().port})));
+`);
+      writeFileSync(httpDefaults, ["BRIDGE_DESK_ENABLED=1", "BRIDGE_DESK_INSTALLATION_ID=fixture", "BRIDGE_DESK_BASE_PATH=/fixture",
+        "BRIDGE_DESK_PORT=0", `BRIDGE_DESK_SOCKET=${httpRunDir}/owner.sock`, `BRIDGE_ROOT_DIR=${root}`, `NODE_BIN=${join(nodeDir, "node")}`].join("\n") + "\n", { mode: 0o600 });
       directoryOwned = true; // manager creates only the unique fresh fixture parent
-      for (const unit of [socketUnit, serviceTemplate]) {
+      for (const unit of [socketUnit, serviceTemplate, httpUnit]) {
         rootCommand("/usr/bin/install", "-o", "root", "-g", "root", "-m", "0644", join(root, unit), join(unitDir, unit));
         installedUnits.push(unit);
       }
       systemctl("daemon-reload");
       fixtureStarted = true;
+      // Same weak wants and enable order as the fixed owner, with runtime-
+      // only links in this disposable real systemd fixture.
+      for (const unit of [httpUnit, socketUnit]) {
+        enabledUnits.push(unit);
+        systemctl("enable", "--runtime", unit);
+      }
+      for (const link of enableLinks) expect(lstatSync(link).isSymbolicLink()).toBe(true);
+      expect(show(socketUnit, "Wants").split(/\s+/)).toContain(httpUnit);
+      expect(show(httpUnit, "After").split(/\s+/)).toContain(socketUnit);
+      for (const property of ["Requires", "PartOf"]) expect(show(httpUnit, property).split(/\s+/)).not.toContain(socketUnit);
       systemctl("start", socketUnit);
+      const initialHttpPid = await assertFixtureHttpReady();
       expect(show(socketUnit, "SubState")).toBe("listening");
       expect(show(socketUnit, "MaxConnections")).toBe("2");
       expect(lstatSync(runDir)).toMatchObject({ uid: 0, gid: 0 });
@@ -2006,7 +2082,12 @@ TimeoutStopSec=3`));
       expect(instances()).toEqual([]);
 
       const prompt = connect();
-      expect((await boundedSocketFixtureOperation(initialize(prompt, 1), "first initialize")).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+      const initialized = await boundedSocketFixtureOperation(initialize(prompt, 1), "first initialize");
+      expect(initialized.result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+      expect((initialized.result?.agentCapabilities?._meta as
+        Record<string, Record<string, unknown>> | undefined)?.["agent-bridge"]).toMatchObject({
+        deferredCapacity: 1, ordinaryContinuations: 1, schedules: 1,
+      });
       const sessionId = (await boundedSocketFixtureOperation(newSession(prompt, 2, root), "session/new")).result!.sessionId!;
       const conversationId = conversationIdForSession(dbPath, sessionId);
       const [promptUnit] = instances();
@@ -2026,6 +2107,11 @@ TimeoutStopSec=3`));
       const initial = readRun(conversationId) as Array<{ run_id: string; status: string }>;
       expect(initial).toEqual([{ run_id: expect.any(String), status: "running" }]);
       const mainPid = show(promptUnit, "MainPID");
+      systemctl("restart", httpUnit);
+      const restartedHttpPid = await assertFixtureHttpReady(initialHttpPid);
+      expect(show(socketUnit, "SubState")).toBe("listening");
+      expect(show(promptUnit, "MainPID")).toBe(mainPid);
+      expect(readRun(conversationId)).toEqual(initial);
       const terminated = once(prompt.child, "exit");
       prompt.child.kill("SIGKILL");
       await terminated;
@@ -2083,7 +2169,11 @@ TimeoutStopSec=3`));
       writeFileSync(manager, `#!/usr/bin/bash
 set -Eeuo pipefail
 if [[ "$1" == stop && "$2" == "${socketUnit}" ]]; then
+  sudo -n /usr/bin/systemctl is-active --quiet "${httpUnit}"
   sudo -n /usr/bin/systemctl "$@"
+  # Weak Wants must not propagate the listener stop to HTTP; the actual
+  # rollout owner closes HTTP explicitly before its instance inventory.
+  sudo -n /usr/bin/systemctl is-active --quiet "${httpUnit}"
   [[ ! -e "${socketPath}" ]]
   if "${process.execPath}" -e '${connectionProbe}' "${socketPath}" > "${root}/closed-proof"; then exit 1; fi
   grep -Fx ENOENT "${root}/closed-proof" > /dev/null
@@ -2095,7 +2185,7 @@ exec sudo -n /usr/bin/systemctl "$@"
 set -Eeuo pipefail
 source "$1"
 artifact_dir="$2"; cgroup_root=/sys/fs/cgroup; systemctl_cmd="$3"; systemd_unit_dir="$4"
-units=(); declare -A selected_units=(); remote_mcp_installed=0; desk_socket_installed=1
+units=(); declare -A selected_units=(); remote_mcp_installed=0; desk_socket_installed=1; desk_socket_enabled=1; desk_http_installed=1
 contain_sqlite_writers() { touch "$artifact_dir/holder-proof"; }
 stop_and_verify_all_services
 `, "--", join(process.cwd(), "scripts/rollout-agent-bridge.sh"), root, manager, unitDir],
@@ -2104,7 +2194,11 @@ stop_and_verify_all_services
       expect(readFileSync(join(root, "closed-proof"), "utf8").trim()).toBe("ENOENT");
       expect(show(socketUnit, "ActiveState")).toBe("inactive");
       const evidence = JSON.parse(readFileSync(join(root, "containment-evidence.json"), "utf8"));
-      expect(evidence.units.map((row: { unit: string }) => row.unit).sort()).toEqual([idleUnit, delayedUnit].sort());
+      expect(evidence.units.map((row: { unit: string }) => row.unit).sort()).toEqual([idleUnit, delayedUnit, httpUnit].sort());
+      expect(show(httpUnit, "ActiveState")).toBe("inactive");
+      expect(show(httpUnit, "MainPID")).toBe("0");
+      expect(existsSync(httpRunDir)).toBe(false);
+      expect(existsSync("/sys/fs/cgroup/system.slice/" + httpUnit)).toBe(false);
       expect(evidence.units.every((row: { remainingCgroupPids: number[] }) => row.remainingCgroupPids.length === 0)).toBe(true);
       // The fixture hook proves the containment owner reached its holder
       // check; actual SQLite holder inspection is covered separately.
@@ -2115,6 +2209,22 @@ stop_and_verify_all_services
       }
       expect(existsSync("/sys/fs/cgroup" + idleGroup)).toBe(false);
       expect(existsSync("/sys/fs/cgroup" + delayedGroup)).toBe(false);
+      expect(readRun(conversationId)).toEqual([{ run_id: initial[0].run_id, status: "done" }]);
+
+      // No migration or accepted DB restoration is performed by this
+      // fixture. The owner calls this exact helper after its separately
+      // tested acceptance/fence/sentinel gates. Prove the real manager
+      // reopens HTTP through the weak link without launching a new ACP Run.
+      const reopen = spawnSync("bash", ["-c", `
+set -Eeuo pipefail
+source "$1"
+systemctl_cmd="$2"; desk_socket_stopped=1; desk_socket_enabled=1; desk_http_installed=1
+reopen_standalone_desk_listener
+`, "--", join(process.cwd(), "scripts/rollout-agent-bridge.sh"), manager], { encoding: "utf8", timeout: 20_000 });
+      expect(reopen.status, reopen.stdout + reopen.stderr).toBe(0);
+      await assertFixtureHttpReady(restartedHttpPid);
+      expect(show(socketUnit, "SubState")).toBe("listening");
+      expect(lstatSync(socketPath).isSocket()).toBe(true);
       expect(readRun(conversationId)).toEqual([{ run_id: initial[0].run_id, status: "done" }]);
 
     } catch (error) {
@@ -2149,6 +2259,7 @@ stop_and_verify_all_services
     } finally {
       if (fixtureStarted) {
         cleanup(() => systemctl("stop", socketUnit));
+        cleanup(() => systemctl("stop", httpUnit));
         cleanup(() => { const remaining = instances(); if (remaining.length) systemctl("stop", ...remaining); });
       }
       for (const client of clients) {
@@ -2165,12 +2276,15 @@ stop_and_verify_all_services
           expect(await awaitCollection(observedInstances), "fixture socket instances were not collected").toEqual([]);
         } catch (error) { cleanupErrors.push(error); }
       }
+      for (const unit of enabledUnits.reverse()) cleanup(() => systemctl("disable", "--runtime", unit));
+      if (enabledUnits.length) for (const link of enableLinks) cleanup(() => expect(() => lstatSync(link)).toThrow());
       if (installedUnits.length) {
         cleanup(() => rootCommand("/usr/bin/rm", "-f", ...installedUnits.map(unit => join(unitDir, unit))));
         cleanup(() => systemctl("daemon-reload"));
         cleanup(() => expect(instances()).toEqual([]));
       }
       if (directoryOwned && existsSync(runDir)) cleanup(() => rootCommand("/usr/bin/rmdir", runDir));
+      if (directoryOwned) cleanup(() => expect(existsSync(httpRunDir)).toBe(false));
       rmSync(root, { recursive: true, force: true });
       if (cleanupErrors.length && primaryFailure) console.error("fixture cleanup also failed", cleanupErrors);
       else expect(cleanupErrors, "fixture cleanup failed").toEqual([]);

@@ -1,0 +1,24 @@
+[Unit]
+Description=Agent Bridge standalone Desk
+After=agent-bridge-desk-acp.socket
+ConditionPathExists=/run/agent-bridge-desk-acp/acp.sock
+
+[Service]
+Type=exec
+User=BRIDGE_USER
+Slice=system.slice
+WorkingDirectory=/opt/agent-bridge/releases/current
+EnvironmentFile=/etc/default/agent-bridge-desk
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/bash -c 'set -Eeuo pipefail; export PATH="$$(dirname "$${NODE_BIN:?}"):/usr/local/bin:/usr/bin:/bin"; exec /usr/bin/env -i PATH="$$PATH" HOME="$${BRIDGE_ROOT_DIR:?}" NODE_ENV=production BRIDGE_ROOT_DIR="$${BRIDGE_ROOT_DIR:?}" NODE_BIN="$${NODE_BIN:?}" BRIDGE_DESK_ENABLED="$${BRIDGE_DESK_ENABLED:?}" BRIDGE_DESK_INSTALLATION_ID="$${BRIDGE_DESK_INSTALLATION_ID:?}" BRIDGE_DESK_BASE_PATH="$${BRIDGE_DESK_BASE_PATH:?}" BRIDGE_DESK_PUBLIC_ORIGIN="$${BRIDGE_DESK_PUBLIC_ORIGIN-}" BRIDGE_DESK_PORT="$${BRIDGE_DESK_PORT:?}" BRIDGE_DESK_SOCKET="$${BRIDGE_DESK_SOCKET:?}" "$${NODE_BIN:?}" ./dist/desk/localAuthCli.js serve'
+RuntimeDirectory=agent-bridge-desk-owner
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+UMask=0077
+KillMode=control-group
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=agent-bridge-desk-acp.socket

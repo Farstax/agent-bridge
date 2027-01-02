@@ -3292,7 +3292,7 @@ def verified(case, payload, manifest_payload=None):
     # Forged caller fields cannot stand in for the verified stream.
     bindings=payload if manifest_payload is None else manifest_payload
     manifest=dict(schema_version=1,commit="a"*40,tree="b"*40,
-                  _standalone_desk_socket_api1=True,
+                  _standalone_desk_socket_api1=True, _standalone_desk_http_api1=True,
                   package_lock_sha256=hashlib.sha256(payload["package-lock.json"]).hexdigest(),
                   files=[dict(path=name,size=len(data),sha256=hashlib.sha256(data).hexdigest()) for name,data in bindings.items()])
     archive=root/(case+".tar.gz")
@@ -3303,6 +3303,11 @@ def verified(case, payload, manifest_payload=None):
     return result
 genuine=verified("genuine",files)
 assert genuine["_standalone_desk_socket_api1"] is True and genuine["_managed_transaction_api5"] is True
+http_marker=b"# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n"
+assert genuine["_standalone_desk_http_api1"] is True
+for name in (rollout,deployer):
+    socket_only=verified(pathlib.Path(name).stem+"-no-http",{**files,name:files[name].replace(http_marker,b"",1)})
+    assert socket_only["_standalone_desk_socket_api1"] is True and socket_only["_standalone_desk_http_api1"] is False
 for name in (rollout,deployer):
     for variant,data in [("missing",files[name].replace(marker,b"",1)),
                          ("malformed",files[name].replace(marker,b"# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=0\n",1)),

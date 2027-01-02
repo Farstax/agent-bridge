@@ -26,7 +26,7 @@ export function fixtureAssetRoot(root: string, builtDeskDist: string) {
 /** Real Core outward stdio, actual AF_UNIX transport, fake native provider.
  * The independent socket listener owns ACP child processes, not Desk. Closing a
  * browser/Desk transport closes the FD; never kill accepted work on that path. */
-export async function createLocalDeskCoreFixture(builtDeskDist: string) {
+export async function createLocalDeskCoreFixture(builtDeskDist: string, options: { models?: boolean; schedules?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(),"desk-core-fixture-")));
   const cwd = join(root,"workspace"), auth = join(root,"auth"), home = join(root,"home"), assetsRoot=join(root,"release");
   for(const dir of [cwd,auth,home,assetsRoot])mkdirSync(dir,{mode:0o700});
@@ -44,6 +44,8 @@ export async function createLocalDeskCoreFixture(builtDeskDist: string) {
       PATH:process.env.PATH,HOME:home,NODE_ENV:"test",DB_PATH:dbPath,BRIDGE_PROJECT_DIR:cwd,
       BRIDGE_PROVIDER_LOCK:"codex",INTERACTIVE_CLI_CHAIN:"codex",CODEX_ACP_COMMAND:process.execPath,
       CODEX_ACP_ARGS:`${join(process.cwd(),"node_modules/tsx/dist/cli.mjs")} ${join(process.cwd(),"test/support/fakeAcpAgent.ts")}`,
+      ...(options.schedules ? { BRIDGE_OUTWARD_DEFERRED_CAPACITY_ENABLED:"1" } : {}),
+      ...(options.models ? { FAKE_ACP_MODELS:"1",FAKE_ACP_CONFIG_LOG:join(root,"config.jsonl") } : {}),
       FAKE_ACP_STORE:providerStore,FAKE_ACP_STARTED_FILE:started,FAKE_ACP_RELEASE_FILE:release,FAKE_ACP_DESK_ARTIFACT:"1",
     },stdio:["pipe","pipe","pipe"]});
     children.add(child);child.once("exit",()=>{children.delete(child);socket.end()});
@@ -68,8 +70,8 @@ export async function createLocalDeskCoreFixture(builtDeskDist: string) {
     };
   }};
   return {root,cwd,dbPath,started,release,providerStore,ownerSocket,installationId, stderr:()=>stderr,
-    async startDesk(port=0,basePath="/desk") {
-      const desk=await createLocalDeskHostForTest({installationId,basePath,port,socketPath:ownerSocket},hostOptions);
+    async startDesk(port=0,basePath="/desk",options: { publicOrigin?: string; now?: () => number } = {}) {
+      const desk=await createLocalDeskHostForTest({installationId,basePath,port,socketPath:ownerSocket,publicOrigin:options.publicOrigin},{...hostOptions,now:options.now});
       desks.add(desk);return desk;
     },
     async startPretendManagedDesk(port=0,basePath="/managed/desk",now=Date.now) {

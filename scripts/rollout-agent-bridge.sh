@@ -2,6 +2,7 @@
 # AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1
 # AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5
 # AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1
+# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -543,9 +544,13 @@ PY_INSTALL_RESULT
 # The fixed root deployer calls only this readback function after verifying
 # both immutable artifacts. The same discovery owner is used by the legacy
 # executable below; sourcing the file itself must not perform any effects.
-managed_rollout_inventory() (
+managed_rollout_inventory() { fixed_rollout_inventory 0 "" "" "" "$@"; }
+standalone_desk_inventory() { fixed_rollout_inventory 1 "$@"; }
+fixed_rollout_inventory() (
   set -Eeuo pipefail
   umask 077
+  local allow_outward_only="$1" expected_home="$3" expected_node="$4"; environment_identity="$2"; shift 4
+  [[ "$allow_outward_only" == 0 || "$allow_outward_only" == 1 ]] || die "invalid inventory scope"
   (( $# >= 8 )) || die "invalid fixed inventory context"
   current_pointer="$1"; active_release_dir="$2"; release_dir="$3"
   runtime_user="$4"; inventory_dir="$5"; unit_count="$6"; shift 6
@@ -558,8 +563,10 @@ managed_rollout_inventory() (
     systemctl_cmd="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/bin/systemctl"
     defaults_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/etc/default"
     systemd_unit_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/systemd"
+    test_mode=1; test_root="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT"
   else
     (( EUID == 0 )) || die "must run as root"
+    test_mode=0
     defaults_dir="/etc/default"
     systemctl_cmd="/usr/bin/systemctl"
     systemd_unit_dir="/etc/systemd/system"
@@ -589,7 +596,22 @@ managed_rollout_inventory() (
        ! -L "$systemd_unit_dir/agent-bridge-outward-capacity.service" ]] ||
        die "compatibility floor requires explicit outward capacity inventory"
   fi
-  discover_rollout_inventory "$inventory_dir" >&2
+  discover_rollout_inventory "$inventory_dir" "$allow_outward_only" >&2
+  if [[ "$allow_outward_only" == 1 ]]; then
+    [[ "${outward_only_inventory_verified:-0}" == 1 ]] || die "standalone outward-only inventory is unverified"
+    # Read back only the two nonsecret scalars shared by ACP and Desk. Never
+    # source or pass native/provider credentials to the HTTP service.
+    local key expected value
+    for key in BRIDGE_ROOT_DIR NODE_BIN; do
+      if [[ "$key" == BRIDGE_ROOT_DIR ]]; then expected="$expected_home"; else expected="$expected_node"; fi
+      value=""
+      for file in "$shared_env" "$release_env" "$defaults_dir/agent-bridge-outward-capacity"; do
+        read_env_key "$file" "$key" "$value"
+        value="$resolved_env_value"
+      done
+      [[ -n "$expected" && "$value" == "$expected" ]] || die "standalone Desk effective $key differs from fixed profile"
+    done
+  fi
   [[ -z "$autonomy_bootstrap_path" ]] || die "compatibility floor requires autonomy database bootstrap"
   # Content-free in the public receipt: these actual paths and unit mappings
   # remain private to the root owner. NUL framing avoids shell/JSON escaping.
@@ -1071,10 +1093,13 @@ validate_desk_socket_installation() {
   desk_socket_installed=0
   desk_socket_enabled=0
   desk_socket_stopped=0
-  local socket=agent-bridge-desk-acp.socket template=agent-bridge-desk-acp@.service
+  desk_http_installed=0
+  local socket=agent-bridge-desk-acp.socket template=agent-bridge-desk-acp@.service http=agent-bridge-desk.service
   local unit fragment source target state fragment_path drop_ins reload generation
   if [[ ! -e "$systemd_unit_dir/$socket" && ! -L "$systemd_unit_dir/$socket" &&
-        ! -e "$systemd_unit_dir/$template" && ! -L "$systemd_unit_dir/$template" ]]; then return 0; fi
+        ! -e "$systemd_unit_dir/$template" && ! -L "$systemd_unit_dir/$template" &&
+        ! -e "$systemd_unit_dir/$http" && ! -L "$systemd_unit_dir/$http" &&
+        ! -e "$defaults_dir/agent-bridge-desk" && ! -L "$defaults_dir/agent-bridge-desk" ]]; then return 0; fi
   [[ "${outward_only_inventory_verified:-0}" == 1 ]] || die "Desk socket requires verified standalone outward-only inventory"
   if (( test_mode == 0 )); then
     [[ "$release_root" == /opt/agent-bridge/releases && "$log_dir" == /var/lib/agent-bridge-rollouts ]] ||
@@ -1106,6 +1131,36 @@ validate_desk_socket_installation() {
   reload="$("$systemctl_cmd" show "$socket" --property=NeedDaemonReload --value)" &&
   [[ "$fragment_path" == "$systemd_unit_dir/$socket" && -z "$drop_ins" && "$reload" == no ]] ||
     die "Desk socket effective listener authority unverified"
+  if [[ -e "$systemd_unit_dir/$http" || -L "$systemd_unit_dir/$http" ||
+        -e "$defaults_dir/agent-bridge-desk" || -L "$defaults_dir/agent-bridge-desk" ]]; then
+    validate_secure_path "$defaults_dir/agent-bridge-desk" file private
+    for generation in "$active_release_dir" "$release_dir"; do
+      [[ "$(/usr/bin/sed -n '5p' "$generation/scripts/rollout-agent-bridge.sh")" == '# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1' &&
+         "$(/usr/bin/sed -n '3p' "$generation/scripts/agent-bridge-deploy.py")" == '# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1' ]] ||
+        die "Desk HTTP release compatibility floor requires HTTP-aware deployer and rollout helper"
+      for unit in dist/desk/localAuthCli.js dist/desk/localHost.js desk/dist/index.html desk/dist/THIRD-PARTY-NOTICES.txt; do
+        validate_secure_path "$generation/$unit" file
+      done
+    done
+    fragment="$systemd_unit_dir/$http"; source="$active_release_dir/systemd/$http"; target="$release_dir/systemd/$http"
+    validate_secure_path "$fragment" file
+    validate_secure_path "$source" file
+    validate_secure_path "$target" file
+    /usr/bin/cmp -s "$fragment" <(/usr/bin/sed "s|BRIDGE_USER|$runtime_user|g" "$source") &&
+    /usr/bin/cmp -s "$source" "$target" || die "Desk HTTP installed template or release compatibility mismatch"
+    fragment_path="$("$systemctl_cmd" show "$http" --property=FragmentPath --value)" &&
+    drop_ins="$("$systemctl_cmd" show "$http" --property=DropInPaths --value)" &&
+    reload="$("$systemctl_cmd" show "$http" --property=NeedDaemonReload --value)" &&
+    [[ "$fragment_path" == "$fragment" && -z "$drop_ins" && "$reload" == no ]] ||
+      die "Desk HTTP effective service authority unverified"
+    local effective_template
+    effective_template="$("$systemctl_cmd" cat "$template")" || die "Desk ACP instance template could not be read"
+    [[ "$effective_template" == "# $systemd_unit_dir/$template"$'\n'"$(< "$systemd_unit_dir/$template")" ]] ||
+      die "Desk ACP effective instance template authority unverified"
+    state="$("$systemctl_cmd" show "$http" --property=UnitFileState --value)" || die "Desk HTTP enablement unverified"
+    [[ "$state" == enabled || "$state" == disabled ]] || die "Desk HTTP unexpected enablement"
+    desk_http_installed=1
+  fi
   state="$("$systemctl_cmd" show "$socket" --property=UnitFileState --value)" || die "Desk socket enablement unverified"
   case "$state" in
     enabled) desk_socket_enabled=1 ;;
@@ -1121,6 +1176,9 @@ close_standalone_desk_listener() {
   [[ "$("$systemctl_cmd" show agent-bridge-desk-acp.socket --property=ActiveState --value)" == inactive &&
      "$("$systemctl_cmd" show agent-bridge-desk-acp.socket --property=SubState --value)" == dead &&
      ! -e /run/agent-bridge-desk-acp/acp.sock && ! -L /run/agent-bridge-desk-acp/acp.sock ]] || return 1
+  if [[ "${desk_http_installed:-0}" == 1 ]]; then
+    "$systemctl_cmd" stop agent-bridge-desk.service || return 1
+  fi
   desk_socket_stopped=1
 }
 
@@ -1132,6 +1190,9 @@ reopen_standalone_desk_listener() {
   if ! "$systemctl_cmd" start agent-bridge-desk-acp.socket ||
      [[ "$("$systemctl_cmd" show agent-bridge-desk-acp.socket --property=SubState --value)" != listening ]]; then
     echo "Desk socket unavailable after verified release recovery; operator review required" >&2
+  elif [[ "${desk_http_installed:-0}" == 1 ]] &&
+       ! "$systemctl_cmd" is-active --quiet agent-bridge-desk.service; then
+    echo "Desk HTTP unavailable after verified release recovery; operator review required" >&2
   fi
   return 0
 }
@@ -1148,7 +1209,10 @@ list_managed_desk_units() {
     [[ -n "$unit" ]] || continue
     [[ ( "$unit" == *.service || "$unit" == *.socket ) && "$load" =~ ^[a-z][a-z0-9-]*$ &&
        "$active" =~ ^[a-z][a-z0-9-]*$ && "$sub" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
-    if [[ "$unit" == agent-bridge-desk-acp.socket ]]; then
+    if [[ "$unit" == agent-bridge-desk.service ]]; then
+      [[ "${desk_http_installed:-0}" == 1 ]] || return 1
+      continue
+    elif [[ "$unit" == agent-bridge-desk-acp.socket ]]; then
       [[ "${desk_socket_installed:-0}" == 1 && "$active" == inactive && "$sub" == dead ]] || return 1
       continue
     elif [[ "$unit" == agent-bridge-desk-acp@* ]]; then
@@ -1192,6 +1256,9 @@ stop_and_verify_all_services() {
   if ! close_standalone_desk_listener; then
     echo "Standalone Desk ACP listener closure could not be verified" >&2
     return 1
+  fi
+  if [[ "${desk_http_installed:-0}" == 1 ]]; then
+    containment_units+=(agent-bridge-desk.service)
   fi
   if ! desk_inventory="$(list_managed_desk_units)"; then
     echo "Managed Desk ACP unit inventory could not be verified" >&2
@@ -1273,7 +1340,7 @@ stop_and_verify_all_services() {
     remaining_pids=()
     cgroup_to_check="$control_group"
     allow_absent=0
-    if [[ -n "${desk_units[$unit]:-}" ]]; then
+    if [[ -n "${desk_units[$unit]:-}" || "$unit" == agent-bridge-desk.service ]]; then
       cgroup_to_check="/system.slice/$unit"
       [[ -z "$control_group" || "$control_group" == "$cgroup_to_check" ]] || verify_ok=0
       # A merely empty manager property cannot hide a surviving cgroup.
@@ -1290,7 +1357,7 @@ stop_and_verify_all_services() {
         cgroup_path="$cgroup_root$cgroup_to_check"
         if [[ "$allow_absent" == 1 && ! -e "$cgroup_path" && ! -L "$cgroup_path" ]]; then
           : # Collected/unassigned canonical cgroup no longer exists.
-        elif [[ -n "${desk_units[$unit]:-}" && ( ! -f "$cgroup_path/cgroup.procs" || -L "$cgroup_path/cgroup.procs" ) ]]; then
+        elif [[ ( -n "${desk_units[$unit]:-}" || "$unit" == agent-bridge-desk.service ) && ( ! -f "$cgroup_path/cgroup.procs" || -L "$cgroup_path/cgroup.procs" ) ]]; then
           verify_ok=0
         elif [[ ! -d "$cgroup_path" || -L "$cgroup_path" ]]; then
           verify_ok=0
@@ -1375,19 +1442,23 @@ managed_stop_and_contain() (
     (( EUID != 0 )) || die "test root is forbidden during root execution"
     systemctl_cmd="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/bin/systemctl"
     systemd_unit_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/systemd"
+    defaults_dir="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/etc/default"
     cgroup_root="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/sys/fs/cgroup"
   else
     (( EUID == 0 )) || die "must run as root"
     systemctl_cmd="/usr/bin/systemctl"
     systemd_unit_dir="/etc/systemd/system"
+    defaults_dir="/etc/default"
     cgroup_root="/sys/fs/cgroup"
   fi
   retiring_health=0; health_relocation_source=""; health_relocation_target=""
   sqlite_fence_active=0
-  for unit in agent-bridge-desk-acp.socket agent-bridge-desk-acp@.service; do
+  for unit in agent-bridge-desk-acp.socket agent-bridge-desk-acp@.service agent-bridge-desk.service; do
     [[ ! -e "$systemd_unit_dir/$unit" && ! -L "$systemd_unit_dir/$unit" ]] ||
       die "standalone Desk socket is not supported by managed containment"
   done
+  [[ ! -e "$defaults_dir/agent-bridge-desk" && ! -L "$defaults_dir/agent-bridge-desk" ]] ||
+    die "standalone Desk configuration is not supported by managed containment"
   if stop_and_verify_all_services "$evidence_name"; then return 0; else return 1; fi
 )
 

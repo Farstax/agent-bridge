@@ -426,6 +426,7 @@ with tempfile.TemporaryDirectory() as directory:
     expect(result.fragments).not.toContain("agent-bridge-interactive.service");
     expect(result.fragments).not.toContain("agent-bridge-desk-acp.socket");
     expect(result.fragments).not.toContain("agent-bridge-desk-acp@.service");
+    expect(result.fragments).not.toContain("agent-bridge-desk.service");
     expect(result.config.match(/^unit=.*$/gm)).toEqual(["unit=agent-bridge-outward-capacity.service"]);
     expect(result.config.match(/^database=.*$/gm)).toHaveLength(1);
   });
@@ -444,20 +445,23 @@ else:
     },
   );
 
-  it.each(["clean", "native fragment", "native loaded", "native active without fragment", "capacity fragment", "capacity loaded", "capacity active without fragment", "socket fragment", "socket template fragment", "socket active without fragment", "socket instance active without fragment"])("checks outward-only fresh writer absence (%s)", (kind) => {
+  it.each(["clean", "native fragment", "native loaded", "native active without fragment", "capacity fragment", "capacity loaded", "capacity active without fragment", "socket fragment", "socket template fragment", "socket active without fragment", "socket instance active without fragment", "http fragment", "http active without fragment", "http config"])("checks outward-only fresh writer absence (%s)", (kind) => {
     const result = probe(`
 with tempfile.TemporaryDirectory() as directory:
   module.SYSTEMD_DIR = pathlib.Path(directory)
+  module.DEFAULTS_DIR = pathlib.Path(directory)
   kind = ${JSON.stringify(kind)}
   unit = ("agent-bridge-desk-acp@.service" if kind.startswith("socket template") else
           "agent-bridge-desk-acp.socket" if kind.startswith("socket") else
+          "agent-bridge-desk.service" if kind.startswith("http") else
           "agent-bridge-outward-capacity.service" if kind.startswith("capacity") else "agent-bridge-interactive.service")
   if kind.endswith(" fragment") and not kind.endswith("without fragment"):
     (module.SYSTEMD_DIR / unit).write_text("stale unit")
+  if kind == "http config": (module.DEFAULTS_DIR / "agent-bridge-desk").write_text("stale")
   def fake_systemctl(*args):
     if args[0] == "list-units":
       name = ("agent-bridge-desk-acp@0-12-1000.service" if kind.startswith("socket instance") else unit)
-      return type("Result", (), {"stdout": name+" loaded active running fixture" if kind.startswith("socket") and kind.endswith("active without fragment") else ""})()
+      return type("Result", (), {"stdout": name+" loaded active running fixture" if kind.startswith(("socket","http")) and kind.endswith("active without fragment") else ""})()
     loaded = kind.endswith(" loaded") and args[1] == unit
     active = kind.endswith(" active without fragment") and args[1] == unit
     values = {"--property=LoadState": "loaded" if loaded else "not-found", "--property=ActiveState": "active" if active else "inactive"}

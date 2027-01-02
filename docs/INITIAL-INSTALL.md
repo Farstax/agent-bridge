@@ -80,46 +80,99 @@ a deliberate service restart (not an upgrade), use
 native-messaging restart helper. A service-active check verifies only the
 capacity worker, not provider access or an interactive client.
 
-### Standalone Desk socket prerequisite (inert release assets)
+### Optional standalone Desk
 
-The release includes the fixed `agent-bridge-desk-acp.socket` and
-`agent-bridge-desk-acp@.service` templates for a future explicit local Desk
-install. The current initial installer **does not register, enable or start
-them**. It refuses an existing socket or instance as a stale writer, and the
-ordinary native and managed installations are unchanged.
+The release includes inert `agent-bridge-desk-acp.socket`,
+`agent-bridge-desk-acp@.service` and `agent-bridge-desk.service` assets.
+The initial installer does **not** register or start them. After a qualified
+canonical outward-only install of an HTTP-aware release, the owner may run:
 
-A dedicated local Desk installer must prove the existing canonical outward-only
-profile and current release provenance, verify the installed deployer and
-rollout helper bytes against that immutable manifest, hold the existing
-deployment/rollout locks, and refuse unresolved handoffs or an interrupted
-rollout before registering the exact rendered pair. It must verify the
-canonical root-owned ancestor chain (not writable by non-root) of the release root,
-registered unit directory and runtime socket parent before activation; the
-ACP entry's JavaScript identity check is not a substitute for that installation
-authority. Verify effective systemd properties, no drop-ins, the root-controlled
-parent and owner-only `0600` socket before enabling. There is no public TCP ACP port or privileged
-client launcher. The fixed service runs as the existing runtime account with
-the same no-new-privileges setting as the capacity worker; this intentionally
-does not grant setuid/sudo elevation through the local Desk service. Its
-environment and database are the existing outward-only ones, including the
-configured Node binary's directory first in PATH for provider/tool children. The future Desk transport opens
-only the private AF_UNIX path.
+```bash
+sudo /usr/local/sbin/agent-bridge-deploy --enable-standalone-desk
+```
 
-Registering the pair establishes a rollback compatibility floor: target
-artifacts (including a requested older release) must contain the exact same
-manifest-bound templates and the socket-containment API marker in both hashed
-helper headers. Merely retaining the assets cannot let an older deployer or
-containment helper replace this owner. Merely including the inert assets in a release does not
-change the floor. The existing public rollout locks/fence and sentinel remain
-authoritative. The owner closes the listener before listing accepted native
-socket service instances; exact systemd unit and independent cgroup/SQLite
-containment proof are still required before backup or migration. It reopens
-only an enabled listener after verified acceptance or verified rollback and
-fence/sentinel cleanup. Ambiguous recovery leaves it closed. Optional listener
-startup failure is reported as Desk unavailable, not a reason to restore an
-already accepted database. The managed receipt and Platform transient UUID
-launch paths are not changed. Installed local Desk qualification remains
-separate from these release assets and the disposable systemd regression.
+The optional `--desk-base-path /team/desk` sets the initial URL base; the
+same action accepts `/` for the root URL, or canonical slash-separated ASCII
+letters, digits, underscores and hyphens (maximum 2,048 characters; default `/desk`). An explicit external HTTPS DNS origin is optional:
+
+```bash
+sudo /usr/local/sbin/agent-bridge-deploy --enable-standalone-desk --desk-public-origin https://desk.example.com --desk-base-path /team/desk
+```
+
+This changes browser authority only; the listener remains on 127.0.0.1.
+The owner separately configures an existing TLS proxy with the exact Host
+and Origin requirements in [Standalone Desk authentication](STANDALONE-DESK-AUTH.md).
+No proxy or TLS credentials are provisioned by this action. It accepts no
+other path, release, credential or authority overrides. Repeat the exact base
+and optional origin on retry or re-enable; a different registered value is
+refused, not silently reconfigured. After complete enabled registration the
+same root deployment owner can explicitly change browser authority:
+
+```bash
+sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-public-origin https://desk.example.com
+sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-local-only
+sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-base-path /team/desk
+```
+
+Omitted fields stay unchanged; at least one configuration option is required.
+This action verifies the active installation and exact existing registration,
+stops only HTTP (ending all browser sessions), atomically publishes the
+root-owned defaults, and starts HTTP again. The ACP listener and accepted
+Runs are not stopped. If restart fails, the new defaults remain and HTTP
+stays closed; repeat the exact configure command after resolving the failure.
+If stopping HTTP cannot be verified, no new configuration is published.
+It does not configure or remove an external TLS proxy; the owner manages that
+separately.
+It holds the existing deployment/rollout locks, verifies the successful initial
+outward-only receipt, current immutable release, installed helper cohort,
+effective runtime account/workspace/Node and absence of unresolved handoffs
+or interrupted rollout. No native or managed installation is converted.
+It reads the existing interactive installation identity as the non-root
+runtime account, without opening a root SQLite connection or running a
+migration. Its private defaults contain only the stable Desk ID, fixed
+loopback port, selected canonical base and optional HTTPS origin, owner socket, canonical workspace and configured Node.
+
+The explicit action registers the exact rendered unit files and verifies
+effective units, ownership, socket mode and owner readiness before enabling
+the HTTP wants link and then the native socket. Exact partial registrations
+can be retried; unknown files, unexpected loaded units or existing ACP
+instances cause refusal rather than adoption or cancellation. A failed first
+enable closes only the listener and HTTP service, retaining exact registration
+files for review/retry. The fixed ACP socket has no public TCP endpoint or
+privileged client launcher. Its accepted instance processes do not depend on
+the browser, HTTP service or owner socket. Ordinary HTTP restart loses browser
+sessions, not accepted Runs.
+
+See [Standalone Desk authentication](STANDALONE-DESK-AUTH.md) for pairing
+and local-only security limits. Root service state and a successful enable
+command are not installed browser/provider qualification.
+
+Registration establishes a rollback compatibility floor: target artifacts
+(including older releases) must contain the same manifest-bound unit templates,
+the compiled Desk bundle, and socket and HTTP containment markers in both
+hashed helper headers. Merely including inert assets does not change the
+floor. Rollback is limited to compatible Desk-aware releases; a two-release
+installed rollback remains to be qualified, and a pre-Desk downgrade is not
+supported while the registration exists. The existing rollout owner closes the listener and HTTP service before
+enumerating accepted ACP instances. Exact cgroup/SQLite containment remains
+required before backup or migration. The enabled listener reopens only after
+verified acceptance or verified rollback and idle-fence/sentinel cleanup; its
+weak systemd wants link starts the optional HTTP service. Ambiguous recovery
+leaves admission closed. Optional Desk startup failure is reported as Desk
+unavailable, not a reason to restore an accepted database. Installed Desk
+qualification is separate from artifact and disposable-systemd tests.
+
+To disable new Desk access without cancelling accepted Runs, the operator can
+disable and stop the listener, then stop the HTTP service without removing
+the registered fragments:
+
+```bash
+sudo systemctl disable --now agent-bridge-desk-acp.socket
+sudo systemctl stop agent-bridge-desk.service
+```
+
+The compatibility floor remains while the registration exists. Re-enable
+through the fixed deployer action, not by editing or replacing the units.
 
 ## Codex on Ubuntu with restricted user namespaces
 

@@ -400,6 +400,35 @@ async function qualifyBuiltDesk(basePath: string, width: number, managedFixture 
     await pairing(); await writeFile(fixture.release, "continue"); await pair(); await answer(revokedRun);
     assert.equal(await providerUserCount(revokedRun), 1);
 
+    // The already-qualified Send path creates implicitly. Also exercise the
+    // explicitly named Workstream controls once on the actual local browser.
+    if (!managedFixture && width === 1280) {
+      const openWorkstreams = async () => {
+        await browser.evaluate("document.querySelector('.workstream-switcher-trigger').click()");
+        await yes("!!document.querySelector('.workstream-switcher-list')", "Workstream selector");
+      };
+      await openWorkstreams();
+      await browser.evaluate("document.querySelector('.workstream-switcher-add').click()");
+      await yes("!!document.querySelector('[aria-label=\"Name this Workstream\"] input')", "explicit Workstream name dialog");
+      await browser.evaluate("document.querySelector('[aria-label=\"Name this Workstream\"] input').focus()");
+      await browser.call("Input.insertText",{text:"Browser control check"});
+      await browser.evaluate("document.querySelector('[aria-label=\"Name this Workstream\"] button[type=submit]').click()");
+      await yes("document.querySelector('.workstream-switcher-name')?.textContent==='Browser control check'", "explicitly named Workstream selected");
+      const createdId=await eventually(async()=>{const id=await selected();return id!==workstreamId?id:undefined}, "new selected Workstream identity");
+      await openWorkstreams();
+      await browser.evaluate("document.querySelector('[aria-label=\"Actions for Browser control check\"]').click()");
+      await yes("!!document.querySelector('.workstream-row-actions')", "Workstream actions");
+      await browser.evaluate("Array.from(document.querySelectorAll('.workstream-row-actions button')).find(b=>b.textContent==='Rename').click()");
+      await yes("!!document.querySelector('[aria-label=\"Rename Workstream\"] input')", "rename Workstream dialog");
+      await browser.evaluate("document.querySelector('[aria-label=\"Rename Workstream\"] input').select()");
+      await browser.call("Input.insertText",{text:"Browser control renamed"});
+      await browser.evaluate("document.querySelector('[aria-label=\"Rename Workstream\"] button[type=submit]').click()");
+      await yes("document.querySelector('.workstream-switcher-name')?.textContent==='Browser control renamed'", "renamed Workstream selected");
+      const titles=await browser.evaluate<Array<{id:string;title:string}>>(`fetch(${JSON.stringify(prefix+"/api/workstreams")}).then(r=>r.json()).then(d=>d.workstreams)`);
+      assert.ok(titles.some(item=>item.id===createdId && item.title==="Browser control renamed"));
+      assert.ok(titles.some(item=>item.id===workstreamId));
+    }
+
     // A failed sign-out request never reports success; retry uses actual host
     // authority and returns to pairing, without exposing the session cookie.
     await browser.evaluate("document.querySelector('[aria-label=\"Open settings\"]').click()");

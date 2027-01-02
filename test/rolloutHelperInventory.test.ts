@@ -34,7 +34,9 @@ import {
 afterEach(cleanupRoots);
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
-  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment", "socket enabled", "socket disabled", "socket rollback", "socket prebackup", "socket unverified", "socket partial", "socket incompatible", "socket regressed-owner", "socket reopen-failed"])("checks sole outward worker ownership (%s)", (kind) => {
+  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "standalone readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment", "socket enabled", "socket disabled", "socket rollback", "socket prebackup", "socket unverified", "socket partial", "socket incompatible", "socket regressed-owner", "socket reopen-failed", "http enabled", "http disabled", "http rollback", "http prebackup", "http unverified", "http incompatible", "http regressed-owner"])("checks sole outward worker ownership (%s)", (kind) => {
+    const http = kind.startsWith("http ");
+    if (http) kind = kind.replace("http ", "socket ");
     const fixture = createFixture();
     const worker = "agent-bridge-outward-capacity.service";
     const database = join(fixture.root, "databases", "interactive", "bridge.sqlite");
@@ -48,24 +50,33 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     writeFileSync(fragment, template.replaceAll("BRIDGE_USER", "rollout-test") + (kind === "tampered" ? "\n# changed\n" : ""));
     const socket = "agent-bridge-desk-acp.socket";
     const socketTemplate = "agent-bridge-desk-acp@.service";
+    const httpUnit = "agent-bridge-desk.service";
     if (kind.startsWith("socket ")) {
       for (const name of ["rollout-agent-bridge.sh", "agent-bridge-deploy.py"])
         copyFileSync(join(process.cwd(), "scripts", name), join(fixture.project, "scripts", name));
-      for (const name of [socket, socketTemplate]) {
+      for (const name of [socket, socketTemplate, ...(http ? [httpUnit] : [])]) {
         const content = readFileSync(join(process.cwd(), "systemd", name), "utf8");
         writeFileSync(join(fixture.project, "systemd", name), content);
         if (kind !== "socket partial" || name === socket) writeFileSync(join(dirname(fragment), name), content.replaceAll("BRIDGE_USER", "rollout-test"));
+      }
+      if (http) {
+        writeFileSync(join(fixture.envDir, "agent-bridge-desk"), "BRIDGE_DESK_ENABLED=1\n", { mode:0o600 });
+        for (const name of ["dist/desk/localAuthCli.js","dist/desk/localHost.js","desk/dist/index.html","desk/dist/THIRD-PARTY-NOTICES.txt"]) {
+          mkdirSync(dirname(join(fixture.project,name)),{recursive:true});
+          writeFileSync(join(fixture.project,name),"fixture");
+        }
+        mkdirSync(join(fixture.cgroupRoot,"system.slice"),{recursive:true});
       }
     }
     const immutable = kind === "source rollout" ? undefined : prepareImmutableRelease(fixture, fixture.previousCommit);
     if (kind === "socket regressed-owner") {
       const target = join(immutable!.releaseDir, "scripts", "agent-bridge-deploy.py");
       chmodSync(target, 0o644);
-      writeFileSync(target, readFileSync(target, "utf8").replace("# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n", ""));
+      writeFileSync(target, readFileSync(target, "utf8").replace(http ? "# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n" : "# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n", ""));
       chmodSync(target, 0o444);
     }
     if (kind === "socket incompatible") {
-      const target = join(immutable!.releaseDir, "systemd", socket);
+      const target = join(immutable!.releaseDir, "systemd", http ? httpUnit : socket);
       chmodSync(dirname(target), 0o755);
       rmSync(target);
       chmodSync(dirname(target), 0o555);
@@ -87,28 +98,68 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     }
     if (kind === "native fragment") writeFileSync(join(fixture.root, "systemd", "agent-bridge-interactive.service"), "stale native unit");
     if (kind === "native loaded" || kind === "native active without fragment") writeFileSync(fixture.stateFile, worker + "\nagent-bridge-interactive.service\n");
-    if (kind === "managed readback") {
+    if (kind === "managed readback" || kind === "standalone readback") {
       const { currentPointer, releaseDir } = immutable!;
-      const result = spawnSync("bash", ["-c", 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_inventory "$@"',
+      const standalone = kind === "standalone readback";
+      if (standalone) {
+        const shared = join(fixture.envDir, "agent-bridge-shared");
+        writeFileSync(shared, readFileSync(shared, "utf8") + "BRIDGE_ROOT_DIR=/fixture-home\nNODE_BIN=/fixture-node\n");
+      }
+      const result = spawnSync("bash", ["-c", standalone
+        ? 'set -Eeuo pipefail; source "$1"; shift; standalone_desk_inventory production-content-crawler /fixture-home /fixture-node "$@"'
+        : 'set -Eeuo pipefail; source "$1"; shift; managed_rollout_inventory "$@"',
         "bash", helperPath, currentPointer, join(dirname(currentPointer), fixture.previousCommit), releaseDir,
         "rollout-test", join(fixture.logDir, "managed-readback"), "1", worker, selectedDatabase],
-        { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root } });
-      expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain("outward worker must share the selected interactive database");
+        { encoding: "utf8", env: { ...process.env, AGENT_BRIDGE_ROLLOUT_TEST_ROOT: fixture.root,
+          ...(standalone ? { FAKE_OUTWARD_ONLY_INVENTORY: "1" } : {}) } });
+      if (standalone) {
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout.split("\0").slice(0, 4)).toEqual(["db", selectedDatabase, worker, "interactive"]);
+      } else {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("outward worker must share the selected interactive database");
+      }
       expect(actions(fixture)).not.toContain("systemctl:stop");
       return;
     }
     if (kind.startsWith("socket ")) {
       const manager = join(fixture.root, "bin/systemctl");
       const live = join(fixture.root, "socket-listening");
-      if (kind !== "socket disabled") writeFileSync(live, "");
+      const httpLive = join(fixture.root, "http-live");
+      if (kind !== "socket disabled") { writeFileSync(live, ""); if (http) writeFileSync(httpLive,""); }
       renameSync(manager, manager + ".ordinary");
       writeFileSync(manager, `#!/usr/bin/bash
 set -Eeuo pipefail
 if [[ "$1" == list-units ]]; then
   "${manager}.ordinary" "$@"
   if [[ -e "${live}" ]]; then echo "${socket} loaded active listening fixture"; else echo "${socket} loaded inactive dead fixture"; fi
+  if [[ "${http}" == true ]]; then
+    if [[ -e "${httpLive}" ]]; then echo "${httpUnit} loaded active running fixture"; else echo "${httpUnit} loaded inactive dead fixture"; fi
+  fi
   exit 0
+elif [[ "${http}" == true && "$1" == cat && "${"$"}{2:-}" == "${socketTemplate}" ]]; then
+  printf '# %s\n' "${dirname(fragment)}/${socketTemplate}"
+  cat "${dirname(fragment)}/${socketTemplate}"
+elif [[ "${http}" == true && "$1" == is-active && "${"$"}{3:-}" == "${httpUnit}" ]]; then
+  [[ -e "${httpLive}" ]]
+elif [[ "${http}" == true && "${"$"}{2:-}" == "${httpUnit}" ]]; then
+  echo "systemctl:$*" >> "${fixture.actionLog}"
+  case "$1" in
+    stop) rm -f "${httpLive}" ;;
+    show)
+      case "$3" in
+        --property=FragmentPath) echo "${dirname(fragment)}/${httpUnit}" ;;
+        --property=DropInPaths|--property=ControlGroup) echo "" ;;
+        --property=NeedDaemonReload) echo no ;;
+        --property=UnitFileState) echo enabled ;;
+        --property=ActiveState) [[ ! -e "${httpLive}" ]] && echo inactive || echo active ;;
+        --property=SubState) [[ ! -e "${httpLive}" ]] && echo dead || echo running ;;
+        --property=Result) echo success ;;
+        --property=MainPID|--property=ControlPID|--property=ExecMainCode|--property=ExecMainStatus) echo 0 ;;
+        *) exit 2 ;;
+      esac ;;
+    *) exit 2 ;;
+  esac
 elif [[ "${"$"}{2:-}" == "${socket}" ]]; then
   echo "systemctl:$*" >> "${fixture.actionLog}"
   case "$1" in
@@ -123,7 +174,8 @@ db=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
 assert db.execute("SELECT 1 FROM settings WHERE key='agent-bridge:idle-maintenance:v1'").fetchone() is None
 PY
       "${kind === "socket reopen-failed" ? "/usr/bin/false" : "/usr/bin/true"}"
-      touch "${live}" ;;
+      touch "${live}"
+      if [[ "${http}" == true ]]; then touch "${httpLive}"; echo "http-wants-start" >> "${fixture.actionLog}"; fi ;;
     show)
       case "$3" in
         --property=FragmentPath) echo "${dirname(fragment)}/${socket}" ;;
@@ -147,6 +199,7 @@ fi
     if (kind.startsWith("socket ")) {
       const log = actions(fixture);
       const live = existsSync(join(fixture.root, "socket-listening"));
+      const httpLive = existsSync(join(fixture.root,"http-live"));
       const sentinel = existsSync(join(fixture.logDir, ".rollout-in-progress"));
       if (kind === "socket partial" || kind === "socket incompatible" || kind === "socket regressed-owner") {
         expect(result.status).not.toBe(0);
@@ -157,10 +210,15 @@ fi
         expect(log).toContain("systemctl:stop " + socket);
         expect(log).not.toContain("systemctl:start " + socket);
         expect(live).toBe(false);
+        if (http) expect(httpLive).toBe(false);
         expect(sentinel).toBe(true);
       } else {
         expect(log.indexOf("systemctl:stop " + socket)).toBeGreaterThanOrEqual(0);
         expect(log.indexOf("systemctl:stop " + socket)).toBeLessThan(log.indexOf("systemctl:stop " + worker));
+        if (http) {
+          expect(log.indexOf("systemctl:stop " + httpUnit)).toBeGreaterThan(log.indexOf("systemctl:stop " + socket));
+          expect(log.indexOf("systemctl:stop " + httpUnit)).toBeLessThan(log.indexOf("systemctl:stop " + worker));
+        }
         if (kind === "socket rollback" || kind === "socket prebackup") {
           expect(result.status).not.toBe(0);
           expect(result.stdout + result.stderr).toContain(kind === "socket rollback" ? "FAILED_RESTORED" : "PRE_BACKUP_RECOVERED");
@@ -168,6 +226,10 @@ fi
         } else expect(result.status, result.stdout + result.stderr).toBe(0);
         expect(sentinel).toBe(false);
         expect(live).toBe(kind === "socket enabled" || kind === "socket rollback" || kind === "socket prebackup");
+        if (http) {
+          expect(httpLive).toBe(live);
+          expect(log.includes("http-wants-start")).toBe(live);
+        }
         if (kind !== "socket disabled") expect(log).toContain("systemctl:start " + socket);
         else expect(log).not.toContain("systemctl:start " + socket);
         if (kind === "socket reopen-failed") expect(result.stdout + result.stderr).toContain("Desk socket unavailable");

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1
+# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1
 """The single public Agent Bridge deployment command."""
 
 from __future__ import annotations
@@ -8,6 +9,7 @@ import argparse
 import ctypes
 import fcntl
 import hashlib
+import http.client
 import importlib.machinery
 import importlib.util
 import json
@@ -400,6 +402,8 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
     manifest = {**manifest, "_managed_transaction_api5": None if transaction_header is None else transaction_header.startswith(MANAGED_TRANSACTION_HEADER),
                 "_standalone_desk_socket_api1": bool(transaction_header and transaction_header.startswith(DESK_SOCKET_ROLLOUT_HEADER)
                     and deployer_header and deployer_header.startswith(DESK_SOCKET_DEPLOYER_HEADER)),
+                "_standalone_desk_http_api1": bool(transaction_header and transaction_header.startswith(DESK_HTTP_ROLLOUT_HEADER)
+                    and deployer_header and deployer_header.startswith(DESK_HTTP_DEPLOYER_HEADER)),
                 "_staging_footprint": (candidate_bytes(raw, STAGING_BLOCK_BYTES), footprint_inodes, archive.stat().st_size, raw)}
     if actual != set(expected):
         raise RuntimeError("release contents do not match the manifest")
@@ -413,6 +417,9 @@ MANAGED_TRANSACTION_HEADER = b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVEN
 DESK_SOCKET_CONTAINMENT_MARKER = b"# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n"
 DESK_SOCKET_ROLLOUT_HEADER = MANAGED_TRANSACTION_HEADER + DESK_SOCKET_CONTAINMENT_MARKER
 DESK_SOCKET_DEPLOYER_HEADER = b"#!/usr/bin/env python3\n" + DESK_SOCKET_CONTAINMENT_MARKER
+DESK_HTTP_CONTAINMENT_MARKER = b"# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n"
+DESK_HTTP_ROLLOUT_HEADER = DESK_SOCKET_ROLLOUT_HEADER + DESK_HTTP_CONTAINMENT_MARKER
+DESK_HTTP_DEPLOYER_HEADER = DESK_SOCKET_DEPLOYER_HEADER + DESK_HTTP_CONTAINMENT_MARKER
 VERIFIED_MANIFESTS: dict[str, dict] = {}
 STAGING_BLOCK_BYTES = 4096
 DEFAULT_STAGING_SAFETY_RESERVE_BYTES = 268435456  # ROLLOUT_SAFETY_RESERVE_BYTES in rollout-agent-bridge.sh
@@ -1123,7 +1130,7 @@ def validate_managed_associations(inventory: dict, profile: dict) -> None:
         raise RolloutReceiptError("invalid managed auxiliary writer")
 
 
-def verify_prior_helper_cohort(profile: dict, previous: str, *, require_installed: bool = True) -> str:
+def verify_prior_helper_cohort(profile: dict, previous: str, *, require_installed: bool = True, require_root_tree: bool = False) -> str:
     # The bootstrap staging helper is independently pinned, not refreshed from
     # release source. Release-owned helpers must match *both* config pins and
     # the exact retained old artifact, not a mixed currently installed cohort.
@@ -1136,7 +1143,7 @@ def verify_prior_helper_cohort(profile: dict, previous: str, *, require_installe
     root=stage.validate_release_root(profile["release_root"])
     prior=root/previous
     artifact = retained_provenance_digest(stage, root, previous)
-    if require_installed or os.geteuid() != 0:
+    if (require_installed or os.geteuid() != 0) and not require_root_tree:
         stage.validate_existing(prior,root,previous,artifact)
     else:
         verify_immutable_retained_release(stage,root,previous,artifact)
@@ -2292,18 +2299,37 @@ def retained_transaction_header(release: Path, commit: str, uid: int) -> bytes:
 
 
 DESK_SOCKET_UNITS = ("agent-bridge-desk-acp.socket", "agent-bridge-desk-acp@.service")
+DESK_HTTP_UNIT = "agent-bridge-desk.service"
+DESK_HTTP_ENV = Path("/etc/default/agent-bridge-desk")
+DESK_OWNER_SOCKET = Path("/run/agent-bridge-desk-owner/owner.sock")
+DESK_ACP_SOCKET = Path("/run/agent-bridge-desk-acp/acp.sock")
 DESK_SOCKET_UNIT_DIRECTORY = Path("/etc/systemd/system")
 DESK_SOCKET_RELEASE_ROOT = Path("/opt/agent-bridge/releases")
 
 
 def require_compatible_desk_socket_templates(release: Path, active: dict, installed: Path,
-                                              runtime_user: str, candidate: dict | None, uid: int) -> None:
+                                              runtime_user: str, candidate: dict | None, uid: int,
+                                              *, http: bool = False, check_installed: bool = True) -> dict[str, bytes]:
     # The existing release manifest binds immutable templates AND helper bytes.
     # The target's two capability markers are derived from the already verified
     # archive stream, not asserted by untrusted manifest fields. Identical assets
     # without a socket-aware rollback/deployment owner do not cross the floor.
     if candidate is not None and candidate.get("_standalone_desk_socket_api1") is not True:
         fail("Desk socket release compatibility floor: socket-aware deployer and rollout helper required")
+
+    if http and candidate is not None and candidate.get("_standalone_desk_http_api1") is not True:
+        fail("Desk HTTP release compatibility floor: HTTP-aware deployer and rollout helper required")
+
+    if http:
+        # Assets may legitimately change between releases. Require their
+        # presence in the independently verified manifest; only the fixed
+        # installed unit template must be byte-identical across the floor.
+        for manifest in (active,) if candidate is None else (active, candidate):
+            records = manifest.get("files", [])
+            for path in ("dist/desk/localAuthCli.js", "dist/desk/localHost.js", "desk/dist/index.html", "desk/dist/THIRD-PARTY-NOTICES.txt"):
+                matches = [record for record in records if isinstance(record, dict) and record.get("path") == path]
+                if len(matches) != 1 or matches[0].get("type", "file") != "file":
+                    fail("Desk HTTP release compatibility floor: compiled assets unavailable")
 
     def require_binding(manifest: dict, path: str, data: bytes) -> None:
         entries = manifest.get("files", [])
@@ -2313,14 +2339,15 @@ def require_compatible_desk_socket_templates(release: Path, active: dict, instal
                 or records[0].get("sha256") != hashlib.sha256(data).hexdigest()):
             fail("Desk socket release compatibility floor: exact manifest-bound files required")
 
-    for path, header in (("scripts/rollout-agent-bridge.sh", DESK_SOCKET_ROLLOUT_HEADER),
-                         ("scripts/agent-bridge-deploy.py", DESK_SOCKET_DEPLOYER_HEADER)):
+    for path, header in (("scripts/rollout-agent-bridge.sh", DESK_HTTP_ROLLOUT_HEADER if http else DESK_SOCKET_ROLLOUT_HEADER),
+                         ("scripts/agent-bridge-deploy.py", DESK_HTTP_DEPLOYER_HEADER if http else DESK_SOCKET_DEPLOYER_HEADER)):
         source = release / path
         data = read_trusted_bytes(source, uid, 4 * 1024 * 1024)
         if source.lstat().st_mode & 0o222 or not data.startswith(header):
             fail("Desk socket release compatibility floor: active helper identity unverified")
         require_binding(active, path, data)
-    for name in DESK_SOCKET_UNITS:
+    rendered = {}
+    for name in (*DESK_SOCKET_UNITS, DESK_HTTP_UNIT) if http else DESK_SOCKET_UNITS:
         path = "systemd/" + name
         source = release / path
         data = read_trusted_bytes(source, uid, 16384)
@@ -2329,15 +2356,18 @@ def require_compatible_desk_socket_templates(release: Path, active: dict, instal
         require_binding(active, path, data)
         if candidate is not None:
             require_binding(candidate, path, data)
-        fragment = read_trusted_bytes(installed / name, uid, 16384)
-        if fragment != data.replace(b"BRIDGE_USER", runtime_user.encode("ascii")):
-            fail("Desk socket registered template differs from active release")
+        expected = data.replace(b"BRIDGE_USER", runtime_user.encode("ascii"))
+        if check_installed and read_trusted_bytes(installed / name, uid, 16384) != expected:
+            fail("Desk registered template differs from active release")
+        rendered[name] = expected
+    return rendered
 
 
 def registered_desk_socket(production: bool) -> bool:
     if not production:
         return False
-    if any(os.path.lexists(DESK_SOCKET_UNIT_DIRECTORY / name) for name in DESK_SOCKET_UNITS):
+    if (os.path.lexists(DESK_HTTP_ENV) or
+            any(os.path.lexists(DESK_SOCKET_UNIT_DIRECTORY / name) for name in (*DESK_SOCKET_UNITS, DESK_HTTP_UNIT))):
         return True
     # A removed fragment can leave a listening socket or accepted instances in
     # systemd. Don't launch an older helper that would overlook those writers.
@@ -2346,14 +2376,12 @@ def registered_desk_socket(production: bool) -> bool:
                             check=True, capture_output=True, text=True)
     for line in result.stdout.splitlines():
         name = line.split()[0] if line.strip() else ""
-        if name == DESK_SOCKET_UNITS[0] or name.startswith("agent-bridge-desk-acp@"):
+        if name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT) or name.startswith("agent-bridge-desk-acp@"):
             fail("Desk socket removed-fragment authority is unverified")
     return False
 
 
-def require_desk_socket_compatibility(production: bool, candidate: dict | None = None) -> None:
-    if not registered_desk_socket(production):
-        return
+def require_standalone_desk_profile() -> dict:
     # Only the standalone fixed profile can register this optional pair.
     # The existing rollout shell subsequently proves the original install
     # receipt, effective worker identity and native-writer absence.
@@ -2366,6 +2394,13 @@ def require_desk_socket_compatibility(production: bool, candidate: dict | None =
             or profile["units"] != ["agent-bridge-outward-capacity.service"]
             or profile["databases"] != ["/var/lib/agent-bridge/interactive/bridge.sqlite"]):
         fail("Desk socket requires canonical standalone outward-only profile")
+    return profile
+
+
+def require_desk_socket_compatibility(production: bool, candidate: dict | None = None) -> None:
+    if not registered_desk_socket(production):
+        return
+    profile = require_standalone_desk_profile()
     release = profile["release_root"] / os.readlink(profile["current"])
     for directory in (DESK_SOCKET_UNIT_DIRECTORY, release, release / "systemd", release / "scripts"):
         validate_root_directory(directory)
@@ -2373,18 +2408,34 @@ def require_desk_socket_compatibility(production: bool, candidate: dict | None =
                         object_pairs_hook=no_duplicate_keys)
     if not isinstance(active, dict) or active.get("schema_version") != 1 or active.get("commit") != release.name:
         fail("Desk socket active release identity unverified")
+    http = os.path.lexists(DESK_HTTP_ENV) or os.path.lexists(DESK_SOCKET_UNIT_DIRECTORY / DESK_HTTP_UNIT)
+    if http:
+        validate_root_directory(DESK_HTTP_ENV.parent)
+        validate_desk_http_configuration(profile)
     require_compatible_desk_socket_templates(release, active, DESK_SOCKET_UNIT_DIRECTORY,
-                                            profile["values"]["runtime_user"], candidate, 0)
+                                            profile["values"]["runtime_user"], candidate, 0, http=http)
     # The registered listener must be the effective fixed unit, not a stale
     # manager snapshot or a drop-in that changes the listening address.
+    for name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT) if http else (DESK_SOCKET_UNITS[0],):
+        require_effective_desk_unit(name)
+    if http:
+        template = DESK_SOCKET_UNIT_DIRECTORY / DESK_SOCKET_UNITS[1]
+        actual = subprocess.run(["/usr/bin/systemctl", "cat", DESK_SOCKET_UNITS[1]],
+            check=True, capture_output=True, timeout=10).stdout
+        expected = b"# " + str(template).encode() + b"\n" + read_trusted_bytes(template,0,16384)
+        if actual.rstrip(b"\n") != expected.rstrip(b"\n"):
+            fail("Desk ACP instance template effective authority unverified")
+
+
+def require_effective_desk_unit(name: str) -> None:
     for property_name, expected in (
-            ("FragmentPath", str(DESK_SOCKET_UNIT_DIRECTORY / DESK_SOCKET_UNITS[0])),
+            ("FragmentPath", str(DESK_SOCKET_UNIT_DIRECTORY / name)),
             ("DropInPaths", ""), ("NeedDaemonReload", "no")):
-        actual = subprocess.run(["/usr/bin/systemctl", "show", DESK_SOCKET_UNITS[0],
+        actual = subprocess.run(["/usr/bin/systemctl", "show", name,
                                  "--property=" + property_name, "--value"],
                                 check=True, capture_output=True, text=True).stdout.strip()
         if actual != expected:
-            fail("Desk socket effective listener authority unverified")
+            fail("Desk effective unit authority unverified")
 
 
 def reopen_recovered_desk_socket(production: bool) -> None:
@@ -2406,8 +2457,402 @@ def reopen_recovered_desk_socket(production: bool) -> None:
         if subprocess.run(["/usr/bin/systemctl", "show", DESK_SOCKET_UNITS[0], "--property=SubState", "--value"],
                           check=True, capture_output=True, text=True).stdout.strip() != "listening":
             fail("Desk socket listener recovery unverified")
+        if os.path.lexists(DESK_SOCKET_UNIT_DIRECTORY / DESK_HTTP_UNIT) and subprocess.run(
+                ["/usr/bin/systemctl", "is-active", "--quiet", DESK_HTTP_UNIT], check=False).returncode:
+            print("agent-bridge-deploy: Desk HTTP unavailable after verified recovery; operator review required", file=sys.stderr)
     except Exception:
         print("agent-bridge-deploy: Desk socket unavailable after verified recovery; operator review required", file=sys.stderr)
+
+
+def valid_desk_base_path(base_path: str) -> bool:
+    # Same canonical segment grammar as Desk localAuth.ts; never decode paths
+    # or interpolate an arbitrary URL/environment value into root defaults.
+    # Bound the installed path before any registration can leave an
+    # oversized unreadable defaults file or HTTP request target.
+    return len(base_path) <= 2048 and re.fullmatch(r"/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?", base_path) is not None
+
+
+def valid_desk_public_origin(origin: str | None) -> bool:
+    if origin is None:
+        return True
+    # Match localAuth.ts exactly: canonical lowercase ASCII DNS, no IDN
+    # aliases, numeric/shorthand hosts, default port or ignored URL suffix.
+    match = re.fullmatch(r"https://([a-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?", origin)
+    if match is None:
+        return False
+    labels = match.group(1).split(".")
+    if not re.match(r"[a-z]", labels[-1]) or any(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) is None or label.startswith("xn--")
+            for label in labels):
+        return False
+    return match.group(2) is None or (int(match.group(2)) <= 65535 and int(match.group(2)) != 443)
+
+
+def render_desk_http_configuration(profile: dict, installation_id: str, base_path: str = "/desk",
+                                   public_origin: str | None = None) -> bytes:
+    if not valid_desk_base_path(base_path):
+        fail("invalid Desk base path")
+    if not valid_desk_public_origin(public_origin):
+        fail("invalid Desk public HTTPS origin")
+    account = pwd.getpwnam(profile["values"]["runtime_user"])
+    home = Path(account.pw_dir)
+    node = Path(profile["values"]["node_bin"])
+    if (account.pw_uid <= 0 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", installation_id)
+            or any(not re.fullmatch(r"/[A-Za-z0-9._/-]+", str(path)) or path.resolve(strict=True) != path
+                   for path in (home, node)) or not home.is_dir() or not node.is_file()):
+        fail("Desk runtime configuration is unverified")
+    # Exactly these nonsecret fields. Do not load shared/provider/messaging
+    # defaults into the browser-facing service.
+    origin_line = f"BRIDGE_DESK_PUBLIC_ORIGIN={public_origin}\n" if public_origin is not None else ""
+    return (f"BRIDGE_DESK_ENABLED=1\nBRIDGE_DESK_INSTALLATION_ID={installation_id}\n"
+            f"BRIDGE_DESK_BASE_PATH={base_path}\n{origin_line}BRIDGE_DESK_PORT=8765\nBRIDGE_DESK_SOCKET={DESK_OWNER_SOCKET}\n"
+            f"BRIDGE_ROOT_DIR={home}\nNODE_BIN={node}\n").encode()
+
+
+def validate_desk_http_configuration(profile: dict) -> tuple[str, str, str | None, bytes]:
+    data = read_trusted_bytes(DESK_HTTP_ENV, 0, 16384, private=True)
+    ids = re.findall(rb"(?m)^BRIDGE_DESK_INSTALLATION_ID=([A-Za-z0-9_-]{1,128})$", data)
+    base_paths = re.findall(rb"(?m)^BRIDGE_DESK_BASE_PATH=(/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?)$", data)
+    public_origins = re.findall(rb"(?m)^BRIDGE_DESK_PUBLIC_ORIGIN=(https://[a-z0-9.:-]+)$", data)
+    if (len(ids) != 1 or len(base_paths) != 1 or len(public_origins) > 1
+            or data != render_desk_http_configuration(profile, ids[0].decode("ascii"), base_paths[0].decode("ascii"),
+                                                       public_origins[0].decode("ascii") if public_origins else None)):
+        fail("Desk registered configuration differs from fixed runtime profile")
+    return (ids[0].decode("ascii"), base_paths[0].decode("ascii"),
+            public_origins[0].decode("ascii") if public_origins else None, data)
+
+
+def require_exact_desk_file(path: Path, content: bytes, mode: int, uid: int) -> None:
+    if os.path.lexists(path):
+        if (read_trusted_bytes(path, uid, 16384, private=mode==0o600) != content
+                or stat.S_IMODE(path.lstat().st_mode) != mode):
+            fail("Desk registration has unexpected existing bytes or permissions")
+
+
+def publish_desk_file(path: Path, content: bytes, mode: int, uid: int = 0) -> None:
+    require_exact_desk_file(path, content, mode, uid)
+    if os.path.lexists(path):
+        # A preceding attempt may have died after rename but before the
+        # directory durability barrier; exact retry completes that barrier.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try: os.fsync(fd)
+        finally: os.close(fd)
+        fsync_directory(path.parent)
+        return
+    descriptor, name = tempfile.mkstemp(prefix=".desk-registration-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), mode)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Only the fixed root-owned parent and locked installation owner may
+        # publish. Recheck an unexpected name instead of overwriting it.
+        require_exact_desk_file(path, content, mode, uid)
+        if not os.path.lexists(path):
+            os.replace(temporary, path)
+            fsync_directory(path.parent)
+        if not os.path.lexists(path):
+            fail("Desk registration disappeared before readback")
+        require_exact_desk_file(path, content, mode, uid)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def require_desk_registration_inventory(paths: dict[Path, tuple[bytes, int]]) -> None:
+    complete = all(os.path.lexists(path) for path in paths)
+    result = subprocess.run(["/usr/bin/systemctl", "list-units", "--all", "--type=service,socket",
+                             "--plain", "--full", "--no-legend", "--no-pager"],
+                            check=True, capture_output=True, text=True, timeout=10)
+    for row in result.stdout.splitlines():
+        name = row.split()[0] if row.strip() else ""
+        if name.startswith(("agent-bridge-desk-acp@", "agent-bridge-desk-acp-")):
+            fail("Desk registration requires existing ACP instances to finish first")
+        if name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT) and not complete:
+            fail("Desk incomplete registration has a loaded unit; operator review required")
+
+
+def require_standalone_inventory(profile: dict, release: Path) -> None:
+    helper = managed_inventory_source(release)
+    log_dir = Path(profile["values"]["log_dir"])
+    validate_root_directory(log_dir)
+    if stat.S_IMODE(log_dir.lstat().st_mode) & 0o077:
+        fail("Desk private rollout inventory directory is unsafe")
+    account = pwd.getpwnam(profile["values"]["runtime_user"])
+    with tempfile.TemporaryDirectory(prefix=".desk-inventory-", dir=log_dir) as scratch:
+        result = subprocess.run(["/usr/bin/bash", "-c",
+            'set -Eeuo pipefail; source "$1"; shift; standalone_desk_inventory "$@"',
+            "bash", str(helper), profile["values"]["environment"], account.pw_dir, profile["values"]["node_bin"],
+            str(profile["current"]), str(release), str(release),
+            profile["values"]["runtime_user"], str(Path(scratch)/"evidence"),
+            str(len(profile["units"])), *profile["units"], *profile["databases"]],
+            env={"PATH":"/usr/bin:/bin", "LANG":"C.UTF-8"}, capture_output=True, timeout=60, check=False)
+    if result.returncode or not 0 < len(result.stdout) <= TRANSACTION_MAX_BYTES:
+        fail("Desk standalone effective inventory is unverified")
+
+
+def run_desk_owner_cli(profile: dict, release: Path, command: str) -> bytes:
+    account = pwd.getpwnam(profile["values"]["runtime_user"])
+    result = subprocess.run(["/usr/sbin/runuser", "--user", account.pw_name, "--",
+        profile["values"]["node_bin"], str(release/"dist/desk/localAuthCli.js"), command],
+        cwd=release, env={"PATH":"/usr/bin:/bin", "HOME":account.pw_dir}, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=15, check=False)
+    if result.returncode or len(result.stdout) > 16384:
+        fail("Desk runtime owner verification refused")
+    return result.stdout
+
+
+def require_desk_socket_owner(path: Path, uid: int, directory_uid: int, directory_mode: int) -> None:
+    validate_root_directory(path.parent.parent)
+    directory = path.parent.lstat()
+    info = path.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != directory_uid
+            or stat.S_IMODE(directory.st_mode) != directory_mode
+            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or stat.S_IMODE(info.st_mode) != 0o600):
+        fail("Desk socket ownership or permissions are unverified")
+
+
+def require_desk_process_root(unit: str, release: Path, account) -> None:
+    def main_pid() -> str:
+        return subprocess.run(["/usr/bin/systemctl", "show", unit, "--property=MainPID", "--value"],
+                              check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+    pid = main_pid()
+    if not re.fullmatch(r"[1-9][0-9]*", pid) or int(pid) <= 1:
+        fail("Desk active runtime process unavailable")
+    process = Path("/proc")/pid
+    status = (process/"status").read_text(encoding="utf-8")
+    for key, expected in (("Uid", account.pw_uid), ("Gid", account.pw_gid)):
+        field = re.search(rf"(?m)^{key}:\s*([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)$", status)
+        if not field or any(int(value) != expected for value in field.groups()):
+            fail("Desk active runtime account changed")
+    if (os.readlink(process/"cwd") != str(release)
+            or f"0::/system.slice/{unit}" not in (process/"cgroup").read_text(encoding="utf-8").splitlines()
+            or (process/"cwd").stat().st_ino != release.stat().st_ino
+            or (process/"cwd").stat().st_dev != release.stat().st_dev or main_pid() != pid):
+        fail("Desk active runtime root or unit identity changed")
+
+
+def require_desk_http_ready(base_path: str, public_origin: str | None = None) -> None:
+    # Direct loopback request, never a proxy or a credential. The unpaired
+    # browser session endpoint must refuse before the owner enables boot.
+    connection = http.client.HTTPConnection("127.0.0.1", 8765, timeout=2)
+    try:
+        headers = {"Host": public_origin.removeprefix("https://")} if public_origin is not None else {}
+        connection.request("GET", base_path.rstrip("/") + "/api/auth/session", headers=headers)
+        if connection.getresponse().status != 401:
+            fail("Desk unauthenticated HTTP readiness unverified")
+    finally:
+        connection.close()
+
+
+def desk_unit_file_state(name: str) -> str:
+    state = subprocess.run(["/usr/bin/systemctl", "show", name, "--property=UnitFileState", "--value"],
+                           check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+    if state not in ("enabled", "disabled"):
+        fail("Desk unit enablement unverified")
+    return state
+
+
+def wait_registered_desk_http(profile: dict, release: Path, base_path: str, public_origin: str | None) -> None:
+    account = pwd.getpwnam(profile["values"]["runtime_user"])
+    deadline = time.monotonic()+30
+    while True:
+        try:
+            require_desk_socket_owner(DESK_OWNER_SOCKET, account.pw_uid, account.pw_uid, 0o700)
+            sessions = json.loads(run_desk_owner_cli(profile, release, "sessions"))
+            if not isinstance(sessions,list): fail("Desk owner socket readback unverified")
+            require_desk_process_root(DESK_HTTP_UNIT, release, account)
+            require_desk_http_ready(base_path, public_origin)
+            break
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+            if time.monotonic() >= deadline: fail("Desk HTTP readiness unverified; retain exact registration for retry")
+            time.sleep(0.25)
+
+
+def start_registered_desk(profile: dict, release: Path, base_path: str, public_origin: str | None = None) -> None:
+    was_enabled = desk_unit_file_state(DESK_SOCKET_UNITS[0]) == "enabled"
+    desk_unit_file_state(DESK_HTTP_UNIT)
+    try:
+        # Weak socket wants link first; persistent socket boot intent last.
+        # No service restart or cancellation of an accepted ACP instance.
+        subprocess.run(["/usr/bin/systemctl", "start", DESK_SOCKET_UNITS[0]], check=True, timeout=30)
+        account = pwd.getpwnam(profile["values"]["runtime_user"])
+        require_desk_socket_owner(DESK_ACP_SOCKET, account.pw_uid, 0, 0o755)
+        subprocess.run(["/usr/bin/systemctl", "start", DESK_HTTP_UNIT], check=True, timeout=30)
+        wait_registered_desk_http(profile, release, base_path, public_origin)
+        subprocess.run(["/usr/bin/systemctl", "enable", DESK_HTTP_UNIT], check=True, timeout=30)
+        subprocess.run(["/usr/bin/systemctl", "enable", DESK_SOCKET_UNITS[0]], check=True, timeout=30)
+        for name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT):
+            if desk_unit_file_state(name) != "enabled":
+                fail("Desk enablement readback unverified")
+        for name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT):
+            if subprocess.run(["/usr/bin/systemctl", "is-active", "--quiet", name], check=False, timeout=10).returncode:
+                fail("Desk service readiness changed during enablement")
+    except Exception:
+        # Preserve verified registration bytes for exact retry. On a first
+        # opt-in failure, close new admission and HTTP only; never stop an
+        # accepted ACP instance or undo an already enabled owner's intent.
+        if not was_enabled:
+            for args in (("disable", DESK_SOCKET_UNITS[0]), ("stop", DESK_SOCKET_UNITS[0]), ("stop", DESK_HTTP_UNIT)):
+                try:
+                    if subprocess.run(["/usr/bin/systemctl", *args], check=False, timeout=30).returncode:
+                        print("agent-bridge-deploy: Desk optional service cleanup unverified; operator review required", file=sys.stderr)
+                except Exception:
+                    print("agent-bridge-deploy: Desk optional service cleanup unverified; operator review required", file=sys.stderr)
+        raise
+
+
+def desk_systemd_property(name: str, property_name: str) -> str:
+    return subprocess.run(["/usr/bin/systemctl", "show", name, "--property=" + property_name, "--value"],
+                          check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+
+
+def stop_registered_desk_http() -> None:
+    # Close session and transport authority before publishing a different
+    # durable origin. An interrupted owner cannot leave the old HTTP session
+    # active against a new config; the independent ACP listener is untouched.
+    subprocess.run(["/usr/bin/systemctl", "stop", DESK_HTTP_UNIT], check=True, timeout=30)
+    if (any(desk_systemd_property(DESK_HTTP_UNIT, key) != expected for key, expected in
+            (("ActiveState", "inactive"), ("SubState", "dead"), ("MainPID", "0"), ("ControlPID", "0")))
+            or os.path.lexists(DESK_OWNER_SOCKET)):
+        fail("Desk HTTP stop unverified; configuration was not reopened")
+
+
+def replace_desk_configuration(previous: bytes, content: bytes) -> None:
+    # Only this fixed root-private name may be replaced. Existing registration
+    # must remain exact; never repair a missing, symlinked or foreign file.
+    path = DESK_HTTP_ENV
+    if not os.path.lexists(path):
+        fail("Desk registered configuration missing")
+    require_exact_desk_file(path, previous, 0o600, 0)
+    if content == previous:
+        publish_desk_file(path, previous, 0o600)
+        return
+    descriptor, name = tempfile.mkstemp(prefix=".desk-configuration-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not os.path.lexists(path):
+            fail("Desk registered configuration disappeared")
+        require_exact_desk_file(path, previous, 0o600, 0)
+        os.replace(temporary, path)
+        fsync_directory(path.parent)
+        require_exact_desk_file(path, content, 0o600, 0)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def configure_registered_desk(profile: dict, release: Path, paths: dict[Path, tuple[bytes, int]],
+                              installation_id: str, base_path: str | None, public_origin: str | None,
+                              local_only: bool) -> tuple[str, str | None]:
+    # Caller already holds the same deployment/rollout locks and proved the
+    # accepted immutable release. Do not use the initial registration
+    # inventory guard here: existing ACP instances are valid and survive.
+    if not all(os.path.lexists(path) for path in (*paths, DESK_HTTP_ENV)):
+        fail("Desk configuration requires complete registered units and defaults")
+    old_id, old_base, old_origin, previous = validate_desk_http_configuration(profile)
+    if old_id != installation_id:
+        fail("Desk registered installation identity changed")
+    require_exact_desk_file(DESK_HTTP_ENV, previous, 0o600, 0)
+    for path, (content, mode) in paths.items():
+        require_exact_desk_file(path, content, mode, 0)
+    require_desk_socket_compatibility(True)
+    if any(desk_unit_file_state(name) != "enabled" for name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT)):
+        fail("Desk configuration requires complete enabled registration")
+    if desk_systemd_property(DESK_SOCKET_UNITS[0], "SubState") != "listening":
+        fail("Desk ACP listener unavailable")
+    account = pwd.getpwnam(profile["values"]["runtime_user"])
+    require_desk_socket_owner(DESK_ACP_SOCKET, account.pw_uid, 0, 0o755)
+    if desk_systemd_property(DESK_HTTP_UNIT, "ActiveState") == "active":
+        require_desk_process_root(DESK_HTTP_UNIT, release, account)
+        require_desk_socket_owner(DESK_OWNER_SOCKET, account.pw_uid, account.pw_uid, 0o700)
+    desired_base = old_base if base_path is None else base_path
+    desired_origin = None if local_only else (old_origin if public_origin is None else public_origin)
+    content = render_desk_http_configuration(profile, installation_id, desired_base, desired_origin)
+    stop_registered_desk_http()
+    # New bytes remain durable for retry after failure or owner interruption.
+    # Do not re-start the previous authority or stop any ACP work.
+    try:
+        replace_desk_configuration(previous, content)
+        subprocess.run(["/usr/bin/systemctl", "start", DESK_HTTP_UNIT], check=True, timeout=30)
+        wait_registered_desk_http(profile, release, desired_base, desired_origin)
+    except Exception:
+        try:
+            stop_registered_desk_http()
+        except Exception:
+            print("agent-bridge-deploy: Desk HTTP cleanup unverified; operator review required", file=sys.stderr)
+        raise
+    return desired_base, desired_origin
+
+
+def enable_standalone_desk(base_path: str | None = "/desk", public_origin: str | None = None,
+                           *, configure: bool = False, local_only: bool = False) -> str:
+    if base_path is not None and not valid_desk_base_path(base_path):
+        fail("invalid Desk base path")
+    if not valid_desk_public_origin(public_origin):
+        fail("invalid Desk public HTTPS origin")
+    if configure and base_path is None and public_origin is None and not local_only:
+        fail("requires an explicit Desk configuration change")
+    if local_only and (not configure or public_origin is not None):
+        fail("conflicting Desk origin options")
+    if os.geteuid() != 0 or Path(__file__).absolute() != Path("/usr/local/sbin/agent-bridge-deploy"):
+        fail("Desk enablement requires the installed root deployment owner")
+    validate_root_directory(Path(__file__).parent)
+    validate_private_helper(Path(__file__))
+    with _deployment_lock_descriptor(DEPLOY_LOCK, True, blocking=False) as deploy_fd, \
+         _deployment_lock_descriptor(ROLLOUT_LOCK, True, blocking=False) as rollout_fd:
+        locked = ((DEPLOY_LOCK, deploy_fd), (ROLLOUT_LOCK, rollout_fd))
+        require_rollout_lock_identity(ROLLOUT_CONFIG.parent, locked, 0)
+        for _, fd in locked: require_held_flock(fd)
+        profile = require_standalone_desk_profile()
+        require_quiescent_handoffs(True)
+        require_sentinel_absent(rollout_sentinel(True))
+        commit = os.readlink(profile["current"])
+        if not SHA.fullmatch(commit) or not release_health_readback(commit):
+            fail("Desk requires an accepted healthy immutable release")
+        verify_prior_helper_cohort(profile, commit, require_root_tree=True)
+        release = profile["release_root"]/commit
+        # The installed root bootstrap pair must be the active manifest's bytes.
+        if (digest(Path(__file__)) != digest(release/"scripts/agent-bridge-deploy.py")
+                or digest(RELEASE_STAGE_HELPER) != digest(release/"scripts/release-stage.py")):
+            fail("Desk installed deployment bootstrap cohort mismatch")
+        require_standalone_inventory(profile, release)
+        require_desk_process_root(profile["units"][0], release, pwd.getpwnam(profile["values"]["runtime_user"]))
+        active = json.loads(read_trusted_bytes(release/"manifest.json", 0, 64*1024*1024), object_pairs_hook=no_duplicate_keys)
+        if not isinstance(active, dict) or active.get("commit") != commit or active.get("schema_version") != 1:
+            fail("Desk active release manifest unverified")
+        rendered = require_compatible_desk_socket_templates(release, active, DESK_SOCKET_UNIT_DIRECTORY,
+            profile["values"]["runtime_user"], None, 0, http=True, check_installed=False)
+        validate_root_directory(DESK_SOCKET_UNIT_DIRECTORY)
+        validate_root_directory(DESK_HTTP_ENV.parent)
+        installation_id = run_desk_owner_cli(profile, release, "installation-id").decode("ascii").rstrip("\n")
+        paths = {DESK_SOCKET_UNIT_DIRECTORY/name:(data,0o644) for name,data in rendered.items()}
+        if not configure:
+            base_path = "/desk" if base_path is None else base_path
+            paths[DESK_HTTP_ENV] = (render_desk_http_configuration(profile, installation_id, base_path, public_origin),0o600)
+            for path,(content,mode) in paths.items():
+                require_exact_desk_file(path, content, mode, 0)
+            require_desk_registration_inventory(paths)
+        require_rollout_lock_identity(ROLLOUT_CONFIG.parent, locked, 0)
+        for _, fd in locked: require_held_flock(fd)
+        if os.readlink(profile["current"]) != commit or digest(ROLLOUT_CONFIG) != profile["configSha256"]:
+            fail("Desk activation authority changed")
+        require_sentinel_absent(rollout_sentinel(True))
+        if configure:
+            base_path, public_origin = configure_registered_desk(profile, release, paths, installation_id,
+                                                                 base_path, public_origin, local_only)
+            return "Standalone Desk configured at " + (public_origin or "http://127.0.0.1:8765") + base_path
+        for path,(content,mode) in paths.items():
+            publish_desk_file(path, content, mode)
+        subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True, timeout=30)
+        require_desk_socket_compatibility(True)
+        start_registered_desk(profile, release, base_path, public_origin)
+        return "Standalone Desk enabled at " + (public_origin or "http://127.0.0.1:8765") + base_path
 
 
 def retained_prior_supports_managed_transaction() -> bool:
@@ -4836,6 +5281,11 @@ def run_guest_transaction(
 def main() -> int:
     parser = argparse.ArgumentParser(prog="agent-bridge-deploy")
     parser.add_argument("--release", type=Path)
+    parser.add_argument("--enable-standalone-desk", action="store_true", help="Enable local Desk on the verified standalone outward-only installation")
+    parser.add_argument("--configure-standalone-desk", action="store_true", help="Change the fully registered Desk browser authority without stopping ACP")
+    parser.add_argument("--desk-local-only", action="store_true", help="Restore loopback HTTP authority; requires --configure-standalone-desk")
+    parser.add_argument("--desk-base-path", help="Standalone Desk base path (default /desk initially; preserve if omitted during configuration)")
+    parser.add_argument("--desk-public-origin", help="Standalone Desk external HTTPS DNS origin (optional; preserve if omitted during configuration)")
     parser.add_argument("--approval", type=Path)
     parser.add_argument("--owner-request", type=Path)
     parser.add_argument("--validate-only", action="store_true", help=argparse.SUPPRESS)
@@ -4857,6 +5307,30 @@ def main() -> int:
     if args.approval is not None and args.owner_request is not None:
         parser.error("provide at most one of --approval or --owner-request")
     reject_root_test_overrides()
+    desk_action = args.enable_standalone_desk or args.configure_standalone_desk
+    if args.desk_base_path is not None and not desk_action:
+        parser.error("--desk-base-path requires --enable-standalone-desk or --configure-standalone-desk")
+    if args.desk_public_origin is not None and not desk_action:
+        parser.error("--desk-public-origin requires --enable-standalone-desk or --configure-standalone-desk")
+    if args.desk_local_only and not args.configure_standalone_desk:
+        parser.error("--desk-local-only requires --configure-standalone-desk")
+    if desk_action:
+        if args.enable_standalone_desk and args.configure_standalone_desk:
+            parser.error("provide exactly one Desk action")
+        if args.desk_local_only and args.desk_public_origin is not None:
+            parser.error("conflicting Desk origin options")
+        base_path = args.desk_base_path
+        if args.configure_standalone_desk and base_path is None and args.desk_public_origin is None and not args.desk_local_only:
+            parser.error("requires an explicit Desk configuration change")
+        if base_path is not None and not valid_desk_base_path(base_path):
+            parser.error("invalid Desk base path")
+        if not valid_desk_public_origin(args.desk_public_origin):
+            parser.error("invalid Desk public HTTPS origin")
+        if any(value is not None and value is not False for key,value in vars(args).items()
+               if key not in ("enable_standalone_desk", "configure_standalone_desk", "desk_local_only", "desk_base_path", "desk_public_origin")):
+            parser.error("Desk action accepts no release or authority overrides")
+        print(enable_standalone_desk(base_path, args.desk_public_origin, configure=args.configure_standalone_desk, local_only=args.desk_local_only))
+        return 0
     if args.guest_profile:
         if (args.handoff or args.internal_worker or args.validate_only or args.approval
                 or args.owner_request or args.handoff_id or args.resume_pending
