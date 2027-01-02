@@ -60,6 +60,17 @@ function namedDeskUnit(): boolean {
   return deskCgroup().some(line =>
     /\/agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service(?:\/|$)/.test(line));
 }
+function namedStandaloneSocketUnit(): boolean {
+  const groups = deskCgroup();
+  // A new systemd peer format or unexpected slice cannot silently select the
+  // generic legacy launcher. The containment owner knows only exact units
+  // in the unified system.slice; refuse an unrecognized socket scope.
+  if (!groups.some(line => line.includes("/agent-bridge-desk-acp@"))) return false;
+  if (!groups.some(line => /^0::\/system\.slice\/agent-bridge-desk-acp@[0-9][0-9_-]*(?:-unknown)?\.service$/.test(line))) {
+    refuseManagedLaunch();
+  }
+  return true;
+}
 function refuseManagedLaunch(): never {
   console.error("DESK_ACP_FAILURE=workspace_rollout_in_progress");
   process.exit(75);
@@ -98,10 +109,9 @@ function privateProbeInput(): boolean {
   } catch { return false; }
 }
 
-function isProtectedProbeRoot(commit: string): boolean {
+function isProtectedProbeRoot(commit: string, pointer = join(dirname(releaseRoot), "current")): boolean {
   try {
-    const parent = dirname(releaseRoot);
-    const pointer = join(parent, "current");
+    const parent = dirname(pointer);
     const directory = lstatSync(parent);
     const link = lstatSync(pointer);
     return basename(releaseRoot) === commit && cwdIsLoadedDirectory()
@@ -112,8 +122,9 @@ function isProtectedProbeRoot(commit: string): boolean {
 }
 
 // A raw MCP descendant can share the service cgroup while running from its
-// workspace cwd. Only the fixed managed launcher starts in the loaded tree.
-const managedLaunch = expectedGeneration !== undefined || (namedDeskUnit() && cwdIsLoadedDirectory());
+// workspace cwd. Only the fixed launchers start in the loaded tree.
+const socketLaunch = namedStandaloneSocketUnit() && (expectedGeneration !== undefined || cwdIsLoadedDirectory());
+const managedLaunch = expectedGeneration !== undefined || (namedDeskUnit() && cwdIsLoadedDirectory()) || socketLaunch;
 const initializeOnly = expectedGeneration !== undefined && privateProbeInput();
 const verifying = initializeOnly ? currentPrivateProbeRollout() : null;
 if (initializeOnly && (process.geteuid?.() === 0 || !verifying || expectedGeneration !== verifying.fingerprint
@@ -125,7 +136,12 @@ if (managedLaunch && !initializeOnly && (!generation || (expectedGeneration === 
 
 // A verifying receipt permits either exact root; an earlier recovery
 // phase permits only the previous root. No ordinary admission is granted.
-const activeCommit = initializeOnly ? basename(releaseRoot) : generation?.activeCommit;
+if (socketLaunch && (initializeOnly || process.geteuid?.() === 0 || expectedGeneration !== "legacy" ||
+    generation?.fingerprint !== "legacy" || generation.activeCommit !== null ||
+    process.env.BRIDGE_CURRENT_RELEASE_DIR !== "/opt/agent-bridge/releases/current" ||
+    process.env.DB_PATH !== "/var/lib/agent-bridge/interactive/bridge.sqlite")) refuseManagedLaunch();
+
+const activeCommit = initializeOnly || socketLaunch ? basename(releaseRoot) : generation?.activeCommit;
 if (verifying && (!activeCommit || !(activeCommit === verifying.candidateCommit || activeCommit === verifying.previousCommit)
   || !isProtectedProbeRoot(activeCommit))) refuseManagedLaunch();
 
@@ -134,7 +150,10 @@ try {
   if (realpathSync(entryPath) === entryPath) {
     const identity = readInstalledReleaseIdentity(releaseRoot, activeCommit ? entryPath : undefined);
     if (activeCommit && (!identity || identity.commit !== activeCommit ||
-      (!initializeOnly && !isActualManagedRoot(activeCommit)))) refuseManagedLaunch();
+      (socketLaunch ? !isProtectedProbeRoot(activeCommit, "/opt/agent-bridge/releases/current") ||
+          [releaseRoot, entryPath, join(releaseRoot, "manifest.json"), join(releaseRoot, "package.json")]
+            .some(path => (lstatSync(path).mode & 0o222) !== 0)
+        : !initializeOnly && !isActualManagedRoot(activeCommit)))) refuseManagedLaunch();
     // Do not report guest flat-path identity as immutable external evidence.
     if (identity && basename(releaseRoot) === identity.commit) releaseIdentity = identity;
   } else if (activeCommit) refuseManagedLaunch();

@@ -96,15 +96,16 @@ describe("CI qualification ownership policy", () => {
     expect(disposable.with.name).toContain("agent-bridge-guest-qualification-");
   });
 
-  it("keeps hosted PR CI at the two-worker default because four workers failed 2 of 5 exact-SHA runs (#1318)", () => {
+  it("keeps ordinary PR and full release CI at the two-worker default because four workers failed 2 of 5 exact-SHA runs (#1318)", () => {
     const ci = readFixtureFile(".github/workflows/ci.yml");
     const releaseArtifact = readFixtureFile(".github/workflows/release-artifact.yml");
-    const qualifyLocal = readFixtureFile("scripts/qualify-local.sh");
     const vitest = readFixtureFile("vitest.config.ts");
 
     expect(ci).not.toContain("AGENT_BRIDGE_TEST_MAX_WORKERS");
     expect(releaseArtifact).not.toContain("AGENT_BRIDGE_TEST_MAX_WORKERS");
-    expect(qualifyLocal).not.toContain("--maxWorkers");
+    // ciSharding.test.ts executes the shared gate and pins the exact npm
+    // calls: ordinary/all retain this default; only the shared-systemd
+    // nspawn scope serializes to one worker to isolate containment fixtures.
     expect(vitest).toMatch(/maxWorkers:\s*2,/);
   });
 

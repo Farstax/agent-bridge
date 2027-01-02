@@ -1069,6 +1069,8 @@ with m._deployment_lock_descriptor(m.DEPLOY_LOCK,False) as deploy_fd:
                 m.handoff_unit_is_active=lambda *_:False
                 original_run=m.subprocess.run
                 def observed_launch(argv,*args,**kwargs):
+                    if argv[:2]==["/usr/bin/systemctl","list-units"]:
+                        return subprocess.CompletedProcess(argv,0,stdout="")
                     if argv[0]==m.SYSTEMD_RUN:
                         assert str(archive) in argv and "--approval" not in argv and "--owner-request" not in argv
                         return subprocess.CompletedProcess(argv,0)
@@ -2233,6 +2235,9 @@ def bound(helper,path,sha,production):
     calls.append("bound")
     return ["--max-archive-bytes","123"]
 def run(command,**options):
+    if command[:2]==["/usr/bin/systemctl","list-units"]:
+        assert calls==["validated"] and options["check"] and options["capture_output"]
+        return m.subprocess.CompletedProcess(command,0,stdout="")
     assert calls==["validated","admitted","bound"]
     assert command==["/usr/bin/python3",str(stage),"--archive",str(archive),
         "--release-root",str(release),"--expected-commit",commit,"--archive-sha256",artifact,
@@ -3097,4 +3102,224 @@ sys.exit(3)
     expect(result.status, result.stdout + result.stderr).toBe(3);
     expect(finished, "guest entry returned while a descendant was still running").toBe(true);
   });
+});
+
+
+it("rejects an incompatible target before refreshing a registered Desk socket's release owner", () => {
+  const root = mkdtempSync(join(tmpdir(), "bridge-socket-floor-"));
+  try {
+    // Invoke the actual manifest compatibility predicate over a rendered
+    // installed optional pair and independently hashed active/target records.
+    // Root profile/path validation remains with the production entry point.
+    const result = spawnSync("python3", ["-I", "-B", "-c", String.raw`
+import hashlib, importlib.util, os, pathlib, sys
+spec=importlib.util.spec_from_file_location("deployer", sys.argv[1])
+m=importlib.util.module_from_spec(spec); sys.modules[spec.name]=m; spec.loader.exec_module(m)
+root=pathlib.Path(sys.argv[2]); source=root/"release"; installed=root/"units"
+(source/"systemd").mkdir(parents=True); installed.mkdir()
+names=("agent-bridge-desk-acp.socket","agent-bridge-desk-acp@.service")
+records=[]
+for name in names:
+    path="systemd/"+name
+    data=b"User=BRIDGE_USER\n"
+    (source/path).write_bytes(data)
+    (source/path).chmod(0o444)
+    (installed/name).write_bytes(data.replace(b"BRIDGE_USER",b"fixture"))
+    records.append(dict(path=path,size=len(data),sha256=hashlib.sha256(data).hexdigest()))
+(source/"scripts").mkdir()
+for name in ("rollout-agent-bridge.sh","agent-bridge-deploy.py"):
+    path="scripts/"+name; data=pathlib.Path(sys.argv[1]).with_name(name).read_bytes()
+    (source/path).write_bytes(data); (source/path).chmod(0o444)
+    records.append(dict(path=path,size=len(data),sha256=hashlib.sha256(data).hexdigest()))
+active=dict(schema_version=1,commit="a"*40,files=records)
+candidate=dict(schema_version=1,commit="b"*40,files=records, _standalone_desk_socket_api1=True)
+def check(target):
+    m.require_compatible_desk_socket_templates(source,active,installed,"fixture",target,os.getuid())
+check(candidate)
+for bad in [dict(candidate,files=[]), dict(candidate,files=records[:1]),
+            dict(candidate,files=[dict(records[0],sha256="0"*64),*records[1:]]),
+            dict(candidate,_standalone_desk_socket_api1=False),
+            dict(candidate,_standalone_desk_socket_api1="true"),
+            {key:value for key,value in candidate.items() if key!="_standalone_desk_socket_api1"}]:
+    try: check(bad)
+    except RuntimeError: pass
+    else: raise AssertionError("incompatible release accepted")
+owner=source/"scripts/agent-bridge-deploy.py"
+original=owner.read_bytes(); record=next(entry for entry in records if entry["path"]=="scripts/agent-bridge-deploy.py")
+old_record=dict(record)
+marker=b"# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n"
+data=original.replace(marker,b"",1)
+owner.chmod(0o644);owner.write_bytes(data);owner.chmod(0o444)
+record.update(size=len(data),sha256=hashlib.sha256(data).hexdigest())
+try: check(candidate)
+except RuntimeError: pass
+else: raise AssertionError("active manifest-bound but regressed owner accepted")
+owner.chmod(0o644);owner.write_bytes(original);owner.chmod(0o444);record.update(old_record)
+(installed/names[1]).write_text("different")
+try: check(candidate)
+except RuntimeError: pass
+else: raise AssertionError("changed installed template accepted")
+print("exact installed and active templates required in target manifest")
+`, DEPLOYER, root], { encoding: "utf8" });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout).toContain("exact installed and active templates required in target manifest");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it("refuses the incompatible registered socket target before accepting, resuming, or refreshing a deployment", () => {
+  const root = mkdtempSync(join(tmpdir(), "bridge-socket-boundaries-"));
+  try {
+    const result = spawnSync("python3", ["-I", "-B", "-c", String.raw`
+import contextlib, hashlib, importlib.util, json, os, pathlib, sys
+spec=importlib.util.spec_from_file_location("deployer", sys.argv[1])
+m=importlib.util.module_from_spec(spec); sys.modules[spec.name]=m; spec.loader.exec_module(m)
+root=pathlib.Path(sys.argv[2]); uid=os.getuid()
+commit="a"*40; target="b"*40; sha="c"*64
+releases=root/"releases"; release=releases/commit; unit_dir=root/"units"
+(release/"systemd").mkdir(parents=True); unit_dir.mkdir()
+current=releases/"current"; current.symlink_to(commit)
+names=("agent-bridge-desk-acp.socket","agent-bridge-desk-acp@.service")
+records=[]
+for name in names:
+    path="systemd/"+name; data=b"User=BRIDGE_USER\n"
+    (release/path).write_bytes(data); (release/path).chmod(0o444)
+    (unit_dir/name).write_bytes(data.replace(b"BRIDGE_USER",b"fixture"))
+    records.append(dict(path=path,size=len(data),sha256=hashlib.sha256(data).hexdigest()))
+(release/"scripts").mkdir()
+for name in ("rollout-agent-bridge.sh","agent-bridge-deploy.py"):
+    path="scripts/"+name; data=pathlib.Path(sys.argv[1]).with_name(name).read_bytes()
+    (release/path).write_bytes(data); (release/path).chmod(0o444)
+    records.append(dict(path=path,size=len(data),sha256=hashlib.sha256(data).hexdigest()))
+(release/"manifest.json").write_text(json.dumps(dict(schema_version=1,commit=commit,files=records)))
+bad=dict(schema_version=1,commit=target,files=records,_standalone_desk_socket_api1=False)
+m.VERIFIED_MANIFESTS[sha]=bad
+# Map the already-proven fixed host profile to isolated files. All template
+# manifest/readback validation and actual entrypoint control flow remain real.
+m.DESK_SOCKET_UNIT_DIRECTORY=unit_dir; m.DESK_SOCKET_RELEASE_ROOT=releases
+m.ROLLOUT_CONFIG=root/"rollout.conf"
+m.os.geteuid=lambda:0
+m.reject_root_test_overrides=lambda:None
+m.validate_private_file=lambda *a:None
+m.validate_private_helper=lambda *a:None
+m.validate_root_directory=lambda *a:None
+m.verify_runtime_sudo=lambda *a:None
+m.managed_rollout_owner_present=lambda *a:False
+m.integrated_protected_owner_present=lambda:False
+m.require_existing_upgrade_current=lambda *a:None
+m.read_transaction_profile=lambda *a:dict(release_root=releases,current=current,
+    values=dict(log_dir="/var/lib/agent-bridge-rollouts",runtime_user="fixture"),
+    units=["agent-bridge-outward-capacity.service"],databases=["/var/lib/agent-bridge/interactive/bridge.sqlite"])
+actual_read=m.read_trusted_bytes
+m.read_trusted_bytes=lambda path,_uid,limit,**kw:actual_read(path,uid,limit,**kw)
+m.configured_value=lambda _,key:{"environment":"fixture","release_root":str(releases)}[key]
+m.validate_archive=lambda *a,**kw:(target,sha,None)
+m.validate_durable_handoff_manifest=lambda *a:bad
+m.handoff_deployment_lock=lambda *a:contextlib.nullcontext(None)
+handoffs=root/"handoffs"; handoffs.mkdir()
+directory=handoffs/(target+"-"+sha); directory.mkdir()
+archive=directory/"release.tar.gz"; archive.touch()
+m.handoff_root=lambda *a:handoffs
+m.secure_handoff_directory=lambda *a,**kw:None
+m.read_handoff_result=lambda *a:{"status":"accepted","targetCommit":target,"archiveSha256":sha}
+m.secure_handoff_archive=lambda *a:True
+def unexpected(*a,**kw): raise AssertionError("deployment effect or target dispatch reached before socket floor")
+for name in ["update_handoff_result","stage_handoff_installer","stage_verified_archive","refresh_privileged_helpers","handoff_unit_is_active"]:
+    setattr(m,name,unexpected)
+m.subprocess.run=unexpected
+failures=[]
+for name,invoke in [
+    ("accept",lambda:m.accept_handoff(archive,None,None)),
+    ("resume",m.resume_pending_handoff),
+    ("refresh",lambda:m._run_deployment(archive,None)),
+]:
+    try: invoke()
+    except RuntimeError as error:
+        if "Desk socket release compatibility floor" in str(error):
+            print(name+" refused before effect")
+            continue
+        failures.append((name,str(error)))
+    except Exception as error:
+        failures.append((name,str(error)))
+    else:
+        failures.append((name,"unexpected success"))
+assert not failures,failures
+# Same existing recovery owner reopens only the installed enabled listener
+# after the verified release/manifest checks, never attempts a rollback.
+starts=[]; enablement=["enabled"]; fail_start=[False]
+def manager(argv,**kw):
+    if argv[1]=="start":
+        starts.append(argv[2])
+        if fail_start[0]: raise RuntimeError("fixture listener start failure")
+        return m.subprocess.CompletedProcess(argv,0)
+    assert argv[1]=="show" and argv[2]==names[0]
+    props={"FragmentPath":str(unit_dir/names[0]),"DropInPaths":"","NeedDaemonReload":"no",
+           "UnitFileState":enablement[0],"SubState":"listening"}
+    return m.subprocess.CompletedProcess(argv,0,stdout=props[argv[3].split("=",1)[1]])
+m.subprocess.run=manager
+m.reopen_recovered_desk_socket(True)
+assert starts==[names[0]]
+enablement[0]="disabled";m.reopen_recovered_desk_socket(True)
+assert starts==[names[0]]
+enablement[0]="enabled";fail_start[0]=True;m.reopen_recovered_desk_socket(True)
+assert starts==[names[0],names[0]]
+`, DEPLOYER, root], { encoding: "utf8" });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout.trim().split("\n")).toEqual([
+      "accept refused before effect", "resume refused before effect", "refresh refused before effect",
+    ]);
+    expect(result.stderr).toContain("Desk socket unavailable after verified recovery");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it("derives both registered Desk socket helper capabilities from manifest-verified archive headers", () => {
+  const root = mkdtempSync(join(tmpdir(), "bridge-socket-archive-"));
+  try {
+    const result = spawnSync("python3", ["-I", "-B", "-c", String.raw`
+import hashlib, importlib.util, io, json, pathlib, sys, tarfile
+spec=importlib.util.spec_from_file_location("deployer",sys.argv[1])
+m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)
+root=pathlib.Path(sys.argv[2]);scripts=pathlib.Path(sys.argv[1]).parent
+stage=m.staging_module(scripts/"release-stage.py")
+rollout="scripts/rollout-agent-bridge.sh"; deployer="scripts/agent-bridge-deploy.py"
+marker=b"# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n"
+files={"package-lock.json":b"lock\n",rollout:(scripts/pathlib.Path(rollout).name).read_bytes(),
+       deployer:(scripts/pathlib.Path(deployer).name).read_bytes(),
+       **{ "systemd/"+name:(scripts.parent/"systemd"/name).read_bytes()
+           for name in ("agent-bridge-desk-acp.socket","agent-bridge-desk-acp@.service")}}
+assert files[rollout].startswith(m.MANAGED_TRANSACTION_HEADER+marker)
+assert files[deployer].startswith(b"#!/usr/bin/env python3\n"+marker)
+def verified(case, payload, manifest_payload=None):
+    # Forged caller fields cannot stand in for the verified stream.
+    bindings=payload if manifest_payload is None else manifest_payload
+    manifest=dict(schema_version=1,commit="a"*40,tree="b"*40,
+                  _standalone_desk_socket_api1=True,
+                  package_lock_sha256=hashlib.sha256(payload["package-lock.json"]).hexdigest(),
+                  files=[dict(path=name,size=len(data),sha256=hashlib.sha256(data).hexdigest()) for name,data in bindings.items()])
+    archive=root/(case+".tar.gz")
+    with tarfile.open(archive,"w:gz") as tar:
+        for name,data in [("manifest.json",json.dumps(manifest).encode()),*payload.items()]:
+            info=tarfile.TarInfo(name);info.size=len(data);tar.addfile(info,io.BytesIO(data))
+    result,_=m.verify_archive_stream(archive,stage)
+    return result
+genuine=verified("genuine",files)
+assert genuine["_standalone_desk_socket_api1"] is True and genuine["_managed_transaction_api5"] is True
+for name in (rollout,deployer):
+    for variant,data in [("missing",files[name].replace(marker,b"",1)),
+                         ("malformed",files[name].replace(marker,b"# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=0\n",1)),
+                         ("misplaced",files[name].replace(marker,b"",1)+b"\n"+marker)]:
+        payload={**files,name:data}
+        result=verified(pathlib.Path(name).stem+"-"+variant,payload)
+        assert result["_standalone_desk_socket_api1"] is False, (name,variant)
+        assert result["_managed_transaction_api5"] is True
+older={name:data.replace(marker,b"",1) for name,data in files.items() if not name.startswith("systemd/")}
+assert verified("older",older)["_standalone_desk_socket_api1"] is False
+tampered={**files,rollout:files[rollout]+b"\n# changed"}
+try: verified("tampered",tampered,files)
+except RuntimeError as error: assert "hash or size mismatch" in str(error),error
+else: raise AssertionError("unverified helper marker accepted")
+print("manifest-bound helper capability verified")
+`, DEPLOYER, root], { encoding: "utf8" });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.stdout.trim()).toBe("manifest-bound helper capability verified");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

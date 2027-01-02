@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface, type Interface } from "node:readline";
@@ -574,6 +574,16 @@ mod.syncBuiltinESMExports();`);
     function installRelease(path: string) {
       mkdirSync(path);
       cpSync("src", join(path, "src"), { recursive: true });
+      // Fixture-only DB opener redirects the fixed production name to the
+      // isolated real SQLite copy AFTER the unchanged loaded-entry guard.
+      // This must never attempt an actual production path in a test.
+      const dbModule = join(path, "src/db.ts");
+      const impression = "export function openProductionDb(dbPath: string, options: OpenDbOptions = {}): BridgeDb {";
+      const original = readFileSync(dbModule, "utf8");
+      expect(original.split(impression)).toHaveLength(2);
+      writeFileSync(dbModule, original.replace(impression, impression +
+        '\n  if (dbPath === "/var/lib/agent-bridge/interactive/bridge.sqlite") dbPath = ' +
+        JSON.stringify(join(root, "bridge.sqlite")) + ";"));
       symlinkSync(join(process.cwd(), "node_modules"), join(path, "node_modules"));
       const version = "2026.12.20-1";
       writeFileSync(join(path, "package.json"), JSON.stringify({ type: "module", version }));
@@ -587,15 +597,31 @@ mod.syncBuiltinESMExports();`);
     // UID in subprocess. Artifacts, realpaths, opened receipts and DB are real.
     writeFileSync(preload, `
 const fs = require("node:fs"), mod = require("node:module");
-const actualRead = fs.readFileSync, actualStat = fs.lstatSync;
+const actualRead = fs.readFileSync, actualStat = fs.lstatSync, actualFollow = fs.statSync, actualLink = fs.readlinkSync;
 const roots = ${JSON.stringify(root)};
+const canonicalParent = "/opt/agent-bridge/releases";
+const canonicalPointer = canonicalParent + "/current";
+const socketFixture = Boolean(process.env.BRIDGE_FIXTURE_SOCKET_UNIT);
+const fixturePointer = roots + "/current";
+const map = path => socketFixture && path === canonicalParent ? roots
+  : socketFixture && path === canonicalPointer ? fixturePointer : path;
+fs.statSync = (path,...args) => actualFollow(map(path),...args);
+fs.readlinkSync = (path,...args) => actualLink(map(path),...args);
 fs.readFileSync = (path, ...args) => path === "/proc/self/cgroup"
-  ? ${JSON.stringify("0::/system.slice/agent-bridge-desk-acp-11111111-1111-4111-8111-111111111111.service\n")} : actualRead(path,...args);
+  ? (socketFixture
+    ? "0::/" + (process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "wrong-slice" ? "other.slice/" : "system.slice/") + "agent-bridge-desk-acp@" +
+        (process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "malformed" ? "future-peer-name" :
+          process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "v255" ? "0-123-1001" : "0-1-2692_13014-1001") + ".service" +
+        (process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "nested" ? "/subscope" : "") + "\\n"
+    : ${JSON.stringify("0::/system.slice/agent-bridge-desk-acp-11111111-1111-4111-8111-111111111111.service\n")}) : actualRead(path,...args);
 fs.lstatSync = (path, ...args) => {
-  const target = path === "/opt/agent-bridge-ux" ? ${JSON.stringify(guestRoot)} : path;
+  const target = path === "/opt/agent-bridge-ux" ? ${JSON.stringify(guestRoot)} : map(path);
   const info = actualStat(target,...args);
-  if (typeof target === "string" && (target === "." || target.startsWith(roots+"/")))
+  if (typeof target === "string" && (target === "." || target === roots || target.startsWith(roots+"/"))) {
     Object.defineProperty(info,"uid",{value: typeof info.uid === "bigint" ? 0n : 0});
+    if (socketFixture && target.startsWith(roots+"/"+${JSON.stringify(commit)}))
+      Object.defineProperty(info,"mode",{value:typeof info.mode==="bigint"?info.mode & ~0o222n:info.mode & ~0o222});
+  }
   return info;
 };
 mod.syncBuiltinESMExports();
@@ -606,19 +632,24 @@ mod.syncBuiltinESMExports();
       AGENT_BRIDGE_DESK_ROLLOUT_GENERATION: expected,
       BRIDGE_CURRENT_RELEASE_DIR: join(root, "current"),
     });
-    async function refused(expected: string | undefined, path = release) {
+    const socketEnv = {
+      BRIDGE_FIXTURE_SOCKET_UNIT: "1", BRIDGE_CURRENT_RELEASE_DIR: "/opt/agent-bridge/releases/current",
+      DB_PATH: "/var/lib/agent-bridge/interactive/bridge.sqlite",
+    };
+    async function refused(expected: string | undefined, path = release, socket: boolean | "malformed" | "wrong-slice" | "nested" = false, canonical = false) {
       // Missing database is intentional: observably distinguish refusal from
       // production DB startup. The process must not even attempt open.
-      const server = startOutwardAcpProcess(join(root, "missing.sqlite"), env(expected), join(path, entry), path);
+      const server = startOutwardAcpProcess(join(root, "missing.sqlite"),
+        { ...env(expected), BRIDGE_FIXTURE_SOCKET_UNIT: typeof socket === "string" ? socket : socket ? "1" : undefined, ...(canonical ? socketEnv : {}) }, join(path, entry), path);
       try {
         expect(await once(server.child, "exit"), server.stderr()).toEqual([75, null]);
         expect(server.stderr()).toContain("DESK_ACP_FAILURE=workspace_rollout_in_progress");
         expect(server.stderr()).not.toContain("DatabaseMissingError");
       } finally { await stopProcess(server); }
     }
-    async function allowed(expected: string | undefined, path: string, externalIdentity: boolean, cwd = path) {
+    async function allowed(expected: string | undefined, path: string, externalIdentity: boolean, cwd = path, socket: boolean | "v255" = false) {
       const dbPath = join(root, "bridge.sqlite");
-      const server = startOutwardAcpProcess(dbPath, env(expected), join(path, entry), cwd);
+      const server = startOutwardAcpProcess(dbPath, { ...env(expected), ...(socket ? { ...socketEnv, BRIDGE_FIXTURE_SOCKET_UNIT: typeof socket === "string" ? socket : "1" } : {}) }, join(path, entry), cwd);
       try {
         const response = await initialize(server, 1);
         expect(response.error).toBeUndefined();
@@ -678,6 +709,26 @@ mod.syncBuiltinESMExports();
       rmSync(gate.directory, { recursive: true });
       await allowed("legacy", release, true);
       await allowed(undefined, release, true); // old named launcher during legacy floor
+      // A registered standalone socket instance cannot use the old generic
+      // legacy path with an unrelated DB or a noncanonical active pointer.
+      await refused("legacy", release, true);
+      await refused(undefined, release, true);
+      // The socket service prefix is authoritative even if a future systemd
+      // generates an instance name that this release cannot contain.
+      await refused("legacy", release, "malformed");
+      await refused(undefined, release, "malformed");
+      await refused("legacy", release, "wrong-slice");
+      await refused("legacy", release, "nested");
+      // Positive canonical launch and stale pointer refusal differ only in
+      // the trusted symlink target. The loaded entry and DB are unchanged.
+      rmSync(join(root, "current"));
+      symlinkSync(commit, join(root, "current"));
+      await allowed("legacy", release, true, release, true);
+      await allowed("legacy", release, true, release, "v255");
+      await allowed(undefined, release, true, root, true); // raw ACP descendant in valid fixed socket unit
+      rmSync(join(root, "current"));
+      symlinkSync(alternate, join(root, "current"));
+      await refused("legacy", release, true, true);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 90_000);
 
@@ -1665,3 +1716,464 @@ exec "${process.execPath}" "${join(process.cwd(), "node_modules/tsx/dist/cli.mjs
     }
   });
 });
+
+function writeSocketFixtureProvider(provider: string, loader: string): void {
+  writeFileSync(provider, `#!/usr/bin/env -S node --import ${loader}
+import { startFakeAcpStdioServer } from ${JSON.stringify(fakeAgent)};
+startFakeAcpStdioServer();
+`, { mode: 0o700 });
+}
+
+async function boundedSocketFixtureOperation<T>(operation: Promise<T>, description: string, timeoutMs = 12_000): Promise<T> {
+  const controller = new AbortController();
+  try {
+    return await Promise.race([operation, delay(timeoutMs, undefined, { signal: controller.signal })
+      .then(() => { throw new Error(description + " timed out"); })]);
+  } finally { controller.abort(); }
+}
+
+// Exercise the same shebang entry used by the hosted mechanism fixture. This
+// does not need systemd, credentials, a provider account, or a Bridge Run.
+it("starts the hosted socket fixture fake agent and reaches its bounded prompt marker", async () => {
+  const root = mkdtempSync(join(tmpdir(), "desk-socket-provider-entry-"));
+  const provider = join(root, "provider.mjs");
+  const started = join(root, "started");
+  const release = join(root, "release");
+  writeSocketFixtureProvider(provider, join(process.cwd(), "node_modules/tsx/dist/loader.mjs"));
+  const child = spawn(provider, [], {
+    cwd: root, env: { HOME: root, PATH: dirname(process.execPath) + ":/usr/bin:/bin",
+      FAKE_ACP_STARTED_FILE: started, FAKE_ACP_RELEASE_FILE: release },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+  const output = createInterface({ input: child.stdout });
+  const server: RunningOutwardAcp = { child, output, lines: output[Symbol.asyncIterator](), stderr: () => stderr };
+  try {
+    expect((await boundedSocketFixtureOperation(initialize(server, 1), "fixture initialize", 4_000)).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+    const session = (await boundedSocketFixtureOperation(newSession(server, 2, root), "fixture session/new", 4_000)).result!.sessionId!;
+    writePromptSession(server, 3, session, "WAIT_FOR_RELEASE");
+    const deadline = Date.now() + 4_000;
+    while (!existsSync(started) && Date.now() < deadline) await delay(20);
+    expect(existsSync(started), server.stderr()).toBe(true);
+    writeFileSync(release, "continue");
+    expect((await boundedSocketFixtureOperation(readThroughResponse(server, 3), "fixture prompt response", 4_000)).response.result?.stopReason).toBe("end_turn");
+  } finally {
+    await stopProcess(server);
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+const socketFixtureInstancePattern = /^agent-bridge-desk-acp@[0-9][0-9_-]*(?:-unknown)?\.service$/;
+interface StoppedSocketFixtureRecord {
+  activeState: string;
+  subState: string;
+  mainPid: string;
+  controlPid: string;
+  controlGroup: string;
+  cgroupExists: boolean;
+}
+
+function assertObservedSocketFixtureUnit(unit: string, allowed: ReadonlySet<string>): void {
+  expect(unit).toMatch(socketFixtureInstancePattern);
+  expect(allowed.has(unit), "unexpected retained socket instance").toBe(true);
+}
+
+function assertStoppedSocketFixtureRecord(unit: string, allowed: ReadonlySet<string>, record: StoppedSocketFixtureRecord): string {
+  assertObservedSocketFixtureUnit(unit, allowed);
+  // A retained failed record (e.g. ExecStartPre interrupted during stop)
+  // is not a surviving process. Match the rollout owner's terminal pairs.
+  expect(record.activeState === "inactive" && ["dead", "exited"].includes(record.subState) ||
+    record.activeState === "failed" && ["dead", "failed"].includes(record.subState)).toBe(true);
+  expect(record.mainPid).toBe("0");
+  expect(record.controlPid).toBe("0");
+  expect(record.controlGroup).toBe("");
+  expect(record.cgroupExists).toBe(false);
+  return record.activeState;
+}
+
+it("accepts only exact terminal socket fixture records with no surviving processes or cgroup", () => {
+  const unit = "agent-bridge-desk-acp@1-234-1001.service";
+  const observed = new Set([unit]);
+  const stopped = { activeState: "failed", subState: "failed", mainPid: "0", controlPid: "0", controlGroup: "", cgroupExists: false };
+  expect(assertStoppedSocketFixtureRecord(unit, observed, stopped)).toBe("failed");
+  expect(assertStoppedSocketFixtureRecord(unit, observed, { ...stopped, activeState: "inactive", subState: "dead" })).toBe("inactive");
+  expect(() => assertStoppedSocketFixtureRecord("agent-bridge-desk-acp@2-345-1001.service", observed, stopped)).toThrow();
+  const malformed = "agent-bridge-desk-acp@unexpected.service";
+  expect(() => assertStoppedSocketFixtureRecord(malformed, new Set([malformed]), stopped)).toThrow();
+  for (const changed of [
+    { activeState: "active", subState: "running" }, { subState: "running" },
+    { mainPid: "123" }, { controlPid: "456" },
+    { controlGroup: "/system.slice/" + unit }, { cgroupExists: true },
+  ]) {
+    expect(() => assertStoppedSocketFixtureRecord(unit, observed, { ...stopped, ...changed })).toThrow();
+  }
+});
+
+// Real socket transport and the existing containment owner. The isolated
+// fixture uses the raw ACP entry from a workspace cwd; installed release and
+// launch identity are tested separately. Never run on a self-hosted machine.
+it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &&
+  process.env.RUNNER_ENVIRONMENT === "github-hosted" &&
+  process.env.GITHUB_REPOSITORY === "Farstax/agent-bridge" &&
+  process.env.RUN_NSPAWN_QUALIFICATION === "1")(
+  "contains native Desk socket instances after accepted Run survives proxy death", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bridge-socket-mechanism-"));
+    const prefix = "agent-bridge-desk-acp";
+    const socketUnit = `${prefix}.socket`;
+    const serviceTemplate = `${prefix}@.service`;
+    const runDir = `/run/bridge-socket-fixture-${randomUUID().replaceAll("-", "")}`;
+    const socketPath = `${runDir}/acp.sock`;
+    const unitDir = "/run/systemd/system";
+    const uid = process.getuid!();
+    const gid = process.getgid!();
+    const dbPath = join(root, "bridge.sqlite");
+    const providerStarted = join(root, "provider-started");
+    const providerRelease = join(root, "provider-release");
+    const nodeDir = join(root, "node-bin");
+    const decoyDir = join(root, "decoy");
+    const nodeCalls = join(root, "node-calls");
+    const decoyMarker = join(root, "decoy-used");
+    const provider = join(root, "provider.mjs");
+    const hold = join(root, "hold-activation");
+    const clients: RunningOutwardAcp[] = [];
+    const rootCommand = (program: string, ...args: string[]) =>
+      execFileSync("sudo", ["-n", program, ...args], { encoding: "utf8", timeout: 10_000 });
+    const systemctl = (...args: string[]) => rootCommand("/usr/bin/systemctl", ...args);
+    const instancePattern = socketFixtureInstancePattern;
+    const instances = () => systemctl("list-units", "--all", "--type=service", "--plain", "--no-legend", "--no-pager")
+      .split("\n").map(line => line.trim().split(/\s+/)[0])
+      .filter(name => name.startsWith(prefix + "@"));
+    function show(unit: string, property: string): string {
+      return systemctl("show", unit, "--property=" + property, "--value").trim();
+    }
+    const until = async (message: string, predicate: () => boolean, timeout = 15_000) => {
+      const deadline = Date.now() + timeout;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await delay(50);
+      }
+      throw new Error(message);
+    };
+
+    const observedInstances = new Set<string>();
+    const unitPropertyEvidence = (name: string) => {
+      // AF_UNIX instance naming varies by systemd version: counter, PID, UID,
+      // and newer versions may include peer cookie and pidfd identifiers.
+      expect(name).toMatch(instancePattern);
+      const evidence = Object.fromEntries(["Transient", "TriggeredBy", "FragmentPath", "DropInPaths", "ControlGroup"]
+        .map(property => [property, show(name, property)]));
+      expect(evidence).toEqual({
+        Transient: "no", TriggeredBy: socketUnit, FragmentPath: join(unitDir, serviceTemplate),
+        DropInPaths: "", ControlGroup: "/system.slice/" + name,
+      });
+      observedInstances.add(name);
+      console.log("socket instance proof", name, JSON.stringify(evidence));
+      return evidence.ControlGroup;
+    };
+    const awaitCollection = async (allowed: ReadonlySet<string>) => {
+      const inventory = () => {
+        const remaining = instances();
+        for (const unit of remaining) assertObservedSocketFixtureUnit(unit, allowed);
+        return remaining;
+      };
+      let remaining = inventory();
+      const deadline = Date.now() + 2_000;
+      while (remaining.length && Date.now() < deadline) {
+        await delay(50);
+        remaining = inventory();
+      }
+      return remaining;
+    };
+    const assertStoppedRecord = (unit: string, allowed: ReadonlySet<string>) =>
+      assertStoppedSocketFixtureRecord(unit, allowed, {
+        activeState: show(unit, "ActiveState"), subState: show(unit, "SubState"),
+        mainPid: show(unit, "MainPID"), controlPid: show(unit, "ControlPID"),
+        controlGroup: show(unit, "ControlGroup"),
+        cgroupExists: existsSync("/sys/fs/cgroup/system.slice/" + unit),
+      });
+    // A separate proxy process stands in for Desk. Killing it closes the only
+    // client FD; the accepted systemd service has no parent-death dependency.
+    const connect = () => {
+      const child = spawn(process.execPath, ["-e", `
+        const net = require("node:net");
+        const socket = net.createConnection(process.argv[1]);
+        process.stdin.pipe(socket); socket.pipe(process.stdout);
+        socket.on("error", e => { console.error(e.code); process.exit(1); });
+        socket.on("close", () => process.exit(0));
+      `, socketPath], { stdio: ["pipe", "pipe", "pipe"] });
+      let stderr = "";
+      child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+      const output = createInterface({ input: child.stdout });
+      const client: RunningOutwardAcp = { child, output, lines: output[Symbol.asyncIterator](), stderr: () => stderr };
+      clients.push(client);
+      return client;
+    };
+    const connectionProbe = `
+      const socket = require("node:net").createConnection(process.argv[1]);
+      socket.on("error", e => { console.log(e.code); process.exit(1); });
+      socket.on("connect", () => { socket.destroy(); process.exit(0); });
+    `;
+    function readRun(conversationId: string) {
+      const db = openDb(dbPath, { databaseRole: "interactive" });
+      try {
+        return db.raw.prepare("SELECT run_id, status FROM bridge_runs WHERE chat_id = ?").all(conversationId);
+      } finally { db.close(); }
+    }
+    let fixtureStarted = false;
+    let directoryOwned = false;
+    const installedUnits: string[] = [];
+    const cleanupErrors: unknown[] = [];
+    let primaryFailure: unknown;
+    const cleanup = (operation: () => unknown) => {
+      try { operation(); } catch (error) { cleanupErrors.push(error); }
+    };
+    try {
+      expect(uid).not.toBe(0);
+      expect(uid).not.toBe(65534);
+      expect(existsSync(runDir)).toBe(false);
+      expect(existsSync(join(unitDir, socketUnit))).toBe(false);
+      expect(existsSync("/etc/systemd/system/" + socketUnit)).toBe(false);
+      expect(existsSync("/etc/systemd/system/" + serviceTemplate)).toBe(false);
+      expect(existsSync(join(unitDir, serviceTemplate))).toBe(false);
+      expect(instances()).toEqual([]);
+
+      openDb(dbPath, { databaseRole: "interactive" }).close();
+      const loader = join(process.cwd(), "node_modules/tsx/dist/loader.mjs");
+      mkdirSync(nodeDir); mkdirSync(decoyDir);
+      writeFileSync(join(nodeDir, "node"), `#!/usr/bin/bash
+printf '%s\\n' "$*" >> "${nodeCalls}"
+exec "${process.execPath}" "$@"
+`, { mode: 0o700 });
+      writeFileSync(join(decoyDir, "node"), `#!/usr/bin/bash
+touch "${decoyMarker}"
+exit 67
+`, { mode: 0o700 });
+      writeSocketFixtureProvider(provider, loader);
+      const env = {
+        ...providerEnv(join(root, "provider-sessions.json"), {
+          CODEX_ACP_COMMAND: provider, CODEX_ACP_ARGS: "",
+          FAKE_ACP_STARTED_FILE: providerStarted, FAKE_ACP_RELEASE_FILE: providerRelease,
+        }),
+        HOME: authHome, DB_PATH: dbPath, BRIDGE_PROJECT_DIR: root, NODE_ENV: "test", AGENT_BRIDGE_INSTALLATION_ID: "",
+        BRIDGE_ROOT_DIR: root, NODE_BIN: join(nodeDir, "node"), PATH: decoyDir + ":/usr/bin:/bin",
+      };
+      // No inherited runner environment/secrets; every input is synthetic.
+      const envLines = Object.entries(env).map(([name, value]) => `Environment=${JSON.stringify(name + "=" + value)}`).join("\n");
+      // All paths and commands fixed by this isolated fixture; no browser or
+      // arbitrary request arguments can become systemd unit parameters.
+      const pre = join(root, "delay-start.sh");
+      writeFileSync(pre, `#!/usr/bin/bash
+if [[ -e "${hold}" ]]; then
+  touch "${root}/starting-$1"
+  while [[ -e "${hold}" ]]; do sleep 0.1; done
+fi
+`, { mode: 0o700 });
+      const socketSource = readFileSync(join(process.cwd(), "systemd", socketUnit), "utf8");
+      const serviceSource = readFileSync(join(process.cwd(), "systemd", serviceTemplate), "utf8");
+      writeFileSync(join(root, socketUnit), socketSource.replaceAll("BRIDGE_USER", String(uid))
+        .replace("/run/agent-bridge-desk-acp/acp.sock", socketPath)
+        .replace("MaxConnections=16", "MaxConnections=2")
+        .replace("/var/lib/agent-bridge-rollouts/.rollout-in-progress", join(root, "sentinel"))
+        .replace("/etc/agent-bridge/rollout-transaction", join(root, "managed-receipt")));
+      writeFileSync(join(root, serviceTemplate), serviceSource.replaceAll("BRIDGE_USER", String(uid))
+        .replace("WorkingDirectory=/opt/agent-bridge/releases/current", "WorkingDirectory=" + root)
+        .replace(/^Environment(?:File)?=.*$\n/gm, "")
+        .replace(/^ExecStart=.*$/m, line => `ExecStartPre=/usr/bin/bash "${pre}" %i
+${line.replace("./dist/acpServer/stdio.js", `--import "${loader}" "${join(process.cwd(), "src/acpServer/stdio.ts")}"`)}
+${envLines}
+TimeoutStopSec=3`));
+      directoryOwned = true; // manager creates only the unique fresh fixture parent
+      for (const unit of [socketUnit, serviceTemplate]) {
+        rootCommand("/usr/bin/install", "-o", "root", "-g", "root", "-m", "0644", join(root, unit), join(unitDir, unit));
+        installedUnits.push(unit);
+      }
+      systemctl("daemon-reload");
+      fixtureStarted = true;
+      systemctl("start", socketUnit);
+      expect(show(socketUnit, "SubState")).toBe("listening");
+      expect(show(socketUnit, "MaxConnections")).toBe("2");
+      expect(lstatSync(runDir)).toMatchObject({ uid: 0, gid: 0 });
+      expect(lstatSync(runDir).mode & 0o777).toBe(0o755);
+      expect(lstatSync(socketPath).isSocket()).toBe(true);
+      expect(lstatSync(socketPath)).toMatchObject({ uid, gid });
+      expect(lstatSync(socketPath).mode & 0o777).toBe(0o600);
+      const denied = spawnSync("sudo", ["-n", "-u", "#65534", "--", "/usr/bin/python3", "-c",
+        "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])", socketPath],
+        { encoding: "utf8", timeout: 4_000 });
+      expect(denied.status).toBe(1);
+      expect(denied.stderr).toContain("PermissionError");
+      expect(instances()).toEqual([]);
+
+      const prompt = connect();
+      expect((await boundedSocketFixtureOperation(initialize(prompt, 1), "first initialize")).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+      const sessionId = (await boundedSocketFixtureOperation(newSession(prompt, 2, root), "session/new")).result!.sessionId!;
+      const conversationId = conversationIdForSession(dbPath, sessionId);
+      const [promptUnit] = instances();
+      expect(instances()).toHaveLength(1);
+      const promptGroup = unitPropertyEvidence(promptUnit);
+      const processStatus = readFileSync(`/proc/${show(promptUnit, "MainPID")}/status`, "utf8");
+      for (const [field, id] of [["Uid", uid], ["Gid", gid]] as const) {
+        const identities = processStatus.match(new RegExp("^" + field + ":\\s*(.*)$", "m"))?.[1].trim().split(/\s+/).map(Number);
+        expect(identities).toEqual([id, id, id, id]);
+      }
+      const requestId = "fixture-socket-exact-once";
+      writePromptSession(prompt, 3, sessionId, "WAIT_FOR_RELEASE", { "agent-bridge/request-id": requestId });
+      await waitForRunningRun(dbPath, conversationId, 10_000);
+      await until("fake provider did not start", () => existsSync(providerStarted));
+      expect(readFileSync(nodeCalls, "utf8").trim().split("\n").some(line => line.endsWith(" " + provider))).toBe(true);
+      expect(existsSync(decoyMarker)).toBe(false);
+      const initial = readRun(conversationId) as Array<{ run_id: string; status: string }>;
+      expect(initial).toEqual([{ run_id: expect.any(String), status: "running" }]);
+      const mainPid = show(promptUnit, "MainPID");
+      const terminated = once(prompt.child, "exit");
+      prompt.child.kill("SIGKILL");
+      await terminated;
+      expect(prompt.child.signalCode).toBe("SIGKILL");
+      await delay(200);
+      expect(show(promptUnit, "MainPID")).toBe(mainPid);
+      expect(readRun(conversationId)).toEqual(initial);
+      writeFileSync(providerRelease, "continue");
+      await until("same accepted Run did not finish after killed proxy",
+        () => (readRun(conversationId) as Array<{ status: string }>).some(row => row.status === "done"));
+      expect(readRun(conversationId)).toEqual([{ run_id: initial[0].run_id, status: "done" }]);
+      await until("accepted service was not collected", () => !instances().includes(promptUnit));
+      expect(existsSync("/sys/fs/cgroup" + promptGroup)).toBe(false);
+      const persisted = openDb(dbPath, { databaseRole: "interactive" });
+      try {
+        for (const role of ["user", "assistant"]) {
+          expect(persisted.raw.prepare("SELECT COUNT(*) AS count FROM conversation_turns WHERE chat_key = ? AND surface_identity = 'acp:outward' AND role = ?")
+            .get(conversationId, role)).toEqual({ count: 1 });
+        }
+        expect(persisted.raw.prepare("SELECT COUNT(*) AS count FROM settings WHERE key LIKE 'outward-user-turn-operation:v1:%' AND value = ?")
+          .get(requestId)).toEqual({ count: 1 });
+      } finally { persisted.close(); }
+
+      const idle = connect();
+      expect((await boundedSocketFixtureOperation(initialize(idle, 4), "reconnected initialize")).result?.protocolVersion).toBe(acp.PROTOCOL_VERSION);
+      const loaded = await boundedSocketFixtureOperation(loadSession(idle, 5, sessionId, root), "recovered session/load");
+      expect(loaded.response).toMatchObject({ jsonrpc: "2.0", id: 5, result: {} });
+      expect(JSON.stringify(loaded.notifications)).toContain("WAIT_FOR_RELEASE");
+      expect(JSON.stringify(loaded.notifications)).toContain("continue");
+      expect(readRun(conversationId)).toEqual([{ run_id: initial[0].run_id, status: "done" }]);
+      const [idleUnit] = instances();
+      expect(instances()).toHaveLength(1);
+      const idleGroup = unitPropertyEvidence(idleUnit);
+
+      // Create an activating service that has registered but has not started
+      // its ACP process yet. A listener stop must not miss that exact writer.
+      writeFileSync(hold, "");
+      connect();
+      await until("delayed activation did not enter ExecStartPre", () =>
+        readdirSync(root).some(name => name.startsWith("starting-")));
+      expect(instances()).toHaveLength(2);
+      const delayedUnit = instances().find(name => name !== idleUnit)!;
+      const delayedGroup = unitPropertyEvidence(delayedUnit);
+      expect(show(delayedUnit, "ActiveState")).toBe("activating");
+      expect(show(delayedUnit, "MainPID")).toBe("0");
+      const excess = connect();
+      await waitForExit(excess, 5_000);
+      expect(instances().sort()).toEqual([idleUnit, delayedUnit].sort());
+      expect(show(socketUnit, "NConnections")).toBe("2");
+
+      // Run the real rollout containment owner. The fake profile is already
+      // verified here; the real identity, stop ordering and cgroup proofs are
+      // not mocked. Before its inventory read, prove new connect is refused.
+      const manager = join(root, "systemctl-fixture");
+      writeFileSync(manager, `#!/usr/bin/bash
+set -Eeuo pipefail
+if [[ "$1" == stop && "$2" == "${socketUnit}" ]]; then
+  sudo -n /usr/bin/systemctl "$@"
+  [[ ! -e "${socketPath}" ]]
+  if "${process.execPath}" -e '${connectionProbe}' "${socketPath}" > "${root}/closed-proof"; then exit 1; fi
+  grep -Fx ENOENT "${root}/closed-proof" > /dev/null
+  exit 0
+fi
+exec sudo -n /usr/bin/systemctl "$@"
+`, { mode: 0o700 });
+      const result = spawnSync("bash", ["-c", `
+set -Eeuo pipefail
+source "$1"
+artifact_dir="$2"; cgroup_root=/sys/fs/cgroup; systemctl_cmd="$3"; systemd_unit_dir="$4"
+units=(); declare -A selected_units=(); remote_mcp_installed=0; desk_socket_installed=1
+contain_sqlite_writers() { touch "$artifact_dir/holder-proof"; }
+stop_and_verify_all_services
+`, "--", join(process.cwd(), "scripts/rollout-agent-bridge.sh"), root, manager, unitDir],
+      { encoding: "utf8", timeout: 20_000 });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(readFileSync(join(root, "closed-proof"), "utf8").trim()).toBe("ENOENT");
+      expect(show(socketUnit, "ActiveState")).toBe("inactive");
+      const evidence = JSON.parse(readFileSync(join(root, "containment-evidence.json"), "utf8"));
+      expect(evidence.units.map((row: { unit: string }) => row.unit).sort()).toEqual([idleUnit, delayedUnit].sort());
+      expect(evidence.units.every((row: { remainingCgroupPids: number[] }) => row.remainingCgroupPids.length === 0)).toBe(true);
+      // The fixture hook proves the containment owner reached its holder
+      // check; actual SQLite holder inspection is covered separately.
+      expect(existsSync(join(root, "holder-proof"))).toBe(true);
+      const expectedStopped = new Set([idleUnit, delayedUnit]);
+      for (const unit of await awaitCollection(expectedStopped)) {
+        assertStoppedRecord(unit, expectedStopped);
+      }
+      expect(existsSync("/sys/fs/cgroup" + idleGroup)).toBe(false);
+      expect(existsSync("/sys/fs/cgroup" + delayedGroup)).toBe(false);
+      expect(readRun(conversationId)).toEqual([{ run_id: initial[0].run_id, status: "done" }]);
+
+    } catch (error) {
+      primaryFailure = error;
+      // Only fixture systemd state; no inherited environment, live logs, or
+      // other unit data. Preserve primary failure even if diagnostics fail.
+      if (fixtureStarted) {
+        try {
+          const units = instances().filter(name => instancePattern.test(name));
+          console.error("fixture failure state", show(socketUnit, "ActiveState"), units
+            .map(unit => ({ unit, state: show(unit, "ActiveState"), result: show(unit, "Result") })));
+          const calls = existsSync(nodeCalls) ? readFileSync(nodeCalls, "utf8").trim().split("\n").slice(-20) : [];
+          // Only counts/statuses and categorical error evidence from fixture
+          // units. Never emit raw environment, journal lines, argv, prompts,
+          // record IDs or other unit data.
+          const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+          const runStates = db.prepare("SELECT status,COUNT(*) AS count FROM bridge_runs GROUP BY status").all();
+          db.close();
+          console.error("fixture provider evidence", {
+            configuredNodeCalls: calls.length,
+            providerNodeCalls: calls.filter(line => line.endsWith(" " + provider)).length,
+            decoyUsed: existsSync(decoyMarker), providerStarted: existsSync(providerStarted), runStates,
+          });
+          for (const unit of units) {
+            const journal = rootCommand("/usr/bin/journalctl", "--unit", unit, "--lines=20", "--no-pager", "--output=cat");
+            const categories = journal.match(/\b(?:ERR_[A-Z_]+|ENOENT|EPERM|EACCES|SyntaxError|ReferenceError|TypeError|Parse error|connection closed|closed before responding|Permission denied|invalid option)\b/gi) ?? [];
+            console.error("fixture journal categories", unit, [...new Set(categories)].slice(0, 12));
+          }
+        } catch { /* primary failure is authoritative */ }
+      }
+      throw error;
+    } finally {
+      if (fixtureStarted) {
+        cleanup(() => systemctl("stop", socketUnit));
+        cleanup(() => { const remaining = instances(); if (remaining.length) systemctl("stop", ...remaining); });
+      }
+      for (const client of clients) {
+        try { await stopProcess(client); } catch (error) { cleanupErrors.push(error); }
+      }
+      if (fixtureStarted) {
+        try {
+          // Client FDs are closed and the exact units stopped. Remove only
+          // retained failed fixture records, after independently verifying
+          // their terminal state; never reset an unknown or live unit.
+          for (const unit of await awaitCollection(observedInstances)) {
+            if (assertStoppedRecord(unit, observedInstances) === "failed") systemctl("reset-failed", unit);
+          }
+          expect(await awaitCollection(observedInstances), "fixture socket instances were not collected").toEqual([]);
+        } catch (error) { cleanupErrors.push(error); }
+      }
+      if (installedUnits.length) {
+        cleanup(() => rootCommand("/usr/bin/rm", "-f", ...installedUnits.map(unit => join(unitDir, unit))));
+        cleanup(() => systemctl("daemon-reload"));
+        cleanup(() => expect(instances()).toEqual([]));
+      }
+      if (directoryOwned && existsSync(runDir)) cleanup(() => rootCommand("/usr/bin/rmdir", runDir));
+      rmSync(root, { recursive: true, force: true });
+      if (cleanupErrors.length && primaryFailure) console.error("fixture cleanup also failed", cleanupErrors);
+      else expect(cleanupErrors, "fixture cleanup failed").toEqual([]);
+    }
+  }, 150_000,
+);

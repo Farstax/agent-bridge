@@ -1,0 +1,22 @@
+[Unit]
+Description=Agent Bridge standalone local Desk ACP connection
+
+[Service]
+Type=exec
+User=BRIDGE_USER
+Slice=system.slice
+WorkingDirectory=/opt/agent-bridge/releases/current
+EnvironmentFile=-/etc/default/agent-bridge-shared
+EnvironmentFile=/etc/default/agent-bridge-release
+EnvironmentFile=/etc/default/agent-bridge-outward-capacity
+Environment=NODE_ENV=production
+Environment=AGENT_BRIDGE_DESK_ROLLOUT_GENERATION=legacy
+ExecStart=/usr/bin/bash -c 'set -Eeuo pipefail; export PATH="$$(dirname "$${NODE_BIN:?}"):$$PATH"; export BRIDGE_ACP_WORKSPACE_ROOT="$${BRIDGE_ROOT_DIR:?}"; exec "$${NODE_BIN:?}" ./dist/acpServer/stdio.js'
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Restart=no
+KillMode=control-group
+CollectMode=inactive-or-failed
+OOMPolicy=continue
+NoNewPrivileges=true

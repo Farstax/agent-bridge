@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1
 """The single public Agent Bridge deployment command."""
 
 from __future__ import annotations
@@ -334,6 +335,7 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
     symlinks = 0
     footprint_inodes = 1
     transaction_header = None
+    deployer_header = None
     for relative, member, bundle in archive_members(archive, stage):
         parts = relative.split("/")
         for index in range(1, len(parts) + 1):
@@ -377,6 +379,8 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
                 raise RuntimeError(f"unable to read archive member: {relative}")
             if relative == "scripts/rollout-agent-bridge.sh":
                 transaction_header = stream.peek(256)[:256]
+            elif relative == "scripts/agent-bridge-deploy.py":
+                deployer_header = stream.peek(256)[:256]
             file_digest, size = stage.digest_stream(stream), member.size
         else:
             raise RuntimeError(f"unsupported archive member: {relative}")
@@ -394,6 +398,8 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
     footprint_inodes += len(entry_bytes)
     raw = (tuple(file_sizes), symlinks, tuple(tuple(records) for records in entry_bytes.values()))
     manifest = {**manifest, "_managed_transaction_api5": None if transaction_header is None else transaction_header.startswith(MANAGED_TRANSACTION_HEADER),
+                "_standalone_desk_socket_api1": bool(transaction_header and transaction_header.startswith(DESK_SOCKET_ROLLOUT_HEADER)
+                    and deployer_header and deployer_header.startswith(DESK_SOCKET_DEPLOYER_HEADER)),
                 "_staging_footprint": (candidate_bytes(raw, STAGING_BLOCK_BYTES), footprint_inodes, archive.stat().st_size, raw)}
     if actual != set(expected):
         raise RuntimeError("release contents do not match the manifest")
@@ -404,6 +410,9 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
 
 
 MANAGED_TRANSACTION_HEADER = b"#!/usr/bin/env bash\n# AGENT_BRIDGE_ROLLOUT_INVENTORY_API=1\n# AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5\n"
+DESK_SOCKET_CONTAINMENT_MARKER = b"# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n"
+DESK_SOCKET_ROLLOUT_HEADER = MANAGED_TRANSACTION_HEADER + DESK_SOCKET_CONTAINMENT_MARKER
+DESK_SOCKET_DEPLOYER_HEADER = b"#!/usr/bin/env python3\n" + DESK_SOCKET_CONTAINMENT_MARKER
 VERIFIED_MANIFESTS: dict[str, dict] = {}
 STAGING_BLOCK_BYTES = 4096
 DEFAULT_STAGING_SAFETY_RESERVE_BYTES = 268435456  # ROLLOUT_SAFETY_RESERVE_BYTES in rollout-agent-bridge.sh
@@ -2281,6 +2290,126 @@ def retained_transaction_header(release: Path, commit: str, uid: int) -> bytes:
     return data[:256]
 
 
+
+DESK_SOCKET_UNITS = ("agent-bridge-desk-acp.socket", "agent-bridge-desk-acp@.service")
+DESK_SOCKET_UNIT_DIRECTORY = Path("/etc/systemd/system")
+DESK_SOCKET_RELEASE_ROOT = Path("/opt/agent-bridge/releases")
+
+
+def require_compatible_desk_socket_templates(release: Path, active: dict, installed: Path,
+                                              runtime_user: str, candidate: dict | None, uid: int) -> None:
+    # The existing release manifest binds immutable templates AND helper bytes.
+    # The target's two capability markers are derived from the already verified
+    # archive stream, not asserted by untrusted manifest fields. Identical assets
+    # without a socket-aware rollback/deployment owner do not cross the floor.
+    if candidate is not None and candidate.get("_standalone_desk_socket_api1") is not True:
+        fail("Desk socket release compatibility floor: socket-aware deployer and rollout helper required")
+
+    def require_binding(manifest: dict, path: str, data: bytes) -> None:
+        entries = manifest.get("files", [])
+        records = [entry for entry in entries if isinstance(entry, dict) and entry.get("path") == path] if isinstance(entries, list) else []
+        if (len(records) != 1 or records[0].get("type", "file") != "file"
+                or type(records[0].get("size")) is not int or records[0]["size"] != len(data)
+                or records[0].get("sha256") != hashlib.sha256(data).hexdigest()):
+            fail("Desk socket release compatibility floor: exact manifest-bound files required")
+
+    for path, header in (("scripts/rollout-agent-bridge.sh", DESK_SOCKET_ROLLOUT_HEADER),
+                         ("scripts/agent-bridge-deploy.py", DESK_SOCKET_DEPLOYER_HEADER)):
+        source = release / path
+        data = read_trusted_bytes(source, uid, 4 * 1024 * 1024)
+        if source.lstat().st_mode & 0o222 or not data.startswith(header):
+            fail("Desk socket release compatibility floor: active helper identity unverified")
+        require_binding(active, path, data)
+    for name in DESK_SOCKET_UNITS:
+        path = "systemd/" + name
+        source = release / path
+        data = read_trusted_bytes(source, uid, 16384)
+        if source.lstat().st_mode & 0o222:
+            fail("Desk socket source template is not immutable")
+        require_binding(active, path, data)
+        if candidate is not None:
+            require_binding(candidate, path, data)
+        fragment = read_trusted_bytes(installed / name, uid, 16384)
+        if fragment != data.replace(b"BRIDGE_USER", runtime_user.encode("ascii")):
+            fail("Desk socket registered template differs from active release")
+
+
+def registered_desk_socket(production: bool) -> bool:
+    if not production:
+        return False
+    if any(os.path.lexists(DESK_SOCKET_UNIT_DIRECTORY / name) for name in DESK_SOCKET_UNITS):
+        return True
+    # A removed fragment can leave a listening socket or accepted instances in
+    # systemd. Don't launch an older helper that would overlook those writers.
+    result = subprocess.run(["/usr/bin/systemctl", "list-units", "--all", "--type=service,socket",
+                             "--plain", "--full", "--no-legend", "--no-pager"],
+                            check=True, capture_output=True, text=True)
+    for line in result.stdout.splitlines():
+        name = line.split()[0] if line.strip() else ""
+        if name == DESK_SOCKET_UNITS[0] or name.startswith("agent-bridge-desk-acp@"):
+            fail("Desk socket removed-fragment authority is unverified")
+    return False
+
+
+def require_desk_socket_compatibility(production: bool, candidate: dict | None = None) -> None:
+    if not registered_desk_socket(production):
+        return
+    # Only the standalone fixed profile can register this optional pair.
+    # The existing rollout shell subsequently proves the original install
+    # receipt, effective worker identity and native-writer absence.
+    if managed_rollout_owner_present(True) or integrated_protected_owner_present():
+        fail("Desk socket is not supported by the managed rollout owner")
+    require_existing_upgrade_current(True)
+    profile = read_transaction_profile(ROLLOUT_CONFIG)
+    if (profile["release_root"] != DESK_SOCKET_RELEASE_ROOT
+            or profile["values"]["log_dir"] != "/var/lib/agent-bridge-rollouts"
+            or profile["units"] != ["agent-bridge-outward-capacity.service"]
+            or profile["databases"] != ["/var/lib/agent-bridge/interactive/bridge.sqlite"]):
+        fail("Desk socket requires canonical standalone outward-only profile")
+    release = profile["release_root"] / os.readlink(profile["current"])
+    for directory in (DESK_SOCKET_UNIT_DIRECTORY, release, release / "systemd", release / "scripts"):
+        validate_root_directory(directory)
+    active = json.loads(read_trusted_bytes(release / "manifest.json", 0, 64 * 1024 * 1024),
+                        object_pairs_hook=no_duplicate_keys)
+    if not isinstance(active, dict) or active.get("schema_version") != 1 or active.get("commit") != release.name:
+        fail("Desk socket active release identity unverified")
+    require_compatible_desk_socket_templates(release, active, DESK_SOCKET_UNIT_DIRECTORY,
+                                            profile["values"]["runtime_user"], candidate, 0)
+    # The registered listener must be the effective fixed unit, not a stale
+    # manager snapshot or a drop-in that changes the listening address.
+    for property_name, expected in (
+            ("FragmentPath", str(DESK_SOCKET_UNIT_DIRECTORY / DESK_SOCKET_UNITS[0])),
+            ("DropInPaths", ""), ("NeedDaemonReload", "no")):
+        actual = subprocess.run(["/usr/bin/systemctl", "show", DESK_SOCKET_UNITS[0],
+                                 "--property=" + property_name, "--value"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        if actual != expected:
+            fail("Desk socket effective listener authority unverified")
+
+
+def reopen_recovered_desk_socket(production: bool) -> None:
+    # Existing accepted-fence recovery has already proved health, released the
+    # exact fences and removed the trusted sentinel. Enabled unit state is the
+    # existing owner intent; failure remains optional Desk unavailability.
+    try:
+        if not registered_desk_socket(production):
+            return
+        require_desk_socket_compatibility(production)
+        status = subprocess.run(["/usr/bin/systemctl", "show", DESK_SOCKET_UNITS[0],
+                                 "--property=UnitFileState", "--value"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        if status == "disabled":
+            return
+        if status != "enabled":
+            fail("Desk socket enablement unverified")
+        subprocess.run(["/usr/bin/systemctl", "start", DESK_SOCKET_UNITS[0]], check=True)
+        if subprocess.run(["/usr/bin/systemctl", "show", DESK_SOCKET_UNITS[0], "--property=SubState", "--value"],
+                          check=True, capture_output=True, text=True).stdout.strip() != "listening":
+            fail("Desk socket listener recovery unverified")
+    except Exception:
+        print("agent-bridge-deploy: Desk socket unavailable after verified recovery; operator review required", file=sys.stderr)
+
+
 def retained_prior_supports_managed_transaction() -> bool:
     # Eligibility readback is a narrowing observation, not authority. The
     # existing current verifier remains authoritative, and the worker repeats
@@ -3720,6 +3849,8 @@ def accept_handoff(
     identity = handoff_identity(commit, sha256)
     root = handoff_root(production)
     with handoff_deployment_lock(production) as managed_owner:
+        if registered_desk_socket(production):
+            require_desk_socket_compatibility(production, VERIFIED_MANIFESTS[sha256])
         secure_handoff_directory(root, production, create=False)
         directory = root / identity
         if managed_owner is not None:
@@ -3840,6 +3971,8 @@ def accept_handoff(
             owner_copy = directory / "owner-request.json"
             persist_handoff_file(owner_copy, secure_file(owner_request, production))
         if handoff_readback(managed_owner, commit, sha256, production):
+            if managed_owner is None:
+                reopen_recovered_desk_socket(production)
             update_handoff_result(directory, "verified", commit, sha256)
             retire_superseded_failures()
             clean_verified_archive(release_copy)
@@ -3909,12 +4042,26 @@ def resume_pending_handoff() -> str:
             return "none"
         directory = pending[0]
         commit, sha256 = directory.name.split("-", 1)
+        socket_registered = registered_desk_socket(production)
+        if socket_registered and managed_owner is not None:
+            fail("Desk socket is not supported by the managed rollout owner")
         if managed_owner is not None:
             repair_release_installer(managed_owner, commit)
             require_managed_handoff_target(managed_owner, commit, sha256)
         archive = directory / "release.tar.gz"
         if not secure_handoff_archive(archive, sha256, production):
             fail("accepted handoff archive is missing or has changed")
+        if socket_registered:
+            verified_manifest = validate_durable_handoff_manifest(archive, commit, sha256,
+                configured_value(ROLLOUT_CONFIG, "environment"))
+            require_desk_socket_compatibility(production, verified_manifest)
+            retained = handoff_installer(directory, production)
+            if retained is not None:
+                data = read_trusted_bytes(retained, 0, 4 * 1024 * 1024)
+                records = [entry for entry in verified_manifest["files"] if entry.get("path") == "scripts/" + HANDOFF_INSTALLER]
+                if (len(records) != 1 or records[0].get("size") != len(data)
+                        or records[0].get("sha256") != hashlib.sha256(data).hexdigest()):
+                    fail("Desk socket retained handoff deployer identity unverified")
         unit = handoff_unit(commit, sha256)
         # The root-owned receipt records authority accepted before the original
         # request expired. Retry the SAME bytes; do not re-authorize, advance its
@@ -3924,6 +4071,8 @@ def resume_pending_handoff() -> str:
         if managed_owner is None:
             require_existing_upgrade_current(production)
         if handoff_readback(managed_owner, commit, sha256, production):
+            if managed_owner is None:
+                reopen_recovered_desk_socket(production)
             update_handoff_result(directory, "verified", commit, sha256)
             clean_verified_archive(archive)
             return f"verified {commit} {sha256} unit={unit}"
@@ -4266,6 +4415,7 @@ def attempt_fence_recovery(directory: Path, commit: str, sha256: str, production
     progress.update(attempts=attempts, reasons=[*progress["reasons"], reason])
     write_handoff_json(directory, "fence-recovery.json", progress)
     if reason == "fence_recovered":
+        reopen_recovered_desk_socket(production)
         update_handoff_result(directory, "verified", commit, sha256, "fence_recovered", recovery_attempts=attempts)
         print(f"agent-bridge-deploy: fence_recovery status=verified detail=fence_recovered attempts={attempts}", file=sys.stderr)
         clean_verified_archive(directory / "release.tar.gz")
@@ -4524,6 +4674,8 @@ def _run_deployment(archive: Path, approval: Path | None, owner_request: Path | 
     assert config is not None
     release_root = Path(configured_value(config, "release_root"))
     rollout_helper = Path("/usr/local/sbin/rollout-agent-bridge")
+    if registered_desk_socket(production):
+        require_desk_socket_compatibility(production, VERIFIED_MANIFESTS[archive_sha256])
     stage_verified_archive(archive, commit, archive_sha256, release_root, stage_helper, production)
     refresh_privileged_helpers(release_root / commit, config)
     environment = os.environ.copy()

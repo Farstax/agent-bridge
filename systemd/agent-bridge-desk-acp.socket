@@ -1,0 +1,16 @@
+[Unit]
+Description=Agent Bridge standalone local Desk ACP listener
+ConditionPathExists=!/var/lib/agent-bridge-rollouts/.rollout-in-progress
+ConditionPathExists=!/etc/agent-bridge/rollout-transaction
+
+[Socket]
+ListenStream=/run/agent-bridge-desk-acp/acp.sock
+Accept=yes
+SocketUser=BRIDGE_USER
+SocketMode=0600
+DirectoryMode=0755
+MaxConnections=16
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -168,6 +168,96 @@ describe("managed Desk transient writer containment", () => {
   });
 });
 
+
+describe("private Desk socket writer containment", () => {
+  it.each(["valid", "late", "wrong-fragment", "unowned", "listener-still-active"])(
+    "contains exactly the registered socket instances only after listener closure (%s)", (mode) => {
+      const f = harness();
+      const socket = "agent-bridge-desk-acp.socket";
+      const template = "agent-bridge-desk-acp@.service";
+      const instance = "agent-bridge-desk-acp@0-123-1000.service";
+      const later = "agent-bridge-desk-acp@1-124-1000.service";
+      mkdirSync(join(f.cgroups, "system.slice", instance), { recursive: true });
+      mkdirSync(join(f.cgroups, "ordinary"), { recursive: true });
+      writeFileSync(join(f.cgroups, "system.slice", instance, "cgroup.procs"), "4321\n");
+      writeFileSync(join(f.cgroups, "ordinary", "cgroup.procs"), "");
+      writeFileSync(f.manager, `#!/usr/bin/bash
+set -euo pipefail
+echo "$*" >> "${f.log}"
+case "$1" in
+  list-units)
+    printf '%s loaded active running ordinary\\n' "${unit}"
+    if [[ ! -e "${f.root}/listener-stopped" ]]; then printf '%s loaded active listening socket\\n' "${socket}"; fi
+    if [[ ! -e "${f.root}/instance-stopped" ]]; then printf '%s loaded activating start instance\\n' "${instance}"
+    elif [[ "${mode}" == late ]]; then printf '%s loaded activating start late\\n' "${later}"; fi ;;
+  stop)
+    shift
+    for u in "$@"; do
+      case "$u" in
+        "${socket}") touch "${f.root}/listener-stopped" ;;
+        "${instance}") touch "${f.root}/instance-stopped"; rm -rf "${f.cgroups}/system.slice/${instance}" ;;
+        "${unit}") : ;;
+        *) exit 99 ;;
+      esac
+    done ;;
+  show)
+    u="$2"; property="\${3#--property=}"
+    if [[ "$u" == "${socket}" ]]; then
+      case "$property" in
+        ActiveState) [[ "${mode}" == listener-still-active ]] && echo active || echo inactive ;;
+        SubState) echo dead ;;
+        *) exit 2 ;;
+      esac
+    elif [[ "$u" == "${instance}" ]]; then
+      [[ ! -e "${f.root}/instance-stopped" ]] || exit 1
+      case "$property" in
+        Transient) echo no ;;
+        ControlGroup) echo "/system.slice/${instance}" ;;
+        FragmentPath) [[ "${mode}" != wrong-fragment ]] && echo "${f.root}/${template}" || echo /other.service ;;
+        DropInPaths) echo "" ;;
+        NeedDaemonReload) echo no ;;
+        TriggeredBy) echo "${socket}" ;;
+        *) exit 2 ;;
+      esac
+    else
+      case "$property" in
+        ActiveState) echo inactive ;;
+        SubState) echo dead ;;
+        Result) echo success ;;
+        MainPID|ControlPID|ExecMainCode|ExecMainStatus) echo 0 ;;
+        ControlGroup) echo /ordinary ;;
+        *) exit 2 ;;
+      esac
+    fi ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+      const result = spawnSync("bash", ["-c", `
+set -Eeuo pipefail
+source "$1"
+artifact_dir="$2"; cgroup_root="$3"; systemctl_cmd="$4"; systemd_unit_dir="$2"
+units=("${unit}"); declare -A selected_units=(["${unit}"]=1); remote_mcp_installed=0
+desk_socket_installed=${mode === "unowned" ? 0 : 1}
+contain_sqlite_writers() { echo holder-proof >> "$artifact_dir/actions"; }
+if stop_and_verify_all_services; then echo backup-allowed >> "$artifact_dir/actions"; else exit 1; fi
+`, "--", helper, f.root, f.cgroups, f.manager], { encoding: "utf8", timeout: 10_000 });
+      const actions = f.actions();
+      if (mode === "valid") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(actions.indexOf("stop " + socket)).toBeGreaterThanOrEqual(0);
+        expect(actions.indexOf("stop " + socket)).toBeLessThan(actions.indexOf("list-units"));
+        expect(actions).toContain("stop " + unit + " " + instance);
+        expect(actions).toContain("holder-proof\nbackup-allowed");
+      } else {
+        expect(result.status).not.toBe(0);
+        expect(actions).not.toContain("backup-allowed");
+        if (mode === "wrong-fragment" || mode === "unowned" || mode === "listener-still-active")
+          expect(actions).not.toContain("stop " + unit);
+      }
+    },
+  );
+});
+
 it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" && process.env.RUN_NSPAWN_QUALIFICATION === "1")(
   "contains real collected active and activating systemd units before any SQLite open", async () => {
     const f = harness("/sys/fs/cgroup");
@@ -1240,3 +1330,37 @@ with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run")
     expect(result.stdout).toContain("pinned protected projection and exact inherited runtime verified");
   },35_000,
 );
+
+
+it("runs the socket service and env-node tool under the configured runtime Node PATH", () => {
+  const root = mkdtempSync(join(tmpdir(), "desk-socket-node-path-"));
+  roots.push(root);
+  const nodeDir = join(root, "node-bin");
+  const decoyDir = join(root, "decoy");
+  mkdirSync(nodeDir);
+  mkdirSync(decoyDir);
+  mkdirSync(join(root, "dist/acpServer"), { recursive: true });
+  const calls = join(root, "node-calls");
+  writeFileSync(join(nodeDir, "node"), `#!/usr/bin/bash
+printf '%s\\n' "$*" >> "${calls}"
+exec "${process.execPath}" "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(decoyDir, "node"), "#!/usr/bin/bash\nexit 67\n", { mode: 0o700 });
+  writeFileSync(join(root, "provider"), "#!/usr/bin/env node\nconsole.log('fixture provider reached configured Node');\n", { mode: 0o700 });
+  writeFileSync(join(root, "dist/acpServer/stdio.js"), `
+const result = require("node:child_process").spawnSync("./provider", [], {stdio:"inherit"});
+process.exit(result.status ?? 1);
+`);
+  // Interpret the actual machine-consumed ExecStart shell command, applying
+  // systemd's literal-dollar escape. No service or privilege changes.
+  const template = readFileSync(join(process.cwd(), "systemd/agent-bridge-desk-acp@.service"), "utf8");
+  const shellCommand = /^ExecStart=\/usr\/bin\/bash -c '([^']+)'$/m.exec(template)?.[1];
+  expect(shellCommand).toBeTruthy();
+  const result = spawnSync("/usr/bin/bash", ["-c", shellCommand!.replaceAll("$$", "$")], {
+    cwd: root, encoding: "utf8", timeout: 5_000,
+    env: { PATH: decoyDir + ":/usr/bin:/bin", HOME: root, NODE_BIN: join(nodeDir, "node"), BRIDGE_ROOT_DIR: root },
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe("fixture provider reached configured Node");
+  expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(["./dist/acpServer/stdio.js", "./provider"]);
+});

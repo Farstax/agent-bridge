@@ -175,7 +175,9 @@ jobs:
 
       - name: Run repository qualification gate
         if: ${{ !inputs.smoke_only && (github.event_name != 'push' || steps.reuse.outputs.reuse != 'true') && (github.event_name != 'workflow_dispatch' || steps.main_reuse.outputs.reuse != 'true') }}
-        run: npm run qualify:local
+        run: |
+          npm run qualify:local
+          RUN_NSPAWN_QUALIFICATION=1 npm test -- test/acpOutwardServer.test.ts -t "contains native Desk socket instances"
         env:
           NODE_OPTIONS: "--max-old-space-size=3072"
 
@@ -245,7 +247,7 @@ jobs:
           test -f "$root/docs/slack.md"
           test -f "$root/examples/slack-app-manifest.yaml"
           mkdir -p "$root/systemd"
-          cp -a systemd/agent-bridge-discord-interactive.service systemd/agent-bridge-slack-interactive.service systemd/agent-bridge-interactive.service systemd/agent-bridge-outward-capacity.service systemd/agent-bridge-remote-mcp.service "$root/systemd/"
+          cp -a systemd/agent-bridge-discord-interactive.service systemd/agent-bridge-slack-interactive.service systemd/agent-bridge-interactive.service systemd/agent-bridge-outward-capacity.service systemd/agent-bridge-remote-mcp.service systemd/agent-bridge-desk-acp.socket systemd/agent-bridge-desk-acp@.service "$root/systemd/"
           cp -a systemd/agent-bridge-tmp-cleanup.service systemd/agent-bridge-tmp-cleanup.timer systemd/agent-bridge-guest-install-recover.service "$root/systemd/"
           cp -a bin/agent-bridge-verify-provider-api-key bin/agent-bridge-context bin/agent-bridge-routines bin/agent-bridge-wait bin/agent-bridge-outcome bin/agent-bridge-scratch bin/agent-bridge-sensors bin/agent-bridge-inspect bin/agent-bridge-workstream "$root/bin/"
           chmod 0755 "$root/bin/agent-bridge-wait"
@@ -321,6 +323,8 @@ jobs:
           test -f "$verify_root/scripts/load-interactive-telegram-credential.sh"
           test -f "$verify_root/scripts/qualify-logical-messages.ts"
           test -f "$verify_root/systemd/agent-bridge-guest-install-recover.service"
+          test -f "$verify_root/systemd/agent-bridge-desk-acp.socket"
+          test -f "$verify_root/systemd/agent-bridge-desk-acp@.service"
           env -i PATH=/usr/bin:/bin python3 -I -B "$verify_root/scripts/agent-bridge-guest-install.py" --help
           env -i PATH=/usr/bin:/bin python3 -I -B "$verify_root/scripts/agent-bridge-guest-install.py" -h
           # Exercise each shipped Run command from the extracted production-only tree.

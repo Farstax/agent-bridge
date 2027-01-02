@@ -34,7 +34,7 @@ import {
 afterEach(cleanupRoots);
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
-  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment"])("checks sole outward worker ownership (%s)", (kind) => {
+  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment", "socket enabled", "socket disabled", "socket rollback", "socket prebackup", "socket unverified", "socket partial", "socket incompatible", "socket regressed-owner", "socket reopen-failed"])("checks sole outward worker ownership (%s)", (kind) => {
     const fixture = createFixture();
     const worker = "agent-bridge-outward-capacity.service";
     const database = join(fixture.root, "databases", "interactive", "bridge.sqlite");
@@ -46,7 +46,30 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     const fragment = join(fixture.root, "systemd", worker);
     mkdirSync(dirname(fragment), { recursive: true });
     writeFileSync(fragment, template.replaceAll("BRIDGE_USER", "rollout-test") + (kind === "tampered" ? "\n# changed\n" : ""));
+    const socket = "agent-bridge-desk-acp.socket";
+    const socketTemplate = "agent-bridge-desk-acp@.service";
+    if (kind.startsWith("socket ")) {
+      for (const name of ["rollout-agent-bridge.sh", "agent-bridge-deploy.py"])
+        copyFileSync(join(process.cwd(), "scripts", name), join(fixture.project, "scripts", name));
+      for (const name of [socket, socketTemplate]) {
+        const content = readFileSync(join(process.cwd(), "systemd", name), "utf8");
+        writeFileSync(join(fixture.project, "systemd", name), content);
+        if (kind !== "socket partial" || name === socket) writeFileSync(join(dirname(fragment), name), content.replaceAll("BRIDGE_USER", "rollout-test"));
+      }
+    }
     const immutable = kind === "source rollout" ? undefined : prepareImmutableRelease(fixture, fixture.previousCommit);
+    if (kind === "socket regressed-owner") {
+      const target = join(immutable!.releaseDir, "scripts", "agent-bridge-deploy.py");
+      chmodSync(target, 0o644);
+      writeFileSync(target, readFileSync(target, "utf8").replace("# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n", ""));
+      chmodSync(target, 0o444);
+    }
+    if (kind === "socket incompatible") {
+      const target = join(immutable!.releaseDir, "systemd", socket);
+      chmodSync(dirname(target), 0o755);
+      rmSync(target);
+      chmodSync(dirname(target), 0o555);
+    }
     writeFileSync(join(fixture.envDir, worker.replace(/\.service$/, "")), `DB_PATH=${selectedDatabase}\n`, { mode: 0o600 });
     rewriteConfig(fixture, (lines) => [
       ...lines.filter((line) => !line.startsWith("unit=") && !line.startsWith("database=")),
@@ -75,8 +98,81 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       expect(actions(fixture)).not.toContain("systemctl:stop");
       return;
     }
-    const result = runRollout(fixture, kind === "rollback" ? "cleanup-timer" : undefined, undefined, { FAKE_OUTWARD_ONLY_INVENTORY: kind === "native active without fragment" ? "removed-fragment" : "1" });
-    if (kind === "rollback") {
+    if (kind.startsWith("socket ")) {
+      const manager = join(fixture.root, "bin/systemctl");
+      const live = join(fixture.root, "socket-listening");
+      if (kind !== "socket disabled") writeFileSync(live, "");
+      renameSync(manager, manager + ".ordinary");
+      writeFileSync(manager, `#!/usr/bin/bash
+set -Eeuo pipefail
+if [[ "$1" == list-units ]]; then
+  "${manager}.ordinary" "$@"
+  if [[ -e "${live}" ]]; then echo "${socket} loaded active listening fixture"; else echo "${socket} loaded inactive dead fixture"; fi
+  exit 0
+elif [[ "${"$"}{2:-}" == "${socket}" ]]; then
+  echo "systemctl:$*" >> "${fixture.actionLog}"
+  case "$1" in
+    stop) rm -f "${live}" ;;
+    start)
+      [[ ! -e "${fixture.logDir}/.rollout-in-progress" ]]
+      [[ "$(readlink "${immutable!.currentPointer}")" == "${kind === "socket rollback" || kind === "socket prebackup" ? fixture.previousCommit : fixture.expectedCommit}" ]]
+      grep -Fxq "${worker}" "${fixture.stateFile}"
+      /usr/bin/python3 - "${database}" <<'PY'
+import sqlite3,sys
+db=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
+assert db.execute("SELECT 1 FROM settings WHERE key='agent-bridge:idle-maintenance:v1'").fetchone() is None
+PY
+      "${kind === "socket reopen-failed" ? "/usr/bin/false" : "/usr/bin/true"}"
+      touch "${live}" ;;
+    show)
+      case "$3" in
+        --property=FragmentPath) echo "${dirname(fragment)}/${socket}" ;;
+        --property=DropInPaths) echo "" ;;
+        --property=NeedDaemonReload) echo no ;;
+        --property=UnitFileState) echo "${kind === "socket disabled" ? "disabled" : "enabled"}" ;;
+        --property=ActiveState) [[ ! -e "${live}" ]] && echo inactive || echo active ;;
+        --property=SubState) [[ ! -e "${live}" ]] && echo dead || echo listening ;;
+        *) exit 2 ;;
+      esac ;;
+    *) exit 2 ;;
+  esac
+else
+  exec "${manager}.ordinary" "$@"
+fi
+`, { mode: 0o755 });
+    }
+    const failure = kind === "rollback" || kind === "socket rollback" ? "cleanup-timer" :
+      kind === "socket prebackup" ? "backup" : kind === "socket unverified" ? "stop" : undefined;
+    const result = runRollout(fixture, failure, undefined, { FAKE_OUTWARD_ONLY_INVENTORY: kind === "native active without fragment" ? "removed-fragment" : "1" });
+    if (kind.startsWith("socket ")) {
+      const log = actions(fixture);
+      const live = existsSync(join(fixture.root, "socket-listening"));
+      const sentinel = existsSync(join(fixture.logDir, ".rollout-in-progress"));
+      if (kind === "socket partial" || kind === "socket incompatible" || kind === "socket regressed-owner") {
+        expect(result.status).not.toBe(0);
+        expect(log).not.toContain("systemctl:stop");
+        expect(log).not.toContain("systemctl:start " + socket);
+      } else if (kind === "socket unverified") {
+        expect(result.status).not.toBe(0);
+        expect(log).toContain("systemctl:stop " + socket);
+        expect(log).not.toContain("systemctl:start " + socket);
+        expect(live).toBe(false);
+        expect(sentinel).toBe(true);
+      } else {
+        expect(log.indexOf("systemctl:stop " + socket)).toBeGreaterThanOrEqual(0);
+        expect(log.indexOf("systemctl:stop " + socket)).toBeLessThan(log.indexOf("systemctl:stop " + worker));
+        if (kind === "socket rollback" || kind === "socket prebackup") {
+          expect(result.status).not.toBe(0);
+          expect(result.stdout + result.stderr).toContain(kind === "socket rollback" ? "FAILED_RESTORED" : "PRE_BACKUP_RECOVERED");
+          expect(readlinkSync(immutable!.currentPointer)).toBe(fixture.previousCommit);
+        } else expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(sentinel).toBe(false);
+        expect(live).toBe(kind === "socket enabled" || kind === "socket rollback" || kind === "socket prebackup");
+        if (kind !== "socket disabled") expect(log).toContain("systemctl:start " + socket);
+        else expect(log).not.toContain("systemctl:start " + socket);
+        if (kind === "socket reopen-failed") expect(result.stdout + result.stderr).toContain("Desk socket unavailable");
+      }
+    } else if (kind === "rollback") {
       expect(result.status, result.stdout + result.stderr).not.toBe(0);
       expect(result.stdout + result.stderr).toContain("FAILED_RESTORED");
       expect(actions(fixture)).toContain(`systemctl:stop ${worker}`);
