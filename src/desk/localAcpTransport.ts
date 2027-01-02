@@ -1,4 +1,4 @@
-import type { Stats } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { Socket } from "node:net";
 import { dirname, isAbsolute, normalize } from "node:path";
@@ -11,14 +11,14 @@ export interface LocalDeskAcpTransport {
   readable: Readable;
   writable: Writable;
   diagnostics?: Readable;
-  onTerminal(listener: (error: Error) => void): void;
+  onTerminal(listener: (ended: "close" | "error", code?: number | null, signal?: string | null) => void): void;
   isOpen(): boolean;
   close(): void;
 }
 
 // The dependency seam is internal: production callers only use the fixed
 // no-argument entry point below. Tests can exercise a disposable socket.
-export type LocalAcpSocketStat = Pick<Stats, "dev" | "ino" | "uid" | "gid" | "mode" | "isDirectory" | "isSocket">;
+export type LocalAcpSocketStat = Pick<BigIntStats, "dev" | "ino" | "uid" | "gid" | "mode" | "isDirectory" | "isSocket">;
 interface LocalSocket extends Duplex { connect(path: string): unknown }
 interface TransportOptions {
   path: string;
@@ -30,7 +30,7 @@ interface TransportOptions {
   createSocket(): LocalSocket;
 }
 
-type Identity = readonly [number, number, number, number, number];
+type Identity = readonly [bigint, bigint, bigint, bigint, bigint];
 function identity(stat: LocalAcpSocketStat): Identity {
   return [stat.dev, stat.ino, stat.uid, stat.gid, stat.mode];
 }
@@ -50,68 +50,80 @@ async function inspectCustody(options: TransportOptions): Promise<Identity[]> {
     const snapshot: Identity[] = [];
     for (const directory of ancestors) {
       const stat = await readStat(directory);
-      if (!stat.isDirectory() || stat.uid !== directoryUid || (stat.mode & 0o022) !== 0) throw new Error();
+      if (!stat.isDirectory() || stat.uid !== BigInt(directoryUid) || (stat.mode & 0o022n) !== 0n) throw new Error();
       snapshot.push(identity(stat));
     }
     const stat = await readStat(path);
-    if (!stat.isSocket() || stat.uid !== runtimeUid || (stat.mode & 0o7777) !== 0o600) throw new Error();
+    if (!stat.isSocket() || stat.uid !== BigInt(runtimeUid) || (stat.mode & 0o7777n) !== 0o600n) throw new Error();
     snapshot.push(identity(stat));
     return snapshot;
   } catch { throw new Error("Local ACP socket custody is unverified"); }
 }
 
 async function connectVerifiedLocalAcp(options: TransportOptions): Promise<LocalDeskAcpTransport> {
-  const before = await inspectCustody(options);
-  const socket = options.createSocket();
   return new Promise((resolve, reject) => {
-    const listeners = new Set<(error: Error) => void>();
-    let terminal: Error | undefined;
+    type Ended = "close" | "error";
+    const listeners = new Set<(ended: Ended) => void>();
+    let terminal: Ended | undefined;
+    let socket: LocalSocket | undefined;
     let open = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const terminate = (error: Error) => {
+    const terminate = (ended: Ended, message: string) => {
       if (terminal) return;
-      terminal = error;
+      terminal = ended;
       clearTimeout(timer);
-      socket.destroy(); // Only this client FD; never a Stop or service kill.
-      if (!open) reject(error);
+      socket?.destroy(); // Only this client FD; never a Stop or service kill.
+      if (!open) reject(new Error(message));
       open = false;
       const notify = [...listeners];
       listeners.clear();
-      for (const listener of notify) listener(error);
+      // A Unix FD has no child exit status or signal. Only the category is
+      // exposed; raw socket errors cannot enter the transport-facing report.
+      for (const listener of notify) listener(ended);
     };
-    const transport: LocalDeskAcpTransport = {
-      readable: socket, writable: socket,
-      onTerminal(listener) {
-        if (terminal) listener(terminal);
-        else listeners.add(listener);
-      },
-      isOpen: () => open && !socket.destroyed,
-      close: () => terminate(new Error("Local ACP connection closed")),
-    };
-    // Attach terminal observers before initiating the socket connect. Keep
-    // the error observer for the whole FD lifetime (including after close).
-    socket.on("error", () => terminate(new Error("Local ACP connection failed")));
-    socket.once("close", () => terminate(new Error("Local ACP connection closed")));
-    socket.once("connect", () => {
+    // One deadline spans preflight, connect and post-connect proof. A late
+    // stat completion after timeout cannot open a new connection.
+    const timer = setTimeout(() => terminate("error", "Local ACP connection timed out"), options.timeoutMs);
+    void (async () => {
+      let before: Identity[];
+      try { before = await inspectCustody(options); }
+      catch { terminate("error", "Local ACP socket custody is unverified"); return; }
       if (terminal) return;
-      void (async () => {
-        try {
-          const after = await inspectCustody(options);
-          if (before.length !== after.length || before.some((row, i) => row.some((value, j) => value !== after[i][j]))) throw new Error();
-        } catch {
-          terminate(new Error("Local ACP socket identity changed during connection"));
-          return;
-        }
-        if (terminal) return;
-        if (socket.destroyed) { terminate(new Error("Local ACP connection closed")); return; }
-        clearTimeout(timer);
-        open = true;
-        resolve(transport);
-      })();
-    });
-    timer = setTimeout(() => terminate(new Error("Local ACP connection timed out")), options.timeoutMs);
-    try { socket.connect(options.path); }
-    catch { terminate(new Error("Local ACP connection failed")); }
+      try {
+        const client = options.createSocket();
+        socket = client;
+        const transport: LocalDeskAcpTransport = {
+          readable: client, writable: client,
+          onTerminal(listener) {
+            if (terminal) listener(terminal);
+            else listeners.add(listener);
+          },
+          isOpen: () => open && !client.destroyed,
+          close: () => terminate("close", "Local ACP connection closed"),
+        };
+        // Attach terminal observers before initiating the socket connect.
+        // Keep the error observer for the whole FD lifetime.
+        client.on("error", () => terminate("error", "Local ACP connection failed"));
+        client.once("close", () => terminate("close", "Local ACP connection closed"));
+        client.once("connect", () => {
+          if (terminal) return;
+          void (async () => {
+            try {
+              const after = await inspectCustody(options);
+              if (before.length !== after.length || before.some((row, i) => row.some((value, j) => value !== after[i][j]))) throw new Error();
+            } catch {
+              terminate("error", "Local ACP socket identity changed during connection");
+              return;
+            }
+            if (terminal) return;
+            if (client.destroyed) { terminate("close", "Local ACP connection closed"); return; }
+            clearTimeout(timer);
+            open = true;
+            resolve(transport);
+          })();
+        });
+        client.connect(options.path);
+      } catch { terminate("error", "Local ACP connection failed"); }
+    })();
   });
 }
 
@@ -122,5 +134,5 @@ export async function connectLocalDeskAcp(): Promise<LocalDeskAcpTransport> {
   const runtimeUid = process.getuid?.();
   if (runtimeUid === undefined || runtimeUid <= 0) throw new Error("Local ACP requires a non-root runtime account");
   return connectVerifiedLocalAcp({ path: ACP_SOCKET, directoryRoot: "/", directoryUid: 0,
-    runtimeUid, timeoutMs: CONNECT_TIMEOUT_MS, readStat: lstat, createSocket: () => new Socket() });
+    runtimeUid, timeoutMs: CONNECT_TIMEOUT_MS, readStat: path => lstat(path, { bigint: true }), createSocket: () => new Socket() });
 }

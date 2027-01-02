@@ -1,4 +1,4 @@
-import { PassThrough } from "node:stream";
+import { PassThrough, type Readable, type Writable } from "node:stream";
 import { createServer, Socket } from "node:net";
 import { chmod, lstat, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,8 +10,8 @@ import { connectLocalAcpForTest, type LocalAcpSocketStat } from "../src/desk/loc
 const path = "/run/agent-bridge-desk-acp/acp.sock";
 const parent = "/run/agent-bridge-desk-acp";
 const runtimeUid = 1001;
-const metadata = (kind: "directory" | "socket" | "symlink" | "file", uid: number, mode: number, ino: number): LocalAcpSocketStat => ({
-  dev: 1, ino, uid, gid: uid, mode,
+const metadata = (kind: "directory" | "socket" | "symlink" | "file", uid: number, mode: number, ino: number | bigint): LocalAcpSocketStat => ({
+  dev: 1n, ino: BigInt(ino), uid: BigInt(uid), gid: BigInt(uid), mode: BigInt(mode),
   isDirectory: () => kind === "directory", isSocket: () => kind === "socket",
 });
 
@@ -49,19 +49,23 @@ async function bounded<T>(promise: Promise<T>, timeoutMs = 300): Promise<T> {
 describe("standalone Desk local ACP transport", () => {
   it("returns one owned duplex and replays its terminal event to a late subscriber", async () => {
     const f = fixture();
-    const transport = await f.connect();
+    const transport: {
+      readable: Readable; writable: Writable; diagnostics?: Readable;
+      onTerminal(listener: (ended: "close" | "error", code?: number | null, signal?: string | null) => void): void;
+      isOpen(): boolean; close(): void;
+    } = await f.connect();
     expect(f.socket.calls).toEqual([path]);
     expect(transport.readable).toBe(f.socket);
     expect(transport.writable).toBe(f.socket);
     expect(transport.isOpen()).toBe(true);
-    const terminal: Error[] = [];
-    transport.onTerminal(error => terminal.push(error));
+    const terminal: unknown[] = [];
+    transport.onTerminal((ended, code, signal) => terminal.push([ended, code, signal]));
     f.socket.emit("error", new Error("fixture failure"));
     await once(f.socket, "close");
     expect(transport.isOpen()).toBe(false);
-    expect(terminal).toHaveLength(1);
-    const late: Error[] = [];
-    transport.onTerminal(error => late.push(error));
+    expect(terminal).toEqual([["error", undefined, undefined]]);
+    const late: unknown[] = [];
+    transport.onTerminal((ended, code, signal) => late.push([ended, code, signal]));
     expect(late).toEqual(terminal);
     transport.close(); transport.close();
     expect(terminal).toHaveLength(1);
@@ -73,22 +77,22 @@ describe("standalone Desk local ACP transport", () => {
     f.socket.emit("close");
     f.socket.emit("error", new Error("late fixture error"));
     expect(transport.isOpen()).toBe(false);
-    const terminal: Error[] = [];
+    const terminal: unknown[] = [];
     transport.onTerminal(error => terminal.push(error));
-    expect(terminal).toHaveLength(1);
+    expect(terminal).toEqual(["close"]);
     expect(f.socket.destroyed).toBe(true);
   });
 
   it("closes only its own duplex and reports terminal once", async () => {
     const f = fixture();
     const transport = await f.connect();
-    const terminal: Error[] = [];
+    const terminal: unknown[] = [];
     transport.onTerminal(error => terminal.push(error));
     const closed = once(f.socket, "close");
     transport.close(); transport.close();
     expect(transport.isOpen()).toBe(false);
     await closed;
-    expect(terminal).toHaveLength(1);
+    expect(terminal).toEqual(["close"]);
   });
 
   it.each([
@@ -111,14 +115,26 @@ describe("standalone Desk local ACP transport", () => {
 
   it.each([
     ["inode", metadata("socket", runtimeUid, 0o140600, 5)],
-    ["device", { ...metadata("socket", runtimeUid, 0o140600, 4), dev: 2 }],
+    ["device", { ...metadata("socket", runtimeUid, 0o140600, 4), dev: 2n }],
     ["owner", metadata("socket", runtimeUid + 1, 0o140600, 4)],
-    ["group", { ...metadata("socket", runtimeUid, 0o140600, 4), gid: runtimeUid + 1 }],
+    ["group", { ...metadata("socket", runtimeUid, 0o140600, 4), gid: BigInt(runtimeUid + 1) }],
     ["mode", metadata("socket", runtimeUid, 0o140660, 4)],
   ] as const)("refuses a changed socket %s after connecting and disposes the client", async (_name, replacement) => {
     const f = fixture(socket => { f.files.set(path, replacement); socket.emit("connect"); });
     await expect(f.connect()).rejects.toThrow();
     expect(f.socket.calls).toEqual([path]);
+    expect(f.socket.destroyed).toBe(true);
+  });
+
+  it("compares inode identity beyond Number's exact-integer range", async () => {
+    const initial = 2n ** 53n;
+    expect(Number(initial)).toBe(Number(initial + 1n));
+    const f = fixture(socket => {
+      f.files.set(path, metadata("socket", runtimeUid, 0o140600, initial + 1n));
+      socket.emit("connect");
+    });
+    f.files.set(path, metadata("socket", runtimeUid, 0o140600, initial));
+    await expect(f.connect()).rejects.toThrow("identity changed");
     expect(f.socket.destroyed).toBe(true);
   });
 
@@ -136,6 +152,42 @@ describe("standalone Desk local ACP transport", () => {
     });
     await expect(bounded(f.connect())).rejects.not.toThrow("fixture operation hung");
     expect(f.socket.calls).toEqual([path]);
+    expect(f.socket.destroyed).toBe(true);
+  });
+
+  it("times out during preflight without ever opening a late client", async () => {
+    const f = fixture();
+    const readStat = f.options.readStat;
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    f.options.readStat = async name => {
+      await stalled;
+      return readStat(name);
+    };
+    try {
+      await expect(bounded(f.connect())).rejects.toThrow("timed out");
+      expect(f.socket.calls).toEqual([]);
+    } finally { release(); }
+    await new Promise(resolve => setImmediate(resolve));
+    expect(f.socket.calls).toEqual([]);
+  });
+
+  it("times out while connected but awaiting identity proof and disposes the client", async () => {
+    const f = fixture();
+    const readStat = f.options.readStat;
+    let reads = 0;
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    f.options.readStat = async name => {
+      if (++reads > 4) await stalled;
+      return readStat(name);
+    };
+    try {
+      await expect(bounded(f.connect())).rejects.toThrow("timed out");
+      expect(f.socket.calls).toEqual([path]);
+      expect(f.socket.destroyed).toBe(true);
+    } finally { release(); }
+    await new Promise(resolve => setImmediate(resolve));
     expect(f.socket.destroyed).toBe(true);
   });
 
@@ -166,7 +218,7 @@ it("exchanges bytes over a real private Unix socket; closing the client preserve
   const uid = process.getuid!();
   const clients: Socket[] = [];
   const options = { path: socketPath, directoryRoot: root, directoryUid: uid, runtimeUid: uid,
-    timeoutMs: 1_000, readStat: lstat, createSocket: () => {
+    timeoutMs: 1_000, readStat: (name: string) => lstat(name, { bigint: true }), createSocket: () => {
       const client = new Socket();
       clients.push(client);
       return client;
@@ -179,8 +231,10 @@ it("exchanges bytes over a real private Unix socket; closing the client preserve
     await symlink(socketPath, join(directory, "alias.sock"));
     await expect(connectLocalAcpForTest({ ...options, path: join(directory, "alias.sock") })).rejects.toThrow();
     expect(clients).toEqual([]);
-    for (const data of ["first", "second"]) {
-      const transport = await connectLocalAcpForTest(options);
+    const [first, second] = await Promise.all([connectLocalAcpForTest(options), connectLocalAcpForTest(options)]);
+    expect(first.isOpen()).toBe(true);
+    expect(second.isOpen()).toBe(true);
+    const exchange = async (transport: Awaited<ReturnType<typeof connectLocalAcpForTest>>, data: string) => {
       const message = new Promise<string>(resolve => {
         let received = "";
         const receive = (chunk: Buffer) => {
@@ -194,10 +248,17 @@ it("exchanges bytes over a real private Unix socket; closing the client preserve
       });
       transport.writable.write(data);
       expect(await bounded(message, 3_000)).toBe(data);
-      const closed = once(transport.readable, "close");
-      transport.close(); await bounded(closed, 3_000);
-      expect(server.listening).toBe(true);
-    }
+    };
+    await exchange(first, "first");
+    await exchange(second, "second");
+    const firstClosed = once(first.readable, "close");
+    first.close(); await bounded(firstClosed, 3_000);
+    expect(second.isOpen()).toBe(true);
+    expect(server.listening).toBe(true);
+    await exchange(second, "still open");
+    const secondClosed = once(second.readable, "close");
+    second.close(); await bounded(secondClosed, 3_000);
+    expect(server.listening).toBe(true);
   } finally {
     for (const client of clients) client.destroy();
     for (const peer of peers) peer.destroy();
