@@ -170,14 +170,93 @@ running service or a present credential file is not proof of working provider
 access. See [provider qualification](PROVIDER-QUALIFICATION.md) and
 [Codex sandbox on Ubuntu](CODEX-SANDBOX-UBUNTU.md) if applicable.
 
-**Optional remote Desk:** loopback HTTP is for trusted local use only, not
-remote forwarding. On a fully enabled Desk, the owner can register a dedicated
-HTTPS origin with
-`sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-public-origin https://desk.example.com`.
-Separately configure the existing reverse proxy/certificate following the
-[exact Host/Origin and TLS rules](STANDALONE-DESK-AUTH.md). The backend remains
-127.0.0.1:8765. Do not expose it or raw ACP. Changing origin ends browser
-sessions, not accepted Runs.
+## Optional remote Desk (phone or another machine)
+
+Local-only Desk needs no domain, TLS proxy or Farstax account. For remote
+access, use a dedicated HTTPS DNS hostname that resolves to your trusted
+reverse proxy, for example `desk.example.com`. Reuse a subdomain of a domain
+you already control; no additional domain purchase is necessary. The
+registered HTTPS origin must use a lowercase ASCII DNS hostname; IP literals,
+explicit default-port suffixes, URL paths and trailing slashes are refused. Do not forward local HTTP
+to the phone or expose the backend port.
+
+On the fully enabled Desk, register the exact HTTPS origin (replace the
+example hostname throughout):
+
+```bash
+sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk \
+  --desk-public-origin https://desk.example.com
+```
+
+If you already use Caddy on the same host, add this dedicated site to its
+existing Caddyfile for the default `/desk` base. Configure DNS and a valid,
+browser-trusted certificate using your existing TLS process (Caddy can
+[manage HTTPS automatically](https://caddyserver.com/docs/automatic-https)
+when DNS and its certificate challenge are correctly configured).
+
+```caddyfile
+desk.example.com {
+    @desk path /desk /desk/*
+    handle @desk {
+        reverse_proxy 127.0.0.1:8765 {
+            header_down Cache-Control "no-store"
+        }
+    }
+    handle {
+        respond 404
+    }
+}
+```
+
+Caddy's [path matcher](https://caddyserver.com/docs/caddyfile/matchers#path)
+matches only the base and its descendants; the fallback returns 404.
+Use `handle`, not `handle_path`, to keep the path unchanged.
+Caddy's HTTP [reverse proxy defaults](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+preserve the original Host and Origin and flush event streams immediately.
+Do not rewrite those headers, buffer the stream, enable private caching,
+log credential headers or pairing request bodies, share this hostname with
+another service or expose raw ACP. Only the existing HTTPS proxy is public;
+Desk remains on `127.0.0.1:8765`.
+
+Have the owner validate and reload their actual Caddy configuration using
+the same operational procedure as other sites. For a standard Caddy
+systemd installation using `/etc/caddy/Caddyfile`, the commands are:
+
+```bash
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile && \
+  sudo systemctl reload caddy
+```
+
+Check the HTTPS certificate and unauthenticated boundaries from a trusted
+client; do not bypass certificate validation:
+
+```bash
+test "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+  https://desk.example.com/desk/api/auth/session)" = 401
+test "$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+  https://desk.example.com/)" = 404
+```
+
+Open `https://desk.example.com/desk` on the phone. There is no separate
+password, registration or Farstax login: the owner runs the same private
+runtime-account [`pair` command from step 4](#4-pair-and-send-your-first-message)
+on the host, then enters its
+single-use, five-minute code directly into the phone's masked pairing field.
+Do not copy the code into agent chat, logs or a URL. The eight-hour browser
+session expires on Desk restart; pair again on expiry or restart. Provider
+sign-in is still separate. Verify real pairing, prompt and stream/reconnect
+on the intended remote client before claiming remote access works.
+
+To return to local-only mode, the owner removes the public route through
+the existing proxy's configuration/validation process and runs:
+
+```bash
+sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-local-only
+```
+
+Verify public denial and pair locally again using the URL returned by the
+owner command. Changing origin ends browser sessions, not accepted Runs.
+See [exact Host/Origin, TLS and revocation rules](STANDALONE-DESK-AUTH.md).
 
 ## Add Desk to an existing native installation
 
