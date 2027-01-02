@@ -215,6 +215,11 @@ active=dict(schema_version=1,commit="a"*40,files=records)
 candidate=dict(schema_version=1,commit="b"*40,files=records,_standalone_desk_socket_api1=True,_standalone_desk_http_api1=True)
 check=lambda target: m.require_compatible_desk_socket_templates(source,active,installed,"fixture",target,os.getuid(),http=True)
 check(candidate)
+# Persistent state compatibility is conditional: old HTTP rollback remains
+# possible before remembered-device state exists, never afterward.
+with_sessions=lambda target:m.require_compatible_desk_socket_templates(source,active,installed,"fixture",target,os.getuid(),http=True,durable_sessions=True)
+refused(lambda:with_sessions(candidate))
+with_sessions(dict(candidate,_standalone_desk_sessions_api1=True))
 for bad in (dict(candidate,_standalone_desk_http_api1=False),
             dict(candidate,_standalone_desk_http_api1="true"),
             dict(candidate,files=[r for r in records if r["path"]!="systemd/"+m.DESK_HTTP_UNIT]),

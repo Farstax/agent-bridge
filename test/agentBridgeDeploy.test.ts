@@ -3307,6 +3307,11 @@ http_marker=b"# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n"
 assert genuine["_standalone_desk_http_api1"] is True
 native_marker=b"# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1\n"
 assert genuine["_standalone_desk_native_api1"] is True
+session_marker=b"# AGENT_BRIDGE_DESK_SESSIONS_API=1\n"
+assert genuine["_standalone_desk_sessions_api1"] is True
+for name in (rollout,deployer):
+    previous=verified(pathlib.Path(name).stem+"-no-sessions",{**files,name:files[name].replace(session_marker,b"",1)})
+    assert previous["_standalone_desk_http_api1"] is True and previous["_standalone_desk_sessions_api1"] is False
 for name in (rollout,deployer):
     http_only=verified(pathlib.Path(name).stem+"-no-native",{**files,name:files[name].replace(native_marker,b"",1)})
     assert http_only["_standalone_desk_http_api1"] is True and http_only["_standalone_desk_native_api1"] is False

@@ -82,7 +82,7 @@ describe("actual standalone Desk host",()=>{
       await waitFor(()=>existsSync(f.started),15000);
       const evidence=await read(api+"/"+id+"/request-evidence/"+operation);expect(await evidence.json()).toEqual({operationId:operation,admission:"accepted"});
       await desk.close();await reader.cancel().catch(()=>undefined);
-      desk=await f.startDesk(desk.port);expect(await responseStatus(read(api))).toBe(401);await pair();
+      desk=await f.startDesk(desk.port);expect(await responseStatus(read(api))).toBe(200);
       const still=await read(api+"/"+id+"/request-evidence/"+operation);expect(await still.json()).toEqual({operationId:operation,admission:"accepted"});
       writeFileSync(f.release,"continue");
       const history=await waitFor(async()=>{const r=await read(api+"/"+id+"/history");if(!r.ok){await r.arrayBuffer();return false;}const h=await r.json() as {messages: Array<{role:string;text:string;operationId?:string}>};return h.messages.some(m=>m.role==="assistant"&&m.text.includes("WAIT_FOR_RELEASE"))?h:false},20000);
