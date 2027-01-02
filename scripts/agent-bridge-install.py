@@ -751,16 +751,16 @@ def systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str
 
 
 def require_outward_only_fresh_host() -> None:
-    # Fresh means no independently installed native writer, even when its
-    # service was omitted from an attempted install's selected inventory.
+    # Fresh means no independently installed writer, including a stale capacity
+    # worker whose previous release or runtime is not owned by this install.
     units = [service[0] for service in SERVICES] + [
-        "agent-bridge-bot.service", "agent-bridge-health.service", "agent-bridge-remote-mcp.service",
+        "agent-bridge-bot.service", "agent-bridge-health.service", "agent-bridge-remote-mcp.service", OUTWARD_SERVICE[0],
     ]
     for unit in units:
         fragment = SYSTEMD_DIR / unit
         states = systemctl("show", unit, "--property=LoadState", "--property=ActiveState", "--value").stdout.splitlines()
         if fragment.exists() or fragment.is_symlink() or sorted(states) != ["inactive", "not-found"]:
-            fail("outward-only installation requires absence of existing native or remote MCP writers")
+            fail("outward-only installation requires absence of existing Bridge writers")
 
 
 def accept(units: Sequence[str], databases: Sequence[Path], timeout: int, state_root: Path | None = None) -> None:

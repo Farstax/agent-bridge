@@ -442,16 +442,17 @@ else:
     },
   );
 
-  it.each(["clean", "native fragment", "native loaded", "native active without fragment"])("checks outward-only fresh native writer absence (%s)", (kind) => {
+  it.each(["clean", "native fragment", "native loaded", "native active without fragment", "capacity fragment", "capacity loaded", "capacity active without fragment"])("checks outward-only fresh writer absence (%s)", (kind) => {
     const result = probe(`
 with tempfile.TemporaryDirectory() as directory:
   module.SYSTEMD_DIR = pathlib.Path(directory)
   kind = ${JSON.stringify(kind)}
-  if kind == "native fragment":
-    (module.SYSTEMD_DIR / "agent-bridge-interactive.service").write_text("stale unit")
+  unit = "agent-bridge-outward-capacity.service" if kind.startswith("capacity") else "agent-bridge-interactive.service"
+  if kind.endswith(" fragment") and not kind.endswith("without fragment"):
+    (module.SYSTEMD_DIR / unit).write_text("stale unit")
   def fake_systemctl(*args):
-    loaded = kind == "native loaded" and args[1] == "agent-bridge-interactive.service"
-    active = kind == "native active without fragment" and args[1] == "agent-bridge-interactive.service"
+    loaded = kind.endswith(" loaded") and args[1] == unit
+    active = kind.endswith(" active without fragment") and args[1] == unit
     values = {"--property=LoadState": "loaded" if loaded else "not-found", "--property=ActiveState": "active" if active else "inactive"}
     return type("Result", (), {"stdout": "\\n".join(values[arg] for arg in args if arg in values)})()
   module.systemctl = fake_systemctl
@@ -463,7 +464,7 @@ with tempfile.TemporaryDirectory() as directory:
     print(json.dumps("accepted"))
 `);
     if (kind === "clean") expect(result).toBe("accepted");
-    else expect(result).toMatch(/outward-only.*native/);
+    else expect(result).toMatch(/outward-only.*writers/);
   });
 
   it("still requires a service token without explicit outward-only selection", () => {

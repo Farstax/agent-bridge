@@ -51,9 +51,13 @@ For a fresh host that will use local outward ACP without a messaging account,
 run the same installer with `--outward-only`. Supply the normal trusted release,
 runtime account, Node binary and environment name, but no Telegram, Discord or
 Slack tokens, actor IDs or ingress settings. Mixed or partial native messaging
-configuration and an already installed or loaded native writer are rejected;
-the default installer still requires a messaging surface. Only the existing `agent-bridge-outward-capacity.service` is installed
-and started as a primary service (the normal cleanup timer is retained). No browser or HTTP listener is installed by this option.
+configuration and any already installed, loaded or active Bridge writer,
+including a leftover outward capacity worker, are rejected. A fresh install
+does not adopt that worker as a recovery owner. The default installer still
+requires a messaging surface. Only the existing
+`agent-bridge-outward-capacity.service` is installed and started as a primary
+service (the normal cleanup timer is retained). No browser or HTTP listener
+is installed by this option.
 
 The installation uses the normal `/var/lib/agent-bridge/interactive/bridge.sqlite`
 database and bootstrap's `agent_bridge_installation_id` and
