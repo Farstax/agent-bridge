@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, chmod, lstat, mkdir, writeFile, rm, readFile, symlink } from "node:fs/promises";
+import { mkdtemp, chmod, lstat, mkdir, writeFile, rm, readFile, symlink, rename, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request, createServer } from "node:http";
 import { spawnSync } from "node:child_process";
-import { createLocalDeskPreview, ownerRequest, readLocalDeskConfig } from "../src/desk/localAuth.js";
+import { createLocalDeskPreview, ownerRequest, readLocalDeskConfig, readDeskRegistrationAuthorityForTest } from "../src/desk/localAuth.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -14,7 +14,7 @@ async function start(now = () => Date.now(), basePath = "/desk") {
   const socketPath = join(dir, "owner.sock");
   const config = { installationId: "install-test-001", basePath, port: 0, socketPath };
   const desk = await createLocalDeskPreview(config, {
-    now,
+    now, sessionCustody: { statePath: join(dir, "auth", "sessions.json"), authority: "fixture" },
     authenticatedHandler(req, res, access) {
       res.end(JSON.stringify({ allowed: access.allows(req) }));
     },
@@ -183,6 +183,113 @@ describe("standalone local Desk authority", () => {
     await restart();
     expect((await read(thirdCookie)).status).toBe(401);
   });
+  it("binds remembered devices to exact host, installation, origin and every root authority publication", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "desk-authority-"));
+    cleanups.push(() => rm(parent, { recursive: true, force: true }));
+    const socketPath = join(parent, "owner.sock"), statePath = join(parent, "auth", "sessions.json");
+    const registration = join(parent, "defaults"), machine = join(parent, "machine-id");
+    await writeFile(registration, "authority A", { mode: 0o600 });
+    await writeFile(machine, "a".repeat(32) + "\n", { mode: 0o644 });
+    const authority = () => readDeskRegistrationAuthorityForTest(registration, machine, process.getuid!());
+    const config = { installationId: "scope-001", basePath: "/desk", port: 0, socketPath };
+    const open = async () => createLocalDeskPreview(config, { sessionCustody: { statePath, authority: await authority() } });
+    let desk = await open(); cleanups.push(() => desk.close()); config.port = desk.port;
+    const pair = async () => {
+      const {code} = await ownerRequest(socketPath,"pair") as {code:string};
+      const result = await fetch(desk.origin + config.basePath + "/api/auth/pair", { method:"POST",
+        headers:{...json,origin:desk.origin},body:JSON.stringify({code}) });
+      expect(result.status).toBe(200);
+      return result.headers.get("set-cookie")!.split(";")[0];
+    };
+    const read = (cookie:string) => fetch(desk.origin + config.basePath + "/api/auth/session",{headers:{cookie}});
+    const restart = async () => { await desk.close(); desk = await open(); };
+    const first = await pair();
+    const initialAuthority = await authority();
+    // Ordinary release switch and DB-only backup/restore don't rewrite the
+    // root registration or its separate auth state.
+    const db = join(parent, "bridge.sqlite"), backup = join(parent, "backup.sqlite");
+    await writeFile(db, "old database"); await copyFile(db, backup);
+    await writeFile(db, "new database"); await copyFile(backup, db);
+    await restart();
+    expect(await authority()).toBe(initialAuthority);
+    expect((await read(first)).status).toBe(200);
+    // Root atomically replaces the private defaults on A->B->A. B can fail
+    // before its HTTP process ever starts, so no in-memory observation of B.
+    await desk.close();
+    for (const data of ["authority B","authority A"]) {
+      await writeFile(registration + ".tmp", data, { mode: 0o600 });
+      await rename(registration + ".tmp", registration);
+    }
+    expect(await authority()).not.toBe(initialAuthority);
+    desk = await open();
+    expect((await read(first)).status).toBe(401);
+    const second = await pair();
+    await desk.close();
+    await writeFile(machine, "b".repeat(32) + "\n", { mode: 0o644 });
+    desk = await open();
+    expect((await read(second)).status).toBe(401);
+    const third = await pair();
+    config.basePath = "/other";
+    await restart();
+    expect((await read(third)).status).toBe(401);
+    config.basePath = "/desk";
+    await restart();
+    expect((await read(third)).status).toBe(401);
+    const fourth = await pair();
+    const saved = await readFile(statePath, "utf8");
+    // Restoring conversation state cannot restore a revoked sibling auth
+    // session. A copied auth file on another installation cannot authorize it.
+    const sessions = await ownerRequest(socketPath,"sessions") as Array<{sessionId:string}>;
+    await ownerRequest(socketPath,"revoke",sessions[0].sessionId);
+    await copyFile(backup, db);
+    await restart(); expect((await read(fourth)).status).toBe(401);
+    await desk.close();
+    await writeFile(statePath,saved,{mode:0o600});
+    config.installationId = "scope-002";
+    desk = await open();
+    expect((await read(fourth)).status).toBe(401);
+    expect(await ownerRequest(socketPath,"sessions")).toEqual([]);
+  });
+  it("does not acknowledge a failed durable pair or revocation; bounds remembered devices", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "desk-durable-failure-"));
+    cleanups.push(() => rm(parent, { recursive:true,force:true }));
+    const statePath = join(parent, "auth", "sessions.json"), socketPath = join(parent, "owner.sock");
+    const desk = await createLocalDeskPreview({installationId:"failure",basePath:"/desk",port:0,socketPath},
+      {sessionCustody:{statePath,authority:"fixture"}});
+    cleanups.push(() => desk.close());
+    const approve = async () => {
+      const {code} = await ownerRequest(socketPath,"pair") as {code:string};
+      return fetch(desk.origin+"/desk/api/auth/pair",{method:"POST",headers:{...json,origin:desk.origin},body:JSON.stringify({code})});
+    };
+    const first = await approve();
+    const cookie = first.headers.get("set-cookie")!.split(";")[0];
+    const firstSession = await first.json();
+    for(let n=1;n<16;n++) expect((await approve()).status).toBe(200);
+    expect((await approve()).status).toBe(429);
+    expect((await ownerRequest(socketPath,"sessions") as unknown[]).length).toBe(16);
+    // Substitution of the state by another process, even with mode 0600,
+    // makes a durable revocation ambiguous; deny all in-memory authority.
+    const saved = await readFile(statePath,"utf8");
+    await writeFile(statePath+".new",saved,{mode:0o600});
+    await rename(statePath+".new",statePath);
+    await expect(ownerRequest(socketPath,"revoke",firstSession.sessionId)).rejects.toThrow();
+    expect((await fetch(desk.origin+"/desk/api/auth/session",{headers:{cookie}})).status).toBe(503);
+    await expect(ownerRequest(socketPath,"pair")).rejects.toThrow();
+  });
+  it("never issues a bearer when the durable state is substituted before pair", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "desk-pair-failure-"));
+    cleanups.push(() => rm(parent,{recursive:true,force:true}));
+    const socketPath = join(parent,"owner.sock"), statePath=join(parent,"auth","sessions.json");
+    const desk=await createLocalDeskPreview({installationId:"pair-failure",basePath:"/desk",port:0,socketPath},
+      {sessionCustody:{statePath,authority:"fixture"}});
+    cleanups.push(() => desk.close());
+    const {code}=await ownerRequest(socketPath,"pair") as {code:string};
+    await rename(statePath,statePath+".old");
+    const response=await fetch(desk.origin+"/desk/api/auth/pair",{method:"POST",headers:{...json,origin:desk.origin},body:JSON.stringify({code})});
+    expect(response.status).toBe(503);
+    expect(response.headers.get("set-cookie")).toBeNull();
+    await expect(ownerRequest(socketPath,"sessions")).rejects.toThrow();
+  });
   it("refuses corrupt or unsafe remembered-device state before serving", async () => {
     const parent = await mkdtemp(join(tmpdir(), "desk-durable-corrupt-"));
     cleanups.push(() => rm(parent, { recursive: true, force: true }));
@@ -209,7 +316,7 @@ describe("standalone local Desk authority", () => {
     const socketPath = join(dir, "owner.sock");
     await writeFile(socketPath, "sentinel", { mode: 0o600 });
     await expect(ownerRequest(socketPath, "sessions")).rejects.toThrow("trusted ancestors");
-    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath })).rejects.toThrow("trusted ancestors");
+    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath }, { sessionCustody: { statePath: join(dir, "auth", "sessions.json"), authority: "fixture" } })).rejects.toThrow("trusted ancestors");
   });
   it("leaves a pre-existing real owner socket and its listener intact", async () => {
     const dir = await mkdtemp(join(tmpdir(), "desk-auth-"));
@@ -223,7 +330,7 @@ describe("standalone local Desk authority", () => {
     cleanups.push(() => new Promise<void>(resolve => existing.close(() => resolve())));
     await chmod(socketPath, 0o600);
     const before = await lstat(socketPath);
-    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath })).rejects.toThrow();
+    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath }, { sessionCustody: { statePath: join(dir, "auth", "sessions.json"), authority: "fixture" } })).rejects.toThrow();
     const after = await lstat(socketPath);
     expect(after.ino).toBe(before.ino);
     expect(after.dev).toBe(before.dev);
@@ -233,6 +340,6 @@ describe("standalone local Desk authority", () => {
     const dir = await mkdtemp(join(tmpdir(), "desk-auth-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     await chmod(dir, 0o755);
-    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath: join(dir,"owner.sock") })).rejects.toThrow();
+    await expect(createLocalDeskPreview({ installationId: "test-001", basePath: "/desk", port: 0, socketPath: join(dir,"owner.sock") }, { sessionCustody: { statePath: join(dir, "auth", "sessions.json"), authority: "fixture" } })).rejects.toThrow();
   });
 });

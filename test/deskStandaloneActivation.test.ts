@@ -149,8 +149,11 @@ def configure(base=None,origin=None,local=False):
 loopback=m.render_desk_http_configuration(profile,"fixture","/desk")
 remote=m.render_desk_http_configuration(profile,"fixture","/team/desk","https://desk.test:8443")
 config.write_bytes(loopback);config.chmod(0o600)
+authority_a=(config.stat().st_dev,config.stat().st_ino,config.stat().st_ctime_ns)
 configure("/team/desk","https://desk.test:8443")
 assert config.read_bytes()==remote and config.stat().st_mode&0o777==0o600
+authority_b=(config.stat().st_dev,config.stat().st_ino,config.stat().st_ctime_ns)
+assert authority_b!=authority_a
 assert events.index(("stop",m.DESK_HTTP_UNIT))<events.index(("durable",root.name))<events.index(("start",m.DESK_HTTP_UNIT))
 assert ("ready","/team/desk","https://desk.test:8443") in events
 assert not any(e[0] in ("start","stop","restart","disable","enable") and e[1]!=m.DESK_HTTP_UNIT for e in events)
@@ -170,10 +173,14 @@ assert config.read_bytes()==loopback and active[0] and not any(e[0] in ("durable
 fail_stop[0]=False;events.clear()
 fail_start[0]=True;refused(lambda:configure("/team/desk","https://desk.test:8443"))
 assert config.read_bytes()==remote and not active[0]
+failed_authority=(config.stat().st_dev,config.stat().st_ino,config.stat().st_ctime_ns)
 assert [e for e in events if e[0] in ("start","stop")]==[("stop",m.DESK_HTTP_UNIT),("start",m.DESK_HTTP_UNIT),("stop",m.DESK_HTTP_UNIT)]
 events.clear();fail_start[0]=False
 configure("/team/desk","https://desk.test:8443")
 assert active[0] and config.read_bytes()==remote and ("ready","/team/desk","https://desk.test:8443") in events
+assert (config.stat().st_dev,config.stat().st_ino,config.stat().st_ctime_ns)==failed_authority
+configure("/desk",local=True)
+assert config.read_bytes()==loopback and (config.stat().st_dev,config.stat().st_ino,config.stat().st_ctime_ns)!=authority_a
 `);
 });
 
@@ -214,12 +221,15 @@ for name in ("dist/desk/localAuthCli.js","dist/desk/localHost.js","desk/dist/ind
 active=dict(schema_version=1,commit="a"*40,files=records)
 candidate=dict(schema_version=1,commit="b"*40,files=records,_standalone_desk_socket_api1=True,_standalone_desk_http_api1=True)
 check=lambda target: m.require_compatible_desk_socket_templates(source,active,installed,"fixture",target,os.getuid(),http=True)
+# A registered active format-aware release establishes the floor even if
+# the service never ran or is disabled: first startup can race preflight.
+refused(lambda:check(candidate))
+candidate=dict(candidate,_standalone_desk_sessions_api1=True)
 check(candidate)
-# Persistent state compatibility is conditional: old HTTP rollback remains
-# possible before remembered-device state exists, never afterward.
+# Existing state also requires the same format explicitly.
 with_sessions=lambda target:m.require_compatible_desk_socket_templates(source,active,installed,"fixture",target,os.getuid(),http=True,durable_sessions=True)
-refused(lambda:with_sessions(candidate))
-with_sessions(dict(candidate,_standalone_desk_sessions_api1=True))
+refused(lambda:with_sessions(dict(candidate,_standalone_desk_sessions_api1=False)))
+with_sessions(candidate)
 for bad in (dict(candidate,_standalone_desk_http_api1=False),
             dict(candidate,_standalone_desk_http_api1="true"),
             dict(candidate,files=[r for r in records if r["path"]!="systemd/"+m.DESK_HTTP_UNIT]),
@@ -235,6 +245,15 @@ mixed(dict(candidate,_standalone_desk_native_api1=True))
 refused(lambda:mixed(dict(candidate,_standalone_desk_native_api1=True,files=[
     dict(r,sha256="0"*64) if r["path"]=="systemd/"+native[0] else r for r in records])))
 
+# Old active release can still roll between older HTTP-capable artifacts
+# before any format-aware active release or durable state exists.
+for name in ("rollout-agent-bridge.sh","agent-bridge-deploy.py"):
+    path=source/"scripts"/name
+    path.chmod(0o600);data=path.read_bytes().replace(m.DESK_SESSIONS_MARKER,b"",1);path.write_bytes(data);path.chmod(0o444)
+    recordrow=next(row for row in records if row["path"]=="scripts/"+name)
+    recordrow.update(size=len(data),sha256=hashlib.sha256(data).hexdigest())
+check(dict(candidate,_standalone_desk_sessions_api1=False))
+refused(lambda:with_sessions(candidate))
 (installed/m.DESK_HTTP_UNIT).write_bytes(b"changed")
 refused(lambda:check(candidate))
 `);

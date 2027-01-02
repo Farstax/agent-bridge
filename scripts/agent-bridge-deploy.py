@@ -2,6 +2,7 @@
 # AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1
 # AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1
 # AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1
+# AGENT_BRIDGE_DESK_SESSIONS_API=1
 """The single public Agent Bridge deployment command."""
 
 from __future__ import annotations
@@ -381,9 +382,9 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
             if stream is None:
                 raise RuntimeError(f"unable to read archive member: {relative}")
             if relative == "scripts/rollout-agent-bridge.sh":
-                transaction_header = stream.peek(256)[:256]
+                transaction_header = stream.peek(512)[:512]
             elif relative == "scripts/agent-bridge-deploy.py":
-                deployer_header = stream.peek(256)[:256]
+                deployer_header = stream.peek(512)[:512]
             file_digest, size = stage.digest_stream(stream), member.size
         else:
             raise RuntimeError(f"unsupported archive member: {relative}")
@@ -407,6 +408,8 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
                     and deployer_header and deployer_header.startswith(DESK_HTTP_DEPLOYER_HEADER)),
                 "_standalone_desk_native_api1": bool(transaction_header and transaction_header.startswith(DESK_NATIVE_ROLLOUT_HEADER)
                     and deployer_header and deployer_header.startswith(DESK_NATIVE_DEPLOYER_HEADER)),
+                "_standalone_desk_sessions_api1": bool(transaction_header and transaction_header.startswith(DESK_SESSIONS_ROLLOUT_HEADER)
+                    and deployer_header and deployer_header.startswith(DESK_SESSIONS_DEPLOYER_HEADER)),
                 "_staging_footprint": (candidate_bytes(raw, STAGING_BLOCK_BYTES), footprint_inodes, archive.stat().st_size, raw)}
     if actual != set(expected):
         raise RuntimeError("release contents do not match the manifest")
@@ -426,6 +429,9 @@ DESK_HTTP_DEPLOYER_HEADER = DESK_SOCKET_DEPLOYER_HEADER + DESK_HTTP_CONTAINMENT_
 DESK_NATIVE_CONTAINMENT_MARKER = b"# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1\n"
 DESK_NATIVE_ROLLOUT_HEADER = DESK_HTTP_ROLLOUT_HEADER + DESK_NATIVE_CONTAINMENT_MARKER
 DESK_NATIVE_DEPLOYER_HEADER = DESK_HTTP_DEPLOYER_HEADER + DESK_NATIVE_CONTAINMENT_MARKER
+DESK_SESSIONS_MARKER = b"# AGENT_BRIDGE_DESK_SESSIONS_API=1\n"
+DESK_SESSIONS_ROLLOUT_HEADER = DESK_NATIVE_ROLLOUT_HEADER + DESK_SESSIONS_MARKER
+DESK_SESSIONS_DEPLOYER_HEADER = DESK_NATIVE_DEPLOYER_HEADER + DESK_SESSIONS_MARKER
 VERIFIED_MANIFESTS: dict[str, dict] = {}
 STAGING_BLOCK_BYTES = 4096
 DEFAULT_STAGING_SAFETY_RESERVE_BYTES = 268435456  # ROLLOUT_SAFETY_RESERVE_BYTES in rollout-agent-bridge.sh
@@ -2307,6 +2313,7 @@ def retained_transaction_header(release: Path, commit: str, uid: int) -> bytes:
 DESK_SOCKET_UNITS = ("agent-bridge-desk-acp.socket", "agent-bridge-desk-acp@.service")
 DESK_HTTP_UNIT = "agent-bridge-desk.service"
 DESK_HTTP_ENV = Path("/etc/default/agent-bridge-desk")
+DESK_SESSION_STATE = Path("/var/lib/agent-bridge/interactive/.desk-auth/sessions.json")
 DESK_OWNER_SOCKET = Path("/run/agent-bridge-desk-owner/owner.sock")
 DESK_ACP_SOCKET = Path("/run/agent-bridge-desk-acp/acp.sock")
 DESK_SOCKET_UNIT_DIRECTORY = Path("/etc/systemd/system")
@@ -2315,7 +2322,7 @@ DESK_SOCKET_RELEASE_ROOT = Path("/opt/agent-bridge/releases")
 
 def require_compatible_desk_socket_templates(release: Path, active: dict, installed: Path,
                                               runtime_user: str, candidate: dict | None, uid: int,
-                                              *, http: bool = False, native_units: tuple[str, ...] = (), check_installed: bool = True) -> dict[str, bytes]:
+                                              *, http: bool = False, native_units: tuple[str, ...] = (), durable_sessions: bool = False, check_installed: bool = True) -> dict[str, bytes]:
     # The existing release manifest binds immutable templates AND helper bytes.
     # The target's two capability markers are derived from the already verified
     # archive stream, not asserted by untrusted manifest fields. Identical assets
@@ -2328,6 +2335,9 @@ def require_compatible_desk_socket_templates(release: Path, active: dict, instal
 
     if native_units and candidate is not None and candidate.get("_standalone_desk_native_api1") is not True:
         fail("Desk native release compatibility floor: coexistence-aware deployer and rollout helper required")
+
+    if durable_sessions and not http:
+        fail("Desk remembered-device compatibility floor requires session-aware deployer and rollout helper")
 
     if http:
         # Assets may legitimately change between releases. Require their
@@ -2348,13 +2358,21 @@ def require_compatible_desk_socket_templates(release: Path, active: dict, instal
                 or records[0].get("sha256") != hashlib.sha256(data).hexdigest()):
             fail("Desk socket release compatibility floor: exact manifest-bound files required")
 
-    for path, header in (("scripts/rollout-agent-bridge.sh", DESK_NATIVE_ROLLOUT_HEADER if native_units else DESK_HTTP_ROLLOUT_HEADER if http else DESK_SOCKET_ROLLOUT_HEADER),
-                         ("scripts/agent-bridge-deploy.py", DESK_NATIVE_DEPLOYER_HEADER if native_units else DESK_HTTP_DEPLOYER_HEADER if http else DESK_SOCKET_DEPLOYER_HEADER)):
+    active_session_markers = []
+    for path, header in (("scripts/rollout-agent-bridge.sh", DESK_SESSIONS_ROLLOUT_HEADER if durable_sessions else DESK_NATIVE_ROLLOUT_HEADER if native_units else DESK_HTTP_ROLLOUT_HEADER if http else DESK_SOCKET_ROLLOUT_HEADER),
+                         ("scripts/agent-bridge-deploy.py", DESK_SESSIONS_DEPLOYER_HEADER if durable_sessions else DESK_NATIVE_DEPLOYER_HEADER if native_units else DESK_HTTP_DEPLOYER_HEADER if http else DESK_SOCKET_DEPLOYER_HEADER)):
         source = release / path
         data = read_trusted_bytes(source, uid, 4 * 1024 * 1024)
         if source.lstat().st_mode & 0o222 or not data.startswith(header):
             fail("Desk socket release compatibility floor: active helper identity unverified")
         require_binding(active, path, data)
+        active_session_markers.append(data.startswith(DESK_SESSIONS_ROLLOUT_HEADER if path.endswith(".sh") else DESK_SESSIONS_DEPLOYER_HEADER))
+    # A registered active format-aware release can start Desk and create the
+    # first empty state between preflight and containment. Refuse a legacy
+    # target even if that first startup is disabled, failed or still racing.
+    if http and (durable_sessions or any(active_session_markers)):
+        if not all(active_session_markers) or (candidate is not None and candidate.get("_standalone_desk_sessions_api1") is not True):
+            fail("Desk remembered-device compatibility floor requires session-aware deployer and rollout helper")
     # Existing rollout does not replace arbitrary native fragments. Until a
     # separately qualified owner can do so, the registered mixed cohort must
     # remain canonical after activation; reject a changed unit before stopping.
@@ -2436,7 +2454,7 @@ def require_desk_socket_compatibility(production: bool, candidate: dict | None =
         validate_root_directory(DESK_HTTP_ENV.parent)
         validate_desk_http_configuration(profile)
     require_compatible_desk_socket_templates(release, active, DESK_SOCKET_UNIT_DIRECTORY,
-                                            profile["values"]["runtime_user"], candidate, 0, http=http, native_units=tuple(profile["units"]) if len(profile["units"]) > 1 else ())
+                                            profile["values"]["runtime_user"], candidate, 0, http=http, native_units=tuple(profile["units"]) if len(profile["units"]) > 1 else (), durable_sessions=os.path.lexists(DESK_SESSION_STATE))
     # The registered listener must be the effective fixed unit, not a stale
     # manager snapshot or a drop-in that changes the listening address.
     for name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT) if http else (DESK_SOCKET_UNITS[0],):
@@ -2850,7 +2868,7 @@ def enable_standalone_desk(base_path: str | None = "/desk", public_origin: str |
         if not isinstance(active, dict) or active.get("commit") != commit or active.get("schema_version") != 1:
             fail("Desk active release manifest unverified")
         rendered = require_compatible_desk_socket_templates(release, active, DESK_SOCKET_UNIT_DIRECTORY,
-            profile["values"]["runtime_user"], None, 0, http=True, native_units=tuple(profile["units"]) if len(profile["units"]) > 1 else (), check_installed=False)
+            profile["values"]["runtime_user"], None, 0, http=True, native_units=tuple(profile["units"]) if len(profile["units"]) > 1 else (), durable_sessions=os.path.lexists(DESK_SESSION_STATE), check_installed=False)
         validate_root_directory(DESK_SOCKET_UNIT_DIRECTORY)
         validate_root_directory(DESK_HTTP_ENV.parent)
         installation_id = run_desk_owner_cli(profile, release, "installation-id").decode("ascii").rstrip("\n")

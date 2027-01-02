@@ -146,8 +146,12 @@ Linux/systemd host:
 2. Download and verify a published Desk-aware Agent Bridge release and its
    checksum; run the one-time installer with `--outward-only`.
 3. Explicitly enable Desk using `agent-bridge-deploy --enable-standalone-desk`.
-4. Pair your trusted local browser at `http://127.0.0.1:8765/desk`, authenticate a
-   native coding provider as the runtime user, and send a first message.
+4. Once the final local/HTTPS URL is healthy, pair privately in your browser,
+   authenticate a native coding provider as the runtime user, and send a first
+   message. On remembered-device-compatible releases (#1652), ordinary use
+   renews sign-in without pairing again on each restart. An installing agent
+   helps with the private owner pairing handoff or gives you the exact command,
+   never asks you to share a pairing code in chat.
 
 [Follow the complete Desk installation and upgrade guide](docs/GETTING-STARTED-DESK.md)
 for exact commands, prerequisites, optional dedicated HTTPS access and

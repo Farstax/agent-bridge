@@ -127,7 +127,7 @@ sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-base
 
 Omitted fields stay unchanged; at least one configuration option is required.
 This action verifies the active installation and exact existing registration,
-stops only HTTP (ending all browser sessions), atomically publishes the
+stops only HTTP (closing browser connections and invalidating sessions on an authority change), atomically publishes the
 root-owned defaults, and starts HTTP again. The ACP listener and accepted
 Runs are not stopped. If restart fails, the new defaults remain and HTTP
 stays closed; repeat the exact configure command after resolving the failure.
@@ -161,8 +161,9 @@ instances cause refusal rather than adoption or cancellation. A failed first
 enable closes only the listener and HTTP service, retaining exact registration
 files for review/retry. The fixed ACP socket has no public TCP endpoint or
 privileged client launcher. Its accepted instance processes do not depend on
-the browser, HTTP service or owner socket. Ordinary HTTP restart loses browser
-sessions, not accepted Runs.
+the browser, HTTP service or owner socket. Ordinary HTTP restart preserves valid
+remembered sessions on #1652-compatible releases, not accepted connections;
+it does not cancel accepted Runs.
 
 See [Standalone Desk authentication](STANDALONE-DESK-AUTH.md) for pairing
 and local-only security limits. Root service state and a successful enable
@@ -172,7 +173,13 @@ Registration establishes a rollback compatibility floor: target artifacts
 (including older releases) must contain the same manifest-bound unit templates,
 the compiled Desk bundle, and socket and HTTP containment markers in both
 hashed helper headers. Merely including inert assets does not change the
-floor. Mixed native + Desk registration additionally requires coexistence-aware
+floor. Registered active remembered-device-format releases (#1652) additionally
+require the exact manifest-bound session-aware helper headers in both generations,
+even if their first HTTP startup failed or was disabled; an old helper cannot
+safely preserve durable revocation. A rollback before the first format-aware
+release is accepted is not subject to the new floor.
+See [remembered-device custody and restore](STANDALONE-DESK-AUTH.md#remembered-devices).
+Mixed native + Desk registration additionally requires coexistence-aware
 helper headers and the same manifest-bound native service templates, because the
 existing rollout owner does not replace arbitrary native fragments. Older native
 releases remain eligible only before registration. Rollback is limited to compatible Desk-aware releases; a two-release

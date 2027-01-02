@@ -3,7 +3,7 @@ import { realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createLocalDeskPreview, type LocalDeskAccess, type LocalDeskConfig } from "./localAuth.js";
+import { createLocalDeskPreview, installedDeskSessionCustody, type LocalDeskAccess, type LocalDeskConfig, type LocalDeskSessionCustody } from "./localAuth.js";
 import { localPairingHandler } from "./localAuthPage.js";
 import { loadDeskAssets } from "./localAssets.js";
 import { DeskAcpRuntimePool, dispatchGuard, type DeskAcpRuntime, type DeskAcpWorkspaceAttachment, type DeskAcpTransport } from "./deskAcpClient.js";
@@ -42,6 +42,7 @@ interface HostOptions {
   cwd: string;
   captureRuntime(): CapturedRuntime | null;
   now?: () => number;
+  sessionCustody: LocalDeskSessionCustody;
 }
 const CSP = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -52,10 +53,12 @@ export async function createLocalDeskHost(config: LocalDeskConfig) {
   if (!cwd || !isAbsolute(cwd)) throw new Error("Desk requires the configured Bridge workspace");
   const canonical = realpathSync(cwd);
   if (canonical !== cwd || !statSync(canonical).isDirectory() || (process.env.BRIDGE_ROOT_DIR && realpathSync(process.env.BRIDGE_ROOT_DIR) !== canonical)) throw new Error("Desk workspace unavailable");
+  const { readDeskInstallationIdentity } = await import("./localInstallationIdentity.js");
+  if (readDeskInstallationIdentity() !== config.installationId) throw new Error("Desk installation authority changed");
   let initial = captureLocalDeskRuntime();
   if (!initial || root !== join("/opt/agent-bridge/releases", initial.releaseIdentity.commit)) throw new Error("Desk runtime unavailable");
   return createHost(config, {
-    assets: loadDeskAssets(root), cwd: canonical,
+    assets: loadDeskAssets(root), cwd: canonical, sessionCustody: await installedDeskSessionCustody(),
     captureRuntime() {
       const captured = initial ?? captureLocalDeskRuntime();
       initial = null;
@@ -132,7 +135,7 @@ function createConversationHandler(config: Pick<LocalDeskConfig, "installationId
 
 async function createHost(config: LocalDeskConfig, options: HostOptions) {
   const handler = createConversationHandler(config, options);
-  const preview = await createLocalDeskPreview(config, { pairingHandler: localPairingHandler(config.basePath), authenticatedHandler: handler.authenticated, now: options.now });
+  const preview = await createLocalDeskPreview(config, { pairingHandler: localPairingHandler(config.basePath), authenticatedHandler: handler.authenticated, now: options.now, sessionCustody: options.sessionCustody });
   handler.setOrigin(preview.origin);
   return { ...preview, async close() { await preview.close(); await handler.close(); } };
 }

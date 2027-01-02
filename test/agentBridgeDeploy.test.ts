@@ -3292,7 +3292,7 @@ def verified(case, payload, manifest_payload=None):
     # Forged caller fields cannot stand in for the verified stream.
     bindings=payload if manifest_payload is None else manifest_payload
     manifest=dict(schema_version=1,commit="a"*40,tree="b"*40,
-                  _standalone_desk_socket_api1=True, _standalone_desk_http_api1=True, _standalone_desk_native_api1=True,
+                  _standalone_desk_socket_api1=True, _standalone_desk_http_api1=True, _standalone_desk_native_api1=True, _standalone_desk_sessions_api1=True,
                   package_lock_sha256=hashlib.sha256(payload["package-lock.json"]).hexdigest(),
                   files=[dict(path=name,size=len(data),sha256=hashlib.sha256(data).hexdigest()) for name,data in bindings.items()])
     archive=root/(case+".tar.gz")
