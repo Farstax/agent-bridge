@@ -136,7 +136,11 @@ Do not rerun the installer to repair an existing baseline.
 
 ## 4. Pair and send your first message
 
-The owner runs the private pairing command from a separate trusted terminal.
+Pair only after Desk is healthy and its **final** local or HTTPS URL is
+configured. If an agent is installing Desk, it gives the owner that URL and
+checks they are ready. Issue the code through an owner-only private terminal
+or existing approved private handoff; if the agent cannot keep the code out
+of model/tool transcripts, the owner runs the command below themselves.
 Substitute the same configured runtime account and Node binary as step 1:
 
 ```bash
@@ -146,9 +150,13 @@ sudo -u agentbridge -- /home/agentbridge/.nvm/versions/node/v24.22.1/bin/node \
 
 Open the URL it returns (default `http://127.0.0.1:8765/desk`) in a trusted
 local browser on this machine. Enter the single-use code into the masked
-pairing field within five minutes. Never share it. Sessions expire after eight
-hours or on Desk restart; pair again as needed. See [authentication and
-revocation](STANDALONE-DESK-AUTH.md).
+pairing field within five minutes. Never share the code in chat, logs or URLs;
+generate another if it expires. A qualifying release containing #1652 remembers
+the device across ordinary compatible restarts/upgrades, with a 30-day inactivity
+window renewed during use (at most hourly). Sign-out, expiry and owner revocation
+still end access. The older published example in step 2 has the previous
+eight-hour/restart expiry; upgrade normally to obtain remembered devices.
+See [authentication and revocation](STANDALONE-DESK-AUTH.md).
 
 At least one supported provider must be authenticated as the same non-root
 runtime user. Use that provider's native CLI and sign in directly, not as
@@ -242,8 +250,10 @@ password, registration or Farstax login: the owner runs the same private
 runtime-account [`pair` command from step 4](#4-pair-and-send-your-first-message)
 on the host, then enters its
 single-use, five-minute code directly into the phone's masked pairing field.
-Do not copy the code into agent chat, logs or a URL. The eight-hour browser
-session expires on Desk restart; pair again on expiry or restart. Provider
+Do not copy the code into agent chat, tool transcripts, logs or a URL. For
+remembered-device releases (#1652), the browser stays signed in through
+ordinary compatible restarts/upgrades; 30 days of inactivity or revocation
+and sign-out end the session. Pair again only when required. Provider
 sign-in is still separate. Verify real pairing, prompt and stream/reconnect
 on the intended remote client before claiming remote access works.
 
@@ -314,8 +324,16 @@ The deployer owns helper verification, capacity, containment, verified backup,
 migration, immutable activation and rollback. No direct helper invocation,
 manual SQLite/pointer edits, or deletion of receipts and sentinels. Once Desk
 is registered, even if stopped, rollback requires a retained compatible
-Desk-aware release (and matching coexistence helpers/native templates if mixed); a pre-Desk downgrade is not supported. Verify the accepted
-target, health, pair again if needed, and test actual history/provider access.
+Desk-aware release (and matching coexistence helpers/native templates if mixed). Once
+the registered active release supports remembered-device sessions, older
+session-unaware releases are not compatible rollback targets. An ordinary
+compatible upgrade preserves valid remembered sessions; a pre-acceptance rollback
+to the prior release on the first transition is separate. Verify the accepted
+target, health, retained session if supported, and actual history/provider access.
+Host/disk snapshot restoration or cloning is outside the guarded database
+restore contract: discard the host-local Desk auth state before activation
+rather than copying sessions or reviving old cookies. See the [auth storage and
+recovery contract](STANDALONE-DESK-AUTH.md#remembered-devices).
 Uncertain recovery or Desk failure needs evidence-led owner review, not blind
 retry or database restore.
 
@@ -328,8 +346,11 @@ retry or database restore.
 - Resolve the actual published identity and checksum. Fail closed on
   incompatible releases, unsafe custody, capacity, identity or receipt/helper
   mismatch; use only the existing approved install or deploy command.
-- Hand provider sign-in and pairing to the owner in a private terminal; do
-  not capture or publish credentials, device/pairing codes or secret config.
+- Hand provider sign-in to the owner privately. After the final Desk URL is
+  healthy, explicitly guide first pairing: offer the URL, check readiness,
+  and issue the code only through an owner-only secure handoff. If the tool
+  transcript would expose it, guide the owner to run the exact private
+  command instead. Never capture credentials or codes in chat or logs.
   Real provider tests consume the owner's quota and require authorisation.
 - Report tag, commit, SHA-256, active pointer, receipt, service health and
   observed browser/provider checks. Mark unobserved installation, rollback

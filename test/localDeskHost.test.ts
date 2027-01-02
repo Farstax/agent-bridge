@@ -82,7 +82,7 @@ describe("actual standalone Desk host",()=>{
       await waitFor(()=>existsSync(f.started),15000);
       const evidence=await read(api+"/"+id+"/request-evidence/"+operation);expect(await evidence.json()).toEqual({operationId:operation,admission:"accepted"});
       await desk.close();await reader.cancel().catch(()=>undefined);
-      desk=await f.startDesk(desk.port);expect(await responseStatus(read(api))).toBe(401);await pair();
+      desk=await f.startDesk(desk.port);expect(await responseStatus(read(api))).toBe(200);
       const still=await read(api+"/"+id+"/request-evidence/"+operation);expect(await still.json()).toEqual({operationId:operation,admission:"accepted"});
       writeFileSync(f.release,"continue");
       const history=await waitFor(async()=>{const r=await read(api+"/"+id+"/history");if(!r.ok){await r.arrayBuffer();return false;}const h=await r.json() as {messages: Array<{role:string;text:string;operationId?:string}>};return h.messages.some(m=>m.role==="assistant"&&m.text.includes("WAIT_FOR_RELEASE"))?h:false},20000);
@@ -199,6 +199,11 @@ describe("actual standalone Desk host",()=>{
           clearTimeout(timer);response.off("end",onEnd!);response.off("error",onError!);response.off("aborted",onAborted!);
         }
       }
+      // Advance past the renewal threshold while this existing stream is
+      // idle. Heartbeat authorization must not slide the stored expiration.
+      now+=2*60*60_000;
+      await new Promise(resolve=>setTimeout(resolve,5500));
+      expect((await ownerRequest(fixture.ownerSocket,"sessions") as Array<{expiresAt:number}>)[0].expiresAt).toBe(session.expiresAt);
       now=session.expiresAt+1;await status(await request("GET",api),401);expect(await idleEof(stream)).toBe(true);
       const fresh=await pair();
       // Reattach to the same accepted, still-running operation via the normal events path.

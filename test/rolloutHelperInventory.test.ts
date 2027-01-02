@@ -34,7 +34,9 @@ import {
 afterEach(cleanupRoots);
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
-  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "standalone readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment", "socket enabled", "socket disabled", "socket rollback", "socket prebackup", "socket unverified", "socket partial", "socket incompatible", "socket regressed-owner", "socket reopen-failed", "http enabled", "http disabled", "http rollback", "http prebackup", "http unverified", "http incompatible", "http regressed-owner", "native http enabled", "native http rollback", "native http prebackup", "native http regressed-owner", "native http changed-template"])("checks standalone outward worker ownership (%s)", (kind) => {
+  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "standalone readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment", "socket enabled", "socket disabled", "socket rollback", "socket prebackup", "socket unverified", "socket partial", "socket incompatible", "socket regressed-owner", "socket reopen-failed", "http enabled", "http disabled", "http rollback", "http prebackup", "http unverified", "http incompatible", "http regressed-owner", "http session-regressed-owner", "http session-regressed-disabled", "http first-transition rollback", "http first-transition prebackup", "native http enabled", "native http rollback", "native http prebackup", "native http regressed-owner", "native http changed-template"])("checks standalone outward worker ownership (%s)", (kind) => {
+    const firstTransition = kind.startsWith("http first-transition ");
+    if (firstTransition) kind=kind.replace("first-transition ","");
     const native = kind.startsWith("native http ");
     if (native) kind = kind.replace("native ", "");
     const http = kind.startsWith("http ");
@@ -79,11 +81,33 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       }
     }
     const immutable = kind === "source rollout" ? undefined : prepareImmutableRelease(fixture, fixture.previousCommit);
+    if (firstTransition) {
+      // Exact prior format has no remembered-session marker; target does.
+      for (const name of ["rollout-agent-bridge.sh","agent-bridge-deploy.py"]) {
+        const prior=join(dirname(immutable!.currentPointer),fixture.previousCommit,"scripts",name);
+        chmodSync(prior,0o644);
+        writeFileSync(prior,readFileSync(prior,"utf8").replace("# AGENT_BRIDGE_DESK_SESSIONS_API=1\n",""));
+        chmodSync(prior,0o444);
+      }
+    }
     if (kind === "socket regressed-owner") {
       const target = join(immutable!.releaseDir, "scripts", "agent-bridge-deploy.py");
       chmodSync(target, 0o644);
       writeFileSync(target, readFileSync(target, "utf8").replace(native ? "# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1\n" : http ? "# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n" : "# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n", ""));
       chmodSync(target, 0o444);
+    }
+    if (kind.startsWith("socket session-regressed")) {
+      const target = join(immutable!.releaseDir, "scripts", "agent-bridge-deploy.py");
+      chmodSync(target, 0o644);
+      writeFileSync(target, readFileSync(target, "utf8").replace("# AGENT_BRIDGE_DESK_SESSIONS_API=1\n", ""));
+      chmodSync(target, 0o444);
+    }
+    // Actual guarded rollback backs up and restores exact SQLite paths,
+    // never the sibling remembered-device state.
+    const rememberedState = join(dirname(database), ".desk-auth", "sessions.json");
+    if (http && !firstTransition && (kind === "socket rollback" || kind === "socket enabled")) {
+      mkdirSync(dirname(rememberedState), {mode:0o700});
+      writeFileSync(rememberedState,"durable-revocation-evidence",{mode:0o600});
     }
     if (kind === "socket changed-template") {
       const target = join(immutable!.releaseDir,"systemd",nativeUnits[1]);
@@ -142,7 +166,7 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
       const manager = join(fixture.root, "bin/systemctl");
       const live = join(fixture.root, "socket-listening");
       const httpLive = join(fixture.root, "http-live");
-      if (kind !== "socket disabled") { writeFileSync(live, ""); if (http) writeFileSync(httpLive,""); }
+      if (kind !== "socket disabled" && kind !== "socket session-regressed-disabled") { writeFileSync(live, ""); if (http) writeFileSync(httpLive,""); }
       renameSync(manager, manager + ".ordinary");
       writeFileSync(manager, `#!/usr/bin/bash
 set -Eeuo pipefail
@@ -211,14 +235,23 @@ fi
     }
     const failure = kind === "rollback" || kind === "socket rollback" ? "cleanup-timer" :
       kind === "socket prebackup" ? "backup" : kind === "socket unverified" ? "stop" : undefined;
+    const registration=join(fixture.envDir,"agent-bridge-desk");
+    const registrationBefore=http?statSync(registration,{bigint:true}):undefined;
     const result = runRollout(fixture, failure, undefined, { FAKE_OUTWARD_ONLY_INVENTORY: kind === "native active without fragment" ? "removed-fragment" : "1" });
+    if (http && registrationBefore) {
+      const after=statSync(registration,{bigint:true});
+      expect([after.dev,after.ino,after.ctimeNs]).toEqual([registrationBefore.dev,registrationBefore.ino,registrationBefore.ctimeNs]);
+      if (firstTransition) expect(existsSync(rememberedState)).toBe(false);
+      else if (kind==="socket enabled" || kind==="socket rollback") expect(readFileSync(rememberedState,"utf8")).toBe("durable-revocation-evidence");
+    }
     if (kind.startsWith("socket ")) {
       const log = actions(fixture);
       const live = existsSync(join(fixture.root, "socket-listening"));
       const httpLive = existsSync(join(fixture.root,"http-live"));
       const sentinel = existsSync(join(fixture.logDir, ".rollout-in-progress"));
-      if (kind === "socket partial" || kind === "socket incompatible" || kind === "socket regressed-owner" || kind === "socket changed-template") {
+      if (kind === "socket partial" || kind === "socket incompatible" || kind === "socket regressed-owner" || kind === "socket changed-template" || kind.startsWith("socket session-regressed")) {
         expect(result.status).not.toBe(0);
+        if (kind.startsWith("socket session-regressed")) expect(result.stderr).toContain("remembered-device compatibility floor");
         expect(log).not.toContain("systemctl:stop");
         expect(log).not.toContain("systemctl:start " + socket);
       } else if (kind === "socket unverified") {

@@ -109,7 +109,7 @@ async function qualify(basePath: string, installationId: string) {
   const socketPath = join(dir, "owner.sock");
   try {
     preview = await createLocalDeskPreview({ installationId, basePath, port: 0, socketPath },
-      { ...localAuthPreviewPageHandlers(basePath), now: () => now });
+      { ...localAuthPreviewPageHandlers(basePath), now: () => now, sessionCustody: { statePath: join(dir,"remembered","sessions.json"), authority: "browser-fixture" } });
     const url = preview.origin + basePath;
     const prefix = basePath === "/" ? "" : basePath;
     const authSession = prefix + "/api/auth/session";
@@ -152,7 +152,16 @@ async function qualify(basePath: string, installationId: string) {
     assert.equal(await browser.evaluate("document.querySelector('#pairing-code').value"), "");
     await waitPage("unpaired");
 
-    await pair();
+    const remembered = await pair();
+    const port = preview.port;
+    await preview.close();
+    now += 9 * 60 * 60_000;
+    preview = await createLocalDeskPreview({ installationId, basePath, port, socketPath },
+      { ...localAuthPreviewPageHandlers(basePath), now: () => now, sessionCustody: { statePath: join(dir,"remembered","sessions.json"), authority: "browser-fixture" } });
+    await browser.call("Page.reload");
+    await waitPage("paired");
+    assert.equal(await sessionStatus(), 200);
+    assert.equal((await ownerRequest(socketPath,"sessions") as Array<{sessionId:string}>)[0].sessionId, remembered.sessionId);
     await browser.evaluate("document.querySelector('#sign-out').click()");
     await waitPage("unpaired");
     assert.equal(await sessionStatus(), 401);
@@ -346,7 +355,9 @@ async function qualifyBuiltDesk(basePath: string, width: number, managedFixture 
     const port = desk.port;
     await browser.call("Page.navigate", { url: "about:blank" }); await pendingResponse.close();
     await desk.close(); desk = await start(port);
-    await browser.call("Page.navigate", { url }); await pair();
+    await browser.call("Page.navigate", { url });
+    if (managedFixture) await pair();
+    else { await yes("!!document.querySelector('.desk-main') && !!document.querySelector('#prompt-box')", "remembered local Desk after restart"); assert.equal(await sessionStatus(), 200); }
     assert.deepEqual(await evidence(workstreamId, held.operation.id, firstTarget), { operationId: held.operation.id, admission: "accepted" });
     await eventually(async () => (await savedReply(workstreamId))?.operation ? undefined : true, "exact accepted reply retires saved operation after restart");
     await writeFile(fixture.release, "continue"); await answer(heldText);

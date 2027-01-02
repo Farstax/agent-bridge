@@ -60,7 +60,7 @@ export async function createLocalDeskCoreFixture(builtDeskDist: string, options:
   const currentSocket=()=>currentLocalAcpSocketIdentityForTest(custody,path=>lstatSync(path,{bigint:true}));
   const installationId="isolated-desk-fixture";
   const desks=new Set<{close():Promise<void>}>();
-  const hostOptions = {assets,cwd,captureRuntime(){
+  const hostOptions = {assets,cwd,sessionCustody:{statePath:join(root,"desk-sessions","sessions.json"),authority:"fixture-host-registration"},captureRuntime(){
     const identity=currentSocket();if(!identity)return null;
     return {current:()=>sameLocalAcpSocketIdentity(identity,currentSocket()),
       openTransport:()=>connectLocalAcpForTest({...custody,timeoutMs:5000,readStat:path=>lstat(path,{bigint:true}),createSocket:()=>new Socket()}),

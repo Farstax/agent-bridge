@@ -48,22 +48,62 @@ as `node`):
 The commands use the fixed private owner socket; they do not need the
 root-owned service defaults or an environment-file copy.
 
-Use a separate terminal for owner commands. Open the configured URL printed by the
-owner command, enter the pairing code into the masked browser field, and use
+Use a separate owner-only terminal for owner commands. Pair after the final
+configured local or HTTPS URL is healthy. An installing agent provides that
+URL, checks readiness and uses an approved private owner handoff; if it
+cannot keep the code out of model/tool transcripts, the owner runs the exact
+command privately. Open the configured URL printed by the owner command, enter the pairing code into the masked browser field, and use
 Sign out on the paired Desk. Codes are sent in a same-origin JSON POST,
 never in the page URL or persisted browser storage. The page permits only its
 nonce-bound script and same-origin fetch; no external resources. The ordinary
 public OSS CI also checks pairing, sign-out, revocation and expiry through Chrome
 against the actual Unix owner socket at two safe base paths.
 
-Pairing codes are random, single-use
-and expire in five minutes; only hashes are retained by the server. The
+Pairing codes are random, single-use, remain in memory and expire in five minutes or at restart; only hashes are retained by the server. The
 owner command intentionally returns the code to its terminal; do not capture or
 publish it in agent conversations or logs. Browser sessions have opaque
 bearer cookies (HttpOnly, SameSite Strict, no Domain, path scoped to the
-configured Desk base) with eight-hour absolute expiry. Code/session counts
-are bounded. Pairing and sessions are held in memory and expire on restart.
-The browser must pair again after a Desk restart.
+configured Desk base). Code/session counts are bounded.
+
+## Remembered devices
+
+A qualifying release containing #1652 remembers up to 16 paired browser
+sessions using a 30-day inactivity window, renewed on ordinary authenticated
+requests at most hourly. Idle stream authorization checks do not renew it.
+Ordinary HTTP service restarts and compatible release upgrades preserve
+valid sessions; explicit sign-out, owner revocation and expiry remain effective
+across restart. Older published releases retain the original eight-hour
+absolute expiry and lose browser sessions on restart.
+
+The fixed local owner keeps a bounded versioned hash-only state file at
+`/var/lib/agent-bridge/interactive/.desk-auth/sessions.json` (private
+runtime-owned 0700 directory, 0600 file). No cookie bearer or pairing code,
+history or provider credential is persisted. Pairing and revocation are not
+acknowledged before atomic, fsynced state publication. An ambiguous write
+shuts off in-process authorization; an unacknowledged revoke is not proof
+of durable denial after a subsequent power loss. Retry the explicit owner
+revocation after storage is healthy and verify denial. Unsafe or corrupt
+state refuses access, not an invented login. State binds to the actual
+installation identity, machine identity, exact root registration publication,
+origin and base. Changing authority invalidates the old sessions even if
+an intermediate configuration never starts.
+
+The guarded database backup/restore inventory contains exact SQLite files
+only; the host-local remembered-device state is not copied or restored
+with them. Ordinary compatible rollback therefore does not revive revoked
+sessions. Whole-host or disk snapshots can replay every local authority
+byte (including machine identity); they are outside this contract. Before
+activating a cloned or restored host, the owner must discard this private
+auth state and pair again. Do not restore or copy it, and do not export it
+as a credential backup. Stop Desk and verify the exact path/custody before
+any owner-approved auth reset; never delete database or rollout receipts.
+
+A registered active remembered-device-format release establishes a rollback
+floor even if its first HTTP startup failed or was disabled, since pairing
+can race deployment preflight. Only a release with the same manifest-bound
+auth/helper compatibility may be activated afterward. A first transition
+that rolls back before acceptance does not establish the new floor. Actual
+installed two-compatible-release rollback remains separately unqualified.
 
 Loopback HTTP cannot promise confidentiality against other local users or
 software. Cookies are not isolated by TCP port; a different service (including
@@ -96,7 +136,7 @@ that contract, not a particular installed proxy configuration.
 The shared request authority rechecks browser session and exact runtime
 ownership on each consequential dispatch and stream delivery/idle heartbeat.
 Session revocation stops observation and new requests, not already accepted
-Core execution. An HTTP process restart destroys browser sessions and its
-client connections, but does not cancel accepted ACP work. Installed
+Core execution. An HTTP process restart closes client connections, but preserves
+valid remembered sessions and does not cancel accepted ACP work. Installed
 qualification must verify pairing, prompt/receipt, restart, reconnect and
 open-stream revocation through the actual Desk before claiming it works live.

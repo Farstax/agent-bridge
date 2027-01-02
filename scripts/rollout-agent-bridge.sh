@@ -4,6 +4,7 @@
 # AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1
 # AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1
 # AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1
+# AGENT_BRIDGE_DESK_SESSIONS_API=1
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -1195,6 +1196,18 @@ validate_desk_socket_installation() {
       [[ "$(/usr/bin/sed -n '5p' "$generation/scripts/rollout-agent-bridge.sh")" == '# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1' &&
          "$(/usr/bin/sed -n '3p' "$generation/scripts/agent-bridge-deploy.py")" == '# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1' ]] ||
         die "Desk HTTP release compatibility floor requires HTTP-aware deployer and rollout helper"
+      # Once the active registered format can create remembered-device
+      # state, even a first pairing could race this preflight. Require the
+      # same format on both immutable generations before containment.
+      local remembered_state
+      remembered_state="$(/usr/bin/dirname -- "${databases[0]}")/.desk-auth/sessions.json"
+      if [[ -e "$remembered_state" || -L "$remembered_state" ||
+            "$(/usr/bin/sed -n '7p' "$active_release_dir/scripts/rollout-agent-bridge.sh")" == '# AGENT_BRIDGE_DESK_SESSIONS_API=1' ||
+            "$(/usr/bin/sed -n '5p' "$active_release_dir/scripts/agent-bridge-deploy.py")" == '# AGENT_BRIDGE_DESK_SESSIONS_API=1' ]]; then
+        [[ "$(/usr/bin/sed -n '7p' "$generation/scripts/rollout-agent-bridge.sh")" == '# AGENT_BRIDGE_DESK_SESSIONS_API=1' &&
+           "$(/usr/bin/sed -n '5p' "$generation/scripts/agent-bridge-deploy.py")" == '# AGENT_BRIDGE_DESK_SESSIONS_API=1' ]] ||
+          die "Desk remembered-device compatibility floor requires session-aware deployer and rollout helper"
+      fi
       for unit in dist/desk/localAuthCli.js dist/desk/localHost.js desk/dist/index.html desk/dist/THIRD-PARTY-NOTICES.txt; do
         validate_secure_path "$generation/$unit" file
       done

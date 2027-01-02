@@ -3292,7 +3292,7 @@ def verified(case, payload, manifest_payload=None):
     # Forged caller fields cannot stand in for the verified stream.
     bindings=payload if manifest_payload is None else manifest_payload
     manifest=dict(schema_version=1,commit="a"*40,tree="b"*40,
-                  _standalone_desk_socket_api1=True, _standalone_desk_http_api1=True, _standalone_desk_native_api1=True,
+                  _standalone_desk_socket_api1=True, _standalone_desk_http_api1=True, _standalone_desk_native_api1=True, _standalone_desk_sessions_api1=True,
                   package_lock_sha256=hashlib.sha256(payload["package-lock.json"]).hexdigest(),
                   files=[dict(path=name,size=len(data),sha256=hashlib.sha256(data).hexdigest()) for name,data in bindings.items()])
     archive=root/(case+".tar.gz")
@@ -3307,6 +3307,11 @@ http_marker=b"# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n"
 assert genuine["_standalone_desk_http_api1"] is True
 native_marker=b"# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1\n"
 assert genuine["_standalone_desk_native_api1"] is True
+session_marker=b"# AGENT_BRIDGE_DESK_SESSIONS_API=1\n"
+assert genuine["_standalone_desk_sessions_api1"] is True
+for name in (rollout,deployer):
+    previous=verified(pathlib.Path(name).stem+"-no-sessions",{**files,name:files[name].replace(session_marker,b"",1)})
+    assert previous["_standalone_desk_http_api1"] is True and previous["_standalone_desk_sessions_api1"] is False
 for name in (rollout,deployer):
     http_only=verified(pathlib.Path(name).stem+"-no-native",{**files,name:files[name].replace(native_marker,b"",1)})
     assert http_only["_standalone_desk_http_api1"] is True and http_only["_standalone_desk_native_api1"] is False
