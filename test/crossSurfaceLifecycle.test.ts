@@ -36,6 +36,7 @@ interface Options {
   deliver?: (chat: string, text?: string) => Promise<void>;
   codexReset?: () => Promise<string | null>;
   leaseMs?: number;
+  sharedRoot?: string;
 }
 
 function harness(
@@ -43,10 +44,10 @@ function harness(
   provider: (prompt: string, options: any, invocation?: any) => Promise<{ text: string; sessionId: string; stopReason?: string }>,
   options: Options = {},
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "cross-surface-")));
+  const root = options.sharedRoot ?? realpathSync(mkdtempSync(join(tmpdir(), "cross-surface-")));
   const dbPath = join(root, "bridge.sqlite");
   const db = openDb(dbPath, { serviceId: surface, databaseRole: "interactive", ...(options.leaseMs ? { lockLeaseMs: options.leaseMs } : {}) });
-  cleanups.push(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(() => { db.close(); if (!options.sharedRoot) rmSync(root, { recursive: true, force: true }); });
   const notices: string[] = [];
   const uploadedFiles = new Map<string, string>();
   const exec = { runProviderInvocation: vi.fn(async (_bot: string, invocation: any, _cwd: string, opts: any, request: any) => provider(String(invocation.prompt).split("[End context").pop()!.replace(/^.*?\]\n/s, ""), opts, request)) } as any;
@@ -137,6 +138,56 @@ function harness(
     },
   };
 }
+
+it("shares one capacity owner and durable database across simultaneous Desk and native turns without sharing Stop or history authority", async () => {
+  const nativeGate = gate(), deskGate = gate();
+  const started: string[] = [];
+  const telegram = harness("telegram:interactive", async () => {
+    started.push("telegram");
+    await nativeGate.wait;
+    return {text:"answer telegram private",sessionId:"native-private"};
+  },{cap:2});
+  const discord = harness("discord:interactive", async () => {
+    started.push("discord");
+    return {text:"answer discord private",sessionId:"discord-private"};
+  },{cap:2,sharedRoot:telegram.root});
+  const desk = harness(OUTWARD_ACP_SURFACE, async () => {
+    started.push("desk");
+    await deskGate.wait;
+    return {text:"answer desk private",sessionId:"desk-private"};
+  },{cap:2,sharedRoot:telegram.root});
+  expect(desk.dbPath).toBe(discord.dbPath);
+  const nativeRun = telegram.submit("1","telegram objective");
+  let deskRun: Promise<unknown> | undefined;
+  try {
+    await vi.waitFor(()=>expect(started).toEqual(["telegram"]));
+    deskRun=desk.submit("1","desk objective");
+    await vi.waitFor(()=>expect(started).toEqual(["telegram","desk"]));
+    expect(telegram.db.executionCapacityCount()).toBe(2);
+    expect(await discord.submit("1","discord objective")).not.toBe("failed");
+    expect(started).not.toContain("discord");
+    const stop=Promise.resolve(telegram.userStop("1"));
+    nativeGate.open();
+    await Promise.all([nativeRun,stop]);
+    expect(desk.db.hasExecutionLaneLock(OUTWARD_ACP_SURFACE,desk.chatKey("1"))).toBe(true);
+    await discord.drain("1");
+    expect(started).toEqual(["telegram","desk","discord"]);
+    deskGate.open();
+    await deskRun;
+    const outcomes=telegram.db.raw.prepare("SELECT surface_identity,status FROM bridge_runs ORDER BY surface_identity").all();
+    expect(outcomes).toEqual([{surface_identity:OUTWARD_ACP_SURFACE,status:"done"},
+      {surface_identity:"discord:interactive",status:"done"},{surface_identity:"telegram:interactive",status:"cancelled"}]);
+    const histories=telegram.db.raw.prepare("SELECT surface_identity,role,text FROM conversation_turns WHERE role='assistant' ORDER BY surface_identity").all();
+    expect(histories).toEqual([
+      expect.objectContaining({surface_identity:OUTWARD_ACP_SURFACE,text:"answer desk private"}),
+      expect.objectContaining({surface_identity:"discord:interactive",text:"answer discord private"}),
+    ]);
+    expect(telegram.db.executionCapacityCount()).toBe(0);
+  } finally {
+    nativeGate.open();deskGate.open();
+    await Promise.allSettled([nativeRun,...(deskRun ? [deskRun] : [])]);
+  }
+},20_000);
 
 describe.each(SURFACES)("shared Core lifecycle on %s", (surface) => {
   it("frees the host slot when the provider ends, not when slow delivery ends", async () => {

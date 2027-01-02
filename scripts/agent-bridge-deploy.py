@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1
 # AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1
+# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1
 """The single public Agent Bridge deployment command."""
 
 from __future__ import annotations
@@ -404,6 +405,8 @@ def verify_archive_stream(archive: Path, stage) -> tuple[dict, bytes | None]:
                     and deployer_header and deployer_header.startswith(DESK_SOCKET_DEPLOYER_HEADER)),
                 "_standalone_desk_http_api1": bool(transaction_header and transaction_header.startswith(DESK_HTTP_ROLLOUT_HEADER)
                     and deployer_header and deployer_header.startswith(DESK_HTTP_DEPLOYER_HEADER)),
+                "_standalone_desk_native_api1": bool(transaction_header and transaction_header.startswith(DESK_NATIVE_ROLLOUT_HEADER)
+                    and deployer_header and deployer_header.startswith(DESK_NATIVE_DEPLOYER_HEADER)),
                 "_staging_footprint": (candidate_bytes(raw, STAGING_BLOCK_BYTES), footprint_inodes, archive.stat().st_size, raw)}
     if actual != set(expected):
         raise RuntimeError("release contents do not match the manifest")
@@ -420,6 +423,9 @@ DESK_SOCKET_DEPLOYER_HEADER = b"#!/usr/bin/env python3\n" + DESK_SOCKET_CONTAINM
 DESK_HTTP_CONTAINMENT_MARKER = b"# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n"
 DESK_HTTP_ROLLOUT_HEADER = DESK_SOCKET_ROLLOUT_HEADER + DESK_HTTP_CONTAINMENT_MARKER
 DESK_HTTP_DEPLOYER_HEADER = DESK_SOCKET_DEPLOYER_HEADER + DESK_HTTP_CONTAINMENT_MARKER
+DESK_NATIVE_CONTAINMENT_MARKER = b"# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1\n"
+DESK_NATIVE_ROLLOUT_HEADER = DESK_HTTP_ROLLOUT_HEADER + DESK_NATIVE_CONTAINMENT_MARKER
+DESK_NATIVE_DEPLOYER_HEADER = DESK_HTTP_DEPLOYER_HEADER + DESK_NATIVE_CONTAINMENT_MARKER
 VERIFIED_MANIFESTS: dict[str, dict] = {}
 STAGING_BLOCK_BYTES = 4096
 DEFAULT_STAGING_SAFETY_RESERVE_BYTES = 268435456  # ROLLOUT_SAFETY_RESERVE_BYTES in rollout-agent-bridge.sh
@@ -2309,7 +2315,7 @@ DESK_SOCKET_RELEASE_ROOT = Path("/opt/agent-bridge/releases")
 
 def require_compatible_desk_socket_templates(release: Path, active: dict, installed: Path,
                                               runtime_user: str, candidate: dict | None, uid: int,
-                                              *, http: bool = False, check_installed: bool = True) -> dict[str, bytes]:
+                                              *, http: bool = False, native_units: tuple[str, ...] = (), check_installed: bool = True) -> dict[str, bytes]:
     # The existing release manifest binds immutable templates AND helper bytes.
     # The target's two capability markers are derived from the already verified
     # archive stream, not asserted by untrusted manifest fields. Identical assets
@@ -2319,6 +2325,9 @@ def require_compatible_desk_socket_templates(release: Path, active: dict, instal
 
     if http and candidate is not None and candidate.get("_standalone_desk_http_api1") is not True:
         fail("Desk HTTP release compatibility floor: HTTP-aware deployer and rollout helper required")
+
+    if native_units and candidate is not None and candidate.get("_standalone_desk_native_api1") is not True:
+        fail("Desk native release compatibility floor: coexistence-aware deployer and rollout helper required")
 
     if http:
         # Assets may legitimately change between releases. Require their
@@ -2339,13 +2348,22 @@ def require_compatible_desk_socket_templates(release: Path, active: dict, instal
                 or records[0].get("sha256") != hashlib.sha256(data).hexdigest()):
             fail("Desk socket release compatibility floor: exact manifest-bound files required")
 
-    for path, header in (("scripts/rollout-agent-bridge.sh", DESK_HTTP_ROLLOUT_HEADER if http else DESK_SOCKET_ROLLOUT_HEADER),
-                         ("scripts/agent-bridge-deploy.py", DESK_HTTP_DEPLOYER_HEADER if http else DESK_SOCKET_DEPLOYER_HEADER)):
+    for path, header in (("scripts/rollout-agent-bridge.sh", DESK_NATIVE_ROLLOUT_HEADER if native_units else DESK_HTTP_ROLLOUT_HEADER if http else DESK_SOCKET_ROLLOUT_HEADER),
+                         ("scripts/agent-bridge-deploy.py", DESK_NATIVE_DEPLOYER_HEADER if native_units else DESK_HTTP_DEPLOYER_HEADER if http else DESK_SOCKET_DEPLOYER_HEADER)):
         source = release / path
         data = read_trusted_bytes(source, uid, 4 * 1024 * 1024)
         if source.lstat().st_mode & 0o222 or not data.startswith(header):
             fail("Desk socket release compatibility floor: active helper identity unverified")
         require_binding(active, path, data)
+    # Existing rollout does not replace arbitrary native fragments. Until a
+    # separately qualified owner can do so, the registered mixed cohort must
+    # remain canonical after activation; reject a changed unit before stopping.
+    for name in native_units:
+        source = release / "systemd" / name
+        data = read_trusted_bytes(source, uid, 16384)
+        require_binding(active, "systemd/" + name, data)
+        if candidate is not None:
+            require_binding(candidate, "systemd/" + name, data)
     rendered = {}
     for name in (*DESK_SOCKET_UNITS, DESK_HTTP_UNIT) if http else DESK_SOCKET_UNITS:
         path = "systemd/" + name
@@ -2382,18 +2400,23 @@ def registered_desk_socket(production: bool) -> bool:
 
 
 def require_standalone_desk_profile() -> dict:
-    # Only the standalone fixed profile can register this optional pair.
-    # The existing rollout shell subsequently proves the original install
-    # receipt, effective worker identity and native-writer absence.
+    # Existing fixed standalone owner only. The shell inventory proves original
+    # install receipt, canonical effective units/DB and unselected writer absence.
     if managed_rollout_owner_present(True) or integrated_protected_owner_present():
         fail("Desk socket is not supported by the managed rollout owner")
     require_existing_upgrade_current(True)
     profile = read_transaction_profile(ROLLOUT_CONFIG)
+    units = profile["units"]
+    worker = "agent-bridge-outward-capacity.service"
+    telegram = "agent-bridge-interactive.service"
+    native_units = {telegram, worker, "agent-bridge-discord-interactive.service",
+                    "agent-bridge-slack-interactive.service"}
     if (profile["release_root"] != DESK_SOCKET_RELEASE_ROOT
             or profile["values"]["log_dir"] != "/var/lib/agent-bridge-rollouts"
-            or profile["units"] != ["agent-bridge-outward-capacity.service"]
-            or profile["databases"] != ["/var/lib/agent-bridge/interactive/bridge.sqlite"]):
-        fail("Desk socket requires canonical standalone outward-only profile")
+            or profile["databases"] != ["/var/lib/agent-bridge/interactive/bridge.sqlite"]
+            or not (units == [worker] or (
+                len(set(units)) == len(units) and {worker, telegram} <= set(units) <= native_units))):
+        fail("Desk socket requires canonical standalone profile with existing outward capacity worker")
     return profile
 
 
@@ -2413,7 +2436,7 @@ def require_desk_socket_compatibility(production: bool, candidate: dict | None =
         validate_root_directory(DESK_HTTP_ENV.parent)
         validate_desk_http_configuration(profile)
     require_compatible_desk_socket_templates(release, active, DESK_SOCKET_UNIT_DIRECTORY,
-                                            profile["values"]["runtime_user"], candidate, 0, http=http)
+                                            profile["values"]["runtime_user"], candidate, 0, http=http, native_units=tuple(profile["units"]) if len(profile["units"]) > 1 else ())
     # The registered listener must be the effective fixed unit, not a stale
     # manager snapshot or a drop-in that changes the listening address.
     for name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT) if http else (DESK_SOCKET_UNITS[0],):
@@ -2822,12 +2845,12 @@ def enable_standalone_desk(base_path: str | None = "/desk", public_origin: str |
                 or digest(RELEASE_STAGE_HELPER) != digest(release/"scripts/release-stage.py")):
             fail("Desk installed deployment bootstrap cohort mismatch")
         require_standalone_inventory(profile, release)
-        require_desk_process_root(profile["units"][0], release, pwd.getpwnam(profile["values"]["runtime_user"]))
+        require_desk_process_root("agent-bridge-outward-capacity.service", release, pwd.getpwnam(profile["values"]["runtime_user"]))
         active = json.loads(read_trusted_bytes(release/"manifest.json", 0, 64*1024*1024), object_pairs_hook=no_duplicate_keys)
         if not isinstance(active, dict) or active.get("commit") != commit or active.get("schema_version") != 1:
             fail("Desk active release manifest unverified")
         rendered = require_compatible_desk_socket_templates(release, active, DESK_SOCKET_UNIT_DIRECTORY,
-            profile["values"]["runtime_user"], None, 0, http=True, check_installed=False)
+            profile["values"]["runtime_user"], None, 0, http=True, native_units=tuple(profile["units"]) if len(profile["units"]) > 1 else (), check_installed=False)
         validate_root_directory(DESK_SOCKET_UNIT_DIRECTORY)
         validate_root_directory(DESK_HTTP_ENV.parent)
         installation_id = run_desk_owner_cli(profile, release, "installation-id").decode("ascii").rstrip("\n")
