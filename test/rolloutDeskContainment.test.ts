@@ -1330,3 +1330,37 @@ with tempfile.TemporaryDirectory(prefix="protected-desk-projection-",dir="/run")
     expect(result.stdout).toContain("pinned protected projection and exact inherited runtime verified");
   },35_000,
 );
+
+
+it("runs the socket service and env-node tool under the configured runtime Node PATH", () => {
+  const root = mkdtempSync(join(tmpdir(), "desk-socket-node-path-"));
+  roots.push(root);
+  const nodeDir = join(root, "node-bin");
+  const decoyDir = join(root, "decoy");
+  mkdirSync(nodeDir);
+  mkdirSync(decoyDir);
+  mkdirSync(join(root, "dist/acpServer"), { recursive: true });
+  const calls = join(root, "node-calls");
+  writeFileSync(join(nodeDir, "node"), `#!/usr/bin/bash
+printf '%s\\n' "$*" >> "${calls}"
+exec "${process.execPath}" "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(decoyDir, "node"), "#!/usr/bin/bash\nexit 67\n", { mode: 0o700 });
+  writeFileSync(join(root, "provider"), "#!/usr/bin/env node\nconsole.log('fixture provider reached configured Node');\n", { mode: 0o700 });
+  writeFileSync(join(root, "dist/acpServer/stdio.js"), `
+const result = require("node:child_process").spawnSync("./provider", [], {stdio:"inherit"});
+process.exit(result.status ?? 1);
+`);
+  // Interpret the actual machine-consumed ExecStart shell command, applying
+  // systemd's literal-dollar escape. No service or privilege changes.
+  const template = readFileSync(join(process.cwd(), "systemd/agent-bridge-desk-acp@.service"), "utf8");
+  const shellCommand = /^ExecStart=\/usr\/bin\/bash -c '([^']+)'$/m.exec(template)?.[1];
+  expect(shellCommand).toBeTruthy();
+  const result = spawnSync("/usr/bin/bash", ["-c", shellCommand!.replaceAll("$$", "$")], {
+    cwd: root, encoding: "utf8", timeout: 5_000,
+    env: { PATH: decoyDir + ":/usr/bin:/bin", HOME: root, NODE_BIN: join(nodeDir, "node"), BRIDGE_ROOT_DIR: root },
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe("fixture provider reached configured Node");
+  expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(["./dist/acpServer/stdio.js", "./provider"]);
+});

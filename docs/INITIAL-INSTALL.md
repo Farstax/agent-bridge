@@ -92,12 +92,17 @@ A dedicated local Desk installer must prove the existing canonical outward-only
 profile and current release provenance, verify the installed deployer and
 rollout helper bytes against that immutable manifest, hold the existing
 deployment/rollout locks, and refuse unresolved handoffs or an interrupted
-rollout before registering the exact rendered pair. It must verify effective
-systemd properties, no drop-ins, the root-controlled parent and owner-only
-`0600` socket before enabling. There is no public TCP ACP port or privileged
+rollout before registering the exact rendered pair. It must verify the
+canonical root-owned ancestor chain (not writable by non-root) of the release root,
+registered unit directory and runtime socket parent before activation; the
+ACP entry's JavaScript identity check is not a substitute for that installation
+authority. Verify effective systemd properties, no drop-ins, the root-controlled
+parent and owner-only `0600` socket before enabling. There is no public TCP ACP port or privileged
 client launcher. The fixed service runs as the existing runtime account with
-the same no-new-privileges setting as the capacity worker; its environment and
-database are the existing outward-only ones. The future Desk transport opens
+the same no-new-privileges setting as the capacity worker; this intentionally
+does not grant setuid/sudo elevation through the local Desk service. Its
+environment and database are the existing outward-only ones, including the
+configured Node binary's directory first in PATH for provider/tool children. The future Desk transport opens
 only the private AF_UNIX path.
 
 Registering the pair establishes a rollback compatibility floor: target

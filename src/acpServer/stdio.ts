@@ -61,7 +61,15 @@ function namedDeskUnit(): boolean {
     /\/agent-bridge-desk-acp-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.service(?:\/|$)/.test(line));
 }
 function namedStandaloneSocketUnit(): boolean {
-  return deskCgroup().some(line => /^0::\/system\.slice\/agent-bridge-desk-acp@[0-9][0-9_-]*(?:-unknown)?\.service$/.test(line));
+  const groups = deskCgroup();
+  // A new systemd peer format or unexpected slice cannot silently select the
+  // generic legacy launcher. The containment owner knows only exact units
+  // in the unified system.slice; refuse an unrecognized socket scope.
+  if (!groups.some(line => line.includes("/agent-bridge-desk-acp@"))) return false;
+  if (!groups.some(line => /^0::\/system\.slice\/agent-bridge-desk-acp@[0-9][0-9_-]*(?:-unknown)?\.service$/.test(line))) {
+    refuseManagedLaunch();
+  }
+  return true;
 }
 function refuseManagedLaunch(): never {
   console.error("DESK_ACP_FAILURE=workspace_rollout_in_progress");

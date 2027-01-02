@@ -601,15 +601,18 @@ const actualRead = fs.readFileSync, actualStat = fs.lstatSync, actualFollow = fs
 const roots = ${JSON.stringify(root)};
 const canonicalParent = "/opt/agent-bridge/releases";
 const canonicalPointer = canonicalParent + "/current";
-const socketFixture = process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "1";
+const socketFixture = Boolean(process.env.BRIDGE_FIXTURE_SOCKET_UNIT);
 const fixturePointer = roots + "/current";
 const map = path => socketFixture && path === canonicalParent ? roots
   : socketFixture && path === canonicalPointer ? fixturePointer : path;
 fs.statSync = (path,...args) => actualFollow(map(path),...args);
 fs.readlinkSync = (path,...args) => actualLink(map(path),...args);
 fs.readFileSync = (path, ...args) => path === "/proc/self/cgroup"
-  ? (process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "1"
-    ? "0::/system.slice/agent-bridge-desk-acp@0-1-2692_13014-1001.service\\n"
+  ? (socketFixture
+    ? "0::/" + (process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "wrong-slice" ? "other.slice/" : "system.slice/") + "agent-bridge-desk-acp@" +
+        (process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "malformed" ? "future-peer-name" :
+          process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "v255" ? "0-123-1001" : "0-1-2692_13014-1001") + ".service" +
+        (process.env.BRIDGE_FIXTURE_SOCKET_UNIT === "nested" ? "/subscope" : "") + "\\n"
     : ${JSON.stringify("0::/system.slice/agent-bridge-desk-acp-11111111-1111-4111-8111-111111111111.service\n")}) : actualRead(path,...args);
 fs.lstatSync = (path, ...args) => {
   const target = path === "/opt/agent-bridge-ux" ? ${JSON.stringify(guestRoot)} : map(path);
@@ -633,20 +636,20 @@ mod.syncBuiltinESMExports();
       BRIDGE_FIXTURE_SOCKET_UNIT: "1", BRIDGE_CURRENT_RELEASE_DIR: "/opt/agent-bridge/releases/current",
       DB_PATH: "/var/lib/agent-bridge/interactive/bridge.sqlite",
     };
-    async function refused(expected: string | undefined, path = release, socket = false, canonical = false) {
+    async function refused(expected: string | undefined, path = release, socket: boolean | "malformed" | "wrong-slice" | "nested" = false, canonical = false) {
       // Missing database is intentional: observably distinguish refusal from
       // production DB startup. The process must not even attempt open.
       const server = startOutwardAcpProcess(join(root, "missing.sqlite"),
-        { ...env(expected), BRIDGE_FIXTURE_SOCKET_UNIT: socket ? "1" : undefined, ...(canonical ? socketEnv : {}) }, join(path, entry), path);
+        { ...env(expected), BRIDGE_FIXTURE_SOCKET_UNIT: typeof socket === "string" ? socket : socket ? "1" : undefined, ...(canonical ? socketEnv : {}) }, join(path, entry), path);
       try {
         expect(await once(server.child, "exit"), server.stderr()).toEqual([75, null]);
         expect(server.stderr()).toContain("DESK_ACP_FAILURE=workspace_rollout_in_progress");
         expect(server.stderr()).not.toContain("DatabaseMissingError");
       } finally { await stopProcess(server); }
     }
-    async function allowed(expected: string | undefined, path: string, externalIdentity: boolean, cwd = path, socket = false) {
+    async function allowed(expected: string | undefined, path: string, externalIdentity: boolean, cwd = path, socket: boolean | "v255" = false) {
       const dbPath = join(root, "bridge.sqlite");
-      const server = startOutwardAcpProcess(dbPath, { ...env(expected), ...(socket ? socketEnv : {}) }, join(path, entry), cwd);
+      const server = startOutwardAcpProcess(dbPath, { ...env(expected), ...(socket ? { ...socketEnv, BRIDGE_FIXTURE_SOCKET_UNIT: typeof socket === "string" ? socket : "1" } : {}) }, join(path, entry), cwd);
       try {
         const response = await initialize(server, 1);
         expect(response.error).toBeUndefined();
@@ -710,11 +713,19 @@ mod.syncBuiltinESMExports();
       // legacy path with an unrelated DB or a noncanonical active pointer.
       await refused("legacy", release, true);
       await refused(undefined, release, true);
+      // The socket service prefix is authoritative even if a future systemd
+      // generates an instance name that this release cannot contain.
+      await refused("legacy", release, "malformed");
+      await refused(undefined, release, "malformed");
+      await refused("legacy", release, "wrong-slice");
+      await refused("legacy", release, "nested");
       // Positive canonical launch and stale pointer refusal differ only in
       // the trusted symlink target. The loaded entry and DB are unchanged.
       rmSync(join(root, "current"));
       symlinkSync(commit, join(root, "current"));
       await allowed("legacy", release, true, release, true);
+      await allowed("legacy", release, true, release, "v255");
+      await allowed(undefined, release, true, root, true); // raw ACP descendant in valid fixed socket unit
       rmSync(join(root, "current"));
       symlinkSync(alternate, join(root, "current"));
       await refused("legacy", release, true, true);
@@ -1813,11 +1824,27 @@ it.runIf(process.platform === "linux" && process.env.GITHUB_ACTIONS === "true" &
       expect(instances()).toEqual([]);
 
       openDb(dbPath, { databaseRole: "interactive" }).close();
+      const nodeDir = join(root, "node-bin");
+      const decoyDir = join(root, "decoy");
+      const nodeCalls = join(root, "node-calls");
+      const provider = join(root, "provider.mjs");
+      const loader = join(process.cwd(), "node_modules/tsx/dist/loader.mjs");
+      mkdirSync(nodeDir); mkdirSync(decoyDir);
+      writeFileSync(join(nodeDir, "node"), `#!/usr/bin/bash
+printf '%s\\n' "$*" >> "${nodeCalls}"
+exec "${process.execPath}" "$@"
+`, { mode: 0o700 });
+      writeFileSync(join(decoyDir, "node"), "#!/usr/bin/bash\nexit 67\n", { mode: 0o700 });
+      writeFileSync(provider, `#!/usr/bin/env -S node --import ${loader}
+await import(${JSON.stringify(fakeAgent)});
+`, { mode: 0o700 });
       const env = {
         ...providerEnv(join(root, "provider-sessions.json"), {
+          CODEX_ACP_COMMAND: provider, CODEX_ACP_ARGS: "",
           FAKE_ACP_STARTED_FILE: providerStarted, FAKE_ACP_RELEASE_FILE: providerRelease,
         }),
         HOME: authHome, DB_PATH: dbPath, BRIDGE_PROJECT_DIR: root, NODE_ENV: "test", AGENT_BRIDGE_INSTALLATION_ID: "",
+        BRIDGE_ROOT_DIR: root, NODE_BIN: join(nodeDir, "node"), PATH: decoyDir + ":/usr/bin:/bin",
       };
       // No inherited runner environment/secrets; every input is synthetic.
       const envLines = Object.entries(env).map(([name, value]) => `Environment=${JSON.stringify(name + "=" + value)}`).join("\n");
@@ -1840,8 +1867,8 @@ fi
       writeFileSync(join(root, serviceTemplate), serviceSource.replaceAll("BRIDGE_USER", String(uid))
         .replace("WorkingDirectory=/opt/agent-bridge/releases/current", "WorkingDirectory=" + root)
         .replace(/^Environment(?:File)?=.*$\n/gm, "")
-        .replace(/^ExecStart=.*$/m, `ExecStartPre=/usr/bin/bash "${pre}" %i
-ExecStart="${process.execPath}" --import "${join(process.cwd(), "node_modules/tsx/dist/loader.mjs")}" "${join(process.cwd(), "src/acpServer/stdio.ts")}"
+        .replace(/^ExecStart=.*$/m, line => `ExecStartPre=/usr/bin/bash "${pre}" %i
+${line.replace("./dist/acpServer/stdio.js", `--import "${loader}" "${join(process.cwd(), "src/acpServer/stdio.ts")}"`)}
 ${envLines}
 TimeoutStopSec=3`));
       directoryOwned = true; // manager creates only the unique fresh fixture parent
@@ -1882,6 +1909,7 @@ TimeoutStopSec=3`));
       writePromptSession(prompt, 3, sessionId, "WAIT_FOR_RELEASE", { "agent-bridge/request-id": requestId });
       await waitForRunningRun(dbPath, conversationId, 10_000);
       await until("fake provider did not start", () => existsSync(providerStarted));
+      expect(readFileSync(nodeCalls, "utf8").trim().split("\n").some(line => line.endsWith(" " + provider))).toBe(true);
       const initial = readRun(conversationId) as Array<{ run_id: string; status: string }>;
       expect(initial).toEqual([{ run_id: expect.any(String), status: "running" }]);
       const mainPid = show(promptUnit, "MainPID");
