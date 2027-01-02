@@ -4,7 +4,9 @@ For initial installation, pairing and upgrades see the [Desk getting-started
 guide](GETTING-STARTED-DESK.md). This page defines the authentication and
 browser-authority boundary.
 
-Standalone Desk is optional on the canonical outward-only installation.
+Standalone Desk is optional on the canonical outward-only installation or a
+qualified canonical native installation with its existing outward capacity worker
+(#1647; see the exact compatibility requirements in [Initial installation](INITIAL-INSTALL.md)).
 It uses the shared Desk conversation UI and ACP transport with one existing
 Core execution owner. No browser or HTTP listener is started by default.
 The root deployment owner's fixed enable action is described in

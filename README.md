@@ -89,7 +89,7 @@ then enters the same ordinary Run and provider-agent path.
 - **Native provider sessions** — Codex, Claude Code, Antigravity/Agy, Grok Build,
   and Cursor keep their own session identity rather than being flattened into a
   new harness.
-- **Standalone Desk** — use a browser to chat with agents, select Workstreams and models, manage routines and view retained results; authentication uses private owner pairing. Desk is opt-in on a compatible outward-only release.
+- **Standalone Desk** — use a browser to chat with agents, select Workstreams and models, manage routines and view retained results; authentication uses private owner pairing. Desk is opt-in on a compatible release and installation profile.
 - **Telegram, Discord, and Slack** — interact with coding agents over Telegram forum topics, Discord channels, or allowlisted Slack DMs and mentions. Slack v1 uses text-only replies and does not support attachments, slash commands, or previews.
 - **Provider switching and fallback** — choose a provider per workstream and use
   configured fallback without replacing the conversation itself.
@@ -151,9 +151,11 @@ Linux/systemd host:
 
 [Follow the complete Desk installation and upgrade guide](docs/GETTING-STARTED-DESK.md)
 for exact commands, prerequisites, optional dedicated HTTPS access and
-instructions for an agent setting up the host. The current standalone Desk
-profile cannot be enabled in place on an existing messaging or managed
-installation. Never rerun the initial installer over an existing baseline.
+instructions for an agent setting up the host. The published example supports
+outward-only Desk; a qualifying later release containing #1650 also supports
+[eligible existing native installations](docs/GETTING-STARTED-DESK.md#add-desk-to-an-existing-native-installation).
+Managed and unsupported profiles remain separate. Never rerun the initial
+installer over an existing baseline.
 
 ## Quick start from source
 

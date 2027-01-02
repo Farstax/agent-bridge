@@ -3,12 +3,24 @@
 Desk is the browser interface to Agent Bridge Workstreams and your native
 coding agents. No Farstax account or messaging credentials are required.
 
-**Current installation boundary:** use a fresh, canonical outward-only
-Linux/systemd host. Existing messaging or managed installs cannot enable Desk
-in place with this release; keep their existing profile and guarded upgrade
-path. Never reinstall over them, convert their state or invent bot credentials.
-An existing outward-only install needs a compatible Desk-aware release.
+**Choose the correct path for your host and release.** The published example
+below (`release-2027.01.02-2`) supports a fresh canonical outward-only
+Linux/systemd installation or enabling Desk on its compatible existing
+outward-only installation. It does **not** support enabling Desk on a native
+messaging installation. Source change [#1650](https://github.com/Farstax/agent-bridge/pull/1650)
+adds existing canonical Telegram + outward-capacity worker coexistence, but
+merged source is not a published or installed release. Once a qualifying
+published artifact contains that change, follow
+[the existing native installation path](#add-desk-to-an-existing-native-installation).
+Managed installations, workerless Discord/Slack-only installs and other
+unsupported profiles must not use that path. Never reinstall or convert
+existing state, or invent bot credentials.
 [Source messaging setup](../README.md#quick-start-from-source) is separate.
+
+## Fresh outward-only installation
+
+Only follow steps 1–3 on a genuinely fresh host. Existing installations use
+one of the paths below, not the bootstrap installer.
 
 ## 1. Prepare the host
 
@@ -167,10 +179,42 @@ Separately configure the existing reverse proxy/certificate following the
 127.0.0.1:8765. Do not expose it or raw ACP. Changing origin ends browser
 sessions, not accepted Runs.
 
+## Add Desk to an existing native installation
+
+The published example above is too old for this path. A later compatible
+published artifact must contain [#1650](https://github.com/Farstax/agent-bridge/pull/1650)
+and both coexistence-aware helpers. Confirm the release identity and
+qualification before authorising its guarded upgrade.
+
+The existing successful initial-install receipt and fixed units must already
+identify canonical Telegram interactive service and one outward-capacity
+worker. Optional Discord/Slack services must use the **same interactive
+SQLite database**. Custom units, missing workers, legacy or managed
+installations, separate databases and additional remote MCP writers are
+refused. Discord/Slack-only enrollment without an existing eligible worker
+remains [#1648](https://github.com/Farstax/agent-bridge/issues/1648).
+
+1. Inspect profile, receipt and installed helper cohort without editing them.
+2. [Upgrade normally](#upgrade-an-existing-installation) to the verified
+   qualifying release. Confirm the exact installed identity and helper cohort.
+   Do not rerun the initial installer, start another worker, edit its receipt
+   or convert databases.
+3. Use the same `sudo /usr/local/sbin/agent-bridge-deploy --enable-standalone-desk`
+   command and service/HTTP checks from step 3, **not** its bootstrap commands.
+4. [Pair and send a first message](#4-pair-and-send-your-first-message).
+   Check existing messaging and Workstreams still work; real native
+   coexistence qualification is distinct from CI.
+
+Existing native ingress credentials, authority and Workstreams stay in place.
+Once registered, rollback requires matching manifest-bound native service
+templates and coexistence-aware Desk helpers, not merely a Desk-capable
+release. See [the operator compatibility contract](INITIAL-INSTALL.md#optional-standalone-desk).
+
 ## Upgrade an existing installation
 
-For an already installed standalone Desk, first inspect the exact active
-release pointer, installation/rollout receipts, host profile and installed
+For an already installed standalone Desk, or a qualifying native installation
+being upgraded before Desk enablement, first inspect the exact active release
+pointer, installation/rollout receipts, host profile and installed
 root-owned helper cohort. Select a **published compatible** target and verify
 its archive and checksum as in step 2; do not run step 3's initial installer
 again. The owner authorises the exact target through the existing guarded
@@ -191,7 +235,7 @@ The deployer owns helper verification, capacity, containment, verified backup,
 migration, immutable activation and rollback. No direct helper invocation,
 manual SQLite/pointer edits, or deletion of receipts and sentinels. Once Desk
 is registered, even if stopped, rollback requires a retained compatible
-Desk-aware release; a pre-Desk downgrade is not supported. Verify the accepted
+Desk-aware release (and matching coexistence helpers/native templates if mixed); a pre-Desk downgrade is not supported. Verify the accepted
 target, health, pair again if needed, and test actual history/provider access.
 Uncertain recovery or Desk failure needs evidence-led owner review, not blind
 retry or database restore.

@@ -9,8 +9,12 @@ It is the runtime around provider-native agents (Codex, Claude Code, Antigravity
 Yes. [Standalone Desk](GETTING-STARTED-DESK.md) works with a fresh canonical
 outward-only installation of a compatible published release, explicitly enabled
 by the owner. It does not need a Farstax account or bot credentials. Existing
-native messaging installations cannot enable Desk in place with this release;
-use their guarded upgrade path rather than reinstalling or converting them.
+native messaging installations cannot enable Desk in place with the published
+example release. A qualifying later release containing #1650 supports an
+eligible canonical Telegram installation with its existing outward worker
+(and optional same-database Discord/Slack). See [eligibility and upgrade
+instructions](GETTING-STARTED-DESK.md#add-desk-to-an-existing-native-installation);
+never reinstall or convert existing state.
 
 ### What keeps autonomous work from looping forever or running up API charges?
 
