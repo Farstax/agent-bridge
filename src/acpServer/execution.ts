@@ -188,6 +188,8 @@ export interface OutwardWorkstreamControl {
   usage?(session: OutwardAcpSessionRecord): Record<string, unknown>;
   /** Read shared durable continuation state once when projecting a Workstream list. */
   statusMany?(sessions: readonly OutwardAcpSessionRecord[]): OutwardWorkstreamStatus[];
+  /** Configured provider discovery without a Workstream (same availability projection as status). */
+  providerAvailability?(): OutwardWorkstreamStatus["providers"];
   updateWorkstream(sessions: Pick<OutwardAcpSessionRepository, "get" | "update">, session: OutwardAcpSessionRecord,
     change: { title?: string; archived?: boolean }): OutwardAcpSessionRecord | null;
   selectProvider(session: OutwardAcpSessionRecord, provider: string): OutwardWorkstreamStatus;
@@ -504,21 +506,25 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
     return { runs, aggregate, truncated: retained.length > 100, costBasis: "provider_reported_cost_not_confirmed_charge", billingBasis: "unknown" };
   }
 
-  private availableProviderSnapshot(): ReadonlySet<BotKind> | null {
-    return this.options.getAvailableProviders?.() ?? null;
+  private availableProviderSnapshot(): (provider: BotKind) => boolean {
+    const availableProviders = this.options.getAvailableProviders?.() ?? null;
+    return (provider) => availableProviders
+      ? availableProviders.has(provider)
+      : this.options.isProviderAvailable?.(provider) ?? true;
+  }
+
+  providerAvailability(providerIsAvailable = this.availableProviderSnapshot()): OutwardWorkstreamStatus["providers"] {
+    return this.options.providerChain.map((id) => ({ id, available: providerIsAvailable(id) }));
   }
 
   private statusWithContinuations(
     session: OutwardAcpSessionRecord,
     continuations: readonly RunContinuation[],
-    availableProviders: ReadonlySet<BotKind> | null,
+    providerIsAvailable: (provider: BotKind) => boolean,
     queued: number,
     historyRevision: string,
   ): OutwardWorkstreamStatus {
-    const { db, providerChain, isProviderAvailable } = this.options;
-    const providerIsAvailable = (provider: BotKind): boolean => availableProviders
-      ? availableProviders.has(provider)
-      : isProviderAvailable?.(provider) ?? true;
+    const { db, providerChain } = this.options;
     const { state, run } = workstreamRunState(db, session, continuations);
     const identity = this.identity(session);
     const { storedProvider, selectedProvider, context } = db.raw.transaction(() => {
@@ -546,7 +552,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       nextProvider: storedProvider === selectedProvider ? selectedProvider
         : [selectedProvider, ...providerChain.filter((provider) => provider !== selectedProvider && provider !== "opencode")]
           .find(providerIsAvailable) ?? null,
-      providers: providerChain.map((id) => ({ id, available: providerIsAvailable(id) })),
+      providers: this.providerAvailability(providerIsAvailable),
       lastRun: run ? {
         runId: run.run_id,
         provider: run.bot,
