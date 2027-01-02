@@ -115,7 +115,7 @@ export type DeskStreamEvent = (
   | { type: "commentary"; key: string; text: string }
   | { type: "commentary_clear" }
   | { type: "complete" }
-  | { type: "error"; message: string; code?: "history_unavailable" | "prompt_outcome_unknown" }
+  | { type: "error"; message: string; code?: "history_unavailable" | "prompt_outcome_unknown" | "reply_reference_unavailable" }
   | { type: "approval"; permission: { id: string; sessionId: string; toolCall: { title?: string }; options: Array<{ optionId: string; name: string; kind: string }> } }
   | { type: "approval_resolved"; permissionId: string }
 ) & { id?: number; operationId?: string };

@@ -5,7 +5,7 @@ export { REPLY_EXCERPT_MAX_CHARS, parseReplyTarget, readReplyReference, type Out
 
 export const OUTWARD_USER_TURN_REPLY_PREFIX = "outward-user-turn-reply:v1:";
 
-/** Identifies the exact immutable retained group, not its display ordinal. */
+/** Identifies the exact selected retained row range, not its display ordinal. */
 export function replyReference(rootId: number, rows: readonly { id: number; text: string }[]): OutwardReplyReference | undefined {
   if (!rows.length) return undefined;
   // Hash the same canonical row list incrementally and keep only the bounded

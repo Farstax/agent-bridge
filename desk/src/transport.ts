@@ -95,8 +95,8 @@ export function isPreAdmissionRetryableDeskFailure(cause: unknown): boolean {
 /** A successful status/history readback resolves recoverable connection loss. */
 export function isRecoverableDeskConnectionFailure(cause: unknown): boolean {
   if (!(cause instanceof DeskTransportError)) return false;
-  // An unknown prompt outcome must stay visible; it is not a lost connection.
-  if (cause.code === "prompt_outcome_unknown") return false;
+  // Complete typed refusals and unknown prompt outcomes are not connection loss.
+  if (cause.code === "prompt_outcome_unknown" || cause.code === "reply_reference_unavailable") return false;
   if (cause.status === 0) return true;
   // Distinguish bare gateway 502 from local validation and structured API failures.
   if (cause.status === 502) return cause.code === "gateway_unavailable";

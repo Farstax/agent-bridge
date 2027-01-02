@@ -57,6 +57,24 @@ describe("actual standalone Desk host",()=>{
       await pair();expect(await responseStatus(read(prefix))).toBe(200);
       const listed=await read(api);expect(listed.status, f.stderr()).toBe(200);expect((await listed.json() as {providers:unknown[]}).providers).toContainEqual({id:"codex",label:"Codex",available:true});
       const created=await post(api,"{}",{"Content-Type":"application/json"});expect(created.status,f.stderr()).toBe(201);const {id}=await created.json() as {id:string};
+      // An invalid quote is definitely refused before Core admission. The
+      // terminal SSE code reaches the browser; no receipt, turn, or Run exists.
+      const refusedOperation=randomUUID(), refusedTarget="1.2."+"0".repeat(64);
+      const refusedDraft=new FormData();refusedDraft.set("text","unaccepted quote");refusedDraft.set("replyTarget",refusedTarget);
+      const refused=await post(api+"/"+id+"/prompt",refusedDraft,{"Idempotency-Key":refusedOperation});
+      expect(refused.status).toBe(200);
+      const refusedEvents=(await refused.text()).split("\n").filter(line=>line.startsWith("data:"))
+        .map(line=>JSON.parse(line.slice(5)));
+      expect(refusedEvents).toContainEqual(expect.objectContaining({type:"error",code:"reply_reference_unavailable"}));
+      expect(refusedEvents.at(-1)).toMatchObject({type:"complete"});
+      expect(await (await read(api+"/"+id+"/request-evidence/"+refusedOperation+"?replyTarget="+refusedTarget)).json())
+        .toEqual({operationId:refusedOperation,admission:"unknown"});
+      const unadmitted=openDb(f.dbPath,{databaseRole:"interactive"});
+      try {
+        const chat=new OutwardAcpSessionRepository(unadmitted.raw).get(id)!.conversationId;
+        expect(unadmitted.raw.prepare("SELECT COUNT(*) AS n FROM bridge_runs WHERE chat_id=?").get(chat)).toEqual({n:0});
+        expect(unadmitted.raw.prepare("SELECT COUNT(*) AS n FROM conversation_turns WHERE chat_key=?").get(chat)).toEqual({n:0});
+      } finally { unadmitted.close(); }
       const operation=randomUUID();const body=new FormData();body.set("text","WAIT_FOR_RELEASE");
       const send=await post(api+"/"+id+"/prompt",body,{"Idempotency-Key":operation});expect(send.status,f.stderr()).toBe(200);
       const reader=send.body!.getReader();let data="";
