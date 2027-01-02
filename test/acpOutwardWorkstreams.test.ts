@@ -342,6 +342,44 @@ describe("outward ACP Workstreams (#1101)", () => {
     expect(getAvailableProviders).toHaveBeenCalledTimes(2);
   });
 
+  it("discovers configured provider availability without requiring a Workstream", async () => {
+    const f = fixture();
+    const getAvailableProviders = vi.fn()
+      .mockReturnValueOnce(new Set<BotKind>(["codex"]))
+      .mockReturnValueOnce(new Set<BotKind>())
+      .mockReturnValueOnce(new Set<BotKind>(["claude"]));
+    const exec = executor(f.db, [], { availableProviders: getAvailableProviders });
+    const app = agent(f, { promptExecutor: exec, workstreams: exec });
+    const list = (includeProviders?: boolean) => call<{
+      workstreams: Array<{ status: { providers: Array<{ id: BotKind; available: boolean }> } }>;
+      providers?: Array<{ id: BotKind; available: boolean }>;
+    }>(app, WORKSTREAM_METHODS.list, {
+      cwd: f.root, ...(includeProviders === undefined ? {} : { includeProviders }),
+    });
+
+    // Legacy callers neither request nor pay for empty-list discovery.
+    expect(await list()).toEqual({ workstreams: [] });
+    expect(await list(false)).toEqual({ workstreams: [] });
+    await expect(call(app, WORKSTREAM_METHODS.list, { cwd: f.root, includeProviders: "true" })).rejects.toMatchObject({ code: -32602 });
+    expect(getAvailableProviders).not.toHaveBeenCalled();
+
+    expect(await list(true)).toEqual({
+      workstreams: [],
+      providers: [{ id: "codex", available: true }, { id: "claude", available: false }],
+    });
+    expect(await list(true)).toEqual({
+      workstreams: [],
+      providers: [{ id: "codex", available: false }, { id: "claude", available: false }],
+    });
+    expect(getAvailableProviders).toHaveBeenCalledTimes(2);
+
+    f.repo.create({ sessionId: "availability-list", conversationId: "acp:availability-list", cwd: f.root });
+    const populated = await list(true);
+    expect(populated.providers).toEqual([{ id: "codex", available: false }, { id: "claude", available: true }]);
+    expect(populated.workstreams[0]?.status.providers).toEqual(populated.providers);
+    expect(getAvailableProviders).toHaveBeenCalledTimes(3);
+  });
+
   it("does not probe providers or scan continuations for an empty Workstream list", () => {
     const f = fixture();
     const getAvailableProviders = vi.fn(() => new Set<BotKind>());

@@ -308,6 +308,7 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
       .onRequest(WORKSTREAM_METHODS.list, objectParams, async (ctx) => {
         const cwd = authorizeWorkspacePath(stringParam(ctx.params, "cwd", 4096), workspaceRoot);
         const includeArchived = optionalBoolean(ctx.params, "includeArchived") ?? false;
+        const includeProviders = optionalBoolean(ctx.params, "includeProviders") ?? false;
         const observed = ctx.params.observeSessionIds;
         if (observed !== undefined && (!Array.isArray(observed) || observed.length > 32
             || observed.some(id => typeof id !== "string" || !id || id.length > 128))) {
@@ -316,8 +317,12 @@ export function createOutwardAcpAgent(options: OutwardAcpAgentOptions = {}): Age
         const listed = sessions.list!(cwd, { includeArchived }).filter(session =>
           observed === undefined || (observed as unknown[]).includes(session.sessionId));
         const statuses = control.statusMany?.(listed) ?? listed.map((session) => control.status(session));
+        // Reuse the provider snapshot on a populated list; no extra discovery
+        // probe or synthetic session, and legacy empty-list reads stay cheap.
+        const providers = includeProviders ? statuses[0]?.providers ?? control.providerAvailability?.() : undefined;
         const artifacts = observed === undefined || !artifactDb ? undefined : await listDeskArtifactsMany(listed.map(session => session.conversationId), artifactDb);
         return {
+          ...(providers === undefined ? {} : { providers }),
           workstreams: listed.map((session, index) => ({
             ...workstreamView(session),
             status: statuses[index],
