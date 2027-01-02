@@ -2,7 +2,15 @@
 
 ### How is Agent Bridge different from a coding agent?
 
-It is the runtime around provider-native agents (Codex, Claude Code, Antigravity/Agy, Grok Build and Cursor), not a replacement agent. It keeps conversations, sessions, routing, fallback and recovery available through Telegram, Discord or Slack on an always-on host.
+It is the runtime around provider-native agents (Codex, Claude Code, Antigravity/Agy, Grok Build and Cursor), not a replacement agent. It keeps conversations, sessions, routing, fallback and recovery available through Desk in a browser, Telegram, Discord or Slack on an always-on host.
+
+### Can I use Agent Bridge without a messaging account or Farstax?
+
+Yes. [Standalone Desk](GETTING-STARTED-DESK.md) works with a fresh canonical
+outward-only installation of a compatible published release, explicitly enabled
+by the owner. It does not need a Farstax account or bot credentials. Existing
+native messaging installations cannot enable Desk in place with this release;
+use their guarded upgrade path rather than reinstalling or converting them.
 
 ### What keeps autonomous work from looping forever or running up API charges?
 
@@ -14,7 +22,10 @@ An authorized provider agent can operate with the credentials and host permissio
 
 ### Who can send commands, and can I stop execution?
 
-Restrict Telegram senders using `TELEGRAM_ALLOWED_USER_IDS`, Discord senders using `DISCORD_ALLOWED_USER_IDS`, or Slack senders using `SLACK_ALLOWED_USER_IDS`. The `/stop` command on supported slash-command surfaces cancels the active Run with cancellation fencing and process termination; Slack has different text-command conventions. Stopping cannot undo completed side effects or guarantee termination of unrelated persistent processes.
+Standalone Desk requires a private owner pairing code and expiring browser
+sessions; see [Desk authentication](STANDALONE-DESK-AUTH.md). A Desk sign-out
+or session revocation removes access, not already accepted Runs. For native
+messaging, restrict Telegram senders using `TELEGRAM_ALLOWED_USER_IDS`, Discord senders using `DISCORD_ALLOWED_USER_IDS`, or Slack senders using `SLACK_ALLOWED_USER_IDS`. The `/stop` command on supported slash-command surfaces cancels the active Run with cancellation fencing and process termination; Slack has different text-command conventions. Stopping cannot undo completed side effects or guarantee termination of unrelated persistent processes.
 
 ### Where are my repositories, credentials and conversations stored?
 

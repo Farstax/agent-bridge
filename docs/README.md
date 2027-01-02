@@ -13,6 +13,8 @@ Use current product and operating contracts first. Historical implementation wor
 - [Desk / outward ACP Workstream contract](adr/ADR-005-desk-workstreams-over-outward-acp.md)
 - [Cross-surface outcome regression evidence](OUTCOME-REGRESSIONS.md)
 - [Formal verification of critical state machines](formal/README.md) — bounded TLA+ checks and the living model-to-code-to-test map
+- [Get started with standalone Desk (install, pair, upgrade)](GETTING-STARTED-DESK.md)
+- [Standalone Desk authentication and optional HTTPS](STANDALONE-DESK-AUTH.md)
 - [Getting started and messaging surface examples](examples/README.md)
 - [Telegram onboarding](examples/telegram-multi-provider.md)
 - [Discord onboarding](examples/discord-interactive.md)

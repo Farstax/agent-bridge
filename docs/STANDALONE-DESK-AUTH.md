@@ -1,5 +1,9 @@
 # Standalone Desk: local authentication (#1102)
 
+For initial installation, pairing and upgrades see the [Desk getting-started
+guide](GETTING-STARTED-DESK.md). This page defines the authentication and
+browser-authority boundary.
+
 Standalone Desk is optional on the canonical outward-only installation.
 It uses the shared Desk conversation UI and ACP transport with one existing
 Core execution owner. No browser or HTTP listener is started by default.

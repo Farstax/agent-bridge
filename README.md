@@ -4,8 +4,8 @@
 
 Agent Bridge is the open-source, self-hosted runtime for the coding-agent CLIs
 you already use. Run Codex, Claude Code, Antigravity/Agy, Grok Build, or Cursor
-on an always-on machine and keep the workstream available from Telegram,
-Discord or Slack.
+on an always-on machine and keep the workstream available through Desk in a
+browser, Telegram, Discord or Slack.
 
 Built for developers who already use these coding agents and want the same
 agents, repositories, tools, and workstreams available away from the laptop.
@@ -16,8 +16,8 @@ losing the workstream.
 
 ## Run it yourself or use Farstax
 
-- **Self-host Agent Bridge (open source):** run the runtime on a host you control. The [Node.js 24+ source setup wizard](#quick-start-from-source) is for trying it from a checkout; [production installation](docs/INITIAL-INSTALL.md) uses a qualified release and managed services. You own the host, provider and messaging credentials, permissions, updates and recovery.
-- **[Farstax managed workspaces](https://farstax.com/):** Farstax provisions and maintains the workspace infrastructure so your agents can keep their development environment available. You still connect and authorise your own coding providers, GitHub access and messaging identity, and remain responsible for consequential decisions. [Apply for beta](https://farstax.com/#beta-application).
+- **Self-host Agent Bridge (open source):** run the runtime on a host you control. Choose [Desk](#quick-start-with-desk) with a published release, or [messaging](#quick-start-from-source) using the source setup wizard or [production installation](docs/INITIAL-INSTALL.md). You own the host, provider credentials, permissions, updates and recovery; messaging credentials are needed only if you use messaging.
+- **[Farstax managed workspaces](https://farstax.com/):** Farstax provisions and maintains the workspace infrastructure so your agents can keep their development environment available. You still connect and authorise your own coding providers, GitHub access and any messaging identity, and remain responsible for consequential decisions. [Apply for beta](https://farstax.com/#beta-application).
 
 Agent Bridge does not replace your coding agents with another agent framework.
 It keeps their native CLI and session model, then adds the durable runtime around
@@ -27,7 +27,7 @@ cancellation, scheduled work, autonomous continuation, and guarded operations.
 ## What it feels like to use
 
 1. Give a coding agent a real repository and its normal tools on an always-on host.
-2. Work with it through a durable Telegram, Discord, or Slack conversation.
+2. Work with it through Desk or a durable Telegram, Discord or Slack conversation.
 3. Leave the desk while the same workstream remains available.
 4. Check progress, answer questions, stop work, or continue from your phone.
 5. Switch provider when useful without creating a new workstream.
@@ -50,7 +50,7 @@ switch to Codex when useful
 same workstream, same repository
 ```
 
-A Telegram forum topic, Discord conversation, or Slack thread can act as a durable workstream:
+A Desk Workstream, Telegram forum topic, Discord conversation or Slack thread can act as a durable workstream:
 conversation state belongs to the workstream, while each provider keeps its own
 native session underneath it.
 
@@ -89,6 +89,7 @@ then enters the same ordinary Run and provider-agent path.
 - **Native provider sessions** — Codex, Claude Code, Antigravity/Agy, Grok Build,
   and Cursor keep their own session identity rather than being flattened into a
   new harness.
+- **Standalone Desk** — use a browser to chat with agents, select Workstreams and models, manage routines and view retained results; authentication uses private owner pairing. Desk is opt-in on a compatible outward-only release.
 - **Telegram, Discord, and Slack** — interact with coding agents over Telegram forum topics, Discord channels, or allowlisted Slack DMs and mentions. Slack v1 uses text-only replies and does not support attachments, slash commands, or previews.
 - **Provider switching and fallback** — choose a provider per workstream and use
   configured fallback without replacing the conversation itself.
@@ -134,6 +135,25 @@ Agent Bridge runs real coding agents with the runtime account's tools and host p
 Autonomous Goals can use bounded **Episodes** composed of **Cycles**. Each Cycle executes through the same ordinary provider **Run**, with the runtime reconciling `continue`, `done` or `blocked` rather than trusting model-authored lifecycle JSON. Budgets bound Episode scheduling, **not** every interactive Run, provider token usage or real-world spending. Cancelled Runs are fenced, but past actions cannot be undone.
 
 See the [FAQ](docs/FAQ.md) for the difference between agent Skills and enforced host/GitHub permissions, messaging access, stopping work and where data goes.
+
+## Quick start with Desk
+
+**No Farstax account or messaging bot required.** On a fresh dedicated
+Linux/systemd host:
+
+1. Prepare a trusted non-root runtime account, supported Node binary and the
+   required administrative sudo authority.
+2. Download and verify a published Desk-aware Agent Bridge release and its
+   checksum; run the one-time installer with `--outward-only`.
+3. Explicitly enable Desk using `agent-bridge-deploy --enable-standalone-desk`.
+4. Pair your trusted local browser at `http://127.0.0.1:8765/desk`, authenticate a
+   native coding provider as the runtime user, and send a first message.
+
+[Follow the complete Desk installation and upgrade guide](docs/GETTING-STARTED-DESK.md)
+for exact commands, prerequisites, optional dedicated HTTPS access and
+instructions for an agent setting up the host. The current standalone Desk
+profile cannot be enabled in place on an existing messaging or managed
+installation. Never rerun the initial installer over an existing baseline.
 
 ## Quick start from source
 
@@ -191,7 +211,9 @@ Choose an additional standalone surface using its guide:
 
 ## Production installation
 
-The source quick start is for development and source-oriented hosts. Production
+For first-time Desk use, start with the [Desk guide](docs/GETTING-STARTED-DESK.md).
+For messaging or more advanced production profiles, see the operator guides
+below. The source quick start is for development and source-oriented hosts. Production
 installation uses an exact qualified release archive, a non-root runtime user,
 managed systemd units, persistent databases outside the release tree, and the
 guarded deploy path.
@@ -210,7 +232,8 @@ initial installer.
 ## Runtime and deployment boundary
 
 Agent Bridge is the open-source runtime. It assumes you provide the machine,
-provider credentials, messaging surface, repository, and operating environment.
+provider credentials, repository, and operating environment. A messaging
+surface is only required for a native messaging install.
 
 [Farstax](https://farstax.com/) is an optional hosted platform providing managed
 always-on workspaces and operations around Agent Bridge. Self-hosting Agent
