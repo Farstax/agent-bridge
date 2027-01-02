@@ -1,0 +1,35 @@
+# One-off public hosted VM proof. This branch must never merge.
+name: Disposable Desk socket mechanism proof
+on:
+  push:
+    branches: [test/1102-desk-socket-mechanism]
+permissions:
+  contents: read
+jobs:
+  socket-mechanism:
+    if: github.repository == 'Farstax/agent-bridge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify exact test-only head
+        run: test "$(git rev-parse HEAD)" = "${EXPECTED_SHA}"
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.1
+          cache: npm
+      - run: npm ci
+      - name: Verify actual disposable systemd and unprivileged test account
+        run: |
+          test "$(id -u)" != 0
+          test "$(ps -p 1 -o comm=)" = systemd
+          systemctl --version
+      - name: Run only the real native socket experiment
+        run: npm test -- test/acpOutwardServer.test.ts -t 'proves private systemd socket activation'
+        env:
+          RUN_NSPAWN_QUALIFICATION: "1"
+          NODE_OPTIONS: "--max-old-space-size=2048"
