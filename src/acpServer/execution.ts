@@ -36,7 +36,7 @@ import { clearHandoffRequired } from "../handoffState.js";
 import { lookupProviderSession, persistProviderSession } from "../providers/sessionRuntime.js";
 import type { OutwardAcpSessionRecord, OutwardAcpSessionRepository } from "../repositories/outwardAcpSessionRepository.js";
 import { withIdleOutwardWorkstreamLane, selectedOutwardWorkstreamProvider, selectOutwardWorkstreamProvider, updateOutwardWorkstream, cleanupArchivedWorkstream, autoRotateOutwardProviderSession } from "./workstreamLifecycle.js";
-import { withReplyReference, type OutwardReplyReference } from "../outwardReplyReference.js";
+import { parseReplyTarget, withReplyReference, type OutwardReplyReference } from "../outwardReplyReference.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX, OUTWARD_USER_TURN_ATTACHMENTS_PREFIX } from "../repositories/conversationRepository.js";
 import { projectOutwardAttachmentMetadata, type OutwardAttachmentMetadata } from "../outwardAttachmentMetadata.js";
 import { buildScheduledInteractiveTurn, deleteScheduledRoutine, latestDueScheduledOccurrence, listScheduledRoutines, nextScheduledRoutineAt, outwardRoutineOwnerKey, requestScheduledRoutineRun, updateScheduledRoutine, type ScheduledRoutine } from "../scheduledRoutines.js";
@@ -418,13 +418,17 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const evidence = db.queuedRequestEvidence(OUTWARD_ACP_SURFACE, session.conversationId, key,
         queueReceiptKey(key), queueRunLinkKey(key));
       if (!evidence) return { requestId, status: "unavailable", objectiveDisposition: "unknown" };
+      // Reuse the exact accepted-request binding (also checked by replay).
+      // Source history may have been pruned; expose only its opaque ID.
+      const replyTargetId = db.getSetting(queueReplyTargetKey(key));
+      const replyEvidence = replyTargetId && parseReplyTarget(replyTargetId) ? { replyTargetId } : {};
       const receipt: Record<string, unknown> = evidence.kind === "receipt"
         ? this.storedQueueReceipt(evidence.value, requestId)._meta?.["agent-bridge"] as Record<string, unknown>
         : evidence.kind === "run" ? evidence : { status: "queued", queueId: evidence.id, position: evidence.position };
       // A steering receipt names the receiving Run, not a newly admitted
       // objective. An uncertain acknowledgement cannot establish lineage.
       if (receipt.status === "steered" || receipt.status === "uncertain") {
-        return { requestId, status: receipt.status, runId: receipt.runId ?? null,
+        return { requestId, ...replyEvidence, status: receipt.status, runId: receipt.runId ?? null,
           runRelation: receipt.status === "steered" ? "steered_target" : "unknown",
           objectiveDisposition: "unknown", runs: [], continuations: [],
           reason: typeof receipt.reason === "string" ? sanitizeProviderFailureText(receipt.reason) : null };
@@ -477,7 +481,7 @@ export class BridgeOutwardAcpPromptExecutor implements OutwardAcpPromptExecutor,
       const objectiveDisposition = receipt.status === "done" &&
         final?.status === "done" && (final.outcome === "complete" || final.outcome === "blocked")
         ? final.outcome : "unknown";
-      return { requestId, status: receipt.status ?? receipt.outcome ?? "unavailable",
+      return { requestId, ...replyEvidence, status: receipt.status ?? receipt.outcome ?? "unavailable",
         runId: receipt.runId ?? null, queueId: receipt.queueId ?? null, position: receipt.position ?? null,
         reason: typeof receipt.reason === "string" ? sanitizeProviderFailureText(receipt.reason) : null,
         objectiveDisposition, runs, continuations, truncated };

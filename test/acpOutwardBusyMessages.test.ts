@@ -155,6 +155,8 @@ describe("outward ACP busy-message admission over real stdio", () => {
       const meta = { ...OPT_IN, "agent-bridge/request-id": "reply-queued", "agent-bridge/reply-target": target.id };
       const queued = await prompt(b, sid, "follow-up", meta);
       expect(queued.result._meta["agent-bridge"].outcome).toBe("queued");
+      const evidence = (await b.request("_agent-bridge/workstreams/status", { sessionId: sid, cwd: root, requestId: "reply-queued" })).result.requestEvidence;
+      expect(evidence).toMatchObject({ status: "queued", replyTargetId: target.id, objectiveDisposition: "unknown" });
       const pending = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
       expect(pending.find((m: any) => m.text === "follow-up")).toMatchObject({ replyTo: target });
       expect((await prompt(b, sid, "follow-up", meta)).error).toBeUndefined();
@@ -188,6 +190,8 @@ describe("outward ACP busy-message admission over real stdio", () => {
       release("steering-rpc");
       expect((await augment).result._meta["agent-bridge"].outcome).toBe("steered");
       const b = agent(); await b.initialize();
+      const evidence = (await b.request("_agent-bridge/workstreams/status", { sessionId: sid, cwd: root, requestId: "steered-reply" })).result.requestEvidence;
+      expect(evidence).toMatchObject({ status: "steered", replyTargetId: target.id, objectiveDisposition: "unknown" });
       const retained = (await b.request("_agent-bridge/workstreams/history_page", { sessionId: sid, cwd: root })).result.messages;
       expect(retained.find((m: any) => m.text === "steered reply")).toMatchObject({ replyTo: target, operationId: "steered-reply" });
     } finally { release("steering-rpc"); release("steer"); await current; }
@@ -232,6 +236,8 @@ describe("outward ACP busy-message admission over real stdio", () => {
       expect(observed.getSetting("outward-queue-reply:" + staleKey)).toBeNull();
       expect(observed.getSetting("outward-queue-reply:" + orphanKey)).toBeNull();
     } finally { observed.close(); }
+    const evidence = (await a.request("_agent-bridge/workstreams/status", { sessionId: sid, cwd: root, requestId: replyId })).result.requestEvidence;
+    expect(evidence).toMatchObject({ status: "done", replyTargetId: target.id, objectiveDisposition: "unknown" });
     expect((await prompt(a, sid, "reply", meta)).error).toBeUndefined();
     expect((await prompt(a, sid, "ordinary new request", fresh)).error).toBeUndefined();
     expect(executions()).toHaveLength(3);
