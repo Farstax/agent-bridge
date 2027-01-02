@@ -2472,9 +2472,28 @@ def valid_desk_base_path(base_path: str) -> bool:
     return len(base_path) <= 2048 and re.fullmatch(r"/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?", base_path) is not None
 
 
-def render_desk_http_configuration(profile: dict, installation_id: str, base_path: str = "/desk") -> bytes:
+def valid_desk_public_origin(origin: str | None) -> bool:
+    if origin is None:
+        return True
+    # Match localAuth.ts exactly: canonical lowercase ASCII DNS, no IDN
+    # aliases, numeric/shorthand hosts, default port or ignored URL suffix.
+    match = re.fullmatch(r"https://([a-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?", origin)
+    if match is None:
+        return False
+    labels = match.group(1).split(".")
+    if not re.match(r"[a-z]", labels[-1]) or any(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) is None or label.startswith("xn--")
+            for label in labels):
+        return False
+    return match.group(2) is None or (int(match.group(2)) <= 65535 and int(match.group(2)) != 443)
+
+
+def render_desk_http_configuration(profile: dict, installation_id: str, base_path: str = "/desk",
+                                   public_origin: str | None = None) -> bytes:
     if not valid_desk_base_path(base_path):
         fail("invalid Desk base path")
+    if not valid_desk_public_origin(public_origin):
+        fail("invalid Desk public HTTPS origin")
     account = pwd.getpwnam(profile["values"]["runtime_user"])
     home = Path(account.pw_dir)
     node = Path(profile["values"]["node_bin"])
@@ -2484,18 +2503,23 @@ def render_desk_http_configuration(profile: dict, installation_id: str, base_pat
         fail("Desk runtime configuration is unverified")
     # Exactly these nonsecret fields. Do not load shared/provider/messaging
     # defaults into the browser-facing service.
+    origin_line = f"BRIDGE_DESK_PUBLIC_ORIGIN={public_origin}\n" if public_origin is not None else ""
     return (f"BRIDGE_DESK_ENABLED=1\nBRIDGE_DESK_INSTALLATION_ID={installation_id}\n"
-            f"BRIDGE_DESK_BASE_PATH={base_path}\nBRIDGE_DESK_PORT=8765\nBRIDGE_DESK_SOCKET={DESK_OWNER_SOCKET}\n"
+            f"BRIDGE_DESK_BASE_PATH={base_path}\n{origin_line}BRIDGE_DESK_PORT=8765\nBRIDGE_DESK_SOCKET={DESK_OWNER_SOCKET}\n"
             f"BRIDGE_ROOT_DIR={home}\nNODE_BIN={node}\n").encode()
 
 
-def validate_desk_http_configuration(profile: dict) -> None:
+def validate_desk_http_configuration(profile: dict) -> tuple[str, str, str | None, bytes]:
     data = read_trusted_bytes(DESK_HTTP_ENV, 0, 16384, private=True)
     ids = re.findall(rb"(?m)^BRIDGE_DESK_INSTALLATION_ID=([A-Za-z0-9_-]{1,128})$", data)
     base_paths = re.findall(rb"(?m)^BRIDGE_DESK_BASE_PATH=(/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?)$", data)
-    if (len(ids) != 1 or len(base_paths) != 1
-            or data != render_desk_http_configuration(profile, ids[0].decode("ascii"), base_paths[0].decode("ascii"))):
+    public_origins = re.findall(rb"(?m)^BRIDGE_DESK_PUBLIC_ORIGIN=(https://[a-z0-9.:-]+)$", data)
+    if (len(ids) != 1 or len(base_paths) != 1 or len(public_origins) > 1
+            or data != render_desk_http_configuration(profile, ids[0].decode("ascii"), base_paths[0].decode("ascii"),
+                                                       public_origins[0].decode("ascii") if public_origins else None)):
         fail("Desk registered configuration differs from fixed runtime profile")
+    return (ids[0].decode("ascii"), base_paths[0].decode("ascii"),
+            public_origins[0].decode("ascii") if public_origins else None, data)
 
 
 def require_exact_desk_file(path: Path, content: bytes, mode: int, uid: int) -> None:
@@ -2609,12 +2633,13 @@ def require_desk_process_root(unit: str, release: Path, account) -> None:
         fail("Desk active runtime root or unit identity changed")
 
 
-def require_desk_http_ready(base_path: str) -> None:
+def require_desk_http_ready(base_path: str, public_origin: str | None = None) -> None:
     # Direct loopback request, never a proxy or a credential. The unpaired
     # browser session endpoint must refuse before the owner enables boot.
     connection = http.client.HTTPConnection("127.0.0.1", 8765, timeout=2)
     try:
-        connection.request("GET", base_path.rstrip("/") + "/api/auth/session")
+        headers = {"Host": public_origin.removeprefix("https://")} if public_origin is not None else {}
+        connection.request("GET", base_path.rstrip("/") + "/api/auth/session", headers=headers)
         if connection.getresponse().status != 401:
             fail("Desk unauthenticated HTTP readiness unverified")
     finally:
@@ -2629,7 +2654,23 @@ def desk_unit_file_state(name: str) -> str:
     return state
 
 
-def start_registered_desk(profile: dict, release: Path, base_path: str) -> None:
+def wait_registered_desk_http(profile: dict, release: Path, base_path: str, public_origin: str | None) -> None:
+    account = pwd.getpwnam(profile["values"]["runtime_user"])
+    deadline = time.monotonic()+30
+    while True:
+        try:
+            require_desk_socket_owner(DESK_OWNER_SOCKET, account.pw_uid, account.pw_uid, 0o700)
+            sessions = json.loads(run_desk_owner_cli(profile, release, "sessions"))
+            if not isinstance(sessions,list): fail("Desk owner socket readback unverified")
+            require_desk_process_root(DESK_HTTP_UNIT, release, account)
+            require_desk_http_ready(base_path, public_origin)
+            break
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+            if time.monotonic() >= deadline: fail("Desk HTTP readiness unverified; retain exact registration for retry")
+            time.sleep(0.25)
+
+
+def start_registered_desk(profile: dict, release: Path, base_path: str, public_origin: str | None = None) -> None:
     was_enabled = desk_unit_file_state(DESK_SOCKET_UNITS[0]) == "enabled"
     desk_unit_file_state(DESK_HTTP_UNIT)
     try:
@@ -2639,18 +2680,7 @@ def start_registered_desk(profile: dict, release: Path, base_path: str) -> None:
         account = pwd.getpwnam(profile["values"]["runtime_user"])
         require_desk_socket_owner(DESK_ACP_SOCKET, account.pw_uid, 0, 0o755)
         subprocess.run(["/usr/bin/systemctl", "start", DESK_HTTP_UNIT], check=True, timeout=30)
-        deadline = time.monotonic()+30
-        while True:
-            try:
-                require_desk_socket_owner(DESK_OWNER_SOCKET, account.pw_uid, account.pw_uid, 0o700)
-                sessions = json.loads(run_desk_owner_cli(profile, release, "sessions"))
-                if not isinstance(sessions,list): fail("Desk owner socket readback unverified")
-                require_desk_process_root(DESK_HTTP_UNIT, release, account)
-                require_desk_http_ready(base_path)
-                break
-            except (OSError, ValueError, RuntimeError, http.client.HTTPException):
-                if time.monotonic() >= deadline: fail("Desk HTTP readiness unverified; retain exact registration for retry")
-                time.sleep(0.25)
+        wait_registered_desk_http(profile, release, base_path, public_origin)
         subprocess.run(["/usr/bin/systemctl", "enable", DESK_HTTP_UNIT], check=True, timeout=30)
         subprocess.run(["/usr/bin/systemctl", "enable", DESK_SOCKET_UNITS[0]], check=True, timeout=30)
         for name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT):
@@ -2673,9 +2703,103 @@ def start_registered_desk(profile: dict, release: Path, base_path: str) -> None:
         raise
 
 
-def enable_standalone_desk(base_path: str = "/desk") -> str:
-    if not valid_desk_base_path(base_path):
+def desk_systemd_property(name: str, property_name: str) -> str:
+    return subprocess.run(["/usr/bin/systemctl", "show", name, "--property=" + property_name, "--value"],
+                          check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+
+
+def stop_registered_desk_http() -> None:
+    # Close session and transport authority before publishing a different
+    # durable origin. An interrupted owner cannot leave the old HTTP session
+    # active against a new config; the independent ACP listener is untouched.
+    subprocess.run(["/usr/bin/systemctl", "stop", DESK_HTTP_UNIT], check=True, timeout=30)
+    if (any(desk_systemd_property(DESK_HTTP_UNIT, key) != expected for key, expected in
+            (("ActiveState", "inactive"), ("SubState", "dead"), ("MainPID", "0"), ("ControlPID", "0")))
+            or os.path.lexists(DESK_OWNER_SOCKET)):
+        fail("Desk HTTP stop unverified; configuration was not reopened")
+
+
+def replace_desk_configuration(previous: bytes, content: bytes) -> None:
+    # Only this fixed root-private name may be replaced. Existing registration
+    # must remain exact; never repair a missing, symlinked or foreign file.
+    path = DESK_HTTP_ENV
+    if not os.path.lexists(path):
+        fail("Desk registered configuration missing")
+    require_exact_desk_file(path, previous, 0o600, 0)
+    if content == previous:
+        publish_desk_file(path, previous, 0o600)
+        return
+    descriptor, name = tempfile.mkstemp(prefix=".desk-configuration-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not os.path.lexists(path):
+            fail("Desk registered configuration disappeared")
+        require_exact_desk_file(path, previous, 0o600, 0)
+        os.replace(temporary, path)
+        fsync_directory(path.parent)
+        require_exact_desk_file(path, content, 0o600, 0)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def configure_registered_desk(profile: dict, release: Path, paths: dict[Path, tuple[bytes, int]],
+                              installation_id: str, base_path: str | None, public_origin: str | None,
+                              local_only: bool) -> tuple[str, str | None]:
+    # Caller already holds the same deployment/rollout locks and proved the
+    # accepted immutable release. Do not use the initial registration
+    # inventory guard here: existing ACP instances are valid and survive.
+    if not all(os.path.lexists(path) for path in (*paths, DESK_HTTP_ENV)):
+        fail("Desk configuration requires complete registered units and defaults")
+    old_id, old_base, old_origin, previous = validate_desk_http_configuration(profile)
+    if old_id != installation_id:
+        fail("Desk registered installation identity changed")
+    require_exact_desk_file(DESK_HTTP_ENV, previous, 0o600, 0)
+    for path, (content, mode) in paths.items():
+        require_exact_desk_file(path, content, mode, 0)
+    require_desk_socket_compatibility(True)
+    if any(desk_unit_file_state(name) != "enabled" for name in (DESK_SOCKET_UNITS[0], DESK_HTTP_UNIT)):
+        fail("Desk configuration requires complete enabled registration")
+    if desk_systemd_property(DESK_SOCKET_UNITS[0], "SubState") != "listening":
+        fail("Desk ACP listener unavailable")
+    account = pwd.getpwnam(profile["values"]["runtime_user"])
+    require_desk_socket_owner(DESK_ACP_SOCKET, account.pw_uid, 0, 0o755)
+    if desk_systemd_property(DESK_HTTP_UNIT, "ActiveState") == "active":
+        require_desk_process_root(DESK_HTTP_UNIT, release, account)
+        require_desk_socket_owner(DESK_OWNER_SOCKET, account.pw_uid, account.pw_uid, 0o700)
+    desired_base = old_base if base_path is None else base_path
+    desired_origin = None if local_only else (old_origin if public_origin is None else public_origin)
+    content = render_desk_http_configuration(profile, installation_id, desired_base, desired_origin)
+    stop_registered_desk_http()
+    # New bytes remain durable for retry after failure or owner interruption.
+    # Do not re-start the previous authority or stop any ACP work.
+    try:
+        replace_desk_configuration(previous, content)
+        subprocess.run(["/usr/bin/systemctl", "start", DESK_HTTP_UNIT], check=True, timeout=30)
+        wait_registered_desk_http(profile, release, desired_base, desired_origin)
+    except Exception:
+        try:
+            stop_registered_desk_http()
+        except Exception:
+            print("agent-bridge-deploy: Desk HTTP cleanup unverified; operator review required", file=sys.stderr)
+        raise
+    return desired_base, desired_origin
+
+
+def enable_standalone_desk(base_path: str | None = "/desk", public_origin: str | None = None,
+                           *, configure: bool = False, local_only: bool = False) -> str:
+    if base_path is not None and not valid_desk_base_path(base_path):
         fail("invalid Desk base path")
+    if not valid_desk_public_origin(public_origin):
+        fail("invalid Desk public HTTPS origin")
+    if configure and base_path is None and public_origin is None and not local_only:
+        fail("requires an explicit Desk configuration change")
+    if local_only and (not configure or public_origin is not None):
+        fail("conflicting Desk origin options")
     if os.geteuid() != 0 or Path(__file__).absolute() != Path("/usr/local/sbin/agent-bridge-deploy"):
         fail("Desk enablement requires the installed root deployment owner")
     validate_root_directory(Path(__file__).parent)
@@ -2708,21 +2832,27 @@ def enable_standalone_desk(base_path: str = "/desk") -> str:
         validate_root_directory(DESK_HTTP_ENV.parent)
         installation_id = run_desk_owner_cli(profile, release, "installation-id").decode("ascii").rstrip("\n")
         paths = {DESK_SOCKET_UNIT_DIRECTORY/name:(data,0o644) for name,data in rendered.items()}
-        paths[DESK_HTTP_ENV] = (render_desk_http_configuration(profile, installation_id, base_path),0o600)
-        for path,(content,mode) in paths.items():
-            require_exact_desk_file(path, content, mode, 0)
-        require_desk_registration_inventory(paths)
+        if not configure:
+            base_path = "/desk" if base_path is None else base_path
+            paths[DESK_HTTP_ENV] = (render_desk_http_configuration(profile, installation_id, base_path, public_origin),0o600)
+            for path,(content,mode) in paths.items():
+                require_exact_desk_file(path, content, mode, 0)
+            require_desk_registration_inventory(paths)
         require_rollout_lock_identity(ROLLOUT_CONFIG.parent, locked, 0)
         for _, fd in locked: require_held_flock(fd)
         if os.readlink(profile["current"]) != commit or digest(ROLLOUT_CONFIG) != profile["configSha256"]:
             fail("Desk activation authority changed")
         require_sentinel_absent(rollout_sentinel(True))
+        if configure:
+            base_path, public_origin = configure_registered_desk(profile, release, paths, installation_id,
+                                                                 base_path, public_origin, local_only)
+            return "Standalone Desk configured at " + (public_origin or "http://127.0.0.1:8765") + base_path
         for path,(content,mode) in paths.items():
             publish_desk_file(path, content, mode)
         subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True, timeout=30)
         require_desk_socket_compatibility(True)
-        start_registered_desk(profile, release, base_path)
-        return "Standalone Desk enabled at http://127.0.0.1:8765" + base_path
+        start_registered_desk(profile, release, base_path, public_origin)
+        return "Standalone Desk enabled at " + (public_origin or "http://127.0.0.1:8765") + base_path
 
 
 def retained_prior_supports_managed_transaction() -> bool:
@@ -5152,7 +5282,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="agent-bridge-deploy")
     parser.add_argument("--release", type=Path)
     parser.add_argument("--enable-standalone-desk", action="store_true", help="Enable local Desk on the verified standalone outward-only installation")
-    parser.add_argument("--desk-base-path", help="Initial standalone Desk base path (default /desk; repeat exactly on retry)")
+    parser.add_argument("--configure-standalone-desk", action="store_true", help="Change the fully registered Desk browser authority without stopping ACP")
+    parser.add_argument("--desk-local-only", action="store_true", help="Restore loopback HTTP authority; requires --configure-standalone-desk")
+    parser.add_argument("--desk-base-path", help="Standalone Desk base path (default /desk initially; preserve if omitted during configuration)")
+    parser.add_argument("--desk-public-origin", help="Standalone Desk external HTTPS DNS origin (optional; preserve if omitted during configuration)")
     parser.add_argument("--approval", type=Path)
     parser.add_argument("--owner-request", type=Path)
     parser.add_argument("--validate-only", action="store_true", help=argparse.SUPPRESS)
@@ -5174,15 +5307,29 @@ def main() -> int:
     if args.approval is not None and args.owner_request is not None:
         parser.error("provide at most one of --approval or --owner-request")
     reject_root_test_overrides()
-    if args.desk_base_path is not None and not args.enable_standalone_desk:
-        parser.error("--desk-base-path requires --enable-standalone-desk")
-    if args.enable_standalone_desk:
-        base_path = "/desk" if args.desk_base_path is None else args.desk_base_path
-        if not valid_desk_base_path(base_path):
+    desk_action = args.enable_standalone_desk or args.configure_standalone_desk
+    if args.desk_base_path is not None and not desk_action:
+        parser.error("--desk-base-path requires --enable-standalone-desk or --configure-standalone-desk")
+    if args.desk_public_origin is not None and not desk_action:
+        parser.error("--desk-public-origin requires --enable-standalone-desk or --configure-standalone-desk")
+    if args.desk_local_only and not args.configure_standalone_desk:
+        parser.error("--desk-local-only requires --configure-standalone-desk")
+    if desk_action:
+        if args.enable_standalone_desk and args.configure_standalone_desk:
+            parser.error("provide exactly one Desk action")
+        if args.desk_local_only and args.desk_public_origin is not None:
+            parser.error("conflicting Desk origin options")
+        base_path = args.desk_base_path
+        if args.configure_standalone_desk and base_path is None and args.desk_public_origin is None and not args.desk_local_only:
+            parser.error("requires an explicit Desk configuration change")
+        if base_path is not None and not valid_desk_base_path(base_path):
             parser.error("invalid Desk base path")
-        if any(value is not None and value is not False for key,value in vars(args).items() if key not in ("enable_standalone_desk", "desk_base_path")):
-            parser.error("--enable-standalone-desk accepts no release or authority overrides")
-        print(enable_standalone_desk(base_path))
+        if not valid_desk_public_origin(args.desk_public_origin):
+            parser.error("invalid Desk public HTTPS origin")
+        if any(value is not None and value is not False for key,value in vars(args).items()
+               if key not in ("enable_standalone_desk", "configure_standalone_desk", "desk_local_only", "desk_base_path", "desk_public_origin")):
+            parser.error("Desk action accepts no release or authority overrides")
+        print(enable_standalone_desk(base_path, args.desk_public_origin, configure=args.configure_standalone_desk, local_only=args.desk_local_only))
         return 0
     if args.guest_profile:
         if (args.handoff or args.internal_worker or args.validate_only or args.approval

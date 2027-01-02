@@ -73,6 +73,130 @@ for base in ("", "desk", "/desk/", "//desk", "/a//b", "/..", "/a/../b", "/a.b", 
 `);
 });
 
+it("renders only an exact initial canonical HTTPS origin and refuses changes on registration retry", () => {
+  python(String.raw`
+account=SimpleNamespace(pw_uid=1001,pw_dir=str(root))
+m.pwd.getpwnam=lambda user:account
+node=root/"node";node.touch()
+profile={"values":{"runtime_user":"fixture","node_bin":str(node)}}
+config=root/"desk-defaults";m.DESK_HTTP_ENV=config
+original=m.read_trusted_bytes
+m.read_trusted_bytes=lambda path,uid,limit,**kwargs:original(path,os.getuid(),limit,**kwargs)
+loopback=m.render_desk_http_configuration(profile,"fixture","/desk")
+assert b"BRIDGE_DESK_PUBLIC_ORIGIN" not in loopback
+for origin in ("https://desk.example.test","https://team-1.example.test:8443","https://localhost"):
+    data=m.render_desk_http_configuration(profile,"fixture","/desk",origin)
+    assert b"BRIDGE_DESK_PUBLIC_ORIGIN="+origin.encode()+b"\n" in data
+    config.write_bytes(data);config.chmod(0o600)
+    m.validate_desk_http_configuration(profile)
+    m.require_exact_desk_file(config,data,0o600,os.getuid())
+    refused(lambda:m.require_exact_desk_file(config,loopback,0o600,os.getuid()))
+    refused(lambda:m.require_exact_desk_file(config,m.render_desk_http_configuration(profile,"fixture","/desk","https://different.test"),0o600,os.getuid()))
+    assert config.read_bytes()==data
+for origin in ("", "http://desk.example.test","HTTPS://desk.example.test","https://Desk.example.test",
+               "https://desk.example.test/","https://desk.example.test/desk","https://desk.example.test?x",
+               "https://desk.example.test#x","https://user:pass@desk.example.test","https://desk.example.test:443",
+               "https://desk.example.test:08443","https://desk.example.test:0","https://desk.example.test:65536",
+               "https://desk.example.test.","https://127.1","https://0x7f000001","https://desk..test",
+               "https://-desk.test","https://desk.test\nBAD=1","https://café.example.test","https://xn--caf-dma.example.test"):
+    refused(lambda:m.render_desk_http_configuration(profile,"fixture","/desk",origin))
+    config.write_bytes(data.replace(b"BRIDGE_DESK_PUBLIC_ORIGIN=https://localhost",b"BRIDGE_DESK_PUBLIC_ORIGIN="+origin.encode()))
+    refused(lambda:m.validate_desk_http_configuration(profile))
+`);
+});
+it("reconfigures complete registered Desk only, revokes HTTP sessions and retains exact durable retry without touching ACP", () => {
+  python(String.raw`
+account=SimpleNamespace(pw_uid=1001,pw_dir=str(root))
+m.pwd.getpwnam=lambda user:account
+node=root/"node";node.touch()
+profile={"values":{"runtime_user":"fixture","node_bin":str(node)}}
+config=root/"desk-defaults";m.DESK_HTTP_ENV=config
+original=m.read_trusted_bytes
+m.read_trusted_bytes=lambda path,uid,limit,**kwargs:original(path,os.getuid(),limit,**kwargs)
+m.validate_root_directory=lambda path:None
+m.require_desk_socket_compatibility=lambda production:None
+m.DESK_OWNER_SOCKET=root/"owner.sock"
+m.DESK_ACP_SOCKET=root/"acp.sock"
+unit=root/"http.service";unit.write_bytes(b"exact unit");unit.chmod(0o644)
+paths={unit:(b"exact unit",0o644)}
+events=[];active=[True];fail_start=[False];fail_stop=[False]
+m.desk_unit_file_state=lambda name:"enabled"
+m.require_desk_socket_owner=lambda *args:None
+m.require_desk_process_root=lambda *args:None
+m.run_desk_owner_cli=lambda *args:b"[]"
+m.require_desk_http_ready=lambda base,origin:events.append(("ready",base,origin))
+m.fsync_directory=lambda path:events.append(("durable",path.name))
+def systemctl(args,**kwargs):
+    verb=args[1];name=args[2];events.append((verb,name))
+    assert name in (m.DESK_HTTP_UNIT,m.DESK_SOCKET_UNITS[0])
+    if verb=="show":
+        prop=args[3]
+        return SimpleNamespace(stdout={"--property=SubState":"listening" if name==m.DESK_SOCKET_UNITS[0] else ("running" if active[0] else "dead"),
+          "--property=ActiveState":"active" if active[0] else "inactive",
+          "--property=MainPID":"123" if active[0] else "0",
+          "--property=ControlPID":"0"}[prop],returncode=0)
+    if verb=="stop":
+        assert name==m.DESK_HTTP_UNIT
+        if not fail_stop[0]: active[0]=False
+    if verb=="start":
+        assert name==m.DESK_HTTP_UNIT
+        if fail_start[0]:raise RuntimeError("fixture start failed")
+        active[0]=True
+    return SimpleNamespace(returncode=0)
+m.subprocess.run=systemctl
+def configure(base=None,origin=None,local=False):
+    m.configure_registered_desk(profile,root,paths,"fixture",base,origin,local)
+loopback=m.render_desk_http_configuration(profile,"fixture","/desk")
+remote=m.render_desk_http_configuration(profile,"fixture","/team/desk","https://desk.test:8443")
+config.write_bytes(loopback);config.chmod(0o600)
+configure("/team/desk","https://desk.test:8443")
+assert config.read_bytes()==remote and config.stat().st_mode&0o777==0o600
+assert events.index(("stop",m.DESK_HTTP_UNIT))<events.index(("durable",root.name))<events.index(("start",m.DESK_HTTP_UNIT))
+assert ("ready","/team/desk","https://desk.test:8443") in events
+assert not any(e[0] in ("start","stop","restart","disable","enable") and e[1]!=m.DESK_HTTP_UNIT for e in events)
+events.clear();configure(local=True)
+assert config.read_bytes()==m.render_desk_http_configuration(profile,"fixture","/team/desk")
+assert ("ready","/team/desk",None) in events
+events.clear()
+for invalid in (b"invalid",m.render_desk_http_configuration(profile,"other","/desk")):
+    config.write_bytes(invalid);refused(lambda:configure(origin="https://desk.test"))
+    assert config.read_bytes()==invalid and not events
+config.write_bytes(loopback)
+unit.unlink();refused(lambda:configure(origin="https://desk.test"))
+assert config.read_bytes()==loopback and not events
+unit.write_bytes(b"exact unit");unit.chmod(0o644)
+fail_stop[0]=True;refused(lambda:configure("/team/desk","https://desk.test:8443"))
+assert config.read_bytes()==loopback and active[0] and not any(e[0] in ("durable","start") for e in events)
+fail_stop[0]=False;events.clear()
+fail_start[0]=True;refused(lambda:configure("/team/desk","https://desk.test:8443"))
+assert config.read_bytes()==remote and not active[0]
+assert [e for e in events if e[0] in ("start","stop")]==[("stop",m.DESK_HTTP_UNIT),("start",m.DESK_HTTP_UNIT),("stop",m.DESK_HTTP_UNIT)]
+events.clear();fail_start[0]=False
+configure("/team/desk","https://desk.test:8443")
+assert active[0] and config.read_bytes()==remote and ("ready","/team/desk","https://desk.test:8443") in events
+`);
+});
+
+it("requires exactly one root Desk action and explicit configuration instructions", () => {
+  for (const args of [
+    ["--configure-standalone-desk"],
+    ["--desk-local-only"],
+    ["--enable-standalone-desk","--desk-local-only"],
+    ["--configure-standalone-desk","--desk-local-only","--desk-public-origin","https://desk.test"],
+    ["--configure-standalone-desk","--desk-base-path","/bad/"],
+    ["--configure-standalone-desk","--desk-public-origin","http://desk.test"],
+    ["--configure-standalone-desk","--desk-local-only","--release","/not-used"],
+    ["--configure-standalone-desk","--enable-standalone-desk","--desk-local-only"],
+  ]) {
+    const result=spawnSync("python3",["-I","-B",deployer,...args],{encoding:"utf8",timeout:5000});
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/requires --configure-standalone-desk|provide exactly one Desk action|requires an explicit Desk configuration change|conflicting Desk origin options|invalid Desk base path|invalid Desk public HTTPS origin|accepts no release or authority overrides/);
+  }
+  const valid=spawnSync("python3",["-I","-B",deployer,"--configure-standalone-desk","--desk-local-only"],{encoding:"utf8",timeout:5000});
+  expect(valid.status).not.toBe(0);
+  expect(valid.stderr).toMatch(/installed root deployment owner/);
+});
+
 it("refuses socket-only owner rollback and missing HTTP artifacts once HTTP is registered", () => {
   python(String.raw`
 source=root/"release";installed=root/"units";installed.mkdir()
@@ -137,10 +261,10 @@ m.subprocess.run=systemctl
 m.require_desk_socket_owner=lambda path,uid,duid,mode: events.append(("owner",str(path),uid,duid,mode))
 m.run_desk_owner_cli=lambda profile,release,cmd:b"[]"
 m.require_desk_process_root=lambda unit,release,account:events.append(("runtime",unit))
-m.require_desk_http_ready=lambda base:events.append(("http-ready",base))
+m.require_desk_http_ready=lambda base,origin:events.append(("http-ready",base,origin))
 m.start_registered_desk(profile,root,"/team/desk")
 assert events.index(("start",m.DESK_SOCKET_UNITS[0]))<events.index(("start",m.DESK_HTTP_UNIT))
-assert events.index(("http-ready","/team/desk"))<events.index(("enable",m.DESK_HTTP_UNIT))<events.index(("enable",m.DESK_SOCKET_UNITS[0]))
+assert events.index(("http-ready","/team/desk",None))<events.index(("enable",m.DESK_HTTP_UNIT))<events.index(("enable",m.DESK_SOCKET_UNITS[0]))
 assert not any(event[0]=="stop" for event in events)
 failure[0]=True;events.clear();enabled.clear()
 refused(lambda:m.start_registered_desk(profile,root,"/team/desk"))
@@ -162,6 +286,11 @@ it("refuses an uninstalled root action and authority overrides before service ef
     const result = spawnSync("python3", ["-I", "-B", deployer, ...args], { encoding: "utf8", timeout: 5_000 });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/requires --enable-standalone-desk|invalid Desk base path|accepts no release or authority overrides/);
+  }
+  for (const args of [["--desk-public-origin","https://desk.test"], ["--enable-standalone-desk","--desk-public-origin","http://desk.test"], ["--enable-standalone-desk","--desk-public-origin","https://desk.test","--release","/not-used"]]) {
+    const result = spawnSync("python3", ["-I", "-B", deployer, ...args], { encoding: "utf8", timeout: 5_000 });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/requires --enable-standalone-desk|invalid Desk public HTTPS origin|accepts no release or authority overrides/);
   }
 });
 
@@ -201,14 +330,16 @@ it("executes the exact HTTP unit shell with the configured Node and no shared se
     const bin = join(root, "node-bin");
     mkdirSync(bin);
     const node = join(bin, "node");
-    writeFileSync(node, '#!/usr/bin/bash\nprintf "%s\\n" "$PATH" "$@" "\${FIXTURE_SECRET-unset}"\n', { mode: 0o700 });
-    const result = spawnSync("bash", ["-c", shell], { cwd:root, env:{
-      PATH:"/usr/bin:/bin", NODE_BIN:node, BRIDGE_ROOT_DIR:root, BRIDGE_DESK_ENABLED:"1",
-      BRIDGE_DESK_INSTALLATION_ID:"fixture", BRIDGE_DESK_BASE_PATH:"/desk", BRIDGE_DESK_PORT:"8765",
-      BRIDGE_DESK_SOCKET:"/run/agent-bridge-desk-owner/owner.sock", FIXTURE_SECRET:"not-for-http",
-    }, encoding:"utf8" });
-    expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout.trim().split("\n")).toEqual([bin + ":/usr/local/bin:/usr/bin:/bin", "./dist/desk/localAuthCli.js", "serve", "unset"]);
+    writeFileSync(node, '#!/usr/bin/bash\nprintf "%s\\n" "$PATH" "$@" "\${FIXTURE_SECRET-unset}" "\${BRIDGE_DESK_PUBLIC_ORIGIN-unset}"\n', { mode: 0o700 });
+    for (const origin of [undefined,"https://desk.test"]) {
+      const result = spawnSync("bash", ["-c", shell], { cwd:root, env:{
+        PATH:"/usr/bin:/bin", NODE_BIN:node, BRIDGE_ROOT_DIR:root, BRIDGE_DESK_ENABLED:"1",
+        BRIDGE_DESK_INSTALLATION_ID:"fixture", BRIDGE_DESK_BASE_PATH:"/desk", BRIDGE_DESK_PORT:"8765",
+        BRIDGE_DESK_SOCKET:"/run/agent-bridge-desk-owner/owner.sock", ...(origin?{BRIDGE_DESK_PUBLIC_ORIGIN:origin}:{}), FIXTURE_SECRET:"not-for-http",
+      }, encoding:"utf8" });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.replace(/\n$/,"").split("\n")).toEqual([bin + ":/usr/local/bin:/usr/bin:/bin", "./dist/desk/localAuthCli.js", "serve", "unset", origin??""]);
+    }
   } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
@@ -245,14 +376,17 @@ it("only accepts unauthenticated denial from the fixed loopback HTTP readiness r
 status=[401];calls=[]
 class Connection:
     def __init__(self,host,port,timeout): calls.append((host,port,timeout))
-    def request(self,verb,path): calls.append((verb,path))
+    def request(self,verb,path,headers): calls.append((verb,path,headers))
     def getresponse(self): return SimpleNamespace(status=status[0])
     def close(self): calls.append("closed")
 m.http.client.HTTPConnection=Connection
 for base,prefix in (("/desk","/desk"),("/",""),("/team/desk","/team/desk")):
     calls.clear()
     m.require_desk_http_ready(base)
-    assert calls==[("127.0.0.1",8765,2),("GET",prefix+"/api/auth/session"),"closed"]
+    assert calls==[("127.0.0.1",8765,2),("GET",prefix+"/api/auth/session",{}),"closed"]
+calls.clear()
+m.require_desk_http_ready("/team/desk","https://desk.example.test:8443")
+assert calls==[("127.0.0.1",8765,2),("GET","/team/desk/api/auth/session",{"Host":"desk.example.test:8443"}),"closed"]
 status[0]=200
 refused(lambda:m.require_desk_http_ready("/desk"))
 assert calls[-1]=="closed"

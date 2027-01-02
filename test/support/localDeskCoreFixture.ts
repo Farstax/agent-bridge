@@ -68,8 +68,8 @@ export async function createLocalDeskCoreFixture(builtDeskDist: string) {
     };
   }};
   return {root,cwd,dbPath,started,release,providerStore,ownerSocket,installationId, stderr:()=>stderr,
-    async startDesk(port=0,basePath="/desk") {
-      const desk=await createLocalDeskHostForTest({installationId,basePath,port,socketPath:ownerSocket},hostOptions);
+    async startDesk(port=0,basePath="/desk",options: { publicOrigin?: string; now?: () => number } = {}) {
+      const desk=await createLocalDeskHostForTest({installationId,basePath,port,socketPath:ownerSocket,publicOrigin:options.publicOrigin},{...hostOptions,now:options.now});
       desks.add(desk);return desk;
     },
     async startPretendManagedDesk(port=0,basePath="/managed/desk",now=Date.now) {

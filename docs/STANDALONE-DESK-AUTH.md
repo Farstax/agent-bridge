@@ -14,10 +14,12 @@ binds only to 127.0.0.1 and accepts the exact host and port. The owner can
 choose an initial canonical URL base (default `/desk`, root `/` or slash-
 separated ASCII segments) through the fixed enable command; retries must use
 that same base. A foreign Origin,
-duplicate Host/Origin, traversal target or mutation without the exact local
+duplicate Host/Origin, traversal target or mutation without the exact configured
 Origin and X-Desk-Request: 1 is refused; no CORS permission is granted. The
-pairing and sign-out endpoints expect bounded JSON. Reverse proxy and remote
-TLS access are deliberately unsupported here.
+pairing and sign-out endpoints expect bounded JSON. Loopback HTTP is the
+default. An owner may instead register an explicit external HTTPS origin
+on initial enablement or explicit configuration of an already fully enabled
+Desk; the HTTP listener remains loopback-only.
 
 Only a process with filesystem access as the installing user can reach the
 owner control socket, in a real owner-owned 0700 directory, with socket mode
@@ -40,7 +42,7 @@ as `node`):
 The commands use the fixed private owner socket; they do not need the
 root-owned service defaults or an environment-file copy.
 
-Use a separate terminal for owner commands. Open the local URL printed by the
+Use a separate terminal for owner commands. Open the configured URL printed by the
 owner command, enter the pairing code into the masked browser field, and use
 Sign out on the paired Desk. Codes are sent in a same-origin JSON POST,
 never in the page URL or persisted browser storage. The page permits only its
@@ -62,8 +64,26 @@ software. Cookies are not isolated by TCP port; a different service (including
 one run by another local UID) serving the same loopback host and path can
 receive them. This local mode is for trusted local machines only; use no remote
 forwarding, untrusted local users or services, or shared browser profile.
-A future remote mode needs explicit HTTPS authority and a protected origin.
-Do not weaken exact Host/Origin admission to accommodate a proxy.
+For optional remote access, register a dedicated canonical HTTPS DNS origin
+(e.g. `https://desk.example.com`, optionally with a nondefault port).
+Use lowercase ASCII DNS labels only; internationalized names, IP literals,
+numeric shorthand, default-port suffix, paths, userinfo, query, fragment and
+trailing slash are not accepted. The URL base is configured separately.
+
+The owner must configure their existing external TLS reverse proxy with a
+valid certificate and route only the registered Desk base to
+`http://127.0.0.1:8765`. Preserve the original exact Host (including any
+nondefault port), Origin and streaming responses; never buffer or cache
+private Desk responses. No plaintext public endpoint or unrelated service
+may share this origin. The service never trusts forwarded/override headers
+to assert authority and does not provide CORS. Remote cookies are Secure as
+well as host-only, path-scoped, HttpOnly and SameSite Strict. Pairing codes
+still travel only in the POST body and must never be logged. Keep the TLS
+proxy and local backend inaccessible to untrusted software. Do not weaken
+exact Host/Origin admission to accommodate a proxy. The owner can restore loopback HTTP with the fixed root configuration action.
+Changing origin or base ends all browser sessions, but leaves accepted Core
+work running. The same expiry/revocation checks apply to idle streams through the proxy; a disposable fixture tests
+that contract, not a particular installed proxy configuration.
 
 The shared request authority rechecks browser session and exact runtime
 ownership on each consequential dispatch and stream delivery/idle heartbeat.

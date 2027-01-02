@@ -93,11 +93,36 @@ sudo /usr/local/sbin/agent-bridge-deploy --enable-standalone-desk
 
 The optional `--desk-base-path /team/desk` sets the initial URL base; the
 same action accepts `/` for the root URL, or canonical slash-separated ASCII
-letters, digits, underscores and hyphens (maximum 2,048 characters; default `/desk`). It accepts no other
-path, release, credential or authority overrides. Repeat the exact base on a
-retry or re-enable; a different registered base is refused, not silently
-reconfigured. Changing an existing base needs a separate owner-controlled
-configuration procedure.
+letters, digits, underscores and hyphens (maximum 2,048 characters; default `/desk`). An explicit external HTTPS DNS origin is optional:
+
+```bash
+sudo /usr/local/sbin/agent-bridge-deploy --enable-standalone-desk --desk-public-origin https://desk.example.com --desk-base-path /team/desk
+```
+
+This changes browser authority only; the listener remains on 127.0.0.1.
+The owner separately configures an existing TLS proxy with the exact Host
+and Origin requirements in [Standalone Desk authentication](STANDALONE-DESK-AUTH.md).
+No proxy or TLS credentials are provisioned by this action. It accepts no
+other path, release, credential or authority overrides. Repeat the exact base
+and optional origin on retry or re-enable; a different registered value is
+refused, not silently reconfigured. After complete enabled registration the
+same root deployment owner can explicitly change browser authority:
+
+```bash
+sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-public-origin https://desk.example.com
+sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-local-only
+sudo /usr/local/sbin/agent-bridge-deploy --configure-standalone-desk --desk-base-path /team/desk
+```
+
+Omitted fields stay unchanged; at least one configuration option is required.
+This action verifies the active installation and exact existing registration,
+stops only HTTP (ending all browser sessions), atomically publishes the
+root-owned defaults, and starts HTTP again. The ACP listener and accepted
+Runs are not stopped. If restart fails, the new defaults remain and HTTP
+stays closed; repeat the exact configure command after resolving the failure.
+If stopping HTTP cannot be verified, no new configuration is published.
+It does not configure or remove an external TLS proxy; the owner manages that
+separately.
 It holds the existing deployment/rollout locks, verifies the successful initial
 outward-only receipt, current immutable release, installed helper cohort,
 effective runtime account/workspace/Node and absence of unresolved handoffs
@@ -105,7 +130,7 @@ or interrupted rollout. No native or managed installation is converted.
 It reads the existing interactive installation identity as the non-root
 runtime account, without opening a root SQLite connection or running a
 migration. Its private defaults contain only the stable Desk ID, fixed
-loopback port, selected canonical base, owner socket, canonical workspace and configured Node.
+loopback port, selected canonical base and optional HTTPS origin, owner socket, canonical workspace and configured Node.
 
 The explicit action registers the exact rendered unit files and verifies
 effective units, ownership, socket mode and owner readiness before enabling

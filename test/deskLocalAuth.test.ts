@@ -45,6 +45,22 @@ describe("standalone local Desk authority", () => {
     expect(() => readLocalDeskConfig({})).toThrow();
     expect(() => readLocalDeskConfig({ BRIDGE_DESK_ENABLED: "1" })).toThrow();
   });
+  it("accepts only an explicit canonical HTTPS DNS origin while preserving default loopback configuration", () => {
+    const env = { BRIDGE_DESK_ENABLED: "1", BRIDGE_DESK_INSTALLATION_ID: "fixture", BRIDGE_DESK_SOCKET: "/run/desk/owner.sock" };
+    expect(readLocalDeskConfig(env)).not.toHaveProperty("publicOrigin");
+    expect(readLocalDeskConfig({...env,BRIDGE_DESK_PUBLIC_ORIGIN:""})).toEqual(readLocalDeskConfig(env));
+    for (const origin of ["https://desk.example.test", "https://team-1.example.test:8443", "https://localhost"]) {
+      expect(readLocalDeskConfig({ ...env, BRIDGE_DESK_PUBLIC_ORIGIN: origin })).toMatchObject({ publicOrigin: origin });
+    }
+    for (const origin of ["http://desk.example.test", "HTTPS://desk.example.test", "https://Desk.example.test",
+      "https://desk.example.test/", "https://desk.example.test/desk", "https://desk.example.test?x", "https://desk.example.test#x",
+      "https://user:pass@desk.example.test", "https://desk.example.test:443", "https://desk.example.test:08443",
+      "https://desk.example.test:0", "https://desk.example.test:65536", "https://desk.example.test.", "https://127.1",
+      "https://0x7f000001", "https://desk..test", "https://-desk.test", "https://desk.test\nBAD=1",
+      "https://café.example.test", "https://xn--caf-dma.example.test"]) {
+      expect(() => readLocalDeskConfig({ ...env, BRIDGE_DESK_PUBLIC_ORIGIN: origin })).toThrow("Invalid Desk public HTTPS origin");
+    }
+  });
   it("prints help without credentials or listener configuration", () => {
     for (const flag of ["--help", "-h"]) {
       const result = spawnSync(process.execPath, ["--import", "tsx", "src/desk/localAuthCli.ts", "serve", flag], {

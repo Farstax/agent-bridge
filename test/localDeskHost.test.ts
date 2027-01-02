@@ -1,5 +1,8 @@
+import { execFileSync } from "node:child_process";
+import { request as requestHttp, type IncomingMessage } from "node:http";
+import { createServer as createHttpsServer, request as requestHttps } from "node:https";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync, unlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync, unlinkSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
@@ -80,6 +83,137 @@ describe("actual standalone Desk host",()=>{
       const retained=await waitFor(async()=>{const r=await read(api+"/"+id+"/history");if(!r.ok)return false;const h=await r.json() as {messages:Array<{role:string;text:string;operationId?:string}>};return h.messages.some(m=>m.role==="assistant"&&m.text.includes("WAIT_FOR_RELEASE second"))?h:false},20000);
       expect(retained.messages.filter(m=>m.role==="user"&&m.operationId===second)).toHaveLength(1);
     }finally{await f.close();rmSync(root,{recursive:true,force:true})}
+  },100000);
+  it("admits canonical HTTPS, revokes idle delivery and changes browser authority without replacing an accepted Run",async()=>{
+    const root=realpathSync(mkdtempSync(join(tmpdir(),"desk-https-fixture-")));
+    let f: Awaited<ReturnType<typeof createLocalDeskCoreFixture>> | undefined;
+    const key=join(root,"key.pem"),cert=join(root,"cert.pem");
+    let proxy: ReturnType<typeof createHttpsServer> | undefined;
+    try {
+      execFileSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=desk.test",
+        "-addext","subjectAltName=DNS:desk.test","-keyout",key,"-out",cert],{stdio:"ignore"});
+      const ca=readFileSync(cert);let upstreamPort=0;
+      proxy=createHttpsServer({key:readFileSync(key),cert:ca},(req,res)=>{
+        if(!upstreamPort){res.writeHead(503);res.end();return}
+        const upstream=requestHttp({hostname:"127.0.0.1",port:upstreamPort,method:req.method,path:req.url,headers:req.headers},incoming=>{
+          res.writeHead(incoming.statusCode!,incoming.headers);incoming.pipe(res);
+        });
+        upstream.on("error",()=>res.destroy());res.once("close",()=>upstream.destroy());req.pipe(upstream);
+      });
+      const server=proxy;
+      await new Promise<void>((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve)});
+      const address=server.address();if(!address||typeof address==="string")throw new Error("Missing proxy address");
+      const origin="https://desk.test:"+address.port, host=new URL(origin).host, base="/remote/desk", api=base+"/api/workstreams";
+      let now=Date.now();f=await createLocalDeskCoreFixture(distFixture(root));const fixture=f;
+      let desk=await fixture.startDesk(0,base,{publicOrigin:origin,now:()=>now});upstreamPort=desk.port;
+      expect(desk.origin).toBe(origin);
+      // Kernel readback: HTTP is loopback-only and ACP is a filesystem socket.
+      const listeners=readFileSync("/proc/net/tcp","utf8").split("\n").slice(1)
+        .map(line=>line.trim().split(/\s+/)).filter(fields=>fields[1]?.endsWith(":"+desk.port.toString(16).toUpperCase().padStart(4,"0"))&&fields[3]==="0A");
+      expect(listeners.map(fields=>fields[1].split(":")[0])).toEqual(["0100007F"]);
+      expect(lstatSync(join(fixture.root,"acp.sock")).isSocket()).toBe(true);
+      let cookie="";
+      function request(method:string,path:string,body?:string|Buffer,headers:Record<string,string>={}): Promise<IncomingMessage>{
+        return new Promise((resolve,reject)=>{
+          const req=requestHttps({hostname:"127.0.0.1",port:address.port,servername:"desk.test",ca,method,path,
+            headers:{Host:host,Cookie:cookie,...(method!=="GET"?{Origin:origin,"X-Desk-Request":"1"}:{}),...headers}},resolve);
+          req.once("error",reject);req.end(body);
+        });
+      }
+      async function readJson(response:IncomingMessage) {
+        const parts=[];for await(const part of response)parts.push(Buffer.from(part));
+        return JSON.parse(Buffer.concat(parts).toString());
+      }
+      async function status(response:IncomingMessage,expected:number) {
+        expect(response.statusCode).toBe(expected);expect(response.headers["access-control-allow-origin"]).toBeUndefined();await readJson(response);
+      }
+      async function pair() {
+        const issued=await ownerRequest(fixture.ownerSocket,"pair") as {code:string;url:string};
+        expect(issued.url).toBe(origin+base);expect(issued.url).not.toContain(issued.code);
+        const paired=await request("POST",base+"/api/auth/pair",JSON.stringify({code:issued.code}),{"Content-Type":"application/json"});
+        expect(paired.statusCode).toBe(200);
+        const token=paired.headers["set-cookie"]![0];expect(token).toContain("; Secure");expect(token).toContain("HttpOnly");
+        expect(token).toContain("SameSite=Strict");expect(token).toContain("Path="+base);expect(token.toLowerCase()).not.toContain("domain=");
+        cookie=token.split(";")[0];return await readJson(paired) as {sessionId:string;expiresAt:number};
+      }
+      await status(await request("GET",api),401);
+      expect((await fetch("http://127.0.0.1:"+desk.port+base+"/api/auth/session")).status).toBe(403);
+      // Proxy hints can neither replace raw authority nor grant cross-origin mutation.
+      await status(await request("GET",api,undefined,{Host:"evil.test","X-Forwarded-Host":host,"X-Forwarded-Proto":"https",Forwarded:"host="+host+";proto=https"}),403);
+      await status(await request("POST",base+"/api/auth/pair","{}",{Origin:"https://evil.test","Content-Type":"application/json","X-Forwarded-Host":host,"X-Forwarded-Proto":"https"}),403);
+      await status(await request("POST",base+"/api/auth/pair","{}",{"Content-Type":"application/json","X-Desk-Request":""}),403);
+      const session=await pair();await status(await request("GET",api,undefined,{"X-Forwarded-Host":"evil.test","X-Forwarded-Proto":"http"}),200);
+      const created=await request("POST",api,"{}",{"Content-Type":"application/json"});expect(created.statusCode).toBe(201);
+      const {id}=await readJson(created) as {id:string};
+      const operation=randomUUID(),form=new FormData();form.set("text","WAIT_FOR_RELEASE");
+      const multipart=new Request(origin+api,{method:"POST",body:form});
+      const stream=await request("POST",api+"/"+id+"/prompt",Buffer.from(await multipart.arrayBuffer()),
+        {"Content-Type":multipart.headers.get("content-type")!,"Idempotency-Key":operation});
+      expect(stream.statusCode).toBe(200);
+      let chunks="";stream.setEncoding("utf8");stream.on("data",chunk=>chunks+=chunk);
+      await waitFor(()=>chunks.includes('"queueAccepted":true'),15000);await waitFor(()=>existsSync(fixture.started),15000);
+      async function idleEof(response:IncomingMessage) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const ended=()=>response.readableEnded;
+        if (ended()) return true;
+        let onEnd:()=>void, onError:(error:Error)=>void, onAborted:()=>void;
+        try {
+          return await new Promise<boolean>((resolve,reject)=>{
+            onEnd=()=>resolve(true);onError=reject;onAborted=()=>reject(new Error("Proxy stream aborted before EOF"));
+            response.once("end",onEnd);response.once("error",onError);response.once("aborted",onAborted);
+            timer=setTimeout(()=>resolve(false),8000);
+          });
+        }finally{
+          clearTimeout(timer);response.off("end",onEnd!);response.off("error",onError!);response.off("aborted",onAborted!);
+        }
+      }
+      now=session.expiresAt+1;await status(await request("GET",api),401);expect(await idleEof(stream)).toBe(true);
+      const fresh=await pair();
+      // Reattach to the same accepted, still-running operation via the normal events path.
+      const events=await request("GET",api+"/"+id+"/events");expect(events.statusCode).toBe(200);events.resume();
+      await ownerRequest(fixture.ownerSocket,"revoke",fresh.sessionId);await status(await request("GET",api),401);
+      expect(await idleEof(events)).toBe(true);
+      const running=()=>{
+        const db=openDb(fixture.dbPath,{databaseRole:"interactive"});try{
+          const chat=new OutwardAcpSessionRepository(db.raw).get(id)!.conversationId;
+          return db.raw.prepare("SELECT run_id FROM bridge_runs WHERE chat_id=? AND status='running'").all(chat);
+        }finally{db.close()}
+      };
+      const originalRun=running();expect(originalRun).toHaveLength(1);
+      const evidencePath=api+"/"+id+"/request-evidence/"+operation;
+      // Same HTTP-only lifecycle as configuration: change authority without
+      // closing the independent ACP listener. No accepted prompt is replayed.
+      await pair();
+      async function localAgain(){
+        await desk.close();desk=await fixture.startDesk(upstreamPort,base,{now:()=>now});
+        const previousCookie=cookie;
+        const read=(path:string)=>fetch(desk.origin+path,{headers:{Cookie:cookie}});
+        expect((await read(api)).status).toBe(401);
+        await status(await request("GET",api),403);
+        const issued=await ownerRequest(fixture.ownerSocket,"pair") as {code:string;url:string};
+        expect(issued.url).toBe(desk.origin+base);
+        const paired=await fetch(desk.origin+base+"/api/auth/pair",{method:"POST",
+          headers:{Origin:desk.origin,"Content-Type":"application/json","X-Desk-Request":"1"},body:JSON.stringify({code:issued.code})});
+        expect(paired.status).toBe(200);
+        const localCookie=paired.headers.get("set-cookie")!;expect(localCookie).not.toContain("; Secure");
+        cookie=localCookie.split(";")[0];expect(cookie).not.toBe(previousCookie);
+        expect(await (await read(evidencePath)).json()).toEqual({operationId:operation,admission:"accepted"});
+        expect(running()).toEqual(originalRun);
+        return read;
+      }
+      await localAgain();
+      await desk.close();desk=await fixture.startDesk(upstreamPort,base,{publicOrigin:origin,now:()=>now});
+      await status(await request("GET",api),401);await pair();
+      expect(await readJson(await request("GET",evidencePath))).toEqual({operationId:operation,admission:"accepted"});
+      expect(running()).toEqual(originalRun);
+      const readLocal=await localAgain();
+      writeFileSync(fixture.release,"continue");
+      const retained=await waitFor(async()=>{const response=await readLocal(api+"/"+id+"/history");const history=await response.json();return response.ok&&history.messages.some((m:{role:string;text:string})=>m.role==="assistant"&&m.text.includes("WAIT_FOR_RELEASE"))?history:false},20000);
+      expect(retained.messages.filter((m:{operationId?:string;role:string})=>m.role==="user"&&m.operationId===operation)).toHaveLength(1);
+    }finally{
+      if(proxy){proxy.closeAllConnections();await new Promise<void>(resolve=>proxy!.close(()=>resolve()))}
+      await f?.close();rmSync(root,{recursive:true,force:true});
+    }
   },100000);
   it("uses the same real Core routes with a distinct authenticated nested-base test host",async()=>{
     const root=realpathSync(mkdtempSync(join(tmpdir(),"desk-managed-fixture-")));

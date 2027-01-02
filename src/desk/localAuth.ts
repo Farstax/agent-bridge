@@ -17,6 +17,8 @@ export interface LocalDeskConfig {
   basePath: string;
   port: number;
   socketPath: string;
+  /** Optional fixed external HTTPS DNS origin; the listener stays loopback. */
+  publicOrigin?: string;
 }
 interface LocalDeskSession {
   installationId: string;
@@ -35,11 +37,24 @@ interface PreviewOptions {
   authenticatedHandler?: Handler;
 }
 
+function validPublicOrigin(origin: string): boolean {
+  // Keep the same deliberately narrow ASCII DNS grammar as the root
+  // registration owner. No normalization or forwarded-header authority.
+  const match = /^https:\/\/([a-z0-9.-]{1,253})(?::([1-9][0-9]{0,4}))?$/.exec(origin);
+  if (!match || match[0] !== origin) return false;
+  const labels = match[1].split(".");
+  if (!/^[a-z]/.test(labels.at(-1)!) || labels.some(label =>
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label) || label.startsWith("xn--"))) return false;
+  if (match[2] && (Number(match[2]) > 65535 || Number(match[2]) === 443)) return false;
+  try { return new URL(origin).origin === origin; } catch { return false; }
+}
+
 function validateConfig(config: LocalDeskConfig): void {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(config.installationId)) throw new Error("Desk requires an installation ID from the installer");
   if (!/^\/(?:[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*)?$/.test(config.basePath)) throw new Error("Invalid Desk base path");
   if (!Number.isSafeInteger(config.port) || config.port < 0 || config.port > 65535) throw new Error("Invalid Desk port");
   if (!isAbsolute(config.socketPath) || normalize(config.socketPath) !== config.socketPath) throw new Error("Desk requires an absolute owner socket path");
+  if (config.publicOrigin !== undefined && !validPublicOrigin(config.publicOrigin)) throw new Error("Invalid Desk public HTTPS origin");
 }
 
 export function readLocalDeskConfig(env: NodeJS.ProcessEnv): LocalDeskConfig {
@@ -49,6 +64,7 @@ export function readLocalDeskConfig(env: NodeJS.ProcessEnv): LocalDeskConfig {
     basePath: env.BRIDGE_DESK_BASE_PATH ?? "/desk",
     port: Number(env.BRIDGE_DESK_PORT ?? "8765"),
     socketPath: env.BRIDGE_DESK_SOCKET ?? "",
+    ...(env.BRIDGE_DESK_PUBLIC_ORIGIN ? { publicOrigin: env.BRIDGE_DESK_PUBLIC_ORIGIN } : {}),
   };
   validateConfig(config);
   return config;
@@ -172,7 +188,7 @@ export async function createLocalDeskPreview(config: LocalDeskConfig, options: P
   }
   const access: LocalDeskAccess = { session: authorized, allows: req => authorized(req) !== undefined };
   const cookie = (value: string, maxAge: number) =>
-    `${cookieName}=${value}; Path=${config.basePath}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}`;
+    `${cookieName}=${value}; Path=${config.basePath}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${config.publicOrigin ? "; Secure" : ""}`;
   async function browser(req: IncomingMessage, res: ServerResponse) {
     privateHeaders(res);
     if (!exactRequest(req)) return respond(res, 403, { error: "Forbidden" });
@@ -242,8 +258,10 @@ export async function createLocalDeskPreview(config: LocalDeskConfig, options: P
   const ownerServer = wrap(owner);
   await listen(browserServer, { port: config.port, host: "127.0.0.1" });
   const port = (browserServer.address() as AddressInfo).port;
-  host = "127.0.0.1:" + port;
-  origin = "http://" + host;
+  // TLS termination is outside this loopback server. Only the configured
+  // public authority participates in raw Host/Origin checks, never proxy hints.
+  origin = config.publicOrigin ?? ("http://127.0.0.1:" + port);
+  host = new URL(origin).host;
   let socketInfo: Awaited<ReturnType<typeof verifySocket>> | undefined;
   try {
     await listen(ownerServer, { path: config.socketPath });

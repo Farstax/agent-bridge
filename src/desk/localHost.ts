@@ -41,6 +41,7 @@ interface HostOptions {
   assets: ReturnType<typeof loadDeskAssets>;
   cwd: string;
   captureRuntime(): CapturedRuntime | null;
+  now?: () => number;
 }
 const CSP = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -131,7 +132,7 @@ function createConversationHandler(config: Pick<LocalDeskConfig, "installationId
 
 async function createHost(config: LocalDeskConfig, options: HostOptions) {
   const handler = createConversationHandler(config, options);
-  const preview = await createLocalDeskPreview(config, { pairingHandler: localPairingHandler(config.basePath), authenticatedHandler: handler.authenticated });
+  const preview = await createLocalDeskPreview(config, { pairingHandler: localPairingHandler(config.basePath), authenticatedHandler: handler.authenticated, now: options.now });
   handler.setOrigin(preview.origin);
   return { ...preview, async close() { await preview.close(); await handler.close(); } };
 }
