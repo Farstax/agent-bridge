@@ -129,6 +129,12 @@ jobs:
           NODE_OPTIONS: "--max-old-space-size=3072"
           AGENT_BRIDGE_QUALIFY_SCOPE: static
 
+      - name: Qualify native local Desk pairing in Chrome
+        run: |
+          command -v google-chrome
+          google-chrome --version
+          node --import tsx scripts/verify-desk-auth-browser.ts
+
   # Build and exercise the same extracted archive as the release workflow,
   # but do not repeat CI qualification or upload a publishable artifact.
   archive-smoke:

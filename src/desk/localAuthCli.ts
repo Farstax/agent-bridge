@@ -1,4 +1,5 @@
 import { createLocalDeskPreview, ownerRequest, readLocalDeskConfig } from "./localAuth.js";
+import { localAuthPreviewPageHandlers } from "./localAuthPage.js";
 
 const HELP = `Usage: agent-bridge-desk-auth <serve|pair|sessions|revoke SESSION_ID>
   serve      Start the opt-in, loopback-only local auth preview (no conversation routes).
@@ -23,7 +24,7 @@ async function main(args: string[]): Promise<void> {
     sessionId !== undefined || !["serve", "pair", "sessions"].includes(command))) throw new Error("Invalid command; see --help");
   const config = readLocalDeskConfig(process.env);
   if (command === "serve") {
-    const preview = await createLocalDeskPreview(config);
+    const preview = await createLocalDeskPreview(config, localAuthPreviewPageHandlers(config.basePath));
     process.stdout.write("Local Desk auth preview listening at " + preview.origin + config.basePath + "\n");
     const shutdown = () => { void preview.close().catch(() => { process.exitCode = 1; }); };
     process.once("SIGINT", shutdown);
