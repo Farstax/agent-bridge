@@ -14,6 +14,7 @@ import { claimDueRunContinuation, linkRunContinuationRun, listRunContinuations, 
 import { createScheduledRoutine, listScheduledRoutines, outwardRoutineOwnerKey, scanScheduledRoutines } from "../src/scheduledRoutines.js";
 import { OutwardAcpSessionRepository } from "../src/repositories/outwardAcpSessionRepository.js";
 import { OUTWARD_USER_TURN_OPERATION_PREFIX } from "../src/repositories/conversationRepository.js";
+import { replyReference } from "../src/outwardReplyReference.js";
 import { createOutwardAcpAgent, WORKSTREAM_METHODS, type OutwardAcpAgentOptions, type OutwardAcpSessionStore } from "../src/acpServer/app.js";
 import { BridgeOutwardAcpPromptExecutor, OUTWARD_ACP_SURFACE } from "../src/acpServer/execution.js";
 import type { BotKind } from "../src/types.js";
@@ -114,6 +115,92 @@ async function call<T>(app: ReturnType<typeof createOutwardAcpAgent>, method: st
 }
 
 describe("outward ACP Workstreams (#1101)", () => {
+  it("reads the exact durable reply-target ID from accepted request evidence without readmitting work", async () => {
+    const f = fixture();
+    const session = f.repo.create({ sessionId: "reply-owner", conversationId: "acp:reply-owner", cwd: f.root });
+    const other = f.repo.create({ sessionId: "reply-other", conversationId: "acp:reply-other", cwd: f.root });
+    const nested = join(f.root, "foreign");
+    mkdirSync(nested);
+    const attempts: Attempt[] = [];
+    const exec = executor(f.db, attempts);
+    f.sessions.historyPage = (conversationId, beforeId, limit = 50) =>
+      f.db.getConvHistoryPage(conversationId, limit, beforeId, OUTWARD_ACP_SURFACE);
+    const app = agent(f, { promptExecutor: exec, workstreams: exec });
+    const provenance = { surfaceIdentity: OUTWARD_ACP_SURFACE };
+    const user = f.db.addConvTurn(session.conversationId, "user", "earlier question", "codex", provenance);
+    const excerpt = "private quoted reference, not request evidence";
+    const assistant = f.db.addConvTurn(session.conversationId, "assistant", excerpt, "codex", provenance);
+    const target = replyReference(user, [{ id: assistant, text: excerpt }])!;
+    expect(f.db.resolveOutwardReply(session.conversationId, target.id)).toEqual(target);
+
+    const requestId = "accepted-reply";
+    const key = `acp-request:${session.sessionId}:${requestId}`;
+    const bindingKey = "outward-queue-reply:" + key;
+    const receiptKey = "outward-queue-receipt:" + key;
+    const send = (id: string, reply?: string) => connectWithAcpInitialization(acp.client({ name: "reply-evidence-test" }), app, peer =>
+      peer.request(acp.methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: "new question" }],
+        _meta: { "agent-bridge/busy-messages": 1, "agent-bridge/request-id": id,
+          ...(reply ? { "agent-bridge/reply-target": reply } : {}) } }));
+    const read = async (sessionId = session.sessionId, cwd = f.root) =>
+      (await call<{ requestEvidence: Record<string, unknown> }>(app, WORKSTREAM_METHODS.status, { sessionId, cwd, requestId })).requestEvidence;
+    await send(requestId, target.id);
+    expect(attempts).toHaveLength(1);
+    expect(f.db.getSetting(bindingKey)).toBe(target.id);
+    const receipt = f.db.getSetting(receiptKey)!;
+    expect(receipt).toBeTruthy();
+    expect(await read()).toMatchObject({ requestId, status: "done", objectiveDisposition: "unknown", replyTargetId: target.id });
+    expect(JSON.stringify(await read())).not.toContain(excerpt);
+
+    // The original source may be gone while the durable acceptance survives.
+    // No source reconstruction, replay or additional Run may occur.
+    f.db.raw.prepare("DELETE FROM conversation_turns WHERE id IN (?, ?)").run(user, assistant);
+    expect(f.db.resolveOutwardReply(session.conversationId, target.id)).toBeUndefined();
+    expect(await read()).toMatchObject({ status: "done", objectiveDisposition: "unknown", replyTargetId: target.id });
+    expect(f.db.getSetting(receiptKey)).toBe(receipt);
+    expect(attempts).toHaveLength(1);
+
+    // Retention can remove the receipt while a durable Run link survives.
+    // Project the exact same accepted binding through that existing evidence.
+    const linkKey = "outward-queue-run:" + key;
+    const runId = JSON.parse(receipt).runId;
+    f.db.setSetting(linkKey, runId);
+    f.db.raw.prepare("DELETE FROM settings WHERE key = ?").run(receiptKey);
+    expect(await read()).toMatchObject({ status: "done", runId, objectiveDisposition: "unknown", replyTargetId: target.id });
+    expect(f.db.getSetting(receiptKey)).toBeNull();
+    expect(f.db.getSetting(linkKey)).toBe(runId);
+    f.db.setSetting(receiptKey, receipt);
+    f.db.raw.prepare("DELETE FROM settings WHERE key = ?").run(linkKey);
+
+    expect(await read(other.sessionId)).toEqual({ requestId, status: "unavailable", objectiveDisposition: "unknown" });
+    await expect(read(session.sessionId, nested)).rejects.toMatchObject({ code: -32602 });
+    for (const status of ["steered", "uncertain"]) {
+      f.db.setSetting(receiptKey, JSON.stringify({ ...JSON.parse(receipt), status }));
+      expect(await read()).toMatchObject({ status, objectiveDisposition: "unknown", replyTargetId: target.id });
+    }
+    f.db.setSetting(receiptKey, receipt);
+
+    f.db.setSetting(bindingKey, "malformed-or-private-excerpt");
+    expect(await read()).not.toHaveProperty("replyTargetId");
+    f.db.raw.prepare("DELETE FROM settings WHERE key = ?").run(bindingKey);
+    expect(await read()).not.toHaveProperty("replyTargetId");
+
+    // Expiration uses the existing receipt-retention owner, not a second
+    // independent TTL or a change in replay/admission behavior.
+    f.db.setSetting(bindingKey, target.id);
+    f.db.setSetting(receiptKey, JSON.stringify({ ...JSON.parse(receipt), at: "2000-01-01T00:00:00.000Z" }));
+    await send("ordinary-request");
+    expect(attempts).toHaveLength(2);
+    expect(f.db.getSetting(receiptKey)).toBeNull();
+    expect(f.db.getSetting("outward-queue-run:" + key)).toBeNull();
+    expect(f.db.getSetting(bindingKey)).toBeNull();
+    // Even if an orphan binding remains, a read is not an admission or repair.
+    f.db.setSetting(bindingKey, target.id);
+    expect(await read()).toEqual({ requestId, status: "unavailable", objectiveDisposition: "unknown" });
+    expect(f.db.getSetting(bindingKey)).toBe(target.id);
+    expect(f.db.getSetting(receiptKey)).toBeNull();
+    expect(attempts).toHaveLength(2);
+  });
+
   it("exposes schedules only within the requested workspace and manages one bound schedule without stopping other work", async () => {
     const f = fixture();
     const nested = join(f.root, "other");
