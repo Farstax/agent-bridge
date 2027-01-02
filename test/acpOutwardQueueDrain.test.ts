@@ -18,9 +18,10 @@ import { openDb } from "../src/db.js";
 import { executionLaneCoordinator, remoteStopKey, requestRemoteCancellation } from "../src/executionLaneCoordinator.js";
 import { type as eventType } from "../src/events/types.js";
 import { setLaneBusyMessageMode } from "../src/busyMessageMode.js";
-import { claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
+import { armInterruptedRuns } from "../src/interruptedRuns.js";
+import { OUTWARD_RUN_ACCEPTED_TURN_PREFIX, claimDueRunContinuation, listRunContinuations, requestRunContinuation, RunContinuationRunner, scanRunContinuations, settleRunContinuation } from "../src/runContinuation.js";
 import { persistProviderSession } from "../src/providers/sessionRuntime.js";
-import { rotateOutwardProviderSession, withIdleOutwardWorkstreamLane } from "../src/acpServer/workstreamLifecycle.js";
+import { selectOutwardWorkstreamProvider, rotateOutwardProviderSession, withIdleOutwardWorkstreamLane } from "../src/acpServer/workstreamLifecycle.js";
 import { setUserCliPreference } from "../src/interactiveBot.js";
 import { outwardCapacityCompletionProven, resumeOutwardCapacityWait, resumeOutwardOrdinaryContinuation } from "../src/acpServer/continuationWorker.js";
 import { recordRunOutcome } from "../src/runOutcome.js";
@@ -2890,6 +2891,88 @@ describe("outward ACP durable queue ownership", () => {
       expect(history().filter(turn => turn.role === "user").map(turn => turn.text)).toEqual(["inspect result"]);
       expect(answers()).toEqual([...continuedAnswers, scenario === "terminal missing"
         ? expect.stringContaining("recorded complete") : "Final report."]);
+    } finally { await executor.shutdown(); await f.executor.shutdown(); f.cleanup(); }
+  });
+
+  it.each([
+    { interruption: "upgrade", stored: false, queued: false, change: false },
+    { interruption: "upgrade", stored: true, queued: true, change: false },
+    { interruption: "owner lost", stored: false, queued: true, change: false },
+    { interruption: "owner lost", stored: true, queued: false, change: false },
+    { interruption: "upgrade", stored: true, queued: false, change: true },
+    { interruption: "owner lost", stored: true, queued: true, change: true },
+    { interruption: "upgrade", stored: true, queued: false, change: true, changeBack: true },
+    { interruption: "owner lost", stored: false, queued: false, change: false, legacy: true },
+    { interruption: "upgrade", stored: true, queued: true, change: false, legacy: true },
+    { interruption: "upgrade", stored: true, queued: true, change: false, stop: true },
+  ])("respects the interrupted fallback Run's actual provider and later selection ($interruption, stored=$stored, queued=$queued, change=$change, legacy=$legacy, changeBack=$changeBack, stop=$stop)", async ({ interruption, stored, queued, change, legacy, changeBack, stop }) => {
+    const f = fixture();
+    const identity = { surfaceIdentity: OUTWARD_ACP_SURFACE, chatKey: f.session.conversationId };
+    const lookup = (id: string) => new OutwardAcpSessionRepository(f.db.raw).get(id);
+    const providers = ["codex", "claude", "grok"] as const;
+    const calls: string[] = [];
+    let executor!: BridgeOutwardAcpPromptExecutor;
+    const core = coreQueueOwner(f.db, message => executor.executeQueuedMessage(f.session, message),
+      (key, disposition) => executor.projectQueueDisposition(key, disposition));
+    executor = new BridgeOutwardAcpPromptExecutor({
+      db: f.db, providerChain: providers, enableDeferredCapacity: true, lookupSession: lookup,
+      isProviderAvailable: () => true,
+      createEngine: (_session, provider) => ({
+        executeSurfaceNeutralTurn: async (input) => {
+          calls.push(provider);
+          expect(input.prompt).toContain("Previously accepted objective");
+          expect(input.prompt).toContain("Before acting, inspect");
+          recordRunOutcome(f.db, { runId: input.runId, ...identity, provider, status: "complete", detail: "verified", lock: input.laneHandle });
+          return { text: "Resume completed.", sessionId: "resumed-session", stopReason: "end_turn" as const };
+        },
+        recoverPendingQueue: chatKey => core.recoverPendingQueue(chatKey),
+      }),
+    });
+    try {
+      if (stored) selectOutwardWorkstreamProvider(f.db, providers, f.session, "codex");
+      const original = "interrupted-fallback-origin";
+      f.db.insertRun(original, identity, "claude");
+      const turnId = f.db.addConvTurn(identity.chatKey, "user", "Finish remaining steps", "claude", { surfaceIdentity: OUTWARD_ACP_SURFACE });
+      f.db.setSetting(OUTWARD_RUN_ACCEPTED_TURN_PREFIX + original, String(turnId));
+      if (interruption === "upgrade") {
+        expect(armInterruptedRuns(f.db.raw)).toEqual([original]);
+        f.db.reconcileControlledRollout({ reason: "interrupted_by_controlled_rollout", isProcessAlive: () => false });
+      } else expect(f.db.recoverSurfaceLanes(OUTWARD_ACP_SURFACE).map(run => run.run_id)).toEqual([original]);
+      const wake = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
+      expect(wake).toMatchObject({ state: "pending", provider: "claude", selectionRevision: stored ? 1 : 0 });
+      if (legacy) {
+        // A pre-fix persisted resume does not establish selection continuity.
+        f.db.setSetting("run-continuation:v1:" + wake.id, JSON.stringify({ ...wake, selectionRevision: undefined }));
+      }
+      const refuses = change || legacy;
+      const dispatch = async (claimed: Parameters<typeof resumeOutwardOrdinaryContinuation>[3]) => {
+        const lane = queued ? f.db.acquireLock(identity.surfaceIdentity, identity.chatKey)! : null;
+        try {
+          await resumeOutwardOrdinaryContinuation(f.db, lookup, executor, claimed);
+          if (lane) expect(calls).toEqual([]);
+        } finally { if (lane) f.db.unlock(lane); }
+      };
+      if (change && !queued) {
+        selectOutwardWorkstreamProvider(f.db, providers, f.session, "grok");
+        if (changeBack) selectOutwardWorkstreamProvider(f.db, providers, f.session, "codex");
+      }
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(wake.dueAt) + 1);
+      if (queued) {
+        if (change) selectOutwardWorkstreamProvider(f.db, providers, f.session, "grok");
+        if (stop) expect(await executor.cancel(f.session)).toBe("confirmed");
+        await core.recoverPendingQueue(identity.chatKey);
+      }
+      const settled = listRunContinuations(f.db, OUTWARD_ACP_SURFACE)[0];
+      const answers = f.db.getRecentConvTurns(identity.chatKey, 10, undefined, OUTWARD_ACP_SURFACE).filter(t => t.role === "assistant").map(t => t.text);
+      expect(calls).toEqual(refuses || stop ? [] : ["claude"]);
+      expect(settled.state).toBe(stop ? "cancelled" : refuses ? "failed" : "completed");
+      expect(answers).toEqual(stop ? [] : refuses ? [expect.stringMatching(/resume.*stopped.*outcome is unconfirmed/i)] : ["Resume completed."]);
+      if (refuses || stop) expect(settled.successorRunId).toBeUndefined();
+      else expect(f.db.getRun(settled.successorRunId!)).toMatchObject({ bot: "claude", status: "done" });
+      if (change) expect(f.db.getSetting("outward-selection-revision:v1:" + JSON.stringify(identity.chatKey))).toBe(changeBack ? "3" : "2");
+      await scanRunContinuations(f.db, OUTWARD_ACP_SURFACE, dispatch, Date.parse(wake.dueAt) + 2);
+      await core.recoverPendingQueue(identity.chatKey);
+      expect(f.db.getRecentConvTurns(identity.chatKey, 10, undefined, OUTWARD_ACP_SURFACE).filter(t => t.role === "assistant").map(t => t.text)).toEqual(answers);
     } finally { await executor.shutdown(); await f.executor.shutdown(); f.cleanup(); }
   });
 

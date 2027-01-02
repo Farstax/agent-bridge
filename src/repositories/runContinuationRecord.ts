@@ -5,6 +5,19 @@ import type { RouteableBotKind } from "../types.js";
 export const RUN_CONTINUATION_PREFIX = "run-continuation:v1:";
 export const OUTWARD_RUN_ACCEPTED_TURN_PREFIX = "outward-run-accepted-turn:v1:";
 
+/** Existing Workstream binding generation: deliberate selection or eligible same-provider rotation. */
+export function outwardSelectionRevisionKey(chatKey: string): string {
+  return `outward-selection-revision:v1:${JSON.stringify(chatKey)}`;
+}
+
+export function readOutwardSelectionRevision(setting: (key: string) => string | null | undefined, chatKey: string): number {
+  const raw = setting(outwardSelectionRevisionKey(chatKey));
+  if (raw === null || raw === undefined) return 0;
+  const revision = Number(raw);
+  if (!/^(0|[1-9][0-9]*)$/.test(raw) || !Number.isSafeInteger(revision) || revision < 0) throw new Error("invalid outward selection revision");
+  return revision;
+}
+
 export const CONTROLLED_ROLLOUT_INTERRUPTION = "interrupted_by_controlled_rollout";
 /** Recorded when recovery proves that a Run's owning process has gone. */
 export const OWNER_LOST_RUN_ERROR = "Process interrupted by bridge restart";
