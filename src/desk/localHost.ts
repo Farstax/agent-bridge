@@ -48,6 +48,9 @@ const CSP = "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 
 
 /** Production has fixed release/socket authority. No host inputs come from browser. */
 export async function createLocalDeskHost(config: LocalDeskConfig) {
+  if (config.socketPath !== "/run/agent-bridge-desk-owner/owner.sock" || config.port !== 8765) {
+    throw new Error("Desk requires the fixed installed owner socket and loopback port");
+  }
   const root = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
   const cwd = process.env.BRIDGE_ACP_WORKSPACE_ROOT || process.env.BRIDGE_ROOT_DIR;
   if (!cwd || !isAbsolute(cwd)) throw new Error("Desk requires the configured Bridge workspace");

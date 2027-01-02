@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, chmod, lstat, mkdir, writeFile, rm, readFile, symlink, rename, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,8 +6,18 @@ import { request, createServer } from "node:http";
 import { spawnSync } from "node:child_process";
 import { createLocalDeskPreview, ownerRequest, readLocalDeskConfig, readDeskRegistrationAuthorityForTest } from "../src/desk/localAuth.js";
 
+const fsyncFault = vi.hoisted(() => ({ remaining: 0 }));
+vi.mock("node:fs", async importOriginal => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  return { ...real, fsyncSync(fd: number) {
+    if (fsyncFault.remaining > 0 && --fsyncFault.remaining === 0) {
+      throw Object.assign(new Error("injected fsync failure"), { code: "EIO" });
+    }
+    return real.fsyncSync(fd);
+  } };
+});
 const cleanups: (() => Promise<void>)[] = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+afterEach(async () => { fsyncFault.remaining = 0; for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function start(now = () => Date.now(), basePath = "/desk") {
   const dir = await mkdtemp(join(tmpdir(), "desk-auth-"));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -289,6 +299,48 @@ describe("standalone local Desk authority", () => {
     expect(response.status).toBe(503);
     expect(response.headers.get("set-cookie")).toBeNull();
     await expect(ownerRequest(socketPath,"sessions")).rejects.toThrow();
+  });
+  it("never acknowledges pair or revoke before both file and directory fsync", async () => {
+    const parent=await mkdtemp(join(tmpdir(),"desk-fsync-"));
+    cleanups.push(()=>rm(parent,{recursive:true,force:true}));
+    const socketPath=join(parent,"owner.sock"),statePath=join(parent,"auth","sessions.json");
+    const opts={sessionCustody:{statePath,authority:"fixture"}};
+    const config={installationId:"fsync-failure",basePath:"/desk",port:0,socketPath};
+    let desk=await createLocalDeskPreview(config,opts);config.port=desk.port;
+    cleanups.push(()=>desk.close());
+    const pair=async()=>{
+      const {code}=await ownerRequest(socketPath,"pair") as {code:string};
+      return fetch(desk.origin+"/desk/api/auth/pair",{method:"POST",headers:{...json,origin:desk.origin},body:JSON.stringify({code})});
+    };
+    const read=(cookie:string)=>fetch(desk.origin+"/desk/api/auth/session",{headers:{cookie}});
+    const restart=async()=>{await desk.close();desk=await createLocalDeskPreview(config,opts)};
+    // Fail before rename: no bearer, no admitted hash, fail closed until
+    // restart. Normal previously committed sessions would survive.
+    const before=await readFile(statePath,"utf8");
+    fsyncFault.remaining=1;
+    const failed=await pair();
+    expect(failed.ok).toBe(false);
+    expect(failed.headers.get("set-cookie")).toBeNull();
+    expect(await readFile(statePath,"utf8")).toBe(before);
+    await expect(ownerRequest(socketPath,"sessions")).rejects.toThrow();
+    // Simulate a previous killed writer's unpublished stage. The next
+    // exclusive owner discards it and never adopts its bytes as authority.
+    await writeFile(statePath+".new","unpublished",{mode:0o600});
+    await restart();
+    await expect(lstat(statePath+".new")).rejects.toThrow();
+    expect(await ownerRequest(socketPath,"sessions")).toEqual([]);
+    const accepted=await pair();expect(accepted.ok).toBe(true);
+    const cookie=accepted.headers.get("set-cookie")!.split(";")[0];
+    const session=await accepted.json();
+    // Fail after rename: the outcome is unacknowledged, not asserted durable.
+    // In this fixture the rename is visible after a normal process restart;
+    // following a power loss it might not survive, hence owner must retry.
+    fsyncFault.remaining=2;
+    await expect(ownerRequest(socketPath,"revoke",session.sessionId)).rejects.toThrow();
+    expect((await read(cookie)).status).toBe(503);
+    await restart();
+    expect((await read(cookie)).status).toBe(401);
+    await ownerRequest(socketPath,"revoke",session.sessionId);
   });
   it("refuses corrupt or unsafe remembered-device state before serving", async () => {
     const parent = await mkdtemp(join(tmpdir(), "desk-durable-corrupt-"));

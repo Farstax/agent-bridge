@@ -253,6 +253,23 @@ for name in ("rollout-agent-bridge.sh","agent-bridge-deploy.py"):
     recordrow=next(row for row in records if row["path"]=="scripts/"+name)
     recordrow.update(size=len(data),sha256=hashlib.sha256(data).hexdigest())
 check(dict(candidate,_standalone_desk_sessions_api1=False))
+# Reopening after interrupted recovery checks the restored exact active
+# generation without a target. No state exists before first acceptance.
+check(None)
+refused(lambda:with_sessions(None))
+starts=[]
+m.registered_desk_socket=lambda production:True
+m.require_desk_socket_compatibility=lambda production:check(None)
+def recovered_manager(argv,**kw):
+    if argv[1]=="start": starts.append(argv[2]);return SimpleNamespace(returncode=0)
+    return SimpleNamespace(stdout="enabled" if "--property=UnitFileState" in argv else "listening",returncode=0)
+m.subprocess.run=recovered_manager
+m.reopen_recovered_desk_socket(True)
+assert starts==[m.DESK_SOCKET_UNITS[0]]
+# Unexpected state on legacy generation keeps recovery listener closed.
+m.require_desk_socket_compatibility=lambda production:with_sessions(None)
+m.reopen_recovered_desk_socket(True)
+assert starts==[m.DESK_SOCKET_UNITS[0]]
 refused(lambda:with_sessions(candidate))
 (installed/m.DESK_HTTP_UNIT).write_bytes(b"changed")
 refused(lambda:check(candidate))

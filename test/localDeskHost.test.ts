@@ -199,6 +199,11 @@ describe("actual standalone Desk host",()=>{
           clearTimeout(timer);response.off("end",onEnd!);response.off("error",onError!);response.off("aborted",onAborted!);
         }
       }
+      // Advance past the renewal threshold while this existing stream is
+      // idle. Heartbeat authorization must not slide the stored expiration.
+      now+=2*60*60_000;
+      await new Promise(resolve=>setTimeout(resolve,5500));
+      expect((await ownerRequest(fixture.ownerSocket,"sessions") as Array<{expiresAt:number}>)[0].expiresAt).toBe(session.expiresAt);
       now=session.expiresAt+1;await status(await request("GET",api),401);expect(await idleEof(stream)).toBe(true);
       const fresh=await pair();
       // Reattach to the same accepted, still-running operation via the normal events path.

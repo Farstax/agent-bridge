@@ -79,7 +79,10 @@ The fixed local owner keeps a bounded versioned hash-only state file at
 `/var/lib/agent-bridge/interactive/.desk-auth/sessions.json` (private
 runtime-owned 0700 directory, 0600 file). No cookie bearer or pairing code,
 history or provider credential is persisted. Pairing and revocation are not
-acknowledged before atomic, fsynced state publication. Unsafe or corrupt
+acknowledged before atomic, fsynced state publication. An ambiguous write
+shuts off in-process authorization; an unacknowledged revoke is not proof
+of durable denial after a subsequent power loss. Retry the explicit owner
+revocation after storage is healthy and verify denial. Unsafe or corrupt
 state refuses access, not an invented login. State binds to the actual
 installation identity, machine identity, exact root registration publication,
 origin and base. Changing authority invalidates the old sessions even if

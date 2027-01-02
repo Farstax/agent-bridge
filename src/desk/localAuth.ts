@@ -194,6 +194,17 @@ async function openSessionStore(custody: LocalDeskSessionCustody, config: LocalD
   try { await mkdir(directory, { mode: 0o700 }); syncDirectory(dirname(directory)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
   await verifyPrivateDirectory(directory);
+  // One fixed private staging name under the exclusive owner socket. A
+  // killed process can leave at most this one unpublished file. Never adopt
+  // it as session state or remove an unsafe/foreign directory entry.
+  const temporary = statePath + ".new";
+  try {
+    const info = lstatSync(temporary, { bigint: true });
+    if (!info.isFile() || info.uid !== BigInt(process.getuid!()) || info.nlink !== 1n ||
+        (info.mode & 0o777n) !== 0o600n || info.size > BigInt(MAX_STATE_BYTES)) throw new Error("Desk staging state unavailable");
+    unlinkSync(temporary);
+    syncDirectory(directory);
+  } catch (error) { if (!missing(error)) throw error; }
   const binding = digest(JSON.stringify([config.installationId, authority, origin, config.basePath]));
   let current: string | undefined;
   function read(): { data: string; identity: string } | undefined {
@@ -221,7 +232,6 @@ async function openSessionStore(custody: LocalDeskSessionCustody, config: LocalD
     const bytes = JSON.stringify({ version: 1, binding, sessions: [...sessions].map(([hash, session]) =>
       ({ hash, sessionId: session.sessionId, expiresAt: session.expiresAt })) });
     if (Buffer.byteLength(bytes) > MAX_STATE_BYTES) throw new Error("Desk session state too large");
-    const temporary = statePath + "." + token();
     const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     try {
       try { writeFileSync(fd, bytes, "utf8"); fsyncSync(fd); } finally { closeSync(fd); }
