@@ -306,21 +306,65 @@ def discard_temporary(root: Path) -> None:
     shutil.rmtree(root)
 
 
-def validate_release_root(release_root: Path) -> Path:
-    if release_root.exists() or release_root.is_symlink():
-        metadata = release_root.lstat()
-        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
-            fail("release root must be a regular directory, not a symlink")
-    else:
-        release_root.mkdir(parents=True)
-    metadata = release_root.stat()
-    if production_mode() and (metadata.st_uid != 0 or metadata.st_mode & 0o022):
-        fail("production release root must be root-owned and not group/world writable")
+def validate_release_root(release_root: Path, *, create: bool = True) -> Path:
+    if release_root.anchor != "/" or ".." in release_root.parts or release_root == Path("/"):
+        fail("release root must be a canonical absolute directory")
+    production = production_mode()
+    trusted_uids = {0} if production else {0, os.getuid()}
+
+    def trusted(component: Path, metadata: os.stat_result) -> None:
+        if not stat.S_ISDIR(metadata.st_mode):
+            fail(f"release root ancestry must be regular directories, not symlinks: {component}")
+        # Only fixture mode permits the root-owned sticky temporary ancestor.
+        # The actual release root must always be owned by a trusted UID and
+        # unable to be replaced through a writable parent.
+        fixture_sticky = (
+            not production and component != release_root and metadata.st_uid == 0
+            and metadata.st_mode & stat.S_ISVTX
+        )
+        if metadata.st_uid not in trusted_uids or (metadata.st_mode & 0o022 and not fixture_sticky):
+            fail(f"release root ancestry must be trusted and not group/world writable: {component}")
+
+    # Validate from the root down, before any write below a directory. An
+    # untrusted ancestor must never be followed to an otherwise secure leaf.
+    for component in (*reversed(release_root.parents), release_root):
+        created = False
+        try:
+            metadata = component.lstat()
+        except FileNotFoundError:
+            if not create:
+                raise
+            try:
+                # Explicit creation mode caps inherited default ACL access
+                # even when the process umask is ignored by the filesystem.
+                component.mkdir(mode=0o755)
+                created = True
+            except FileExistsError:
+                pass  # A concurrent owner created it; validate, never chmod.
+            metadata = component.lstat()
+        trusted(component, metadata)
+        if created and stat.S_IMODE(metadata.st_mode) != 0o755:
+            # Only newly-created secure directories may be adjusted for a
+            # restrictive umask/default ACL. Runtime users must traverse them.
+            descriptor = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                opened = os.fstat(descriptor)
+                if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
+                    fail(f"new release root directory identity changed: {component}")
+                trusted(component, opened)
+                os.fchmod(descriptor, 0o755)
+                current = component.lstat()
+                if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                    fail(f"new release root directory identity changed: {component}")
+                trusted(component, current)
+            finally:
+                os.close(descriptor)
     return release_root
 
 
 def validate_existing(release: Path, release_root: Path, expected_commit: str, archive_sha256: str,
                       *, durable: bool = False) -> str:
+    validate_release_root(release_root, create=False)
     if release.is_symlink() or not release.is_dir():
         fail(f"existing release path is not a directory: {release}")
     manifest = load_manifest(release)

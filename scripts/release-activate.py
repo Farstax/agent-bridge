@@ -37,11 +37,23 @@ def validate_commit(commit: str) -> None:
 
 
 def validate_release_root(path: Path) -> Path:
-    if path.is_symlink() or not path.is_dir():
-        fail("release root must be a regular directory, not a symlink")
-    metadata = path.stat()
-    if production_mode() and (metadata.st_uid != 0 or metadata.st_mode & 0o022):
-        fail("production release root must be root-owned and not group/world writable")
+    if path.anchor != "/" or ".." in path.parts or path == Path("/"):
+        fail("release root must be a canonical absolute directory")
+    production = production_mode()
+    trusted_uids = {0} if production else {0, os.getuid()}
+    # Keep the same root-to-leaf ancestry contract as release-stage.py.
+    # These privileged helpers are independently pinned and deployed;
+    # activation is read-only here and must never repair the layout.
+    for component in (*reversed(path.parents), path):
+        metadata = component.lstat()
+        if not stat.S_ISDIR(metadata.st_mode):
+            fail(f"release root ancestry must be regular directories, not symlinks: {component}")
+        fixture_sticky = (
+            not production and component != path and metadata.st_uid == 0
+            and metadata.st_mode & stat.S_ISVTX
+        )
+        if metadata.st_uid not in trusted_uids or (metadata.st_mode & 0o022 and not fixture_sticky):
+            fail(f"release root ancestry must be trusted and not group/world writable: {component}")
     return path
 
 
