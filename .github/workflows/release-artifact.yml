@@ -466,3 +466,19 @@ jobs:
           path: |
             ${{ steps.artifact.outputs.archive }}
             ${{ steps.artifact.outputs.archive }}.sha256
+
+      # One-off public, dedicated hosted-VM authority proof. Never merge this
+      # test branch or make the original artifact a recurring CI dependency.
+      - name: Download exact qualified outward-only installer proof artifact
+        if: ${{ inputs.smoke_only && github.event_name == 'pull_request' && github.head_ref == 'test/1102-outward-install-proof' }}
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 53232239256
+          name: agent-bridge-release-ae7e876714a3904c5ab67e14063f337380021b3d
+          path: ${{ runner.temp }}/1102-qualified-ae7e876
+
+      - name: Prove actual outward-only installation on disposable hosted VM
+        if: ${{ inputs.smoke_only && github.event_name == 'pull_request' && github.head_ref == 'test/1102-outward-install-proof' }}
+        timeout-minutes: 18
+        run: bash test/support/qualify-outward-only-installed.sh
