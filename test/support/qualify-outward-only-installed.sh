@@ -120,6 +120,38 @@ for name in agent-bridge-install.py release-stage.py; do
   sudo -n /usr/bin/install -m 0600 -o root -g root "$bootstrap/scripts/$name" "$root_bootstrap/$name"
 done
 
+# The first actual install refused the production root check. Record only
+# kernel metadata, with the same sudo/environment and Python startup as the
+# installer; do not mkdir/chmod or otherwise repair the examined paths.
+release_root_diagnostics() {
+  local phase="$1"
+  sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
+    AGENT_BRIDGE_SKILLS=none AGENT_BRIDGE_MAX_CONCURRENT_EXECUTIONS=1 \
+    /usr/bin/python3 -I -B - "$phase" "$commit" <<'PY_ROOT'
+import os, stat, sys
+from pathlib import Path
+phase, commit = sys.argv[1:]
+status = Path("/proc/self/status").read_text().splitlines()
+umask = next(line.split(":", 1)[1].strip() for line in status if line.startswith("Umask:"))
+print(f"{phase}: installer invocation kernel umask={umask}, euid={os.geteuid()}, egid={os.getegid()}")
+for path in (Path("/"), Path("/opt"), Path("/opt/agent-bridge"),
+             Path("/opt/agent-bridge/releases"), Path("/opt/agent-bridge/releases") / commit):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        print(f"{phase}: {path} absent")
+        continue
+    kind = "directory" if stat.S_ISDIR(info.st_mode) else "symlink" if stat.S_ISLNK(info.st_mode) else "other"
+    try:
+        acl = str("system.posix_acl_default" in os.listxattr(path, follow_symlinks=False)).lower()
+    except OSError:
+        acl = "unavailable"
+    print(f"{phase}: {path} type={kind} uid/gid={info.st_uid}/{info.st_gid} "
+          f"mode={stat.S_IMODE(info.st_mode):04o} default_acl_present={acl}")
+PY_ROOT
+}
+release_root_diagnostics before-install
+
 # No native credentials, provider keys, checkout credentials or host component
 # overrides are inherited. The optional skill install is disabled on this
 # disposable CI account; all release-owned host component convergence runs.
@@ -131,6 +163,8 @@ if ! timeout 15m sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME
   --node-bin "$node" --environment qualification-outward-only --acceptance-timeout 60 \
   > "$bootstrap/install.log" 2>&1; then
   echo "actual installer failed; no installed authority claimed (bounded redacted installer diagnostics)" >&2
+  release_root_diagnostics after-refusal >&2 ||
+    echo "after-refusal release root metadata unavailable" >&2
   python3 -I -B - "$bootstrap/install.log" >&2 <<'PY_LOG'
 import pathlib, re, sys
 for line in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-30:]:
