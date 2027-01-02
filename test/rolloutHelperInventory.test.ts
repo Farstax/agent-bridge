@@ -35,7 +35,7 @@ afterEach(cleanupRoots);
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
   it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "standalone readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment", "socket enabled", "socket disabled", "socket rollback", "socket prebackup", "socket unverified", "socket partial", "socket incompatible", "socket regressed-owner", "socket reopen-failed", "http enabled", "http disabled", "http rollback", "http prebackup", "http unverified", "http incompatible", "http regressed-owner", "native http enabled", "native http rollback", "native http prebackup", "native http regressed-owner", "native http changed-template"])("checks standalone outward worker ownership (%s)", (kind) => {
-    const native = kind.startsWith("native ");
+    const native = kind.startsWith("native http ");
     if (native) kind = kind.replace("native ", "");
     const http = kind.startsWith("http ");
     if (http) kind = kind.replace("http ", "socket ");
