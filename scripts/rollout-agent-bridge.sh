@@ -3,6 +3,7 @@
 # AGENT_BRIDGE_ROLLOUT_TRANSACTION_API=5
 # AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1
 # AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1
+# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1
 die() {
   echo "rollout-agent-bridge: $*" >&2
   exit 1
@@ -144,6 +145,35 @@ read_env_key() {
     fi
   done < "$file"
   resolved_env_value="$value"
+}
+
+require_standalone_install_receipt() {
+  local database="$1"; shift
+  local state_root="${database%/interactive/bridge.sqlite}" ancestor
+  local install_result="$state_root/installation-result.json"
+  ancestor="$state_root"
+  while :; do
+    validate_secure_path "$ancestor" directory
+    [[ "$ancestor" == / || ( "$test_mode" == 1 && "$ancestor" == "$test_root" ) ]] && break
+    ancestor="$(/usr/bin/dirname -- "$ancestor")"
+  done
+  validate_secure_path "$install_result" file private
+  # The receipt binds original install topology, not the mutable active version.
+  /usr/bin/python3 - "$install_result" "$database" "$runtime_user" "$environment_identity" "$@" <<'PY_INSTALL_RESULT'
+import json, re, sys
+path, database, owner, environment, *units = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as stream:
+        result = json.load(stream)
+    if not (type(result["schema_version"]) is int and result["schema_version"] == 1
+            and result["status"] == "installed" and result["runtime_user"] == owner
+            and result["environment"] == environment and result["units"] == units
+            and result["databases"] == [database] and re.fullmatch(r"[0-9a-f]{40}", result["commit"])
+            and re.fullmatch(r"[0-9a-f]{64}", result["archive_sha256"])):
+        sys.exit(1)
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+PY_INSTALL_RESULT
 }
 
 discover_rollout_inventory() {
@@ -336,32 +366,8 @@ discover_rollout_inventory() {
       local worker_fragment="$systemd_unit_dir/$worker" worker_template="$active_release_dir/systemd/$worker"
       local worker_database="/var/lib/agent-bridge/interactive/bridge.sqlite"
       if (( test_mode == 1 )); then worker_database="$AGENT_BRIDGE_ROLLOUT_TEST_ROOT/databases/interactive/bridge.sqlite"; fi
-      local worker_state_root="${worker_database%/interactive/bridge.sqlite}"
-      local install_result="$worker_state_root/installation-result.json" native_unit native_state
-      local ancestor="$worker_state_root"
-      while :; do
-        validate_secure_path "$ancestor" directory
-        [[ "$ancestor" == / || ( "$test_mode" == 1 && "$ancestor" == "$test_root" ) ]] && break
-        ancestor="$(/usr/bin/dirname -- "$ancestor")"
-      done
-      validate_secure_path "$install_result" file private
-      # The successful initial-install receipt is immutable to the runtime
-      # user. Its commit identifies the original install, not later upgrades.
-      /usr/bin/python3 - "$install_result" "$worker" "$worker_database" "$runtime_user" "$environment_identity" <<'PY_INSTALL_RESULT' ||
-import json, re, sys
-path, unit, database, owner, environment = sys.argv[1:]
-try:
-    with open(path, encoding="utf-8") as stream:
-        result = json.load(stream)
-    if not (type(result["schema_version"]) is int and result["schema_version"] == 1
-            and result["status"] == "installed" and result["runtime_user"] == owner
-            and result["environment"] == environment and result["units"] == [unit]
-            and result["databases"] == [database] and re.fullmatch(r"[0-9a-f]{40}", result["commit"])
-            and re.fullmatch(r"[0-9a-f]{64}", result["archive_sha256"])):
-        sys.exit(1)
-except (OSError, ValueError, KeyError, TypeError):
-    sys.exit(1)
-PY_INSTALL_RESULT
+      local native_unit native_state
+      require_standalone_install_receipt "$worker_database" "$worker" ||
         die "outward-only worker lacks matching successful initial-install evidence"
       for native_unit in agent-bridge-interactive.service agent-bridge-discord-interactive.service \
           agent-bridge-slack-interactive.service agent-bridge-bot.service agent-bridge-health.service agent-bridge-remote-mcp.service; do
@@ -541,6 +547,45 @@ PY_INSTALL_RESULT
 
 }
 
+# Desk may attach to a canonical messaging installation that already owns
+# outward capacity. Do not enroll missing workers or reinterpret legacy profiles.
+# Only called by explicit Desk readback or an already registered Desk rollout.
+require_standalone_desk_inventory() {
+  [[ "${outward_only_inventory_verified:-0}" != 1 ]] || return 0
+  local worker=agent-bridge-outward-capacity.service telegram=agent-bridge-interactive.service
+  local database=/var/lib/agent-bridge/interactive/bridge.sqlite unit fragment template state
+  if (( test_mode == 1 )); then database="$test_root/databases/interactive/bridge.sqlite"; fi
+  [[ "${#databases[@]}" == 1 && "${databases[0]}" == "$database" &&
+     "${selected_units[$worker]:-}" == 1 && "${selected_units[$telegram]:-}" == 1 ]] ||
+    die "Desk requires canonical native interactive database and existing outward worker"
+  require_standalone_install_receipt "$database" "${units[@]}" ||
+    die "Desk native inventory lacks matching successful initial-install evidence"
+  for unit in "${units[@]}"; do
+    case "$unit" in
+      "$worker"|"$telegram"|agent-bridge-discord-interactive.service|agent-bridge-slack-interactive.service) ;;
+      *) die "Desk native inventory contains unsupported unit" ;;
+    esac
+    fragment="$systemd_unit_dir/$unit"; template="$active_release_dir/systemd/$unit"
+    validate_secure_path "$fragment" file
+    validate_secure_path "$template" file
+    [[ "$(< "$fragment")" == "$(/usr/bin/sed "s|BRIDGE_USER|$runtime_user|g" "$template")" &&
+       -z "$(< "$systemd_inventory_dir/${unit%.service}.drop-in-paths")" &&
+       "$(< "$systemd_inventory_dir/${unit%.service}.environment-files")" == "$shared_env (ignore_errors=yes)"$'\n'"$release_env (ignore_errors=no)"$'\n'"$defaults_dir/${unit%.service} (ignore_errors=no)" &&
+       "$("$systemctl_cmd" show "$unit" --property=NeedDaemonReload --value)" == no &&
+       "${unit_databases[$unit]}" == "$database" && "${unit_roles[$unit]}" == interactive ]] ||
+      die "Desk native unit differs from canonical effective inventory"
+  done
+  for unit in agent-bridge-discord-interactive.service agent-bridge-slack-interactive.service \
+      agent-bridge-bot.service agent-bridge-health.service agent-bridge-remote-mcp.service; do
+    [[ -z "${selected_units[$unit]:-}" ]] || continue
+    state="$("$systemctl_cmd" show "$unit" --property=LoadState --property=ActiveState --value)" ||
+      die "Desk unselected writer absence could not be verified"
+    [[ ! -e "$systemd_unit_dir/$unit" && ! -L "$systemd_unit_dir/$unit" &&
+       ( "$state" == $'not-found\ninactive' || "$state" == $'inactive\nnot-found' ) ]] ||
+      die "Desk native inventory has another installed native or remote MCP writer"
+  done
+}
+
 # The fixed root deployer calls only this readback function after verifying
 # both immutable artifacts. The same discovery owner is used by the legacy
 # executable below; sourcing the file itself must not perform any effects.
@@ -598,7 +643,7 @@ fixed_rollout_inventory() (
   fi
   discover_rollout_inventory "$inventory_dir" "$allow_outward_only" >&2
   if [[ "$allow_outward_only" == 1 ]]; then
-    [[ "${outward_only_inventory_verified:-0}" == 1 ]] || die "standalone outward-only inventory is unverified"
+    require_standalone_desk_inventory
     # Read back only the two nonsecret scalars shared by ACP and Desk. Never
     # source or pass native/provider credentials to the HTTP service.
     local key expected value
@@ -1100,7 +1145,7 @@ validate_desk_socket_installation() {
         ! -e "$systemd_unit_dir/$template" && ! -L "$systemd_unit_dir/$template" &&
         ! -e "$systemd_unit_dir/$http" && ! -L "$systemd_unit_dir/$http" &&
         ! -e "$defaults_dir/agent-bridge-desk" && ! -L "$defaults_dir/agent-bridge-desk" ]]; then return 0; fi
-  [[ "${outward_only_inventory_verified:-0}" == 1 ]] || die "Desk socket requires verified standalone outward-only inventory"
+  require_standalone_desk_inventory
   if (( test_mode == 0 )); then
     [[ "$release_root" == /opt/agent-bridge/releases && "$log_dir" == /var/lib/agent-bridge-rollouts ]] ||
       die "Desk socket requires canonical standalone release and rollout roots"
@@ -1117,7 +1162,19 @@ validate_desk_socket_installation() {
        "$(/usr/bin/sed -n '1,2p' "$generation/scripts/agent-bridge-deploy.py")" == \
        $'#!/usr/bin/env python3\n# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1' ]] ||
       die "Desk socket release compatibility floor requires socket-aware deployer and rollout helper"
+    if [[ "${outward_only_inventory_verified:-0}" != 1 ]]; then
+      [[ "$(/usr/bin/sed -n '6p' "$generation/scripts/rollout-agent-bridge.sh")" == '# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1' &&
+         "$(/usr/bin/sed -n '4p' "$generation/scripts/agent-bridge-deploy.py")" == '# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1' ]] ||
+        die "Desk native release compatibility floor requires coexistence-aware deployer and rollout helper"
+    fi
   done
+  if [[ "${outward_only_inventory_verified:-0}" != 1 ]]; then
+    for unit in "${units[@]}"; do
+      validate_secure_path "$release_dir/systemd/$unit" file
+      /usr/bin/cmp -s "$active_release_dir/systemd/$unit" "$release_dir/systemd/$unit" ||
+        die "Desk native unit release compatibility mismatch"
+    done
+  fi
   for unit in "$socket" "$template"; do
     fragment="$systemd_unit_dir/$unit"; source="$active_release_dir/systemd/$unit"; target="$release_dir/systemd/$unit"
     validate_secure_path "$fragment" file

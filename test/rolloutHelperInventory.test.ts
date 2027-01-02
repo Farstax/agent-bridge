@@ -34,7 +34,9 @@ import {
 afterEach(cleanupRoots);
 
 describe("guarded rollout helper", { timeout: 30_000 }, () => {
-  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "standalone readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment", "socket enabled", "socket disabled", "socket rollback", "socket prebackup", "socket unverified", "socket partial", "socket incompatible", "socket regressed-owner", "socket reopen-failed", "http enabled", "http disabled", "http rollback", "http prebackup", "http unverified", "http incompatible", "http regressed-owner"])("checks sole outward worker ownership (%s)", (kind) => {
+  it.each(["valid", "rollback", "tampered", "wrong database", "managed readback", "standalone readback", "source rollout", "missing receipt", "malformed receipt", "non-private receipt", "native receipt", "native fragment", "native loaded", "native active without fragment", "socket enabled", "socket disabled", "socket rollback", "socket prebackup", "socket unverified", "socket partial", "socket incompatible", "socket regressed-owner", "socket reopen-failed", "http enabled", "http disabled", "http rollback", "http prebackup", "http unverified", "http incompatible", "http regressed-owner", "native http enabled", "native http rollback", "native http prebackup", "native http regressed-owner", "native http changed-template"])("checks standalone outward worker ownership (%s)", (kind) => {
+    const native = kind.startsWith("native ");
+    if (native) kind = kind.replace("native ", "");
     const http = kind.startsWith("http ");
     if (http) kind = kind.replace("http ", "socket ");
     const fixture = createFixture();
@@ -48,6 +50,14 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     const fragment = join(fixture.root, "systemd", worker);
     mkdirSync(dirname(fragment), { recursive: true });
     writeFileSync(fragment, template.replaceAll("BRIDGE_USER", "rollout-test") + (kind === "tampered" ? "\n# changed\n" : ""));
+    const nativeUnits = native ? ["agent-bridge-interactive.service", "agent-bridge-discord-interactive.service"] : [];
+    const selected = native ? [nativeUnits[0], worker, nativeUnits[1]] : [worker];
+    for (const name of nativeUnits) {
+      const content = readFileSync(join(process.cwd(),"systemd",name),"utf8");
+      writeFileSync(join(fixture.project,"systemd",name),content);
+      writeFileSync(join(dirname(fragment),name),content.replaceAll("BRIDGE_USER","rollout-test"));
+      writeFileSync(join(fixture.envDir,name.replace(/\.service$/,"")), "DB_PATH="+database+"\n",{mode:0o600});
+    }
     const socket = "agent-bridge-desk-acp.socket";
     const socketTemplate = "agent-bridge-desk-acp@.service";
     const httpUnit = "agent-bridge-desk.service";
@@ -72,8 +82,14 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     if (kind === "socket regressed-owner") {
       const target = join(immutable!.releaseDir, "scripts", "agent-bridge-deploy.py");
       chmodSync(target, 0o644);
-      writeFileSync(target, readFileSync(target, "utf8").replace(http ? "# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n" : "# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n", ""));
+      writeFileSync(target, readFileSync(target, "utf8").replace(native ? "# AGENT_BRIDGE_DESK_NATIVE_CONTAINMENT_API=1\n" : http ? "# AGENT_BRIDGE_DESK_HTTP_CONTAINMENT_API=1\n" : "# AGENT_BRIDGE_DESK_SOCKET_CONTAINMENT_API=1\n", ""));
       chmodSync(target, 0o444);
+    }
+    if (kind === "socket changed-template") {
+      const target = join(immutable!.releaseDir,"systemd",nativeUnits[1]);
+      chmodSync(target,0o644);
+      writeFileSync(target,readFileSync(target,"utf8")+"\n# incompatible native template\n");
+      chmodSync(target,0o444);
     }
     if (kind === "socket incompatible") {
       const target = join(immutable!.releaseDir, "systemd", http ? httpUnit : socket);
@@ -84,15 +100,15 @@ describe("guarded rollout helper", { timeout: 30_000 }, () => {
     writeFileSync(join(fixture.envDir, worker.replace(/\.service$/, "")), `DB_PATH=${selectedDatabase}\n`, { mode: 0o600 });
     rewriteConfig(fixture, (lines) => [
       ...lines.filter((line) => !line.startsWith("unit=") && !line.startsWith("database=")),
-      `unit=${worker}`,
+      ...selected.map(name => `unit=${name}`),
       `database=${selectedDatabase}`,
     ]);
-    writeFileSync(fixture.stateFile, worker + "\n");
+    writeFileSync(fixture.stateFile, selected.join("\n") + "\n");
     if (kind !== "missing receipt") {
       writeFileSync(join(fixture.root, "databases", "installation-result.json"), kind === "malformed receipt" ? "invalid-json" : JSON.stringify({
         schema_version: 1, status: "installed", runtime_user: "rollout-test",
         environment: "production-content-crawler", commit: fixture.previousCommit,
-        archive_sha256: "a".repeat(64), units: kind === "native receipt" ? ["agent-bridge-interactive.service", worker] : [worker],
+        archive_sha256: "a".repeat(64), units: kind === "native receipt" ? ["agent-bridge-interactive.service", worker] : selected,
         databases: [selectedDatabase],
       }), { mode: kind === "non-private receipt" ? 0o644 : 0o600 });
     }
@@ -201,7 +217,7 @@ fi
       const live = existsSync(join(fixture.root, "socket-listening"));
       const httpLive = existsSync(join(fixture.root,"http-live"));
       const sentinel = existsSync(join(fixture.logDir, ".rollout-in-progress"));
-      if (kind === "socket partial" || kind === "socket incompatible" || kind === "socket regressed-owner") {
+      if (kind === "socket partial" || kind === "socket incompatible" || kind === "socket regressed-owner" || kind === "socket changed-template") {
         expect(result.status).not.toBe(0);
         expect(log).not.toContain("systemctl:stop");
         expect(log).not.toContain("systemctl:start " + socket);
@@ -214,10 +230,10 @@ fi
         expect(sentinel).toBe(true);
       } else {
         expect(log.indexOf("systemctl:stop " + socket)).toBeGreaterThanOrEqual(0);
-        expect(log.indexOf("systemctl:stop " + socket)).toBeLessThan(log.indexOf("systemctl:stop " + worker));
+        expect(log.indexOf("systemctl:stop " + socket)).toBeLessThan(log.indexOf("systemctl:stop " + selected[0]));
         if (http) {
           expect(log.indexOf("systemctl:stop " + httpUnit)).toBeGreaterThan(log.indexOf("systemctl:stop " + socket));
-          expect(log.indexOf("systemctl:stop " + httpUnit)).toBeLessThan(log.indexOf("systemctl:stop " + worker));
+          expect(log.indexOf("systemctl:stop " + httpUnit)).toBeLessThan(log.indexOf("systemctl:stop " + selected[0]));
         }
         if (kind === "socket rollback" || kind === "socket prebackup") {
           expect(result.status).not.toBe(0);
@@ -253,6 +269,48 @@ fi
       expect(actions(fixture)).not.toContain("systemctl:stop");
     }
   }, 15_000);
+
+  it.each(["canonical", "missing receipt", "wrong receipt", "unlisted adapter", "custom template", "separate DB", "missing worker"])("checks native + outward Desk eligibility (%s)", (kind) => {
+    const fixture = createFixture();
+    const worker = "agent-bridge-outward-capacity.service";
+    const telegram = "agent-bridge-interactive.service";
+    const discord = "agent-bridge-discord-interactive.service";
+    const slack = "agent-bridge-slack-interactive.service";
+    const selected = [telegram, worker, discord].filter(unit => kind !== "missing worker" || unit !== worker);
+    const database = join(fixture.root, "databases", "interactive", "bridge.sqlite");
+    mkdirSync(dirname(database), { recursive: true });
+    copyFileSync(fixture.dbPaths[3], database);
+    mkdirSync(join(fixture.root,"systemd"),{recursive:true});
+    for (const unit of [...selected,...(kind === "unlisted adapter" ? [slack] : [])]) {
+      const template = readFileSync(join(process.cwd(),"systemd",unit),"utf8");
+      writeFileSync(join(fixture.project,"systemd",unit),template);
+      writeFileSync(join(fixture.root,"systemd",unit),template.replaceAll("BRIDGE_USER","rollout-test") +
+        (kind === "custom template" && unit === discord ? "\n# changed\n" : ""));
+      writeFileSync(join(fixture.envDir,unit.replace(/\.service$/,"")), "DB_PATH=" +
+        (kind === "separate DB" && unit === discord ? fixture.dbPaths[1] : database) + "\n",{mode:0o600});
+    }
+    const {currentPointer,releaseDir} = prepareImmutableRelease(fixture,fixture.previousCommit);
+    const databases = [database,...(kind === "separate DB" ? [fixture.dbPaths[1]] : [])];
+    const shared = join(fixture.envDir,"agent-bridge-shared");
+    writeFileSync(shared,readFileSync(shared,"utf8")+"BRIDGE_ROOT_DIR=/fixture-home\nNODE_BIN=/fixture-node\n");
+    writeFileSync(fixture.stateFile,selected.join("\n")+"\n");
+    if (kind !== "missing receipt") writeFileSync(join(fixture.root,"databases","installation-result.json"),JSON.stringify({
+      schema_version:1,status:"installed",runtime_user:"rollout-test",environment:"production-content-crawler",
+      commit:fixture.previousCommit,archive_sha256:"a".repeat(64),
+      units:kind === "wrong receipt" ? [worker] : selected,databases,
+    }),{mode:0o600});
+    const result = spawnSync("bash",["-c",
+      'set -Eeuo pipefail; source "$1"; shift; standalone_desk_inventory production-content-crawler /fixture-home /fixture-node "$@"',
+      "bash",helperPath,currentPointer,join(dirname(currentPointer),fixture.previousCommit),releaseDir,"rollout-test",
+      join(fixture.logDir,"native-readback"),String(selected.length),...selected,...databases],{
+      encoding:"utf8",env:{...process.env,AGENT_BRIDGE_ROLLOUT_TEST_ROOT:fixture.root,FAKE_OUTWARD_ONLY_INVENTORY:"1"}
+    });
+    if (kind === "canonical") {
+      expect(result.status,result.stderr).toBe(0);
+      expect(result.stdout.split("\0").filter(Boolean)).toEqual(selected.flatMap(unit => ["db",database,unit,"interactive"]));
+    } else expect(result.status,result.stdout).not.toBe(0);
+    expect(actions(fixture)).not.toContain("systemctl:stop");
+  },15_000);
 
   it("can be sourced for trusted inventory readback without performing any rollout effect", () => {
     const fixture = createFixture();

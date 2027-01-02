@@ -85,7 +85,8 @@ capacity worker, not provider access or an interactive client.
 The release includes inert `agent-bridge-desk-acp.socket`,
 `agent-bridge-desk-acp@.service` and `agent-bridge-desk.service` assets.
 The initial installer does **not** register or start them. After a qualified
-canonical outward-only install of an HTTP-aware release, the owner may run:
+canonical outward-only install of an HTTP-aware release, or a canonical native
+installation qualified for coexistence (#1647), the owner may run:
 
 ```bash
 sudo /usr/local/sbin/agent-bridge-deploy --enable-standalone-desk
@@ -124,9 +125,19 @@ If stopping HTTP cannot be verified, no new configuration is published.
 It does not configure or remove an external TLS proxy; the owner manages that
 separately.
 It holds the existing deployment/rollout locks, verifies the successful initial
-outward-only receipt, current immutable release, installed helper cohort,
+installation receipt, current immutable release, installed helper cohort,
 effective runtime account/workspace/Node and absence of unresolved handoffs
 or interrupted rollout. No native or managed installation is converted.
+For native coexistence the receipt and fixed units must already identify the
+canonical Telegram interactive service and one outward capacity worker, with
+optional Discord and/or Slack using the same interactive SQLite database.
+The active immutable release must include both coexistence-aware helpers;
+custom units, missing workers, legacy or managed profiles, separate databases
+and additional remote MCP writers are refused. Upgrade normally to a qualifying
+release before enabling; do not rerun the initial installer or edit its receipt.
+Discord/Slack-only enrollment is separately tracked in #1648. Existing native
+ingress credentials, authority and Workstreams are not changed by enablement.
+
 It reads the existing interactive installation identity as the non-root
 runtime account, without opening a root SQLite connection or running a
 migration. Its private defaults contain only the stable Desk ID, fixed
@@ -151,7 +162,10 @@ Registration establishes a rollback compatibility floor: target artifacts
 (including older releases) must contain the same manifest-bound unit templates,
 the compiled Desk bundle, and socket and HTTP containment markers in both
 hashed helper headers. Merely including inert assets does not change the
-floor. Rollback is limited to compatible Desk-aware releases; a two-release
+floor. Mixed native + Desk registration additionally requires coexistence-aware
+helper headers and the same manifest-bound native service templates, because the
+existing rollout owner does not replace arbitrary native fragments. Older native
+releases remain eligible only before registration. Rollback is limited to compatible Desk-aware releases; a two-release
 installed rollback remains to be qualified, and a pre-Desk downgrade is not
 supported while the registration exists. The existing rollout owner closes the listener and HTTP service before
 enumerating accepted ACP instances. Exact cgroup/SQLite containment remains

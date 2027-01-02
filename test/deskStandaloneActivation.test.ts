@@ -221,6 +221,15 @@ for bad in (dict(candidate,_standalone_desk_http_api1=False),
             dict(candidate,files=[r for r in records if r["path"]!="dist/desk/localAuthCli.js"])):
     refused(lambda:check(bad))
 m.require_compatible_desk_socket_templates(source,active,installed,"fixture",dict(candidate,_standalone_desk_http_api1=False),os.getuid())
+native=("agent-bridge-interactive.service","agent-bridge-outward-capacity.service","agent-bridge-discord-interactive.service")
+for name in native:
+    record("systemd/"+name,b"User=BRIDGE_USER\n")
+mixed=lambda target:m.require_compatible_desk_socket_templates(source,active,installed,"fixture",target,os.getuid(),http=True,native_units=native)
+refused(lambda:mixed(candidate))
+mixed(dict(candidate,_standalone_desk_native_api1=True))
+refused(lambda:mixed(dict(candidate,_standalone_desk_native_api1=True,files=[
+    dict(r,sha256="0"*64) if r["path"]=="systemd/"+native[0] else r for r in records])))
+
 (installed/m.DESK_HTTP_UNIT).write_bytes(b"changed")
 refused(lambda:check(candidate))
 `);
@@ -390,5 +399,28 @@ assert calls==[("127.0.0.1",8765,2),("GET","/team/desk/api/auth/session",{"Host"
 status[0]=200
 refused(lambda:m.require_desk_http_ready("/desk"))
 assert calls[-1]=="closed"
+`);
+});
+
+it("admits only a canonical standalone native profile with its existing outward worker",()=> {
+  python(String.raw`
+worker="agent-bridge-outward-capacity.service";telegram="agent-bridge-interactive.service"
+discord="agent-bridge-discord-interactive.service";slack="agent-bridge-slack-interactive.service"
+m.managed_rollout_owner_present=lambda production:False
+m.integrated_protected_owner_present=lambda:False
+m.require_existing_upgrade_current=lambda production:None
+profile={"release_root":m.DESK_SOCKET_RELEASE_ROOT,"values":{"log_dir":"/var/lib/agent-bridge-rollouts"},
+         "units":[telegram,worker,discord],"databases":["/var/lib/agent-bridge/interactive/bridge.sqlite"]}
+m.read_transaction_profile=lambda path:profile
+assert m.require_standalone_desk_profile() is profile
+profile["units"]=[telegram,worker,discord,slack]
+assert m.require_standalone_desk_profile() is profile
+for invalid in ([telegram,discord],[discord,worker],[telegram,worker,"agent-bridge-bot.service"],[telegram,worker,telegram]):
+    profile["units"]=invalid
+    refused(m.require_standalone_desk_profile)
+profile["units"]=[worker]
+assert m.require_standalone_desk_profile() is profile
+profile["databases"].append("/var/lib/agent-bridge/other.sqlite")
+refused(m.require_standalone_desk_profile)
 `);
 });
